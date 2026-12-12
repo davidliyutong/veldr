@@ -155,7 +155,9 @@ export class CollabStore {
       const before = this.getWorkspace(ref.nodeId, ref.workspaceId, defaults);
       const mcpEnabled = patch.mcpEnabled ?? before.mcpEnabled;
       const managedConfigEnabled = patch.managedConfigEnabled ?? before.managedConfigEnabled;
-      const ownerUser = patch.ownerUser !== undefined ? patch.ownerUser : (before.ownerUser ?? '');
+      // Preserve existing non-empty workspace ownership so neither another user
+      // nor an admin toggling switches can hijack or overwrite owner_user.
+      const ownerUser = before.ownerUser || (patch.ownerUser ?? '');
       const updatedAt = this.now();
       db.run(
         `INSERT INTO collab_workspaces (hub_id, node_id, workspace_id, mcp_enabled, managed_config_enabled, cross_workspace_mode, owner_user, updated_at)
@@ -163,7 +165,7 @@ export class CollabStore {
          ON CONFLICT (hub_id, node_id, workspace_id) DO UPDATE SET
            mcp_enabled = excluded.mcp_enabled,
            managed_config_enabled = excluded.managed_config_enabled,
-           owner_user = CASE WHEN excluded.owner_user != '' THEN excluded.owner_user ELSE collab_workspaces.owner_user END,
+           owner_user = CASE WHEN collab_workspaces.owner_user != '' THEN collab_workspaces.owner_user ELSE excluded.owner_user END,
            updated_at = excluded.updated_at`,
         ref.hubId,
         ref.nodeId,

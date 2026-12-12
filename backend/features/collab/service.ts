@@ -696,10 +696,13 @@ export class CollabService {
     this.approvals.cancelSession(tx.from.sessionId);
     this.waiters.migrateSession(tx.from.sessionId, tx.to.sessionId);
 
+    let hasQueuedForTo = false;
     for (const m of tx.redirectedMessages) {
       tellMessage(this.ctx, m);
       if (this.waiters.offer(m)) {
         delivered(this.ctx, m, 'call');
+      } else {
+        hasQueuedForTo = true;
       }
     }
 
@@ -743,9 +746,10 @@ export class CollabService {
       if (this.waiters.offer(notice.message)) {
         delivered(this.ctx, notice.message, 'call');
       } else {
-        this.delivery.submitSystem(tx.to);
+        hasQueuedForTo = true;
       }
-    } else if (tx.redirectedMessages.length > 0) {
+    }
+    if (hasQueuedForTo) {
       this.delivery.submitSystem(tx.to);
     }
 

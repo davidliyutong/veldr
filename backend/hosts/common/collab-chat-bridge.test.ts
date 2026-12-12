@@ -91,14 +91,18 @@ describe("the collab feature's chat bridge", () => {
     expect(taken).toBe(1);
   });
 
-  test('handoffAgent closes the source chat on fromNodeId and ignores already-closed/missing chats', async () => {
+  test('handoffAgent closes the source chat on fromNodeId, detaches from caller signal, and ignores already-closed/missing chats', async () => {
     const { r, bridge } = await setup();
+    // Even if the caller's stream signal is already aborted, closing the source chat still runs cleanly.
+    const aborted = new AbortController();
+    aborted.abort(new Error('caller MCP stream ended'));
     await bridge.handoffAgent!({
       nodeId: 'gpu',
       fromNodeId: 'gpu',
       fromSessionId: ID,
       toSessionId: chat.newChatID(),
       summary: 'takeover',
+      signal: aborted.signal,
     });
     expect(r.host.requests.at(-1)).toMatchObject({ op: chat.Op.Close, chat: ID });
     // Calling again on an unknown chat id does not fail.

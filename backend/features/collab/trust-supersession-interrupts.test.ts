@@ -59,7 +59,7 @@ const BUILT_IN: Who = { desktop: true };
 const ALICE: Who = { desktop: false, user: 'alice', deviceId: 'dev_alice', deviceClass: 'desktop' };
 const BOB: Who = { desktop: false, user: 'bob', deviceId: 'dev_bob', deviceClass: 'desktop' };
 
-async function makeFullChatCollabHub() {
+async function makeFullChatCollabHub(opts: { grants?: readonly Grant[] } = {}) {
   const dir = tempDir('collab-p02-chat-');
   const host = new FakeChatHost();
   const dial = agentDialer({ serve: (h, conn) => host.serve(h, conn) });
@@ -73,6 +73,7 @@ async function makeFullChatCollabHub() {
       enabled: (m, ws) => collabRef?.chatCollaborates(m, ws) ?? false,
       started: (c, made) => collabRef?.registerChat(c, made),
       deleted: (m, id) => collabRef?.endChat(m, id),
+      checkSupersede: (c, m, id) => collabRef?.checkSupersedeChat(c, m, id),
       supersede: (m, ws, fromId, toChat) => collabRef!.supersedeChat(m, ws, fromId, toChat),
       supersededBy: (m, id) => collabRef?.chatSupersededBy(m, id),
     },
@@ -89,7 +90,7 @@ async function makeFullChatCollabHub() {
   const hub = createHub({
     guard: new Guard({ allowedOrigins: [], logger: discard }),
     audit: memoryAudit().audit,
-    access: new Access([{ subject: '*', tag: '*', level: 'admin' }]),
+    access: new Access(opts.grants ?? [{ subject: '*', tag: '*', level: 'admin' }]),
     logger: discard,
     machines,
     settings,
@@ -710,12 +711,19 @@ describe('Plan 02: Per-user flat trust pool & multi-user machine auth (Scenarios
   });
 
   test('⑦ Multi-user restricted machine tags on HTTP /api/p/collab/* filter reads to m1 and refuse all m2 mutations (403)', async () => {
+    const browserCdp: BrowserCdpBridge = {
+      act: async (o) => ({ status: 'ok', viewId: o.viewId, action: o.action }),
+      takeOver: async (viewId) => ({ status: 'ok', viewId, takenOver: true }),
+      reauthorize: async (viewId) => ({ status: 'ok', viewId, takenOver: false }),
+      takeoverStatus: async (viewId) => ({ status: 'ok', viewId, takenOver: false }),
+    };
     const h = makeMultiUserHub({
       grants: [
         { subject: 'alice', tag: 'machine:m1', level: 'operate' },
         { subject: 'bob', tag: 'machine:m2', level: 'operate' },
       ],
       machines: ['m1', 'm2'],
+      browserCdp,
     });
     h.service.setWorkspace('m1', 'ws1', { mcpEnabled: true, ownerUser: 'alice' });
     h.service.setWorkspace('m2', 'ws2', { mcpEnabled: true, ownerUser: 'bob' });
@@ -809,6 +817,14 @@ describe('Plan 02: Per-user flat trust pool & multi-user machine auth (Scenarios
     expect((await h.req('POST', `/api/p/collab/approvals/${apprM2.record.id}`, ALICE, { decision: 'approve' })).status).toBe(403);
     expect((await h.req('POST', `/api/p/collab/questions/${qM2.record.id}`, ALICE, { answer: 'hacked' })).status).toBe(403);
     expect((await h.req('GET', '/api/p/collab/messages/s_m2', ALICE)).status).toBe(403);
+    // Missing/pruned session fails closed for non-admin callers.
+    expect((await h.req('GET', '/api/p/collab/messages/s_unknown_pruned', ALICE)).status).toBe(404);
+    // Browser takeover/status/reauthorize routes enforce per-machine authorization on `<nodeId>|<paneId>`.
+    expect((await h.req('GET', '/api/p/collab/browser/m2%7Cbv1/status', ALICE)).status).toBe(403);
+    expect((await h.req('POST', '/api/p/collab/browser/m2%7Cbv1/takeover', ALICE)).status).toBe(403);
+    expect((await h.req('POST', '/api/p/collab/browser/m2%7Cbv1/reauthorize', ALICE)).status).toBe(403);
+    expect((await h.req('GET', '/api/p/collab/browser/unprefixed-view/status', ALICE)).status).toBe(403);
+    expect((await h.req('GET', '/api/p/collab/browser/m1%7Cbv1/status', ALICE)).status).toBe(200);
 
     // Meanwhile, alice can operate her own m1 workspace and answer m1 prompts.
     expect((await h.req('PUT', '/api/p/collab/workspaces/m1/ws1', ALICE, { managedConfigEnabled: true })).status).toBe(200);
@@ -902,5 +918,275 @@ describe('Plan 02: Retained single-use confirmations vs zero inter-agent popups 
     await expectSingleConfirmation(() => h.mcp(BUILT_IN, 's_a', 'stop_agent', { sessionId: 's_user_peer' }), 'end_user_agent');
     // 4. Changing UI focus (focus: true) still requires single-use confirmation.
     await expectSingleConfirmation(() => h.mcp(BUILT_IN, 's_a', 'open_file', { path: '/repo/README.md', focus: true }), 'ui_focus_change');
+  });
+});
+
+describe('Plan 02: Security & concurrency regressions', () => {
+  test('shared machine m1: alice cannot hijack bob workspace ownership, stop/delete ws_bob, or register a session in ws_bob; admin toggle preserves ownerUser', async () => {
+    const h = makeMultiUserHub({
+      grants: [
+        { subject: 'alice', tag: 'machine:m1', level: 'operate' },
+        { subject: 'bob', tag: 'machine:m1', level: 'operate' },
+      ],
+      machines: ['m1'],
+    });
+    // Bob enables his workspace and registers a session on shared machine m1.
+    expect((await h.req('PUT', '/api/p/collab/workspaces/m1/ws_bob', BOB, { mcpEnabled: true })).status).toBe(200);
+    expect(h.service.store.getWorkspace('m1', 'ws_bob').ownerUser).toBe('bob');
+    expect(
+      (
+        await h.req('POST', '/api/p/collab/sessions', BOB, {
+          sessionId: 's_bob_shared',
+          nodeId: 'm1',
+          workspaceId: 'ws_bob',
+          agentKind: 'claude',
+          cwd: '/bob',
+        })
+      ).status,
+    ).toBe(200);
+
+    // Alice cannot hijack ws_bob via PUT, stop, delete, or register a session directly inside ws_bob.
+    const hijackPut = await h.req('PUT', '/api/p/collab/workspaces/m1/ws_bob', ALICE, {});
+    expect(hijackPut.status).toBe(403);
+    expect(h.service.store.getWorkspace('m1', 'ws_bob').ownerUser).toBe('bob');
+
+    expect((await h.req('POST', '/api/p/collab/workspaces/m1/ws_bob/stop', ALICE)).status).toBe(403);
+    expect((await h.req('DELETE', '/api/p/collab/workspaces/m1/ws_bob', ALICE)).status).toBe(403);
+    expect(
+      (
+        await h.req('POST', '/api/p/collab/sessions', ALICE, {
+          sessionId: 's_alice_intruder',
+          nodeId: 'm1',
+          workspaceId: 'ws_bob',
+          agentKind: 'codex',
+          cwd: '/bob',
+        })
+      ).status,
+    ).toBe(403);
+    expect(h.service.store.getSession('s_alice_intruder')).toBeUndefined();
+
+    // GET /api/p/collab for alice hides bob's workspace and session on shared m1.
+    const snap = (await (await h.req('GET', '/api/p/collab', ALICE)).json()) as {
+      workspaces: Array<{ workspaceId: string }>;
+      sessions: Array<{ sessionId: string }>;
+    };
+    expect(snap.workspaces.map((w) => w.workspaceId)).not.toContain('ws_bob');
+    expect(snap.sessions.map((s) => s.sessionId)).not.toContain('s_bob_shared');
+
+    // Built-in admin toggling ws_bob succeeds WITHOUT overwriting bob's ownerUser.
+    expect((await h.req('PUT', '/api/p/collab/workspaces/m1/ws_bob', BUILT_IN, { managedConfigEnabled: true })).status).toBe(200);
+    expect(h.service.store.getWorkspace('m1', 'ws_bob').ownerUser).toBe('bob');
+  });
+
+  test('supersedeSession while a message is in-flight to A immediately pumps the redirected message to A2 and ignores late onTaken from A', async () => {
+    const inFlightToA: Array<{
+      resolve: () => void;
+      reject: (e: Error) => void;
+      onTaken?: () => void;
+      signal?: AbortSignal;
+    }> = [];
+    const deliveredToA2: string[] = [];
+
+    const chats: ChatBridge = {
+      startAgent: async () => ({ sessionId: 'unused' }),
+      stopAgent: async () => {},
+      deleteAgent: async () => {},
+      agentState: () => ({ state: 'idle' }),
+      promptAgent: async (o) => {
+        if (o.sessionId === 's_a') {
+          return new Promise<void>((resolve, reject) => {
+            inFlightToA.push({ resolve, reject, onTaken: o.onTaken, signal: o.signal });
+          });
+        }
+        if (o.sessionId === 's_a2') {
+          deliveredToA2.push(o.text);
+          o.onTaken?.();
+        }
+      },
+    };
+    const h = makeMultiUserHub({ grants: [{ subject: '*', tag: '*', level: 'admin' }], machines: ['m1'], chats });
+    h.service.setWorkspace('m1', 'ws1', { mcpEnabled: true });
+    for (const id of ['s_sender', 's_a', 's_a2']) {
+      h.service.registerSession({
+        principal: id === 's_sender' ? DESKTOP_PRINCIPAL : nodePrincipal('m1'),
+        sessionId: id,
+        nodeId: 'm1',
+        workspaceId: 'ws1',
+        agentKind: 'claude',
+        cwd: '/repo',
+      });
+    }
+
+    // Send message m to s_a: launches in-flight delivery to s_a, which has not yet been taken.
+    const sent = await h.mcp(BUILT_IN, 's_sender', 'message_agent', { toSessionId: 's_a', subject: 'work', body: 'redirect-me-live' });
+    expect(sent.isError).toBe(false);
+    const msgId = sent.body.messageId as string;
+    await waitFor('in-flight delivery to A', () => inFlightToA.length === 1);
+    expect(h.service.store.getMessage(msgId)?.status).toBe('queued');
+
+    // Supersede s_a -> s_a2 while m is still in-flight to s_a.
+    const sup = h.service.supersedeSession({ fromSessionId: 's_a', toSessionId: 's_a2', reason: 'switch_agent' });
+    expect(sup.redirectedMessages).toBe(1);
+    expect(inFlightToA[0]!.signal?.aborted).toBe(true);
+
+    // Late onTaken callback from A's cancelled delivery must be ignored and must not corrupt m.
+    inFlightToA[0]!.onTaken?.();
+    inFlightToA[0]!.reject(new Error('aborted'));
+
+    // A2 must receive the redirected message immediately without being stranded in DeliveryQueue.inFlight.
+    await waitFor('A2 received redirected message', () => deliveredToA2.some((t) => t.includes('redirect-me-live')));
+    expect(deliveredToA2.some((t) => t.includes('addressed to s_a, routed to your takeover session s_a2'))).toBe(true);
+    expect(h.service.store.getMessage(msgId)?.toSessionId).toBe('s_a2');
+    expect(h.service.store.getMessage(msgId)?.status).toBe('delivered');
+  });
+
+  test('message_agent to a working agent blocked in check_messages(waitSec) reports immediate_idle with no withdraw/urgent hint; deduplicated and wake_off omit hint', async () => {
+    const chats: ChatBridge = {
+      startAgent: async () => ({ sessionId: 'unused' }),
+      promptAgent: async () => {},
+      stopAgent: async () => {},
+      deleteAgent: async () => {},
+      agentState: (_n, id) => (id === 's_waiter' || id === 's_wake_off' ? { state: 'working' } : { state: 'idle' }),
+    };
+    const h = makeMultiUserHub({ grants: [{ subject: '*', tag: '*', level: 'admin' }], machines: ['m1'], chats });
+    h.service.setWorkspace('m1', 'ws1', { mcpEnabled: true });
+    for (const id of ['s_orch', 's_waiter', 's_wake_off']) {
+      h.service.registerSession({
+        principal: id === 's_orch' ? DESKTOP_PRINCIPAL : nodePrincipal('m1'),
+        sessionId: id,
+        nodeId: 'm1',
+        workspaceId: 'ws1',
+        agentKind: 'agy',
+        cwd: '/repo',
+      });
+    }
+    h.service.setSessionWake('s_wake_off', false);
+
+    // 1. Working agent waiting in check_messages(waitSec): delivered directly to waiter -> immediate_idle, no hint.
+    const waiterCall = h.service.callTool(
+      's_waiter',
+      'check_messages',
+      { waitSec: 5 },
+      { principal: nodePrincipal('m1'), verifiedNodeId: 'm1', client: 'desktop' },
+    );
+    await Promise.resolve();
+    const toWaiter = await h.mcp(BUILT_IN, 's_orch', 'message_agent', {
+      toSessionId: 's_waiter',
+      body: 'answer for waiting agent',
+      priority: 'normal',
+    });
+    expect(toWaiter.isError).toBe(false);
+    expect(toWaiter.body.delivery).toBe('delivered_to_waiter');
+    expect(toWaiter.body.status).toBe('delivered');
+    expect(toWaiter.body.effectiveDelivery).toBe('immediate_idle');
+    expect(toWaiter.body.hint).toBeUndefined();
+    const waiterRes = (await waiterCall) as { messages: Array<{ body: string }> };
+    expect(waiterRes.messages.some((m) => m.body === 'answer for waiting agent')).toBe(true);
+
+    // 2. Working agent with wake disabled (wake_off): must NOT emit withdraw/urgent hint.
+    const toWakeOff = await h.mcp(BUILT_IN, 's_orch', 'message_agent', {
+      toSessionId: 's_wake_off',
+      body: 'queued while wake off',
+      priority: 'normal',
+      deliveryId: 'dedup-wake-off-1',
+    });
+    expect(toWakeOff.isError).toBe(false);
+    expect(toWakeOff.body.delivery).toBe('wake_off');
+    expect(toWakeOff.body.hint).toBeUndefined();
+
+    // 3. Deduplicated retry against a working agent: must NOT emit withdraw/urgent hint.
+    const first = await h.mcp(BUILT_IN, 's_orch', 'message_agent', {
+      toSessionId: 's_waiter',
+      body: 'first queued while working',
+      priority: 'normal',
+      deliveryId: 'dedup-busy-1',
+    });
+    expect(first.body.hint).toContain("priority: 'urgent'");
+    const dup = await h.mcp(BUILT_IN, 's_orch', 'message_agent', {
+      toSessionId: 's_waiter',
+      body: 'first queued while working',
+      priority: 'normal',
+      deliveryId: 'dedup-busy-1',
+    });
+    expect(dup.body.deduplicated).toBe(true);
+    expect(dup.body.hint).toBeUndefined();
+  });
+
+  test('POST /chat/switch with handover: true refuses cross-user handover BEFORE Op.Switch, Op.Close, or read-only lock', async () => {
+    const h = await makeFullChatCollabHub({
+      grants: [
+        { subject: 'alice', tag: 'machine:gpu', level: 'operate' },
+        { subject: 'bob', tag: 'machine:gpu', level: 'operate' },
+      ],
+    });
+    // Alice owns ws_alice and starts a collaborating chat there.
+    h.service.setWorkspace('gpu', 'ws_alice', { mcpEnabled: true, ownerUser: 'alice' });
+    const aChatId = chatProto.newChatID();
+    h.host.chats.set(aChatId, testChat({ id: aChatId, kind: 'claude', cwd: '/repo', state: chatProto.State.Idle }));
+    const newRes = await h.req('POST', '/api/m/gpu/p/chat/new', { kind: 'claude', cwd: '/repo', workspace: 'ws_alice' }, ALICE);
+    expect(newRes.status).toBe(200);
+    const aliceChatId = ((await newRes.json()) as { chat: { id: string } }).chat.id;
+    const reqsBefore = h.host.requests.length;
+
+    // Bob attempts POST /chat/switch with handover: true against alice's chat -> 403 before any host ops!
+    const hijack = await h.req(
+      'POST',
+      '/api/m/gpu/p/chat/switch',
+      { chat: aliceChatId, targetKind: 'codex', workspace: 'ws_alice', handover: true },
+      BOB,
+    );
+    expect(hijack.status).toBe(403);
+    expect(((await hijack.json()) as { error: string }).error).toBe('workspace_unreachable');
+    // Zero Op.Switch or Op.Close calls sent to chat host; alice's chat is NOT locked read-only.
+    expect(h.host.requests.slice(reqsBefore)).toEqual([]);
+    expect(h.collab.chatSupersededBy('gpu', aliceChatId)).toBeUndefined();
+    expect(h.service.store.getSession(aliceChatId)?.status).toBe('idle');
+  });
+
+  test('toolHandoff returns cleanly even if handoffAgent aborts the caller signal synchronously and rejects', async () => {
+    const callerCtrl = new AbortController();
+    let seenSignal: AbortSignal | undefined;
+    let handoffCalled = false;
+    const chats: ChatBridge = {
+      startAgent: async () => ({ sessionId: 'unused' }),
+      promptAgent: async (o) => {
+        o.onTaken?.();
+      },
+      stopAgent: async () => {},
+      deleteAgent: async () => {},
+      agentState: () => ({ state: 'idle' }),
+      handoffAgent: async (o) => {
+        handoffCalled = true;
+        seenSignal = o.signal;
+        // Simulate closing the calling agent's own process aborting its MCP stream mid-call.
+        callerCtrl.abort(new Error('caller stream closed'));
+        throw new Error('simulated close race error');
+      },
+    };
+    const h = makeMultiUserHub({ grants: [{ subject: '*', tag: '*', level: 'admin' }], machines: ['m1'], chats });
+    h.service.setWorkspace('m1', 'ws1', { mcpEnabled: true });
+    for (const id of ['s_from', 's_to']) {
+      h.service.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: id,
+        nodeId: 'm1',
+        workspaceId: 'ws1',
+        agentKind: 'claude',
+        cwd: '/repo',
+      });
+    }
+
+    const res = (await h.service.callTool(
+      's_from',
+      'handoff',
+      { targetSessionId: 's_to', summary: 'take over cleanly' },
+      { principal: DESKTOP_PRINCIPAL, client: 'desktop', signal: callerCtrl.signal },
+    )) as Record<string, unknown>;
+    expect(handoffCalled).toBe(true);
+    expect(seenSignal).toBeUndefined();
+    expect(callerCtrl.signal.aborted).toBe(true);
+    expect(res.superseded).toBe(true);
+    expect(res.targetSessionId).toBe('s_to');
+    expect(h.service.store.getSession('s_from')?.supersededBy).toBe('s_to');
   });
 });

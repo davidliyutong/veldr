@@ -317,7 +317,7 @@ export class DeliveryQueue {
 
   /** The agent took delivery d: its messages are delivered. */
   private tookIt(d: Delivery): void {
-    if (d.taken) return;
+    if (d.taken || d.controller.signal.aborted) return;
     d.taken = true;
     const sid = d.receiver.sessionId;
     this.taken.set(sid, [...(this.taken.get(sid) ?? []), this.now()]);
@@ -377,13 +377,25 @@ export class DeliveryQueue {
   }
 
   private cancel(ds: Delivery[]): string[] {
-    for (const d of ds) d.controller.abort();
+    for (const d of ds) {
+      const sid = d.receiver.sessionId;
+      for (const m of d.messages) if (this.inFlight.get(m.id) === d) this.inFlight.delete(m.id);
+      if (this.turns.get(sid) === d) this.turns.delete(sid);
+      this.side.get(sid)?.delete(d);
+      d.controller.abort();
+    }
     return ds.map((d) => d.id);
   }
 
   /** Cancels the deliveries to sessionId (it ended or stopped, or its
    * delivery was turned off). */
   cancelSession(sessionId: string): string[] {
+    const t = this.held.get(sessionId);
+    if (t) {
+      clearTimeout(t);
+      this.held.delete(sessionId);
+    }
+    this.blocked.delete(sessionId);
     return this.cancel(this.deliveries((d) => d.receiver.sessionId === sessionId));
   }
 

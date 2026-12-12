@@ -397,14 +397,17 @@ export async function toolHandoff(
     });
     const sup = ctx.supersedeSession({ fromSessionId: session.sessionId, toSessionId: receiver.sessionId, reason: 'handoff' });
     if (ctx.chats?.handoffAgent) {
-      await ctx.chats.handoffAgent({
-        nodeId: receiver.nodeId,
-        fromNodeId: session.nodeId,
-        fromSessionId: session.sessionId,
-        toSessionId: receiver.sessionId,
-        summary,
-        signal,
-      });
+      // Detach from caller's MCP stream signal and do not await: stopping the
+      // caller's own agent process tears down its collab-mcp child and stream.
+      void Promise.resolve(
+        ctx.chats.handoffAgent({
+          nodeId: receiver.nodeId,
+          fromNodeId: session.nodeId,
+          fromSessionId: session.sessionId,
+          toSessionId: receiver.sessionId,
+          summary,
+        }),
+      ).catch(() => {});
     }
     return {
       ...common,
@@ -432,14 +435,17 @@ export async function toolHandoff(
   });
   const sup = ctx.supersedeSession({ fromSessionId: session.sessionId, toSessionId: receiver.sessionId, reason: 'handoff' });
   if (!sent.deduplicated && ctx.chats?.handoffAgent) {
-    await ctx.chats.handoffAgent({
-      nodeId: receiver.nodeId,
-      fromNodeId: session.nodeId,
-      fromSessionId: session.sessionId,
-      toSessionId: receiver.sessionId,
-      summary,
-      signal,
-    });
+    // Detach from caller's MCP stream signal and do not await: stopping the
+    // caller's own agent process tears down its collab-mcp child and stream.
+    void Promise.resolve(
+      ctx.chats.handoffAgent({
+        nodeId: receiver.nodeId,
+        fromNodeId: session.nodeId,
+        fromSessionId: session.sessionId,
+        toSessionId: receiver.sessionId,
+        summary,
+      }),
+    ).catch(() => {});
   }
   return {
     ...common,

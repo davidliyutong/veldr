@@ -197,6 +197,9 @@ export interface CollabChats {
   started(c: Ctx, chat: { machine: string; workspace: string; id: string; kind: string; cwd: string }): void;
   /** Ends the agent session of a chat of the machine that was deleted. */
   deleted(machine: string, chat: string): void;
+  /** Verifies that caller `c` may supersede `fromChatId` on `machine`
+   * (existing supersession & ownerUser check before mutating chats). */
+  checkSupersede?(c: Ctx, machine: string, fromChatId: string): void;
   /** Transfers collaboration identity from fromChatId to toChat on explicit
    * switch+handover (SessionSupersession). */
   supersede?(
@@ -666,8 +669,11 @@ export function routes(
     if (o && !validStartOptions(o)) throw badRequest('options: model, effort, a mode and models');
     const existingSuccessor =
       handoverState?.supersededBy(c.var.machine.id, b.chat) ?? collabChats?.supersededBy?.(c.var.machine.id, b.chat);
-    if (b.handover && existingSuccessor) {
-      throw new Fail('already_superseded', 409, `chat ${b.chat} was already handed over to ${existingSuccessor}`);
+    if (b.handover) {
+      if (existingSuccessor) {
+        throw new Fail('already_superseded', 409, `chat ${b.chat} was already handed over to ${existingSuccessor}`);
+      }
+      collabChats?.checkSupersede?.(c, c.var.machine.id, b.chat);
     }
     const { env, vault } = await resolveWorkspaceEnv(c, b.workspace);
     c.var.audit.chat = b.chat;

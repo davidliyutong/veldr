@@ -267,32 +267,40 @@ function assertTransferable(args: Record<string, unknown>, text: string): void {
 
 const BUSY_STATES: ReadonlySet<string> = new Set(['starting', 'working', 'waiting']);
 
-/** Computes how a message with priority will actually enter receiver's work
- * right now, and provides an explicit interrupt hint when queued behind a
- * busy turn. */
+/** Computes how a message with priority actually entered receiver's work using
+ * the receiver's pre-send busy state together with the actual delivery outcome
+ * from `send()`. Only emits an actionable `withdraw_message` + `urgent` hint
+ * when the message is genuinely queued behind a busy turn. */
 function computeDeliveryFeedback(
   ctx: ServiceContext,
   receiver: CollabSession,
   priority: MessagePriority,
+  preSend: { receiverState: string; wasBusy: boolean },
+  sent: { delivery: DeliveryStatus; deduplicated: boolean },
 ): { effectiveDelivery: EffectiveDelivery; receiverState: string; hint?: string } {
-  const receiverState = agentView(ctx, receiver).state;
-  const isBusy = BUSY_STATES.has(receiverState) || ctx.delivery.isRunning(receiver.sessionId);
+  const { receiverState, wasBusy } = preSend;
+  if (sent.delivery === 'delivered_to_waiter') {
+    return { effectiveDelivery: 'immediate_idle', receiverState };
+  }
   const effectiveDelivery: EffectiveDelivery =
     priority === 'urgent'
-      ? isBusy
+      ? wasBusy
         ? 'interrupt_now'
         : 'immediate_idle'
       : priority === 'priority'
-        ? !isBusy
+        ? !wasBusy
           ? 'immediate_idle'
           : ctx.delivery.canSteer(receiver)
             ? 'steer_next_step'
             : 'queued_until_idle'
-        : isBusy
+        : wasBusy
           ? 'queued_until_idle'
           : 'immediate_idle';
   const hint =
-    (receiverState === 'working' || receiverState === 'waiting') && effectiveDelivery === 'queued_until_idle'
+    !sent.deduplicated &&
+    sent.delivery === 'queued' &&
+    (receiverState === 'working' || receiverState === 'waiting') &&
+    effectiveDelivery === 'queued_until_idle'
       ? `Target agent is currently ${receiverState}; this message will wait until its current turn ends. To interrupt or redirect it immediately, call withdraw_message and resend with priority: 'urgent'.`
       : undefined;
   return { effectiveDelivery, receiverState, ...(hint ? { hint } : {}) };
@@ -339,7 +347,10 @@ export async function toolMessageAgent(ctx: ServiceContext, session: CollabSessi
     signal,
   });
 
-  const feedback = computeDeliveryFeedback(ctx, receiver, priority);
+  // Snapshot busy state before send() submits to DeliveryQueue (which marks an
+  // idle receiver as running synchronously on launch).
+  const receiverState = agentView(ctx, receiver).state;
+  const wasBusy = BUSY_STATES.has(receiverState) || ctx.delivery.isRunning(receiver.sessionId);
   const chainId =
     (typeof args.chainId === 'string' && validCollabId(args.chainId) ? args.chainId : undefined) ??
     session.chainId ??
@@ -356,6 +367,7 @@ export async function toolMessageAgent(ctx: ServiceContext, session: CollabSessi
     replyTo,
     deliveryId,
   });
+  const feedback = computeDeliveryFeedback(ctx, receiver, priority, { receiverState, wasBusy }, sent);
   const out = {
     messageId: sent.message.id,
     toSessionId: receiver.sessionId,

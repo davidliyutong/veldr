@@ -267,6 +267,9 @@ export interface CollabFeature extends FeatureDef {
   registerChat(c: Ctx, chat: { machine: string; workspace: string; id: string; kind: string; cwd: string }): void;
   /** Ends the agent session of a chat of nodeId that was deleted. */
   endChat(nodeId: string, chatId: string): void;
+  /** Verifies that caller `c` may supersede `fromChatId` on `nodeId`
+   * (existing supersession & ownerUser check before mutating chats). */
+  checkSupersedeChat(c: Ctx, nodeId: string, fromChatId: string): void;
   /** Transfers collaboration identity from fromChatId to toChat on explicit
    * switch+handover (SessionSupersession). */
   supersedeChat(
@@ -495,37 +498,70 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
 
       const { api } = ctx;
 
-      // Multi-user per-machine authorization for global /api/p/collab/* routes:
-      // every read filters to machines where caller holds operate on collab,
-      // and every mutation checks Caller.machineLevel(nodeId, 'collab', 'collab').
+      // Multi-user per-machine and per-user ownership authorization for global
+      // /api/p/collab/* routes: every read filters to machines where caller
+      // holds operate on collab (and non-admins see only their own pool), and
+      // every mutation checks Caller.machineLevel(nodeId, 'collab', 'collab')
+      // plus workspace/session ownership.
+      const isAdmin = (c: Ctx): boolean => c.var.level !== undefined && atLeast(c.var.level, 'admin');
       const mayCollabNode = (c: Ctx, nodeId: string): boolean => atLeast(ctx.caller(c).machineLevel(nodeId, 'collab', 'collab'), 'operate');
       const requireCollabNode = (c: Ctx, nodeId: string): void => {
         if (!mayCollabNode(c, nodeId)) throw forbidden();
       };
-      const takeoverVisible = (c: Ctx, viewId: string): boolean => {
+      const mayBrowserView = (c: Ctx, viewId: string): boolean => {
         const sep = viewId.indexOf('|');
-        if (sep <= 0) return true;
+        if (sep <= 0) return atLeast(ctx.caller(c).allMachinesLevel('collab', 'collab'), 'operate');
         return mayCollabNode(c, viewId.slice(0, sep));
       };
+      const requireBrowserView = (c: Ctx, viewId: string): void => {
+        if (!mayBrowserView(c, viewId)) throw forbidden();
+      };
+      const requireWorkspaceOwner = (c: Ctx, nodeId: string, workspaceId: string): void => {
+        if (isAdmin(c)) return;
+        const caller = callerUser(c);
+        const ws = store.getWorkspace(nodeId, workspaceId);
+        if (ws.ownerUser && ws.ownerUser !== caller) {
+          throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
+        }
+        for (const s of store.listSessions({ nodeId, workspaceId })) {
+          if (s.status !== 'closed' && s.ownerUser && s.ownerUser !== caller) {
+            throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
+          }
+        }
+      };
+      const requireSessionOwner = (c: Ctx, ownerUser: string | undefined): void => {
+        if (isAdmin(c)) return;
+        if (ownerUser && ownerUser !== callerUser(c)) throw forbidden();
+      };
+      const maySeeWorkspace = (c: Ctx, w: { nodeId: string; ownerUser?: string }): boolean =>
+        mayCollabNode(c, w.nodeId) && (isAdmin(c) || !w.ownerUser || w.ownerUser === callerUser(c));
+      const maySeeSession = (c: Ctx, s: { nodeId: string; ownerUser?: string }): boolean =>
+        mayCollabNode(c, s.nodeId) && (isAdmin(c) || !s.ownerUser || s.ownerUser === callerUser(c));
+      const maySeeSessionId = (c: Ctx, nodeId: string, sessionId: string): boolean => {
+        if (!mayCollabNode(c, nodeId)) return false;
+        if (isAdmin(c)) return true;
+        const s = store.getSession(sessionId);
+        return !s || !s.ownerUser || s.ownerUser === callerUser(c);
+      };
 
-      // 1. Overall snapshot (filtered to caller's authorized machines)
+      // 1. Overall snapshot (filtered to caller's authorized machines & user pool)
       api.get('/', (c) => {
         const snap = service.snapshot();
         const superseded: Record<string, string> = {};
         for (const link of store.listSuperseded()) {
-          if (mayCollabNode(c, link.nodeId)) superseded[link.fromSessionId] = link.toSessionId;
+          if (maySeeSessionId(c, link.nodeId, link.fromSessionId)) superseded[link.fromSessionId] = link.toSessionId;
         }
         return c.json({
           ...snap,
-          workspaces: snap.workspaces.filter((w) => mayCollabNode(c, w.nodeId)),
-          sessions: snap.sessions.filter((s) => mayCollabNode(c, s.nodeId)),
+          workspaces: snap.workspaces.filter((w) => maySeeWorkspace(c, w)),
+          sessions: snap.sessions.filter((s) => maySeeSession(c, s)),
           superseded,
-          approvals: snap.approvals.filter((a) => mayCollabNode(c, a.nodeId)),
-          questions: snap.questions.filter((q) => mayCollabNode(c, q.nodeId)),
+          approvals: snap.approvals.filter((a) => maySeeSessionId(c, a.nodeId, a.agentSessionId)),
+          questions: snap.questions.filter((q) => maySeeSessionId(c, q.nodeId, q.agentSessionId)),
           nodeActivations: snap.nodeActivations.filter((a) => mayCollabNode(c, a.nodeId)),
           openings: snap.openings.filter((o) => mayCollabNode(c, o.nodeId)),
           activity: snap.activity.filter((e) => mayCollabNode(c, e.nodeId)),
-          takeovers: snap.takeovers.filter((t) => takeoverVisible(c, t.viewId)),
+          takeovers: snap.takeovers.filter((t) => mayBrowserView(c, t.viewId)),
         });
       });
 
@@ -555,7 +591,10 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const targetSessionId = sessionHeader || metaSession;
         if (targetSessionId && validCollabId(targetSessionId)) {
           const sess = store.getSession(targetSessionId);
-          if (sess) requireCollabNode(c, sess.nodeId);
+          if (sess) {
+            requireCollabNode(c, sess.nodeId);
+            requireSessionOwner(c, sess.ownerUser);
+          }
         }
         const response = await handleMcpJsonRpc(service, raw, {
           sessionId: sessionHeader,
@@ -574,7 +613,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
 
       // 3. Workspaces list & toggle update
       api.get('/workspaces', (c) =>
-        c.json({ hubId: service.hubId(), workspaces: store.listWorkspaces().filter((w) => mayCollabNode(c, w.nodeId)) }),
+        c.json({ hubId: service.hubId(), workspaces: store.listWorkspaces().filter((w) => maySeeWorkspace(c, w)) }),
       );
 
       const workspaceBody = z.object({
@@ -585,6 +624,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const nodeId = c.req.param('node');
         const workspaceId = c.req.param('workspace');
         requireCollabNode(c, nodeId);
+        requireWorkspaceOwner(c, nodeId, workspaceId);
         const b = await parseJson(c, workspaceBody);
         const result = service.setWorkspace(nodeId, workspaceId, { ...b, ownerUser: callerUser(c) });
         c.var.audit.node = nodeId;
@@ -600,6 +640,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const nodeId = c.req.param('node');
         const workspaceId = c.req.param('workspace');
         requireCollabNode(c, nodeId);
+        requireWorkspaceOwner(c, nodeId, workspaceId);
         const result = await service.stopWorkspace(nodeId, workspaceId, c.req.raw.signal);
         c.var.audit.node = nodeId;
         c.var.audit.workspace = workspaceId;
@@ -615,6 +656,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const nodeId = c.req.param('node');
         const workspaceId = c.req.param('workspace');
         requireCollabNode(c, nodeId);
+        requireWorkspaceOwner(c, nodeId, workspaceId);
         const result = await service.removeWorkspace(nodeId, workspaceId, c.req.raw.signal);
         c.var.audit.node = nodeId;
         c.var.audit.workspace = workspaceId;
@@ -629,7 +671,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const nodeId = c.req.query('node') || undefined;
         const workspaceId = c.req.query('workspace') || undefined;
         if (nodeId) requireCollabNode(c, nodeId);
-        const sessions = service.agentViews({ nodeId, workspaceId }).filter((s) => mayCollabNode(c, s.nodeId));
+        const sessions = service.agentViews({ nodeId, workspaceId }).filter((s) => maySeeSession(c, s));
         return c.json({ hubId: service.hubId(), sessions });
       });
 
@@ -655,6 +697,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const principal = requirePrincipal(c);
         const b = await parseJson(c, registerSessionBody);
         requireCollabNode(c, b.nodeId);
+        requireWorkspaceOwner(c, b.nodeId, b.workspaceId);
         const session = service.registerSession({ ...b, principal, ownerUser: callerUser(c) });
         c.var.audit.session = session.sessionId;
         c.var.audit.agent_kind = session.agentKind;
@@ -665,7 +708,10 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const sessionId = c.req.param('sessionId');
         if (!validCollabId(sessionId)) throw new Fail('invalid_session_id', 400, 'invalid sessionId');
         const existing = store.getSession(sessionId);
-        if (existing) requireCollabNode(c, existing.nodeId);
+        if (existing) {
+          requireCollabNode(c, existing.nodeId);
+          requireSessionOwner(c, existing.ownerUser);
+        }
         const removed = service.endSession(sessionId);
         if (!removed) throw new Fail('session_not_found', 404, 'session not found');
         c.var.audit.session = sessionId;
@@ -676,7 +722,10 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       api.put('/sessions/:sessionId/wake', ctx.mutating('wake_toggle'), async (c) => {
         const sessionId = c.req.param('sessionId');
         const existing = validCollabId(sessionId) ? store.getSession(sessionId) : undefined;
-        if (existing) requireCollabNode(c, existing.nodeId);
+        if (existing) {
+          requireCollabNode(c, existing.nodeId);
+          requireSessionOwner(c, existing.ownerUser);
+        }
         const b = await parseJson(c, wakeBody);
         const session = service.setSessionWake(sessionId, b.enabled);
         c.var.audit.session = sessionId;
@@ -688,7 +737,10 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       api.post('/sessions/:sessionId/resume', ctx.mutating('session_resume'), (c) => {
         const sessionId = c.req.param('sessionId');
         const existing = validCollabId(sessionId) ? store.getSession(sessionId) : undefined;
-        if (existing) requireCollabNode(c, existing.nodeId);
+        if (existing) {
+          requireCollabNode(c, existing.nodeId);
+          requireSessionOwner(c, existing.ownerUser);
+        }
         c.var.audit.session = sessionId;
         return c.json({ session: service.resumeSession(sessionId) });
       });
@@ -696,7 +748,9 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       // 5. Sensitive-action confirmations (browser_automation, user/protected terminals, user-started agents, UI focus)
       api.get('/approvals', (c) => {
         const pendingOnly = c.req.query('all') !== '1';
-        return c.json({ approvals: service.approvals.list({ pendingOnly }).filter((a) => mayCollabNode(c, a.nodeId)) });
+        return c.json({
+          approvals: service.approvals.list({ pendingOnly }).filter((a) => maySeeSessionId(c, a.nodeId, a.agentSessionId)),
+        });
       });
 
       const approvalDecisionBody = z.object({ decision: z.enum(['approve', 'deny']) });
@@ -711,7 +765,10 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const id = c.req.param('id');
         const b = await parseJson(c, approvalDecisionBody);
         const pending = service.approvals.get(id);
-        if (pending) requireCollabNode(c, pending.nodeId);
+        if (pending) {
+          requireCollabNode(c, pending.nodeId);
+          requireSessionOwner(c, store.getSession(pending.agentSessionId)?.ownerUser);
+        }
         if (pending?.action.startsWith(BROWSER_ACT_APPROVAL) && !decidesBrowserAct(c, browserDecider(pending.agentSessionId))) {
           throw new Fail('forbidden', 403, "only the browser's own user decides its automation");
         }
@@ -725,7 +782,9 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       // 6. User questions (`ask_user`)
       api.get('/questions', (c) => {
         const pendingOnly = c.req.query('all') !== '1';
-        return c.json({ questions: service.questions.list({ pendingOnly }).filter((q) => mayCollabNode(c, q.nodeId)) });
+        return c.json({
+          questions: service.questions.list({ pendingOnly }).filter((q) => maySeeSessionId(c, q.nodeId, q.agentSessionId)),
+        });
       });
 
       const questionAnswerBody = z.object({
@@ -736,7 +795,10 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const id = c.req.param('id');
         const b = await parseJson(c, questionAnswerBody);
         const existing = service.questions.get(id);
-        if (existing) requireCollabNode(c, existing.nodeId);
+        if (existing) {
+          requireCollabNode(c, existing.nodeId);
+          requireSessionOwner(c, store.getSession(existing.agentSessionId)?.ownerUser);
+        }
         const resolved = service.questions.answer(id, b);
         c.var.audit.question = id;
         c.var.audit.status = resolved.status;
@@ -752,8 +814,13 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         if (existing) {
           const toSess = store.getSession(existing.toSessionId);
           const fromSess = store.getSession(existing.fromSessionId);
-          if (toSess) requireCollabNode(c, toSess.nodeId);
+          if (!toSess && !fromSess && !isAdmin(c)) throw forbidden();
+          if (toSess) {
+            requireCollabNode(c, toSess.nodeId);
+            requireSessionOwner(c, toSess.ownerUser);
+          }
           if (fromSess && fromSess.nodeId !== toSess?.nodeId) requireCollabNode(c, fromSess.nodeId);
+          if (fromSess) requireSessionOwner(c, fromSess.ownerUser);
         }
         const message = service.withdrawMessage(id);
         c.var.audit.message = id;
@@ -764,7 +831,12 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const sessionId = c.req.param('sessionId');
         if (!validCollabId(sessionId)) throw new Fail('invalid_session_id', 400, 'invalid sessionId');
         const existing = store.getSession(sessionId);
-        if (existing) requireCollabNode(c, existing.nodeId);
+        if (existing) {
+          requireCollabNode(c, existing.nodeId);
+          requireSessionOwner(c, existing.ownerUser);
+        } else if (!isAdmin(c)) {
+          throw new Fail('session_not_found', 404, 'session not found');
+        }
         const limitRaw = Number(c.req.query('limit') ?? '100');
         const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 100;
         return c.json({ sessionId, received: store.listReceived(sessionId, { limit }), sent: store.listSent(sessionId, { limit }) });
@@ -928,12 +1000,14 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       // 9. P9 Browser CDP Takeover & Re-authorization
       api.get('/browser/:viewId/status', async (c) => {
         const viewId = c.req.param('viewId');
+        requireBrowserView(c, viewId);
         const status = await service.getBrowserTakeoverStatus(viewId, browserCaller(c), c.req.raw.signal);
         return c.json(status);
       });
 
       api.post('/browser/:viewId/takeover', ctx.mutating('browser_takeover'), async (c) => {
         const viewId = c.req.param('viewId');
+        requireBrowserView(c, viewId);
         const status = await service.takeOverBrowserView(viewId, browserCaller(c), c.req.raw.signal);
         c.var.audit.view = viewId;
         c.var.audit.taken_over = status.takenOver;
@@ -942,6 +1016,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
 
       api.post('/browser/:viewId/reauthorize', ctx.mutating('browser_reauthorize'), async (c) => {
         const viewId = c.req.param('viewId');
+        requireBrowserView(c, viewId);
         const status = await service.reauthorizeBrowserView(viewId, browserCaller(c), c.req.raw.signal);
         c.var.audit.view = viewId;
         c.var.audit.taken_over = status.takenOver;
@@ -1027,11 +1102,23 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
     chatCollaborates: (nodeId: string, workspaceId: string) => (svc ? svc.isWorkspaceMcpEnabled(nodeId, workspaceId) : false),
     registerChat: (c: Ctx, chat: { machine: string; workspace: string; id: string; kind: string; cwd: string }) => {
       if (!svc) throw new Fail('unavailable', 503, 'collaboration is not set up');
+      const caller = callerUser(c);
+      if (c.var.level !== undefined && !atLeast(c.var.level, 'admin')) {
+        const ws = svc.store.getWorkspace(chat.machine, chat.workspace);
+        if (ws.ownerUser && ws.ownerUser !== caller) {
+          throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
+        }
+        for (const s of svc.store.listSessions({ nodeId: chat.machine, workspaceId: chat.workspace })) {
+          if (s.status !== 'closed' && s.ownerUser && s.ownerUser !== caller) {
+            throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
+          }
+        }
+      }
       svc.registerSession({
         sessionId: chat.id,
         principal: nodePrincipal(chat.machine),
         origin: principalOf(c) ?? '',
-        ownerUser: callerUser(c),
+        ownerUser: caller,
         nodeId: chat.machine,
         workspaceId: chat.workspace,
         agentKind: chat.kind,
@@ -1042,6 +1129,17 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       if (!svc || !validCollabId(chatId)) return;
       const s = svc.store.getSession(chatId);
       if (s && s.nodeId === nodeId && svc.store.sessionPrincipal(chatId) === nodePrincipal(nodeId)) svc.endSession(chatId);
+    },
+    checkSupersedeChat: (c: Ctx, nodeId: string, fromChatId: string) => {
+      if (!svc || !validCollabId(fromChatId)) return;
+      const from = svc.store.getSession(fromChatId);
+      if (!from || from.nodeId !== nodeId) return;
+      if (from.supersededBy) {
+        throw new Fail('already_superseded', 409, `chat ${fromChatId} was already handed over to ${from.supersededBy}`);
+      }
+      if (from.ownerUser !== callerUser(c)) {
+        throw new Fail('workspace_unreachable', 403, 'cannot supersede a session owned by another user');
+      }
     },
     supersedeChat: (nodeId: string, _workspaceId: string, fromChatId: string, toChat: { id: string; kind: string; cwd: string }) => {
       if (!svc || !validCollabId(fromChatId) || !validCollabId(toChat.id)) return undefined;

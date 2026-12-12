@@ -145,6 +145,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
       enabled: (m, ws) => collab.chatCollaborates(m, ws),
       started: (c, made) => collab.registerChat(c, made),
       deleted: (m, id) => collab.endChat(m, id),
+      checkSupersede: (c, m, id) => collab.checkSupersedeChat(c, m, id),
       supersede: (m, ws, fromId, toChat) => collab.supersedeChat(m, ws, fromId, toChat),
       supersededBy: (m, id) => collab.chatSupersededBy(m, id),
     },
