@@ -1,7 +1,9 @@
-// Session verification and policy/approval enforcement for CollabService.
+// Session verification, per-user flat trust pool isolation, per-tool machine
+// authorization, and sensitive-action confirmation enforcement for CollabService.
+import { OWNER_USER } from '#kernel/access/types.ts';
 import { Fail } from '#kernel/fail.ts';
 import { evaluateActionPolicy } from '../policy.ts';
-import { type CollabSession, validCollabId, workspaceKey } from '../types.ts';
+import { type CollabSession, type TrackedObject, validCollabId } from '../types.ts';
 import type { EnforcePolicyInput, ServiceContext } from './types.ts';
 
 export function requireActiveSession(ctx: ServiceContext, sessionId: string, principal: string, verifiedNodeId?: string): CollabSession {
@@ -29,23 +31,93 @@ export function requireActiveSession(ctx: ServiceContext, sessionId: string, pri
   return session;
 }
 
-export async function enforcePolicy(ctx: ServiceContext, input: EnforcePolicyInput): Promise<void> {
-  const targetRef = ctx.store.verifyWorkspace({ nodeId: input.targetNodeId, workspaceId: input.targetWorkspaceId });
-  const targetWsKey = workspaceKey(targetRef);
-  const mcpEnabled = ctx.isWorkspaceMcpEnabled(input.session.nodeId, input.session.workspaceId);
+/** Verifies that target (workspace and optional session) belongs to session's
+ * own per-user flat trust pool. Different users' pools are invisible and
+ * unreachable without leaking whether a target workspace exists. */
+export function assertSameUserPool(
+  ctx: ServiceContext,
+  session: CollabSession,
+  targetNodeId: string,
+  targetWorkspaceId: string,
+  targetSession?: CollabSession,
+): void {
+  if (targetSession && targetSession.ownerUser !== session.ownerUser) {
+    throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
+  }
+  if (targetNodeId === session.nodeId && targetWorkspaceId === session.workspaceId) return;
 
+  const targetWs = ctx.getWorkspace(targetNodeId, targetWorkspaceId);
+  if (targetWs.ownerUser && targetWs.ownerUser !== session.ownerUser) {
+    throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
+  }
+  const activeOwners = ctx.store.sessionOwnersInWorkspace(targetNodeId, targetWorkspaceId);
+  if (activeOwners.size > 0 && !activeOwners.has(session.ownerUser)) {
+    throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
+  }
+  if (!targetWs.ownerUser && activeOwners.size === 0 && session.ownerUser !== OWNER_USER) {
+    throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
+  }
+}
+
+/** Whether a tracked object (terminal or agent) was created within session's
+ * own user pool (relaxed from same-workspace to same-user pool). */
+function objectInSameUserPool(ctx: ServiceContext, session: CollabSession, obj: TrackedObject | undefined): boolean {
+  if (!obj) return false;
+  if (obj.createdBySession) {
+    const creator = ctx.store.getSession(obj.createdBySession);
+    if (creator) return creator.ownerUser === session.ownerUser;
+  }
+  if (obj.objectKind === 'agent') {
+    const target = ctx.store.getSession(obj.objectId);
+    if (target) return target.ownerUser === session.ownerUser;
+  }
+  if (obj.workspaceKey === session.workspaceKey) return true;
+  const ws = ctx.getWorkspace(obj.nodeId, obj.workspaceId);
+  if (ws.ownerUser) return ws.ownerUser === session.ownerUser;
+  const owners = ctx.store.sessionOwnersInWorkspace(obj.nodeId, obj.workspaceId);
+  if (owners.size > 0) return owners.has(session.ownerUser);
+  return session.ownerUser === OWNER_USER;
+}
+
+export async function enforcePolicy(ctx: ServiceContext, input: EnforcePolicyInput): Promise<void> {
+  ctx.store.verifyWorkspace({ nodeId: input.targetNodeId, workspaceId: input.targetWorkspaceId });
+  const callerMcpEnabled = ctx.isWorkspaceMcpEnabled(input.session.nodeId, input.session.workspaceId);
+  if (!callerMcpEnabled) {
+    throw new Fail('collab_mcp_disabled', 403, 'collaboration MCP is disabled for this workspace');
+  }
+
+  // 1. Per-user flat trust pool isolation (checked BEFORE target mcpEnabled
+  //    so cross-user probes never leak whether another user's workspace exists).
+  assertSameUserPool(ctx, input.session, input.targetNodeId, input.targetWorkspaceId, input.targetSession);
+
+  // 2. Target workspace must also have Collaboration MCP enabled.
+  const sameWorkspace = input.targetNodeId === input.session.nodeId && input.targetWorkspaceId === input.session.workspaceId;
+  if (!sameWorkspace && !ctx.isWorkspaceMcpEnabled(input.targetNodeId, input.targetWorkspaceId)) {
+    throw new Fail('workspace_disabled', 403, 'collaboration MCP is disabled for target workspace');
+  }
+
+  // 3. Per-user machine authorization via Caller.machineLevel for the tool's
+  //    operation category and required level.
+  if (!ctx.authorizeNode(input.session, input.targetNodeId, input.operation, input.plugin, input.requiredLevel)) {
+    throw new Fail(
+      'forbidden',
+      403,
+      `user '${input.session.ownerUser}' lacks '${input.requiredLevel}' permission for '${input.operation}' on node ${input.targetNodeId}`,
+    );
+  }
+
+  // 4. Sensitive-action confirmation gate (protected/user terminals,
+  //    user-started agents, UI focus changes, browser automation).
   const decision = evaluateActionPolicy({
     session: input.session,
-    workspaceMcpEnabled: mcpEnabled,
-    targetWorkspaceKey: targetWsKey,
+    workspaceMcpEnabled: callerMcpEnabled,
     action: input.action,
-    capability: input.capability,
     targetObject: input.targetObject,
+    targetInSameUserPool: objectInSameUserPool(ctx, input.session, input.targetObject),
     changesFocus: input.changesFocus,
     closingTerminal: input.closingTerminal,
     endingAgent: input.endingAgent,
     browserAutomation: input.browserAutomation,
-    escalation: input.escalation,
   });
 
   if (decision.decision === 'allow') {
@@ -65,7 +137,7 @@ export async function enforcePolicy(ctx: ServiceContext, input: EnforcePolicyInp
     throw new Fail(decision.code, 403, decision.message);
   }
 
-  // Approval required!
+  // Sensitive action confirmation required!
   if (input.approvalId) {
     // Strictly verify binding to (agentSessionId, objectId, action, workspaceKey) and single-use!
     ctx.approvals.verifyAndConsume(input.approvalId, {

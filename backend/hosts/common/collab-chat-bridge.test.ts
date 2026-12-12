@@ -90,4 +90,23 @@ describe("the collab feature's chat bridge", () => {
     expect(done).toBe(true);
     expect(taken).toBe(1);
   });
+
+  test('handoffAgent closes the source chat on fromNodeId and ignores already-closed/missing chats', async () => {
+    const { r, bridge } = await setup();
+    await bridge.handoffAgent!({
+      nodeId: 'gpu',
+      fromNodeId: 'gpu',
+      fromSessionId: ID,
+      toSessionId: chat.newChatID(),
+      summary: 'takeover',
+    });
+    expect(r.host.requests.at(-1)).toMatchObject({ op: chat.Op.Close, chat: ID });
+    // Calling again on an unknown chat id does not fail.
+    await bridge.handoffAgent!({
+      nodeId: 'gpu',
+      fromSessionId: chat.newChatID(),
+      toSessionId: chat.newChatID(),
+      summary: 'takeover missing',
+    });
+  });
 });

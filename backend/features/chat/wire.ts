@@ -59,6 +59,8 @@ export const HubCode = {
   PluginDisabled: 'plugin_disabled',
   /** The machine or its chat host did not answer in time. */
   Timeout: 'timeout',
+  /** The chat was explicitly handed over to a successor agent and is read-only. */
+  HandedOver: 'handed_over',
 } as const;
 
 /** The longest message a page sends, in bytes: a command with a prompt of

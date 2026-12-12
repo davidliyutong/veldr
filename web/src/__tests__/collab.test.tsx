@@ -227,7 +227,6 @@ describe('collab web plugin', () => {
           workspaceKey: 'hub_1/local/ws1',
           mcpEnabled: false,
           managedConfigEnabled: false,
-          crossWorkspaceMode: 'always_ask',
           explicit: true,
           updatedAt: Date.now(),
         },
@@ -259,7 +258,6 @@ describe('collab web plugin', () => {
                 workspaceKey: 'hub_1/local/ws1',
                 mcpEnabled: false,
                 managedConfigEnabled: false,
-                crossWorkspaceMode: 'always_ask',
                 explicit: true,
                 updatedAt: 1,
               },
@@ -275,8 +273,6 @@ describe('collab web plugin', () => {
                 cwd: '/repo',
                 status: 'idle',
                 wakeEnabled: true,
-                permissions: { tier: 'standard', crossWorkspace: 'always_ask' },
-                effectivePermissions: { tier: 'standard', crossWorkspace: 'always_ask' },
                 createdAt: 1,
                 updatedAt: 1,
               },
@@ -303,7 +299,6 @@ describe('collab web plugin', () => {
               workspaceKey: 'hub_1/local/ws1',
               mcpEnabled: true,
               managedConfigEnabled: false,
-              crossWorkspaceMode: 'always_ask',
               explicit: true,
               updatedAt: 2,
             },
@@ -489,7 +484,6 @@ describe('collab web plugin', () => {
               workspaceKey: `hub_1/${nodeId}/${workspaceId}`,
               mcpEnabled: !!body.mcpEnabled,
               managedConfigEnabled: !!body.managedConfigEnabled,
-              crossWorkspaceMode: body.crossWorkspaceMode ?? 'always_ask',
               explicit: true,
               updatedAt: 1,
             },
@@ -674,6 +668,12 @@ describe('collab web plugin', () => {
 
   it('says what an agent asks to do and why in the user’s words, and the time left', async () => {
     expect(reasonText('close_user_terminal')).toBe(t('collab.approval.reason.close_user_terminal'));
+    expect(reasonText('end_user_agent')).toBe(t('collab.approval.reason.end_user_agent'));
+    expect(reasonText('protected_terminal')).toBe(t('collab.approval.reason.protected_terminal'));
+    expect(reasonText('ui_focus_change')).toBe(t('collab.approval.reason.ui_focus_change'));
+    expect(reasonText('browser_automation')).toBe(t('collab.approval.reason.browser_automation'));
+    expect(reasonText('cross_workspace')).toBe(t('collab.approval.reason.other', { reason: 'cross_workspace' }));
+    expect(reasonText('privilege_escalation')).toBe(t('collab.approval.reason.other', { reason: 'privilege_escalation' }));
     expect(reasonText('newer_reason')).toBe(t('collab.approval.reason.other', { reason: 'newer_reason' }));
     expect(actionText('close_terminal')).toBe(t('collab.approval.action.close_terminal'));
     expect(actionText('browser_act:click')).toBe(t('collab.approval.action.browser_act', { action: t('collab.approval.browser.click') }));
@@ -727,8 +727,6 @@ describe('collab web plugin', () => {
       cwd: '/repo',
       status: 'idle',
       wakeEnabled: false,
-      permissions: { tier: 'standard', crossWorkspace: 'always_ask' },
-      effectivePermissions: { tier: 'standard', crossWorkspace: 'always_ask' },
       createdAt: 1,
       updatedAt: 1,
     };

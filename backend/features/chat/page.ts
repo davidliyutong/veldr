@@ -64,6 +64,8 @@ export interface PageDeps {
   caller: Caller;
   /** Writes an audit record of the page's user. */
   audit: (event: string, fields: AuditFields) => void;
+  /** Whether chatId on machine m was handed over to a successor and is read-only. */
+  isReadOnly?: (m: string, chatId: string) => boolean;
   now: () => number;
   timing: Timing;
   limits: Limits;
@@ -325,6 +327,18 @@ export class ChatPage {
     let rec = auditOf(m.m, m.chat, cmd);
     if (!atLeast(this.level(m.m), 'operate')) {
       const e = { code: HubCode.Forbidden, message: 'not allowed' };
+      rec ??= { event: `chat.${cmd.op}`, fields: { plugin: 'chat', machine: m.m, chat: m.chat } };
+      this.audit(rec, e);
+      return this.ack(m.id, e);
+    }
+    if (
+      this.d.isReadOnly?.(m.m, m.chat) &&
+      cmd.op !== chat.CommandOp.Cancel &&
+      cmd.op !== chat.CommandOp.CancelQueued &&
+      cmd.op !== chat.CommandOp.StopTask &&
+      cmd.op !== chat.CommandOp.Rename
+    ) {
+      const e = { code: HubCode.HandedOver, message: 'this chat was handed over to another agent and is read-only' };
       rec ??= { event: `chat.${cmd.op}`, fields: { plugin: 'chat', machine: m.m, chat: m.chat } };
       this.audit(rec, e);
       return this.ack(m.id, e);

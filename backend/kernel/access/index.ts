@@ -248,6 +248,25 @@ export class Access {
     return this.grants.some((g) => g.subject === ANY || (who.user !== undefined && g.subject === who.user));
   }
 
+  /** Whether who (from client) holds at least one grant at minLevel or above
+   * that can apply to plugin on some machine (i.e. not restricted to a
+   * different plugin:<other> tag). Used for multi-machine global plugin routes
+   * whose handlers enforce Caller.machineLevel per machine. */
+  hasPluginMachineGrant(who: Who, client: Client, plugin: string, minLevel: Level): boolean {
+    if (client === 'desktop') return true;
+    if (this.isUserDisabled(who)) return false;
+    const user = who.user ? this.users.get(who.user) : undefined;
+    if (user?.defaultLevel && atLeast(user.defaultLevel, minLevel)) return true;
+    const pluginTag = `plugin:${plugin}`;
+    return this.grants.some((g) => {
+      if (g.subject !== ANY && (who.user === undefined || g.subject !== who.user)) return false;
+      if (!atLeast(g.level, minLevel)) return false;
+      if (g.tag === ANY) return true;
+      const atoms = g.tag.split(',');
+      return atoms.every((a) => !a.startsWith('plugin:') || a === 'plugin:*' || a === pluginTag);
+    });
+  }
+
   /** The level of who, from client, on a resource that carries tags;
    * undefined when the user is disabled or no grant applies. */
   levelOf(who: Who, client: Client, tags: readonly string[] = []): Level | undefined {

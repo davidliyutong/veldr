@@ -61,8 +61,8 @@ const TRANSIENT: ReadonlySet<string> = new Set(['busy', 'probe_busy']);
  * how urgent it is and whether the sender waits, so that the agent can
  * reply (reply, with m's id). */
 export function messagePrompt(
-  m: Pick<CollabMessage, 'id' | 'fromSessionId' | 'chainId' | 'subject' | 'body'> &
-    Partial<Pick<CollabMessage, 'priority' | 'awaitsReply' | 'replyTo'>>,
+  m: Pick<CollabMessage, 'id' | 'fromSessionId' | 'toSessionId' | 'chainId' | 'subject' | 'body'> &
+    Partial<Pick<CollabMessage, 'priority' | 'awaitsReply' | 'replyTo' | 'redirectedFrom'>>,
   fromName?: string,
 ): string {
   const tags = [
@@ -71,7 +71,8 @@ export function messagePrompt(
     m.awaitsReply ? 'the sender waits for your reply' : '',
   ].filter(Boolean);
   const from = `${m.fromSessionId}${fromName ? ` "${fromName}"` : ''}`;
-  return `[collab message ${m.id} from ${from} (chain ${m.chainId})${tags.map((t) => ` · ${t}`).join('')}]${m.subject ? ` ${m.subject}:` : ''}\n${m.body}`;
+  const routed = m.redirectedFrom ? ` (addressed to ${m.redirectedFrom}, routed to your takeover session ${m.toSessionId})` : '';
+  return `[collab message ${m.id} from ${from} (chain ${m.chainId})${routed}${tags.map((t) => ` · ${t}`).join('')}]${m.subject ? ` ${m.subject}:` : ''}\n${m.body}`;
 }
 
 /** The code and text of a failure of the chat feature (a ChatProtoError's
@@ -165,6 +166,13 @@ export class DeliveryQueue {
       !this.o.isWorkspaceMcpEnabled(receiver.nodeId, receiver.workspaceId)
     )
       return 'workspace_disabled';
+    return this.submitSystem(receiver);
+  }
+
+  /** Puts a queued hub/system or redirected message on its way to receiver
+   * (does not require the original sender's session to still be open). */
+  submitSystem(receiver: CollabSession): DeliveryStatus {
+    if (!this.o.isWorkspaceMcpEnabled(receiver.nodeId, receiver.workspaceId)) return 'workspace_disabled';
     if (!receiver.wakeEnabled) return 'wake_off';
     const state = this.o.chatState(receiver);
     if (state === undefined || !this.o.chats) return 'no_chat';
@@ -174,6 +182,11 @@ export class DeliveryQueue {
     this.blocked.delete(receiver.sessionId);
     this.pump(receiver.sessionId);
     return 'queued';
+  }
+
+  /** Whether receiver currently supports mid-turn steering (`priority` delivery). */
+  canSteer(receiver: CollabSession): boolean {
+    return receiver.canSteer && !this.noSteer.has(receiver.sessionId);
   }
 
   /** Whether the user stopped receiver (its chat closed, and no agent
@@ -236,7 +249,7 @@ export class DeliveryQueue {
     const turn = this.turns.get(sessionId);
     const idle = !turn && (IDLE.has(state) || (state === 'closed' && !this.stoppedByUser(receiver, state)));
     const busy = !!turn || BUSY.has(state);
-    const plan = idle ? { ms: pending, via: 'turn' as const } : busy ? this.whileBusy(sessionId, pending) : undefined;
+    const plan = idle ? { ms: pending, via: 'turn' as const } : busy ? this.whileBusy(receiver, pending) : undefined;
     if (!plan || this.limited(receiver, plan.ms)) return;
     this.dispatch(receiver, batch(plan.ms), plan.via);
   }
@@ -245,11 +258,11 @@ export class DeliveryQueue {
    * message (it cancels the turn), else the priority messages (into the
    * turn, or right after it); normal messages wait for the agent to be
    * idle. */
-  private whileBusy(sessionId: string, pending: CollabMessage[]): { ms: CollabMessage[]; via: Delivery['via'] } | undefined {
+  private whileBusy(receiver: CollabSession, pending: CollabMessage[]): { ms: CollabMessage[]; via: Delivery['via'] } | undefined {
     if (pending.some((m) => m.priority === 'urgent')) return { ms: pending, via: 'interrupt' };
     const priority = pending.filter((m) => m.priority === 'priority');
     if (priority.length === 0) return undefined;
-    return { ms: priority, via: this.noSteer.has(sessionId) ? 'queue' : 'steer' };
+    return { ms: priority, via: this.canSteer(receiver) ? 'steer' : 'queue' };
   }
 
   /** Whether the hourly bound holds receiver's messages now; if so, they go

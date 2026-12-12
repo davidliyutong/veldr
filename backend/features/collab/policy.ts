@@ -1,99 +1,22 @@
-// Workspace scoping, permission lattice & chain intersection, strict
-// (agentSession, objectId, action) approval binding, and ask_user prompts.
-// Implements PLAN.md §9.2.
+// Sensitive-action confirmation gate (narrowed to user-owned terminals,
+// user-started agents, protected terminals, UI focus changes, and browser
+// automation), secret/approval non-transfer checks, and ask_user prompts.
+// Inter-agent messaging, discovery, and child-agent management run freely
+// within each user's flat trust pool (docs/features/47-agent-collab.md).
 import { randomBytes } from 'node:crypto';
 import { Fail } from '#kernel/fail.ts';
 import {
   MAX_PENDING_APPROVALS,
   MAX_PENDING_QUESTIONS,
-  type AgentPermissions,
   type ApprovalReason,
   type ApprovalRecord,
   type CollabSession,
-  type CrossWorkspaceMode,
   type ObjectKind,
-  type PermissionTier,
   type TrackedObject,
   type UserQuestionRecord,
   type WorkspaceRef,
   workspaceKey,
 } from './types.ts';
-
-const TIER_RANK: Record<PermissionTier, number> = {
-  restricted: 0,
-  standard: 1,
-  full_access: 2,
-};
-
-function minTier(a: PermissionTier, b: PermissionTier): PermissionTier {
-  return TIER_RANK[a] <= TIER_RANK[b] ? a : b;
-}
-
-/** Builds default permissions for a managed agent session in its home workspace. */
-export function defaultPermissions(
-  homeWorkspaceKey: string,
-  tier: PermissionTier = 'standard',
-  crossWorkspace: CrossWorkspaceMode = 'always_ask',
-): AgentPermissions {
-  if (tier === 'restricted') {
-    return {
-      tier: 'restricted',
-      crossWorkspace: 'always_ask',
-      read: true,
-      input: false,
-      manageTerminals: false,
-      manageAgents: false,
-      uiActions: false,
-      allowedWorkspaces: [homeWorkspaceKey],
-    };
-  }
-  const effectiveCross: CrossWorkspaceMode = tier === 'full_access' ? crossWorkspace : crossWorkspace;
-  return {
-    tier,
-    crossWorkspace: effectiveCross,
-    read: true,
-    input: true,
-    manageTerminals: true,
-    manageAgents: true,
-    uiActions: true,
-    allowedWorkspaces: [homeWorkspaceKey],
-  };
-}
-
-/** Effective permission along a collaboration chain is at most the intersection
- * of sender and receiver permissions (§9.2). */
-export function intersectPermissions(sender: AgentPermissions, receiver: AgentPermissions): AgentPermissions {
-  const receiverSet = new Set(receiver.allowedWorkspaces);
-  const allowedWorkspaces = sender.allowedWorkspaces.filter((w) => receiverSet.has(w));
-  return {
-    tier: minTier(sender.tier, receiver.tier),
-    crossWorkspace: sender.crossWorkspace === 'full_access' && receiver.crossWorkspace === 'full_access' ? 'full_access' : 'always_ask',
-    read: sender.read && receiver.read,
-    input: sender.input && receiver.input,
-    manageTerminals: sender.manageTerminals && receiver.manageTerminals,
-    manageAgents: sender.manageAgents && receiver.manageAgents,
-    uiActions: sender.uiActions && receiver.uiActions,
-    allowedWorkspaces,
-  };
-}
-
-/** True whenever receiver holds strictly higher privilege than sender on any
- * axis (tier, cross-workspace access, capabilities, or allowed workspaces).
- * Low-perm -> high-perm messages MUST go to mailbox only without waking. */
-export function isPrivilegeEscalation(sender: AgentPermissions, receiver: AgentPermissions): boolean {
-  if (TIER_RANK[receiver.tier] > TIER_RANK[sender.tier]) return true;
-  if (receiver.crossWorkspace === 'full_access' && sender.crossWorkspace !== 'full_access') return true;
-  if (receiver.read && !sender.read) return true;
-  if (receiver.input && !sender.input) return true;
-  if (receiver.manageTerminals && !sender.manageTerminals) return true;
-  if (receiver.manageAgents && !sender.manageAgents) return true;
-  if (receiver.uiActions && !sender.uiActions) return true;
-  const senderWs = new Set(sender.allowedWorkspaces);
-  for (const ws of receiver.allowedWorkspaces) {
-    if (!senderWs.has(ws)) return true;
-  }
-  return false;
-}
 
 /** Keys forbidden from transferring through messages or handoffs (§9.2). */
 const FORBIDDEN_TRANSFER_KEY_RE =
@@ -137,30 +60,24 @@ export function assertNoTransferableSecretsOrApprovals(input: { text?: string; m
   }
 }
 
-export type ActionCapability = 'read' | 'input' | 'manageTerminals' | 'manageAgents' | 'uiActions';
+export const assertNoSecrets = assertNoTransferableSecretsOrApprovals;
 
 export interface PolicyCheckInput {
   session: CollabSession;
   workspaceMcpEnabled: boolean;
-  targetWorkspaceKey: string;
   action: string;
-  capability: ActionCapability;
   targetObject?: TrackedObject;
+  /** True when the target object belongs to the caller's same-user trust pool. */
+  targetInSameUserPool?: boolean;
   /** True when the operation mutates UI focus (always requires confirmation). */
   changesFocus?: boolean;
   /** True when closing a terminal whose ownership is not proven agent-owned. */
   closingTerminal?: boolean;
   /** True when stopping or deleting an agent (stop_agent, delete_agent):
-   * without confirmation only one another agent started in the caller's
-   * workspace. */
+   * without confirmation only one another agent started in the caller's user pool. */
   endingAgent?: boolean;
   /** True for P9 CDP browser automation actions (ALWAYS requires per-action user approval). */
   browserAutomation?: boolean;
-  /** True for a message the receiver did not ask for (no reply to it, not
-   * to the agent that started the sender) to an agent with more
-   * permissions than the sender (isPrivilegeEscalation): it goes into that
-   * agent's work only once the user allowed it. */
-  escalation?: boolean;
 }
 
 export type PolicyDecision =
@@ -168,17 +85,16 @@ export type PolicyDecision =
   | { decision: 'deny'; code: string; message: string }
   | { decision: 'approve'; reason: ApprovalReason; message: string };
 
-/** Evaluates §9.2 permission rules for a single MCP action. */
+/** Evaluates sensitive-action confirmation rules for a single MCP action.
+ * Inter-agent messaging, discovery, and child-agent management run freely
+ * within each user's flat trust pool; only user-owned/protected terminals,
+ * user-started agents, UI focus changes, and browser automation ask first. */
 export function evaluateActionPolicy(input: PolicyCheckInput): PolicyDecision {
   if (!input.workspaceMcpEnabled) {
     return { decision: 'deny', code: 'collab_mcp_disabled', message: 'collaboration MCP is disabled for this workspace' };
   }
-  const perms = input.session.effectivePermissions;
-  if (!perms[input.capability]) {
-    return { decision: 'deny', code: 'permission_denied', message: `session lacks '${input.capability}' permission` };
-  }
 
-  // Sensitive actions ALWAYS require user confirmation, even in the same workspace.
+  // Sensitive actions ALWAYS require user confirmation.
   if (input.targetObject?.protected) {
     return {
       decision: 'approve',
@@ -187,9 +103,9 @@ export function evaluateActionPolicy(input: PolicyCheckInput): PolicyDecision {
     };
   }
   if (input.closingTerminal) {
-    const isSameWorkspaceAgentOwned =
-      input.targetObject?.owner === 'agent' && input.targetObject.workspaceKey === input.session.workspaceKey;
-    if (!isSameWorkspaceAgentOwned) {
+    const inPool = input.targetInSameUserPool ?? input.targetObject?.workspaceKey === input.session.workspaceKey;
+    const isPoolAgentOwned = input.targetObject?.owner === 'agent' && inPool;
+    if (!isPoolAgentOwned) {
       return {
         decision: 'approve',
         reason: 'close_user_terminal',
@@ -199,17 +115,14 @@ export function evaluateActionPolicy(input: PolicyCheckInput): PolicyDecision {
   }
   if (input.endingAgent) {
     const t = input.targetObject;
+    const inPool = input.targetInSameUserPool ?? t?.workspaceKey === input.session.workspaceKey;
     const startedByAgent =
-      t?.objectKind === 'agent' &&
-      t.owner === 'agent' &&
-      !!t.createdBySession &&
-      t.createdBySession !== t.objectId &&
-      t.workspaceKey === input.session.workspaceKey;
+      t?.objectKind === 'agent' && t.owner === 'agent' && !!t.createdBySession && t.createdBySession !== t.objectId && inPool;
     if (!startedByAgent) {
       return {
         decision: 'approve',
         reason: 'end_user_agent',
-        message: `${input.action === 'delete_agent' ? 'deleting' : 'stopping'} an agent no agent started in this workspace requires user confirmation`,
+        message: `${input.action === 'delete_agent' ? 'deleting' : 'stopping'} a user-started agent requires user confirmation`,
       };
     }
   }
@@ -227,26 +140,6 @@ export function evaluateActionPolicy(input: PolicyCheckInput): PolicyDecision {
       message: `browser automation action '${input.action}' requires explicit user approval`,
     };
   }
-  if (input.escalation) {
-    return {
-      decision: 'approve',
-      reason: 'privilege_escalation',
-      message: 'a message to an agent with more permissions than its sender requires user approval',
-    };
-  }
-
-  // Cross-workspace operations: Always Ask unless Full Access was explicitly enabled.
-  const sameWorkspace = input.targetWorkspaceKey === input.session.workspaceKey;
-  if (!sameWorkspace) {
-    const allowedExplicitly = perms.allowedWorkspaces.includes(input.targetWorkspaceKey);
-    if (!allowedExplicitly && perms.crossWorkspace !== 'full_access') {
-      return {
-        decision: 'approve',
-        reason: 'cross_workspace',
-        message: 'cross-workspace operation requires user approval',
-      };
-    }
-  }
 
   return { decision: 'allow' };
 }
@@ -258,16 +151,17 @@ interface PendingApprovalEntry {
   cleanupSignal?: () => void;
 }
 
-export interface ApprovalManagerOptions {
+export interface SensitiveActionGateOptions {
   now?: () => number;
   onCreated?: (rec: ApprovalRecord) => void;
   onResolved?: (rec: ApprovalRecord) => void;
   onCancelledWorkspace?: (workspaceKey: string, ids: string[]) => void;
 }
 
-/** Manages in-flight user approval prompts and strict single-use binding to
- * (agentSessionId, objectId, action). */
-export class ApprovalManager {
+/** Manages in-flight user confirmations for sensitive actions (browser
+ * automation, user/protected terminals, user-started agents, UI focus changes)
+ * with strict single-use binding to (agentSessionId, objectId, action). */
+export class SensitiveActionGate {
   private readonly now: () => number;
   private readonly onCreated?: (rec: ApprovalRecord) => void;
   private readonly onResolved?: (rec: ApprovalRecord) => void;
@@ -275,7 +169,7 @@ export class ApprovalManager {
   private readonly pending = new Map<string, PendingApprovalEntry>();
   private readonly records = new Map<string, ApprovalRecord>();
 
-  constructor(opts: ApprovalManagerOptions = {}) {
+  constructor(opts: SensitiveActionGateOptions = {}) {
     this.now = opts.now ?? Date.now;
     this.onCreated = opts.onCreated;
     this.onResolved = opts.onResolved;
@@ -570,6 +464,11 @@ export class QuestionManager {
       out.push({ ...r, ...(r.options ? { options: [...r.options] } : {}) });
     }
     return out.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  get(id: string): UserQuestionRecord | undefined {
+    const r = this.records.get(id);
+    return r ? { ...r, ...(r.options ? { options: [...r.options] } : {}) } : undefined;
   }
 
   ask(input: {

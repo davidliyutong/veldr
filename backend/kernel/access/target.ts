@@ -15,6 +15,10 @@ export interface RequestTarget {
    * grant on some resource: a GET/HEAD that loads the UI shell, capabilities
    * or ws, and a phone's own push target and presence. */
   isBootstrapRead: boolean;
+  /** When set, a global plugin route whose handler filters and guards each
+   * item by Caller.machineLevel(nodeId, ...); machine-scoped callers with an
+   * operate grant compatible with this plugin may enter at operate level. */
+  perMachinePlugin?: string;
 }
 
 const PLUGIN_OPS: Record<string, Operation> = {
@@ -140,9 +144,24 @@ export function requestTarget(method: string, path: string, access: Access): Req
   }
 
   // Global plugin route: /api/p/:plugin(/...)
+  const cw = /^\/api\/p\/collab\/workspaces\/([^/]+)\/[^/]+(?:\/stop)?$/.exec(path);
+  if (cw) {
+    return {
+      tags: dedupe([access.tagsFor('machine', cw[1]!), access.tagsFor('plugin', 'collab')]),
+      operation: 'collab',
+      isBootstrapRead: false,
+    };
+  }
   const p = /^\/api\/p\/([^/]+)(?:\/([^/]+))?(?:\/|$)/.exec(path);
   if (p) {
     const [, plugin, sub] = p;
+    const collabHubWide =
+      plugin === 'collab' &&
+      (path === '/api/p/collab/config/save' ||
+        path === '/api/p/collab/config/file' ||
+        path === '/api/p/collab/config/folders' ||
+        path === '/api/p/collab/config/publish' ||
+        path.startsWith('/api/p/collab/config/releases/'));
     return {
       tags: access.tagsFor('plugin', plugin),
       operation: pluginOperation(plugin, sub),
@@ -151,6 +170,7 @@ export function requestTarget(method: string, path: string, access: Access): Req
       // the chats' states are the snapshot of what /ws tells of them, each
       // machine's for a caller that may view that machine's chats.
       isBootstrapRead: isRead && (path === '/api/p/chat/ws' || path === '/api/p/chat/states'),
+      ...(plugin === 'collab' && !collabHubWide ? { perMachinePlugin: 'collab' } : {}),
     };
   }
 

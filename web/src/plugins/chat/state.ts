@@ -14,10 +14,12 @@
 // the page's event channel came back (a hub that may have started again)
 // replaces what the page has: a machine that is not in it, and of which
 // no message came meanwhile, has no states the page knows.
+import { useCallback, useSyncExternalStore } from 'react';
 import { create } from 'zustand';
 import type { ChatLink, ChatLivePatch } from '../../conversation/chatProtocol';
 import { chatKinds, type AgentKind } from '../../conversation/kinds';
 import type { MachineState } from '../../lib/machine';
+import { CollabLinkService, serviceRegistry } from '../platform';
 import { isPluginOn } from '../registry';
 import { settingValue, useSettings } from '../../settings';
 import { useStore } from '../../state/store';
@@ -58,12 +60,14 @@ export interface ChatsState {
   agents: Record<string, { list: AgentStatus[]; at: number }>;
   /** What the attached chats state, by liveKey. */
   live: Record<string, LiveChat>;
+  /** Chats explicitly handed over via Switch & Handover (liveKey -> target chat id). */
+  handedOver: Record<string, string>;
   /** Each machine's chat host as its states last said: its version and
    * whether it is another build than the hub's (outdated). */
   hosts?: Record<string, { version: string; outdated: boolean }>;
 }
 
-const empty = (): ChatsState => ({ states: {}, full: {}, deleted: {}, agents: {}, live: {}, hosts: {} });
+const empty = (): ChatsState => ({ states: {}, full: {}, deleted: {}, agents: {}, live: {}, handedOver: {}, hosts: {} });
 
 /** Whether a chat of machine m starts, works or waits: its host refuses
  * to end then. */
@@ -98,6 +102,36 @@ export function chatCwd(m: string, chat: string): string | undefined {
  * has none. */
 export function chatTitle(m: string, chat: string, s: ChatsState = useChats.getState()): string {
   return s.live[liveKey(m, chat)]?.info?.title || s.states[m]?.[chat]?.title || '';
+}
+
+/** Records that `chat` on `m` was handed over to `toChat` (making the source read-only). */
+export function markHandedOver(m: string, chat: string, toChat: string) {
+  const k = liveKey(m, chat);
+  useChats.setState((s) => (s.handedOver[k] === toChat ? s : { handedOver: { ...s.handedOver, [k]: toChat } }));
+}
+
+/** Takeover chat id if `chat` on `m` was handed over (local state or collab supersession). */
+export function chatHandedOverTo(s: ChatsState, m: string, chat: string): string | undefined {
+  return s.handedOver[liveKey(m, chat)] ?? serviceRegistry.peek(CollabLinkService)?.getChatSupersededBy?.(m, chat);
+}
+
+/** Reactive hook returning the takeover chat id if `chat` on `m` was handed over. */
+export function useChatHandedOverTo(m: string, chat: string | undefined): string | undefined {
+  const local = useChats((s) => (chat ? s.handedOver[liveKey(m, chat)] : undefined));
+  const collab = useSyncExternalStore(
+    useCallback((onChange: () => void) => serviceRegistry.subscribe(CollabLinkService, () => onChange()), []),
+    () => serviceRegistry.peek(CollabLinkService),
+    () => undefined,
+  );
+  const remote = useSyncExternalStore(
+    useCallback(
+      (onChange: () => void) => (collab?.subscribeChatSuperseded ? collab.subscribeChatSuperseded(onChange) : () => {}),
+      [collab],
+    ),
+    () => (chat && collab?.getChatSupersededBy ? collab.getChatSupersededBy(m, chat) : undefined),
+    () => undefined,
+  );
+  return local ?? remote;
 }
 
 /** Whether a chat is no more: the host said so, a full list came without

@@ -132,7 +132,6 @@ function ReachPopover({
   const reaches = link.status === 'injected' || link.status === 'pending';
   const agents = workspace ? reachableAgents(sessions, m, workspace, session?.sessionId) : [];
   const terminals = workspace ? workspaceTerminals(layout, workspace) : [];
-  const cross = session?.effectivePermissions.crossWorkspace;
   const title = t('collab.mcp.title');
 
   return createPortal(
@@ -218,7 +217,6 @@ function ReachPopover({
               ))}
             </ul>
           )}
-          {cross && <p className="collab-reach-hint">{t(`collab.mcp.cross.${cross}`)}</p>}
         </>
       )}
       <div className="collab-reach-foot">

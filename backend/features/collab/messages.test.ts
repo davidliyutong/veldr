@@ -12,7 +12,6 @@ import { SLUG } from '#shared/lib/brand.ts';
 import { ChatProtoError } from '#shared/proto/chatproto/index.ts';
 import { DeliveryQueue, messagePrompt, type DeliveryEvent } from './delivery.ts';
 import { collabFeature } from './hub.ts';
-import { defaultPermissions } from './policy.ts';
 import { CollabStore } from './store.ts';
 import {
   DESKTOP_PRINCIPAL,
@@ -47,7 +46,6 @@ describe('messages in SQLite', () => {
     const store = new CollabStore({ dbPath, hubId: 'hub_mb', now: () => now });
     try {
       const wsKey = 'hub_mb/node_1/ws_1';
-      const perms = defaultPermissions(wsKey);
       const msg = (to: string, body: string, deliveryId?: string) =>
         store.sendMessage({
           ...(deliveryId ? { deliveryId } : {}),
@@ -57,7 +55,6 @@ describe('messages in SQLite', () => {
           toSessionId: to,
           toWorkspaceKey: wsKey,
           body,
-          effectivePermissions: perms,
         });
 
       expect(msg('s2', 'a'.repeat(MAX_MESSAGE_BYTES)).message.bodyBytes).toBe(MAX_MESSAGE_BYTES);
@@ -97,7 +94,6 @@ describe('messages in SQLite', () => {
     const store = new CollabStore({ hubId: 'hub_q', now: () => now });
     try {
       const wsKey = 'hub_q/n/w';
-      const perms = defaultPermissions(wsKey);
       const send = (from: string, to: string, body: string, priority: MessagePriority = 'normal', replyTo?: string) => {
         now += 1;
         return store.sendMessage({
@@ -108,7 +104,6 @@ describe('messages in SQLite', () => {
           toWorkspaceKey: wsKey,
           body,
           priority,
-          effectivePermissions: perms,
           ...(replyTo ? { replyTo } : {}),
         }).message;
       };
@@ -198,7 +193,6 @@ function deliveryRig(o: { wake?: boolean } = {}) {
       toWorkspaceKey: to.workspaceKey,
       body,
       priority,
-      effectivePermissions: lead.effectivePermissions,
     }).message;
     return { m, status: q.submit(store.getSession(to.sessionId)!, lead) };
   };

@@ -41,6 +41,12 @@ export class Openings {
     return [...this.items.values()];
   }
 
+  get(id: string): CollabOpening | undefined {
+    this.prune();
+    const o = this.items.get(id);
+    return o ? { ...o } : undefined;
+  }
+
   /** A page put opening id in its machine's layout: the others drop it. */
   done(id: string): boolean {
     const o = this.items.get(id);

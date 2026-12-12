@@ -5,19 +5,9 @@
 import { create } from 'zustand';
 import { answer, ApiError, failureCode, jsonInit, makeErrorText, request, type AnswerBody } from '../../lib/api';
 import { onReconnect } from '../../lib/reconnect';
-import {
-  COLLAB_API,
-  COLLAB_ERRORS,
-  CONFIRMATION_REQUIRED,
-  PENDING,
-  type CrossWorkspaceMode,
-  type Decision,
-  type PermissionTier,
-} from './constants';
+import { COLLAB_API, COLLAB_ERRORS, CONFIRMATION_REQUIRED, PENDING, type Decision } from './constants';
 
-export type { CrossWorkspaceMode, PermissionTier } from './constants';
-export type ApprovalReason =
-  'close_user_terminal' | 'end_user_agent' | 'protected_terminal' | 'ui_focus_change' | 'cross_workspace' | 'browser_automation';
+export type ApprovalReason = 'close_user_terminal' | 'end_user_agent' | 'protected_terminal' | 'ui_focus_change' | 'browser_automation';
 
 /** What an agent made that this page puts in a tab of its workspace (the
  * hub's CollabOpening, openings.ts). */
@@ -87,9 +77,9 @@ export interface CollabWorkspace {
   nodeId: string;
   workspaceId: string;
   workspaceKey: string;
+  ownerUser?: string;
   mcpEnabled: boolean;
   managedConfigEnabled: boolean;
-  crossWorkspaceMode: CrossWorkspaceMode;
   explicit: boolean;
   updatedAt: number;
 }
@@ -100,7 +90,9 @@ export interface CollabSession {
   nodeId: string;
   workspaceId: string;
   workspaceKey: string;
+  ownerUser?: string;
   agentKind: string;
+  canSteer?: boolean;
   cwd: string;
   status: string;
   /** Its chat's state as the machine last told it ('unknown' before), and
@@ -118,8 +110,9 @@ export interface CollabSession {
   chainId?: string | null;
   chainDepth?: number;
   wakeEnabled: boolean;
-  permissions: { tier: PermissionTier; crossWorkspace: CrossWorkspaceMode };
-  effectivePermissions: { tier: PermissionTier; crossWorkspace: CrossWorkspaceMode };
+  supersededBy?: string | null;
+  supersedes?: string | null;
+  supersededAt?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -300,6 +293,8 @@ interface CollabStoreState {
   error: string;
   workspaces: CollabWorkspace[];
   sessions: CollabSession[];
+  /** Superseded sessions (fromSessionId -> toSessionId) from handovers. */
+  superseded: Record<string, string>;
   approvals: Record<string, CollabApproval>;
   questions: Record<string, CollabQuestion>;
   notifications: CollabNotification[];
@@ -335,6 +330,7 @@ export const useCollab = create<CollabStoreState>(() => ({
   error: '',
   workspaces: [],
   sessions: [],
+  superseded: {},
   approvals: {},
   questions: {},
   notifications: [],
@@ -374,6 +370,7 @@ export async function loadCollab(): Promise<void> {
         openings?: CollabOpening[];
         activity?: CollabActivity[];
         takeovers?: CollabTakeover[];
+        superseded?: Record<string, string>;
       }>(''),
       req<{
         releases: CollabConfigRelease[];
@@ -393,6 +390,7 @@ export async function loadCollab(): Promise<void> {
       error: '',
       workspaces: snap.workspaces,
       sessions: snap.sessions,
+      superseded: snap.superseded ?? {},
       approvals,
       questions,
       configWorking: cfg.working ?? null,
@@ -416,7 +414,7 @@ export async function loadCollab(): Promise<void> {
 export async function setWorkspaceToggles(
   nodeId: string,
   workspaceId: string,
-  patch: { mcpEnabled?: boolean; managedConfigEnabled?: boolean; crossWorkspaceMode?: CrossWorkspaceMode },
+  patch: { mcpEnabled?: boolean; managedConfigEnabled?: boolean },
 ): Promise<CollabWorkspace> {
   const res = await req<{
     workspace: CollabWorkspace;
@@ -486,15 +484,6 @@ export async function setSessionWake(sessionId: string, enabled: boolean): Promi
  * the first resuming it (hubs of earlier releases answer not found). */
 export async function resumeAgent(sessionId: string): Promise<CollabSession> {
   const res = await req<{ session: CollabSession }>(`/sessions/${encodeURIComponent(sessionId)}/resume`, jsonInit('POST'));
-  upsertSession(res.session);
-  return res.session;
-}
-
-export async function setSessionPermissions(
-  sessionId: string,
-  patch: { tier?: PermissionTier; crossWorkspace?: CrossWorkspaceMode },
-): Promise<CollabSession> {
-  const res = await req<{ session: CollabSession }>(`/sessions/${encodeURIComponent(sessionId)}/permissions`, jsonInit('PUT', patch));
   upsertSession(res.session);
   return res.session;
 }
@@ -844,6 +833,17 @@ export function collabMessage(_m: string, raw: unknown): void {
     case 'session_updated': {
       const session = data.session as CollabSession | undefined;
       if (session) upsertSession(session);
+      break;
+    }
+    case 'session_superseded': {
+      const fromSessionId = typeof data.fromSessionId === 'string' ? data.fromSessionId : '';
+      const toSessionId = typeof data.toSessionId === 'string' ? data.toSessionId : '';
+      if (fromSessionId && toSessionId) {
+        useCollab.setState((s) => ({
+          superseded: { ...s.superseded, [fromSessionId]: toSessionId },
+          sessions: s.sessions.filter((x) => x.sessionId !== fromSessionId),
+        }));
+      }
       break;
     }
     case 'opening': {

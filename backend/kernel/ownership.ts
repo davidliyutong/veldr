@@ -402,7 +402,6 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('POST', '/api/p/collab/openings/:id/done', 'backend'),
   r('PUT', '/api/p/collab/sessions/:sessionId/wake', 'backend'),
   r('POST', '/api/p/collab/sessions/:sessionId/resume', 'backend'),
-  r('PUT', '/api/p/collab/sessions/:sessionId/permissions', 'backend'),
   r('GET', '/api/p/collab/approvals', 'backend'),
   r('POST', '/api/p/collab/approvals/:id', 'backend'),
   r('GET', '/api/p/collab/questions', 'backend'),

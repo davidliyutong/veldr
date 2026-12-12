@@ -6,20 +6,18 @@
 import { randomBytes } from 'node:crypto';
 import { Fail } from '#kernel/fail.ts';
 import { failureOf, messagePrompt } from '../delivery.ts';
-import { assertNoTransferableSecretsOrApprovals, defaultPermissions, intersectPermissions } from '../policy.ts';
+import { assertNoTransferableSecretsOrApprovals } from '../policy.ts';
 import {
   FIRST_WAVE_AGENT_KINDS,
   isFirstWaveAgentKind,
   isMessagePriority,
   MAX_MESSAGE_BYTES,
   nodePrincipal,
-  type AgentPermissions,
   type CollabSession,
   validCollabId,
-  workspaceKey,
 } from '../types.ts';
 import { agentView } from './agents.ts';
-import { needsEscalationApproval, send, tellMessage, waitForReply } from './messages.ts';
+import { send, tellMessage, waitForReply } from './messages.ts';
 import { validCleanPosixPath, type ServiceContext } from './types.ts';
 
 /** The most characters of an agent's nickname. */
@@ -61,8 +59,7 @@ export async function toolStartAgent(
       throw new Fail('message_too_large', 413, `prompt exceeds ${MAX_MESSAGE_BYTES} bytes`);
   }
 
-  const targetRef = ctx.store.verifyWorkspace({ nodeId, workspaceId });
-  const targetWsKey = workspaceKey(targetRef);
+  ctx.store.verifyWorkspace({ nodeId, workspaceId });
 
   await ctx.enforcePolicy({
     session,
@@ -71,7 +68,9 @@ export async function toolStartAgent(
     objectId: `start_agent:${nodeId}/${workspaceId}/${agentKind}`,
     objectKind: 'agent',
     action: 'start_agent',
-    capability: 'manageAgents',
+    operation: 'chat',
+    plugin: 'chat',
+    requiredLevel: 'operate',
     changesFocus: focus,
     approvalId,
     detail: { agentKind, cwd, focus, ...(nickname ? { nickname } : {}) },
@@ -82,32 +81,19 @@ export async function toolStartAgent(
     ? (await ctx.chats.startAgent({ nodeId, workspaceId, agentKind, cwd, ...(nickname ? { title: nickname } : {}), signal })).sessionId
     : `sess_${randomBytes(12).toString('hex')}`;
 
-  // Spawned session gets target workspace defaults intersected with caller's
-  // effective permissions so a lower-privilege agent can never spawn a
-  // higher-privilege one, and never inherits caller's approvals or credentials.
-  const targetWs = ctx.getWorkspace(nodeId, workspaceId);
-  const childBase = defaultPermissions(targetWsKey, 'standard', targetWs.crossWorkspaceMode);
-  const intersected = intersectPermissions(session.effectivePermissions, {
-    ...childBase,
-    allowedWorkspaces: [targetWsKey],
-  });
-  const childEffective = {
-    ...intersected,
-    allowedWorkspaces: intersected.allowedWorkspaces.length ? intersected.allowedWorkspaces : [targetWsKey],
-  };
-
+  // Child session inherits the caller's ownerUser (per-user flat trust pool)
+  // and origin, and never inherits approvals or credentials.
   const created = ctx.store.registerSession({
     sessionId: spawnedId,
     // The spawned agent runs on nodeId: it calls through that node's own
-    // connection, not as its spawner, yet acts for its spawner's origin.
+    // connection, not as its spawner, yet acts for its spawner's origin and user.
     principal: nodePrincipal(nodeId),
     origin: ctx.store.sessionOrigin(session.sessionId) ?? '',
+    ownerUser: session.ownerUser,
     nodeId,
     workspaceId,
     agentKind,
     cwd,
-    permissions: childBase,
-    effectivePermissions: childEffective,
     chainId: session.chainId ?? `chain_${randomBytes(8).toString('hex')}`,
     chainDepth: session.chainDepth + 1,
   });
@@ -137,7 +123,6 @@ export async function toolStartAgent(
           body: prompt,
           chainId: created.chainId ?? `chain_${randomBytes(8).toString('hex')}`,
           awaitsReply: args.wait === true,
-          effectivePermissions: childEffective,
           signal,
         })
       : undefined;
@@ -145,10 +130,10 @@ export async function toolStartAgent(
     sessionId: created.sessionId,
     ...(nickname ? { nickname } : {}),
     agentKind: created.agentKind,
+    canSteer: created.canSteer,
     nodeId: created.nodeId,
     workspaceId: created.workspaceId,
     workspaceKey: created.workspaceKey,
-    effectivePermissions: created.effectivePermissions,
     ...(task ? { taskMessageId: task.messageId, chainId: task.chainId, firstTask: task.firstTask } : {}),
   };
   // With wait, the call waits for the agent's reply to its task.
@@ -176,7 +161,6 @@ export async function giveFirstTask(
     body: string;
     chainId: string;
     awaitsReply: boolean;
-    effectivePermissions: AgentPermissions;
     deliveryId?: string;
     signal: AbortSignal;
   },
@@ -190,7 +174,6 @@ export async function giveFirstTask(
     toWorkspaceKey: o.receiver.workspaceKey,
     subject: o.subject,
     body: o.body,
-    effectivePermissions: o.effectivePermissions,
     awaitsReply: o.awaitsReply,
   });
   const m = sent.message;
@@ -240,7 +223,9 @@ async function agentToEnd(
   if (sessionId === session.sessionId)
     throw new Fail('cannot_end_self', 400, 'an agent cannot stop or delete itself; end the turn instead');
   const target = ctx.store.getSession(sessionId);
-  if (!target || target.status === 'closed') throw new Fail('recipient_not_found', 404, 'agent session not found');
+  if (!target) throw new Fail('recipient_not_found', 404, 'agent session not found');
+  if (target.ownerUser !== session.ownerUser) throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
+  if (target.status === 'closed') throw new Fail('recipient_not_found', 404, 'agent session not found');
   await ctx.enforcePolicy({
     session,
     targetNodeId: target.nodeId,
@@ -248,8 +233,11 @@ async function agentToEnd(
     objectId: sessionId,
     objectKind: 'agent',
     action,
-    capability: 'manageAgents',
+    operation: 'chat',
+    plugin: 'chat',
+    requiredLevel: 'operate',
     targetObject: ctx.store.getObject(sessionId),
+    targetSession: target,
     endingAgent: true,
     approvalId,
     detail: { sessionId, agentKind: target.agentKind },
@@ -321,10 +309,16 @@ export async function toolHandoff(
     metadata: typeof args.context === 'object' && args.context !== null ? (args.context as Record<string, unknown>) : undefined,
   });
 
-  let targetSessionId = typeof args.targetSessionId === 'string' ? args.targetSessionId : '';
+  const rawTargetSessionId = typeof args.targetSessionId === 'string' ? args.targetSessionId : '';
   // A target the handoff starts takes the handoff as its first task.
-  const startsTarget = !targetSessionId;
-  if (!targetSessionId) {
+  const startsTarget = !rawTargetSessionId;
+  let targetSessionId = rawTargetSessionId;
+  let redirectedFrom: string | undefined;
+  if (!startsTarget) {
+    const resolved = ctx.resolveActiveSessionId(rawTargetSessionId);
+    targetSessionId = resolved.targetId;
+    redirectedFrom = resolved.redirectedFrom;
+  } else {
     if (typeof args.targetAgentKind !== 'string' || !args.targetAgentKind) {
       throw new Fail('invalid_params', 400, 'handoff requires targetSessionId or targetAgentKind');
     }
@@ -345,14 +339,22 @@ export async function toolHandoff(
     targetSessionId = started.sessionId;
   }
 
+  if (targetSessionId === session.sessionId) {
+    throw new Fail('invalid_params', 400, 'an agent cannot hand off to itself');
+  }
   const receiver = ctx.store.getSession(targetSessionId);
-  if (!receiver || receiver.status === 'closed') {
+  if (!receiver) {
+    throw new Fail('recipient_not_found', 404, 'handoff target session not found');
+  }
+  if (receiver.ownerUser !== session.ownerUser) {
+    throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
+  }
+  if (receiver.status === 'closed') {
     throw new Fail('recipient_not_found', 404, 'handoff target session not found');
   }
 
   // A target this handoff started was allowed with its start (the same
-  // capability in the same workspace): the user is not asked again, and an
-  // agent started is never left without its task by a second refusal.
+  // operation in the same workspace): do not check again.
   if (!startsTarget)
     await ctx.enforcePolicy({
       session,
@@ -361,21 +363,22 @@ export async function toolHandoff(
       objectId: receiver.sessionId,
       objectKind: 'agent',
       action: 'handoff',
-      capability: 'manageAgents',
-      escalation: needsEscalationApproval(ctx, session, receiver),
-      approvalId,
+      operation: 'chat',
+      plugin: 'chat',
+      requiredLevel: 'operate',
+      targetSession: receiver,
       detail: { fromSessionId: session.sessionId, toSessionId: receiver.sessionId },
       signal,
     });
 
   const deliveryId = typeof args.deliveryId === 'string' && args.deliveryId ? args.deliveryId : undefined;
   const chainId = session.chainId ?? `chain_${randomBytes(8).toString('hex')}`;
-  const effectivePermissions = intersectPermissions(session.effectivePermissions, receiver.effectivePermissions);
   const subject = typeof args.subject === 'string' ? args.subject : 'Handoff';
   const common = {
     handoffMessageId: '',
     targetSessionId: receiver.sessionId,
-    effectivePermissions,
+    deliveredToSessionId: receiver.sessionId,
+    ...(redirectedFrom ? { redirectedFrom } : {}),
     approvalsTransferred: false,
     credentialsTransferred: false,
   };
@@ -389,10 +392,20 @@ export async function toolHandoff(
       body: summary,
       chainId,
       awaitsReply: false,
-      effectivePermissions,
       deliveryId,
       signal,
     });
+    const sup = ctx.supersedeSession({ fromSessionId: session.sessionId, toSessionId: receiver.sessionId, reason: 'handoff' });
+    if (ctx.chats?.handoffAgent) {
+      await ctx.chats.handoffAgent({
+        nodeId: receiver.nodeId,
+        fromNodeId: session.nodeId,
+        fromSessionId: session.sessionId,
+        toSessionId: receiver.sessionId,
+        summary,
+        signal,
+      });
+    }
     return {
       ...common,
       handoffMessageId: task.messageId,
@@ -401,22 +414,27 @@ export async function toolHandoff(
       deduplicated: false,
       delivery: 'first_task',
       firstTask: task.firstTask,
+      superseded: true,
+      redirectedMessages: sup.redirectedMessages,
+      reparentedChildren: sup.reparentedChildren,
     };
   }
   const sent = send(ctx, {
     sender: session,
     receiver,
+    redirectedFrom,
     subject,
     body: summary,
     priority: priorityOf(args.priority),
     awaitsReply: false,
     chainId,
     deliveryId,
-    effectivePermissions,
   });
+  const sup = ctx.supersedeSession({ fromSessionId: session.sessionId, toSessionId: receiver.sessionId, reason: 'handoff' });
   if (!sent.deduplicated && ctx.chats?.handoffAgent) {
     await ctx.chats.handoffAgent({
       nodeId: receiver.nodeId,
+      fromNodeId: session.nodeId,
       fromSessionId: session.sessionId,
       toSessionId: receiver.sessionId,
       summary,
@@ -430,6 +448,9 @@ export async function toolHandoff(
     deliveryId: deliveryId ?? sent.message.id,
     deduplicated: sent.deduplicated,
     delivery: sent.delivery,
+    superseded: true,
+    redirectedMessages: sup.redirectedMessages,
+    reparentedChildren: sup.reparentedChildren,
   };
 }
 

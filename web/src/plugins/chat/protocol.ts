@@ -368,7 +368,17 @@ export const MACHINE_CODES = ['not_running', 'upgrading', 'no_terminal_core', 's
  * ended while the machine stays (attach again; a command not answered may
  * have been carried out); plugin_disabled, the plugin was turned off;
  * timeout, the machine did not answer in time. */
-export const HUB_CODES = ['forbidden', 'offline', 'unknown_sub', 'too_many', 'not_attached', 'lost', 'plugin_disabled', 'timeout'] as const;
+export const HUB_CODES = [
+  'forbidden',
+  'offline',
+  'unknown_sub',
+  'too_many',
+  'not_attached',
+  'lost',
+  'plugin_disabled',
+  'timeout',
+  'handed_over',
+] as const;
 
 /** Every code of an error the page may receive: the host's, the
  * machine's, the hub's, and network when the page did not reach the

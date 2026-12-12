@@ -1,10 +1,11 @@
 // Shared types, context interface, and validation helpers for CollabService submodules.
 import type { McpLinks } from './mcplink.ts';
 import { sleep } from '#shared/lib/wait.ts';
+import type { Level, Operation } from '#kernel/access/types.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { Client } from '#kernel/http/env.ts';
 import type { ManagedConfigRepo } from '../managedConfig.ts';
-import type { ActionCapability, ApprovalManager, QuestionManager } from '../policy.ts';
+import type { QuestionManager, SensitiveActionGate } from '../policy.ts';
 import type { CollabStore } from '../store.ts';
 import {
   MAX_WAIT_SECONDS,
@@ -13,6 +14,8 @@ import {
   type ChatBridge,
   type CollabSession,
   type ObjectKind,
+  type SupersedeSessionInput,
+  type SupersedeSessionResult,
   type TerminalBridge,
   type TrackedObject,
   type WorkspaceState,
@@ -73,6 +76,15 @@ export interface CollabServiceOptions {
   pollIntervalMs?: number;
   now?: () => number;
   broadcast?: (data: Record<string, unknown>, machine?: string) => void;
+  /** Checks whether session's ownerUser is authorized to perform operation
+   * (with optional plugin tags) at requiredLevel on targetNodeId. */
+  authorizeNode?: (
+    session: CollabSession,
+    targetNodeId: string,
+    operation: Operation,
+    plugin: string | undefined,
+    requiredLevel: Level,
+  ) => boolean;
 }
 
 export interface ToolCallContext {
@@ -93,13 +105,19 @@ export interface EnforcePolicyInput {
   objectId: string;
   objectKind: ObjectKind;
   action: string;
-  capability: ActionCapability;
+  /** Operation category for per-user machine authorization (access/target.ts). */
+  operation: Operation;
+  /** Plugin whose tags participate in Caller.machineLevel (if any). */
+  plugin?: string;
+  /** Minimum access level required on targetNodeId. */
+  requiredLevel: Level;
   targetObject?: TrackedObject;
+  /** When targeting another agent session, verified to share session.ownerUser. */
+  targetSession?: CollabSession;
   changesFocus?: boolean;
   closingTerminal?: boolean;
   endingAgent?: boolean;
   browserAutomation?: boolean;
-  escalation?: boolean;
   approvalId?: string;
   detail?: Record<string, unknown>;
   signal?: AbortSignal;
@@ -108,7 +126,7 @@ export interface EnforcePolicyInput {
 /** Internal runtime context passed from CollabService to tool & policy submodules. */
 export interface ServiceContext {
   readonly store: CollabStore;
-  readonly approvals: ApprovalManager;
+  readonly approvals: SensitiveActionGate;
   readonly questions: QuestionManager;
   readonly delivery: DeliveryQueue;
   readonly terminals?: TerminalBridge;
@@ -125,7 +143,16 @@ export interface ServiceContext {
   readonly getWorkspace: (nodeId: string, workspaceId: string) => WorkspaceState;
   readonly isWorkspaceMcpEnabled: (nodeId: string, workspaceId: string) => boolean;
   readonly emit: (data: Record<string, unknown>, machine?: string) => void;
+  readonly authorizeNode: (
+    session: CollabSession,
+    targetNodeId: string,
+    operation: Operation,
+    plugin: string | undefined,
+    requiredLevel: Level,
+  ) => boolean;
   readonly enforcePolicy: (input: EnforcePolicyInput) => Promise<void>;
+  readonly resolveActiveSessionId: (sessionId: string) => { targetId: string; redirectedFrom?: string };
+  readonly supersedeSession: (input: SupersedeSessionInput) => SupersedeSessionResult;
   /** The agents' calls that wait for messages (a reply, check_messages). */
   readonly waiters: MessageWaiters;
   /** What agents made that the pages put in tabs. */

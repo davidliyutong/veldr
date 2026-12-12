@@ -49,7 +49,19 @@ import {
 } from './api';
 import { canContinueInTerminal, continueInTerminal } from './handoff';
 import { STATE_DELETED, type ChatState, type Options } from './protocol';
-import { applyStates, chatGone, chatState, chatTitle, liveKey, loadAgents, offeredKinds, upsertState, useChats } from './state';
+import {
+  applyStates,
+  chatGone,
+  chatHandedOverTo,
+  chatState,
+  chatTitle,
+  liveKey,
+  loadAgents,
+  markHandedOver,
+  offeredKinds,
+  upsertState,
+  useChats,
+} from './state';
 import { CHAT_PLUGIN, CHAT_VIEW, chatPane, chatRef } from './view';
 
 /** External request to open inline rewind on a specific user turn in a pane. */
@@ -588,12 +600,14 @@ export function chatPaneClosed(m: string, chat: string) {
   void chatApi.close(m, chat).catch(() => {});
 }
 
-/** Exports context from a chat and opens a new chat tab with targetKind in the same directory. */
+/** Exports context from a chat and opens a new chat tab with targetKind in the same directory.
+ * When `o.handover` is true, stops the source agent, marks the source chat read-only, and
+ * supersedes its collaboration session so replies and child agents route to the new chat. */
 export async function switchChatAgent(
   m: string,
   chat: string,
   targetKind: string,
-  o: { upToSeq?: number; from?: string; maxBytes?: number; workspace?: string } = {},
+  o: { upToSeq?: number; from?: string; maxBytes?: number; workspace?: string; handover?: boolean } = {},
 ): Promise<string | undefined> {
   if (useStore.getState().viewOnly) return void toast(t('conversation.error.forbidden'));
   const targetName = agentName(targetKind);
@@ -610,6 +624,7 @@ export async function switchChatAgent(
       ...(o.upToSeq !== undefined ? { upToSeq: o.upToSeq } : {}),
       ...(maxBytes !== undefined ? { maxBytes } : {}),
       ...(workspace ? { workspace } : {}),
+      ...(o.handover ? { handover: true } : {}),
     });
     switched = res.chat;
     vault = res.vault;
@@ -617,6 +632,7 @@ export async function switchChatAgent(
     toast(failureText(e, targetName, 'chat.switchAgentFailed'));
     return undefined;
   }
+  if (o.handover) markHandedOver(m, chat, switched.id);
   reportChatVault(vault);
   upsertState(m, switched);
   return openChat(m, switched.id, switched.kind, o.from);
@@ -635,30 +651,51 @@ export function handoffBudgetMenu(): MenuEntry[] {
 }
 
 /** Menu items for switching a chat to another available agent on machine m,
- * with handoff options (Continue in Terminal, Handoff Digest Budget). */
+ * offering both independent Switch and Switch & Handover (when not already
+ * handed over), plus handoff options (Continue in Terminal, Handoff Digest Budget). */
 export function switchAgentMenu(m: string, chat: string, currentKind: string | undefined, from?: string, view?: L.PluginView): MenuEntry[] {
   void loadAgents(m);
-  const targets: MenuEntry[] = offeredKinds(m)
-    .filter((k) => k.id !== currentKind)
-    .map((k) => ({
-      label: agentName(k.id),
-      icon: createElement(brandKindIcon(k.id)),
-      run: () => void switchChatAgent(m, chat, k.id, { from }),
-    }));
+  const st = chatState(m, chat);
+  const alreadyHandedOver = !!chatHandedOverTo(useChats.getState(), m, chat);
+  const otherKinds = offeredKinds(m).filter((k) => k.id !== currentKind);
+  const targets: MenuEntry[] = otherKinds.map((k) => ({
+    label: agentName(k.id),
+    icon: createElement(brandKindIcon(k.id)),
+    run: () => void switchChatAgent(m, chat, k.id, { from }),
+  }));
+  const handoverItem: MenuEntry[] =
+    !alreadyHandedOver && otherKinds.length
+      ? [
+          {
+            label: t('chat.switchAndHandover'),
+            hint: t('chat.switchAndHandoverHint'),
+            icon: createElement(ArrowLeftRight),
+            submenu: otherKinds.map((k) => ({
+              label: agentName(k.id),
+              icon: createElement(brandKindIcon(k.id)),
+              run: () => void switchChatAgent(m, chat, k.id, { from, handover: true }),
+            })),
+          },
+        ]
+      : [];
   const extras: MenuEntry[] = [];
-  if (view && canContinueInTerminal(m, view)) {
-    const st = chatState(m, chat);
+  if (!alreadyHandedOver && view && canContinueInTerminal(m, view)) {
     extras.push({
       label: t('chat.continueInTerminal'),
       icon: createElement(SquareTerminal),
       run: () => void continueInTerminal(m, view).catch((e: unknown) => toast(failureText(e, agentName(st?.kind), 'chat.handoffFailed'))),
     });
   }
-  if (!targets.length && !extras.length) return [];
+  if (!targets.length && !handoverItem.length && !extras.length) return [];
   const currentKb = handoffMaxKB(useSettings.getState().values);
+  // When the source agent failed/unavailable, place Switch & Handover first.
+  const orderedSwitches: MenuEntry[] =
+    st?.state === 'failed' && handoverItem.length
+      ? [...handoverItem, ...(targets.length ? (['sep', ...targets] as const) : [])]
+      : [...targets, ...(handoverItem.length ? (['sep', ...handoverItem] as const) : [])];
   return [
-    ...targets,
-    ...(targets.length && extras.length ? (['sep'] as const) : []),
+    ...orderedSwitches,
+    ...(orderedSwitches.length && extras.length ? (['sep'] as const) : []),
     ...extras,
     'sep',
     {
@@ -816,10 +853,11 @@ export function chatMenu(m: string, view: L.PluginView): MenuEntry[] {
       },
     },
   ];
+  const alreadyHandedOver = !!chatHandedOverTo(useChats.getState(), m, chat);
   const others = switchAgentMenu(m, chat, kind, from);
   if (others.length) out.push({ label: t('chat.switchAgent'), icon: createElement(ArrowLeftRight), disabled: working, submenu: others });
   out.push({ label: t('chat.export'), icon: createElement(Download), submenu: exportChatMenu(m, chat, { kind }) });
-  if (canContinueInTerminal(m, view))
+  if (!alreadyHandedOver && canContinueInTerminal(m, view))
     out.push({
       label: t('chat.continueInTerminal'),
       icon: createElement(SquareTerminal),

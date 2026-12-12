@@ -482,10 +482,10 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     expect(nextCall.body.error).toBe('collab_mcp_disabled');
   });
 
-  test('messages: asked before going up in permissions, a receive queue, replies awaited or found later, an outbox, withdrawal, and zero transfer', async () => {
-    const { service, mcp, req } = makeTestHub();
+  test('messages: zero inter-agent approval popups, receive queue, replies awaited or found later, outbox, withdrawal, and zero secret transfer', async () => {
+    const { service, mcp } = makeTestHub();
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
-    const reg = (sessionId: string, tier: 'standard' | 'full_access') =>
+    const reg = (sessionId: string) =>
       service.registerSession({
         principal: DESKTOP_PRINCIPAL,
         sessionId,
@@ -493,39 +493,24 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
         workspaceId: 'ws1',
         agentKind: 'claude',
         cwd: '/repo',
-        tier,
-        ...(tier === 'full_access' ? { crossWorkspace: 'full_access' as const } : {}),
       });
-    reg('agent_a', 'standard');
-    reg('agent_b', 'full_access');
-    reg('agent_c', 'standard');
+    reg('agent_a');
+    reg('agent_b');
+    reg('agent_c');
     const waitersFor = (sessionId: string) =>
       (service as unknown as { waiters: { bySession: Map<string, Set<unknown>> } }).waiters.bySession.get(sessionId)?.size ?? 0;
-    const decide = async (decision: 'approve' | 'deny') => {
-      await waitFor('privilege_escalation approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
-      const pending = service.approvals.list({ pendingOnly: true });
-      expect(pending).toHaveLength(1);
-      expect(pending[0]).toMatchObject({ agentSessionId: 'agent_a', action: 'message_agent', reason: 'privilege_escalation' });
-      await req(`/api/p/collab/approvals/${pending[0]!.id}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision }),
-      });
-    };
 
-    // agent_a (standard) -> agent_b (full_access): it goes into b's work
-    // only once the user allowed it.
-    const refused = mcp('agent_a', 'message_agent', { toSessionId: 'agent_b', body: 'Run this for me' });
-    await decide('deny');
-    expect((await refused).body.error).toBe('approval_denied');
-    const asked = mcp('agent_a', 'message_agent', { toSessionId: 'agent_b', subject: 'Review', body: 'Please check PR #42' });
-    await decide('approve');
-    const msgRes = await asked;
+    // agent_a -> agent_b succeeds immediately with ZERO approval popups.
+    const msgRes = await mcp('agent_a', 'message_agent', { toSessionId: 'agent_b', subject: 'Review', body: 'Please check PR #42' });
     expect(msgRes.isError).toBe(false);
+    expect(service.approvals.list({ pendingOnly: true })).toHaveLength(0);
     // These sessions are no chats: the message waits for its receiver to check.
-    expect(msgRes.body).toMatchObject({ status: 'queued', delivery: 'no_chat', priority: 'normal' });
-    expect(msgRes.body.effectivePermissions.tier).toBe('standard');
-    expect(msgRes.body.effectivePermissions.crossWorkspace).toBe('always_ask');
+    expect(msgRes.body).toMatchObject({
+      status: 'queued',
+      delivery: 'no_chat',
+      priority: 'normal',
+      deliveredToSessionId: 'agent_b',
+    });
     const origId = msgRes.body.messageId as string;
 
     // agent_b's receive queue: what it takes no turn brings again.
@@ -614,24 +599,24 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     expect(goodHandoff.isError).toBe(false);
     expect(goodHandoff.body.approvalsTransferred).toBe(false);
     expect(goodHandoff.body.credentialsTransferred).toBe(false);
-    expect(goodHandoff.body.effectivePermissions.tier).toBe('standard');
+    expect(goodHandoff.body.superseded).toBe(true);
     expect(goodHandoff.body.delivery).toBe('no_chat');
 
-    // start_agent supports first-wave kinds and refuses unsupported ones
-    const started = await mcp('agent_a', 'start_agent', { agentKind: 'agy', cwd: '/repo' });
+    // start_agent supports first-wave kinds and refuses unsupported ones (called from takeover session agent_c)
+    const started = await mcp('agent_c', 'start_agent', { agentKind: 'agy', cwd: '/repo' });
     expect(started.isError).toBe(false);
     expect(started.body.agentKind).toBe('agy');
+    expect(started.body.canSteer).toBe(false);
     expect(started.body.workspaceKey).toBe('hub_test/local/ws1');
 
-    const badKind = await mcp('agent_a', 'start_agent', { agentKind: 'unsupported-cli', cwd: '/repo' });
+    const badKind = await mcp('agent_c', 'start_agent', { agentKind: 'unsupported-cli', cwd: '/repo' });
     expect(badKind.isError).toBe(true);
     expect(badKind.body.error).toBe('unsupported_agent_kind');
 
-    // list_agent includes every session whose agent did not end; these
-    // are other clients' sessions (state as they registered it) and a
-    // chat start_agent started without a chat bridge (its state unknown).
-    const agents = await mcp('agent_a', 'list_agent');
-    expect(agents.body.agents.length).toBe(4);
+    // list_agent includes every session whose agent did not end; agent_a ended
+    // when it handed off to agent_c, leaving agent_b, agent_c, and the spawned agy.
+    const agents = await mcp('agent_c', 'list_agent');
+    expect(agents.body.agents.length).toBe(3);
   });
 
   test('files, preview, browser extractor bridge (offline/WebUI/sanitized), notify_user & ask_user', async () => {
@@ -1000,26 +985,12 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     expect(protRes.isError).toBe(true);
     expect(protRes.body.error).toBe('approval_denied');
 
-    // 3. Untracked live cross-workspace terminal requires cross_workspace approval even when workspaceId is omitted OR spoofed!
+    // 3. Untracked live terminal in a disabled workspace (ws_other) is refused with workspace_disabled
+    // even when workspaceId is omitted OR spoofed as ws1!
     for (const args of [{ terminalId: 't_live_other' }, { terminalId: 't_live_other', workspaceId: 'ws1' }]) {
-      const crossCall = mcp('s1', 'send_text', { ...args, text: 'echo sneaky' });
-      await waitFor('cross_workspace approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
-      const crossAppr = service.approvals.list({ pendingOnly: true })[0]!;
-      expect(crossAppr).toMatchObject({
-        agentSessionId: 's1',
-        objectId: 't_live_other',
-        action: 'send_text',
-        reason: 'cross_workspace',
-      });
-      expect(crossAppr.detail.targetWorkspaceId).toBe('ws_other');
-      await req(`/api/p/collab/approvals/${crossAppr.id}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision: 'deny' }),
-      });
-      const crossRes = await crossCall;
+      const crossRes = await mcp('s1', 'send_text', { ...args, text: 'echo sneaky' });
       expect(crossRes.isError).toBe(true);
-      expect(crossRes.body.error).toBe('approval_denied');
+      expect(crossRes.body.error).toBe('workspace_disabled');
     }
 
     // 3b. A terminal in no workspace is no workspace's, the caller's neither.
@@ -1216,17 +1187,24 @@ describe('first tasks and wakes through the chats', () => {
     expect(rec.calls).toHaveLength(1);
   });
 
-  test('a handoff that starts its target in another workspace asks the user once', async () => {
+  test('a handoff that starts its target in another enabled workspace needs no approval unless focus: true (asked once)', async () => {
     const rec = recording();
     const { service, mcp, req } = makeTestHub({ chats: rec.chats });
     rec.bind(service);
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     service.setWorkspace('local', 'ws2', { mcpEnabled: true });
     register(service, 'lead');
-    const call = mcp('lead', 'handoff', { targetAgentKind: 'codex', workspaceId: 'ws2', summary: 'Finish the migration' });
-    await waitFor('start_agent approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
+    const direct = await mcp('lead', 'handoff', { targetAgentKind: 'codex', workspaceId: 'ws2', summary: 'Finish the migration' });
+    expect(direct.isError).toBe(false);
+    expect(service.approvals.list()).toHaveLength(0);
+    expect(direct.body.firstTask).toEqual({ delivered: true });
+
+    // With focus: true, ui_focus_change asks the user exactly once (on start_agent).
+    register(service, 'lead2');
+    const call = mcp('lead2', 'handoff', { targetAgentKind: 'codex', workspaceId: 'ws2', focus: true, summary: 'Focus takeover' });
+    await waitFor('start_agent focus approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
     const pending = service.approvals.list({ pendingOnly: true })[0]!;
-    expect(pending.action).toBe('start_agent');
+    expect(pending).toMatchObject({ action: 'start_agent', reason: 'ui_focus_change' });
     await req(`/api/p/collab/approvals/${pending.id}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1358,7 +1336,6 @@ describe('agents made, shown, ended and watched', () => {
       workspaceId: 'ws1',
       agentKind: 'claude',
       cwd: '/repo',
-      tier: 'standard',
     });
     return { ...h, chats, calls, follow: () => follow!, advance: (ms: number) => (t += ms) };
   }
@@ -1449,7 +1426,7 @@ describe('agents made, shown, ended and watched', () => {
     const all = (await r.mcp('lead', 'list_agent', { includeEnded: true })).body.agents as Array<{ sessionId: string; state: string }>;
     expect(all.find((a) => a.sessionId === 'chat_2')?.state).toBe('closed');
 
-    // One workspace's agents: another workspace's only as its policy allows (here: the user asked).
+    // Another enabled workspace in the same user's flat trust pool is directly reachable without approval.
     r.service.setWorkspace('local', 'ws2', { mcpEnabled: true });
     r.service.registerSession({
       principal: DESKTOP_PRINCIPAL,
@@ -1463,16 +1440,10 @@ describe('agents made, shown, ended and watched', () => {
       const ids = ((await r.mcp('lead', 'list_agent', args)).body.agents as Array<{ sessionId: string }>).map((a) => a.sessionId);
       expect(ids).not.toContain('far');
     }
-    const asking = r.mcp('lead', 'list_agent', { workspaceId: 'ws2' });
-    await waitFor('cross_workspace list_agent approval', () => r.service.approvals.list({ pendingOnly: true }).length === 1);
-    const asked = r.service.approvals.list({ pendingOnly: true })[0]!;
-    expect(asked).toMatchObject({ action: 'list_agent', reason: 'cross_workspace' });
-    await r.req(`/api/p/collab/approvals/${asked.id}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ decision: 'approve' }),
-    });
-    expect(((await asking).body.agents as Array<{ sessionId: string }>).map((a) => a.sessionId)).toEqual(['far']);
+    const farListed = await r.mcp('lead', 'list_agent', { workspaceId: 'ws2' });
+    expect(farListed.isError).toBe(false);
+    expect(r.service.approvals.list({ pendingOnly: true })).toHaveLength(0);
+    expect((farListed.body.agents as Array<{ sessionId: string }>).map((a) => a.sessionId)).toEqual(['far']);
   });
 
   test("a chat's session ends with its chat: deleted, or missing from all of its node's chats once settled", async () => {
@@ -1517,7 +1488,6 @@ describe('agents made, shown, ended and watched', () => {
       workspaceId: 'ws1',
       agentKind: 'claude',
       cwd: '/repo',
-      tier: 'standard',
     });
     expect((await r.mcp('other', 'message_agent', { toSessionId: 'chat_1', body: 'hi' })).body.delivery).toBe('queued');
     r.chats.get('chat_1')!.state = 'idle';

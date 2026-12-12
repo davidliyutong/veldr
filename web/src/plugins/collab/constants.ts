@@ -20,21 +20,6 @@ export const COLLAB_ERRORS = 'collab.error';
  * its answer holds what to confirm. */
 export const CONFIRMATION_REQUIRED = 'executable_mcp_confirmation_required';
 
-/** How a session reaches another workspace. */
-export const CrossWorkspace = {
-  AlwaysAsk: 'always_ask',
-  FullAccess: 'full_access',
-} as const;
-export type CrossWorkspaceMode = (typeof CrossWorkspace)[keyof typeof CrossWorkspace];
-
-/** What a session may do. */
-export const Tier = {
-  Restricted: 'restricted',
-  Standard: 'standard',
-  FullAccess: 'full_access',
-} as const;
-export type PermissionTier = (typeof Tier)[keyof typeof Tier];
-
 /** An answer to an approval. */
 export const Decision = {
   Approve: 'approve',

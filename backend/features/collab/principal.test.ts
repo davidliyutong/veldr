@@ -165,16 +165,16 @@ describe('agent sessions bound to their caller', () => {
     const h = await makeHub();
     expect((await h.register(DEVICE_A, 's_a')).status).toBe(200);
 
-    const hijack = await h.register(DEVICE_B, 's_a', { tier: 'full_access', crossWorkspace: 'full_access' });
+    const hijack = await h.register(DEVICE_B, 's_a', { cwd: '/evil' });
     expect(hijack.status).toBe(409);
     expect(((await hijack.json()) as { error: string }).error).toBe('session_exists');
     expect(h.service.store.sessionPrincipal('s_a')).toBe(devicePrincipal('dev_a'));
-    expect(h.service.store.getSession('s_a')!.permissions.tier).toBe('standard');
+    expect(h.service.store.getSession('s_a')!.cwd).toBe('/w');
     expect((await h.call(DEVICE_B, 's_a', 'whoami')).body.error).toBe('session_principal_mismatch');
 
     // Its own caller registers it again.
-    expect((await h.register(DEVICE_A, 's_a', { tier: 'restricted' })).status).toBe(200);
-    expect(h.service.store.getSession('s_a')!.permissions.tier).toBe('restricted');
+    expect((await h.register(DEVICE_A, 's_a', { cwd: '/w2' })).status).toBe(200);
+    expect(h.service.store.getSession('s_a')!.cwd).toBe('/w2');
   });
 
   test('a caller with no authenticated identity is refused', async () => {

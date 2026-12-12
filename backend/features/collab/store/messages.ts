@@ -76,9 +76,9 @@ export function sendMessage(ctx: StoreContext, input: SendMessageInput): SendMes
       `INSERT INTO collab_messages (
         id, hub_id, delivery_id, chain_id, reply_to,
         from_session_id, from_workspace_key, to_session_id, to_workspace_key,
-        subject, body, body_bytes, effective_permissions_json,
+        redirected_from, subject, body, body_bytes, effective_permissions_json,
         priority, awaits_reply, status, via, error, delivered_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, NULL, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?, 'queued', NULL, NULL, NULL, ?)`,
       id,
       hub,
       input.deliveryId ?? null,
@@ -88,10 +88,10 @@ export function sendMessage(ctx: StoreContext, input: SendMessageInput): SendMes
       input.fromWorkspaceKey,
       input.toSessionId,
       input.toWorkspaceKey,
+      input.redirectedFrom ?? null,
       subject,
       input.body,
       bodyBytes,
-      JSON.stringify(input.effectivePermissions),
       input.priority ?? 'normal',
       input.awaitsReply ? 1 : 0,
       createdAt,
@@ -105,6 +105,24 @@ export function getMessage(ctx: StoreContext, messageId: string): CollabMessage 
   pruneExpiredMessages(ctx);
   const db = ctx.open();
   const row = db.get<MessageRow>('SELECT * FROM collab_messages WHERE id = ? AND hub_id = ?', messageId, ctx.hubId());
+  return row ? toMessage(row) : undefined;
+}
+
+export function getMessageByDeliveryId(
+  ctx: StoreContext,
+  fromSessionId: string,
+  toSessionId: string,
+  deliveryId: string,
+): CollabMessage | undefined {
+  pruneExpiredMessages(ctx);
+  const db = ctx.open();
+  const row = db.get<MessageRow>(
+    'SELECT * FROM collab_messages WHERE hub_id = ? AND from_session_id = ? AND to_session_id = ? AND delivery_id = ?',
+    ctx.hubId(),
+    fromSessionId,
+    toSessionId,
+    deliveryId,
+  );
   return row ? toMessage(row) : undefined;
 }
 
@@ -209,6 +227,34 @@ export function repliesTo(ctx: StoreContext, messageIds: readonly string[]): Map
       ...messageIds,
     );
   for (const r of rows) out.set(r.reply_to, [...(out.get(r.reply_to) ?? []), r.id]);
+  return out;
+}
+
+/** Subjects (or brief previews) of recent messages sent from fromSessionIds to
+ * toSessionId that are still queued or awaiting a reply without one yet. */
+export function pendingSubjectsTo(ctx: StoreContext, fromSessionIds: readonly string[], toSessionId: string): string[] {
+  if (fromSessionIds.length === 0) return [];
+  const db = ctx.open();
+  const rows = db.all<{ id: string; subject: string; body: string; status: string; awaits_reply: number }>(
+    `SELECT m.id, m.subject, m.body, m.status, m.awaits_reply
+     FROM collab_messages m
+     WHERE m.hub_id = ?
+       AND m.to_session_id = ?
+       AND m.from_session_id IN (${fromSessionIds.map(() => '?').join(',')})
+       AND (m.status = 'queued' OR (m.status = 'delivered' AND NOT EXISTS (
+         SELECT 1 FROM collab_messages r WHERE r.reply_to = m.id
+       )))
+     ORDER BY m.created_at DESC, m.rowid DESC
+     LIMIT 10`,
+    ctx.hubId(),
+    toSessionId,
+    ...fromSessionIds,
+  );
+  const out: string[] = [];
+  for (const r of rows) {
+    const label = (r.subject || r.body.replace(/\s+/g, ' ').trim().slice(0, 80)).trim();
+    if (label && !out.includes(label)) out.push(label);
+  }
   return out;
 }
 

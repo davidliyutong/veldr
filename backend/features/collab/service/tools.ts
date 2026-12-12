@@ -2,6 +2,7 @@
 // whoami, guide, list_node, read_node, list_agent, open_file, open_preview, notify_user, ask_user.
 import { randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
+import { OWNER_USER } from '#kernel/access/types.ts';
 import { Fail } from '#kernel/fail.ts';
 import { NAME, SLUG } from '#shared/lib/brand.ts';
 import {
@@ -30,13 +31,14 @@ export function toolWhoami(ctx: ServiceContext, session: CollabSession) {
     workspaceId: session.workspaceId,
     workspaceKey: session.workspaceKey,
     sessionId: session.sessionId,
+    ownerUser: session.ownerUser,
     agentKind: session.agentKind,
+    canSteer: session.canSteer,
     cwd: session.cwd,
-    permissions: session.permissions,
-    effectivePermissions: session.effectivePermissions,
     wakeEnabled: session.wakeEnabled,
     chainId: session.chainId ?? null,
     chainDepth: session.chainDepth,
+    ...(session.supersedes ? { supersedes: session.supersedes } : {}),
     mcpEnabled: ws.mcpEnabled,
     managedConfigEnabled: ws.managedConfigEnabled,
   };
@@ -47,20 +49,22 @@ export function toolGuide(session: CollabSession) {
     product: NAME,
     server: `${SLUG}-collab`,
     workspaceKey: session.workspaceKey,
+    ownerUser: session.ownerUser,
     supportedAgents: FIRST_WAVE_AGENT_KINDS,
     rules: {
-      sameWorkspace:
-        'Reading and typing in same-workspace terminals is allowed by default; closing user terminals, operating protected terminals, and changing UI focus require user confirmation.',
-      crossWorkspace: 'Cross-workspace operations require per-action approval unless Full Access is explicitly enabled by the user.',
-      chainPermissions:
-        'Effective permissions along a chain are the intersection of sender and receiver permissions; a message to an agent with more permissions than yours goes in only once the user allowed it, unless it replies to that agent or that agent started you; approvals and credentials never transfer.',
+      trustPool:
+        'Workspaces owned by the same user with Collaboration MCP enabled form a flat trust pool: agents can freely discover peers (list_agent, list_terminal), exchange messages (message_agent, reply), start child agents (start_agent), and hand off (handoff) across workspaces without inter-agent approval popups. Workspaces of other users are unreachable (workspace_unreachable), workspaces with MCP off return workspace_disabled, and every tool call enforces the session owner’s machine authorization.',
+      sensitiveActions:
+        'User confirmation is still required for: browser_act (every action), closing a user-owned terminal, operating a protected terminal, stopping or deleting a user-started agent, and changing UI focus (focus: true). Approvals and credentials never transfer through messages or handoffs.',
       messages:
-        "Messages go into the receiver's work by priority, no inbox to read: normal once it is idle (all that wait in one turn), priority into the turn it runs at its next step, urgent at once (its turn is cancelled: use it rarely). Choose whether to wait: message_agent with wait: true returns the reply (or the priority or urgent message that came first); without it, go on: the reply comes into your work as any message, check_messages({replyTo}) finds it (waitSec waits for it), outbox tells what became of what you sent and withdraw_message takes back one still queued. Reply to a message with reply and its id.",
-      approvalBinding: 'Every approval binds strictly to (agentSession, objectId, action) and is single-use.',
+        "Messages go into the receiver's work by priority (no inbox to read): normal (default) waits until idle and NEVER interrupts a working agent; priority is a mid-turn nudge ONLY for receivers with canSteer: true (Claude, Codex) and falls back to normal (waits for idle) on ACP agents (agy, kimi, grok); urgent interrupts immediately and is REQUIRED whenever you want to interrupt, stop, redirect, or urgently wake a working or waiting agent (cancels only its in-flight turn while preserving full conversation history and other queued messages). If message_agent reports effectiveDelivery: 'queued_until_idle' while the target is working/waiting, call withdraw_message and resend with priority: 'urgent' to interrupt immediately. Choose wait: true to wait for the reply, or continue and use check_messages / outbox. Reply with reply(messageId).",
+      supersession:
+        'When an agent is explicitly handed over (Switch & Handover or handoff), replies and messages addressed to the superseded session transparently route to the takeover session.',
+      approvalBinding: 'Every sensitive-action confirmation binds strictly to (agentSession, objectId, action) and is single-use.',
       screenReads: 'Background terminal screen reads always use lines: 0 to avoid scrolling alternate-screen programs.',
       tabs: "Every agent start_agent or handoff starts, every terminal run_in_pane runs and every file, preview and page open_file, open_preview and open_browser open opens in a tab of its workspace for the user to see, behind the tab shown; focus: true also selects it. Give each agent you start a nickname: it is its tab's title.",
       ending:
-        "stop_agent ends an agent's process and keeps its chat (a message resumes it; one the user stopped stays stopped until the user resumes it, and messages to it wait: stopped_by_user); delete_agent forgets its chat. Without confirmation only an agent another agent started in your workspace; never yourself. list_agent tells each agent's live state and leaves ended ones out unless includeEnded.",
+        "stop_agent ends an agent's process and keeps its chat (a message resumes it; one the user stopped stays stopped until the user resumes it, and messages to it wait: stopped_by_user); delete_agent forgets its chat. Without confirmation only an agent started by another agent in your user pool; never yourself. list_agent tells each agent's live state and canSteer capability, leaving ended ones out unless includeEnded.",
     },
     limits: {
       maxMessageBytes: MAX_MESSAGE_BYTES,
@@ -77,17 +81,25 @@ export function toolGuide(session: CollabSession) {
 }
 
 export function toolListNode(ctx: ServiceContext, session: CollabSession) {
-  if (!session.effectivePermissions.read) throw new Fail('permission_denied', 403, 'read permission required');
-  return { hubId: ctx.hubId(), nodes: ctx.listNodes() };
+  const nodes = ctx.listNodes().filter((n) => ctx.authorizeNode(session, n.id, 'hub', undefined, 'view'));
+  return { hubId: ctx.hubId(), nodes };
 }
 
 export function toolReadNode(ctx: ServiceContext, session: CollabSession, args: Record<string, unknown>) {
-  if (!session.effectivePermissions.read) throw new Fail('permission_denied', 403, 'read permission required');
   const nodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId;
   if (!validCollabId(nodeId)) throw new Fail('invalid_node', 400, 'invalid nodeId');
+  if (!ctx.authorizeNode(session, nodeId, 'hub', undefined, 'view')) {
+    throw new Fail('forbidden', 403, `user '${session.ownerUser}' lacks access to node ${nodeId}`);
+  }
   const node = ctx.listNodes().find((n) => n.id === nodeId);
-  const workspaces = ctx.store.listWorkspaces().filter((w) => w.nodeId === nodeId);
-  const sessions = ctx.store.listSessions({ nodeId });
+  const workspaces = ctx.store.listWorkspaces().filter((w) => {
+    if (w.nodeId !== nodeId) return false;
+    if (w.ownerUser) return w.ownerUser === session.ownerUser;
+    const owners = ctx.store.sessionOwnersInWorkspace(w.nodeId, w.workspaceId);
+    if (owners.size > 0) return owners.has(session.ownerUser);
+    return session.ownerUser === OWNER_USER || (w.nodeId === session.nodeId && w.workspaceId === session.workspaceId);
+  });
+  const sessions = ctx.store.listSessions({ nodeId }).filter((s) => s.ownerUser === session.ownerUser);
   const activation = ctx.store.listNodeActivations().find((a) => a.nodeId === nodeId) ?? null;
   return {
     hubId: ctx.hubId(),
@@ -99,15 +111,7 @@ export function toolReadNode(ctx: ServiceContext, session: CollabSession, args: 
   };
 }
 
-export async function toolListAgent(
-  ctx: ServiceContext,
-  session: CollabSession,
-  args: Record<string, unknown>,
-  approvalId: string | undefined,
-  signal: AbortSignal,
-) {
-  // One workspace's agents (the caller's by default), as list_terminal's
-  // terminals: another workspace's are its own to show, by the policy.
+export async function toolListAgent(ctx: ServiceContext, session: CollabSession, args: Record<string, unknown>, signal: AbortSignal) {
   const nodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId;
   const workspaceId = typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId;
   await ctx.enforcePolicy({
@@ -117,19 +121,22 @@ export async function toolListAgent(
     objectId: `agents:${nodeId}/${workspaceId}`,
     objectKind: 'agent',
     action: 'list_agent',
-    capability: 'read',
-    approvalId,
+    operation: 'chat',
+    plugin: 'chat',
+    requiredLevel: 'view',
     signal,
   });
   const includeEnded = args.includeEnded === true;
   const sessions = ctx.store
-    .listSessions({ nodeId, workspaceId })
+    .listSessions({ nodeId, workspaceId, includeClosed: includeEnded })
+    .filter((s) => s.ownerUser === session.ownerUser)
     .map((s) => agentView(ctx, s))
     .filter((a) => includeEnded || !ENDED_STATES.has(a.state))
     .map((a) => ({
       sessionId: a.sessionId,
       ...(a.nickname ? { nickname: a.nickname } : {}),
       agentKind: a.agentKind,
+      canSteer: a.canSteer,
       nodeId: a.nodeId,
       workspaceId: a.workspaceId,
       workspaceKey: a.workspaceKey,
@@ -137,9 +144,9 @@ export async function toolListAgent(
       state: a.state,
       running: a.running,
       ...(a.startedBy ? { startedBy: a.startedBy } : {}),
+      ...(a.supersededBy ? { supersededBy: a.supersededBy } : {}),
+      ...(a.supersedes ? { supersedes: a.supersedes } : {}),
       wakeEnabled: a.wakeEnabled,
-      tier: a.effectivePermissions.tier,
-      crossWorkspace: a.effectivePermissions.crossWorkspace,
     }));
   return { hubId: ctx.hubId(), agents: sessions };
 }
@@ -167,7 +174,9 @@ export async function toolOpenFile(
     objectId,
     objectKind: 'file',
     action: 'open_file',
-    capability: 'uiActions',
+    operation: 'files',
+    plugin: 'files',
+    requiredLevel: 'operate',
     changesFocus: focus,
     approvalId,
     detail: { path: normalizedPath, line, focus },
@@ -209,7 +218,9 @@ export async function toolOpenPreview(
     objectId,
     objectKind: 'pane',
     action: 'open_preview',
-    capability: 'uiActions',
+    operation: 'files',
+    plugin: 'files',
+    requiredLevel: 'operate',
     changesFocus: focus,
     approvalId,
     detail: { path: normalizedPath, focus },

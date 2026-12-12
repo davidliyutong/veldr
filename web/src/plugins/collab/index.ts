@@ -2,7 +2,7 @@
 import { Handshake } from 'lucide-react';
 import type { PluginDef } from '../api';
 import { CollabLinkService, serviceRegistry } from '../platform';
-import { collabMessage } from './api';
+import { collabMessage, useCollab } from './api';
 import { CollabOverlays } from './Approvals';
 import { CollabPanel } from './CollabPanel';
 import { BrowserAgentNotice } from './BrowserNotice';
@@ -13,7 +13,15 @@ import { COLLAB_PANEL_COMMAND, COLLAB_PLUGIN } from './constants';
 // What the chat panes show of the collaboration (their header's indicator)
 // and the browser panes (an agent driving the page): there once this module
 // is loaded, as the plugin is from the start.
-serviceRegistry.provide(CollabLinkService, { ChatIndicator: ChatMcpIndicator, BrowserAgentNotice });
+serviceRegistry.provide(CollabLinkService, {
+  ChatIndicator: ChatMcpIndicator,
+  BrowserAgentNotice,
+  getChatSupersededBy: (_m, chat) => useCollab.getState().superseded[chat],
+  subscribeChatSuperseded: (onChange) =>
+    useCollab.subscribe((s, prev) => {
+      if (s.superseded !== prev.superseded) onChange();
+    }),
+});
 
 export const collabPlugin: PluginDef = {
   id: COLLAB_PLUGIN,

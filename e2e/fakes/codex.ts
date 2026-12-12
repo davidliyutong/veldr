@@ -26,6 +26,7 @@ import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, posix } from 'node:path';
 import { type Json, type Message, type Obj, Requests, Signal, hasID, paramsOf, send, serve, str } from './lib';
+import { extractCollabMessageId, McpPool, parseCodexMcpServers, parseMcpDirective } from './mcp';
 
 interface Thread {
   id: string;
@@ -34,6 +35,7 @@ interface Thread {
   turns: number;
   createdAt: number;
   updatedAt: number;
+  lastCollabMsgId?: string;
 }
 
 if (process.argv[2] !== 'app-server') {
@@ -53,6 +55,8 @@ try {
 const requests = new Requests(0);
 /** A thread's running turn. */
 const stops = new Map<string, Signal>();
+/** Spawned stdio MCP clients per thread. */
+const mcpPool = new McpPool();
 
 const reply = (id: Json | undefined, result: unknown) => send({ id, result });
 const fail = (id: Json | undefined, message: string) => send({ id, error: { code: -32600, message } });
@@ -86,6 +90,7 @@ function load(id: string): Thread | undefined {
       turns: typeof v.turns === 'number' ? v.turns : 0,
       createdAt: typeof v.createdAt === 'number' ? v.createdAt : 0,
       updatedAt: typeof v.updatedAt === 'number' ? v.updatedAt : 0,
+      lastCollabMsgId: typeof v.lastCollabMsgId === 'string' && v.lastCollabMsgId ? v.lastCollabMsgId : undefined,
     };
   } catch {
     return undefined;
@@ -93,9 +98,13 @@ function load(id: string): Thread | undefined {
 }
 
 function save(t: Thread): void {
-  const { id, cwd, preview, turns, createdAt, updatedAt } = t;
+  const { id, cwd, preview, turns, createdAt, updatedAt, lastCollabMsgId } = t;
   try {
-    writeFileSync(join(dir, t.id + '.json'), JSON.stringify({ id, cwd, preview, turns, createdAt, updatedAt }), { mode: 0o600 });
+    writeFileSync(
+      join(dir, t.id + '.json'),
+      JSON.stringify({ id, cwd, preview, turns, createdAt, updatedAt, ...(lastCollabMsgId ? { lastCollabMsgId } : {}) }),
+      { mode: 0o600 },
+    );
   } catch {
     // unsaved
   }
@@ -140,119 +149,125 @@ const readOnly = (p: Obj) => p.sandbox === 'read-only' && p.approvalPolicy === '
 
 const isObj = (v: Json | undefined): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
 
-serve((m: Message) => {
-  if (!m.method) {
-    // A response to one of ours.
-    requests.answer(m);
-    return;
-  }
-  if (!hasID(m)) return; // a notification (initialized)
-  const p = paramsOf(m);
-  switch (m.method) {
-    case 'initialize':
-      reply(m.id, {
-        userAgent: 'fakecodex/0.171.0 (e2e)',
-        codexHome: join(home, '.codex'),
-        platformFamily: 'unix',
-        platformOs: process.platform,
-      });
-      break;
-    case 'model/list':
-      reply(m.id, {
-        data: [
-          {
-            id: 'gpt-fake',
-            model: 'gpt-fake',
-            displayName: 'GPT Fake',
-            description: "The end-to-end tests' model.",
-            hidden: false,
-            isDefault: true,
-            defaultReasoningEffort: 'low',
-            inputModalities: ['text', 'image'],
-            supportedReasoningEfforts: [
-              { reasoningEffort: 'low', description: 'Fast' },
-              { reasoningEffort: 'high', description: 'Deep' },
-            ],
-          },
-        ],
-        nextCursor: null,
-      });
-      break;
-    case 'account/read':
-      reply(m.id, { account: { type: 'apiKey' }, requiresOpenaiAuth: true });
-      break;
-    case 'thread/start': {
-      if (!readOnly(p)) violation('thread/start ' + JSON.stringify(m.params ?? null));
-      const t: Thread = { id: newID(), cwd: str(p, 'cwd'), preview: '', turns: 0, createdAt: now(), updatedAt: 0 };
-      t.updatedAt = t.createdAt;
-      save(t);
-      reply(m.id, threadResult(t));
-      break;
+serve(
+  (m: Message) => {
+    if (!m.method) {
+      // A response to one of ours.
+      requests.answer(m);
+      return;
     }
-    case 'thread/resume': {
-      if (!readOnly(p)) violation('thread/resume ' + JSON.stringify(m.params ?? null));
-      const t = load(str(p, 'threadId'));
-      if (!t) {
-        fail(m.id, 'no rollout found for thread id ' + str(p, 'threadId'));
-        return;
+    if (!hasID(m)) return; // a notification (initialized)
+    const p = paramsOf(m);
+    switch (m.method) {
+      case 'initialize':
+        reply(m.id, {
+          userAgent: 'fakecodex/0.171.0 (e2e)',
+          codexHome: join(home, '.codex'),
+          platformFamily: 'unix',
+          platformOs: process.platform,
+        });
+        break;
+      case 'model/list':
+        reply(m.id, {
+          data: [
+            {
+              id: 'gpt-fake',
+              model: 'gpt-fake',
+              displayName: 'GPT Fake',
+              description: "The end-to-end tests' model.",
+              hidden: false,
+              isDefault: true,
+              defaultReasoningEffort: 'low',
+              inputModalities: ['text', 'image'],
+              supportedReasoningEfforts: [
+                { reasoningEffort: 'low', description: 'Fast' },
+                { reasoningEffort: 'high', description: 'Deep' },
+              ],
+            },
+          ],
+          nextCursor: null,
+        });
+        break;
+      case 'account/read':
+        reply(m.id, { account: { type: 'apiKey' }, requiresOpenaiAuth: true });
+        break;
+      case 'thread/start': {
+        if (!readOnly(p)) violation('thread/start ' + JSON.stringify(m.params ?? null));
+        const t: Thread = { id: newID(), cwd: str(p, 'cwd'), preview: '', turns: 0, createdAt: now(), updatedAt: 0 };
+        t.updatedAt = t.createdAt;
+        save(t);
+        mcpPool.attach(t.id, parseCodexMcpServers(p.config));
+        reply(m.id, threadResult(t));
+        break;
       }
-      reply(m.id, threadResult(t));
-      break;
-    }
-    case 'thread/fork': {
-      if (!readOnly(p)) violation('thread/fork ' + JSON.stringify(m.params ?? null));
-      const t = load(str(p, 'threadId'));
-      if (!t) {
-        fail(m.id, 'no rollout found for thread id ' + str(p, 'threadId'));
-        return;
+      case 'thread/resume': {
+        if (!readOnly(p)) violation('thread/resume ' + JSON.stringify(m.params ?? null));
+        const t = load(str(p, 'threadId'));
+        if (!t) {
+          fail(m.id, 'no rollout found for thread id ' + str(p, 'threadId'));
+          return;
+        }
+        mcpPool.attach(t.id, parseCodexMcpServers(p.config));
+        reply(m.id, threadResult(t));
+        break;
       }
-      const turnNum = (s: string): number | undefined => {
-        const match = /^turn-(\d+)$/.exec(s);
-        return match ? Number.parseInt(match[1]!, 10) : undefined;
-      };
-      let turns = t.turns;
-      const before = turnNum(str(p, 'beforeTurnId'));
-      const last = turnNum(str(p, 'lastTurnId'));
-      if (before !== undefined) turns = Math.max(0, Math.min(turns, before - 1));
-      else if (last !== undefined) turns = Math.max(0, Math.min(turns, last));
-      const ts = now();
-      const forked: Thread = {
-        ...t,
-        id: newID(),
-        cwd: str(p, 'cwd') || t.cwd,
-        turns,
-        createdAt: ts,
-        updatedAt: ts,
-      };
-      save(forked);
-      reply(m.id, threadResult(forked));
-      break;
-    }
-    case 'thread/list':
-      reply(m.id, { data: list(p), nextCursor: null });
-      break;
-    case 'thread/turns/list':
-      reply(m.id, { data: [], nextCursor: null });
-      break;
-    case 'turn/start':
-      for (const k of ['approvalPolicy', 'sandboxPolicy', 'collaborationMode']) {
-        if (p[k] === undefined || p[k] === null) violation('turn/start without ' + k);
+      case 'thread/fork': {
+        if (!readOnly(p)) violation('thread/fork ' + JSON.stringify(m.params ?? null));
+        const t = load(str(p, 'threadId'));
+        if (!t) {
+          fail(m.id, 'no rollout found for thread id ' + str(p, 'threadId'));
+          return;
+        }
+        const turnNum = (s: string): number | undefined => {
+          const match = /^turn-(\d+)$/.exec(s);
+          return match ? Number.parseInt(match[1]!, 10) : undefined;
+        };
+        let turns = t.turns;
+        const before = turnNum(str(p, 'beforeTurnId'));
+        const last = turnNum(str(p, 'lastTurnId'));
+        if (before !== undefined) turns = Math.max(0, Math.min(turns, before - 1));
+        else if (last !== undefined) turns = Math.max(0, Math.min(turns, last));
+        const ts = now();
+        const forked: Thread = {
+          ...t,
+          id: newID(),
+          cwd: str(p, 'cwd') || t.cwd,
+          turns,
+          createdAt: ts,
+          updatedAt: ts,
+        };
+        save(forked);
+        mcpPool.attach(forked.id, parseCodexMcpServers(p.config));
+        reply(m.id, threadResult(forked));
+        break;
       }
-      if (isObj(p.sandboxPolicy) && p.sandboxPolicy.excludeTmpdirEnvVar === true) violation('turn/start with excludeTmpdirEnvVar');
-      startTurn(m.id, p);
-      break;
-    case 'turn/interrupt': {
-      const id = str(p, 'threadId');
-      const s = stops.get(id);
-      stops.delete(id);
-      s?.fire();
-      reply(m.id, {});
-      break;
+      case 'thread/list':
+        reply(m.id, { data: list(p), nextCursor: null });
+        break;
+      case 'thread/turns/list':
+        reply(m.id, { data: [], nextCursor: null });
+        break;
+      case 'turn/start':
+        for (const k of ['approvalPolicy', 'sandboxPolicy', 'collaborationMode']) {
+          if (p[k] === undefined || p[k] === null) violation('turn/start without ' + k);
+        }
+        if (isObj(p.sandboxPolicy) && p.sandboxPolicy.excludeTmpdirEnvVar === true) violation('turn/start with excludeTmpdirEnvVar');
+        startTurn(m.id, p);
+        break;
+      case 'turn/interrupt': {
+        const id = str(p, 'threadId');
+        const s = stops.get(id);
+        stops.delete(id);
+        s?.fire();
+        reply(m.id, {});
+        break;
+      }
+      default:
+        fail(m.id, 'unknown variant `' + m.method + '`');
     }
-    default:
-      fail(m.id, 'unknown variant `' + m.method + '`');
-  }
-});
+  },
+  () => mcpPool.closeAll(),
+);
 
 function list(p: Obj): Obj[] {
   let names: string[] = [];
@@ -323,7 +338,24 @@ async function play(t: Thread, turn: string, prompt: string, stop: Signal): Prom
       tokenUsage: { last: usage, total: usage, modelContextWindow: 100000 },
     });
   };
-  if (prompt === 'hold') {
+  const incomingMsgId = extractCollabMessageId(prompt);
+  if (incomingMsgId) {
+    t.lastCollabMsgId = incomingMsgId;
+    save(t);
+  }
+  const directive = parseMcpDirective(prompt, t.lastCollabMsgId);
+  if (directive) {
+    const client = mcpPool.get(t.id, directive.server);
+    if (!client) {
+      say(`MCP[${directive.tool}] error: server "${directive.server}" not attached`);
+    } else {
+      const res = await client.callTool(directive.tool, directive.args, stop);
+      if (res === undefined) return 'interrupted';
+      say(`MCP[${directive.tool}]: ${res}`);
+    }
+    return 'completed';
+  }
+  if (prompt === 'hold' || prompt.includes('[hold]')) {
     item(true, { type: 'reasoning', id: `think-${t.turns}`, summary: [], content: [] });
     await stop.wait;
     return 'interrupted';

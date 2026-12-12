@@ -56,6 +56,7 @@ export const composerEn = {
   'conversation.error.upgrading': 'Another version of the app runs this machine’s chats until their agents are idle: try again later.',
   'conversation.error.not_running': 'No chats run on the machine now, and a view-only window starts none.',
   'conversation.error.timeout': 'The machine did not answer in time.',
+  'conversation.error.handed_over': 'This chat was handed over to another agent and is now read-only.',
   // The chat's state, above the composer.
   'conversation.waiting': '{agent} is waiting for your answer.',
   'conversation.showWaiting': 'Show',

@@ -85,6 +85,17 @@ export function buildCollabChatBridge(chatFeat: ChatFeature): ChatBridge {
         signal: opts.signal,
       });
     },
+    async handoffAgent(opts) {
+      const fromNode = opts.fromNodeId ?? opts.nodeId;
+      // Stop the handing-off source chat's agent process cleanly; tolerate
+      // already-closed, non-chat, or deleted source sessions.
+      await chatFeat.control.close(fromNode, opts.fromSessionId, opts.signal).catch((e: unknown) => {
+        const inner = typeof e === 'object' && e !== null && 'error' in e ? (e as { error?: { code?: string } }).error : undefined;
+        const code = inner?.code ?? (e instanceof Fail ? e.code : undefined);
+        if (code === 'not_found' || code === 'closed' || code === 'not_running') return;
+        throw e;
+      });
+    },
     stopAgent(opts) {
       return chatFeat.control.close(opts.nodeId, opts.sessionId, opts.signal);
     },

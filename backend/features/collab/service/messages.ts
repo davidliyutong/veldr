@@ -15,19 +15,20 @@
 import { randomBytes } from 'node:crypto';
 import { Fail } from '#kernel/fail.ts';
 import type { DeliveryStatus } from '../delivery.ts';
-import { assertNoTransferableSecretsOrApprovals, intersectPermissions, isPrivilegeEscalation } from '../policy.ts';
+import { assertNoTransferableSecretsOrApprovals } from '../policy.ts';
 import {
   DEFAULT_REPLY_WAIT_SECONDS,
   MAX_REPLY_WAIT_SECONDS,
   isMessagePriority,
-  type AgentPermissions,
   type CollabMessage,
   type CollabSession,
+  type EffectiveDelivery,
   type MessagePriority,
   type MessageStatus,
   type MessageVia,
   validCollabId,
 } from '../types.ts';
+import { agentView } from './agents.ts';
 import { clampWaitMs, type ServiceContext } from './types.ts';
 
 const WITHDRAWN = Symbol('withdrawn');
@@ -60,6 +61,21 @@ export class MessageWaiters {
     for (const w of [...(this.bySession.get(sessionId) ?? [])]) {
       if (w.replyTo === sentId) w.onWithdrawn?.();
     }
+  }
+
+  /** Moves all pending waiters from a superseded session to its takeover target. */
+  migrateSession(fromSessionId: string, toSessionId: string): number {
+    const fromSet = this.bySession.get(fromSessionId);
+    if (!fromSet || fromSet.size === 0) return 0;
+    const toSet = this.bySession.get(toSessionId) ?? new Set<Waiter>();
+    this.bySession.set(toSessionId, toSet);
+    let moved = 0;
+    for (const w of fromSet) {
+      toSet.add(w);
+      moved++;
+    }
+    this.bySession.delete(fromSessionId);
+    return moved;
   }
 
   /** Waits until a message to sessionId that match accepts is offered
@@ -120,6 +136,7 @@ function shown(m: CollabMessage) {
     id: m.id,
     fromSessionId: m.fromSessionId,
     toSessionId: m.toSessionId,
+    ...(m.redirectedFrom ? { redirectedFrom: m.redirectedFrom } : {}),
     chainId: m.chainId,
     ...(m.replyTo ? { replyTo: m.replyTo } : {}),
     subject: m.subject,
@@ -151,6 +168,7 @@ function delivered(ctx: ServiceContext, m: CollabMessage, via: MessageVia): Coll
 export interface Outgoing {
   sender: CollabSession;
   receiver: CollabSession;
+  redirectedFrom?: string;
   subject: string;
   body: string;
   priority: MessagePriority;
@@ -158,7 +176,6 @@ export interface Outgoing {
   chainId: string;
   replyTo?: string;
   deliveryId?: string;
-  effectivePermissions: AgentPermissions;
 }
 
 /** Queues message o for its receiver and puts it on its way: to a call of
@@ -172,9 +189,9 @@ export function send(ctx: ServiceContext, o: Outgoing): { message: CollabMessage
     fromWorkspaceKey: o.sender.workspaceKey,
     toSessionId: o.receiver.sessionId,
     toWorkspaceKey: o.receiver.workspaceKey,
+    redirectedFrom: o.redirectedFrom,
     subject: o.subject,
     body: o.body,
-    effectivePermissions: o.effectivePermissions,
     priority: o.priority,
     awaitsReply: o.awaitsReply,
   });
@@ -248,40 +265,62 @@ function assertTransferable(args: Record<string, unknown>, text: string): void {
   }
 }
 
-/** Whether a message from sender to receiver needs the user's approval to
- * go into the receiver's work: one to an agent with more permissions,
- * unless the receiver asked for it (a reply to its message) or started the
- * sender. */
-export function needsEscalationApproval(ctx: ServiceContext, sender: CollabSession, receiver: CollabSession, replyTo?: string): boolean {
-  if (!isPrivilegeEscalation(sender.effectivePermissions, receiver.effectivePermissions)) return false;
-  if (replyTo) {
-    const original = ctx.store.getMessage(replyTo);
-    if (original && original.fromSessionId === receiver.sessionId && original.toSessionId === sender.sessionId) return false;
-  }
-  return ctx.store.getObject(sender.sessionId)?.createdBySession !== receiver.sessionId;
+const BUSY_STATES: ReadonlySet<string> = new Set(['starting', 'working', 'waiting']);
+
+/** Computes how a message with priority will actually enter receiver's work
+ * right now, and provides an explicit interrupt hint when queued behind a
+ * busy turn. */
+function computeDeliveryFeedback(
+  ctx: ServiceContext,
+  receiver: CollabSession,
+  priority: MessagePriority,
+): { effectiveDelivery: EffectiveDelivery; receiverState: string; hint?: string } {
+  const receiverState = agentView(ctx, receiver).state;
+  const isBusy = BUSY_STATES.has(receiverState) || ctx.delivery.isRunning(receiver.sessionId);
+  const effectiveDelivery: EffectiveDelivery =
+    priority === 'urgent'
+      ? isBusy
+        ? 'interrupt_now'
+        : 'immediate_idle'
+      : priority === 'priority'
+        ? !isBusy
+          ? 'immediate_idle'
+          : ctx.delivery.canSteer(receiver)
+            ? 'steer_next_step'
+            : 'queued_until_idle'
+        : isBusy
+          ? 'queued_until_idle'
+          : 'immediate_idle';
+  const hint =
+    (receiverState === 'working' || receiverState === 'waiting') && effectiveDelivery === 'queued_until_idle'
+      ? `Target agent is currently ${receiverState}; this message will wait until its current turn ends. To interrupt or redirect it immediately, call withdraw_message and resend with priority: 'urgent'.`
+      : undefined;
+  return { effectiveDelivery, receiverState, ...(hint ? { hint } : {}) };
 }
 
-export async function toolMessageAgent(
-  ctx: ServiceContext,
-  session: CollabSession,
-  args: Record<string, unknown>,
-  approvalId: string | undefined,
-  signal: AbortSignal,
-) {
-  const toSessionId = typeof args.toSessionId === 'string' ? args.toSessionId : '';
+export async function toolMessageAgent(ctx: ServiceContext, session: CollabSession, args: Record<string, unknown>, signal: AbortSignal) {
+  const rawToSessionId = typeof args.toSessionId === 'string' ? args.toSessionId : '';
   const body = typeof args.body === 'string' ? args.body : '';
   const subject = typeof args.subject === 'string' ? args.subject : '';
   const deliveryId = typeof args.deliveryId === 'string' && args.deliveryId ? args.deliveryId : undefined;
   const replyTo = typeof args.replyTo === 'string' && args.replyTo ? args.replyTo : undefined;
   const priority = priorityOf(args.priority);
   const wait = args.wait === true;
-  if (!toSessionId || !body) throw new Fail('invalid_params', 400, 'message_agent requires toSessionId and body');
+  if (!rawToSessionId || !body) throw new Fail('invalid_params', 400, 'message_agent requires toSessionId and body');
   // Approvals & credentials NEVER transfer with messages (§9.2).
   assertTransferable(args, `${subject}\n${body}`);
-  if (toSessionId === session.sessionId) throw new Fail('invalid_params', 400, 'an agent cannot message itself');
 
-  const receiver = ctx.store.getSession(toSessionId);
-  if (!receiver || receiver.status === 'closed') {
+  const resolved = ctx.resolveActiveSessionId(rawToSessionId);
+  if (resolved.targetId === session.sessionId) throw new Fail('invalid_params', 400, 'an agent cannot message itself');
+
+  const receiver = ctx.store.getSession(resolved.targetId);
+  if (!receiver) {
+    throw new Fail('recipient_not_found', 404, 'recipient agent session not found');
+  }
+  if (receiver.ownerUser !== session.ownerUser) {
+    throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
+  }
+  if (receiver.status === 'closed') {
     throw new Fail('recipient_not_found', 404, 'recipient agent session not found');
   }
 
@@ -292,22 +331,23 @@ export async function toolMessageAgent(
     objectId: receiver.sessionId,
     objectKind: 'agent',
     action: 'message_agent',
-    capability: 'input',
-    escalation: needsEscalationApproval(ctx, session, receiver, replyTo),
-    approvalId,
+    operation: 'chat',
+    plugin: 'chat',
+    requiredLevel: 'operate',
+    targetSession: receiver,
     detail: { toSessionId: receiver.sessionId, subject, priority },
     signal,
   });
 
+  const feedback = computeDeliveryFeedback(ctx, receiver, priority);
   const chainId =
     (typeof args.chainId === 'string' && validCollabId(args.chainId) ? args.chainId : undefined) ??
     session.chainId ??
     `chain_${randomBytes(8).toString('hex')}`;
-  // Chain permission is at most the intersection of sender and receiver permissions (§9.2).
-  const effectivePermissions = intersectPermissions(session.effectivePermissions, receiver.effectivePermissions);
   const sent = send(ctx, {
     sender: session,
     receiver,
+    redirectedFrom: resolved.redirectedFrom,
     subject,
     body,
     priority,
@@ -315,18 +355,21 @@ export async function toolMessageAgent(
     chainId,
     replyTo,
     deliveryId,
-    effectivePermissions,
   });
   const out = {
     messageId: sent.message.id,
     toSessionId: receiver.sessionId,
+    deliveredToSessionId: receiver.sessionId,
+    ...(resolved.redirectedFrom ? { redirectedFrom: resolved.redirectedFrom } : {}),
     chainId: sent.message.chainId,
     deliveryId: deliveryId ?? sent.message.id,
     deduplicated: sent.deduplicated,
     priority: sent.message.priority,
     status: sent.message.status,
     delivery: sent.delivery,
-    effectivePermissions,
+    effectiveDelivery: feedback.effectiveDelivery,
+    receiverState: feedback.receiverState,
+    ...(feedback.hint ? { hint: feedback.hint } : {}),
   };
   // No reply comes while the user keeps the receiver stopped, or its
   // workspace's collaboration off: the call does not wait for one.
@@ -334,32 +377,21 @@ export async function toolMessageAgent(
   return { ...out, ...(await waitForReply(ctx, session, sent.message.id, args.timeoutSec, signal)) };
 }
 
-export async function toolReply(
-  ctx: ServiceContext,
-  session: CollabSession,
-  args: Record<string, unknown>,
-  approvalId: string | undefined,
-  signal: AbortSignal,
-) {
+export async function toolReply(ctx: ServiceContext, session: CollabSession, args: Record<string, unknown>, signal: AbortSignal) {
   const messageId = typeof args.messageId === 'string' ? args.messageId : '';
   const body = typeof args.body === 'string' ? args.body : '';
   if (!messageId || !body) throw new Fail('invalid_params', 400, 'reply requires messageId and body');
 
   const original = ctx.store.getMessage(messageId);
   if (!original) throw new Fail('message_not_found', 404, 'original message not found');
-  if (original.toSessionId !== session.sessionId) {
+  const resolvedRecipient = ctx.resolveActiveSessionId(original.toSessionId).targetId;
+  if (original.toSessionId !== session.sessionId && resolvedRecipient !== session.sessionId) {
     throw new Fail('forbidden', 403, 'cannot reply to a message addressed to another session');
   }
 
-  // Inherit chainId and intersect permissions with the original chain's effective permissions.
-  const senderWithChainPerms: CollabSession = {
-    ...session,
-    effectivePermissions: intersectPermissions(session.effectivePermissions, original.effectivePermissions),
-    chainId: original.chainId,
-  };
   return toolMessageAgent(
     ctx,
-    senderWithChainPerms,
+    { ...session, chainId: original.chainId },
     {
       toSessionId: original.fromSessionId,
       body,
@@ -370,7 +402,6 @@ export async function toolReply(
       ...(args.wait === true ? { wait: true, timeoutSec: args.timeoutSec } : {}),
       ...(typeof args.deliveryId === 'string' ? { deliveryId: args.deliveryId } : {}),
     },
-    approvalId,
     signal,
   );
 }
@@ -381,7 +412,6 @@ export async function toolReply(
  * lists those delivered already too. With waitSec and nothing matching,
  * waits for the next that matches (or a priority or urgent message). */
 export async function toolCheckMessages(ctx: ServiceContext, session: CollabSession, args: Record<string, unknown>, signal: AbortSignal) {
-  if (!session.effectivePermissions.read) throw new Fail('permission_denied', 403, 'read permission required');
   const replyTo = typeof args.replyTo === 'string' && args.replyTo ? args.replyTo : undefined;
   const from = typeof args.fromSessionId === 'string' && args.fromSessionId ? args.fromSessionId : undefined;
   const chainId = typeof args.chainId === 'string' && args.chainId ? args.chainId : undefined;
@@ -422,7 +452,6 @@ export async function toolCheckMessages(ctx: ServiceContext, session: CollabSess
 /** outbox: what the caller sent, the latest first, with what became of
  * each and the ids of its replies; the body's beginning only. */
 export function toolOutbox(ctx: ServiceContext, session: CollabSession, args: Record<string, unknown>) {
-  if (!session.effectivePermissions.read) throw new Fail('permission_denied', 403, 'read permission required');
   const status = typeof args.status === 'string' ? args.status : undefined;
   if (status !== undefined && !['queued', 'delivered', 'withdrawn', 'failed'].includes(status))
     throw new Fail('invalid_params', 400, 'status: queued, delivered, withdrawn or failed');
@@ -450,7 +479,9 @@ export function toolWithdrawMessage(ctx: ServiceContext, session: CollabSession,
   const messageId = typeof args.messageId === 'string' ? args.messageId : '';
   if (!validCollabId(messageId)) throw new Fail('invalid_params', 400, 'withdraw_message requires messageId');
   const m = ctx.store.getMessage(messageId);
-  if (!m || m.fromSessionId !== session.sessionId) throw new Fail('message_not_found', 404, 'no such message of yours');
+  const owned =
+    !!m && (m.fromSessionId === session.sessionId || ctx.resolveActiveSessionId(m.fromSessionId).targetId === session.sessionId);
+  if (!m || !owned) throw new Fail('message_not_found', 404, 'no such message of yours');
   withdraw(ctx, m);
   return { withdrawn: true, messageId: m.id, toSessionId: m.toSessionId };
 }

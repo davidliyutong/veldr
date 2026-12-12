@@ -236,11 +236,11 @@ function makeMockCdpBridge(onAct?: (req: BrowserCdpActionRequest, signal?: Abort
 }
 
 describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.2)', () => {
-  test('enforces strict single-use (agentSession, viewId, action) approval binding even in same workspace and Full Access', async () => {
+  test('enforces strict single-use (agentSession, viewId, action) approval binding even in same workspace', async () => {
     const mock = makeMockCdpBridge();
     const { service, req, mcp } = makeCdpTestHub({ browserCdp: mock.bridge });
 
-    service.setWorkspace('local', 'ws1', { mcpEnabled: true, crossWorkspaceMode: 'full_access' });
+    service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     service.registerSession({
       principal: DESKTOP_PRINCIPAL,
       sessionId: 'sess_a',
@@ -248,8 +248,6 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
       workspaceId: 'ws1',
       agentKind: 'claude',
       cwd: '/repo',
-      tier: 'full_access',
-      crossWorkspace: 'full_access',
     });
     service.registerSession({
       principal: DESKTOP_PRINCIPAL,
@@ -258,25 +256,9 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
       workspaceId: 'ws1',
       agentKind: 'codex',
       cwd: '/repo',
-      tier: 'full_access',
-      crossWorkspace: 'full_access',
-    });
-    service.registerSession({
-      principal: DESKTOP_PRINCIPAL,
-      sessionId: 'sess_restricted',
-      nodeId: 'local',
-      workspaceId: 'ws1',
-      agentKind: 'kimi',
-      cwd: '/repo',
-      tier: 'restricted',
     });
 
-    // Restricted session lacks uiActions capability -> denied immediately.
-    const noCap = await mcp('sess_restricted', 'browser_act', { viewId: 'bv_1', action: 'snapshot' });
-    expect(noCap.isError).toBe(true);
-    expect(noCap.body.error).toBe('permission_denied');
-
-    // 1. Even Full Access in same workspace MUST ask for user approval with reason 'browser_automation'.
+    // 1. Even in the flat trust pool (and Full Access), browser_act MUST ask for single-use confirmation with reason 'browser_automation'.
     const pendingCall = mcp('sess_a', 'browser_act', { viewId: 'bv_1', action: 'click', selector: '#submit' });
     await waitFor('pending browser_act approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
     const pending = service.approvals.list({ pendingOnly: true });

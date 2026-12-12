@@ -1,14 +1,16 @@
 // Agent Collaboration orchestrator: workspace toggles & cancellation,
 // session/object registry, the MCP tools (§9.3), the agents' messages and their delivery,
 // browser extractor bridge, and Git-backed managed config distribution (§9.4).
+import { randomBytes } from 'node:crypto';
 import { Fail } from '#kernel/fail.ts';
 import { defaultBrowserCdpBridge, defaultBrowserExtractorBridge } from './browser.ts';
 import { ManagedConfigRepo, type PublishInput, type PublishResult, type SaveResult, type WorkingTree } from './managedConfig.ts';
-import { ApprovalManager, QuestionManager } from './policy.ts';
+import { QuestionManager, SensitiveActionGate } from './policy.ts';
 import type { CollabStore } from './store.ts';
 import {
   DEFAULT_WAIT_SECONDS,
   FIRST_WAVE_AGENT_KINDS,
+  type ActiveWorkerSummary,
   type ApprovalRecord,
   type BrowserCaller,
   type BrowserCdpBridge,
@@ -18,11 +20,11 @@ import {
   type CollabMessage,
   type CollabOpening,
   type CollabSession,
-  type CrossWorkspaceMode,
   type ManagedConfigRelease,
   type NodeConfigActivation,
   nodePrincipal,
-  type PermissionTier,
+  type SupersedeSessionInput,
+  type SupersedeSessionResult,
   type TerminalBridge,
   type UserQuestionRecord,
   type WorkspaceState,
@@ -40,6 +42,7 @@ import {
   toolReadBrowser,
 } from './service/browser.ts';
 import {
+  delivered,
   MessageWaiters,
   tellMessage,
   toolCheckMessages,
@@ -52,7 +55,7 @@ import {
 import { toolDeleteAgent, toolHandoff, toolStartAgent, toolStopAgent } from './service/team.ts';
 import { Openings } from './service/openings.ts';
 import { Activity, deliveryOf, subjectOf, WAKE_ACTIVITY, type ActivityEntry } from './service/activity.ts';
-import { agentView, isChatSession, RUNNING_STATES, type AgentView } from './service/agents.ts';
+import { agentView, ENDED_STATES, isChatSession, RUNNING_STATES, type AgentView } from './service/agents.ts';
 import { McpLinks } from './service/mcplink.ts';
 
 /** A chat's session is ended for its chat missing from all of its node's
@@ -88,7 +91,7 @@ const toldKey = (v: AgentView): string => `${v.state}\0${v.nickname ?? ''}\0${v.
 
 export class CollabService {
   readonly store: CollabStore;
-  readonly approvals: ApprovalManager;
+  readonly approvals: SensitiveActionGate;
   readonly questions: QuestionManager;
   readonly delivery: DeliveryQueue;
   readonly configRepo?: ManagedConfigRepo;
@@ -109,6 +112,7 @@ export class CollabService {
   private readonly pollIntervalMs: number;
   private readonly now: () => number;
   private readonly broadcastFn?: (data: Record<string, unknown>, machine?: string) => void;
+  private readonly authorizeNodeFn: NonNullable<CollabServiceOptions['authorizeNode']>;
 
   /** Active in-flight MCP waits/calls per workspaceKey so disabling MCP cancels them immediately. */
   private readonly activeCalls = new Map<string, Set<AbortController>>();
@@ -149,8 +153,9 @@ export class CollabService {
     this.pollIntervalMs = opts.pollIntervalMs ?? 200;
     this.now = opts.now ?? Date.now;
     this.broadcastFn = opts.broadcast;
+    this.authorizeNodeFn = opts.authorizeNode ?? (() => true);
 
-    this.approvals = new ApprovalManager({
+    this.approvals = new SensitiveActionGate({
       now: this.now,
       onCreated: (rec) => this.emit({ kind: 'approval_created', approval: rec }, rec.nodeId),
       onResolved: (rec) => this.emit({ kind: 'approval_resolved', approval: rec }, rec.nodeId),
@@ -212,7 +217,11 @@ export class CollabService {
       getWorkspace: (nodeId, workspaceId) => this.getWorkspace(nodeId, workspaceId),
       isWorkspaceMcpEnabled: (nodeId, workspaceId) => this.isWorkspaceMcpEnabled(nodeId, workspaceId),
       emit: (data, machine) => this.emit(data, machine),
+      authorizeNode: (session, targetNodeId, operation, plugin, requiredLevel) =>
+        this.authorizeNodeFn(session, targetNodeId, operation, plugin, requiredLevel),
       enforcePolicy: (input) => enforcePolicy(this.ctx, input),
+      resolveActiveSessionId: (sessionId) => this.resolveActiveSessionId(sessionId),
+      supersedeSession: (input) => this.supersedeSession(input),
       waiters: this.waiters,
       openings: this.openings,
       stopping: new Set(),
@@ -303,7 +312,7 @@ export class CollabService {
   setWorkspace(
     nodeId: string,
     workspaceId: string,
-    patch: { mcpEnabled?: boolean; managedConfigEnabled?: boolean; crossWorkspaceMode?: CrossWorkspaceMode },
+    patch: { mcpEnabled?: boolean; managedConfigEnabled?: boolean; ownerUser?: string },
   ): {
     workspace: WorkspaceState;
     cancelledApprovals: string[];
@@ -585,9 +594,7 @@ export class CollabService {
   /** Registers an agent session bound to input.principal, the caller that
    * registers it: only it may call tools as the session. */
   registerSession(input: Parameters<CollabStore['registerSession']>[0]): CollabSession {
-    const ws = this.getWorkspace(input.nodeId, input.workspaceId);
-    const cross = input.crossWorkspace ?? ws.crossWorkspaceMode;
-    const session = this.store.registerSession({ ...input, crossWorkspace: cross });
+    const session = this.store.registerSession(input);
     // A chat's agent may have asked for its tools before its session was
     // registered.
     if (input.principal === nodePrincipal(session.nodeId)) this.mcp.registered(session);
@@ -649,10 +656,104 @@ export class CollabService {
     return session;
   }
 
-  setSessionPermissions(sessionId: string, patch: { tier?: PermissionTier; crossWorkspace?: CrossWorkspaceMode }): CollabSession {
-    const session = this.store.setSessionPermissions(sessionId, patch);
-    this.emit({ kind: 'session_updated', session: agentView(this.ctx, session) }, session.nodeId);
-    return session;
+  /** Resolves a possibly superseded session id to its current active takeover session (max 16 hops). */
+  resolveActiveSessionId(sessionId: string): { targetId: string; redirectedFrom?: string } {
+    return this.store.resolveActiveSessionId(sessionId);
+  }
+
+  /** Explicitly hands over a collaboration session to a takeover successor:
+   * marks fromSessionId closed+superseded_by (single successor; idempotent on
+   * same target; already_superseded on a second target), reparents child
+   * objects/workers, redirects queued messages & pending waiters, and sends
+   * the active worker manifest to toSessionId via DeliveryQueue. */
+  supersedeSession(input: SupersedeSessionInput): SupersedeSessionResult {
+    const tx = this.store.supersedeSessionTx(input);
+    const activeWorkers: ActiveWorkerSummary[] = [];
+    for (const childId of tx.reparentedChildren) {
+      const child = this.store.getSession(childId);
+      if (!child || child.status === 'closed') continue;
+      const v = agentView(this.ctx, child);
+      const settled = this.now() - child.createdAt >= 60_000;
+      if (ENDED_STATES.has(v.state) && (v.state !== 'gone' || settled)) continue;
+      const state = v.state === 'gone' ? 'starting' : v.state;
+      const pendingSubjects = this.store.pendingSubjectsTo([tx.from.sessionId, tx.to.sessionId], child.sessionId);
+      activeWorkers.push({
+        sessionId: child.sessionId,
+        displayName: v.nickname || `${child.agentKind} ${child.sessionId}`,
+        agentKind: child.agentKind,
+        state,
+        pendingSubjects,
+      });
+    }
+    if (tx.idempotent) {
+      return { redirectedMessages: 0, reparentedChildren: [], activeWorkers };
+    }
+
+    this.toldStates.delete(tx.from.sessionId);
+    this.mcp.forget(tx.from.sessionId);
+    this.openings.forgetSession(tx.from.sessionId);
+    this.delivery.cancelSession(tx.from.sessionId);
+    this.approvals.cancelSession(tx.from.sessionId);
+    this.waiters.migrateSession(tx.from.sessionId, tx.to.sessionId);
+
+    for (const m of tx.redirectedMessages) {
+      tellMessage(this.ctx, m);
+      if (this.waiters.offer(m)) {
+        delivered(this.ctx, m, 'call');
+      }
+    }
+
+    this.emit(
+      {
+        kind: 'session_superseded',
+        fromSessionId: tx.from.sessionId,
+        toSessionId: tx.to.sessionId,
+        reason: input.reason,
+        reparentedChildren: tx.reparentedChildren,
+        redirectedMessages: tx.redirectedMessages.length,
+      },
+      tx.to.nodeId,
+    );
+    this.emit({ kind: 'session_updated', session: agentView(this.ctx, tx.to) }, tx.to.nodeId);
+    for (const childId of tx.reparentedChildren) this.tellSession(childId);
+
+    if (input.reason === 'switch_agent' || activeWorkers.length > 0) {
+      const lines = [
+        `You have taken over collaboration session ${tx.from.sessionId} (reason: ${input.reason}). Replies and messages addressed to ${tx.from.sessionId} now route to your session (${tx.to.sessionId}).`,
+      ];
+      if (activeWorkers.length > 0) {
+        lines.push('', 'In-flight child workers transferred to your control:');
+        for (const w of activeWorkers) {
+          const pending = w.pendingSubjects.length > 0 ? ` — pending: ${w.pendingSubjects.join('; ')}` : '';
+          lines.push(`- ${w.sessionId} (${w.displayName}, ${w.agentKind}, state: ${w.state})${pending}`);
+        }
+      }
+      const notice = this.store.sendMessage({
+        chainId: tx.to.chainId ?? tx.from.chainId ?? `chain_${randomBytes(8).toString('hex')}`,
+        fromSessionId: tx.from.sessionId,
+        fromWorkspaceKey: tx.from.workspaceKey,
+        toSessionId: tx.to.sessionId,
+        toWorkspaceKey: tx.to.workspaceKey,
+        subject: 'Session Takeover',
+        body: lines.join('\n'),
+        priority: 'normal',
+        awaitsReply: false,
+      });
+      tellMessage(this.ctx, notice.message);
+      if (this.waiters.offer(notice.message)) {
+        delivered(this.ctx, notice.message, 'call');
+      } else {
+        this.delivery.submitSystem(tx.to);
+      }
+    } else if (tx.redirectedMessages.length > 0) {
+      this.delivery.submitSystem(tx.to);
+    }
+
+    return {
+      redirectedMessages: tx.redirectedMessages.length,
+      reparentedChildren: tx.reparentedChildren,
+      activeWorkers,
+    };
   }
 
   /** Publishes a new managed config bundle into the Git repo and records metadata. */
@@ -761,6 +862,7 @@ export class CollabService {
     supportedAgents: readonly string[];
     workspaces: WorkspaceState[];
     sessions: AgentView[];
+    superseded: Record<string, string>;
     approvals: ApprovalRecord[];
     questions: UserQuestionRecord[];
     configReleases: ManagedConfigRelease[];
@@ -769,11 +871,14 @@ export class CollabService {
     activity: ActivityEntry[];
     takeovers: { viewId: string; reason?: string; at: number }[];
   } {
+    const superseded: Record<string, string> = {};
+    for (const link of this.store.listSuperseded()) superseded[link.fromSessionId] = link.toSessionId;
     return {
       hubId: this.hubId(),
       supportedAgents: FIRST_WAVE_AGENT_KINDS,
       workspaces: this.store.listWorkspaces(),
       sessions: this.agentViews(),
+      superseded,
       approvals: this.approvals.list({ pendingOnly: true }),
       questions: this.questions.list({ pendingOnly: true }),
       configReleases: this.store.listConfigReleases(),
@@ -810,6 +915,36 @@ export class CollabService {
   // --- The MCP tools (§9.3) ---
 
   async callTool(sessionId: string, toolName: string, args: Record<string, unknown>, ctx: ToolCallContext): Promise<unknown> {
+    // Idempotent retry of a handoff that already superseded this session:
+    // verify the caller's principal first, then return the deduplicated result
+    // without re-running chats.handoffAgent or re-delivering the message.
+    if (toolName === 'handoff' && typeof args.deliveryId === 'string' && args.deliveryId) {
+      const prev = this.store.getSession(sessionId);
+      if (prev && prev.status === 'closed' && prev.supersededBy) {
+        const ownerPrincipal = this.store.sessionPrincipal(sessionId);
+        if (!ctx.principal || !ownerPrincipal || ownerPrincipal !== ctx.principal) {
+          throw new Fail('session_principal_mismatch', 403, 'caller is not authorized to act as this session');
+        }
+        if (ctx.verifiedNodeId && prev.nodeId !== ctx.verifiedNodeId) {
+          throw new Fail('session_node_mismatch', 403, `session ${sessionId} does not belong to node ${ctx.verifiedNodeId}`);
+        }
+        const existing = this.store.getMessageByDeliveryId(sessionId, prev.supersededBy, args.deliveryId);
+        if (existing) {
+          return {
+            handoffMessageId: existing.id,
+            chainId: existing.chainId,
+            targetSessionId: existing.toSessionId,
+            deliveredToSessionId: existing.toSessionId,
+            deliveryId: args.deliveryId,
+            deduplicated: true,
+            delivery: 'deduplicated',
+            approvalsTransferred: false,
+            credentialsTransferred: false,
+            superseded: true,
+          };
+        }
+      }
+    }
     const session = requireActiveSession(this.ctx, sessionId, ctx.principal, ctx.verifiedNodeId);
     const note = (result: unknown, error?: unknown) =>
       this.activity.add({
@@ -863,11 +998,11 @@ export class CollabService {
         case 'read_node':
           return toolReadNode(this.ctx, session, args);
         case 'list_terminal':
-          return toolListTerminal(this.ctx, session, args, approvalId, callSignal);
+          return toolListTerminal(this.ctx, session, args, callSignal);
         case 'read_terminal':
           return toolReadTerminal(this.ctx, session, args, approvalId, callSignal);
         case 'list_agent':
-          return toolListAgent(this.ctx, session, args, approvalId, callSignal);
+          return toolListAgent(this.ctx, session, args, callSignal);
 
         // 2. Terminal ops
         case 'send_text':
@@ -883,9 +1018,9 @@ export class CollabService {
 
         // 3. Agent collaboration
         case 'message_agent':
-          return toolMessageAgent(this.ctx, session, args, approvalId, callSignal);
+          return toolMessageAgent(this.ctx, session, args, callSignal);
         case 'reply':
-          return toolReply(this.ctx, session, args, approvalId, callSignal);
+          return toolReply(this.ctx, session, args, callSignal);
         case 'check_messages':
           return toolCheckMessages(this.ctx, session, args, callSignal);
         case 'outbox':
@@ -909,13 +1044,13 @@ export class CollabService {
         case 'open_browser':
           return toolOpenBrowser(this.ctx, session, args, approvalId, callSignal);
         case 'list_browser':
-          return toolListBrowser(this.ctx, session, args, browserCaller, approvalId, callSignal);
+          return toolListBrowser(this.ctx, session, args, browserCaller, callSignal);
         case 'read_browser':
-          return toolReadBrowser(this.ctx, session, args, browserCaller, approvalId, callSignal);
+          return toolReadBrowser(this.ctx, session, args, browserCaller, callSignal);
         case 'browser_act':
           return toolBrowserAct(this.ctx, this.browserRuntime, session, args, browserCaller, approvalId, callSignal);
         case 'browser_takeover_status':
-          return toolBrowserTakeoverStatus(this.ctx, this.browserRuntime, session, args, browserCaller, approvalId, callSignal);
+          return toolBrowserTakeoverStatus(this.ctx, this.browserRuntime, session, args, browserCaller, callSignal);
 
         // 5. User comms
         case 'notify_user':

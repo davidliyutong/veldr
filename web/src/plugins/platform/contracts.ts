@@ -344,6 +344,10 @@ export interface CollabLinkApi {
    * drives its page (Take Over, Stop), or the user took it over (Give
    * Back); nothing otherwise. viewId is the pane's `<machine>|<pane id>`. */
   BrowserAgentNotice?: ComponentType<{ viewId: string }>;
+  /** Returns the takeover session id if `chat` was superseded by a handover. */
+  getChatSupersededBy?(m: string, chat: string): string | undefined;
+  /** Subscribes to supersession updates (for useSyncExternalStore consumers). */
+  subscribeChatSuperseded?(onChange: () => void): () => void;
 }
 
 export const CollabLinkService = createServiceToken<CollabLinkApi>('collab.link');

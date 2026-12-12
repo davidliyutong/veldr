@@ -41,20 +41,31 @@ The agent's MCP server asks the node through `<run>/collab.sock`, which serves o
 
 A server the agent did not get is silent, so the hub keeps, for each chat's session, whether its agent asked for its tools, and the UI shows it in the chat's header, the Agents tab and the workspace's row (injected, pending until the agent runs, failed after a grace, off with the switch).
 
-### Permissions and approvals
+### Per-user trust pool and sensitive-action confirmations
 
-- In its own workspace an agent reads and types; closing a user's terminal, operating a protected terminal and changing the UI's focus always ask the user.
-- Across workspaces it asks for each action unless the user gave its session Full Access; the guards above still ask.
-- Along a chain an agent has the intersection of the sender's and the receiver's permissions. A message or handoff to an agent with more permissions than its sender goes in only once the user approved it, unless it replies to that agent's own message or the receiver started the sender.
-- An approval is single-use and bound to `(session, object, action, workspace)`. Rejected: reusable session-wide approvals, under which one confirmation to close a terminal or focus a pane would authorize other objects, actions or sessions.
-- Messages and handoffs refuse credentials and approval or environment fields: nothing hands privileges from one agent to another.
-- An agent stops or deletes an agent another agent started in its own workspace without asking; any other (the user's chats, another workspace's) only after the user approved; never itself.
+- **ADR revisit (flat per-user pool):** Earlier revisions had per-session permission tiers (`restricted` / `standard` / `full_access`), per-workspace `crossWorkspaceMode`, chain permission intersection, and privilege-escalation approval popups on agent-to-agent messages. Those popups blocked routine orchestration and added cross-cutting complexity without forming a real boundary across a user's own agents. They are removed in favor of a flat per-user trust pool: every session and workspace records its owning authenticated user (`ownerUser`; spawned children inherit their parent's `ownerUser`), and all MCP-enabled workspaces of the same user trust one another for agent discovery, messaging, spawning, and handoff without approval popups.
+- **Strict user and machine boundaries:** Workspaces owned by a different user are unreachable (`workspace_unreachable`, never revealing whether they exist); disabled workspaces return `workspace_disabled`. Every MCP tool call checks the owning user's live `Caller.machineLevel` on the target node using the corresponding human route's operation category (`operate` for mutating calls), independently of the `/api/p/collab/*` HTTP routes, which also filter snapshots and guard writes by `Caller.machineLevel(nodeId, 'collab', 'collab')`.
+- **Retained single-use confirmations (`SensitiveActionGate`):** Only actions touching user-owned resources still require single-use confirmation bound to `(session, object, action, workspace)`: every `browser_act` (even under Full Access), closing a user-owned terminal (`close_user_terminal`), operating a protected terminal (`protected_terminal`), stopping or deleting an agent not started by an agent in the same user's pool (`end_user_agent`), and changing UI focus (`ui_focus_change`, i.e. `focus: true`).
+- Rejected: reusable session-wide approvals, under which one confirmation would authorize other objects, actions, or sessions.
+- Messages and handoffs refuse credentials and approval or environment fields (`assertNoSecrets`): nothing hands secrets or confirmation tokens from one agent to another.
+
+### Session supersession and handover
+
+When an orchestrator hits a quota limit or switches models, workers already holding its session id or message ids would otherwise reply to the dead session. Supersession transfers a session's collaboration identity to a single successor within the same `ownerUser`:
+
+- **Opt-in handover only:** `POST /api/m/:id/p/chat/switch` accepts `handover?: boolean` (default `false`), paired with "Switch & Handover" in the UI. Ordinary Switch leaves both chats independent (supporting comparison or branching from an earlier turn). With `handover: true`, the hub stops the source agent, marks the source chat read-only (history, fork, export, and ordinary switch stay available; mutating commands return `handed_over`), and atomically supersedes its collaboration session. MCP `handoff` invokes the same `supersedeSession` transaction.
+- **Single successor invariant:** `superseded_by` is written at most once. Handing over an already-superseded session to a different target returns `already_superseded` (409); repeating the same target is idempotent.
+- **Atomic transfer & transparent routing:** In one SQLite transaction, `supersedeSession` marks the source session `ended` with `superseded_by`, reparents its agent-owned children in `collab_objects` to the successor (preserving tree view and `stop_agent` ownership), rewrites queued `collab_messages` to the successor, and migrates pending reply waiters. Subsequent `message_agent`, `reply`, and `handoff` calls resolve `resolveActiveSessionId` (bounded at 16 hops for cycle safety), deliver with an envelope note `(addressed to <from>, routed to your takeover session <to>)`, and return `{ deliveredToSessionId, redirectedFrom }`.
+- **Active worker manifest via `DeliveryQueue`:** Rejected mutating `HandoffSeed` or extending `chatproto`, because `Op.Switch` already persists the seed and starts the new chat before the hub executes supersession. Instead, after `supersedeSession` commits, the hub enqueues a `normal`-priority system envelope through `DeliveryQueue` summarizing active workers and pending subjects, which works with every chat host version.
 
 ### Messages go into the receiver's work
 
-No agent reads a mailbox: the hub delivers each message into its receiver's chat by priority. Normal messages go in once the agent is idle, all that wait in one turn; priority ones are steered into the turn it runs (right after that turn for an agent that does not steer); urgent ones interrupt it. The sender chooses whether to wait for the reply. The models decide what to do with a message; the hub decides only when it arrives.
+No agent reads a mailbox: the hub delivers each message into its receiver's chat by priority, and exposes each session's `canSteer` capability alongside immediate delivery feedback (`effectiveDelivery`, `receiverState`, and a busy `hint`):
 
-- Rejected: a mailbox each agent reads (agents seldom read it unasked), and wakes each receiver opts into, at most three per chain (which ended a manager's delegation to its workers after three messages).
+- `normal` (default): waits until the receiver finishes its current turn and is idle; never interrupts a working agent.
+- `priority`: mid-turn nudge only when the receiver supports steering (`canSteer: true`, e.g. Claude Code and Codex); on ACP agents (`canSteer: false`, e.g. Antigravity, Kimi Code, Grok), falls back to waiting until idle (`effectiveDelivery: 'queued_until_idle'`) and returns an explicit `hint` pointing to `withdraw_message` + `priority: 'urgent'`.
+- `urgent`: cancels only the receiver's in-flight turn (preserving full conversation history and other queued messages) and immediately starts a new turn with the message (`effectiveDelivery: 'interrupt_now'`).
+- Rejected: a mailbox each agent reads (agents seldom read it unasked), silent fallback on non-steering agents without notifying the sender, and wakes each receiver opts into, at most three per chain (which ended a manager's delegation to its workers after three messages).
 - Each message reaches its receiver once, by one way: a waiting call of the receiver takes it before a delivery does.
 - The hub runs one turn of messages at a time in an agent, and starts, steers or interrupts an agent a bounded number of times an hour, so a runaway exchange slows instead of looping.
 - Nothing is delivered into a workspace whose switch is off, to an agent whose automatic delivery the user turned off, or to an agent the user stopped, until the user resumes it; the messages wait.
@@ -74,7 +85,7 @@ No agent reads a mailbox: the hub delivers each message into its receiver's chat
 - The tabs are the kit's views ([52](52-ui-components.md#panels)): any can show in a section of its own beside the tab shown, with its own New, Select and view options, and Refresh in every menu. The Agents tab's way to a first workspace opens the form under the Workspaces New where Workspaces is, the panel's header or its section's.
 - Configuring a workspace is a popover under the Workspaces tab's New (or the empty state's button), not a card under the list: the card took the tab's height under every list for a form used once per workspace. It is a popover rather than a dialog because it destroys nothing; it has more fields than the kit's inline forms take, so it is the kit's `Popover` with a form, which keeps the keyboard until it is applied or dismissed.
 - A row's buttons are one line that folds into its "⋯" (the kit's `ActionBar`), its menu and the empty space's menu (the tab's view options and Refresh) are the kit's list's, and Refresh is no button of its own: the hub's events keep the tabs current, so it is rarely needed.
-- Every card fits the panel's narrowest width without blank space: its name is cut only when it alone is longer than the line, its badges going together to the next line before that; a setting's control goes under its name where the line has no room for both, as on the settings page; an agent's Permissions keeps its text, so Show, Stop, Delete and Remove fold into "⋯" before it. The bar of buttons and a tab's choices above its list each have a row of their own: the kit's `ActionBar` takes its width as its flex basis, which in a card's column of lines is its height and leaves the buttons floating in a gap.
+- Every card fits the panel's narrowest width without blank space: its name is cut only when it alone is longer than the line, its badges going together to the next line before that; a setting's control goes under its name where the line has no room for both, as on the settings page; an agent's Settings keeps its text, so Show, Stop, Delete and Remove fold into "⋯" before it. The bar of buttons and a tab's choices above its list each have a row of their own: the kit's `ActionBar` takes its width as its flex basis, which in a card's column of lines is its height and leaves the buttons floating in a gap.
 
 ### Managed config
 
@@ -88,7 +99,8 @@ No agent reads a mailbox: the hub delivers each message into its receiver's chat
 ## Invariants
 
 - The tools' background reads of terminals (`read_terminal`, `wait_for`) pass `lines: 0` and skip hidden terminals with `hidden()` (`backend/features/terminals/control.ts`, wired by `backend/hosts/common/collab-bridge.ts`; AGENTS.md).
-- A call acts as a session only from the session's principal (`backend/features/collab/service/approvals.ts`).
+- A call acts as a session only from the session's principal (`backend/features/collab/service/approvals.ts`), and targets only same-`ownerUser` workspaces on nodes authorized by `Caller.machineLevel`.
+- A session has at most one supersession successor (`superseded_by` is write-once; `resolveActiveSessionId` caps chain traversal at 16 hops).
 - The node writes each whole JSON reply to `collab.sock` before closing the connection, also one larger than the socket's send buffer (`endSocket` in `backend/features/collab/machine/mcp.ts`).
 - Every collaboration route and setting is `owner: 'backend'` (`backend/kernel/ownership.ts`).
 

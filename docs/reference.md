@@ -534,7 +534,7 @@ The chat plugin ([37](features/37-agent-chats.md)).
 | `POST /api/m/{id}/p/chat/sessions` | An agent's sessions in a directory, those the caller hid marked. |
 | `POST /api/m/{id}/p/chat/sessions/hide` | Hides one of them from the caller's list, or shows it again. |
 | `POST /api/m/{id}/p/chat/new` | A new chat. |
-| `POST /api/m/{id}/p/chat/fork`, `POST /api/m/{id}/p/chat/switch` | Forks a chat, also as a side chat (`/btw`); a chat of another agent seeded with one's conversation. |
+| `POST /api/m/{id}/p/chat/fork`, `POST /api/m/{id}/p/chat/switch` | Forks a chat, also as a side chat (`/btw`); switches to another agent seeded with the conversation (optional `handover: true` stops the source chat, marks it read-only, and transfers its collaboration identity). |
 | `GET /api/m/{id}/p/chat/export`, `GET /api/m/{id}/p/chat/events` | A chat's conversation as Markdown or JSON; a page of its stored events. |
 | `POST /api/m/{id}/p/chat/close`, `POST /api/m/{id}/p/chat/archive`, `POST /api/m/{id}/p/chat/unarchive`, `DELETE /api/m/{id}/p/chat/chat` | Ends a chat's agent; archives the chat; takes it back; forgets it (the agent's own session stays). |
 | `POST /api/m/{id}/p/chat/seen` | Marks a chat seen. |
@@ -590,7 +590,7 @@ The collaboration plugin ([47](features/47-agent-collab.md)).
 | `GET /api/p/collab/workspaces`, `PUT /api/p/collab/workspaces/{node}/{workspace}` | Each workspace's switches. |
 | `POST /api/p/collab/workspaces/{node}/{workspace}/stop`, `DELETE /api/p/collab/workspaces/{node}/{workspace}` | Stops collaboration in a workspace; removes its setup. |
 | `GET /api/p/collab/sessions`, `POST /api/p/collab/sessions`, `DELETE /api/p/collab/sessions/{sessionId}` | Agent sessions. |
-| `PUT /api/p/collab/sessions/{sessionId}/wake`, `PUT /api/p/collab/sessions/{sessionId}/permissions` | Whether messages wake an agent; its permissions. |
+| `PUT /api/p/collab/sessions/{sessionId}/wake` | Whether messages wake an agent. |
 | `POST /api/p/collab/sessions/{sessionId}/resume` | Takes back the user's stop of an agent: messages resume it again. |
 | `POST /api/p/collab/openings/{id}/done` | A page put what an agent opened in a tab. |
 | `GET /api/p/collab/approvals`, `POST /api/p/collab/approvals/{id}` | Approvals. |

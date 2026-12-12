@@ -43,9 +43,6 @@ export const en = {
   'collab.workspaces.useId': 'Use workspace ID “{id}”',
   'collab.workspaces.mcp': 'Collaboration MCP',
   'collab.workspaces.managedConfig': 'Managed Config',
-  'collab.workspaces.crossMode': 'Cross-workspace access',
-  'collab.workspaces.crossAlwaysAsk': 'Always Ask',
-  'collab.workspaces.crossFullAccess': 'Full Access',
   'collab.workspaces.save': 'Apply',
   'collab.workspaces.show': 'Show',
   'collab.workspaces.stop': 'Stop',
@@ -122,11 +119,9 @@ export const en = {
   'collab.mcp.noAgents': 'No other agents here. An agent can start one (start_agent), or start a chat in this workspace.',
   'collab.mcp.terminals': 'Terminals ({n})',
   'collab.mcp.noTerminals': 'No terminals in this workspace. An agent can open one (run_in_pane).',
-  'collab.mcp.cross.always_ask': 'Other workspaces: each access asks you first.',
-  'collab.mcp.cross.full_access': 'Other workspaces: reachable without asking.',
   'collab.mcp.openPanel': 'Open Agent Collaboration',
   'collab.agents.hint':
-    'Each agent with its live state, under the agent that started it. Messages go into an agent’s work by priority (its auto-wake, on unless you turn it off); a message to an agent with more permissions than its sender goes in only once you allowed it.',
+    'Each agent with its live state, under the agent that started it. Messages go into an agent’s work by priority (its auto-wake, on unless you turn it off); agents across your MCP-enabled workspaces collaborate directly without per-message approval popups.',
   'collab.agents.empty':
     'No collaboration agents yet. Turn on Collaboration MCP for a workspace, then start a chat there: its agent appears here.',
   'collab.agents.state.starting': 'Starting',
@@ -172,7 +167,7 @@ export const en = {
   'collab.agents.endNTitle': 'Remove {n} sessions from collaboration?',
   'collab.agents.endLive':
     'This cannot be undone. {names} may still run: from now on their collaboration calls are refused, and their queued messages and pending prompts are dropped.',
-  'collab.agents.settings': 'Permissions',
+  'collab.agents.settings': 'Settings',
   'collab.activity.hint':
     'What agents did through the collaboration tools in the last 24 hours, the latest first. What they said, typed or ran is not recorded.',
   'collab.activity.agent': 'Agent',
@@ -199,10 +194,6 @@ export const en = {
   'collab.activity.delivery.other': 'delivery: {status}',
   'collab.activity.terminal': 'terminal {id}',
   'collab.agents.wake': 'Auto-wake',
-  'collab.agents.tier': 'Tier',
-  'collab.agents.tier.restricted': 'Restricted',
-  'collab.agents.tier.standard': 'Standard',
-  'collab.agents.tier.full_access': 'Full Access',
   'collab.messages.hint':
     'An agent’s messages: those it received (still queued, or how they reached it) and those it sent, with what became of them. Kept on the hub 7 days, at most 16 KiB each and 500 to an agent.',
   'collab.messages.agent': 'Agent',
@@ -322,9 +313,7 @@ export const en = {
   'collab.approval.reason.end_user_agent': 'Stop or delete an agent no agent started',
   'collab.approval.reason.protected_terminal': 'Operate protected terminal',
   'collab.approval.reason.ui_focus_change': 'Change UI focus',
-  'collab.approval.reason.cross_workspace': 'Cross-workspace operation',
   'collab.approval.reason.browser_automation': 'Browser CDP automation',
-  'collab.approval.reason.privilege_escalation': 'Message an agent with more permissions than the sender',
   'collab.approval.reason.other': 'Operation that needs approval ({reason})',
   'collab.approval.action.list_terminal': 'List terminals',
   'collab.approval.action.read_terminal': 'Read a terminal',
@@ -402,4 +391,7 @@ export const en = {
   'collab.error.invalid_workspace': 'Invalid workspace ID: letters, digits, “.”, “_”, “:” and “-”, at most 128 characters.',
   'collab.error.session_not_found': 'The agent session is no longer there.',
   'collab.error.already_resolved': 'This prompt was answered already.',
+  'collab.error.workspace_unreachable': 'The target workspace is outside your collaboration pool.',
+  'collab.error.workspace_disabled': 'Collaboration MCP is disabled for the target workspace.',
+  'collab.error.already_superseded': 'This session was already handed over to another agent.',
 } as const;

@@ -16,7 +16,7 @@
 //   - Agents tab: the agents as a tree of who started whom, each with its
 //     nickname (changed in place), its chat's live state, whether it has its MCP
 //     server, Show / Stop / Delete (a session whose chat is gone: End), a menu of
-//     the same, and its auto-wake (on by default), tier & cross-workspace access
+//     the same, and its auto-wake (on by default)
 //   - Activity tab: what agents did through the tools, the latest first
 //   - Messages tab: an agent's messages, received (still queued, or how they
 //     reached it) and sent (what became of them)
@@ -71,7 +71,7 @@ import {
   Unplug,
   type LucideIcon,
 } from 'lucide-react';
-import { hasMessage, locale, t, type MessageKey } from '../../i18n';
+import { hasMessage, locale, t } from '../../i18n';
 import { choiceDialog, confirmDialog } from '../../dialog';
 import { openMenu, openMenuAt, type MenuEntry, type MenuItem } from '../../contextMenu';
 import { commandItem, commandsFor } from '../../commandItem';
@@ -144,7 +144,6 @@ import {
   loadMessages,
   removeWorkspace,
   saveManagedConfig,
-  setSessionPermissions,
   setSessionWake,
   setWorkspaceToggles,
   stopAgent,
@@ -182,7 +181,7 @@ import {
 } from './agents';
 import { linkText, MCP_STATUS, reasonText } from './reach';
 import { actionText, PageLink } from './Approvals';
-import { COLLAB_PLUGIN, CrossWorkspace, Tier, type CrossWorkspaceMode, type PermissionTier } from './constants';
+import { COLLAB_PLUGIN } from './constants';
 import type { Status } from '../../ui/status';
 import './collab.css';
 
@@ -205,15 +204,6 @@ const TABS: ReadonlyArray<readonly [TabId, LucideIcon]> = [
   [Tab.Messages, Inbox],
   [Tab.Config, FileCog],
 ];
-
-/** The cross-workspace modes as the choices offer them. */
-const CROSS_MODES: ReadonlyArray<readonly [CrossWorkspaceMode, MessageKey]> = [
-  [CrossWorkspace.AlwaysAsk, 'collab.workspaces.crossAlwaysAsk'],
-  [CrossWorkspace.FullAccess, 'collab.workspaces.crossFullAccess'],
-];
-
-/** The tiers, from the least to the most a session may do. */
-const TIERS: readonly PermissionTier[] = [Tier.Restricted, Tier.Standard, Tier.FullAccess];
 
 /** Items as a list in the user's language ("a, b, and c"). */
 const listText = (items: readonly string[]): string => new Intl.ListFormat(locale).format(items);
@@ -491,28 +481,6 @@ function Switch({
   );
 }
 
-/** How a session may reach other workspaces: one of two. */
-function CrossModeChoice({
-  value,
-  disabled,
-  onChange,
-}: {
-  value: CrossWorkspaceMode;
-  disabled?: boolean;
-  onChange: (mode: CrossWorkspaceMode) => void;
-}) {
-  return (
-    <Segmented
-      size="sm"
-      aria-label={t('collab.workspaces.crossMode')}
-      options={CROSS_MODES.map(([mode, label]) => ({ value: mode, label: t(label) }))}
-      value={value}
-      disabled={disabled}
-      onChange={onChange}
-    />
-  );
-}
-
 /** A row's buttons: one line, those that do not fit in its "⋯". The bar
  * asks its row for its width as its flex basis, so it has a row of its
  * own: in the row's column of lines that basis would be its height. */
@@ -729,11 +697,8 @@ function WorkspacesTab({
       setBusy(false);
     }
   };
-  const apply = (
-    n: string,
-    w: string,
-    patch: { mcpEnabled?: boolean; managedConfigEnabled?: boolean; crossWorkspaceMode?: CrossWorkspaceMode },
-  ) => run(() => setWorkspaceToggles(n, w, patch));
+  const apply = (n: string, w: string, patch: { mcpEnabled?: boolean; managedConfigEnabled?: boolean }) =>
+    run(() => setWorkspaceToggles(n, w, patch));
 
   /** The workspace as the sidebar has it, once this page read its layout. */
   const inLayout = (ws: CollabWorkspace) => layouts[ws.nodeId]?.layout?.workspaces.find((w) => w.id === ws.workspaceId);
@@ -1064,13 +1029,6 @@ function WorkspacesTab({
                   onChange={(on) => void apply(ws.nodeId, ws.workspaceId, { managedConfigEnabled: on })}
                 />
               </Setting>
-              <Setting label={t('collab.workspaces.crossMode')}>
-                <CrossModeChoice
-                  value={ws.crossWorkspaceMode}
-                  disabled={viewOnly || busy}
-                  onChange={(mode) => void apply(ws.nodeId, ws.workspaceId, { crossWorkspaceMode: mode })}
-                />
-              </Setting>
               <ItemActions label={nameOf(ws)} items={rowActions(ws)} />
             </div>
           )}
@@ -1122,7 +1080,6 @@ function ConfigureWorkspace({
   const workspaceId = pickedWorkspace ?? shownHere ?? choices[0]?.value;
   const [mcpEnabled, setMcpEnabled] = usePersistentState('collab.configure.mcp', false);
   const [managedConfigEnabled, setManagedConfigEnabled] = usePersistentState('collab.configure.managedConfig', false);
-  const [crossMode, setCrossMode] = usePersistentState<CrossWorkspaceMode>('collab.configure.cross', CrossWorkspace.AlwaysAsk);
   const blocked = busy
     ? ('running' as const)
     : !nodeId
@@ -1148,7 +1105,7 @@ function ConfigureWorkspace({
           if (!nodeId || !workspaceId || busy) return;
           const name = choices.find((w) => w.value === workspaceId)?.label ?? workspaceId;
           void run(async () => {
-            await setWorkspaceToggles(nodeId, workspaceId, { mcpEnabled, managedConfigEnabled, crossWorkspaceMode: crossMode });
+            await setWorkspaceToggles(nodeId, workspaceId, { mcpEnabled, managedConfigEnabled });
             // What came of it: the workspace's row shows the rest.
             showToast(t('collab.workspaces.applied', { name, machine: machines[nodeId]?.label ?? nodeId }));
             onClose();
@@ -1193,9 +1150,6 @@ function ConfigureWorkspace({
         </Setting>
         <Setting label={t('collab.workspaces.managedConfig')}>
           <Switch checked={managedConfigEnabled} label={t('collab.workspaces.managedConfig')} onChange={setManagedConfigEnabled} />
-        </Setting>
-        <Setting label={t('collab.workspaces.crossMode')}>
-          <CrossModeChoice value={crossMode} onChange={setCrossMode} />
         </Setting>
         <div className="collab-actions">
           <Tooltip disabledReason={blocked}>
@@ -1652,34 +1606,15 @@ function AgentsTab({ viewOnly, onWorkspaces }: { viewOnly: boolean; onWorkspaces
                 )}
                 <ItemActions label={agentName(s)} items={rowActions(s)} />
                 {settings && (
-                  <>
-                    <Setting label={t('collab.agents.wake')}>
-                      <Switch
-                        checked={s.wakeEnabled}
-                        label={t('collab.agents.wake')}
-                        disabled={viewOnly || busy}
-                        toggle="wake"
-                        onChange={(on) => void run(() => setSessionWake(s.sessionId, on))}
-                      />
-                    </Setting>
-                    <Setting label={t('collab.agents.tier')}>
-                      <Segmented
-                        size="sm"
-                        aria-label={t('collab.agents.tier')}
-                        options={TIERS.map((tier) => ({ value: tier, label: t(`collab.agents.tier.${tier}`) }))}
-                        value={s.permissions.tier}
-                        disabled={viewOnly || busy}
-                        onChange={(tier) => void run(() => setSessionPermissions(s.sessionId, { tier }))}
-                      />
-                    </Setting>
-                    <Setting label={t('collab.workspaces.crossMode')}>
-                      <CrossModeChoice
-                        value={s.permissions.crossWorkspace}
-                        disabled={viewOnly || busy}
-                        onChange={(mode) => void run(() => setSessionPermissions(s.sessionId, { crossWorkspace: mode }))}
-                      />
-                    </Setting>
-                  </>
+                  <Setting label={t('collab.agents.wake')}>
+                    <Switch
+                      checked={s.wakeEnabled}
+                      label={t('collab.agents.wake')}
+                      disabled={viewOnly || busy}
+                      toggle="wake"
+                      onChange={(on) => void run(() => setSessionWake(s.sessionId, on))}
+                    />
+                  </Setting>
                 )}
               </div>
             );

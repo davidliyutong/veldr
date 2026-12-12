@@ -33,8 +33,6 @@ const session = (over: Partial<CollabSession> = {}): CollabSession => ({
   chat: true,
   nickname: 'Fixer',
   wakeEnabled: true,
-  permissions: { tier: 'standard', crossWorkspace: 'always_ask' },
-  effectivePermissions: { tier: 'standard', crossWorkspace: 'always_ask' },
   createdAt: 1,
   updatedAt: 1,
   ...over,

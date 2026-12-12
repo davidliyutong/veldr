@@ -8,16 +8,14 @@ import { DB, openShared } from '#shared/store/index.ts';
 import { Fail } from '#kernel/fail.ts';
 import {
   MESSAGE_RETENTION_MS,
-  type AgentPermissions,
   type CollabMessage,
   type CollabSession,
-  type CrossWorkspaceMode,
   type MessageStatus,
   type MessageVia,
   type ManagedConfigRelease,
   type NodeConfigActivation,
   type ObjectKind,
-  type PermissionTier,
+  type SupersedeSessionInput,
   type TrackedObject,
   type WorkspaceRef,
   type WorkspaceState,
@@ -132,7 +130,6 @@ export class CollabStore {
         workspaceKey: workspaceKey(ref),
         mcpEnabled: defaults.mcpEnabled,
         managedConfigEnabled: defaults.managedConfigEnabled,
-        crossWorkspaceMode: 'always_ask',
         explicit: false,
         updatedAt: 0,
       };
@@ -149,7 +146,7 @@ export class CollabStore {
   setWorkspace(
     nodeId: string,
     workspaceId: string,
-    patch: { mcpEnabled?: boolean; managedConfigEnabled?: boolean; crossWorkspaceMode?: CrossWorkspaceMode },
+    patch: { mcpEnabled?: boolean; managedConfigEnabled?: boolean; ownerUser?: string },
     defaults: { mcpEnabled: boolean; managedConfigEnabled: boolean } = { mcpEnabled: false, managedConfigEnabled: false },
   ): { before: WorkspaceState; after: WorkspaceState } {
     const ref = this.verifyWorkspace({ nodeId, workspaceId });
@@ -158,22 +155,22 @@ export class CollabStore {
       const before = this.getWorkspace(ref.nodeId, ref.workspaceId, defaults);
       const mcpEnabled = patch.mcpEnabled ?? before.mcpEnabled;
       const managedConfigEnabled = patch.managedConfigEnabled ?? before.managedConfigEnabled;
-      const crossWorkspaceMode = patch.crossWorkspaceMode ?? before.crossWorkspaceMode;
+      const ownerUser = patch.ownerUser !== undefined ? patch.ownerUser : (before.ownerUser ?? '');
       const updatedAt = this.now();
       db.run(
-        `INSERT INTO collab_workspaces (hub_id, node_id, workspace_id, mcp_enabled, managed_config_enabled, cross_workspace_mode, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO collab_workspaces (hub_id, node_id, workspace_id, mcp_enabled, managed_config_enabled, cross_workspace_mode, owner_user, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'always_ask', ?, ?)
          ON CONFLICT (hub_id, node_id, workspace_id) DO UPDATE SET
            mcp_enabled = excluded.mcp_enabled,
            managed_config_enabled = excluded.managed_config_enabled,
-           cross_workspace_mode = excluded.cross_workspace_mode,
+           owner_user = CASE WHEN excluded.owner_user != '' THEN excluded.owner_user ELSE collab_workspaces.owner_user END,
            updated_at = excluded.updated_at`,
         ref.hubId,
         ref.nodeId,
         ref.workspaceId,
         mcpEnabled ? 1 : 0,
         managedConfigEnabled ? 1 : 0,
-        crossWorkspaceMode,
+        ownerUser,
         updatedAt,
       );
       const after: WorkspaceState = {
@@ -183,7 +180,7 @@ export class CollabStore {
         workspaceKey: workspaceKey(ref),
         mcpEnabled,
         managedConfigEnabled,
-        crossWorkspaceMode,
+        ...(ownerUser ? { ownerUser } : {}),
         explicit: true,
         updatedAt,
       };
@@ -243,11 +240,20 @@ export class CollabStore {
     return sessionsStore.deleteWorkspace(this.ctx, nodeId, workspaceId);
   }
 
-  setSessionPermissions(
-    sessionId: string,
-    patch: { tier?: PermissionTier; crossWorkspace?: CrossWorkspaceMode; permissions?: AgentPermissions },
-  ): CollabSession {
-    return sessionsStore.setSessionPermissions(this.ctx, sessionId, patch);
+  sessionOwnersInWorkspace(nodeId: string, workspaceId: string): Set<string> {
+    return sessionsStore.sessionOwnersInWorkspace(this.ctx, nodeId, workspaceId);
+  }
+
+  listSuperseded(nodeId?: string): Array<{ fromSessionId: string; toSessionId: string; nodeId: string }> {
+    return sessionsStore.listSuperseded(this.ctx, nodeId);
+  }
+
+  resolveActiveSessionId(sessionId: string, maxHops = 16): { targetId: string; redirectedFrom?: string } {
+    return sessionsStore.resolveActiveSessionId(this.ctx, sessionId, maxHops);
+  }
+
+  supersedeSessionTx(input: SupersedeSessionInput): sessionsStore.SupersedeTxResult {
+    return sessionsStore.supersedeSessionTx(this.ctx, input);
   }
 
   setSessionStatus(sessionId: string, status: CollabSession['status']): void {
@@ -295,6 +301,10 @@ export class CollabStore {
     return messagesStore.getMessage(this.ctx, messageId);
   }
 
+  getMessageByDeliveryId(fromSessionId: string, toSessionId: string, deliveryId: string): CollabMessage | undefined {
+    return messagesStore.getMessageByDeliveryId(this.ctx, fromSessionId, toSessionId, deliveryId);
+  }
+
   /** Moves a queued message on (delivered, withdrawn or failed): true when
    * it was queued. */
   settleMessage(messageId: string, status: Exclude<MessageStatus, 'queued'>, o: { via?: MessageVia; error?: string } = {}): boolean {
@@ -320,6 +330,10 @@ export class CollabStore {
 
   repliesTo(messageIds: readonly string[]): Map<string, string[]> {
     return messagesStore.repliesTo(this.ctx, messageIds);
+  }
+
+  pendingSubjectsTo(fromSessionIds: readonly string[], toSessionId: string): string[] {
+    return messagesStore.pendingSubjectsTo(this.ctx, fromSessionIds, toSessionId);
   }
 
   oldestMessageAt(): number | undefined {

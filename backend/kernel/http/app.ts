@@ -11,7 +11,7 @@ import type { z } from 'zod';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { whoOf, type Audit, type AuditFields } from '../audit.ts';
-import { atLeast, levelAllows, type Access, type DeviceClass, type Level } from '../access/index.ts';
+import { atLeast, deviceClassAllows, levelAllows, type Access, type DeviceClass, type Level } from '../access/index.ts';
 import { requestTarget } from '../access/target.ts';
 import { Fail, failOf, forbidden, unknownMachine } from '../fail.ts';
 import type { Machine } from '../machines/machine.ts';
@@ -107,6 +107,13 @@ export class Http {
           o.access.hasAnyGrant(who, client)
         ) {
           level = 'view';
+        } else if (
+          decision.reason === 'no_grant' &&
+          target.perMachinePlugin &&
+          deviceClassAllows(deviceClass, target.operation) &&
+          o.access.hasPluginMachineGrant(who, client, target.perMachinePlugin, 'operate')
+        ) {
+          level = 'operate';
         } else {
           o.audit.log(who, 'denied.access', {
             path: c.req.path,
