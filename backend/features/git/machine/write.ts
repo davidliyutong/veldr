@@ -10,6 +10,7 @@ import {
   fchmodSync,
   fstatSync,
   fsyncSync,
+  lstatSync,
   mkdtempSync,
   readFileSync,
   readSync,
@@ -296,6 +297,27 @@ function writeAllSync(fd: number, buf: Buffer): void {
 
 type WorktreeRead = { kind: 'file'; bytes: Buffer; mode: number; size: number; mtime: number } | { kind: 'missing' } | { kind: 'unsafe' };
 
+/** Verifies that `rel` has no `.git` segment and that no intermediate directory
+ * under `rootReal` is a symbolic link or non-directory. */
+function verifyNoSymlinkParents(rootReal: string, rel: string): 'ok' | 'missing' | 'unsafe' {
+  const parts = rel.split('/');
+  if (parts.some((s) => s === '' || s === '.' || s === '..' || s.toLowerCase() === '.git')) {
+    return 'unsafe';
+  }
+  let cur = rootReal;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = posix.join(cur, parts[i]);
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return 'unsafe';
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      return code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'unsafe';
+    }
+  }
+  return 'ok';
+}
+
 /** Opens a regular worktree file without following symlinks and reads up to MAX_BLOB bytes. */
 function readWorktreeRegular(fullPath: string): WorktreeRead {
   let fd: number;
@@ -510,17 +532,16 @@ export async function writeIndex(r: Repo, p: Params, changeMs: number, hooks?: W
   }
 
   let rootReal: string;
-  let dirReal: string;
   try {
     rootReal = await realpath(r.root);
-    dirReal = await realpath(posix.dirname(posix.join(r.root, rel)));
   } catch {
     return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_missing' };
   }
-  if (dirReal !== rootReal && !dirReal.startsWith(rootReal + '/')) {
-    return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
-  }
-  const fullPath = posix.join(dirReal, posix.basename(rel));
+  const parentCheck = verifyNoSymlinkParents(rootReal, rel);
+  if (parentCheck === 'missing') return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_missing' };
+  if (parentCheck !== 'ok') return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
+  const fullPath = posix.join(rootReal, rel);
+  const parentDir = posix.dirname(fullPath);
   const wt = readWorktreeRegular(fullPath);
   if (wt.kind === 'missing') return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_missing' };
   if (wt.kind !== 'file') return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
@@ -565,13 +586,16 @@ export async function writeIndex(r: Repo, p: Params, changeMs: number, hooks?: W
     await hooks.beforeWorktreeWrite({ repo: r.root, path: rel, fullPath });
   }
 
-  // Re-verify worktree content right before atomic writeback.
+  // Re-verify parent directories and worktree content right before atomic writeback.
+  if (verifyNoSymlinkParents(rootReal, rel) !== 'ok') {
+    return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
+  }
   const wtAgain = readWorktreeRegular(fullPath);
   if (wtAgain.kind !== 'file' || !wtAgain.bytes.equals(wt.bytes)) {
     return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
   }
 
-  const tmpWtPath = posix.join(dirReal, `.git-wt-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+  const tmpWtPath = posix.join(parentDir, `.git-wt-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
   let tmpFd: number | undefined;
   let wtRenamed = false;
   try {
@@ -589,9 +613,12 @@ export async function writeIndex(r: Repo, p: Params, changeMs: number, hooks?: W
     fsyncSync(tmpFd);
     closeQuietly(tmpFd);
     tmpFd = undefined;
+    if (verifyNoSymlinkParents(rootReal, rel) !== 'ok') {
+      return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
+    }
     renameSync(tmpWtPath, fullPath);
     wtRenamed = true;
-    const finalSt = statSync(fullPath);
+    const finalSt = lstatSync(fullPath);
     return {
       oid: newOid,
       mode: targetMode,

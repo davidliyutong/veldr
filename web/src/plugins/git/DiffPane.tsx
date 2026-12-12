@@ -730,7 +730,11 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
           const byteSize = new TextEncoder().encode(text).byteLength;
           copy.markSaved({ raw: text, savedAt: at, indexMeta: { exists: true, oid: res.oid, mode: res.mode, size: byteSize } });
           if (res.worktreeSync === 'synced_equal' && res.worktreeStat) {
-            workingCopies.notifyExternalFileSync({ kind: 'written', m, path: absPath, text, stat: res.worktreeStat });
+            const monacoRef = created?.monaco;
+            workingCopies.notifyExternalFileSync(
+              { kind: 'written', m, path: absPath, text, stat: res.worktreeStat },
+              monacoRef ? (fileModel, nextText) => applyText(monacoRef, fileModel as TextModel, nextText, true) : undefined,
+            );
           } else if (res.worktreeSync === 'synced_merged' && res.worktreeStat) {
             workingCopies.notifyExternalFileSync({ kind: 'changed', m, path: absPath, stat: res.worktreeStat });
           }
@@ -761,7 +765,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
         return false;
       }
     };
-    copy?.setSaveAdapter((force) => saveRef.current(force));
+    copy?.setHolderSaveAdapter(m, pane, (force) => saveRef.current(force));
     if (copy) {
       offCopy = copy.subscribe((ev) => {
         if (disposed) return;
@@ -968,12 +972,12 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
         model?.modified.dispose();
         return;
       }
-      if (copy.holders.size <= 1) copy.setSaveAdapter(backgroundSave);
       if (copyRef.current === copy) copyRef.current = undefined;
       const keep = !discardOnRelease.current;
       if (copy.dirty && keep) dirtyDiffs.add(pane);
       workingCopies.release(copy.uri, m, pane, {
         keepIfDirty: keep,
+        detachedSave: backgroundSave,
         detachedState: model ? ({ key, original: model.original, right: sides.current.right } satisfies DetachedDiffState) : undefined,
         detachedCleanup: () => {
           dirtyDiffs.delete(pane);

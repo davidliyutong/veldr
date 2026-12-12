@@ -310,7 +310,7 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
       pane,
     );
     copyRef.current = copy;
-    copy.setSaveAdapter(() => performSaveRef.current());
+    copy.setHolderSaveAdapter(m, pane, () => performSaveRef.current());
     const unsub = copy.subscribe(() => {
       if (!mountedRef.current || copyRef.current !== copy) return;
       const st = copy.whiteboard;
@@ -331,10 +331,10 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
       if (copyRef.current === copy) copyRef.current = undefined;
       const keep = !readOnlyRef.current && !discardedRef.current && copy.dirty && !!copy.whiteboard;
       if (keep) {
-        copy.setSaveAdapter(makeDetachedWhiteboardSaver(copy, boardId));
         const shouldFlush = !conflictRef.current && !savingRef.current && !tooLargeRef.current;
         workingCopies.release(uri, m, pane, {
           keepIfDirty: true,
+          detachedSave: makeDetachedWhiteboardSaver(copy, boardId),
           flushSave: shouldFlush ? () => copy.save() : undefined,
         });
       } else {

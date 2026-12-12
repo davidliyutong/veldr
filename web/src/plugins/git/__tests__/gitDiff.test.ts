@@ -1241,7 +1241,7 @@ describe('DiffPane', () => {
       expect(host.querySelector('[data-notice="symlink"]')?.textContent).toBe(t('git.diff.symlinkNote'));
     });
 
-    it('retains a dirty staged WorkingCopy across unmount and saves via writeIndex (never FileExplorerService.write)', async () => {
+    it('retains a dirty staged WorkingCopy across unmount and saves via writeIndex (never FileExplorerService.write), syncing open clean file models with BOM stripped', async () => {
       const view = { id: 'd1', plugin: 'git', kind: 'diff', repo: ROOT, path: 'f.txt', mode: 'staged' };
       useTerms.setState({
         machines: {
@@ -1254,8 +1254,15 @@ describe('DiffPane', () => {
           } as never,
         },
       });
+      // Simulate an open clean EditorPane on the same worktree file.
+      const fileUri = fileCopyUri('m', `${ROOT}/f.txt`);
+      const fileCopy = workingCopies.acquire({ uri: fileUri, kind: 'file', m: 'm', path: `${ROOT}/f.txt`, name: 'f.txt' }, 'view:ed1');
+      const fileModel = new FakeModel('a\nb\nc\n', fakeUri({ scheme: 'file', path: `${ROOT}/f.txt`, query: 'm=m' }));
+      fileCopy.attachModel(fileModel);
+      fileCopy.markLoaded({ raw: 'a\nb\nc\n', fileVersion: { size: 6, mtime: 5000 } });
+
       await render({ mode: 'staged' });
-      await act(async () => editor.model!.modified.setValue('a\nb\ndetached-staged\n'));
+      await act(async () => editor.model!.modified.setValue('\ufeffa\nb\ndetached-staged\n'));
       await flush();
 
       // Unmount while pane stays in layout (e.g. tab switch / eviction).
@@ -1271,8 +1278,13 @@ describe('DiffPane', () => {
       expect(ok).toBe(true);
       expect(writes).toHaveLength(0);
       const req = posts.find((p) => p.path.endsWith('/writeIndex'));
-      expect(req?.body).toMatchObject({ repo: ROOT, path: 'f.txt', text: 'a\nb\ndetached-staged\n' });
+      expect(req?.body).toMatchObject({ repo: ROOT, path: 'f.txt', text: '\ufeffa\nb\ndetached-staged\n' });
       expect(workingCopies.get(gitIndexCopyUri('m', ROOT, 'f.txt'))).toBeUndefined();
+      // Open clean EditorPane's live model updated with leading BOM stripped into fileVersion.bom.
+      expect(fileModel.getValue()).toBe('a\nb\ndetached-staged\n');
+      expect(fileCopy.fileVersion?.bom).toBe(true);
+      expect(fileCopy.fileVersion?.mtime).toBe(7000);
+      expect(fileCopy.dirty).toBe(false);
     });
 
     it('auto-saves dirty staged edits before hunk unstage and whole-file unstage', async () => {

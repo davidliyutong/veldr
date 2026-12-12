@@ -146,7 +146,8 @@ export class WorkingCopy {
 
   readonly holders = new Set<string>();
   readonly owners = new Map<string, OwnerEntry>();
-  private saveAdapter?: SaveAdapter;
+  private readonly holderSavers = new Map<string, SaveAdapter>();
+  private detachedSaveAdapter?: SaveAdapter;
   private readonly listeners = new Set<(ev: WorkingCopyEvent) => void>();
   private readonly onSyncUnsaved: (copy: WorkingCopy) => void;
   private readonly onDisposeCopy: (copy: WorkingCopy) => void;
@@ -179,8 +180,21 @@ export class WorkingCopy {
     if (this.dirty) this.onSyncUnsaved(this);
   }
 
+  /** Registers (or removes) a mounted holder's save adapter keyed by (m, pane). */
+  setHolderSaveAdapter(m: string, pane: string, adapter: SaveAdapter | undefined): void {
+    const k = paneKey(m, pane);
+    if (adapter) this.holderSavers.set(k, adapter);
+    else this.holderSavers.delete(k);
+  }
+
+  /** Registers (or clears) the fallback save adapter used when no holder is mounted. */
+  setDetachedSaveAdapter(adapter: SaveAdapter | undefined): void {
+    this.detachedSaveAdapter = adapter;
+  }
+
+  /** Sets the fallback save adapter (used by detached callers and tests). */
   setSaveAdapter(adapter: SaveAdapter | undefined): void {
-    this.saveAdapter = adapter;
+    this.detachedSaveAdapter = adapter;
   }
 
   /** Attaches the canonical Monaco ITextModel to this working copy and wires a
@@ -255,10 +269,20 @@ export class WorkingCopy {
     }
   }
 
-  /** Runs the registered save adapter (works both when mounted and when detached). */
+  /** Runs a live mounted holder's save adapter when mounted, or falls back to
+   * the detached save adapter when no holder is mounted. */
   async save(force = false): Promise<boolean> {
-    if (!this.saveAdapter) return false;
-    const ok = await this.saveAdapter(force);
+    let adapter: SaveAdapter | undefined;
+    for (const k of this.holders) {
+      const h = this.holderSavers.get(k);
+      if (h) {
+        adapter = h;
+        break;
+      }
+    }
+    adapter ??= this.detachedSaveAdapter;
+    if (!adapter) return false;
+    const ok = await adapter(force);
     if (ok && !this.dirty && this.holders.size === 0 && !this.disposed) {
       this.onDisposeCopy(this);
     }
@@ -287,6 +311,7 @@ export class WorkingCopy {
     const entry = this.owners.get(k);
     this.owners.delete(k);
     this.holders.delete(k);
+    this.holderSavers.delete(k);
     const guard = getUnsaved(m, pane);
     if (guard?.resource === this.uri) setUnsaved(m, pane, undefined);
     entry?.detachedCleanup?.();
@@ -298,6 +323,8 @@ export class WorkingCopy {
     this.disposed = true;
     this.modelSub?.dispose?.();
     this.modelSub = undefined;
+    this.holderSavers.clear();
+    this.detachedSaveAdapter = undefined;
     for (const entry of this.owners.values()) {
       const guard = getUnsaved(entry.m, entry.pane);
       if (guard?.resource === this.uri) setUnsaved(entry.m, entry.pane, undefined);
@@ -319,6 +346,8 @@ export interface ReleaseOptions {
   detachedState?: unknown;
   /** Runs if the detached pane is dropped or saved clean without remounting. */
   detachedCleanup?: () => void;
+  /** Fallback save adapter used once no holders remain mounted. */
+  detachedSave?: SaveAdapter;
   /** Whether to retain a dirty copy after the last holder unmounts (default true). */
   keepIfDirty?: boolean;
   /** Optional background save triggered immediately when unmounting dirty (e.g. whiteboard). */
@@ -405,6 +434,8 @@ export class WorkingCopyRegistry {
     }
     const k = paneKey(m, pane);
     copy.holders.delete(k);
+    copy.setHolderSaveAdapter(m, pane, undefined);
+    if (opts?.detachedSave) copy.setDetachedSaveAdapter(opts.detachedSave);
     const keep = copy.dirty && (opts?.keepIfDirty ?? true) && !isPaneGone(m, pane);
     if (keep) {
       const owner = copy.owners.get(k) ?? { m, pane };
@@ -548,17 +579,25 @@ export class WorkingCopyRegistry {
   /** Notifies both the matching file:// WorkingCopy and external listeners (fileCache)
    * when an operation like git writeIndex synchronized the working tree on disk. */
   notifyExternalFileSync(ev: ExternalFileSyncEvent, applyCleanModel?: (model: WorkingCopyModel, text: string) => void): void {
-    for (const fn of [...this.externalFileListeners]) fn(ev);
-    const copy = this.get(fileCopyUri(ev.m, ev.path));
-    if (!copy) return;
     if (ev.kind === 'written') {
-      const nextVer: FileBaseline = { ...ev.stat, bom: copy.fileVersion?.bom };
+      const hasBom = ev.text.startsWith('\ufeff');
+      const cleanText = hasBom ? ev.text.slice(1) : ev.text;
+      const nextVer: FileBaseline = { size: ev.stat.size, mtime: ev.stat.mtime, bom: ev.stat.bom ?? hasBom };
+      const normalizedEv: ExternalFileSyncEvent = { kind: 'written', m: ev.m, path: ev.path, text: cleanText, stat: nextVer };
+      for (const fn of [...this.externalFileListeners]) fn(normalizedEv);
+      const copy = this.get(fileCopyUri(ev.m, ev.path));
+      if (!copy) return;
       if (!copy.dirty) {
+        if (copy.model && !applyCleanModel) {
+          // Never advance baseline without updating the live model: trigger a clean disk re-read instead.
+          copy.emit({ type: 'external-changed', stat: nextVer });
+          return;
+        }
         if (copy.model && applyCleanModel) {
-          applyCleanModel(copy.model, ev.text);
+          applyCleanModel(copy.model, cleanText);
         }
         copy.markLoaded({
-          raw: ev.text,
+          raw: cleanText,
           fileVersion: nextVer,
           savedAt: copy.model?.getAlternativeVersionId() ?? copy.savedAt,
           checkedAt: Date.now(),
@@ -567,9 +606,12 @@ export class WorkingCopyRegistry {
       } else {
         copy.emit({ type: 'external-changed', stat: nextVer });
       }
-    } else {
-      copy.emit({ type: 'external-changed', stat: ev.stat });
+      return;
     }
+    for (const fn of [...this.externalFileListeners]) fn(ev);
+    const copy = this.get(fileCopyUri(ev.m, ev.path));
+    if (!copy) return;
+    copy.emit({ type: 'external-changed', stat: ev.stat });
   }
 
   /** Disposes every WorkingCopy (for test cleanup). */

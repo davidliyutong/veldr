@@ -285,6 +285,7 @@ import { docViewState } from '../lib/docViewState';
 import { codeDocView, markdownDocView } from '../plugins/files/editor/viewState';
 import { dropEdit } from '../unsaved';
 import { unsavedPanes } from '../state/panes';
+import { workingCopies } from '../editor/workingCopy';
 import { noteMoved, resetMoves } from '../plugins/files/moved';
 import { useDownloads } from '../download';
 import { registerQuickDiff } from '../plugins/files/quickDiff';
@@ -501,11 +502,57 @@ describe('EditorPane', () => {
       expect(hosts[0].querySelector('[data-notice="conflict"]')).toBeNull();
       expect(hosts[1].querySelector('[data-notice="conflict"]')).toBeNull();
 
-      // Closing pane 0 keeps the shared model alive while pane 1 still holds it.
-      await act(async () => roots[0].render(null));
-      expect(models.size).toBe(1);
-      // Closing pane 1 disposes the clean shared model; reopening creates it again.
+      // Edit again, close the newer holder (pane 1 leaves layout and unmounts), and
+      // verify saving via pane 0's unsaved guard still runs pane 0's live save adapter
+      // rather than pane 1's dead ref.
+      await act(async () => {
+        useTerms.setState({
+          machines: {
+            m: {
+              layout: {
+                version: 2,
+                selected: 0,
+                workspaces: [
+                  {
+                    id: 'w1',
+                    name: 'w',
+                    cwd: '/home/u',
+                    selected: 0,
+                    tabs: [
+                      {
+                        root: { view: { id: 'v0', plugin: 'files', kind: 'editor', path: '/home/u/notes.txt' } },
+                        focused: 'view:v0',
+                      },
+                    ],
+                  },
+                ],
+              },
+            } as never,
+          },
+        });
+      });
+      await act(async () => sharedModel.setValue('after pane 1 closed'));
+      await flush();
       await act(async () => roots[1].render(null));
+      await flush();
+      expect(models.size).toBe(1);
+      const guards = unsavedPanes('m', ['view:v0']);
+      expect(guards).toHaveLength(1);
+      let saved = false;
+      await act(async () => {
+        saved = await guards[0].save();
+      });
+      expect(saved).toBe(true);
+      await flush();
+      expect(writes).toHaveLength(3);
+      expect(writes[2].body).toBe('after pane 1 closed');
+      expect(hosts[0].querySelector('.files-dirty')).toBeNull();
+
+      // Closing pane 0 disposes the clean shared model; reopening creates it again.
+      await act(async () => {
+        useTerms.setState({ machines: {} });
+      });
+      await act(async () => roots[0].render(null));
       expect(models.size).toBe(0);
       await renderSplit(1);
       expect(created()).toEqual(['m=m', 'm=m']);
@@ -514,6 +561,37 @@ describe('EditorPane', () => {
       hosts.forEach((h) => h.remove());
       separate = false;
     }
+  });
+
+  it('reloads a clean EditorPane when external file sync has no applyCleanModel (never advancing baseline over stale model) and strips BOM', async () => {
+    await render();
+    const model = editor.model!;
+    expect(model.getValue()).toBe('hello');
+
+    // Disk now has a UTF-8 BOM-prefixed file written externally (e.g. detached staged save without Monaco ref).
+    file = { text: '\ufefffrom-staged\n', size: 15, mtime: 8000 };
+    await act(async () => {
+      workingCopies.notifyExternalFileSync({
+        kind: 'written',
+        m: 'm',
+        path: '/home/u/notes.txt',
+        text: '\ufefffrom-staged\n',
+        stat: { size: 15, mtime: 8000 },
+      });
+    });
+    await flush();
+    await flush();
+
+    // EditorPane re-read disk, updated its live model without a literal BOM, and preserved bom: true for future saves.
+    expect(model.getValue()).toBe('from-staged\n');
+    expect(host.querySelector('.files-dirty')).toBeNull();
+    await act(async () => model.setValue('from-staged-edited\n'));
+    await act(async () => {
+      const ev = new KeyboardEvent('keydown', { key: 's', metaKey: isMac, ctrlKey: !isMac, bubbles: true, cancelable: true });
+      host.querySelector('.files-editor')!.dispatchEvent(ev);
+    });
+    await flush();
+    expect(new TextDecoder('utf-8', { ignoreBOM: true }).decode(writes.at(-1)!.raw)).toBe('\ufefffrom-staged-edited\n');
   });
 
   // The chord is each editor's own: with two panes mounted, Cmd+S in one

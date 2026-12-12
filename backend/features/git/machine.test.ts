@@ -1784,4 +1784,36 @@ describe.skipIf(!process.env.EXTENDED_TESTS || !hasGit)('writeIndex staged editi
     },
     SLOW,
   );
+
+  test(
+    'refuses worktree writeback through an in-repo symlinked intermediate directory (e.g. pointing into .git/hooks)',
+    async () => {
+      g = await gitRig();
+      const dir = g.newRepo('symlink-dir-repo');
+      const hookPath = join(dir, '.git', 'hooks', 'pre-commit');
+      mkdirSync(join(dir, '.git', 'hooks'), { recursive: true });
+      writeFileSync(hookPath, '#!/bin/sh\necho original\n', { mode: 0o755 });
+      mkdirSync(join(dir, 'sub'), { recursive: true });
+      symlinkSync('../.git/hooks', join(dir, 'sub', 'linkdir'));
+
+      // Stage an index entry whose path traverses sub/linkdir into .git/hooks.
+      const initOid = spawnSync('git', ['hash-object', '-w', '--stdin'], {
+        cwd: dir,
+        env: setupEnv(g.home),
+        input: '#!/bin/sh\necho original\n',
+        encoding: 'utf8',
+      }).stdout.trim();
+      g.sh(dir, 'update-index', '--add', '--cacheinfo', `100755,${initOid},sub/linkdir/pre-commit`);
+
+      const res = await g.call('writeIndex', {
+        repo: dir,
+        path: 'sub/linkdir/pre-commit',
+        text: '#!/bin/sh\necho pwned\n',
+        expectedOid: initOid,
+      });
+      expect(res.worktreeSync).toBe('index_only_changed');
+      expect(readFileSync(hookPath, 'utf8')).toBe('#!/bin/sh\necho original\n');
+    },
+    SLOW,
+  );
 });

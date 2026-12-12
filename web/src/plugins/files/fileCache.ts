@@ -55,8 +55,10 @@ useStore.subscribe((s) => {
 // staged index writeback) updates or merges a file on disk.
 workingCopies.onExternalFileSync((ev) => {
   if (ev.kind === 'written') {
-    const existing = cache.get(cacheKey(ev.m, ev.path));
-    putCachedFile(ev.m, ev.path, ev.text, { ...ev.stat, bom: existing?.version.bom }, Date.now());
+    const hasBom = ev.text.startsWith('\ufeff');
+    const cleanText = hasBom ? ev.text.slice(1) : ev.text;
+    const bom = ev.stat.bom ?? hasBom;
+    putCachedFile(ev.m, ev.path, cleanText, { size: ev.stat.size, mtime: ev.stat.mtime, bom }, Date.now());
   } else {
     dropCachedFile(ev.m, ev.path);
   }

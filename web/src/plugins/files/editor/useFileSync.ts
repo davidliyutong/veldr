@@ -337,7 +337,7 @@ export function useFileSync({
         return false;
       }
     };
-    copy.setSaveAdapter((force) => saveRef.current(force));
+    copy.setHolderSaveAdapter(m, pane, (force) => saveRef.current(force));
 
     const offCopy = copy.subscribe((ev) => {
       if (disposed || loadKeyRef.current !== currentKey) return;
@@ -445,9 +445,8 @@ export function useFileSync({
       // Dispose this pane's Monaco view (preserving viewState; WorkingCopy owns the shared model).
       editorCleanupRef.current?.();
       editorCleanupRef.current = undefined;
-      if (copy.holders.size <= 1) copy.setSaveAdapter(backgroundSave);
       if (copyRef.current === copy) copyRef.current = undefined;
-      workingCopies.release(copy.uri, m, pane);
+      workingCopies.release(copy.uri, m, pane, { detachedSave: backgroundSave });
     };
   }, [m, pane, path, currentKey, isMarkdown, checkDisk, retry, editorCleanupRef, lifecycleRef]);
 
