@@ -1,33 +1,32 @@
 import { describe, expect, test } from 'bun:test';
 import { Fail } from '#kernel/fail.ts';
+import { assertNoTransferableSecretsOrApprovals, evaluateActionPolicy, QuestionManager, SensitiveActionGate } from './policy.ts';
 import {
-  ApprovalManager,
-  assertNoTransferableSecretsOrApprovals,
-  defaultPermissions,
-  evaluateActionPolicy,
-  intersectPermissions,
-  isPrivilegeEscalation,
-  QuestionManager,
-} from './policy.ts';
-import { FIRST_WAVE_AGENT_KINDS, isFirstWaveAgentKind, type CollabSession, type TrackedObject, workspaceKey } from './types.ts';
+  agentCanSteer,
+  FIRST_WAVE_AGENT_KINDS,
+  isFirstWaveAgentKind,
+  type CollabSession,
+  type TrackedObject,
+  workspaceKey,
+} from './types.ts';
 
 function makeSession(overrides: Partial<CollabSession> = {}): CollabSession {
   const hubId = overrides.hubId ?? 'hub_1';
   const nodeId = overrides.nodeId ?? 'node_a';
   const workspaceId = overrides.workspaceId ?? 'ws_1';
   const wsKey = `${hubId}/${nodeId}/${workspaceId}`;
-  const perms = overrides.permissions ?? defaultPermissions(wsKey, 'standard', 'always_ask');
+  const agentKind = overrides.agentKind ?? 'claude';
   return {
     sessionId: overrides.sessionId ?? 'sess_1',
     hubId,
     nodeId,
     workspaceId,
     workspaceKey: wsKey,
-    agentKind: overrides.agentKind ?? 'claude',
+    ownerUser: overrides.ownerUser ?? 'owner',
+    agentKind,
+    canSteer: overrides.canSteer ?? agentCanSteer(agentKind),
     cwd: overrides.cwd ?? '/repo',
     status: overrides.status ?? 'idle',
-    permissions: perms,
-    effectivePermissions: overrides.effectivePermissions ?? perms,
     wakeEnabled: overrides.wakeEnabled ?? false,
     chainDepth: overrides.chainDepth ?? 0,
     createdAt: 1000,
@@ -35,12 +34,17 @@ function makeSession(overrides: Partial<CollabSession> = {}): CollabSession {
   };
 }
 
-describe('collab policy & workspace scoping (§9.2)', () => {
-  test('supports exact first-wave agent kinds only', () => {
+describe('collab policy & SensitiveActionGate', () => {
+  test('supports exact first-wave agent kinds and steer capabilities', () => {
     expect(FIRST_WAVE_AGENT_KINDS).toEqual(['claude', 'codex', 'agy', 'kimi', 'grok']);
     for (const k of FIRST_WAVE_AGENT_KINDS) expect(isFirstWaveAgentKind(k)).toBe(true);
     expect(isFirstWaveAgentKind('opencode')).toBe(false);
     expect(isFirstWaveAgentKind('unknown')).toBe(false);
+    expect(agentCanSteer('claude')).toBe(true);
+    expect(agentCanSteer('codex')).toBe(true);
+    expect(agentCanSteer('agy')).toBe(false);
+    expect(agentCanSteer('kimi')).toBe(false);
+    expect(agentCanSteer('grok')).toBe(false);
   });
 
   test('validates workspace identity components', () => {
@@ -49,7 +53,7 @@ describe('collab policy & workspace scoping (§9.2)', () => {
     expect(() => workspaceKey({ hubId: 'hub_1', nodeId: 'a/b', workspaceId: 'ws' })).toThrow(Fail);
   });
 
-  test('same-workspace defaults allow read & input, but require confirmation for sensitive actions', () => {
+  test('flat pool allows inter-agent & workspace actions, retaining only the 5 sensitive confirmations', () => {
     const s = makeSession();
     const userTerm: TrackedObject = {
       objectId: 't1',
@@ -65,15 +69,23 @@ describe('collab policy & workspace scoping (§9.2)', () => {
     };
     const agentTerm: TrackedObject = { ...userTerm, objectId: 't2', owner: 'agent', createdBySession: s.sessionId };
     const protectedTerm: TrackedObject = { ...agentTerm, objectId: 't3', protected: true };
+    const userAgent: TrackedObject = { ...userTerm, objectId: 'a_user', objectKind: 'agent', owner: 'user' };
+    const poolAgent: TrackedObject = {
+      ...userTerm,
+      objectId: 'a_child',
+      objectKind: 'agent',
+      workspaceId: 'ws_2',
+      workspaceKey: `${s.hubId}/${s.nodeId}/ws_2`,
+      owner: 'agent',
+      createdBySession: 'other_in_pool',
+    };
 
-    // Normal read & input allowed in same workspace.
+    // Normal read, input, and messaging are allowed without approval popups.
     expect(
       evaluateActionPolicy({
         session: s,
         workspaceMcpEnabled: true,
-        targetWorkspaceKey: s.workspaceKey,
         action: 'read_terminal',
-        capability: 'read',
         targetObject: userTerm,
       }),
     ).toEqual({ decision: 'allow' });
@@ -81,146 +93,108 @@ describe('collab policy & workspace scoping (§9.2)', () => {
       evaluateActionPolicy({
         session: s,
         workspaceMcpEnabled: true,
-        targetWorkspaceKey: s.workspaceKey,
         action: 'send_text',
-        capability: 'input',
         targetObject: userTerm,
+      }),
+    ).toEqual({ decision: 'allow' });
+    expect(
+      evaluateActionPolicy({
+        session: s,
+        workspaceMcpEnabled: true,
+        action: 'message_agent',
       }),
     ).toEqual({ decision: 'allow' });
 
-    // Closing an agent's own non-protected terminal in same workspace is allowed.
+    // Closing an agent-owned terminal in the same user's pool is allowed.
     expect(
       evaluateActionPolicy({
         session: s,
         workspaceMcpEnabled: true,
-        targetWorkspaceKey: s.workspaceKey,
         action: 'close_terminal',
-        capability: 'manageTerminals',
         targetObject: agentTerm,
+        targetInSameUserPool: true,
         closingTerminal: true,
       }),
     ).toEqual({ decision: 'allow' });
 
-    // Closing a user terminal requires user confirmation.
+    // 1. Closing a user terminal requires user confirmation.
     expect(
       evaluateActionPolicy({
         session: s,
         workspaceMcpEnabled: true,
-        targetWorkspaceKey: s.workspaceKey,
         action: 'close_terminal',
-        capability: 'manageTerminals',
         targetObject: userTerm,
+        targetInSameUserPool: true,
         closingTerminal: true,
       }),
     ).toMatchObject({ decision: 'approve', reason: 'close_user_terminal' });
 
-    // Operating a protected terminal (even agent-owned) requires user confirmation.
+    // 2. Operating a protected terminal (even agent-owned) requires user confirmation.
     expect(
       evaluateActionPolicy({
         session: s,
         workspaceMcpEnabled: true,
-        targetWorkspaceKey: s.workspaceKey,
         action: 'send_text',
-        capability: 'input',
         targetObject: protectedTerm,
       }),
     ).toMatchObject({ decision: 'approve', reason: 'protected_terminal' });
 
-    // Changing UI focus requires user confirmation.
+    // 3. Stopping an agent started by another agent in the same user's pool (even in ws_2) is allowed;
+    // stopping a user-started agent requires confirmation.
     expect(
       evaluateActionPolicy({
         session: s,
         workspaceMcpEnabled: true,
-        targetWorkspaceKey: s.workspaceKey,
+        action: 'stop_agent',
+        targetObject: poolAgent,
+        targetInSameUserPool: true,
+        endingAgent: true,
+      }),
+    ).toEqual({ decision: 'allow' });
+    expect(
+      evaluateActionPolicy({
+        session: s,
+        workspaceMcpEnabled: true,
+        action: 'stop_agent',
+        targetObject: userAgent,
+        targetInSameUserPool: true,
+        endingAgent: true,
+      }),
+    ).toMatchObject({ decision: 'approve', reason: 'end_user_agent' });
+
+    // 4. Changing UI focus requires user confirmation.
+    expect(
+      evaluateActionPolicy({
+        session: s,
+        workspaceMcpEnabled: true,
         action: 'open_file',
-        capability: 'uiActions',
         changesFocus: true,
       }),
     ).toMatchObject({ decision: 'approve', reason: 'ui_focus_change' });
+
+    // 5. Browser automation always requires user confirmation.
+    expect(
+      evaluateActionPolicy({
+        session: s,
+        workspaceMcpEnabled: true,
+        action: 'browser_act:click',
+        browserAutomation: true,
+      }),
+    ).toMatchObject({ decision: 'approve', reason: 'browser_automation' });
 
     // Disabled MCP immediately denies everything.
     expect(
       evaluateActionPolicy({
         session: s,
         workspaceMcpEnabled: false,
-        targetWorkspaceKey: s.workspaceKey,
         action: 'read_terminal',
-        capability: 'read',
       }),
     ).toMatchObject({ decision: 'deny', code: 'collab_mcp_disabled' });
   });
 
-  test('cross-workspace enforces Always Ask by default and permits Full Access when explicitly enabled', () => {
-    const askSession = makeSession({ permissions: defaultPermissions('hub_1/node_a/ws_1', 'standard', 'always_ask') });
-    const fullSession = makeSession({ permissions: defaultPermissions('hub_1/node_a/ws_1', 'full_access', 'full_access') });
-    const otherWs = 'hub_1/node_b/ws_2';
-
-    expect(
-      evaluateActionPolicy({
-        session: askSession,
-        workspaceMcpEnabled: true,
-        targetWorkspaceKey: otherWs,
-        action: 'read_terminal',
-        capability: 'read',
-      }),
-    ).toMatchObject({ decision: 'approve', reason: 'cross_workspace' });
-
-    expect(
-      evaluateActionPolicy({
-        session: fullSession,
-        workspaceMcpEnabled: true,
-        targetWorkspaceKey: otherWs,
-        action: 'read_terminal',
-        capability: 'read',
-      }),
-    ).toEqual({ decision: 'allow' });
-
-    // Full Access still requires confirmation for UI focus changes or protected terminals.
-    expect(
-      evaluateActionPolicy({
-        session: fullSession,
-        workspaceMcpEnabled: true,
-        targetWorkspaceKey: otherWs,
-        action: 'open_file',
-        capability: 'uiActions',
-        changesFocus: true,
-      }),
-    ).toMatchObject({ decision: 'approve', reason: 'ui_focus_change' });
-  });
-
-  test('chain permission intersection and low->high privilege escalation detection', () => {
-    const low = defaultPermissions('hub_1/node_a/ws_1', 'restricted', 'always_ask');
-    const std = defaultPermissions('hub_1/node_a/ws_1', 'standard', 'always_ask');
-    const high = defaultPermissions('hub_1/node_a/ws_1', 'full_access', 'full_access');
-
-    const inter = intersectPermissions(low, high);
-    expect(inter.tier).toBe('restricted');
-    expect(inter.crossWorkspace).toBe('always_ask');
-    expect(inter.read).toBe(true);
-    expect(inter.input).toBe(false);
-    expect(inter.manageTerminals).toBe(false);
-    expect(inter.allowedWorkspaces).toEqual(['hub_1/node_a/ws_1']);
-
-    const interStdHigh = intersectPermissions(std, high);
-    expect(interStdHigh.tier).toBe('standard');
-    expect(interStdHigh.crossWorkspace).toBe('always_ask');
-
-    // Low -> High is escalation; High -> Low and Same -> Same are not.
-    expect(isPrivilegeEscalation(low, std)).toBe(true);
-    expect(isPrivilegeEscalation(std, high)).toBe(true);
-    expect(isPrivilegeEscalation(low, high)).toBe(true);
-    expect(isPrivilegeEscalation(high, std)).toBe(false);
-    expect(isPrivilegeEscalation(high, low)).toBe(false);
-    expect(isPrivilegeEscalation(std, std)).toBe(false);
-
-    // Different workspace scope is also escalation if receiver reaches workspaces sender does not.
-    const ws2 = defaultPermissions('hub_1/node_b/ws_2', 'standard', 'always_ask');
-    expect(isPrivilegeEscalation(std, ws2)).toBe(true);
-  });
-
-  test('approval binding rejects wrong session, wrong object, wrong action, and reuse', async () => {
+  test('SensitiveActionGate rejects wrong session, wrong object, wrong action, and reuse', async () => {
     let clock = 10_000;
-    const mgr = new ApprovalManager({ now: () => clock });
+    const mgr = new SensitiveActionGate({ now: () => clock });
     const ws = { hubId: 'hub_1', nodeId: 'node_a', workspaceId: 'ws_1' };
     const wsKey = workspaceKey(ws);
 

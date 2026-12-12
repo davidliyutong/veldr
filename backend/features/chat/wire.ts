@@ -61,6 +61,8 @@ export const HubCode = {
   Timeout: 'timeout',
   /** The machine's chat host is of an earlier build and does not support the requested capability (e.g. Mode.Auto). */
   ChatHostOutdated: 'chat_host_outdated',
+  /** The chat was explicitly handed over to a successor agent and is read-only. */
+  HandedOver: 'handed_over',
 } as const;
 
 /** The longest message a page sends, in bytes: a command with a prompt of

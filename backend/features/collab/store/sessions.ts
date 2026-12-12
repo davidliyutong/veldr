@@ -1,20 +1,18 @@
-// SQLite operations for agent sessions and tracked workspace objects.
+// SQLite operations for agent sessions, supersession chains, and tracked workspace objects.
 import { randomBytes } from 'node:crypto';
+import { OWNER_USER } from '#kernel/access/types.ts';
 import { Fail } from '#kernel/fail.ts';
-import { defaultPermissions } from '../policy.ts';
 import {
   isFirstWaveAgentKind,
-  type AgentPermissions,
+  type CollabMessage,
   type CollabSession,
-  type CrossWorkspaceMode,
   type ObjectKind,
   type ObjectOwner,
-  type PermissionTier,
+  type SupersedeSessionInput,
   type TrackedObject,
   validCollabId,
-  workspaceKey,
 } from '../types.ts';
-import { toObject, toSession, type ObjectRow, type SessionRow, type StoreContext } from './schema.ts';
+import { toMessage, toObject, toSession, type MessageRow, type ObjectRow, type SessionRow, type StoreContext } from './schema.ts';
 
 export interface RegisterSessionInput {
   sessionId?: string;
@@ -23,14 +21,12 @@ export interface RegisterSessionInput {
   /** The principal that started the session's chain (sessionOrigin);
    * principal by default. */
   origin?: string;
+  /** Authenticated hub user who owns this session's trust pool (defaults to OWNER_USER). */
+  ownerUser?: string;
   nodeId: string;
   workspaceId: string;
   agentKind: string;
   cwd: string;
-  tier?: PermissionTier;
-  crossWorkspace?: CrossWorkspaceMode;
-  permissions?: AgentPermissions;
-  effectivePermissions?: AgentPermissions;
   /** Its messages are delivered into its work (on unless false). */
   wakeEnabled?: boolean;
   chainId?: string;
@@ -57,23 +53,19 @@ export function registerSession(ctx: StoreContext, input: RegisterSessionInput):
   }
   if (!input.principal) throw new Fail('unauthenticated', 401, 'a session is bound to an authenticated caller');
   const ref = ctx.verifyWorkspace({ nodeId: input.nodeId, workspaceId: input.workspaceId });
-  const wsKey = workspaceKey(ref);
   const sessionId = input.sessionId ?? `sess_${randomBytes(12).toString('hex')}`;
   if (!validCollabId(sessionId)) throw new Fail('invalid_session_id', 400, 'invalid sessionId');
   const now = ctx.now();
-  const basePerms = input.permissions ?? defaultPermissions(wsKey, input.tier ?? 'standard', input.crossWorkspace ?? 'always_ask');
-  const effPerms = input.effectivePermissions ?? basePerms;
+  const ownerUser = input.ownerUser?.trim() || OWNER_USER;
   const db = ctx.open();
   const res = db.run(
     `INSERT INTO collab_sessions (
       session_id, hub_id, node_id, workspace_id, agent_kind, cwd, status,
-      permissions_json, effective_permissions_json, wake_enabled, chain_id, chain_depth, created_at, updated_at, principal, origin
-    ) VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      permissions_json, effective_permissions_json, wake_enabled, chain_id, chain_depth, created_at, updated_at, principal, origin, owner_user
+    ) VALUES (?, ?, ?, ?, ?, ?, 'idle', '{}', '{}', ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (session_id) DO UPDATE SET
       cwd = excluded.cwd,
       status = 'idle',
-      permissions_json = excluded.permissions_json,
-      effective_permissions_json = excluded.effective_permissions_json,
       updated_at = excluded.updated_at
     WHERE collab_sessions.principal = excluded.principal AND collab_sessions.hub_id = excluded.hub_id`,
     sessionId,
@@ -82,8 +74,6 @@ export function registerSession(ctx: StoreContext, input: RegisterSessionInput):
     ref.workspaceId,
     input.agentKind,
     input.cwd,
-    JSON.stringify(basePerms),
-    JSON.stringify(effPerms),
     input.wakeEnabled === false ? 0 : 1,
     input.chainId ?? null,
     input.chainDepth ?? 0,
@@ -91,6 +81,7 @@ export function registerSession(ctx: StoreContext, input: RegisterSessionInput):
     now,
     input.principal,
     input.origin ?? input.principal,
+    ownerUser,
   );
   if (Number(res.changes) === 0) throw new Fail('session_exists', 409, 'the session id belongs to another caller');
   return getSession(ctx, sessionId)!;
@@ -188,29 +179,185 @@ export function deleteWorkspace(ctx: StoreContext, nodeId: string, workspaceId: 
   });
 }
 
-export function setSessionPermissions(
-  ctx: StoreContext,
-  sessionId: string,
-  patch: { tier?: PermissionTier; crossWorkspace?: CrossWorkspaceMode; permissions?: AgentPermissions },
-): CollabSession {
-  const existing = getSession(ctx, sessionId);
-  if (!existing) throw new Fail('session_not_found', 404, 'agent session not found');
-  const nextPerms: AgentPermissions =
-    patch.permissions ??
-    defaultPermissions(
-      existing.workspaceKey,
-      patch.tier ?? existing.permissions.tier,
-      patch.crossWorkspace ?? existing.permissions.crossWorkspace,
+/** Distinct owner_user values of active (or all) sessions in a workspace. */
+export function sessionOwnersInWorkspace(ctx: StoreContext, nodeId: string, workspaceId: string): Set<string> {
+  const rows = ctx
+    .open()
+    .all<{ owner_user: string }>(
+      "SELECT DISTINCT owner_user FROM collab_sessions WHERE hub_id = ? AND node_id = ? AND workspace_id = ? AND status != 'closed'",
+      ctx.hubId(),
+      nodeId,
+      workspaceId,
     );
+  return new Set(rows.map((r) => r.owner_user || OWNER_USER));
+}
+
+/** Lists all superseded session links (fromSessionId -> toSessionId) on this hub. */
+export function listSuperseded(ctx: StoreContext, nodeId?: string): Array<{ fromSessionId: string; toSessionId: string; nodeId: string }> {
   const db = ctx.open();
-  db.run(
-    'UPDATE collab_sessions SET permissions_json = ?, effective_permissions_json = ?, updated_at = ? WHERE session_id = ?',
-    JSON.stringify(nextPerms),
-    JSON.stringify(nextPerms),
-    ctx.now(),
-    sessionId,
+  const rows = nodeId
+    ? db.all<{ session_id: string; superseded_by: string; node_id: string }>(
+        'SELECT session_id, superseded_by, node_id FROM collab_sessions WHERE hub_id = ? AND node_id = ? AND superseded_by IS NOT NULL',
+        ctx.hubId(),
+        nodeId,
+      )
+    : db.all<{ session_id: string; superseded_by: string; node_id: string }>(
+        'SELECT session_id, superseded_by, node_id FROM collab_sessions WHERE hub_id = ? AND superseded_by IS NOT NULL',
+        ctx.hubId(),
+      );
+  return rows.map((r) => ({ fromSessionId: r.session_id, toSessionId: r.superseded_by, nodeId: r.node_id }));
+}
+
+/** Resolves any supersession chain starting at sessionId (max 16 hops, cycle-checked). */
+export function resolveActiveSessionId(ctx: StoreContext, sessionId: string, maxHops = 16): { targetId: string; redirectedFrom?: string } {
+  const db = ctx.open();
+  const hub = ctx.hubId();
+  let cur = sessionId;
+  const visited = new Set<string>([cur]);
+  let hops = 0;
+  while (hops < maxHops) {
+    const row = db.get<{ superseded_by: string | null }>(
+      'SELECT superseded_by FROM collab_sessions WHERE session_id = ? AND hub_id = ?',
+      cur,
+      hub,
+    );
+    const next = row?.superseded_by;
+    if (!next) return hops === 0 ? { targetId: cur } : { targetId: cur, redirectedFrom: sessionId };
+    if (visited.has(next)) {
+      throw new Fail('supersession_cycle', 409, 'session supersession chain contains a cycle');
+    }
+    visited.add(next);
+    cur = next;
+    hops++;
+  }
+  const tail = db.get<{ superseded_by: string | null }>(
+    'SELECT superseded_by FROM collab_sessions WHERE session_id = ? AND hub_id = ?',
+    cur,
+    hub,
   );
-  return getSession(ctx, sessionId)!;
+  if (tail?.superseded_by) {
+    throw new Fail('supersession_cycle', 409, 'session supersession chain exceeded maximum depth');
+  }
+  return { targetId: cur, redirectedFrom: sessionId };
+}
+
+export interface SupersedeTxResult {
+  from: CollabSession;
+  to: CollabSession;
+  idempotent: boolean;
+  reparentedChildren: string[];
+  redirectedMessages: CollabMessage[];
+}
+
+/** Atomically supersedes fromSessionId with toSessionId: marks from closed +
+ * superseded_by (single successor; idempotent on same target; already_superseded
+ * on a different target), reparents child collab_objects, and redirects queued
+ * messages to toSessionId. Same ownerUser only. */
+export function supersedeSessionTx(ctx: StoreContext, input: SupersedeSessionInput): SupersedeTxResult {
+  if (!validCollabId(input.fromSessionId) || !validCollabId(input.toSessionId)) {
+    throw new Fail('invalid_session_id', 400, 'invalid sessionId');
+  }
+  if (input.fromSessionId === input.toSessionId) {
+    throw new Fail('invalid_params', 400, 'cannot supersede a session with itself');
+  }
+  const db = ctx.open();
+  const hub = ctx.hubId();
+  return db.update(() => {
+    const from = getSession(ctx, input.fromSessionId);
+    if (!from) throw new Fail('session_not_found', 404, 'source session not found');
+    const to = getSession(ctx, input.toSessionId);
+    if (!to) throw new Fail('session_not_found', 404, 'target session not found');
+    if (from.ownerUser !== to.ownerUser) {
+      throw new Fail('workspace_unreachable', 403, 'cannot supersede a session across different users');
+    }
+    if (from.supersededBy) {
+      if (from.supersededBy === to.sessionId) {
+        return { from, to, idempotent: true, reparentedChildren: [], redirectedMessages: [] };
+      }
+      throw new Fail('already_superseded', 409, `session ${from.sessionId} was already superseded by ${from.supersededBy}`);
+    }
+    if (to.status === 'closed' || to.supersededBy) {
+      throw new Fail('recipient_not_found', 409, 'target session is already closed or superseded');
+    }
+    // Guard against creating a cycle (e.g. toSessionId already superseded by an ancestor of fromSessionId).
+    const resolvedTo = resolveActiveSessionId(ctx, to.sessionId);
+    if (resolvedTo.targetId === from.sessionId) {
+      throw new Fail('supersession_cycle', 409, 'supersession would create a cycle');
+    }
+
+    const now = ctx.now();
+    const supersededAt = new Date(now).toISOString();
+    db.run(
+      "UPDATE collab_sessions SET status = 'closed', superseded_by = ?, superseded_at = ?, updated_at = ? WHERE session_id = ? AND hub_id = ?",
+      to.sessionId,
+      supersededAt,
+      now,
+      from.sessionId,
+      hub,
+    );
+    db.run(
+      'UPDATE collab_sessions SET supersedes = COALESCE(supersedes, ?), updated_at = ? WHERE session_id = ? AND hub_id = ?',
+      from.sessionId,
+      now,
+      to.sessionId,
+      hub,
+    );
+
+    const childRows = db.all<{ object_id: string; object_kind: string }>(
+      'SELECT object_id, object_kind FROM collab_objects WHERE hub_id = ? AND created_by_session = ? AND object_id != ?',
+      hub,
+      from.sessionId,
+      from.sessionId,
+    );
+    const reparentedChildren = childRows.filter((r) => r.object_kind === 'agent').map((r) => r.object_id);
+    if (childRows.length > 0) {
+      db.run(
+        'UPDATE collab_objects SET created_by_session = ? WHERE hub_id = ? AND created_by_session = ? AND object_id != ?',
+        to.sessionId,
+        hub,
+        from.sessionId,
+        from.sessionId,
+      );
+    }
+
+    const queuedRows = db.all<MessageRow>(
+      "SELECT * FROM collab_messages WHERE hub_id = ? AND to_session_id = ? AND status = 'queued' ORDER BY created_at ASC, rowid ASC",
+      hub,
+      from.sessionId,
+    );
+    const redirectedMessages: CollabMessage[] = [];
+    for (const row of queuedRows) {
+      if (row.delivery_id) {
+        const dup = db.get<{ id: string }>(
+          'SELECT id FROM collab_messages WHERE to_session_id = ? AND delivery_id = ?',
+          to.sessionId,
+          row.delivery_id,
+        );
+        if (dup) {
+          db.run("UPDATE collab_messages SET status = 'withdrawn' WHERE id = ?", row.id);
+          continue;
+        }
+      }
+      const orig = row.redirected_from || from.sessionId;
+      db.run(
+        'UPDATE collab_messages SET to_session_id = ?, to_workspace_key = ?, redirected_from = ? WHERE id = ?',
+        to.sessionId,
+        to.workspaceKey,
+        orig,
+        row.id,
+      );
+      const updated = db.get<MessageRow>('SELECT * FROM collab_messages WHERE id = ?', row.id);
+      if (updated) redirectedMessages.push(toMessage(updated));
+    }
+
+    return {
+      from: getSession(ctx, from.sessionId)!,
+      to: getSession(ctx, to.sessionId)!,
+      idempotent: false,
+      reparentedChildren,
+      redirectedMessages,
+    };
+  });
 }
 
 export function setSessionStatus(ctx: StoreContext, sessionId: string, status: CollabSession['status']): void {

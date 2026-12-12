@@ -8,6 +8,7 @@ import type { Logger } from '#shared/lib/log.ts';
 import type { Header } from '#shared/proto/agentproto/index.ts';
 import type { Protocol } from '#shared/proto/protocol.ts';
 import type { Caller } from './access/caller.ts';
+import type { DeviceClass } from './access/types.ts';
 import type { Audit } from './audit.ts';
 import type { CallOptions } from './agent.ts';
 import type { Module as SettingsModule, Settings } from './config/settings/index.ts';
@@ -87,6 +88,10 @@ export interface FeatureContext {
    * changes of the grants (access/caller.ts). c.var.level is the request's,
    * fixed when it arrived, and names no machine. */
   caller(c: Ctx): Caller;
+  /** A caller for a stored user identity (e.g. an agent session's ownerUser
+   * calling MCP tools over a node connection): evaluates the user's live
+   * grants on any target machine without an HTTP request context. */
+  callerForUser(user: string | undefined, client?: Client, deviceClass?: DeviceClass): Caller;
   /** Drops what every feature keeps for a removed machine (onForget). */
   forget(machine: string): void;
 

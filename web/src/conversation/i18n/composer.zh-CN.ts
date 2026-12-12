@@ -52,6 +52,7 @@ export const composerZhCN: Record<keyof typeof composerEn, string> = {
   'conversation.error.upgrading': '在智能体空闲之前，此机器的对话仍由另一个版本的应用运行：请稍后重试。',
   'conversation.error.not_running': '机器上现在没有运行对话，仅查看的窗口也不会启动它们。',
   'conversation.error.timeout': '机器没有及时响应。',
+  'conversation.error.handed_over': '此对话已移交给另一个智能体，当前为只读状态。',
   'conversation.waiting': '{agent} 正在等待你的回答。',
   'conversation.showWaiting': '查看',
   'conversation.failed': '{agent} 意外停止了。',

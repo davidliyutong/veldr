@@ -612,16 +612,6 @@ describe('a message the user withdraws', () => {
         toWorkspaceKey: 'hub_s/gpu/ws',
         subject: 'Task',
         body,
-        effectivePermissions: {
-          tier: 'standard',
-          crossWorkspace: 'always_ask',
-          read: true,
-          input: true,
-          manageTerminals: false,
-          manageAgents: false,
-          uiActions: false,
-          allowedWorkspaces: [],
-        },
       }).message;
     const queued = send('Run the tests');
     const r = await h.req('POST', `/api/p/collab/messages/${queued.id}/withdraw`);

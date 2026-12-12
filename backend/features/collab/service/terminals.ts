@@ -1,12 +1,15 @@
 // Terminal MCP tools: list_terminal, read_terminal, send_text, send_keys, wait_for, run_in_pane, close_terminal.
 import { Fail } from '#kernel/fail.ts';
+import type { Level } from '#kernel/access/types.ts';
 import { type CollabSession, type TerminalInfo, type TrackedObject, validCollabId, workspaceKey } from '../types.ts';
+import { assertSameUserPool } from './approvals.ts';
 import { clampWaitMs, encodeTerminalKeys, sleepAbortable, validCleanPosixPath, type ServiceContext } from './types.ts';
 
 async function resolveTargetTerminal(
   ctx: ServiceContext,
   session: CollabSession,
   args: Record<string, unknown>,
+  requiredLevel: Level,
   signal?: AbortSignal,
 ): Promise<{ nodeId: string; terminalId: string; workspaceId: string; tracked?: TrackedObject }> {
   const nodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId;
@@ -14,6 +17,13 @@ async function resolveTargetTerminal(
   if (!validCollabId(nodeId)) throw new Fail('invalid_node', 400, 'invalid nodeId');
   if (!terminalId || terminalId.length > 128 || /[\x00-\x1f\x7f/]/.test(terminalId)) {
     throw new Fail('invalid_terminal', 400, 'invalid terminalId');
+  }
+  if (typeof args.workspaceId === 'string' && args.workspaceId) {
+    if (!validCollabId(args.workspaceId)) throw new Fail('invalid_workspace', 400, 'invalid workspaceId');
+    assertSameUserPool(ctx, session, nodeId, args.workspaceId);
+  }
+  if (!ctx.authorizeNode(session, nodeId, 'terminal', undefined, requiredLevel)) {
+    throw new Fail('forbidden', 403, `user '${session.ownerUser}' lacks '${requiredLevel}' permission for 'terminal' on node ${nodeId}`);
   }
   const storeObj = ctx.store.getObject(terminalId);
   const rawTracked = storeObj?.objectKind === 'terminal' ? storeObj : undefined;
@@ -67,13 +77,7 @@ async function resolveTargetTerminal(
   return { nodeId, terminalId, workspaceId, tracked: targetObject };
 }
 
-export async function toolListTerminal(
-  ctx: ServiceContext,
-  session: CollabSession,
-  args: Record<string, unknown>,
-  approvalId: string | undefined,
-  signal: AbortSignal,
-) {
+export async function toolListTerminal(ctx: ServiceContext, session: CollabSession, args: Record<string, unknown>, signal: AbortSignal) {
   const nodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId;
   const workspaceId = typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId;
   await ctx.enforcePolicy({
@@ -83,8 +87,8 @@ export async function toolListTerminal(
     objectId: `node:${nodeId}/ws:${workspaceId}`,
     objectKind: 'terminal',
     action: 'list_terminal',
-    capability: 'read',
-    approvalId,
+    operation: 'terminal',
+    requiredLevel: 'view',
     signal,
   });
   const raw: TerminalInfo[] = ctx.terminals ? await ctx.terminals.list(nodeId, signal) : [];
@@ -110,7 +114,7 @@ export async function toolReadTerminal(
   approvalId: string | undefined,
   signal: AbortSignal,
 ) {
-  const { nodeId, terminalId, workspaceId, tracked } = await resolveTargetTerminal(ctx, session, args, signal);
+  const { nodeId, terminalId, workspaceId, tracked } = await resolveTargetTerminal(ctx, session, args, 'view', signal);
   await ctx.enforcePolicy({
     session,
     targetNodeId: nodeId,
@@ -118,7 +122,8 @@ export async function toolReadTerminal(
     objectId: terminalId,
     objectKind: 'terminal',
     action: 'read_terminal',
-    capability: 'read',
+    operation: 'terminal',
+    requiredLevel: 'view',
     targetObject: tracked,
     approvalId,
     detail: { terminalId },
@@ -141,7 +146,7 @@ export async function toolSendText(
   const text = typeof args.text === 'string' ? args.text : '';
   if (!text) throw new Fail('invalid_params', 400, 'send_text requires non-empty text');
   if (Buffer.byteLength(text, 'utf8') > 64 * 1024) throw new Fail('text_too_large', 413, 'text exceeds 64 KiB');
-  const { nodeId, terminalId, workspaceId, tracked } = await resolveTargetTerminal(ctx, session, args, signal);
+  const { nodeId, terminalId, workspaceId, tracked } = await resolveTargetTerminal(ctx, session, args, 'operate', signal);
   await ctx.enforcePolicy({
     session,
     targetNodeId: nodeId,
@@ -149,7 +154,8 @@ export async function toolSendText(
     objectId: terminalId,
     objectKind: 'terminal',
     action: 'send_text',
-    capability: 'input',
+    operation: 'terminal',
+    requiredLevel: 'operate',
     targetObject: tracked,
     approvalId,
     detail: { terminalId, bytes: Buffer.byteLength(text, 'utf8') },
@@ -172,7 +178,7 @@ export async function toolSendKeys(
     throw new Fail('invalid_params', 400, 'send_keys requires 1-64 key strings');
   }
   const encoded = encodeTerminalKeys(keys as string[]);
-  const { nodeId, terminalId, workspaceId, tracked } = await resolveTargetTerminal(ctx, session, args, signal);
+  const { nodeId, terminalId, workspaceId, tracked } = await resolveTargetTerminal(ctx, session, args, 'operate', signal);
   await ctx.enforcePolicy({
     session,
     targetNodeId: nodeId,
@@ -180,7 +186,8 @@ export async function toolSendKeys(
     objectId: terminalId,
     objectKind: 'terminal',
     action: 'send_keys',
-    capability: 'input',
+    operation: 'terminal',
+    requiredLevel: 'operate',
     targetObject: tracked,
     approvalId,
     detail: { terminalId, keys },
@@ -210,7 +217,7 @@ export async function toolWaitFor(
     }
   }
   const timeoutMs = clampWaitMs(typeof args.timeoutSec === 'number' ? args.timeoutSec : undefined, ctx.defaultWaitSeconds());
-  const { nodeId, terminalId, workspaceId, tracked } = await resolveTargetTerminal(ctx, session, args, signal);
+  const { nodeId, terminalId, workspaceId, tracked } = await resolveTargetTerminal(ctx, session, args, 'view', signal);
   await ctx.enforcePolicy({
     session,
     targetNodeId: nodeId,
@@ -218,7 +225,8 @@ export async function toolWaitFor(
     objectId: terminalId,
     objectKind: 'terminal',
     action: 'wait_for',
-    capability: 'read',
+    operation: 'terminal',
+    requiredLevel: 'view',
     targetObject: tracked,
     approvalId,
     detail: { terminalId, timeoutMs },
@@ -270,7 +278,8 @@ export async function toolRunInPane(
     objectId,
     objectKind: 'terminal',
     action: 'run_in_pane',
-    capability: 'manageTerminals',
+    operation: 'terminal',
+    requiredLevel: 'operate',
     changesFocus: focus,
     approvalId,
     detail: { nodeId, workspaceId, command, focus },
@@ -314,7 +323,7 @@ export async function toolCloseTerminal(
   approvalId: string | undefined,
   signal: AbortSignal,
 ) {
-  const { nodeId, terminalId, workspaceId, tracked } = await resolveTargetTerminal(ctx, session, args, signal);
+  const { nodeId, terminalId, workspaceId, tracked } = await resolveTargetTerminal(ctx, session, args, 'operate', signal);
   await ctx.enforcePolicy({
     session,
     targetNodeId: nodeId,
@@ -322,7 +331,8 @@ export async function toolCloseTerminal(
     objectId: terminalId,
     objectKind: 'terminal',
     action: 'close_terminal',
-    capability: 'manageTerminals',
+    operation: 'terminal',
+    requiredLevel: 'operate',
     targetObject: tracked,
     closingTerminal: true,
     approvalId,

@@ -33,7 +33,7 @@ import { ChatHeaderActions, folderMenu, stateLabel, useChatKind } from './ChatHe
 import { agentName, brandKindIcon, chatPaneClosed, forkChat, openChat, openSideChat, useChatUi } from './ops';
 import { FINAL } from '../../conversation/chatSourceCore';
 import { useChatSource } from './source';
-import { chatGone, chatTitle, follow, liveKey, useChats } from './state';
+import { chatGone, chatTitle, follow, liveKey, useChatHandedOverTo, useChats } from './state';
 import { chatRef } from './view';
 
 export { stateLabel, useChatKind };
@@ -98,6 +98,9 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
   const live = useChats((s) => s.live[liveKey(m, chat)]);
   const st = useChats((s) => s.states[m]?.[chat]);
   const gone = useChats((s) => chatGone(s, m, chat));
+  const handedOverTo = useChatHandedOverTo(m, chat);
+  const handedOverTarget = useChats((s) => (handedOverTo ? s.states[m]?.[handedOverTo] : undefined));
+  const handedOverTitle = useChats((s) => (handedOverTo ? chatTitle(m, handedOverTo, s) : ''));
   const viewOnly = useStore((s) => s.viewOnly);
   const allowFull = useSettings((s) => fullAccessAllowed(s.values, m));
   const compactOptions = useSettings((s) => compactOptionsEnabled(s.values));
@@ -223,6 +226,20 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
           data-chat-notice="failed"
         />
       )}
+      {!gone && handedOverTo && (
+        <NoticeBar
+          tone="neutral"
+          text={t('chat.handedOver', { target: handedOverTitle || handedOverTo })}
+          actions={[
+            {
+              label: t('chat.openTakeover'),
+              primary: true,
+              onPress: () => void openChat(m, handedOverTo, handedOverTarget?.kind ?? '', pane),
+            },
+          ]}
+          data-chat-notice="handed-over"
+        />
+      )}
       {stderr && <Stderr text={stderr} />}
       {!gone && source && (
         <div
@@ -260,14 +277,14 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
             branch={branch}
             onProjectMenu={cwd ? (e) => openMenu(e, folderMenu(m, cwd)) : undefined}
             onBranchOpen={gitEnabled ? () => showPanel('git') : undefined}
-            viewOnly={viewOnly}
+            viewOnly={viewOnly || !!handedOverTo}
             allowFull={allowFull}
             compactOptions={compactOptions}
             minimap={minimap}
             agentIcon={agentIcon}
             modelPicker={modelPicker}
             onFork={viewOnly ? undefined : onFork}
-            onSideChat={viewOnly || gone ? undefined : onSideChat}
+            onSideChat={viewOnly || gone || !!handedOverTo ? undefined : onSideChat}
             onOpenChat={onOpenChat}
             onOpenFile={onOpenFile}
           />

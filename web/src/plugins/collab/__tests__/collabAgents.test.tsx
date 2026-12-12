@@ -197,8 +197,6 @@ describe('the Agents and Activity tabs', () => {
     cwd: '/repo',
     status: 'idle',
     wakeEnabled: false,
-    permissions: { tier: 'standard', crossWorkspace: 'always_ask' },
-    effectivePermissions: { tier: 'standard', crossWorkspace: 'always_ask' },
     createdAt: 1,
     updatedAt: 1,
     ...o,
@@ -262,11 +260,11 @@ describe('the Agents and Activity tabs', () => {
     expect(bar.parentElement!.classList.contains('collab-item-actions')).toBe(true);
     expect(bar.parentElement!.parentElement).toBe(row('chat_1'));
     expect(row('chat_1').querySelector('[data-action="settings"] svg')).toBeNull();
-    // Its settings, each a line that puts the control under its name when
-    // the line has no room for both.
+    // Its settings (Auto-wake only — tier and cross-workspace selectors removed),
+    // each a line that puts the control under its name when narrow.
     await act(async () => row('chat_1').querySelector<HTMLButtonElement>('[data-action="settings"]')!.click());
     const settings = [...row('chat_1').querySelectorAll('.collab-setting')];
-    expect(settings).toHaveLength(3);
+    expect(settings).toHaveLength(1);
     expect(settings.every((s) => s.classList.contains('ui-flow'))).toBe(true);
   });
 

@@ -201,7 +201,9 @@ export async function toolOpenBrowser(
     objectId: viewId,
     objectKind: 'browser',
     action: 'open_browser',
-    capability: 'uiActions',
+    operation: 'collab',
+    plugin: 'collab',
+    requiredLevel: 'operate',
     changesFocus: focus,
     approvalId,
     detail: { url: safeUrl, focus },
@@ -226,7 +228,6 @@ export async function toolListBrowser(
   session: CollabSession,
   args: Record<string, unknown>,
   caller: BrowserCaller,
-  approvalId: string | undefined,
   signal: AbortSignal,
 ) {
   const nodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId;
@@ -238,8 +239,9 @@ export async function toolListBrowser(
     objectId: `browser:${nodeId}/${workspaceId}`,
     objectKind: 'browser',
     action: 'list_browser',
-    capability: 'read',
-    approvalId,
+    operation: 'collab',
+    plugin: 'collab',
+    requiredLevel: 'operate',
     signal,
   });
   const res = await ctx.browser.listViews({ ...caller, nodeId, workspaceId, signal });
@@ -255,7 +257,6 @@ export async function toolReadBrowser(
   session: CollabSession,
   args: Record<string, unknown>,
   caller: BrowserCaller,
-  approvalId: string | undefined,
   signal: AbortSignal,
 ) {
   const viewId = typeof args.viewId === 'string' ? args.viewId : '';
@@ -275,9 +276,10 @@ export async function toolReadBrowser(
     objectId: viewId,
     objectKind: 'browser',
     action: 'read_browser',
-    capability: 'read',
+    operation: 'collab',
+    plugin: 'collab',
+    requiredLevel: 'operate',
     targetObject: tracked,
-    approvalId,
     detail: { viewId },
     signal,
   });
@@ -427,9 +429,6 @@ export async function toolBrowserAct(
       throw new Fail('invalid_url', 403, 'refused automation on unsafe or Hub-origin view');
     }
   }
-  if (!session.effectivePermissions.uiActions) {
-    throw new Fail('permission_denied', 403, "session lacks 'uiActions' permission");
-  }
 
   const nodeId = tracked?.nodeId ?? (typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId);
   const workspaceId =
@@ -471,7 +470,9 @@ export async function toolBrowserAct(
         objectId: viewId,
         objectKind: 'browser',
         action: approvalAction,
-        capability: 'uiActions',
+        operation: 'collab',
+        plugin: 'collab',
+        requiredLevel: 'operate',
         targetObject: tracked,
         browserAutomation: true,
         approvalId,
@@ -537,7 +538,6 @@ export async function toolBrowserTakeoverStatus(
   session: CollabSession,
   args: Record<string, unknown>,
   caller: BrowserCaller,
-  approvalId: string | undefined,
   signal: AbortSignal,
 ) {
   const viewId = typeof args.viewId === 'string' ? args.viewId : '';
@@ -554,9 +554,10 @@ export async function toolBrowserTakeoverStatus(
     objectId: viewId,
     objectKind: 'browser',
     action: 'browser_takeover_status',
-    capability: 'read',
+    operation: 'collab',
+    plugin: 'collab',
+    requiredLevel: 'operate',
     targetObject: tracked,
-    approvalId,
     detail: { viewId },
     signal,
   });

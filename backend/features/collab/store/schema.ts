@@ -1,22 +1,23 @@
 // SQLite schema migrations, row types, and row mappers for CollabStore.
 import { DatabaseSync } from 'node:sqlite';
+import { OWNER_USER } from '#kernel/access/types.ts';
 import { DB } from '#shared/store/index.ts';
 import { LAYOUT } from '#shared/store/shared.ts';
-import type {
-  AgentPermissions,
-  CollabSession,
-  CollabMessage,
-  FirstWaveAgentKind,
-  MessagePriority,
-  MessageStatus,
-  MessageVia,
-  ObjectKind,
-  ObjectOwner,
-  TrackedObject,
-  WorkspaceRef,
-  WorkspaceState,
+import {
+  agentCanSteer,
+  isMessagePriority,
+  type CollabMessage,
+  type CollabSession,
+  type FirstWaveAgentKind,
+  type MessagePriority,
+  type MessageStatus,
+  type MessageVia,
+  type ObjectKind,
+  type ObjectOwner,
+  type TrackedObject,
+  type WorkspaceRef,
+  type WorkspaceState,
 } from '../types.ts';
-import { isMessagePriority } from '../types.ts';
 
 export const MIGRATIONS: readonly string[] = [
   `CREATE TABLE collab_meta (
@@ -151,6 +152,17 @@ export const MIGRATIONS: readonly string[] = [
   // to have theirs.
   `ALTER TABLE collab_sessions ADD COLUMN mcp_attached_at INTEGER NOT NULL DEFAULT 0;
    UPDATE collab_sessions SET mcp_attached_at = updated_at WHERE status != 'closed';`,
+  // Per-user flat trust pool (owner_user; existing rows default to OWNER_USER),
+  // explicit session supersession links (superseded_by/supersedes/superseded_at),
+  // workspace ownership, and redirected_from tracking on redirected messages.
+  `ALTER TABLE collab_sessions ADD COLUMN owner_user TEXT NOT NULL DEFAULT 'owner';
+   ALTER TABLE collab_sessions ADD COLUMN superseded_by TEXT;
+   ALTER TABLE collab_sessions ADD COLUMN supersedes TEXT;
+   ALTER TABLE collab_sessions ADD COLUMN superseded_at TEXT;
+   CREATE INDEX collab_sessions_owner ON collab_sessions (hub_id, owner_user);
+   CREATE INDEX collab_sessions_superseded ON collab_sessions (hub_id, superseded_by);
+   ALTER TABLE collab_workspaces ADD COLUMN owner_user TEXT NOT NULL DEFAULT '';
+   ALTER TABLE collab_messages ADD COLUMN redirected_from TEXT;`,
 ];
 
 export function openMemoryDB(): DB {
@@ -178,9 +190,9 @@ export interface SendMessageInput {
   fromWorkspaceKey: string;
   toSessionId: string;
   toWorkspaceKey: string;
+  redirectedFrom?: string;
   subject?: string;
   body: string;
-  effectivePermissions: AgentPermissions;
   priority?: MessagePriority;
   awaitsReply?: boolean;
 }
@@ -206,6 +218,7 @@ export interface WorkspaceRow {
   mcp_enabled: number;
   managed_config_enabled: number;
   cross_workspace_mode: string;
+  owner_user: string;
   updated_at: number;
 }
 
@@ -226,6 +239,10 @@ export interface SessionRow {
   updated_at: number;
   principal: string;
   origin: string;
+  owner_user: string;
+  superseded_by: string | null;
+  supersedes: string | null;
+  superseded_at: string | null;
 }
 
 export interface ObjectRow {
@@ -251,6 +268,7 @@ export interface MessageRow {
   from_workspace_key: string;
   to_session_id: string;
   to_workspace_key: string;
+  redirected_from: string | null;
   subject: string;
   body: string;
   body_bytes: number;
@@ -293,7 +311,7 @@ export function toWorkspaceState(row: WorkspaceRow): WorkspaceState {
     workspaceKey: `${row.hub_id}/${row.node_id}/${row.workspace_id}`,
     mcpEnabled: row.mcp_enabled === 1,
     managedConfigEnabled: row.managed_config_enabled === 1,
-    crossWorkspaceMode: row.cross_workspace_mode === 'full_access' ? 'full_access' : 'always_ask',
+    ...(row.owner_user ? { ownerUser: row.owner_user } : {}),
     explicit: true,
     updatedAt: Number(row.updated_at),
   };
@@ -309,11 +327,14 @@ export function toSession(row: SessionRow): CollabSession {
     agentKind: row.agent_kind as FirstWaveAgentKind,
     cwd: row.cwd,
     status: row.status as CollabSession['status'],
-    permissions: JSON.parse(row.permissions_json) as AgentPermissions,
-    effectivePermissions: JSON.parse(row.effective_permissions_json) as AgentPermissions,
+    ownerUser: row.owner_user || OWNER_USER,
+    canSteer: agentCanSteer(row.agent_kind),
     wakeEnabled: row.wake_enabled === 1,
     ...(row.chain_id ? { chainId: row.chain_id } : {}),
     chainDepth: Number(row.chain_depth),
+    ...(row.superseded_by ? { supersededBy: row.superseded_by } : {}),
+    ...(row.supersedes ? { supersedes: row.supersedes } : {}),
+    ...(row.superseded_at ? { supersededAt: row.superseded_at } : {}),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
@@ -346,10 +367,10 @@ export function toMessage(row: MessageRow): CollabMessage {
     fromWorkspaceKey: row.from_workspace_key,
     toSessionId: row.to_session_id,
     toWorkspaceKey: row.to_workspace_key,
+    ...(row.redirected_from ? { redirectedFrom: row.redirected_from } : {}),
     subject: row.subject,
     body: row.body,
     bodyBytes: Number(row.body_bytes),
-    effectivePermissions: JSON.parse(row.effective_permissions_json) as AgentPermissions,
     priority: isMessagePriority(row.priority) ? row.priority : 'normal',
     awaitsReply: row.awaits_reply === 1,
     status: row.status as MessageStatus,

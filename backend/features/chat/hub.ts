@@ -102,6 +102,12 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
     settings,
     setup(ctx) {
       const timing: Timing = { ...DEFAULT_TIMING, ...o.timing };
+      // Tracks chats explicitly handed over via POST /switch (handover: true)
+      // in addition to collab_sessions.superseded_by, so read-only enforcement
+      // applies even when Collaboration MCP is disabled.
+      const handedOver = new Map<string, string>();
+      const supersededBy = (m: string, id: string): string | undefined =>
+        o.collabChats?.supersededBy?.(m, id) ?? handedOver.get(`${m}\0${id}`);
       const h = new ChatSwitchboard({
         machines: ctx.machines,
         settings: ctx.settings,
@@ -131,13 +137,17 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
         timing,
         limits: { ...DEFAULT_LIMITS, ...o.limits },
         managedConfig: o.managedConfig,
+        isReadOnly: (m, id) => supersededBy(m, id) !== undefined,
       });
       board = h;
       // Each user's hidden sessions: in the hub's database, else in memory.
       const hidden =
         o.hidden ??
         (ctx.settings.path ? new SavedHiddenSessions(hubDBBeside(ctx.settings.path, 'settings'), ctx.logger) : new MemoryHiddenSessions());
-      routes(ctx, h, timing, o.workspaceEnv, o.collabEnv, o.collabChats, hidden);
+      routes(ctx, h, timing, o.workspaceEnv, o.collabEnv, o.collabChats, hidden, {
+        supersededBy,
+        markHandedOver: (m, fromId, toId) => handedOver.set(`${m}\0${fromId}`, toId),
+      });
       const on = () => ctx.enabledFor('desktop') || ctx.enabledFor('remote');
       const kinds = new Set(agentkinds.chatKinds().map((k) => k.id));
       o.registry?.().extend('agent', {

@@ -86,6 +86,25 @@ export function buildCollabChatBridge(chatFeat: ChatFeature): ChatBridge {
         signal: opts.signal,
       });
     },
+    async handoffAgent(opts) {
+      const fromNode = opts.fromNodeId ?? opts.nodeId;
+      // Yield one macrotask so an Op.CollabMcp caller finishes writing its
+      // JSON-RPC tool response before closing the caller's own agent process,
+      // and detach from the caller's stream abort signal.
+      await new Promise<void>((r) => {
+        const t = setTimeout(r, 0);
+        t.unref?.();
+      });
+      const closeSignal = AbortSignal.timeout(15_000);
+      // Stop the handing-off source chat's agent process cleanly; tolerate
+      // already-closed, non-chat, or deleted source sessions.
+      await chatFeat.control.close(fromNode, opts.fromSessionId, closeSignal).catch((e: unknown) => {
+        const inner = typeof e === 'object' && e !== null && 'error' in e ? (e as { error?: { code?: string } }).error : undefined;
+        const code = inner?.code ?? (e instanceof Fail ? e.code : undefined);
+        if (code === 'not_found' || code === 'closed' || code === 'not_running') return;
+        throw e;
+      });
+    },
     stopAgent(opts) {
       return chatFeat.control.close(opts.nodeId, opts.sessionId, opts.signal);
     },

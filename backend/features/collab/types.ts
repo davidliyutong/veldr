@@ -1,6 +1,6 @@
 // Shared domain types, workspace identity helpers, and external bridge
 // contracts for Agent Collaboration (P8, docs/features/47-agent-collab.md).
-import { chatIds } from '#shared/agents/kinds.ts';
+import { Adapter, chatIds, chatSpec } from '#shared/agents/kinds.ts';
 import { Fail } from '#kernel/fail.ts';
 
 /** The coding agent kinds collaboration starts and manages: those the chat
@@ -13,6 +13,13 @@ const FIRST_WAVE_SET: ReadonlySet<string> = new Set(FIRST_WAVE_AGENT_KINDS);
 
 export function isFirstWaveAgentKind(kind: string): kind is FirstWaveAgentKind {
   return FIRST_WAVE_SET.has(kind);
+}
+
+/** Whether coding agent kind supports mid-turn steering (`priority` delivery):
+ * Claude and Codex steer; ACP agents (`agy`, `kimi`, `grok`) do not. */
+export function agentCanSteer(agentKind: string): boolean {
+  const spec = chatSpec(agentKind);
+  return !!spec && spec.adapter !== Adapter.ACP;
 }
 
 /** Hard bounds for messages, their delivery, waits, and config bundles. */
@@ -88,22 +95,8 @@ export function parseWorkspaceKey(key: string): WorkspaceRef | undefined {
   return { hubId, nodeId, workspaceId };
 }
 
-export type CrossWorkspaceMode = 'always_ask' | 'full_access';
-export type PermissionTier = 'restricted' | 'standard' | 'full_access';
 export type ObjectKind = 'terminal' | 'agent' | 'browser' | 'pane' | 'file';
 export type ObjectOwner = 'user' | 'agent';
-
-export interface AgentPermissions {
-  tier: PermissionTier;
-  crossWorkspace: CrossWorkspaceMode;
-  read: boolean;
-  input: boolean;
-  manageTerminals: boolean;
-  manageAgents: boolean;
-  uiActions: boolean;
-  /** Canonical workspace keys reachable without cross-workspace escalation. */
-  allowedWorkspaces: readonly string[];
-}
 
 export interface WorkspaceState {
   hubId: string;
@@ -112,7 +105,9 @@ export interface WorkspaceState {
   workspaceKey: string;
   mcpEnabled: boolean;
   managedConfigEnabled: boolean;
-  crossWorkspaceMode: CrossWorkspaceMode;
+  /** Authenticated hub user who owns this workspace's collaboration toggle
+   * (empty when unassigned / inherited from hub defaults). */
+  ownerUser?: string;
   /** Whether toggles were explicitly saved for this workspace or inherited from defaults. */
   explicit: boolean;
   updatedAt: number;
@@ -127,16 +122,47 @@ export interface CollabSession {
   agentKind: FirstWaveAgentKind;
   cwd: string;
   status: 'idle' | 'working' | 'waiting' | 'closed';
-  permissions: AgentPermissions;
-  effectivePermissions: AgentPermissions;
+  /** Authenticated hub user who owns this session's flat trust pool
+   * (`OWNER_USER` on single-user hubs; child sessions inherit parent's). */
+  ownerUser: string;
+  /** Whether this agent supports mid-turn steering (`priority` delivery). */
+  canSteer: boolean;
   /** Messages to it are delivered into its work by their priority (on by
    * default); off, they wait until it checks them (check_messages). */
   wakeEnabled: boolean;
   chainId?: string;
   chainDepth: number;
+  /** Successor session id once explicitly handed over / superseded. */
+  supersededBy?: string;
+  /** Predecessor session id this session explicitly took over from. */
+  supersedes?: string;
+  /** ISO-8601 timestamp when this session was superseded. */
+  supersededAt?: string;
   createdAt: number;
   updatedAt: number;
 }
+
+export interface SupersedeSessionInput {
+  readonly fromSessionId: string;
+  readonly toSessionId: string;
+  readonly reason: 'switch_agent' | 'handoff';
+}
+
+export interface ActiveWorkerSummary {
+  sessionId: string;
+  displayName: string;
+  agentKind: string;
+  state: string;
+  pendingSubjects: string[];
+}
+
+export interface SupersedeSessionResult {
+  readonly redirectedMessages: number;
+  readonly reparentedChildren: string[];
+  readonly activeWorkers: ReadonlyArray<ActiveWorkerSummary>;
+}
+
+export type EffectiveDelivery = 'immediate_idle' | 'steer_next_step' | 'queued_until_idle' | 'interrupt_now';
 
 export interface TrackedObject {
   objectId: string;
@@ -184,10 +210,12 @@ export interface CollabMessage {
   fromWorkspaceKey: string;
   toSessionId: string;
   toWorkspaceKey: string;
+  /** When the message was originally addressed to a superseded session and
+   * transparently routed to its takeover successor. */
+  redirectedFrom?: string;
   subject: string;
   body: string;
   bodyBytes: number;
-  effectivePermissions: AgentPermissions;
   priority: MessagePriority;
   /** Its sender waits for the reply (a synchronous message). */
   awaitsReply: boolean;
@@ -199,14 +227,7 @@ export interface CollabMessage {
   createdAt: number;
 }
 
-export type ApprovalReason =
-  | 'close_user_terminal'
-  | 'end_user_agent'
-  | 'protected_terminal'
-  | 'ui_focus_change'
-  | 'cross_workspace'
-  | 'browser_automation'
-  | 'privilege_escalation';
+export type ApprovalReason = 'close_user_terminal' | 'end_user_agent' | 'protected_terminal' | 'ui_focus_change' | 'browser_automation';
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'cancelled' | 'expired';
 
 export interface ApprovalRecord {
@@ -347,7 +368,14 @@ export interface ChatBridge {
     onTaken?: () => void;
     signal?: AbortSignal;
   }): Promise<void>;
-  handoffAgent?(opts: { nodeId: string; fromSessionId: string; toSessionId: string; summary: string; signal?: AbortSignal }): Promise<void>;
+  handoffAgent?(opts: {
+    nodeId: string;
+    fromNodeId?: string;
+    fromSessionId: string;
+    toSessionId: string;
+    summary: string;
+    signal?: AbortSignal;
+  }): Promise<void>;
   /** Ends the agent of the chat of sessionId (chatproto Op.Close): the chat
    * stays, closed, with its log and its tab, and a prompt resumes its
    * session. */

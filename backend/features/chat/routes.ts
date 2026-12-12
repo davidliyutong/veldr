@@ -160,6 +160,10 @@ const switchBody = z.object({
   maxBytes: optMaxBytes,
   workspace: opt,
   options: startOptionsBody,
+  handover: z
+    .boolean()
+    .nullish()
+    .transform((v) => v ?? false),
 });
 
 export interface WorkspaceEnvLookup {
@@ -193,6 +197,24 @@ export interface CollabChats {
   started(c: Ctx, chat: { machine: string; workspace: string; id: string; kind: string; cwd: string }): void;
   /** Ends the agent session of a chat of the machine that was deleted. */
   deleted(machine: string, chat: string): void;
+  /** Verifies that caller `c` may supersede `fromChatId` on `machine`
+   * (existing supersession & ownerUser check before mutating chats). */
+  checkSupersede?(c: Ctx, machine: string, fromChatId: string): void;
+  /** Transfers collaboration identity from fromChatId to toChat on explicit
+   * switch+handover (SessionSupersession). */
+  supersede?(
+    machine: string,
+    workspace: string,
+    fromChatId: string,
+    toChat: { id: string; kind: string; cwd: string },
+  ): { redirectedMessages: number; reparentedChildren: string[]; activeWorkers: readonly unknown[] } | undefined;
+  /** Successor chat id if chat was already handed over (read-only). */
+  supersededBy?(machine: string, chat: string): string | undefined;
+}
+
+export interface HandoverState {
+  supersededBy(machine: string, chatId: string): string | undefined;
+  markHandedOver(machine: string, fromId: string, toId: string): void;
 }
 
 const OK = {};
@@ -211,6 +233,7 @@ export function routes(
   collabEnv?: CollabEnvLookup,
   collabChats?: CollabChats,
   hidden?: HiddenSessions,
+  handoverState?: HandoverState,
 ): void {
   const api = ctx.machineApi;
   /** Whose hidden sessions a request reads: the paired device's user, ""
@@ -482,6 +505,9 @@ export function routes(
 
   api.post('/handoff', ctx.mutating('handoff'), async (c) => {
     const id = chatParam(c);
+    if (handoverState?.supersededBy(c.var.machine.id, id) ?? collabChats?.supersededBy?.(c.var.machine.id, id)) {
+      throw new Fail(HubCode.HandedOver, 409, 'this chat was handed over to another agent and is read-only');
+    }
     try {
       await board.handoff(c.var.machine.id, id, bounded(c, timing.handoffMs));
     } catch (e) {
@@ -648,9 +674,18 @@ export function routes(
     if (!chatKinds().includes(b.targetKind)) throw badRequest('targetKind: an agent kind with a chat');
     const o = b.options;
     if (o && !validStartOptions(o)) throw badRequest('options: model, effort, a mode and models');
+    const existingSuccessor =
+      handoverState?.supersededBy(c.var.machine.id, b.chat) ?? collabChats?.supersededBy?.(c.var.machine.id, b.chat);
+    if (b.handover) {
+      if (existingSuccessor) {
+        throw new Fail('already_superseded', 409, `chat ${b.chat} was already handed over to ${existingSuccessor}`);
+      }
+      collabChats?.checkSupersede?.(c, c.var.machine.id, b.chat);
+    }
     const { env, vault } = await resolveWorkspaceEnv(c, b.workspace);
     c.var.audit.chat = b.chat;
     c.var.audit.targetKind = b.targetKind;
+    if (b.handover) c.var.audit.handover = true;
     if (b.upToSeq) c.var.audit.upToSeq = b.upToSeq;
     if (o?.mode) c.var.audit.mode = o.mode;
     const options = o && {
@@ -690,7 +725,36 @@ export function routes(
     if (typeof newId !== 'string' || !chat.validChatID(newId)) throw failOf(protocolError("the chat host's answer has no chat"));
     c.var.audit.switched_chat = newId;
     if (collab) registerCollab(c, b.workspace, res.chat!);
-    return c.json({ chat: res.chat, ...(vault ? { vault } : {}) });
+    let handover:
+      | {
+          fromSessionId: string;
+          toSessionId: string;
+          redirectedMessages: number;
+          reparentedChildren: string[];
+          activeWorkers: readonly unknown[];
+        }
+      | undefined;
+    if (b.handover) {
+      // Stop the source chat's agent process and mark the source chat read-only.
+      await ask(c, { op: chat.Op.Close, chat: b.chat }, { start: false }).catch((e) => {
+        ctx.logger(`chat ${b.chat}: close after handover failed: ${(e as Error).message}`);
+      });
+      handoverState?.markHandedOver(c.var.machine.id, b.chat, newId);
+      const made = res.chat!;
+      const sup = collabChats?.supersede?.(c.var.machine.id, b.workspace, b.chat, {
+        id: newId,
+        kind: typeof made.kind === 'string' ? made.kind : b.targetKind,
+        cwd: typeof made.cwd === 'string' ? made.cwd : '',
+      });
+      handover = {
+        fromSessionId: b.chat,
+        toSessionId: newId,
+        redirectedMessages: sup?.redirectedMessages ?? 0,
+        reparentedChildren: sup?.reparentedChildren ?? [],
+        activeWorkers: sup?.activeWorkers ?? [],
+      };
+    }
+    return c.json({ chat: res.chat, ...(vault ? { vault } : {}), ...(handover ? { handover } : {}) });
   });
 
   /** Lets a chat made while its workspace's Collaboration MCP was off

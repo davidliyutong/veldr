@@ -398,6 +398,7 @@ export const HUB_CODES = [
   'plugin_disabled',
   'timeout',
   'chat_host_outdated',
+  'handed_over',
 ] as const;
 
 /** Every code of an error the page may receive: the host's, the

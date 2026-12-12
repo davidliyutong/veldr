@@ -34,7 +34,7 @@ import {
 } from './ops';
 import { CHAT_STATES } from './protocol';
 import { chatUserTurns } from './source';
-import { chatGone, chatTitle, liveKey, useChats } from './state';
+import { chatGone, chatTitle, liveKey, useChatHandedOverTo, useChats } from './state';
 import { chatRef, keptTitle } from './view';
 import { Badge, StatusBadge } from '../../ui/Badge';
 import { Tooltip } from '../../ui/Tooltip';
@@ -43,9 +43,13 @@ import type { ActionBarItem } from '../../ui/ActionBar';
 import type { DisabledReason } from '../../ui/disabled';
 import type { Status } from '../../ui/status';
 
-/** The words of a chat's state; handed off and offline are the pane's own. */
-export function stateLabel(state: string | undefined, o: { handedOff?: boolean; offline?: boolean } = {}): string | undefined {
+/** The words of a chat's state; handed off, handed over and offline are the pane's own. */
+export function stateLabel(
+  state: string | undefined,
+  o: { handedOff?: boolean; handedOver?: boolean; offline?: boolean } = {},
+): string | undefined {
   if (o.offline) return t('chat.state.offline');
+  if (o.handedOver) return t('chat.state.handedOver');
   if (o.handedOff && state !== 'working' && state !== 'waiting') return t('chat.state.handedOff');
   return state && (CHAT_STATES as readonly string[]).includes(state) ? t(`chat.state.${state}` as MessageKey) : undefined;
 }
@@ -53,9 +57,13 @@ export function stateLabel(state: string | undefined, o: { handedOff?: boolean; 
 /** What a chat's state means to the user (ui/status.ts): working is busy,
  * waiting asks for the user, failed failed; asleep, closed, deleted or in a
  * terminal is as the user left it. */
-export function stateStatus(state: string | undefined, o: { handedOff?: boolean; offline?: boolean; gone?: boolean } = {}): Status {
+export function stateStatus(
+  state: string | undefined,
+  o: { handedOff?: boolean; handedOver?: boolean; offline?: boolean; gone?: boolean } = {},
+): Status {
   if (o.gone) return 'off';
   if (o.offline) return 'offline';
+  if (o.handedOver) return 'off';
   if (o.handedOff && state !== 'working' && state !== 'waiting') return 'off';
   if (state === 'starting' || state === 'working') return 'busy';
   if (state === 'waiting') return 'attention';
@@ -92,6 +100,7 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
   const live = useChats((s) => (chat ? s.live[liveKey(m, chat)] : undefined));
   const st = useChats((s) => (chat ? s.states[m]?.[chat] : undefined));
   const gone = useChats((s) => !!chat && chatGone(s, m, chat));
+  const handedOver = !!useChatHandedOverTo(m, chat);
   const viewOnly = useStore((s) => s.viewOnly);
   const renaming = useChatUi((s) => s.renaming === `${m}\n${view.id}`);
   // A side chat (`/btw`) says so, and leads back to the chat it is of
@@ -107,7 +116,7 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
   const state = live?.state ?? st?.state;
   const status = (st?.status as AgentStatus | undefined) ?? undefined;
   const offline = live?.link === 'offline' || (!!st?.stale && st.state !== 'closed');
-  const label = gone ? t('chat.state.deleted') : stateLabel(state, { handedOff: live?.info?.handedOff, offline });
+  const label = gone ? t('chat.state.deleted') : stateLabel(state, { handedOff: live?.info?.handedOff, handedOver, offline });
   const Icon = kind ? brandKindIcon(kind) : BotMessageSquare;
 
   const doneRenaming = (value: string | undefined) => {
@@ -190,7 +199,7 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
       {CollabIndicator && !gone && <CollabIndicator m={m} chat={chat} pane={pane} />}
       {label && (
         <span className="chat-state" role="status">
-          <StatusBadge status={stateStatus(state, { handedOff: live?.info?.handedOff, offline, gone })} title={sleepingHint}>
+          <StatusBadge status={stateStatus(state, { handedOff: live?.info?.handedOff, handedOver, offline, gone })} title={sleepingHint}>
             {label}
           </StatusBadge>
         </span>
@@ -224,7 +233,7 @@ function rewindMenu(m: string, chat: string, viewId: string): MenuEntry[] {
 export function chatActions(m: string, pane: string, view: PluginView, o: ChatActionState): ActionBarItem[] {
   const chat = chatRef(view).chat;
   if (!chat) return [];
-  const { kind, viewOnly, gone, offline, working, handedOff, rewind } = o;
+  const { kind, viewOnly, gone, offline, working, handedOff, handedOver, rewind } = o;
   const agent = agentName(kind);
   const canEdit = !viewOnly && !gone;
   const canExport = !gone && !offline;
@@ -232,8 +241,9 @@ export function chatActions(m: string, pane: string, view: PluginView, o: ChatAc
   const items: ActionBarItem[] = [];
   if (canEdit) {
     // An agent without its own rewind says so rather than offering a menu.
-    const rewindReason: DisabledReason | undefined =
-      rewind === false
+    const rewindReason: DisabledReason | undefined = handedOver
+      ? { text: t('chat.rewindHandedOver') }
+      : rewind === false
         ? { text: t('chat.rewindUnsupportedHint', { agent }) }
         : (running ?? (handedOff ? { text: t('chat.rewindHandedOff') } : undefined));
     items.push(
@@ -269,7 +279,7 @@ export function chatActions(m: string, pane: string, view: PluginView, o: ChatAc
         menu: () => switchAgentMenu(m, chat, kind, pane, view),
       },
     );
-    if (canContinueInTerminal(m, view))
+    if (!handedOver && canContinueInTerminal(m, view))
       items.push({
         id: 'chat.terminal',
         label: t('chat.continueInTerminal'),
@@ -303,6 +313,8 @@ export interface ChatActionState {
   working: boolean;
   /** The chat went on in a terminal. */
   handedOff: boolean;
+  /** The chat was handed over to a takeover chat (read-only). */
+  handedOver?: boolean;
   /** The agent's own rewind, as its chat says (undefined until the chat
    * is attached). */
   rewind?: boolean;
@@ -315,6 +327,7 @@ export function ChatHeaderActions({ m, pane, view }: { m: string; pane: string; 
   const live = useChats((s) => (chat ? s.live[liveKey(m, chat)] : undefined));
   const st = useChats((s) => (chat ? s.states[m]?.[chat] : undefined));
   const gone = useChats((s) => !!chat && chatGone(s, m, chat));
+  const handedOver = !!useChatHandedOverTo(m, chat);
   const viewOnly = useStore((s) => s.viewOnly);
   // Continue in Terminal follows the chat's state and session.
   const canTerminal = useChats(() => canContinueInTerminal(m, view));
@@ -324,10 +337,10 @@ export function ChatHeaderActions({ m, pane, view }: { m: string; pane: string; 
   const handedOff = !!live?.info?.handedOff;
   const rewind = live?.info ? !!live.info.capabilities?.rewind : undefined;
   const actions = useMemo(
-    () => chatActions(m, pane, view, { kind, viewOnly, gone, offline, working, handedOff, rewind }),
+    () => chatActions(m, pane, view, { kind, viewOnly, gone, offline, working, handedOff, handedOver, rewind }),
     // canTerminal: chatActions reads it again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [m, pane, view, kind, viewOnly, gone, offline, working, handedOff, rewind, canTerminal],
+    [m, pane, view, kind, viewOnly, gone, offline, working, handedOff, handedOver, rewind, canTerminal],
   );
   usePaneHeader({ actions });
   return null;

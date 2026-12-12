@@ -445,18 +445,43 @@ export const chatApi = {
   /** Exports context from a chat and starts a new chat with targetKind in the same directory, returning optional vault summary. */
   async switchChatWithVault(
     m: string,
-    body: { chat: string; targetKind: string; options?: Options; upToSeq?: number; maxBytes?: number; workspace?: string },
-  ): Promise<{ chat: ChatState; vault?: NewChatVault }> {
-    const r = await send<{ chat?: unknown; vault?: unknown }>(`${base(m)}/switch`, jsonInit('POST', body));
+    body: {
+      chat: string;
+      targetKind: string;
+      options?: Options;
+      upToSeq?: number;
+      maxBytes?: number;
+      workspace?: string;
+      handover?: boolean;
+    },
+  ): Promise<{ chat: ChatState; vault?: NewChatVault; handover?: { redirectedMessages: number; reparentedChildren: string[] } }> {
+    const r = await send<{ chat?: unknown; vault?: unknown; handover?: unknown }>(`${base(m)}/switch`, jsonInit('POST', body));
     const chat = readState(r.chat);
     if (!chat) throw new ChatFailure('protocol', 'no chat in the answer');
     const vault = readNewChatVault(r.vault);
-    return vault ? { chat, vault } : { chat };
+    const handover =
+      isObject(r.handover) && typeof r.handover.redirectedMessages === 'number'
+        ? {
+            redirectedMessages: r.handover.redirectedMessages,
+            reparentedChildren: Array.isArray(r.handover.reparentedChildren)
+              ? r.handover.reparentedChildren.filter((x): x is string => typeof x === 'string')
+              : [],
+          }
+        : undefined;
+    return { chat, ...(vault ? { vault } : {}), ...(handover ? { handover } : {}) };
   },
   /** Exports context from a chat and starts a new chat with targetKind in the same directory. */
   async switchChat(
     m: string,
-    body: { chat: string; targetKind: string; options?: Options; upToSeq?: number; maxBytes?: number; workspace?: string },
+    body: {
+      chat: string;
+      targetKind: string;
+      options?: Options;
+      upToSeq?: number;
+      maxBytes?: number;
+      workspace?: string;
+      handover?: boolean;
+    },
   ): Promise<ChatState> {
     return (await chatApi.switchChatWithVault(m, body)).chat;
   },

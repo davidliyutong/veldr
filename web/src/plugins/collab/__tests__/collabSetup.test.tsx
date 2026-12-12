@@ -128,7 +128,6 @@ const workspace = (over: Partial<CollabWorkspace> = {}): CollabWorkspace => ({
   workspaceKey: 'hub_1/local/ws1',
   mcpEnabled: true,
   managedConfigEnabled: false,
-  crossWorkspaceMode: 'always_ask',
   explicit: true,
   updatedAt: 1,
   ...over,
@@ -147,8 +146,6 @@ const session = (id: string, over: Partial<CollabSession> = {}): CollabSession =
   running: true,
   chat: true,
   wakeEnabled: true,
-  permissions: { tier: 'standard', crossWorkspace: 'always_ask' },
-  effectivePermissions: { tier: 'standard', crossWorkspace: 'always_ask' },
   createdAt: 1,
   updatedAt: 1,
   ...over,
@@ -317,7 +314,6 @@ describe('whether a chat’s agent has its collaboration MCP server', () => {
     expect([...pop().querySelectorAll('[data-reach-agent]')].map((b) => b.getAttribute('data-reach-agent'))).toEqual(['chat_b']);
     expect(pop().textContent).toContain('Reviewer');
     expect([...pop().querySelectorAll('[data-reach-terminal]')].map((b) => b.getAttribute('data-reach-terminal'))).toEqual(['t1', 't2']);
-    expect(pop().textContent).toContain(t('collab.mcp.cross.always_ask'));
 
     // Live: an agent that starts there appears.
     act(() => collabMessage('', { kind: 'session_updated', session: session('chat_d', { createdAt: 3 }) }));

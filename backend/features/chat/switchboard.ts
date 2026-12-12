@@ -54,6 +54,8 @@ export interface SwitchboardOptions {
   limits: Limits;
   /** Hub-authoritative Managed Config state for (machine, workspace). */
   managedConfig?: (machine: string, workspace: string) => chat.ManagedConfigState;
+  /** Whether a chat was explicitly handed over to a successor and is read-only. */
+  isReadOnly?: (m: string, chatId: string) => boolean;
 }
 
 /** The id of the one command of a handoff's connection. */
@@ -410,6 +412,7 @@ export class ChatSwitchboard {
       board: this,
       caller,
       audit: (event, fields) => this.o.audit.log(caller.who, event, fields),
+      isReadOnly: this.o.isReadOnly,
       now: this.o.now,
       timing: this.o.timing,
       limits: this.o.limits,

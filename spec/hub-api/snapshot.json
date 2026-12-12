@@ -1096,11 +1096,6 @@
       "kind": "http"
     },
     {
-      "method": "PUT",
-      "path": "/api/p/collab/sessions/:sessionId/permissions",
-      "kind": "http"
-    },
-    {
       "method": "POST",
       "path": "/api/p/collab/sessions/:sessionId/resume",
       "kind": "http"
@@ -1758,6 +1753,7 @@
         "failed",
         "forbidden",
         "handed_off",
+        "handed_over",
         "in_terminal",
         "lost",
         "not_allowed",
@@ -1870,6 +1866,7 @@
     "already_downloading",
     "already_exists",
     "already_resolved",
+    "already_superseded",
     "ambiguous_row",
     "api_mismatch",
     "app_generic",
@@ -1940,6 +1937,7 @@
     "gesture",
     "git_failed",
     "git_missing",
+    "handed_over",
     "handshake_failed",
     "has_passphrase",
     "host_key",
@@ -2087,6 +2085,7 @@
     "start_failed",
     "starting",
     "stat",
+    "supersession_cycle",
     "terminal_node_mismatch",
     "terminals_unavailable",
     "text_too_large",
@@ -2130,7 +2129,9 @@
     "weak_passphrase",
     "webauthn_origin",
     "workspace_busy",
+    "workspace_disabled",
     "workspace_hub_mismatch",
+    "workspace_unreachable",
     "wrong_passphrase"
   ]
 }
