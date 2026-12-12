@@ -55,6 +55,7 @@ export const timelineZhCN: Record<keyof typeof timelineEn, string> = {
   'conversation.plan.heading': '{agent} 拟好了计划',
   'conversation.plan.approve.default': '批准，之后改动前询问',
   'conversation.plan.approve.acceptEdits': '批准，之后直接编辑',
+  'conversation.plan.approve.auto': '批准并进入自动模式',
   'conversation.plan.approve.full': '批准并给予完全访问',
   'conversation.plan.keepPlanning': '继续计划',
   'conversation.question.heading': '{agent} 向你提问',

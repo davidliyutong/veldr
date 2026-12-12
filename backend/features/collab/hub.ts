@@ -20,6 +20,7 @@ import type { Client, Ctx } from '#kernel/http/env.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import { Op, readLine, writeLine } from '#shared/proto/agentproto/index.ts';
 import { hubDBBeside } from '#shared/store/index.ts';
+import { compileHarnessPreview } from '#features/chat/protocol.ts';
 import { watchConfigFolders, type ConfigWatch } from './configWatch.ts';
 import { ManagedConfigRepo } from './managedConfig.ts';
 import { handleMcpJsonRpc } from './mcp.ts';
@@ -250,6 +251,9 @@ export interface CollabFeature extends FeatureDef {
     sessionId?: string,
     signal?: AbortSignal,
   ): Promise<Record<string, string>>;
+  /** Authoritative Managed Config state stamped onto every chat start/wake
+   * for (nodeId, workspaceId) so chat-host compiles managed bundles only when enabled. */
+  managedConfigState(nodeId: string, workspaceId: string): { enabled: boolean; version: string };
   /** Whether a chat made in (nodeId, workspaceId) collaborates: its agent
    * gets the collaboration MCP server (Collaboration MCP is on there). */
   chatCollaborates(nodeId: string, workspaceId: string): boolean;
@@ -292,6 +296,7 @@ function lazyChatBridge(src?: ChatBridge | (() => ChatBridge | undefined)): Chat
     promptAgent: (o) => get().promptAgent(o),
     handoffAgent: (o) => (get().handoffAgent ? get().handoffAgent!(o) : Promise.resolve()),
     stopAgent: (o) => get().stopAgent(o),
+    stopManagedChats: (o) => (src()?.stopManagedChats ? src()!.stopManagedChats!(o) : Promise.resolve([])),
     deleteAgent: (o) => get().deleteAgent(o),
     agentState: (nodeId, sessionId) => src()?.agentState(nodeId, sessionId),
     onStates: (fn) => src()?.onStates?.(fn) ?? (() => {}),
@@ -458,13 +463,15 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       });
       svc = service;
 
-      // React to settings changes: disabling plugin or default MCP cancels deliveries/approvals immediately.
+      // React to settings changes: disabling plugin, default MCP, or default Managed Config takes effect immediately.
       const unsubSettings = ctx.settings.onChange((changes) => {
         for (const ch of changes) {
           if (ch.key === 'plugins.collab.enabled' && !ctx.enabledFor('desktop') && !ctx.enabledFor('remote')) {
             service.disableAll();
           } else if (ch.key === COLLAB_MCP_DEFAULT && !readBool(COLLAB_MCP_DEFAULT, false)) {
             service.handleDefaultMcpDisabled();
+          } else if (ch.key === COLLAB_MANAGED_CONFIG_DEFAULT && !readBool(COLLAB_MANAGED_CONFIG_DEFAULT, false)) {
+            service.handleDefaultManagedConfigDisabled();
           }
         }
       });
@@ -519,6 +526,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const workspaceId = c.req.param('workspace');
         const b = await parseJson(c, workspaceBody);
         const result = service.setWorkspace(nodeId, workspaceId, b);
+        await service.flushManagedStops();
         c.var.audit.node = nodeId;
         c.var.audit.workspace = workspaceId;
         c.var.audit.mcp_enabled = result.workspace.mcpEnabled;
@@ -708,9 +716,31 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const currentFiles = configRepo ? await configRepo.readFiles('HEAD').catch(() => []) : [];
         // The folders as they are on disk, where the user edits them.
         const working = await service.configWorking().catch(() => null);
+        const readStr = (key: string): string => {
+          try {
+            return ctx.settings.string(key);
+          } catch {
+            return '';
+          }
+        };
+        const coreConfig = {
+          ...(readInt('chat.contextWindowTokens', 0) > 0 ? { contextWindowTokens: readInt('chat.contextWindowTokens', 0) } : {}),
+          ...(readInt('chat.autoCompactRatio', 0) > 0 ? { autoCompactRatio: readInt('chat.autoCompactRatio', 0) } : {}),
+          ...(readStr('chat.globalInstructions').trim() ? { globalInstructions: readStr('chat.globalInstructions').trim() } : {}),
+        };
+        const previewKinds = [...FIRST_WAVE_AGENT_KINDS, 'opencode', 'gemini'].filter((k, i, a) => a.indexOf(k) === i);
+        const harnessReports = compileHarnessPreview(previewKinds, currentFiles, coreConfig);
         // autoVersion: the hub follows the folders and makes a version of a
         // save itself, so a page need not.
-        return c.json({ releases, activations, files: currentFiles, working, repository: repository(c), autoVersion: configFollowed });
+        return c.json({
+          releases,
+          activations,
+          files: currentFiles,
+          working,
+          repository: repository(c),
+          autoVersion: configFollowed,
+          harnessReports,
+        });
       });
 
       // Editing the managed config as files: the repository's folders are
@@ -944,6 +974,8 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
     hasPruneTimer: () => hasPruneTimerRef(),
     workspaceConfigEnv: (nodeId: string, workspaceId: string, agentKind = 'claude', sessionId?: string, signal?: AbortSignal) =>
       svc ? svc.resolveSessionConfigEnv(nodeId, workspaceId, agentKind, sessionId, signal) : Promise.resolve({}),
+    managedConfigState: (nodeId: string, workspaceId: string) =>
+      svc ? svc.managedConfigState(nodeId, workspaceId) : { enabled: false, version: '' },
     chatCollaborates: (nodeId: string, workspaceId: string) => (svc ? svc.isWorkspaceMcpEnabled(nodeId, workspaceId) : false),
     registerChat: (c: Ctx, chat: { machine: string; workspace: string; id: string; kind: string; cwd: string }) => {
       if (!svc) throw new Fail('unavailable', 503, 'collaboration is not set up');

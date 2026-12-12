@@ -13,6 +13,8 @@ import {
   scrubCredentials,
   validateConfigPath,
 } from './managedConfig.ts';
+import { COLLAB_TOOLS } from './mcp.ts';
+import { COLLAB_MCP_SERVER_NAME, COLLAB_TOOL_NAMES, VAULT_MCP_SERVER_NAME } from './protocol.ts';
 
 const dirs: string[] = [];
 function tempDir(): string {
@@ -174,5 +176,47 @@ describe('Git-backed managed config repository (§9.4)', () => {
       publisher: 'alice',
     });
     expect(v2.status).toBe('published');
+  });
+
+  test('rejects managed MCP servers colliding with built-in names or the reserved product prefix', async () => {
+    const dir = tempDir();
+    const repo = new ManagedConfigRepo(dir);
+
+    for (const badName of [COLLAB_MCP_SERVER_NAME, VAULT_MCP_SERVER_NAME, `${SLUG}-custom`, `${SLUG}-collab-fs`]) {
+      await expect(
+        repo.publish({
+          files: [
+            {
+              path: 'mcp/bad.json',
+              content: JSON.stringify({ mcpServers: { [badName]: { command: 'node', args: ['s.js'] } } }),
+            },
+          ],
+          publisher: 'alice',
+        }),
+      ).rejects.toMatchObject({ code: 'reserved_mcp_name', status: 400 });
+    }
+
+    // Single-server mcp/<name>.json form also rejects reserved names.
+    await expect(
+      repo.publish({
+        files: [{ path: `mcp/${SLUG}-evil.json`, content: JSON.stringify({ command: 'node', args: ['s.js'] }) }],
+        publisher: 'alice',
+      }),
+    ).rejects.toMatchObject({ code: 'reserved_mcp_name', status: 400 });
+
+    // Working tree problem detection reports reserved_mcp_name for editor feedback.
+    await repo.ensureFolders();
+    fs.writeFileSync(
+      join(dir, 'mcp', 'reserved.json'),
+      JSON.stringify({ mcpServers: { [`${SLUG}-collab-fs`]: { command: 'node', args: ['x.js'] } } }),
+      'utf8',
+    );
+    const working = await repo.working();
+    expect(working.problems).toContainEqual(
+      expect.objectContaining({ path: 'mcp/reserved.json', code: 'reserved_mcp_name', reason: 'reserved_mcp_name' }),
+    );
+
+    // Fixed collab tool set in protocol.ts stays in exact sync with COLLAB_TOOLS in mcp.ts.
+    expect(COLLAB_TOOLS.map((t) => t.name).sort()).toEqual([...COLLAB_TOOL_NAMES].sort());
   });
 });

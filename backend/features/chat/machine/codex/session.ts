@@ -24,6 +24,7 @@ import {
 } from '#shared/proto/chatproto/index.ts';
 import type { HandoffMessage, PromptParams, RewindParams, RewindResult, Session, Sink, StartParams } from '../adapter.ts';
 import type { AgentProcess } from '../agentproc.ts';
+import { coreHarnessConfigFromSettings, resolveCodexContextLimits, runtimeCodexModelMaxWindow } from '../harness/index.ts';
 import { COMMANDS, Models, Opt, hasEffort, isMode, threadParams, userMcpNames, type Settings } from './config.ts';
 import { ItemType, Mapper, Tool, cutText, isObj, noticeEvent } from './mapping.ts';
 import { Conn } from './rpc.ts';
@@ -364,11 +365,25 @@ export class CodexSession implements Session {
       // run already, and it asks one question (a Codex that cannot tell
       // them starts them as before).
       const off = this.p.side ? await this.userMcpServers(conn, deadline) : [];
+      // Build session-scoped Codex threadConfig from AgentHarnessCompiler,
+      // clamping context window & auto-compact against the resolved model's
+      // runtime/table max window (omitting both when the model limit is unknown).
+      const targetModelObj = model ? ms.find(model) : ms.list.find((m) => m.isDefault);
+      const effectiveModelName = model || (targetModelObj ? Models.slug(targetModelObj) : '');
+      const coreCfg = coreHarnessConfigFromSettings(this.p.settings);
+      const limits = resolveCodexContextLimits(effectiveModelName, coreCfg, runtimeCodexModelMaxWindow(targetModelObj));
+      const extraConfig: Record<string, unknown> = { ...(this.p.codexHarness?.threadConfig ?? {}) };
+      delete extraConfig.model_context_window;
+      delete extraConfig.model_auto_compact_token_limit;
+      if (limits.modelContextWindow !== undefined) extraConfig.model_context_window = limits.modelContextWindow;
+      if (limits.modelAutoCompactTokenLimit !== undefined) {
+        extraConfig.model_auto_compact_token_limit = limits.modelAutoCompactTokenLimit;
+      }
       const method = resume !== '' ? 'thread/resume' : 'thread/start';
       const res =
         resume !== ''
-          ? await conn.call('thread/resume', threadParams(resume, this.p.cwd, model, this.p.mcpServers, off), deadline)
-          : await conn.call('thread/start', threadParams('', this.p.cwd, model, this.p.mcpServers, off), deadline);
+          ? await conn.call('thread/resume', threadParams(resume, this.p.cwd, model, this.p.mcpServers, off, extraConfig), deadline)
+          : await conn.call('thread/start', threadParams('', this.p.cwd, model, this.p.mcpServers, off, extraConfig), deadline);
       const id = isObj(res) && isObj(res.thread) && typeof res.thread.id === 'string' ? res.thread.id : '';
       if (id === '') throw perr(Code.StartFailed, `${method} answered no thread`);
       if (first) this.thread = id;

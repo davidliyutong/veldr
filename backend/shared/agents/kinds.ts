@@ -225,7 +225,12 @@ const rows: readonly Row[] = [
       resumeById: argv('agy --resume ' + PLACEHOLDER),
       transcript: 'agy',
     },
-    { adapter: Adapter.ACP, modes: ALL_MODES, argv: argv('agy acp --stdio'), oneShot: { isolation: 'opt_in' } },
+    {
+      adapter: Adapter.ACP,
+      modes: [Mode.Default, Mode.AcceptEdits, Mode.Plan, Mode.Auto, Mode.Full],
+      argv: argv('agy acp --stdio'),
+      oneShot: { isolation: 'opt_in' },
+    },
   ),
   row({ id: 'gemini', title: 'Gemini CLI', start: argv('gemini') }),
   row({
@@ -250,7 +255,7 @@ const rows: readonly Row[] = [
     },
     {
       adapter: Adapter.ACP,
-      modes: [Mode.Default, Mode.Plan, Mode.Full],
+      modes: [Mode.Default, Mode.Plan, Mode.Auto, Mode.Full],
       argv: argv('kimi acp'),
       oneShot: { isolation: 'ephemeral_home' },
     },

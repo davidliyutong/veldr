@@ -80,6 +80,9 @@ export interface Watched {
   published: Map<string, string>;
   /** The version of the host the watch read last; "" once none serves. */
   hostVersion: string;
+  /** The permission modes the host advertised in Hello; undefined for hosts
+   * of earlier builds or when none serves. */
+  hostModes?: chat.Mode[];
   /** A watch is to be tried, from retryAt on; failures counts those that
    * failed in a row. noChat: the machine has no chat host to give (an
    * agent of an older version): not tried until it connects again. ready:
@@ -210,6 +213,7 @@ export class Watcher {
       rev: w.rev,
       ...(w.hostVersion ? { hostVersion: w.hostVersion } : {}),
       ...(w.hostVersion && w.hostVersion !== this.o.version() ? { outdated: true } : {}),
+      ...(w.hostModes ? { hostModes: [...w.hostModes] } : {}),
     };
   }
 
@@ -426,6 +430,7 @@ export class Watcher {
       const wasStale = w.stale;
       w.stale = false;
       w.hostVersion = '';
+      delete w.hostModes;
       const changed: chat.ChatState[] = [];
       for (const [id, st] of w.states) {
         const next = asleep(st, false);
@@ -494,6 +499,8 @@ export class Watcher {
     }
     for (const id of w.published.keys()) if (!w.states.has(id)) w.published.delete(id);
     Object.assign(w, { known: true, stale: false, up: true, since: this.o.now(), hostVersion: host.version });
+    if (host.modes) w.hostModes = [...host.modes];
+    else delete w.hostModes;
     w.rev++;
     this.tell(w.id, this.data(w, sorted(w.states.values()), true), notes);
     if (w.running) this.poke();

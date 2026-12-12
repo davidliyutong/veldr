@@ -59,6 +59,8 @@ export const HubCode = {
   PluginDisabled: 'plugin_disabled',
   /** The machine or its chat host did not answer in time. */
   Timeout: 'timeout',
+  /** The machine's chat host is of an earlier build and does not support the requested capability (e.g. Mode.Auto). */
+  ChatHostOutdated: 'chat_host_outdated',
 } as const;
 
 /** The longest message a page sends, in bytes: a command with a prompt of
@@ -154,7 +156,7 @@ export type ClientMessage = z.output<typeof clientMessage>;
 /** The command line the hub writes to the chat host for a page's
  * command, under the hub's id: chatproto's members in their order, those
  * that are empty left out. */
-export function commandLine(c: PageCommand, id: string): string {
+export function commandLine(c: PageCommand, id: string, managed?: chat.ManagedConfigState): string {
   return chat.line({
     op: c.op,
     id,
@@ -173,6 +175,7 @@ export function commandLine(c: PageCommand, id: string): string {
     ...(c.seq ? { seq: c.seq } : {}),
     ...(c.restoreFiles ? { restoreFiles: true } : {}),
     ...(c.instructions ? { instructions: c.instructions } : {}),
+    ...(managed ? { managed } : {}),
   });
 }
 
@@ -240,6 +243,9 @@ export interface StatesData {
    * host/stop), which the page reminds of. */
   hostVersion?: string;
   outdated?: boolean;
+  /** Permission modes the host advertises in Hello (omitted by earlier builds
+   * that do not support Mode.Auto). */
+  hostModes?: chat.Mode[];
 }
 
 /** Answers GET /api/p/chat/states: the last states the hub read of each
@@ -266,6 +272,8 @@ export const chatState = z.object({
   sessionId: str,
   archived: flag,
   sideOf: str,
+  workspaceId: str,
+  managedVersion: str,
 });
 
 /** A chat's state with chatproto's members in their order, those that are
@@ -286,5 +294,7 @@ export function stateOf(s: z.output<typeof chatState> | chat.ChatState): chat.Ch
     sessionId: s.sessionId,
     ...(s.archived ? { archived: true } : {}),
     ...(s.sideOf ? { sideOf: s.sideOf } : {}),
+    ...(s.workspaceId ? { workspaceId: s.workspaceId } : {}),
+    ...(s.managedVersion ? { managedVersion: s.managedVersion } : {}),
   };
 }

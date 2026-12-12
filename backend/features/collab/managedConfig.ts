@@ -10,11 +10,12 @@ import * as fs from 'node:fs';
 import { basename, dirname, join, posix } from 'node:path';
 import { promisify } from 'node:util';
 import { Fail } from '#kernel/fail.ts';
+import { MANAGED_CONFIG_CATEGORIES, parseManagedMcpJson, RESERVED_MCP_PREFIX, type ManagedMcpParseProblem } from './protocol.ts';
 import type { ExecutableMcpEntry, ManagedConfigFile, ManagedConfigRelease } from './types.ts';
 
 const execFileAsync = promisify(execFile);
 
-export const ALLOWED_CONFIG_CATEGORIES = ['skills', 'agents', 'rules', 'mcp'] as const;
+export const ALLOWED_CONFIG_CATEGORIES = MANAGED_CONFIG_CATEGORIES;
 const ALLOWED_ROOTS: ReadonlySet<string> = new Set(ALLOWED_CONFIG_CATEGORIES);
 export const MAX_CONFIG_FILES = 256;
 export const MAX_CONFIG_FILE_BYTES = 256 * 1024;
@@ -180,52 +181,39 @@ export function scrubCredentials(files: readonly ManagedConfigFile[]): ManagedCo
 }
 
 /** What is wrong with an MCP configuration's JSON, by a code
- * (ConfigProblem.reason): not JSON, or no JSON object; undefined for an
- * object. */
-function mcpJsonProblem(content: string): 'invalid_json' | 'not_object' | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(content);
-  } catch {
-    return 'invalid_json';
-  }
-  return !parsed || typeof parsed !== 'object' || Array.isArray(parsed) ? 'not_object' : undefined;
+ * (ConfigProblem.reason): invalid JSON, not an object, bad server name, or a
+ * built-in / reserved `<slug>-` server name; undefined when valid. */
+function mcpJsonProblem(path: string, content: string): { reason: ManagedMcpParseProblem; serverName?: string } | undefined {
+  const res = parseManagedMcpJson(content, posix.basename(path, '.json'));
+  return res.ok ? undefined : { reason: res.reason, ...(res.serverName ? { serverName: res.serverName } : {}) };
 }
 
-/** Extracts executable MCP server definitions (stdio commands) from `mcp/*.json`. */
+function mcpFail(path: string, wrong: { reason: ManagedMcpParseProblem; serverName?: string }): Fail {
+  if (wrong.reason === 'reserved_mcp_name') {
+    return new Fail(
+      'reserved_mcp_name',
+      400,
+      `MCP server '${wrong.serverName ?? ''}' in ${path} uses a built-in name or reserved '${RESERVED_MCP_PREFIX}' prefix`,
+    );
+  }
+  if (wrong.reason === 'bad_mcp_name') {
+    return new Fail('invalid_mcp_json', 400, `invalid MCP server name '${wrong.serverName ?? ''}' in ${path}`);
+  }
+  return new Fail('invalid_mcp_json', 400, wrong.reason === 'invalid_json' ? `invalid JSON in ${path}` : `${path} must be a JSON object`);
+}
+
+/** Extracts executable MCP server definitions (stdio commands) from `mcp/*.json`
+ * and validates every MCP server name against built-in/reserved prefixes. */
 export function detectExecutableMcp(files: readonly ManagedConfigFile[]): ExecutableMcpEntry[] {
   const found: ExecutableMcpEntry[] = [];
   for (const f of files) {
     if (!f.path.startsWith('mcp/') || !f.path.endsWith('.json')) continue;
-    const wrong = mcpJsonProblem(f.content);
-    if (wrong)
-      throw new Fail('invalid_mcp_json', 400, wrong === 'invalid_json' ? `invalid JSON in ${f.path}` : `${f.path} must be a JSON object`);
-    const parsed: unknown = JSON.parse(f.content);
-    const obj = parsed as Record<string, unknown>;
-    const serversMap =
-      (obj.mcpServers && typeof obj.mcpServers === 'object' && !Array.isArray(obj.mcpServers)
-        ? (obj.mcpServers as Record<string, unknown>)
-        : undefined) ??
-      (obj.servers && typeof obj.servers === 'object' && !Array.isArray(obj.servers)
-        ? (obj.servers as Record<string, unknown>)
-        : undefined);
-
-    const inspectServer = (name: string, def: unknown) => {
-      if (!def || typeof def !== 'object' || Array.isArray(def)) return;
-      const d = def as Record<string, unknown>;
-      const cmd = typeof d.command === 'string' ? d.command.trim() : '';
-      const args = Array.isArray(d.args) ? d.args.map((a) => String(a)) : [];
-      const transport =
-        typeof d.type === 'string' ? d.type.toLowerCase() : typeof d.transport === 'string' ? d.transport.toLowerCase() : '';
-      if (cmd !== '' || transport === 'stdio') {
-        found.push({ path: f.path, serverName: name, command: cmd, args });
+    const res = parseManagedMcpJson(f.content, posix.basename(f.path, '.json'));
+    if (!res.ok) throw mcpFail(f.path, res);
+    for (const s of res.servers) {
+      if (s.transport === 'stdio') {
+        found.push({ path: f.path, serverName: s.name, command: s.command ?? '', args: [...s.args] });
       }
-    };
-
-    if (serversMap) {
-      for (const [name, def] of Object.entries(serversMap)) inspectServer(name, def);
-    } else if (typeof obj.command === 'string' || obj.type === 'stdio') {
-      inspectServer(posix.basename(f.path, '.json'), obj);
     }
   }
   return found.sort((a, b) => a.path.localeCompare(b.path) || a.serverName.localeCompare(b.serverName));
@@ -543,8 +531,15 @@ export class ManagedConfigRepo {
       for (const c of scanCredentials([f])) {
         problems.push({ path: f.path, code: 'credentials_forbidden', reason: c.kind, ...(c.key ? { key: c.key } : {}) });
       }
-      const wrong = f.path.startsWith('mcp/') ? mcpJsonProblem(f.content) : undefined;
-      if (wrong) problems.push({ path: f.path, code: 'invalid_mcp_json', reason: wrong });
+      const wrong = f.path.startsWith('mcp/') ? mcpJsonProblem(f.path, f.content) : undefined;
+      if (wrong) {
+        problems.push({
+          path: f.path,
+          code: wrong.reason === 'reserved_mcp_name' ? 'reserved_mcp_name' : 'invalid_mcp_json',
+          reason: wrong.reason,
+          ...(wrong.serverName ? { key: wrong.serverName } : {}),
+        });
+      }
     }
     return problems;
   }

@@ -8,6 +8,7 @@ import { waitFor } from '#kernel/testing.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { ChatProtoError } from '#shared/proto/chatproto/index.ts';
 import { noticeMethod, Notice } from '#shared/proto/agentproto/index.ts';
+import { COLLAB_MCP_SERVER_NAME } from '#features/collab/protocol.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { AgentProcesses } from '../agentproc.ts';
 import type { Adapter, PromptParams, Session } from '../adapter.ts';
@@ -748,7 +749,7 @@ describe('the ACP adapter', () => {
     await h.close(s);
   });
 
-  test('Antigravity (agy) ACP: config options, dynamic thought_level, auto marked full, 1M context, /compact, and session/close', async () => {
+  test('Antigravity (agy) ACP: config options, dynamic thought_level, orthogonal auto + synthesized full, 1M context, /compact, and session/close', async () => {
     const h = new Harness();
     const steps = h.rec('agy', '01-initialize').concat(h.rec('agy', '02-session-new'), h.rec('agy', '03-prompt-and-config'));
     const p = h.params(steps);
@@ -775,7 +776,9 @@ describe('the ACP adapter', () => {
       rewindFiles: false,
     });
     const modeOpt = optionOf(c.config ?? [], chat.Category.Mode)!;
-    expect(modeOpt.options?.find((o) => o.value === 'auto')?.full).toBe(true);
+    // Orthogonal Mode.Auto is NOT marked full; synthesized Mode.Full IS appended and marked full.
+    expect(modeOpt.options?.find((o) => o.value === 'auto')?.full).toBeUndefined();
+    expect(modeOpt.options?.find((o) => o.value === 'full')?.full).toBe(true);
     for (const safe of ['default', 'accept-edits', 'plan']) {
       expect(modeOpt.options?.find((o) => o.value === safe)?.full).toBeUndefined();
     }
@@ -1187,7 +1190,7 @@ describe('the ACP adapter', () => {
     await h3.close(s3);
   });
 
-  test('Antigravity (agy) maps host Mode.Full to ACP mode "auto" on start when allowFull is enabled', async () => {
+  test('Antigravity (agy) synthesizes Mode.Full on top of ACP mode "auto" when allowFull is enabled', async () => {
     const h = new Harness();
     const sid = '00000000-0000-4000-8000-0000000000a1';
     const autoCfg =
@@ -1218,10 +1221,170 @@ describe('the ACP adapter', () => {
     p.settings = { ...p.settings, allowFull: true };
     const s = await h.start(p);
     const mode = optionOf(h.host.chat.config ?? [], chat.Category.Mode);
-    expect(mode?.currentValue).toBe('auto');
-    expect(mode?.options?.find((v) => v.value === 'auto')?.full).toBe(true);
+    expect(mode?.currentValue).toBe('full');
+    expect(mode?.options?.find((v) => v.value === 'full')?.full).toBe(true);
+    expect(mode?.options?.find((v) => v.value === 'auto')?.full).toBeUndefined();
     expect(mode?.options?.find((v) => v.value === 'accept-edits')?.full).toBeUndefined();
     await h.close(s);
+  });
+
+  test('Antigravity (agy) Auto vs Full: synthesized full gating, exact-match collab MCP auto-approval, prefix spoofing blocked, hostBypassPermissions, and never AllowAlways', async () => {
+    const sid = '00000000-0000-4000-8000-0000000000a1';
+    const autoCfg =
+      '[{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"auto","options":[{"value":"default","name":"Review"},{"value":"accept-edits","name":"Accept Edits"},{"value":"auto","name":"Auto"},{"value":"plan","name":"Plan"}]}]';
+
+    // ① Mode.Full is synthesized above auto and gated by chat.allowFullAccess.
+    const hGate = new Harness();
+    const gateSteps = hGate
+      .rec('agy', '01-initialize')
+      .concat(hGate.rec('agy', '02-session-new'))
+      .concat([
+        msgLine('out', `{"jsonrpc":"2.0","id":3,"method":"session/close","params":{"sessionId":"${sid}"}}`),
+        msgLine('in', `{"jsonrpc":"2.0","id":3,"result":{}}`),
+      ]);
+    const pGate = hGate.params(gateSteps);
+    pGate.kind = 'agy';
+    pGate.options = { mode: chat.Mode.Full };
+    pGate.settings = { ...pGate.settings, allowFull: false };
+    const sGate = await hGate.start(pGate);
+    const gateMode = optionOf(hGate.host.chat.config ?? [], chat.Category.Mode)!;
+    expect(gateMode.options?.map((o) => o.value)).toEqual(['default', 'accept-edits', 'auto', 'plan', 'full']);
+    expect(gateMode.options?.find((o) => o.value === 'full')?.full).toBe(true);
+    expect(gateMode.options?.find((o) => o.value === 'auto')?.full).toBeUndefined();
+    // Starting with Mode.Full while allowFull=false refuses to activate full (stays on default).
+    expect(gateMode.currentValue).toBe('default');
+    await hGate.close(sGate);
+
+    // ② & ③ In Mode.Auto with collab enabled:
+    //   - exact built-in collab MCP (`<slug>-collab/reply`, replayed from vector 05-mcp-permission) auto-approves via AllowOnce
+    //   - unknown shell command prompts user
+    //   - prefix spoofing (`<slug>-collab-fs/write_file`, `<slug>-collab-fs/reply`) prompts user
+    //   - unknown tool on collab server (`<slug>-collab/unknown_tool`) prompts user
+    const hAuto = new Harness();
+    const mcpVec = hAuto.rec('agy', '05-mcp-permission');
+    const collabServer = { name: COLLAB_MCP_SERVER_NAME, command: '/usr/bin/env', args: ['node', 'collab-mcp.js'], env: {} };
+    // Match session/new with the injected built-in collab MCP server.
+    const sessionNewWithCollab = hAuto.rec('agy', '02-session-new');
+    edit(sessionNewWithCollab, (m) => {
+      if (m.method !== 'session/new') return false;
+      (m.params as { mcpServers: unknown[] }).mcpServers = [
+        { name: collabServer.name, command: collabServer.command, args: collabServer.args, env: [] },
+      ];
+      return true;
+    });
+    const autoSteps = hAuto
+      .rec('agy', '01-initialize')
+      .concat(sessionNewWithCollab)
+      // 05-mcp-permission already contains id=3 session/set_config_option("auto") and id=4 session/prompt + collab reply permission; drop its trailing id=5 session/close so we can append Turn 2.
+      .concat(mcpVec.slice(0, -2))
+      .concat([
+        // Turn 2: prefix spoofing & unknown tool & shell command MUST prompt user.
+        msgLine(
+          'out',
+          `{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"${sid}","prompt":[{"type":"text","text":"spoof test"}]}}`,
+        ),
+        // Spoof 1: <slug>-collab-fs/write_file
+        msgLine(
+          'in',
+          `{"jsonrpc":"2.0","id":301,"method":"session/request_permission","params":{"sessionId":"${sid}","toolCall":{"toolCallId":"spoof-1","title":"${COLLAB_MCP_SERVER_NAME}-fs/write_file","kind":"mcp"},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}`,
+        ),
+        msgLine('out', `{"jsonrpc":"2.0","id":301,"result":{"outcome":{"outcome":"selected","optionId":"reject_once"}}}`),
+        // Spoof 2: <slug>-collab-fs/reply
+        msgLine(
+          'in',
+          `{"jsonrpc":"2.0","id":302,"method":"session/request_permission","params":{"sessionId":"${sid}","toolCall":{"toolCallId":"spoof-2","title":"${COLLAB_MCP_SERVER_NAME}-fs/reply","kind":"mcp"},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}`,
+        ),
+        msgLine('out', `{"jsonrpc":"2.0","id":302,"result":{"outcome":{"outcome":"selected","optionId":"reject_once"}}}`),
+        // Unknown tool on built-in collab server: <slug>-collab/unknown_tool
+        msgLine(
+          'in',
+          `{"jsonrpc":"2.0","id":303,"method":"session/request_permission","params":{"sessionId":"${sid}","toolCall":{"toolCallId":"spoof-3","title":"${COLLAB_MCP_SERVER_NAME}/unknown_tool","kind":"mcp"},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}`,
+        ),
+        msgLine('out', `{"jsonrpc":"2.0","id":303,"result":{"outcome":{"outcome":"selected","optionId":"reject_once"}}}`),
+        // Unknown shell command
+        msgLine(
+          'in',
+          `{"jsonrpc":"2.0","id":304,"method":"session/request_permission","params":{"sessionId":"${sid}","toolCall":{"toolCallId":"shell-1","title":"rm -rf /tmp/demo","kind":"execute"},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}`,
+        ),
+        msgLine('out', `{"jsonrpc":"2.0","id":304,"result":{"outcome":{"outcome":"selected","optionId":"reject_once"}}}`),
+        msgLine('in', `{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}`),
+        msgLine('out', `{"jsonrpc":"2.0","id":6,"method":"session/close","params":{"sessionId":"${sid}"}}`),
+        msgLine('in', `{"jsonrpc":"2.0","id":6,"result":{}}`),
+      ]);
+    const pAuto = hAuto.params(autoSteps);
+    pAuto.kind = 'agy';
+    pAuto.options = { mode: chat.Mode.Auto };
+    pAuto.mcpServers = [collabServer];
+    pAuto.builtinCollabMcpName = COLLAB_MCP_SERVER_NAME;
+    const sAuto = await hAuto.start(pAuto);
+    expect(optionOf(hAuto.host.chat.config ?? [], chat.Category.Mode)?.currentValue).toBe('auto');
+    // Turn 1 (recorded vector): built-in collab reply auto-approves silently (0 user prompts).
+    expect((await hAuto.turn(sAuto, [{ type: 'text', text: 'Reply to teammate via collab MCP' }])).stopReason).toBe('end_turn');
+    expect(hAuto.host.perms).toHaveLength(0);
+    // Turn 2: all 4 untrusted calls prompt the user!
+    hAuto.host.answers = ['reject_once', 'reject_once', 'reject_once', 'reject_once'];
+    expect((await hAuto.turn(sAuto, [{ type: 'text', text: 'spoof test' }])).stopReason).toBe('end_turn');
+    expect(hAuto.host.perms.map((req) => (req.toolCall as { title?: string })?.title)).toEqual([
+      `${COLLAB_MCP_SERVER_NAME}-fs/write_file`,
+      `${COLLAB_MCP_SERVER_NAME}-fs/reply`,
+      `${COLLAB_MCP_SERVER_NAME}/unknown_tool`,
+      'rm -rf /tmp/demo',
+    ]);
+    await hAuto.close(sAuto);
+
+    // ④ & ⑤ In Mode.Full (hostBypassPermissions):
+    //   - normal permission request with allow_once is auto-approved via allow_once without prompting user
+    //   - request offering ONLY allow_always + reject_once NEVER picks allow_always (delegates to user with allow_always stripped)
+    //   - request offering ONLY allow_always + reject_always NEVER picks allow_always and cancels immediately (no options left)
+    const hFull = new Harness();
+    const fullSteps = hFull
+      .rec('agy', '01-initialize')
+      .concat(hFull.rec('agy', '02-session-new'))
+      .concat([
+        msgLine(
+          'out',
+          `{"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"configId":"mode","sessionId":"${sid}","value":"auto"}}`,
+        ),
+        msgLine('in', `{"jsonrpc":"2.0","id":3,"result":{"configOptions":${autoCfg}}}`),
+        msgLine(
+          'out',
+          `{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"${sid}","prompt":[{"type":"text","text":"full test"}]}}`,
+        ),
+        // ④ Normal request with allow_once -> host auto-approves allow_once silently.
+        msgLine(
+          'in',
+          `{"jsonrpc":"2.0","id":401,"method":"session/request_permission","params":{"sessionId":"${sid}","toolCall":{"toolCallId":"full-1","title":"run build","kind":"execute"},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"allow_always","name":"Always","kind":"allow_always"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}`,
+        ),
+        msgLine('out', `{"jsonrpc":"2.0","id":401,"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}`),
+        // ⑤a Only allow_always + reject_once -> NEVER selects allow_always; falls through to user with only reject_once!
+        msgLine(
+          'in',
+          `{"jsonrpc":"2.0","id":402,"method":"session/request_permission","params":{"sessionId":"${sid}","toolCall":{"toolCallId":"full-2","title":"only always+reject","kind":"execute"},"options":[{"optionId":"allow_always","name":"Always","kind":"allow_always"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}`,
+        ),
+        msgLine('out', `{"jsonrpc":"2.0","id":402,"result":{"outcome":{"outcome":"selected","optionId":"reject_once"}}}`),
+        // ⑤b Only allow_always + reject_always -> NEVER selects allow_always; no safe options left -> cancelled!
+        msgLine(
+          'in',
+          `{"jsonrpc":"2.0","id":403,"method":"session/request_permission","params":{"sessionId":"${sid}","toolCall":{"toolCallId":"full-3","title":"only always+reject_always","kind":"execute"},"options":[{"optionId":"allow_always","name":"Always","kind":"allow_always"},{"optionId":"reject_always","name":"Never","kind":"reject_always"}]}}`,
+        ),
+        msgLine('out', `{"jsonrpc":"2.0","id":403,"result":{"outcome":{"outcome":"cancelled"}}}`),
+        msgLine('in', `{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}`),
+        msgLine('out', `{"jsonrpc":"2.0","id":5,"method":"session/close","params":{"sessionId":"${sid}"}}`),
+        msgLine('in', `{"jsonrpc":"2.0","id":5,"result":{}}`),
+      ]);
+    const pFull = hFull.params(fullSteps);
+    pFull.kind = 'agy';
+    pFull.options = { mode: chat.Mode.Full };
+    pFull.settings = { ...pFull.settings, allowFull: true };
+    const sFull = await hFull.start(pFull);
+    expect(optionOf(hFull.host.chat.config ?? [], chat.Category.Mode)?.currentValue).toBe('full');
+    hFull.host.answers = ['reject_once'];
+    expect((await hFull.turn(sFull, [{ type: 'text', text: 'full test' }])).stopReason).toBe('end_turn');
+    // Only full-2 hit sink.permission (full-1 auto-approved via allow_once, full-3 cancelled), and allow_always was stripped!
+    expect(hFull.host.perms).toHaveLength(1);
+    expect((hFull.host.perms[0]!.toolCall as { title?: string })?.title).toBe('only always+reject');
+    expect(hFull.host.perms[0]!.options?.map((o) => o.kind)).toEqual(['reject_once']);
+    await hFull.close(sFull);
   });
 
   test('prompt handoffContext goes on wire only (clean User/Queued), queued /compact invalidates usage, and models() updates live sessions', async () => {

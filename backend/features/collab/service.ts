@@ -112,6 +112,8 @@ export class CollabService {
 
   /** Active in-flight MCP waits/calls per workspaceKey so disabling MCP cancels them immediately. */
   private readonly activeCalls = new Map<string, Set<AbortController>>();
+  /** Pending stopManagedChats promises kicked off synchronously by setWorkspace/disable hooks. */
+  private readonly pendingManagedStops = new Set<Promise<unknown>>();
   /** The managed config repository's writes, one at a time: a save from a
    * page and one the hub makes as a file is saved would both commit what
    * changed, the second an empty version. */
@@ -297,6 +299,42 @@ export class CollabService {
     return this.getWorkspace(nodeId, workspaceId).managedConfigEnabled;
   }
 
+  /** Hub-authoritative Managed Config state stamped onto every chat start/wake
+   * for (nodeId, workspaceId). Fails closed unless both the workspace toggle
+   * is enabled and the node has an active published version. */
+  managedConfigState(nodeId: string, workspaceId: string): { enabled: boolean; version: string } {
+    if (!workspaceId || !this.isWorkspaceManagedConfigEnabled(nodeId, workspaceId)) {
+      return { enabled: false, version: '' };
+    }
+    const version = this.store.listNodeActivations().find((a) => a.nodeId === nodeId)?.activeVersion ?? '';
+    return version ? { enabled: true, version } : { enabled: false, version: '' };
+  }
+
+  /** Stops running chat processes on nodeId that currently carry Managed Config
+   * so disabling or deactivating Managed Config takes effect immediately. */
+  stopManagedWorkspaceChats(
+    nodeId: string,
+    opts: { workspaceId?: string; excludeWorkspaces?: readonly string[]; signal?: AbortSignal } = {},
+  ): Promise<string[]> {
+    const fn = this.chats?.stopManagedChats;
+    if (!fn) return Promise.resolve([]);
+    const p = fn({
+      nodeId,
+      ...(opts.workspaceId !== undefined ? { workspaceId: opts.workspaceId } : {}),
+      ...(opts.excludeWorkspaces ? { excludeWorkspaces: opts.excludeWorkspaces } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    }).catch(() => [] as string[]);
+    this.pendingManagedStops.add(p);
+    void p.finally(() => this.pendingManagedStops.delete(p));
+    return p;
+  }
+
+  /** Waits for any in-flight managed-chat stops triggered by synchronous toggle updates. */
+  async flushManagedStops(): Promise<void> {
+    if (this.pendingManagedStops.size === 0) return;
+    await Promise.all([...this.pendingManagedStops]);
+  }
+
   /** Updates workspace toggles; disabling Collaboration MCP immediately rejects
    * in-flight MCP calls and cancels all deliveries, approvals, and questions;
    * enabling it delivers what waits. */
@@ -318,6 +356,13 @@ export class CollabService {
     if ((before.mcpEnabled && !after.mcpEnabled) || patch.mcpEnabled === false) {
       ({ cancelledApprovals, cancelledDeliveries, cancelledQuestions } = this.cancelWorkspaceRuntime(after.workspaceKey));
     } else if (!before.mcpEnabled && after.mcpEnabled) this.delivery.pumpAll();
+
+    // Disabling Managed Config immediately stops running managed chats in this
+    // workspace so they do not keep stale managed MCP/rules/skills alive; the
+    // next prompt wakes them with managed: { enabled: false, version: '' }.
+    if ((before.managedConfigEnabled && !after.managedConfigEnabled) || patch.managedConfigEnabled === false) {
+      void this.stopManagedWorkspaceChats(nodeId, { workspaceId });
+    }
 
     this.emit(
       {
@@ -548,6 +593,9 @@ export class CollabService {
       for (const ac of [...set]) ac.abort(new Fail('collab_mcp_disabled', 403, 'collaboration MCP was disabled'));
       this.activeCalls.delete(wsKey);
     }
+    const nodes = new Set<string>(this.store.listNodeActivations().map((a) => a.nodeId));
+    for (const n of this.listNodesFn()) nodes.add(n.id);
+    for (const nodeId of nodes) void this.stopManagedWorkspaceChats(nodeId);
   }
 
   /** Cancels workspaces that were inheriting defaultMcpEnabled when the default flips OFF. */
@@ -556,6 +604,24 @@ export class CollabService {
       if (!this.isWorkspaceMcpEnabled(session.nodeId, session.workspaceId)) {
         this.cancelWorkspaceRuntime(session.workspaceKey);
       }
+    }
+  }
+
+  /** Stops running managed chats in workspaces that inherited defaultManagedConfigEnabled
+   * when the global default flips OFF (preserving workspaces with explicit ON). */
+  handleDefaultManagedConfigDisabled(): void {
+    const explicitEnabledByNode = new Map<string, string[]>();
+    for (const w of this.store.listWorkspaces()) {
+      if (w.explicit && w.managedConfigEnabled) {
+        const list = explicitEnabledByNode.get(w.nodeId) ?? [];
+        list.push(w.workspaceId);
+        explicitEnabledByNode.set(w.nodeId, list);
+      }
+    }
+    const nodes = new Set<string>(this.store.listNodeActivations().map((a) => a.nodeId));
+    for (const n of this.listNodesFn()) nodes.add(n.id);
+    for (const nodeId of nodes) {
+      void this.stopManagedWorkspaceChats(nodeId, { excludeWorkspaces: explicitEnabledByNode.get(nodeId) ?? [] });
     }
   }
 
@@ -752,6 +818,8 @@ export class CollabService {
       this.store.recordNodeActivation(act);
       out.push(act);
       this.emit({ kind: 'config_activated', activation: act }, nodeId);
+      // Stop running managed chats on this node immediately so stale managed MCP/rules end.
+      await this.stopManagedWorkspaceChats(nodeId, { signal });
     }
     return out;
   }

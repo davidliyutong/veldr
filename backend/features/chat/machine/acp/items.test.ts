@@ -261,7 +261,8 @@ describe('what a chat states', () => {
     }
 
     // Antigravity (agy) exposes ['default', 'accept-edits', 'auto', 'plan']:
-    // global Full must map to 'auto' (not fall back to default or accept-edits).
+    // Mode.Auto maps natively to 'auto', while Mode.Full has no native ACP
+    // value (AcpSession synthesizes host-bypass 'full' on top of 'auto').
     const agy: chat.ConfigOption = {
       id: 'mode',
       name: 'Mode',
@@ -273,7 +274,8 @@ describe('what a chat states', () => {
       [chat.Mode.Default, 'default'],
       [chat.Mode.AcceptEdits, 'accept-edits'],
       [chat.Mode.Plan, 'plan'],
-      [chat.Mode.Full, 'auto'],
+      [chat.Mode.Auto, 'auto'],
+      [chat.Mode.Full, ''],
     ]) {
       expect([mode, modeValue(agy, mode!)]).toEqual([mode, want]);
     }
@@ -334,7 +336,8 @@ describe('what a chat states', () => {
       ],
       undefined,
     );
-    expect(full(s.configOptions)).toEqual(['mode=auto', 'mode=yolo']);
+    // Mode.Auto is orthogonal to Mode.Full: only yolo/bypass/unknown modes are full.
+    expect(full(s.configOptions)).toEqual(['mode=yolo']);
     const o = new AcpSession('other', discard, new Host('/x'), ACP_TIMING, 'x');
     o.takeConfig(undefined, {
       currentModeId: 'ask',

@@ -66,6 +66,9 @@ export interface HostInfo {
   proto: number;
   version: string;
   pid: number;
+  /** Permission modes (MODES) this chat host accepts; omitted by hosts of
+   * earlier builds (which accept default, acceptEdits, plan and full only). */
+  modes?: Mode[];
 }
 
 /** The operations of a Request. */
@@ -269,13 +272,35 @@ export const Mode = {
   AcceptEdits: 'acceptEdits',
   /** Plans first and asks to approve the plan. */
   Plan: 'plan',
+  /** Agent's autonomous mode: lets safe actions run, still asks for risky or
+   * external actions; collaborating chats auto-approve the host-injected
+   * built-in collaboration MCP server. */
+  Auto: 'auto',
   /** Asks for nothing: full access. */
   Full: 'full',
 } as const;
 export type Mode = (typeof Mode)[keyof typeof Mode];
 
 /** The permission modes, Mode.Default first. */
-export const MODES = [Mode.Default, Mode.AcceptEdits, Mode.Plan, Mode.Full] as const;
+export const MODES = [Mode.Default, Mode.AcceptEdits, Mode.Plan, Mode.Auto, Mode.Full] as const;
+
+/** Hub-authoritative managed configuration state attached to every request or
+ * command that may start or wake an agent. When absent (older hub) or
+ * enabled is false, the node loads zero managed config content (fail closed). */
+export interface ManagedConfigState {
+  enabled: boolean;
+  version: string;
+}
+
+/** Per-feature harness compilation outcome reported back to the hub/UI. */
+export type HarnessFeature = 'mcp' | 'rules' | 'skills' | 'agents' | 'context_window' | 'auto_compact';
+export type HarnessAppliedStatus = 'native' | 'preamble_injected' | 'unsupported';
+
+export interface HarnessAppliedItem {
+  feature: HarnessFeature;
+  status: HarnessAppliedStatus;
+  detail?: string;
+}
 
 /** The one line a client sends after the host's Hello. */
 export interface Request {
@@ -303,6 +328,14 @@ export interface Request {
    * agent session of the chat's id, at each start; the host keeps it with
    * the chat. A host of an earlier build ignores it. */
   collab?: boolean;
+  /** Workspace identity persisted with the chat (never the managed-config
+   * toggle; the hub supplies Request.managed / Command.managed on each
+   * start/wake). */
+  workspaceId?: string;
+  /** Hub-authoritative managed config state for starting or waking an agent
+   * (Op.New, Op.Fork, Op.Switch, Op.Collab, Op.Attach). Absent or
+   * enabled: false means zero managed content is loaded. */
+  managed?: ManagedConfigState;
   /** The chat of Op.Attach, Op.Close, Op.Delete, Op.Archive, Op.Unarchive,
    * Op.Seen and Op.Collab. */
   chat?: string;
@@ -523,6 +556,11 @@ export interface HostSessionInfo {
   updated: string;
   bytes: number;
   agentVersion?: string;
+  /** Workspace identity of the chat, when known. */
+  workspaceId?: string;
+  /** Managed config version currently applied to the running agent process;
+   * omitted when the agent started without managed config. */
+  managedVersion?: string;
 }
 
 /** A running chat host process and its active sessions (Op.HostStatus). */
@@ -530,6 +568,8 @@ export interface HostStatus {
   proto: number;
   version: string;
   pid: number;
+  /** Permission modes this host supports (HostInfo.modes). */
+  modes?: Mode[];
   terminalId?: string;
   /** RFC 3339. */
   startedAt: string;
@@ -663,6 +703,13 @@ export interface Chat {
   /** The chat is a side chat of that chat (Op.Fork with Request.side): a
    * chat of its own in every other way; the chat it names may be gone. */
   sideOf?: string;
+  /** Persisted workspace identity (never the managed-config toggle). */
+  workspaceId?: string;
+  /** Managed config version currently active on the running agent process;
+   * omitted when not running or started without managed config. */
+  managedVersion?: string;
+  /** Effective harness compilation report for the active/last agent start. */
+  appliedReport?: HarnessAppliedItem[];
   /** The version of the agent's program. */
   agentVersion?: string;
   /** The session's configuration options with their current values: model,
@@ -695,6 +742,8 @@ export function stateOf(c: Chat): ChatState {
     sessionId: c.sessionId,
     ...(c.archived ? { archived: true } : {}),
     ...(c.sideOf ? { sideOf: c.sideOf } : {}),
+    ...(c.workspaceId ? { workspaceId: c.workspaceId } : {}),
+    ...(c.managedVersion ? { managedVersion: c.managedVersion } : {}),
   };
 }
 
@@ -718,6 +767,10 @@ export interface ChatState {
   archived?: boolean;
   /** The chat is a side chat of that chat (Chat.sideOf). */
   sideOf?: string;
+  /** Persisted workspace identity of the chat (Chat.workspaceId). */
+  workspaceId?: string;
+  /** Managed config version currently applied to the running agent process. */
+  managedVersion?: string;
 }
 
 /** What a chat's agent can do, for the UIs to offer. */
@@ -849,6 +902,13 @@ export const MAX_TOTAL_MB_MAX = 2048;
 export const MAX_CHAT_MB_DEFAULT = 64;
 export const MAX_CHAT_MB_MIN = 8;
 export const MAX_CHAT_MB_MAX = 256;
+export const CONTEXT_WINDOW_TOKENS_DEFAULT = 0;
+export const CONTEXT_WINDOW_TOKENS_MIN = 1_000;
+export const CONTEXT_WINDOW_TOKENS_MAX = 10_000_000;
+export const AUTO_COMPACT_RATIO_DEFAULT = 0;
+export const AUTO_COMPACT_RATIO_MIN = 0.1;
+export const AUTO_COMPACT_RATIO_MAX = 0.95;
+export const GLOBAL_INSTRUCTIONS_MAX_BYTES = 4096;
 
 /** The hub's settings for a machine's chat host (Op.Configure). A member
  * left out (or 0) means its default. */
@@ -878,13 +938,25 @@ export interface HostSettings {
    * had it starts its agent again in Mode.Default (the notice
    * full_access_off). */
   allowFull?: boolean;
+  /** Desired context window cap in tokens (0 / omitted = model native
+   * default). Clamped per target model by AgentHarnessCompiler. */
+  contextWindowTokens?: number;
+  /** Auto-compaction trigger threshold as a ratio of the effective context
+   * window (0 / omitted = agent default; 0.1..0.95 when set). */
+  autoCompactRatio?: number;
+  /** Optional global system instructions layered above workspace managed
+   * rules. */
+  globalInstructions?: string;
 }
 
 /** HostSettings as clampHostSettings returns them: every member set except
- * allowFull (present only when true) and defaultModes (present only when
- * non-empty). */
-export type ClampedHostSettings = Required<Omit<HostSettings, 'allowFull' | 'defaultModes'>> &
-  Pick<HostSettings, 'allowFull' | 'defaultModes'>;
+ * allowFull (present only when true), defaultModes (present only when
+ * non-empty), and optional core harness config fields (present only when
+ * configured). */
+export type ClampedHostSettings = Required<
+  Omit<HostSettings, 'allowFull' | 'defaultModes' | 'contextWindowTokens' | 'autoCompactRatio' | 'globalInstructions'>
+> &
+  Pick<HostSettings, 'allowFull' | 'defaultModes' | 'contextWindowTokens' | 'autoCompactRatio' | 'globalInstructions'>;
 
 const MIB = 1 << 20;
 
@@ -922,7 +994,33 @@ export function clampHostSettings(s: HostSettings): ClampedHostSettings {
     if (Object.keys(perKind).length > 0) out.defaultModes = perKind;
   }
   if (allowFull) out.allowFull = true;
+  if (typeof s.contextWindowTokens === 'number' && Number.isFinite(s.contextWindowTokens) && s.contextWindowTokens > 0) {
+    out.contextWindowTokens = Math.min(CONTEXT_WINDOW_TOKENS_MAX, Math.max(CONTEXT_WINDOW_TOKENS_MIN, Math.trunc(s.contextWindowTokens)));
+  }
+  if (typeof s.autoCompactRatio === 'number' && Number.isFinite(s.autoCompactRatio) && s.autoCompactRatio > 0) {
+    const r = Math.min(AUTO_COMPACT_RATIO_MAX, Math.max(AUTO_COMPACT_RATIO_MIN, s.autoCompactRatio));
+    out.autoCompactRatio = Math.round(r * 10_000) / 10_000;
+  }
+  if (typeof s.globalInstructions === 'string') {
+    const trimmed = s.globalInstructions.replace(/\r\n?/g, '\n').trim();
+    if (trimmed) {
+      out.globalInstructions = sliceUtf8Bytes(trimmed, GLOBAL_INSTRUCTIONS_MAX_BYTES);
+    }
+  }
   return out;
+}
+
+function sliceUtf8Bytes(s: string, maxBytes: number): string {
+  if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s;
+  let bytes = 0;
+  let end = 0;
+  for (const ch of s) {
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (bytes + b > maxBytes) break;
+    bytes += b;
+    end += ch.length;
+  }
+  return s.slice(0, end);
 }
 
 function clamp(v: unknown, def: number, lo: number, hi: number): number {
@@ -1197,6 +1295,9 @@ export interface Command {
   restoreFiles?: boolean;
   /** CommandOp.Compact: optional compaction guidance. */
   instructions?: string;
+  /** Hub-authoritative managed config state for wake-capable commands
+   * (Prompt, SetConfig, Compact, Rewind). */
+  managed?: ManagedConfigState;
 }
 
 /** The codes of a ChatError. */

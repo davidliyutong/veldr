@@ -70,6 +70,10 @@ export interface ChatOptions {
   /** Optional session-only managed config env variables injected into chat-host
    * sessions when Managed Config is enabled for (machine, workspace) (feature 47). */
   collabEnv?: (machine: string, workspace: string) => Promise<Record<string, string>>;
+  /** Authoritative Managed Config state for (machine, workspace), stamped onto
+   * every start/wake request and command so chat-host compiles managed bundles
+   * strictly when enabled and fails closed when disabled (feature 47). */
+  managedConfig?: (machine: string, workspace: string) => chat.ManagedConfigState;
   /** Whether chats collaborate, and their agent sessions (feature 47);
    * none collaborates when absent. */
   collabChats?: CollabChats;
@@ -126,6 +130,7 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
         now: o.now ?? Date.now,
         timing,
         limits: { ...DEFAULT_LIMITS, ...o.limits },
+        managedConfig: o.managedConfig,
       });
       board = h;
       // Each user's hidden sessions: in the hub's database, else in memory.

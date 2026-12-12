@@ -18,7 +18,14 @@ import { chatState } from './wire.ts';
 export type Opener = (machine: string, start: boolean, signal: AbortSignal) => Promise<AgentStream>;
 
 const hello = z.object({
-  host: z.object({ proto: z.number().nullish(), version: z.string().nullish(), pid: z.number().nullish() }).nullish(),
+  host: z
+    .object({
+      proto: z.number().nullish(),
+      version: z.string().nullish(),
+      pid: z.number().nullish(),
+      modes: z.array(z.string()).nullish(),
+    })
+    .nullish(),
 });
 
 const chatErr = z.object({ code: z.string(), message: z.string().nullish(), stderr: z.string().nullish() });
@@ -122,7 +129,18 @@ export class HostConn {
       this.close();
       throw protocolError('the chat host speaks another version of the protocol');
     }
-    this.info = { proto: chat.PROTO, version: h.host?.version ?? '', pid: h.host?.pid ?? 0 };
+    const modes = h.host?.modes?.filter((m): m is chat.Mode => (chat.MODES as readonly string[]).includes(m));
+    this.info = {
+      proto: chat.PROTO,
+      version: h.host?.version ?? '',
+      pid: h.host?.pid ?? 0,
+      ...(modes ? { modes } : {}),
+    };
+  }
+
+  /** Whether this chat host advertises Mode.Auto support in its Hello info. */
+  get supportsAutoMode(): boolean {
+    return this.info.modes?.includes(chat.Mode.Auto) === true;
   }
 
   get id(): string {

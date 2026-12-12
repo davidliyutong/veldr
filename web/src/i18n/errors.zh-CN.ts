@@ -99,6 +99,7 @@ export const errorsZhCN: Record<keyof typeof errorsEn, string> = {
   'error.invalid_config_path': '配置中的路径无效。',
   'error.invalid_key': '按键或密钥无效。',
   'error.invalid_mcp_json': 'MCP 配置不是有效的 JSON。',
+  'error.reserved_mcp_name': 'MCP 服务器名称使用了保留的内置名称或前缀。',
   'error.invalid_name': '名称无效。',
   'error.invalid_node': '节点无效。',
   'error.invalid_params': '请求参数无效。',

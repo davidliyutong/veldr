@@ -52,6 +52,10 @@ async function makeHub(o: { watchConfig?: ConfigWatch; feature?: Partial<CollabO
       calls.push(`stop ${o.sessionId}`);
       chats.set(o.sessionId, { state: 'closed' });
     },
+    async stopManagedChats(o) {
+      calls.push(`stopManaged ${o.nodeId}:${o.workspaceId ?? '*'}`);
+      return [];
+    },
     async deleteAgent() {},
     agentState: (_node, id) => chats.get(id),
     onStates: (fn) => {
@@ -598,5 +602,58 @@ describe('a message the user withdraws', () => {
     expect(again.status).toBe(409);
     expect(await again.json()).toMatchObject({ error: 'not_withdrawable' });
     expect((await h.req('POST', '/api/p/collab/messages/msg_nope/withdraw')).status).toBe(404);
+  });
+});
+
+describe('managed config hub authority & harnessReports', () => {
+  test('disabling workspace managedConfig or deactivating a node immediately stops running managed chats; GET /config exposes harnessReports', async () => {
+    const h = await makeHub({
+      feature: {
+        pushConfigToNode: async (_n, b) => ({
+          activeVersion: b.version,
+          activePath: `/tmp/${b.version}`,
+          retainedVersions: [b.version],
+        }),
+        deactivateOnNode: async () => ({
+          activeVersion: null,
+          activePath: null,
+          retainedVersions: [],
+        }),
+      },
+    });
+    const pub = await h.req('POST', '/api/p/collab/config/publish', {
+      files: [{ path: 'rules/style.md', content: '# Style\nBe concise.\n' }],
+      summary: 'v1',
+    });
+    expect(pub.status).toBe(200);
+    const ver = ((await pub.json()) as { release: { version: string } }).release.version;
+
+    // GET /config includes harnessReports for every agent kind.
+    const cfgRes = await h.req('GET', '/api/p/collab/config');
+    expect(cfgRes.status).toBe(200);
+    const cfgJson = (await cfgRes.json()) as { harnessReports: Record<string, Array<{ feature: string; status: string }>> };
+    expect(Object.keys(cfgJson.harnessReports)).toEqual(
+      expect.arrayContaining(['claude', 'codex', 'agy', 'kimi', 'grok', 'opencode', 'gemini']),
+    );
+    expect(cfgJson.harnessReports.claude!.find((i) => i.feature === 'rules')?.status).toBe('native');
+    expect(cfgJson.harnessReports.agy!.find((i) => i.feature === 'rules')?.status).toBe('preamble_injected');
+
+    // Before enabling workspace & activating node, managedConfigState fails closed.
+    expect(h.service.managedConfigState('gpu', 'ws1')).toEqual({ enabled: false, version: '' });
+
+    expect((await h.req('POST', '/api/p/collab/config/activate', { nodeIds: ['gpu'], version: ver })).status).toBe(200);
+    expect(h.service.managedConfigState('gpu', 'ws1')).toEqual({ enabled: false, version: '' });
+
+    expect((await h.req('PUT', '/api/p/collab/workspaces/gpu/ws1', { managedConfigEnabled: true })).status).toBe(200);
+    expect(h.service.managedConfigState('gpu', 'ws1')).toEqual({ enabled: true, version: ver });
+
+    // Turning Managed Config OFF stops running managed chats for (gpu, ws1) before replying!
+    expect((await h.req('PUT', '/api/p/collab/workspaces/gpu/ws1', { managedConfigEnabled: false })).status).toBe(200);
+    expect(h.service.managedConfigState('gpu', 'ws1')).toEqual({ enabled: false, version: '' });
+    expect(h.calls).toContain('stopManaged gpu:ws1');
+
+    // Deactivating the node stops all running managed chats on gpu!
+    expect((await h.req('POST', '/api/p/collab/config/deactivate', { nodeIds: ['gpu'] })).status).toBe(200);
+    expect(h.calls).toContain('stopManaged gpu:*');
   });
 });

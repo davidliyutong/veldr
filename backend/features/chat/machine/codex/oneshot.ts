@@ -16,6 +16,7 @@ import type { Logger } from '#shared/lib/log.ts';
 import type { ChatSpec } from '#shared/agents/kinds.ts';
 import { Fail } from '#kernel/fail.ts';
 import { AgentProcesses, type AgentProcess, type StopTiming } from '../agentproc.ts';
+import { compileCodexCliFlags, compileHarnessPlan } from '../harness/index.ts';
 import { agentEnv, type Env } from '../host/env.ts';
 import { httpStatusCode, OneshotCode, oneshotFail, stderrSaid } from '../oneshotfail.ts';
 import type { CodexErrorInfo, RateLimitReachedType, ThreadStartParams, TurnError, TurnStartParams } from './appserver.gen.ts';
@@ -62,37 +63,24 @@ export function codexSaid(e: TurnError | null | undefined): string {
 
 /** CLI -c overrides passed to `codex app-server` so user MCP servers, apps,
  * plugins, hooks, shell/browser/computer-use tools, and shell snapshots are
- * disabled at process startup. */
-const CODEX_ISOLATION_FLAGS: readonly string[] = [
-  '-c',
-  'mcp_servers={}',
-  '-c',
-  'notify=[]',
-  '-c',
-  'features.apps=false',
-  '-c',
-  'features.plugins=false',
-  '-c',
-  'features.remote_plugin=false',
-  '-c',
-  'features.hooks=false',
-  '-c',
-  'features.shell_snapshot=false',
-  '-c',
-  'features.shell_tool=false',
-  '-c',
-  'features.unified_exec=false',
-  '-c',
-  'features.computer_use=false',
-  '-c',
-  'features.browser_use=false',
-  '-c',
-  'features.in_app_browser=false',
-  '-c',
-  'features.skill_search=false',
-  '-c',
-  'features.goals=false',
-];
+ * disabled at process startup. Compiled via AgentHarnessCompiler's TOML flag
+ * encoder. */
+const CODEX_ISOLATION_FLAGS: readonly string[] = compileCodexCliFlags({
+  mcp_servers: {},
+  notify: [],
+  'features.apps': false,
+  'features.plugins': false,
+  'features.remote_plugin': false,
+  'features.hooks': false,
+  'features.shell_snapshot': false,
+  'features.shell_tool': false,
+  'features.unified_exec': false,
+  'features.computer_use': false,
+  'features.browser_use': false,
+  'features.in_app_browser': false,
+  'features.skill_search': false,
+  'features.goals': false,
+});
 
 export interface CodexOneshotRequest {
   argv: readonly string[];
@@ -311,6 +299,14 @@ export async function runCodexOneshot(req: CodexOneshotRequest): Promise<CodexOn
       if (e instanceof Fail) throw e;
     }
 
+    const harness = compileHarnessPlan({
+      kind: 'codex',
+      surface: 'oneshot',
+      cwd: workCwd,
+      model: req.model,
+      coreConfig: {},
+      managed: null,
+    });
     const threadParams: ThreadStartParams = {
       cwd: workCwd,
       ephemeral: true,
@@ -321,6 +317,7 @@ export async function runCodexOneshot(req: CodexOneshotRequest): Promise<CodexOn
       dynamicTools: [],
       baseInstructions: req.system,
       config: {
+        ...(harness.codex?.threadConfig ?? {}),
         mcp_servers: {},
         notify: [],
         hooks: {},

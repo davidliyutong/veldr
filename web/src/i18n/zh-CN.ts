@@ -705,6 +705,7 @@ export const zhCN: Messages = {
   'vocab.chat.mode.full': '完全访问',
   'vocab.chat.mode.full.desc': '任何操作都不询问。',
   'vocab.chat.mode.auto': '自动模式',
+  'vocab.chat.mode.auto.desc': '自动批准常规安全操作与内置协作工具，对高风险操作仍会询问。',
   'settings.alsoModifiedIn': '另在以下机器单独设置：',
   'settings.empty': '空',
   'settings.range': '{min}–{max}',

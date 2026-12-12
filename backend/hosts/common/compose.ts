@@ -140,7 +140,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     },
     registry: providers.registry,
     workspaceEnv: (m, ws, client) => vault.workspaceEnv(m, ws, 'chat', client),
-    collabEnv: (m, ws) => collab.workspaceConfigEnv(m, ws),
+    managedConfig: (m, ws) => collab.managedConfigState(m, ws),
     collabChats: {
       enabled: (m, ws) => collab.chatCollaborates(m, ws),
       started: (c, made) => collab.registerChat(c, made),

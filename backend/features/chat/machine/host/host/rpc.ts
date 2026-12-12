@@ -95,7 +95,7 @@ export interface RpcHost {
   closeChat(id: string | undefined): Promise<chat.Response>;
   deleteChat(id: string | undefined): Promise<chat.Response>;
   archiveChat(id: string | undefined, on: boolean): Promise<chat.Response>;
-  collabChat(id: string | undefined): Promise<chat.Response>;
+  collabChat(req: Request): Promise<chat.Response>;
   sessions(req: Request, connSignal?: AbortSignal): Promise<chat.Response>;
   seen(req: Request): chat.Response;
   configure(req: Request): Promise<chat.Response>;
@@ -148,7 +148,7 @@ export function acceptConnection(h: RpcHost, sock: Socket): void {
 }
 
 function writeHello(h: RpcHost, sock: Socket): Promise<boolean> {
-  return writeJsonLine(h, sock, { host: { proto: chat.PROTO, version: VERSION, pid: process.pid } });
+  return writeJsonLine(h, sock, { host: { proto: chat.PROTO, version: VERSION, pid: process.pid, modes: [...chat.MODES] } });
 }
 
 function writeReply(h: RpcHost, sock: Socket, res: chat.Response): Promise<boolean> {
@@ -252,7 +252,7 @@ async function serveConnection(h: RpcHost, sock: Socket): Promise<void> {
       case chat.Op.Events:
         return void (await writeReply(h, sock, await h.chatEvents(req)));
       case chat.Op.Collab:
-        return void (await writeReply(h, sock, await h.collabChat(req.chat)));
+        return void (await writeReply(h, sock, await h.collabChat(req)));
     }
     await writeReply(h, sock, refusal(chat.Code.BadRequest, 'unknown op'));
   } finally {
@@ -296,6 +296,7 @@ async function attachConnection(h: RpcHost, sock: Socket, r: Reader, req: Reques
     await writeReply(h, sock, refusal(chat.Code.UnknownChat, 'no such chat'));
     return;
   }
+  if (req.managed !== undefined) c.setManaged(req.managed);
   if (h.conns.has(sock)) h.conns.set(sock, true);
   // The host's end found the connection before it was attached.
   if (h.stopping) setTimeout(() => sock.destroy(), h.o.stopFlush).unref?.();
@@ -337,6 +338,8 @@ function dispatchCommand(h: RpcHost, c: Chat, s: Subscriber, cmd: chat.Command, 
   let call: (() => Promise<chat.ChatError | undefined>) | null = null;
   switch (cmd.op) {
     case chat.CommandOp.Prompt:
+      // Always update hub-authoritative managed config state (absent -> fail closed).
+      c.setManaged(cmd.managed);
       call = () => c.prompt(cmd);
       break;
     case chat.CommandOp.Cancel:
@@ -347,6 +350,7 @@ function dispatchCommand(h: RpcHost, c: Chat, s: Subscriber, cmd: chat.Command, 
     case chat.CommandOp.Answer:
       return s.ack(cmd.id, c.answerQuestion(cmd));
     case chat.CommandOp.SetConfig:
+      c.setManaged(cmd.managed);
       call = () => c.setConfig(cmd.config ?? '', cmd.value ?? '');
       break;
     case chat.CommandOp.CancelQueued:
@@ -356,6 +360,7 @@ function dispatchCommand(h: RpcHost, c: Chat, s: Subscriber, cmd: chat.Command, 
       call = () => c.steerQueued(cmd.message, cmd.delivery);
       break;
     case chat.CommandOp.Compact:
+      c.setManaged(cmd.managed);
       call = () => c.compact(cmd.instructions);
       break;
     case chat.CommandOp.Rename:
@@ -368,6 +373,7 @@ function dispatchCommand(h: RpcHost, c: Chat, s: Subscriber, cmd: chat.Command, 
       break;
     case chat.CommandOp.Rewind: {
       if (calls.n >= MAX_CALLS) return s.ack(cmd.id, perr(chat.Code.Busy, 'too many commands wait for the agent'));
+      c.setManaged(cmd.managed);
       calls.n++;
       h.track(
         (async () => {

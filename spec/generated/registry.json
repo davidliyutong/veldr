@@ -87,6 +87,7 @@
           "default",
           "acceptEdits",
           "plan",
+          "auto",
           "full"
         ],
         "isolation": "opt_in"
@@ -140,6 +141,7 @@
         "modes": [
           "default",
           "plan",
+          "auto",
           "full"
         ],
         "isolation": "ephemeral_home"
@@ -934,7 +936,10 @@
     "settings.browser.openLinks.external",
     "settings.browser.openLinks.loopback",
     "settings.chat.allowFullAccess",
+    "settings.chat.autoCompactRatio",
     "settings.chat.compactOptions",
+    "settings.chat.contextWindowTokens",
+    "settings.chat.globalInstructions",
     "settings.chat.handoffMaxKB",
     "settings.chat.idleStopMinutes",
     "settings.chat.lastModel.agy",
@@ -1007,6 +1012,7 @@
     "settings.group.aiTranslate",
     "settings.group.behavior",
     "settings.group.chatAgents",
+    "settings.group.chatHarness",
     "settings.group.chatLimits",
     "settings.group.chatPermissions",
     "settings.group.chatPurposes",
@@ -1248,6 +1254,7 @@
     "settings.window.opacity",
     "settings.window.zoom",
     "vocab.chat.mode.acceptEdits",
+    "vocab.chat.mode.auto",
     "vocab.chat.mode.default",
     "vocab.chat.mode.full",
     "vocab.chat.mode.plan"
@@ -2136,6 +2143,15 @@
     "appearance.uiFontFamily": {
       "growing": true
     },
+    "chat.autoCompactRatio": {
+      "effect": "newChats"
+    },
+    "chat.contextWindowTokens": {
+      "effect": "newChats"
+    },
+    "chat.globalInstructions": {
+      "effect": "newChats"
+    },
     "chat.handoffMaxKB": {
       "advanced": true
     },
@@ -2688,7 +2704,10 @@
     "browser.forwardIdle": "backend",
     "browser.openLinks": "ui",
     "chat.allowFullAccess": "backend",
+    "chat.autoCompactRatio": "backend",
     "chat.compactOptions": "ui",
+    "chat.contextWindowTokens": "backend",
+    "chat.globalInstructions": "backend",
     "chat.handoffMaxKB": "ui",
     "chat.idleStopMinutes": "backend",
     "chat.lastModel.agy": "backend",
@@ -2901,7 +2920,10 @@
     "browser.forwardIdle": 30,
     "browser.openLinks": "loopback",
     "chat.allowFullAccess": false,
+    "chat.autoCompactRatio": 0,
     "chat.compactOptions": false,
+    "chat.contextWindowTokens": 0,
+    "chat.globalInstructions": "",
     "chat.handoffMaxKB": 96,
     "chat.idleStopMinutes": 30,
     "chat.lastModel.agy": "",

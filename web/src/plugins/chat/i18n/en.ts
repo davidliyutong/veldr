@@ -106,6 +106,8 @@ export const en = {
   'chat.renameField': 'Chat title',
   'chat.error.network': 'The app’s server did not answer.',
   'chat.error.unknown_sub': 'The chat is not open in this window.',
+  'chat.error.chat_host_outdated':
+    'This machine’s chat host is an earlier build that does not support Auto mode. Restart the chat host to update it.',
   'chat.sessions.title': 'Earlier Sessions',
   'chat.sessions.dir': 'The sessions the agents kept for {dir}',
   'chat.sessions.refresh': 'Refresh',
@@ -157,6 +159,7 @@ export const en = {
   'chat.reason.not_running': 'no chats run on the machine, and a view-only page starts none',
   'chat.reason.timeout': 'the machine did not answer in time',
   'chat.reason.lost': 'the connection to the machine’s chats broke',
+  'chat.reason.chat_host_outdated': 'the machine’s chat host is of an earlier build; restart it to use Auto mode',
   'chat.panel.chats': 'Chats',
   'chat.panel.noMachine': 'No machine is shown.',
   'chat.panel.offline': 'The machine is not connected.',
@@ -256,6 +259,15 @@ export const en = {
   'settings.chat.allowFullAccess': 'Allow full access',
   'settings.chat.allowFullAccess.desc':
     'Chats on this machine may give an agent full access: it runs commands and changes files anywhere without asking. Off, no chat offers it.',
+  'settings.chat.contextWindowTokens': 'Context window target',
+  'settings.chat.contextWindowTokens.desc':
+    'Target context window cap in tokens compiled for new chats (0 uses each agent’s default; clamped to each model’s known maximum window).',
+  'settings.chat.autoCompactRatio': 'Auto-compact threshold',
+  'settings.chat.autoCompactRatio.desc':
+    'Fraction of the effective context window at which new chats trigger automatic compaction (0 uses each agent’s default; 0.1–0.95).',
+  'settings.chat.globalInstructions': 'Global agent instructions',
+  'settings.chat.globalInstructions.desc':
+    'Optional instructions injected into new chat sessions above workspace managed rules without modifying $HOME or project files.',
   'settings.chat.idleStopMinutes': 'Stop idle agents after',
   'settings.chat.idleStopMinutes.desc':
     'An agent that has nothing to do for this long is stopped; its chat continues its session at the next message.',
@@ -299,8 +311,9 @@ export const en = {
   'settings.chat.newTabMenu.$agent.desc':
     'Lists a new {name} chat in the menu beside the tab bar’s +. Off keeps the menu short; the Chats panel and New Agent Chat still start one.',
   'settings.chat.permissionMode.kimi.full.detail': 'Kimi Code calls it YOLO',
-  'settings.chat.permissionMode.agy.full.detail': 'Antigravity calls it auto mode',
+  'settings.chat.permissionMode.agy.full.detail': 'Host-synthesized over Antigravity’s auto mode (auto-approves once per prompt)',
   'settings.group.chatPermissions': 'Permissions',
+  'settings.group.chatHarness': 'Harness & Context',
   'settings.group.chatLimits': 'Limits on each machine',
   'settings.group.chatView': 'Chat view',
   'settings.group.chatAgents': 'Agents',

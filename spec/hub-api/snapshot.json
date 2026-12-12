@@ -1716,6 +1716,7 @@
         "cwd",
         "id",
         "kind",
+        "managedVersion",
         "seen",
         "seq",
         "sessionId",
@@ -1725,12 +1726,14 @@
         "status",
         "title",
         "unread",
-        "updated"
+        "updated",
+        "workspaceId"
       ],
       "errorCodes": [
         "auth_required",
         "bad_request",
         "busy",
+        "chat_host_outdated",
         "ended",
         "failed",
         "forbidden",
@@ -2042,6 +2045,7 @@
     "registry_fetch_failed",
     "release_in_use",
     "remote_not_published",
+    "reserved_mcp_name",
     "reveal_failed",
     "reveal_unavailable",
     "save",

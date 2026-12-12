@@ -86,6 +86,7 @@ export async function serveHost(o: HostOptions): Promise<void> {
 export class Host {
   readonly o: HostTiming;
   readonly opts: HostOptions;
+  readonly baseDir: string;
   readonly logger: Logger;
   /** Every program the host starts, each group on record in the run
    * directory while it has a process (../groups.ts). */
@@ -139,6 +140,7 @@ export class Host {
 
   constructor(o: HostOptions) {
     this.opts = o;
+    this.baseDir = o.base;
     this.o = { ...HOST_TIMING, ...o.timing };
     this.logger = o.logger;
     this.client = o.client;
@@ -188,7 +190,7 @@ export class Host {
       checkCwd: (cwd) => this.checkCwd(cwd),
       inTerminal: (k, cwd, s) => this.inTerminal(k, cwd, s),
       prepareChatConfig: (r, fromJournal) => this.prepareChatConfig(r, fromJournal),
-      createChat: (r, restoreClientIDs, env) => new Chat(this, r, restoreClientIDs, env),
+      createChat: (r, restoreClientIDs, env, managed) => new Chat(this, r, restoreClientIDs, env, managed),
       enqueueNewTurn: (fn) => this.enqueueNewTurn(fn),
       roomForChat: () => makeRoomForChat(this.boundsHost),
       endSession: (sess, wait) => this.endSession(sess, wait),
@@ -250,7 +252,7 @@ export class Host {
       env: (sig) => this.env(sig),
       lookup: (id) => lookupChat(this.chats, id),
       prepareChatConfig: (r, fromJournal) => this.prepareChatConfig(r, fromJournal),
-      createChat: (r, env) => new Chat(this, r, false, env),
+      createChat: (r, env, managed) => new Chat(this, r, false, env, managed),
       enqueueNewTurn: (fn) => this.enqueueNewTurn(fn),
       roomForChat: () => makeRoomForChat(this.boundsHost),
       track: (p) => this.track(p),
@@ -284,7 +286,7 @@ export class Host {
       closeChat: (id) => closeChatOp(this.chatsHost, id),
       deleteChat: (id) => deleteChatOp(this.chatsHost, id),
       archiveChat: (id, on) => archiveChatOp(this.chatsHost, id, on),
-      collabChat: (id) => collabChatOp(this.chatsHost, id),
+      collabChat: (req) => collabChatOp(this.chatsHost, req),
       sessions: (req, sig) => sessionsOp(this.opsHost, req, sig),
       seen: (req) => seenOp(this.opsHost, req),
       configure: (req) => configureOp(this.opsHost, req),

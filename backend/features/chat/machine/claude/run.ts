@@ -149,6 +149,21 @@ export function buildRunOptions(args: RunOptionsParams): Options {
   let mode = p.options.mode || chat.Mode.Default;
   if (full) mode = chat.Mode.Full;
   else if (mode === chat.Mode.Full) mode = chat.Mode.Default;
+  const harness = p.claudeHarness;
+  const effectiveModel = launchModel || harness?.effectiveModel || '';
+  const mcpEntries: Array<[string, NonNullable<Options['mcpServers']>[string]]> = [];
+  for (const m of p.mcpServers ?? []) {
+    mcpEntries.push([m.name, { type: 'stdio' as const, command: m.command, args: [...m.args], env: { ...m.env } }]);
+  }
+  for (const h of p.httpMcpServers ?? []) {
+    mcpEntries.push([
+      h.name,
+      h.transport === 'sse'
+        ? { type: 'sse' as const, url: h.url, ...(h.headers ? { headers: { ...h.headers } } : {}) }
+        : { type: 'http' as const, url: h.url, ...(h.headers ? { headers: { ...h.headers } } : {}) },
+    ]);
+  }
+  const env = harness?.env ? { ...claudeEnv(p.env), ...harness.env } : claudeEnv(p.env);
   return {
     pathToClaudeCodeExecutable: p.argv[0],
     spawnClaudeCodeProcess: spawner({ procs: p.procs, argv: p.argv, timing: t, skipped: args.onSkippedLine }, (s) => {
@@ -162,22 +177,20 @@ export function buildRunOptions(args: RunOptionsParams): Options {
       );
     }),
     cwd: p.cwd,
-    env: claudeEnv(p.env),
+    env,
     // Without it the SDK gives Claude Code an empty system prompt.
-    systemPrompt: { type: 'preset', preset: 'claude_code' },
+    systemPrompt: harness?.appendSystemPrompt
+      ? { type: 'preset', preset: 'claude_code', append: harness.appendSystemPrompt }
+      : { type: 'preset', preset: 'claude_code' },
+    // Read-only rendered managed skills directories (<base>/collab-config/rendered/<ver>/claude).
+    ...(harness?.pluginOrAddDirs?.length ? { additionalDirectories: [...harness.pluginOrAddDirs] } : {}),
     // The project's own settings (and with them its hooks, MCP servers
     // and CLAUDE.md) only in a folder someone trusted: Claude Code asks
     // nothing of a program it runs headless.
     settingSources: trusted ? ['user', 'project', 'local'] : ['user'],
-    // The session's own servers (a collaborating chat's) beside those of
-    // the settings.
-    ...(p.mcpServers?.length
-      ? {
-          mcpServers: Object.fromEntries(
-            p.mcpServers.map((m) => [m.name, { type: 'stdio' as const, command: m.command, args: [...m.args], env: { ...m.env } }]),
-          ),
-        }
-      : {}),
+    // The session's own servers (built-in collab + compiled managed mcp/*.json)
+    // beside those of the settings.
+    ...(mcpEntries.length > 0 ? { mcpServers: Object.fromEntries(mcpEntries) } : {}),
     permissionMode: claudeMode(mode),
     ...(full ? { allowDangerouslySkipPermissions: true } : {}),
     includePartialMessages: true,
@@ -185,7 +198,7 @@ export function buildRunOptions(args: RunOptionsParams): Options {
     perTaskStopAffordance: true,
     ...(resume ? { resume: sessionId } : { sessionId }),
     ...(resume && resumeSessionAt ? { resumeSessionAt } : {}),
-    ...(launchModel ? { model: launchModel } : {}),
+    ...(effectiveModel ? { model: effectiveModel } : {}),
     canUseTool: (tool, input, o) =>
       args.canUseTool(run, { tool, input, toolUseId: o.toolUseID, suggestions: o.suggestions, agentId: o.agentID ?? '' }, o.signal),
     abortController: run.ac,

@@ -114,6 +114,8 @@ export class Chat {
   private nextTimer: ReturnType<typeof setTimeout> | null = null;
   private untrustedGen = 0;
   private extraEnv?: Record<string, string>;
+  private pendingManaged?: chat.ManagedConfigState;
+  private relaunchManaged?: chat.ManagedConfigState;
 
   private readonly dedup: PromptDedup;
   private readonly flow: ChatFlow;
@@ -124,10 +126,11 @@ export class Chat {
   private readonly runtimeHost: SessionRuntimeHost;
   private readonly commandHost: CommandHost;
 
-  constructor(h: ChatHost, r: Row, restoreClientIDs = false, extraEnv?: Record<string, string>) {
+  constructor(h: ChatHost, r: Row, restoreClientIDs = false, extraEnv?: Record<string, string>, managed?: chat.ManagedConfigState) {
     this.h = h;
     this.r = r;
     this.extraEnv = extraEnv ? { ...extraEnv } : undefined;
+    this.pendingManaged = managed ? { enabled: managed.enabled, version: managed.version } : undefined;
     const self = this;
 
     this.dedup = new PromptDedup(restoreClientIDs);
@@ -221,6 +224,7 @@ export class Chat {
       historyMgr: this.historyMgr,
       updates: this.updates,
       startTimeout: h.o.startTimeout,
+      baseDir: h.baseDir,
       get hostStopping() {
         return h.stopping;
       },
@@ -244,6 +248,12 @@ export class Chat {
       },
       set extraEnv(v: Record<string, string> | undefined) {
         self.extraEnv = v;
+      },
+      get pendingManaged() {
+        return self.pendingManaged;
+      },
+      set pendingManaged(v: chat.ManagedConfigState | undefined) {
+        self.pendingManaged = v;
       },
       settings: () => h.settings(),
       spec: (k) => h.spec(k),
@@ -540,6 +550,8 @@ export class Chat {
     const { sess, wasTurn } = this.lifecycle.beginDetach(rest);
     this.seeds.clearTurnSeed();
     this.extraEnv = undefined;
+    this.pendingManaged = undefined;
+    delete this.r.chat.managedVersion;
     this.endNext();
     this.queued.clear();
     this.cancelPending(chat.By.Ended, errEnded(), true);
@@ -558,11 +570,31 @@ export class Chat {
     return sess;
   }
 
+  /** Sets the hub-authoritative managed config state for the next agent start
+   * or wake (undefined fails closed and loads zero managed content). */
+  setManaged(m: chat.ManagedConfigState | undefined): void {
+    this.pendingManaged = m ? { enabled: m.enabled, version: m.version } : undefined;
+  }
+
   launch(st: Start, resume: string): Promise<void> {
+    if (this.relaunchManaged) {
+      this.pendingManaged = this.relaunchManaged;
+      this.relaunchManaged = undefined;
+    }
     return launchAgent(this.runtimeHost, st, resume);
   }
   revokeFull(): Session | null {
-    return this.updates.revokeFull();
+    const prevManaged = this.r.chat.managedVersion
+      ? { enabled: true, version: this.r.chat.managedVersion }
+      : this.pendingManaged
+        ? { ...this.pendingManaged }
+        : undefined;
+    this.relaunchManaged = prevManaged;
+    try {
+      return this.updates.revokeFull();
+    } finally {
+      this.relaunchManaged = undefined;
+    }
   }
   withHistory(f: () => Promise<void>): Promise<void> {
     return this.historyMgr.withHistory(f);

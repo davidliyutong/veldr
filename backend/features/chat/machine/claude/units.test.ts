@@ -91,7 +91,11 @@ describe('permissions', () => {
 
 describe('modes', () => {
   test("Claude Code's permission modes and the chat's", () => {
-    for (const m of chat.MODES) expect(chatMode(claudeMode(m))).toBe(m);
+    for (const m of [chat.Mode.Default, chat.Mode.AcceptEdits, chat.Mode.Plan, chat.Mode.Full]) {
+      expect(chatMode(claudeMode(m))).toBe(m);
+    }
+    // Claude Code has no native Mode.Auto; falls back safely to default.
+    expect(claudeMode(chat.Mode.Auto)).toBe('default');
     expect(claudeMode('')).toBe('default');
     for (const m of ['dontAsk', 'auto', '', 42]) expect(chatMode(m)).toBe('');
   });

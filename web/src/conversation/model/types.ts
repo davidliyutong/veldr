@@ -482,7 +482,7 @@ export const CATEGORY_MODE = 'mode';
 export const CATEGORY_MODEL = 'model';
 export const CATEGORY_THOUGHT_LEVEL = 'thought_level';
 /** The permission modes of the chat host (chatproto.Modes). */
-export const MODES = ['default', 'acceptEdits', 'plan', 'full'] as const;
+export const MODES = ['default', 'acceptEdits', 'plan', 'auto', 'full'] as const;
 
 /** The method of a notice: an ACP extension method, `_<slug>/<name>`
  * (agentproto.NoticeMethod). */

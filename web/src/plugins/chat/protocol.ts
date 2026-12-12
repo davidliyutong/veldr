@@ -115,6 +115,13 @@ export interface ModelOption {
   images?: boolean;
 }
 
+/** Harness feature applicability reported by AgentHarnessCompiler (chatproto.HarnessAppliedItem). */
+export interface HarnessAppliedItem {
+  feature: 'mcp' | 'rules' | 'skills' | 'agents' | 'context_window' | 'auto_compact';
+  status: 'native' | 'preamble_injected' | 'unsupported';
+  detail?: string;
+}
+
 /** A chat as the host knows it (chatproto.Chat). */
 export interface Chat {
   id: string;
@@ -144,6 +151,12 @@ export interface Chat {
   /** Running background tasks and subagents while the agent process is live. */
   tasks?: BackgroundTask[];
   capabilities: Capabilities;
+  /** Persisted workspace identity (never stores the managed toggle). */
+  workspaceId?: string;
+  /** Active managed config version compiled into the live process, when any. */
+  managedVersion?: string;
+  /** Effective per-feature harness report from the last start/wake. */
+  appliedReport?: HarnessAppliedItem[];
 }
 
 /** What the chats' states tell of each (chatproto.ChatState); its state
@@ -166,6 +179,8 @@ export interface ChatState {
   archived?: boolean;
   /** The chat is a side chat (`/btw`) of that chat, which may be gone. */
   sideOf?: string;
+  workspaceId?: string;
+  managedVersion?: string;
 }
 
 /** A trusted folder persisted on a machine's chat host. */
@@ -192,6 +207,8 @@ export interface ChatHostSession {
   updated: string;
   bytes: number;
   agentVersion?: string;
+  workspaceId?: string;
+  managedVersion?: string;
 }
 
 /** Overview of a machine's headless chat host (GET /api/p/chat/hosts). */
@@ -258,6 +275,9 @@ export interface HostSettings {
   defaultMode?: Mode;
   defaultModes?: Record<string, Mode>;
   allowFull?: boolean;
+  contextWindowTokens?: number;
+  autoCompactRatio?: number;
+  globalInstructions?: string;
 }
 
 /** The requests the hub makes of a chat host for the page's routes,
@@ -368,7 +388,17 @@ export const MACHINE_CODES = ['not_running', 'upgrading', 'no_terminal_core', 's
  * ended while the machine stays (attach again; a command not answered may
  * have been carried out); plugin_disabled, the plugin was turned off;
  * timeout, the machine did not answer in time. */
-export const HUB_CODES = ['forbidden', 'offline', 'unknown_sub', 'too_many', 'not_attached', 'lost', 'plugin_disabled', 'timeout'] as const;
+export const HUB_CODES = [
+  'forbidden',
+  'offline',
+  'unknown_sub',
+  'too_many',
+  'not_attached',
+  'lost',
+  'plugin_disabled',
+  'timeout',
+  'chat_host_outdated',
+] as const;
 
 /** Every code of an error the page may receive: the host's, the
  * machine's, the hub's, and network when the page did not reach the
@@ -389,6 +419,8 @@ export interface StatesData {
    * than the hub's (restarting the host brings the hub's). */
   hostVersion?: string;
   outdated?: boolean;
+  /** Permission modes advertised by the chat host in Hello (absent on older builds without Mode.Auto). */
+  hostModes?: (typeof MODES)[number][];
 }
 
 /** GET STATES_PATH: each machine's states as the hub last read them (full,

@@ -2,7 +2,7 @@
 // what the machine's chat host runs and keeps (chatproto's host settings,
 // whose bounds these are), and reach each machine's host with Op.Configure
 // (hostSettings).
-import { bool, defineModule, enumOf, int, text, type Setting, type Store } from '#kernel/config/settings/index.ts';
+import { bool, defineModule, enumOf, int, number as num, text, type Setting, type Store } from '#kernel/config/settings/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import * as agentkinds from '#shared/agents/kinds.ts';
 import { PURPOSES_SECTION, purposeSettings } from '#features/providers/purpose.ts';
@@ -82,6 +82,46 @@ export const settings = defineModule({
       // Each agent brings its own modes (PROVIDER_PERMISSION_MODES).
       growing: true,
       optionRequires: FULL_NEEDS,
+      effect: 'newChats',
+    }),
+    /** Desired context window cap (tokens) passed to AgentHarnessCompiler;
+     * 0 follows each model's native default, and each harness clamps to its
+     * target model's known maximum window. */
+    'chat.contextWindowTokens': int({
+      owner: 'backend',
+      default: chat.CONTEXT_WINDOW_TOKENS_DEFAULT,
+      min: 0,
+      max: chat.CONTEXT_WINDOW_TOKENS_MAX,
+      step: 1000,
+      scope: 'machine',
+      section,
+      group: 'chatHarness',
+      order: 16,
+      effect: 'newChats',
+    }),
+    /** Auto-compaction trigger threshold as a fraction of the effective
+     * context window (0 = agent default; 0.1..0.95 when enabled). */
+    'chat.autoCompactRatio': num({
+      owner: 'backend',
+      default: chat.AUTO_COMPACT_RATIO_DEFAULT,
+      min: 0,
+      max: chat.AUTO_COMPACT_RATIO_MAX,
+      step: 0.05,
+      scope: 'machine',
+      section,
+      group: 'chatHarness',
+      order: 17,
+      effect: 'newChats',
+    }),
+    /** Optional global instructions layered above workspace managed rules. */
+    'chat.globalInstructions': text({
+      owner: 'backend',
+      default: '',
+      multiline: true,
+      scope: 'machine',
+      section,
+      group: 'chatHarness',
+      order: 18,
       effect: 'newChats',
     }),
     /** Minutes an agent with nothing to do keeps running. */
@@ -168,6 +208,9 @@ const MIB = 1 << 20;
 const HOST_SETTING_KEYS = new Set<string>([
   'chat.permissionMode',
   'chat.allowFullAccess',
+  'chat.contextWindowTokens',
+  'chat.autoCompactRatio',
+  'chat.globalInstructions',
   'chat.idleStopMinutes',
   'chat.maxLive',
   'chat.maxChats',
@@ -186,6 +229,9 @@ export function hostSettings(store: Store, m: string): chat.ClampedHostSettings 
     const raw = store.get(`chat.permissionMode.${k}`, m);
     if (typeof raw === 'string' && raw !== 'inherit') defaultModes[k] = raw;
   }
+  const contextWindowTokens = s.number('chat.contextWindowTokens', m);
+  const autoCompactRatio = s.number('chat.autoCompactRatio', m);
+  const globalInstructions = s.string('chat.globalInstructions', m);
   return chat.clampHostSettings({
     idleStopMinutes: s.number('chat.idleStopMinutes', m),
     maxLive: s.number('chat.maxLive', m),
@@ -196,6 +242,9 @@ export function hostSettings(store: Store, m: string): chat.ClampedHostSettings 
     defaultMode: s.string('chat.permissionMode', m),
     ...(Object.keys(defaultModes).length > 0 ? { defaultModes } : {}),
     allowFull: s.bool('chat.allowFullAccess', m),
+    ...(contextWindowTokens > 0 ? { contextWindowTokens } : {}),
+    ...(autoCompactRatio > 0 ? { autoCompactRatio } : {}),
+    ...(globalInstructions.trim() ? { globalInstructions } : {}),
   });
 }
 

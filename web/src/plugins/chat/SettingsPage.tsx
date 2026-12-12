@@ -15,21 +15,48 @@ import { t } from '../../i18n';
 import { builtinDefaults, useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { SettingItem } from '../../components/settings/SettingItem';
-import { StatusBadge } from '../../ui';
+import { NoticeBar, StatusBadge } from '../../ui';
 import type { PluginSettingsLayoutProps } from '../api';
 import { isChatProviderEnabled } from './api';
-import { agentName, brandKindIcon } from './ops';
+import { agentName, brandKindIcon, restartHost } from './ops';
+import { hostBusy, hostSupportsAuto, useChats } from './state';
 import './chat.css';
 
 const LAST_PREFIX = 'chat.lastModel.';
 
 export function ChatSettingsPage({ defs, rows, lead, footer, machine }: PluginSettingsLayoutProps) {
+  const chats = useChats();
+  const host = machine ? chats.hosts?.[machine] : undefined;
+  const noAuto = !!machine && !hostSupportsAuto(chats, machine);
+  const busy = !!machine && hostBusy(chats, machine);
   // The model chosen last is no setting to edit: the picker keeps it.
-  const own = defs.filter((d) => !d.key.startsWith(LAST_PREFIX));
+  // On a machine whose running chat host is an earlier build without Mode.Auto,
+  // hide the 'auto' option and show the outdated-host notice so users know to restart.
+  const own = defs
+    .filter((d) => !d.key.startsWith(LAST_PREFIX))
+    .map((d) =>
+      noAuto && d.options && (d.key === 'chat.permissionMode' || d.key.startsWith('chat.permissionMode.'))
+        ? { ...d, options: d.options.filter((o) => o !== 'auto') }
+        : d,
+    );
   const general = own.filter((d) => d.entity?.kind !== 'agent');
   return (
     <>
       {lead}
+      {noAuto && host?.version && (
+        <NoticeBar
+          tone="warning"
+          data-chat-host-outdated=""
+          text={t('chat.host.outdatedBanner', { version: host.version })}
+          actions={[
+            {
+              label: t('chat.host.restart'),
+              disabledReason: busy ? { text: t('chat.host.busyHint') } : undefined,
+              onPress: () => void restartHost(machine),
+            },
+          ]}
+        />
+      )}
       {rows(machine ? own : general)}
       {!machine && <Agents />}
       {footer}

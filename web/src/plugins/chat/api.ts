@@ -120,6 +120,8 @@ export function readState(v: unknown): ChatState | undefined {
   if (v.stale === true) out.stale = true;
   if (v.archived === true || (typeof v.archived === 'string' && v.archived !== '')) out.archived = true;
   if (isChatId(v.sideOf)) out.sideOf = v.sideOf;
+  if (typeof v.workspaceId === 'string' && v.workspaceId) out.workspaceId = v.workspaceId.slice(0, 128);
+  if (typeof v.managedVersion === 'string' && v.managedVersion) out.managedVersion = v.managedVersion.slice(0, 64);
   return out;
 }
 
@@ -152,6 +154,8 @@ export function readHostSession(v: unknown): ChatHostSession | undefined {
   if (v.starting === true) out.starting = true;
   if (typeof v.idleSince === 'string' && v.idleSince) out.idleSince = v.idleSince.slice(0, 64);
   if (typeof v.agentVersion === 'string' && v.agentVersion) out.agentVersion = v.agentVersion.slice(0, 100);
+  if (typeof v.workspaceId === 'string' && v.workspaceId) out.workspaceId = v.workspaceId.slice(0, 128);
+  if (typeof v.managedVersion === 'string' && v.managedVersion) out.managedVersion = v.managedVersion.slice(0, 64);
   return out;
 }
 
@@ -223,6 +227,8 @@ export interface States {
    * whether it is another build than the hub's. */
   hostVersion: string;
   outdated: boolean;
+  /** Modes advertised by the host in Hello (undefined for older hosts without Mode.Auto). */
+  hostModes?: string[];
 }
 export function readStates(v: unknown): States | undefined {
   if (!isObject(v) || v.t !== 'states' || !Array.isArray(v.states)) return undefined;
@@ -234,6 +240,9 @@ export function readStates(v: unknown): States | undefined {
     hostVersion: str(v.hostVersion, 128),
     outdated: v.outdated === true,
   };
+  if (Array.isArray(v.hostModes)) {
+    out.hostModes = v.hostModes.filter((m): m is string => typeof m === 'string' && m.length > 0 && m.length <= 32).slice(0, 16);
+  }
   if (v.stale === true) out.stale = true;
   return out;
 }

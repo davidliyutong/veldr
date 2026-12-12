@@ -536,3 +536,16 @@ button.collab-link:focus-visible {
   display: flex;
   justify-content: flex-end;
 }
+.collab-harness-list {
+  display: flex;
+  flex-direction: column;
+}
+.collab-harness-row {
+  padding: 8px 10px;
+}
+.collab-harness-row + .collab-harness-row {
+  border-top: 1px solid var(--line);
+}
+.collab-harness-features {
+  gap: 4px 6px;
+}

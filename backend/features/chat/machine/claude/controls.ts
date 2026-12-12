@@ -16,11 +16,14 @@ import {
   modelsOf,
 } from './config.ts';
 import { badRequest } from './content.ts';
+import { resolveClaudeModel } from '../harness/models.ts';
 import type { Init, Run } from './run.ts';
 
 /** Narrow session seam needed by SessionControls. */
 export interface ControlsHost {
   readonly startOptions: chat.Options;
+  readonly contextWindowTokens?: number;
+  readonly effectiveModel?: string;
   readonly log: Logger;
   isClosed(): boolean;
   launchedFull(): boolean;
@@ -42,7 +45,7 @@ export class SessionControls {
   constructor(host: ControlsHost, options: chat.Options) {
     this.host = host;
     this.cfg = new Config(options.effort || EFFORT_DEFAULT, options.mode || chat.Mode.Default);
-    this.modelArg = options.model ?? '';
+    this.modelArg = host.effectiveModel || options.model || '';
   }
 
   get mode(): string {
@@ -79,13 +82,18 @@ export class SessionControls {
       );
     if (m) {
       this.cfg.model = m.value;
-      const arg = firstOf(m.resolved, m.value);
+      const baseArg = firstOf(m.resolved, m.value);
+      const arg = resolveClaudeModel(baseArg, this.host.contextWindowTokens).effectiveModel || baseArg;
       if (arg !== this.launchModel) await this.host.call(run, 'set_model', (q) => q.setModel(arg), signal);
       this.modelArg = arg;
     } else if (this.launchModel !== '') {
-      this.cfg.model = '';
-      await this.host.call(run, 'set_model', (q) => q.setModel(undefined), signal);
-      this.modelArg = '';
+      if (this.host.effectiveModel && this.launchModel === this.host.effectiveModel && wants.length === 0) {
+        // Harness selected a default [1m] variant without an explicit user model.
+      } else {
+        this.cfg.model = '';
+        await this.host.call(run, 'set_model', (q) => q.setModel(undefined), signal);
+        this.modelArg = '';
+      }
     }
     const effort = this.cfg.effort;
     if (effort !== EFFORT_DEFAULT) {

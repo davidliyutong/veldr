@@ -26,6 +26,17 @@ const int = z
   .int()
   .nullish()
   .transform((v) => v ?? undefined);
+/** A finite number of the settings (e.g. autoCompactRatio). */
+const num = z
+  .number()
+  .finite()
+  .nullish()
+  .transform((v) => v ?? undefined);
+
+const managed = z
+  .object({ enabled: z.boolean(), version: z.string() })
+  .nullish()
+  .transform((v) => v ?? undefined);
 
 const settings = z.object({
   idleStopMinutes: int,
@@ -40,6 +51,9 @@ const settings = z.object({
     .nullish()
     .transform((v) => v ?? undefined),
   allowFull: bool,
+  contextWindowTokens: int,
+  autoCompactRatio: num,
+  globalInstructions: str,
 });
 
 const request = z.object({
@@ -61,6 +75,8 @@ const request = z.object({
     .nullish()
     .transform((v) => v ?? undefined),
   collab: bool,
+  workspaceId: str,
+  managed,
   chat: str,
   from: seq,
   tail: int,
@@ -111,6 +127,7 @@ const command = z.object({
   seq: seq,
   restoreFiles: bool,
   instructions: str,
+  managed,
 });
 
 export type Request = z.output<typeof request>;

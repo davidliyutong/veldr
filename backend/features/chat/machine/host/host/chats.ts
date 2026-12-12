@@ -20,7 +20,7 @@ export interface ChatsHost {
   checkCwd(cwd: string | undefined): Promise<chat.ChatError | undefined>;
   inTerminal(kind: string, cwd: string, session: string): Promise<chat.ChatError | null>;
   prepareChatConfig(r: Row, fromJournal: boolean): void;
-  createChat(r: Row, restoreClientIDs: boolean, env?: Record<string, string>): Chat;
+  createChat(r: Row, restoreClientIDs: boolean, env?: Record<string, string>, managed?: chat.ManagedConfigState): Chat;
   enqueueNewTurn<T>(fn: () => Promise<T>): Promise<T>;
   roomForChat(): Promise<chat.ChatError | undefined>;
   endSession(sess: Session | null, wait: boolean): Promise<void>;
@@ -107,6 +107,10 @@ async function newChatTurn(
   const t = timeOf(now());
   // A title given (a nickname) is kept as a rename is.
   const title = typeof req.title === 'string' ? clip(req.title, AGENT_TITLE_RUNES).trim() : '';
+  const workspaceId =
+    typeof req.workspaceId === 'string' && req.workspaceId.trim() !== '' && Buffer.byteLength(req.workspaceId) <= 128
+      ? req.workspaceId.trim()
+      : '';
   // A session taken up is the chat's from the start; one made for it is
   // fresh until it had a turn.
   const r: Row = {
@@ -122,6 +126,7 @@ async function newChatTurn(
       updated: t,
       seq: 0,
       seen: 0,
+      ...(workspaceId ? { workspaceId } : {}),
       capabilities: emptyCapabilities(),
     },
     turnEnd: 0,
@@ -140,7 +145,7 @@ async function newChatTurn(
     h.logf(`new chat: ${(e as Error).message}`);
     return refusal(chat.Code.Failed, 'the journal did not take the chat');
   }
-  const c = h.createChat(r, false, env);
+  const c = h.createChat(r, false, env, req.managed);
   c.first = 1;
   h.chats.set(r.chat.id, c);
   const st = c.beginStart();
@@ -168,11 +173,17 @@ export async function closeChatOp(h: ChatsHost, id: string | undefined): Promise
  * session taken up again (as revokeFull does), so that it has the server
  * now; the turn it ran ends. One that does not run gets it at its next
  * start. */
-export async function collabChatOp(h: ChatsHost, id: string | undefined): Promise<chat.Response> {
-  const c = lookupChat(h.chats, id);
+export async function collabChatOp(h: ChatsHost, req: Request): Promise<chat.Response> {
+  const c = lookupChat(h.chats, req.chat);
   if (!c || c.deleted) return refusal(chat.Code.UnknownChat, 'no such chat');
   const r = c.r;
-  if (r.collab) return { ok: true, chat: c.snapshot(), restarted: false };
+  if (typeof req.workspaceId === 'string' && req.workspaceId.trim() !== '' && !r.chat.workspaceId) {
+    r.chat.workspaceId = req.workspaceId.trim().slice(0, 128);
+  }
+  if (r.collab) {
+    c.save();
+    return { ok: true, chat: c.snapshot(), restarted: false };
+  }
   r.collab = true;
   const live = c.r.chat.state !== chat.State.Closed && c.r.chat.state !== chat.State.Sleeping && c.r.chat.state !== chat.State.Failed;
   if (!live || h.stopping) {
@@ -180,9 +191,11 @@ export async function collabChatOp(h: ChatsHost, id: string | undefined): Promis
     return { ok: true, chat: c.snapshot(), restarted: false };
   }
   const sess = c.stopAgent(chat.State.Sleeping, undefined, perr(chat.Code.Ended, 'its agent starts again to collaborate'));
+  c.setManaged(req.managed);
   c.save();
   await h.endSession(sess, true);
   if (!c.deleted && !h.stopping) {
+    c.setManaged(req.managed);
     const st = c.beginStart();
     h.track(c.launch(st, r.fresh ? '' : r.chat.sessionId));
   }

@@ -164,7 +164,8 @@ describe('agent kinds', () => {
       // The permission modes its chats can start in, the default first.
       if (k.chat) expect(k.chat.modes?.[0], k.id).toBe('default');
     }
-    expect(agentKind('kimi')?.chat?.modes).toEqual(['default', 'plan', 'full']);
+    expect(agentKind('agy')?.chat?.modes).toEqual(['default', 'acceptEdits', 'plan', 'auto', 'full']);
+    expect(agentKind('kimi')?.chat?.modes).toEqual(['default', 'plan', 'auto', 'full']);
     expect(agentKind('grok')?.chat?.modes).toEqual(['default', 'acceptEdits', 'full']);
     // The AI assistant's one-shot tiers: Antigravity is the opt-in one.
     expect(Object.fromEntries(chatKinds().map((k) => [k.id, oneShotIsolation(k.id)]))).toEqual({

@@ -13,6 +13,8 @@ import type { Journal } from '../journal.ts';
 /** Narrow Host interface consumed by Chat (eliminates even type-only host <-> chat cycles). */
 export interface ChatHost {
   readonly o: { readonly startTimeout: number; readonly callTimeout: number; readonly minute: number; readonly infoDelay: number };
+  /** Instance data directory (<base>); managed bundles live in <base>/collab-config. */
+  readonly baseDir: string;
   readonly logger: Logger;
   readonly procs: AgentProcesses;
   readonly client: ClientInfo;

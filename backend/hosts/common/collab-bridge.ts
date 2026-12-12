@@ -68,6 +68,7 @@ export function buildCollabChatBridge(chatFeat: ChatFeature): ChatBridge {
         machine: opts.nodeId,
         kind: opts.agentKind,
         cwd: opts.cwd,
+        ...(opts.workspaceId ? { workspaceId: opts.workspaceId } : {}),
         ...(opts.title ? { title: opts.title } : {}),
         signal: opts.signal,
       });
@@ -87,6 +88,14 @@ export function buildCollabChatBridge(chatFeat: ChatFeature): ChatBridge {
     },
     stopAgent(opts) {
       return chatFeat.control.close(opts.nodeId, opts.sessionId, opts.signal);
+    },
+    stopManagedChats(opts) {
+      return chatFeat.control.stopManagedChats({
+        machine: opts.nodeId,
+        ...(opts.workspaceId !== undefined ? { workspaceId: opts.workspaceId } : {}),
+        ...(opts.excludeWorkspaces ? { excludeWorkspaces: opts.excludeWorkspaces } : {}),
+        signal: opts.signal,
+      });
     },
     deleteAgent(opts) {
       return chatFeat.control.delete(opts.nodeId, opts.sessionId, opts.signal);

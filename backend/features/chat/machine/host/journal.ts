@@ -107,6 +107,11 @@ export const MIGRATIONS: readonly string[] = [
   // side_of: the chat this one is a side chat of (Chat.sideOf), '' for
   // any other chat.
   `ALTER TABLE chats ADD COLUMN side_of TEXT NOT NULL DEFAULT '';`,
+  // workspace_id: workspace identity persisted with the chat (never the
+  // managed-config toggle, which is hub-authoritative on each start/wake).
+  // preamble_injected: whether the ACP first-turn managed preamble was sent.
+  `ALTER TABLE chats ADD COLUMN workspace_id TEXT NOT NULL DEFAULT '';
+	ALTER TABLE chats ADD COLUMN preamble_injected INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /** What the journal keeps of a chat. */
@@ -125,6 +130,9 @@ export interface Row {
   untrustedTold: boolean;
   /** The chat's agent gets the collaboration MCP server (Request.collab). */
   collab?: boolean;
+  /** Whether the ACP first-turn managed-config preamble has already been
+   * injected on the wire (prevents duplicate injection across sleep/wake). */
+  preambleInjected?: boolean;
 }
 
 /** An event as the journal keeps it. */
@@ -312,7 +320,7 @@ export class Journal {
     return {
       sql: `UPDATE chats SET kind = ?, title = ?, cwd = ?, session_id = ?, state = ?, error = ?, created = ?, seen = ?,
 		closed = ?, handed_off = ?, agent_version = ?, config = ?, commands = ?, usage = ?, capabilities = ?, options = ?,
-		fresh = ?, renamed = ?, untrusted_told = ?, archived = ?, collab = ?, side_of = ? WHERE id = ?`,
+		fresh = ?, renamed = ?, untrusted_told = ?, archived = ?, collab = ?, side_of = ?, workspace_id = ?, preamble_injected = ? WHERE id = ?`,
       params: [
         c.kind,
         c.title,
@@ -336,6 +344,8 @@ export class Journal {
         ms(c.archived),
         r.collab ? 1 : 0,
         c.sideOf ?? '',
+        c.workspaceId ?? '',
+        r.preambleInjected ? 1 : 0,
         c.id,
       ],
     };
@@ -378,7 +388,7 @@ export class Journal {
   async loadChats(): Promise<(Row & { first: number })[]> {
     const rows = await this.all(`SELECT id, kind, title, cwd, session_id, state, error, created, updated, seq, seen,
 		closed, handed_off, agent_version, config, commands, usage, capabilities, turn_end, options, history_after, bytes,
-		fresh, renamed, untrusted_told, archived, collab, side_of,
+		fresh, renamed, untrusted_told, archived, collab, side_of, workspace_id, preamble_injected,
 		(SELECT MIN(seq) FROM events WHERE chat = chats.id) AS first FROM chats`);
     return rows.map((r) => {
       const c: chat.Chat = {
@@ -401,6 +411,7 @@ export class Journal {
       if (archived) c.archived = archived;
       if (num(r.handed_off!)) c.handedOff = true;
       if (text(r.side_of!)) c.sideOf = text(r.side_of!);
+      if (text(r.workspace_id!)) c.workspaceId = text(r.workspace_id!);
       if (text(r.agent_version!)) c.agentVersion = text(r.agent_version!);
       const err = parse<chat.ChatError | null>(text(r.error!), null);
       if (err) c.error = { code: String(err.code ?? ''), message: String(err.message ?? '') };
@@ -421,6 +432,7 @@ export class Journal {
         renamed: num(r.renamed!) !== 0,
         untrustedTold: num(r.untrusted_told!) !== 0,
         ...(num(r.collab!) !== 0 ? { collab: true } : {}),
+        ...(num(r.preamble_injected!) !== 0 ? { preambleInjected: true } : {}),
       };
     });
   }

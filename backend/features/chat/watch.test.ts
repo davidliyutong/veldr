@@ -60,7 +60,14 @@ describe('watch', () => {
       const n = states(r);
       r.host.change({ ...st });
       await waitFor('the change', () => states(r) === n + 1 && r.notes.length >= notes);
-      expect(last(r)).toEqual({ t: 'states', states: [st], full: false, rev: n + 1, hostVersion: 'test' });
+      expect(last(r)).toEqual({
+        t: 'states',
+        states: [st],
+        full: false,
+        rev: n + 1,
+        hostVersion: 'test',
+        hostModes: [...chat.MODES],
+      });
       had = notes;
     };
     Object.assign(c, { state: chat.State.Idle, status: chat.Status.Done, seq: 9 });

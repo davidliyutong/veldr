@@ -179,27 +179,36 @@ export const cloneConfig = (opts: readonly chat.ConfigOption[]): chat.ConfigOpti
   opts.map((o) => ({ ...o, options: o.options.map((v) => ({ ...v })) }));
 
 /** For each of the host's permission modes, the ids an agent's mode of that
- * meaning has, as the agents name them. A mode the agent has none of is
- * left at the agent's default. For Mode.Full, explicit full-access values
- * (such as Kimi Code's "yolo") take precedence over "auto", while agents whose
- * autonomous full-access mode is named "auto" (such as Antigravity's
- * "Run autonomously") map cleanly to it (still gated by allowFullAccess via
- * markFull). */
+ * meaning has, as the agents name them. Mode.Auto ("auto") is orthogonal to
+ * Mode.Full ("yolo", "bypassPermissions", "full", ...): agents whose highest
+ * native mode is "auto" (such as Antigravity) get a host-synthesized Mode.Full
+ * option layered on top of "auto" in AcpSession.takeConfig(). */
 export const MODE_CANDIDATES: Readonly<Record<string, readonly string[]>> = {
   [chat.Mode.Default]: ['default', 'ask'],
   [chat.Mode.AcceptEdits]: ['acceptEdits', 'accept_edits', 'accept-edits'],
   [chat.Mode.Plan]: ['plan'],
-  [chat.Mode.Full]: ['yolo', 'bypassPermissions', 'full', 'full-access', 'full_access', 'auto'],
+  [chat.Mode.Auto]: ['auto'],
+  [chat.Mode.Full]: ['yolo', 'bypassPermissions', 'full', 'full-access', 'full_access'],
 };
 
 /** Whether an agent's mode is known not to give it full access. */
 export const safeMode = (v: string): boolean =>
-  [chat.Mode.Default, chat.Mode.AcceptEdits, chat.Mode.Plan].some((m) => MODE_CANDIDATES[m]!.includes(v));
+  [chat.Mode.Default, chat.Mode.AcceptEdits, chat.Mode.Plan, chat.Mode.Auto].some((m) => MODE_CANDIDATES[m]!.includes(v));
+
+/** Whether a mode option already exposes a native full-access value (such as
+ * Kimi Code's "yolo"). */
+export const hasNativeFullMode = (o: chat.ConfigOption): boolean =>
+  o.options.some((v) => MODE_CANDIDATES[chat.Mode.Full]!.includes(v.value));
+
+/** Highest native autonomous mode offered by o, used as the underlying wire
+ * mode when the host synthesizes Mode.Full for agents lacking native yolo. */
+export function highestAutonomousNativeMode(o: chat.ConfigOption): string {
+  return modeValue(o, chat.Mode.Auto) || modeValue(o, chat.Mode.AcceptEdits) || o.currentValue || o.options[0]?.value || '';
+}
 
 /** Marks the values of the mode options that may give the agent full
  * access, which the host refuses unless its settings allow full access:
- * every value but those known to ask (deny by default: an agent's own mode
- * of another meaning, Kimi Code's "auto", counts as full access). */
+ * every value except those known not to grant full access (deny by default). */
 export function markFull(opts: chat.ConfigOption[]): void {
   for (const o of opts) {
     if (o.category !== chat.Category.Mode) continue;

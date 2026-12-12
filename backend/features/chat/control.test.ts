@@ -103,4 +103,103 @@ describe('ChatControl', () => {
       off();
     }
   });
+
+  test('createCollabChat forwards workspaceId & managed config, and stopManagedChats stops only matching running managed chats', async () => {
+    let enabled = true;
+    const managedChatA = chat.newChatID();
+    const managedChatB = chat.newChatID();
+    const unmanagedChat = chat.newChatID();
+    const r = await rig({
+      managedConfig: (machine, ws) =>
+        machine === 'gpu' && ws === 'ws-1' && enabled ? { enabled: true, version: 'v1-abc12345' } : { enabled: false, version: '' },
+      host: (h) => {
+        h.hostStatus = {
+          proto: chat.PROTO,
+          version: 'test',
+          pid: 1,
+          startedAt: '2026-01-01T00:00:00Z',
+          conns: 1,
+          watchers: 0,
+          liveAgents: 3,
+          totalChats: 3,
+          totalBytes: 0,
+          ending: 0,
+          settings: chat.defaultHostSettings(),
+          sessions: [
+            {
+              chat: managedChatA,
+              kind: 'codex',
+              title: 'a',
+              cwd: '/w',
+              sessionId: 's-a',
+              state: chat.State.Idle,
+              status: chat.Status.Idle,
+              updated: '2026-01-01T00:00:00Z',
+              bytes: 0,
+              workspaceId: 'ws-1',
+              managedVersion: 'v1-abc12345',
+            },
+            {
+              chat: managedChatB,
+              kind: 'codex',
+              title: 'b',
+              cwd: '/w',
+              sessionId: 's-b',
+              state: chat.State.Working,
+              status: chat.Status.Working,
+              updated: '2026-01-01T00:00:00Z',
+              bytes: 0,
+              workspaceId: 'ws-2',
+              managedVersion: 'v1-abc12345',
+            },
+            {
+              chat: unmanagedChat,
+              kind: 'codex',
+              title: 'c',
+              cwd: '/w',
+              sessionId: 's-c',
+              state: chat.State.Idle,
+              status: chat.Status.Idle,
+              updated: '2026-01-01T00:00:00Z',
+              bytes: 0,
+              workspaceId: 'ws-1',
+            },
+          ],
+        };
+      },
+    });
+    rigs.push(r);
+
+    // start_agent -> createCollabChat passes workspaceId and hub-authoritative managed state on Op.New!
+    const { chatId } = await r.feature.control.createCollabChat({
+      machine: 'gpu',
+      kind: 'codex',
+      cwd: '/w',
+      workspaceId: 'ws-1',
+      title: 'subagent',
+    });
+    expect(r.host.chats.get(chatId)?.workspaceId).toBe('ws-1');
+    expect(r.host.requests.at(-1)).toMatchObject({
+      op: chat.Op.New,
+      kind: 'codex',
+      cwd: '/w',
+      collab: true,
+      workspaceId: 'ws-1',
+      managed: { enabled: true, version: 'v1-abc12345' },
+    });
+
+    // Disabling Managed Config for ws-1 stops ONLY live managed chats in ws-1 (not ws-2, not unmanaged).
+    enabled = false;
+    const stopped = await r.feature.control.stopManagedChats({ machine: 'gpu', workspaceId: 'ws-1' });
+    expect(stopped).toEqual([managedChatA]);
+    expect(r.host.requests.filter((req) => req.op === chat.Op.Close).map((req) => req.chat)).toEqual([managedChatA]);
+
+    // Prompting the chat after disable stamps managed: { enabled: false, version: '' }.
+    await r.feature.control.prompt({ machine: 'gpu', chatId, clientId: 'after-disable', text: 'wake' });
+    expect(r.host.commands.at(-1)).toMatchObject({
+      op: chat.CommandOp.Prompt,
+      clientId: 'after-disable',
+      managed: { enabled: false, version: '' },
+    });
+  });
 });

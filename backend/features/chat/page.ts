@@ -395,6 +395,21 @@ export class ChatPage {
   }
 }
 
+/** Commands that may wake a sleeping/closed chat agent and therefore carry
+ * the hub's live Managed Config state (`Command.managed`). */
+const WAKE_COMMAND_OPS: ReadonlySet<string> = new Set([
+  chat.CommandOp.Prompt,
+  chat.CommandOp.SetConfig,
+  chat.CommandOp.Compact,
+  chat.CommandOp.Rewind,
+]);
+
+/** A command waiting to be encoded and written to the host. */
+interface QueuedCmd {
+  cmd: PageCommand;
+  hub: string;
+}
+
 /** A command that waits for its answer: the page's id of it, and the
  * record to write once it is answered. */
 interface Pending {
@@ -427,10 +442,12 @@ export class Sub {
   /** The page took some of its events: set while nobody waits for it. */
   private roomTaken = false;
   private roomWake: (() => void) | null = null;
-  /** The command lines to write to the host, and whether a write runs. */
-  private readonly cmds: string[] = [];
+  /** The commands queued to write to the host, and whether a write runs. */
+  private readonly cmds: QueuedCmd[] = [];
   private writing = false;
   private conn: HostConn | undefined;
+  /** The chat's workspace id, seeded from watch state and refined by Op.Attach. */
+  private workspaceId: string;
   /** The commands written or to be written, by the hub's id; next numbers
    * them; ended: the subscription ended, commands are refused. */
   private pending = new Map<string, Pending>();
@@ -448,6 +465,7 @@ export class Sub {
     this.from = from;
     this.tail = tail;
     this.around = around;
+    this.workspaceId = page.d.board.workspaceOf(m, chatID) ?? '';
   }
 
   abort(): void {
@@ -481,7 +499,7 @@ export class Sub {
     }
     if (bytes(line) > chat.MAX_LINE + 1) return { code: chat.Code.TooLarge, message: 'a command longer than the protocol takes' };
     if (this.cmds.length >= this.page.d.limits.subCommands) return { code: chat.Code.Busy, message: 'too many commands wait to be sent' };
-    this.cmds.push(line);
+    this.cmds.push({ cmd, hub });
     this.pending.set(hub, { id, rec });
     void this.write();
     return undefined;
@@ -493,7 +511,13 @@ export class Sub {
     if (this.writing || !c) return;
     this.writing = true;
     try {
-      while (this.cmds.length > 0 && !this.ac.signal.aborted) await c.write(this.cmds.shift()!);
+      while (this.cmds.length > 0 && !this.ac.signal.aborted) {
+        const next = this.cmds.shift()!;
+        const managed = WAKE_COMMAND_OPS.has(next.cmd.op)
+          ? this.page.d.board.managedFor(this.m, this.workspaceId || this.page.d.board.workspaceOf(this.m, this.chat))
+          : undefined;
+        await c.write(commandLine(next.cmd, next.hub, managed));
+      }
     } catch {
       c.destroy();
     } finally {
@@ -556,6 +580,7 @@ export class Sub {
       }, pg.d.timing.attachMs);
       let res: Response;
       try {
+        const attachManaged = !viewOnly && this.workspaceId ? board.managedFor(this.m, this.workspaceId) : undefined;
         res = await c.send({
           op: chat.Op.Attach,
           chat: this.chat,
@@ -563,6 +588,7 @@ export class Sub {
           ...(!this.from && this.tail ? { tail: this.tail } : {}),
           ...(!this.from && this.around ? { around: this.around } : {}),
           ...(viewOnly ? { noCatchUp: true } : {}),
+          ...(attachManaged ? { managed: attachManaged } : {}),
         });
       } catch (e) {
         if (signal.aborted) return undefined;
@@ -570,6 +596,8 @@ export class Sub {
       } finally {
         clearTimeout(timer);
       }
+      const chatWs = (res.chat as { workspaceId?: unknown } | undefined)?.workspaceId;
+      if (typeof chatWs === 'string' && chatWs) this.workspaceId = chatWs;
       // A prompt may resume a Claude Code chat's agent, which runs on
       // Anthropic's Agent SDK: the machine gets it meanwhile when it lacks
       // it (a chat of another build's host, a version gone unused), unless
