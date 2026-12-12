@@ -70,7 +70,8 @@ export type {
   BrowserViewFocus,
 } from './contract/browserEvents';
 
-export type { VscodeOpenArgs, VscodePlaceArgs, VscodeReparentArgs, VscodeViewFocus } from './contract/vscode';
+export type { VscodeOpenArgs, VscodePlaceArgs, VscodeReparentArgs, VscodeViewCrash, VscodeViewFocus } from './contract/vscode';
+export type { ShellDiagnosticEntry, ShellDiagnosticLevel } from './contract/diagnostics';
 
 export {
   isValidHubBinary,
@@ -132,6 +133,7 @@ export {
 
 export type {
   DesktopBrowser,
+  DesktopDiagnostics,
   DesktopDownloads,
   DesktopForwards,
   DesktopHubs,

@@ -26,6 +26,8 @@ export type MachineStatus = 'connecting' | 'ready' | 'auth_required' | 'error' |
 export interface MachineHC {
   state: 'starting' | 'ready' | 'error';
   code?: string;
+  /** Structured failure details (code + redacted external detail) when state is 'error'. */
+  error?: { code: string; detail?: string };
   version?: string;
   /** The core that answers: the node's own (built-in) or herdr-core, the
    * fallback; absent until one answers. */

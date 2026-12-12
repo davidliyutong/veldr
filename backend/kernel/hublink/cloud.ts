@@ -20,6 +20,7 @@
 //
 // Node APIs only (no Bun.* / bun:*) so both Bun and Electron/Node run it.
 import { VERSION } from '#shared/proto/agentproto/index.ts';
+import { defaultRedactor } from '#shared/lib/redact.ts';
 import type { DeviceClass } from '../access/index.ts';
 import { Fail } from '../fail.ts';
 import { loadCloudCredentials, removeCloudCredentials, saveCloudCredentials } from './cloud/credentials.ts';
@@ -84,6 +85,7 @@ export class HubCloudConnector implements HubCloudActions {
   private desiredPublish = false;
   private urlLocked = false;
   private creds: CloudCredentials | null = null;
+  private disposeCredToken?: () => void;
   private published = false;
   private publishedEndpointsKey = '';
   private lastError?: RemoteErrorCode;
@@ -106,6 +108,7 @@ export class HubCloudConnector implements HubCloudActions {
     if (opts.credentialsFile) {
       try {
         this.creds = loadCloudCredentials(opts.credentialsFile);
+        if (this.creds?.token) this.disposeCredToken = defaultRedactor.register(this.creds.token, 'cloud:token');
       } catch (e) {
         opts.logger(`cloud credentials: ${(e as Error).message}`);
         this.creds = null;
@@ -378,6 +381,8 @@ export class HubCloudConnector implements HubCloudActions {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.disposeCredToken?.();
+    this.disposeCredToken = undefined;
     this.unsubRevoke?.();
     this.unsubRevoke = undefined;
     this.login.cancel(false);
@@ -406,6 +411,8 @@ export class HubCloudConnector implements HubCloudActions {
 
   private clearCredentials(): void {
     this.creds = null;
+    this.disposeCredToken?.();
+    this.disposeCredToken = undefined;
     try {
       removeCloudCredentials(this.o.credentialsFile);
     } catch (e) {
@@ -415,6 +422,8 @@ export class HubCloudConnector implements HubCloudActions {
 
   private saveCredentials(creds: CloudCredentials): void {
     this.creds = creds;
+    this.disposeCredToken?.();
+    this.disposeCredToken = creds.token ? defaultRedactor.register(creds.token, 'cloud:token') : undefined;
     if (this.o.credentialsFile) {
       saveCloudCredentials(this.o.credentialsFile, creds);
     }

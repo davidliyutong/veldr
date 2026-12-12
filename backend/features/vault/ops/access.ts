@@ -205,6 +205,7 @@ export async function workspaceEnv(
       return { presets: res.presets, env: {}, names: [], missing: res.missing, locked: false, logFailed: true };
     }
     host.touch();
+    for (const val of Object.values(res.env)) host.registerSecret?.(val, 'vault:env');
   }
   return res;
 }

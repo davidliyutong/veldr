@@ -260,6 +260,8 @@ export const COMMANDS: readonly Command[] = [
   cmd('transfers.show', 'view'),
   // The context basket's panel (web/src/plugins/basket).
   cmd('view.panel.basket', 'view'),
+  // The activity output & diagnostics panel (web/src/plugins/output).
+  cmd('view.panel.output', 'view'),
   // The Browser plugin's Port Forwards right-hand panel (web/src/plugins/browser).
   cmd('browser.forwards', 'view'),
 

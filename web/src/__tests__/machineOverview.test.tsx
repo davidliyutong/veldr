@@ -122,4 +122,21 @@ describe('a machine’s page', () => {
     await act(async () => void field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })));
     expect(field.value).toBe('lab');
   });
+
+  it('still renders the terminal service row and no_space details when m.hc.kind is undefined', async () => {
+    await render(
+      machine({
+        status: 'ready',
+        hc: {
+          state: 'error',
+          code: 'no_space',
+          error: { code: 'no_space', detail: 'ENOSPC: no space left on device' },
+        },
+      }),
+    );
+    const coreRow = row('core');
+    expect(coreRow).toBeTruthy();
+    expect(coreRow.textContent).toContain(t('backend.no_space'));
+    expect(coreRow.textContent).toContain('ENOSPC: no space left on device');
+  });
 });

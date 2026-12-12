@@ -92,6 +92,12 @@ export const CONTRACT_LIMITS = {
   maxForwards: 32,
   /** Downloads the page asks about at once (download.ts keeps fewer). */
   maxDownloads: 200,
+  /** Desktop shell diagnostics ring snapshot cap & field length bounds. */
+  maxDiagnosticEntries: 500,
+  maxDiagnosticChannelLen: 64,
+  maxDiagnosticCodeLen: 64,
+  maxDiagnosticMessageLen: 4096,
+  maxDiagnosticDetailLen: 16_384,
 } as const;
 
 // ---- Schema & decoder primitives ----

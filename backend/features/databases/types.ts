@@ -2,6 +2,7 @@
 // normalization for the Database Viewer feature (PLAN.md §11.2).
 import { z } from 'zod';
 import { Fail } from '#kernel/fail.ts';
+import { defaultRedactor } from '#shared/lib/redact.ts';
 
 export const REMOTE_ENGINES = ['postgres', 'mysql', 'mongodb'] as const;
 export type RemoteEngine = (typeof REMOTE_ENGINES)[number];
@@ -432,10 +433,9 @@ export function coerceSqlParam(v: unknown): unknown {
   return v;
 }
 
-/** Strips URI credentials (scheme://user:pass@host) and caps length before
- * returning or logging database driver errors. */
+/** Strips URI credentials, tokens, and control characters and caps length before
+ * returning or logging database driver errors (delegated to SecretRedactor). */
 export function sanitizeDbError(e: unknown): string {
   const raw = e instanceof Error ? e.message : String(e);
-  const redacted = raw.replace(/([a-z][a-z0-9+.-]*:\/\/)([^@\s/]+)@/gi, '$1***@');
-  return redacted.length > 512 ? redacted.slice(0, 512) + '…' : redacted;
+  return defaultRedactor.redactLine(raw, { maxChars: 512 });
 }

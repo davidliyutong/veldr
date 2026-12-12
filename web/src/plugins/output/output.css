@@ -1,0 +1,123 @@
+/* Activity Output bottom-dock panel (OutputPanel.tsx). */
+.output-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  font-size: var(--fs-sm);
+}
+
+.output-channel-select {
+  min-width: 140px;
+  max-width: 240px;
+}
+
+.output-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  margin: 0;
+  padding: 4px 0;
+  list-style: none;
+  font-family: var(--mono);
+}
+
+.output-row {
+  padding: 4px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.output-row[data-level='warn'] {
+  background: color-mix(in srgb, var(--warning) 6%, transparent);
+}
+
+.output-row[data-level='error'] {
+  background: color-mix(in srgb, var(--error) 8%, transparent);
+}
+
+.output-row.is-active-error {
+  outline: 1px solid var(--error);
+  outline-offset: -1px;
+  background: color-mix(in srgb, var(--error) 15%, transparent);
+}
+
+.output-row-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.output-time {
+  flex-shrink: 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-xs);
+}
+
+.output-channel {
+  flex-shrink: 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-xs);
+}
+
+.output-code {
+  flex-shrink: 0;
+  font-size: var(--fs-xs);
+  color: var(--fg);
+  opacity: 0.85;
+}
+
+.output-message {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--fg);
+}
+
+.output-detail {
+  margin-left: 8px;
+}
+
+.output-detail summary {
+  cursor: pointer;
+  color: var(--fg-dim);
+  font-size: var(--fs-xs);
+  user-select: none;
+}
+
+.output-detail pre {
+  margin: 4px 0 2px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  color: var(--fg);
+  font-size: var(--fs-xs);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.output-remote-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.output-remote-pre {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  margin: 0;
+  padding: 8px 10px;
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--fg);
+}

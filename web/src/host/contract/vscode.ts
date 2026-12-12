@@ -48,6 +48,16 @@ export interface VscodeViewFocus {
   machineId: string;
 }
 
+/** Crash or main-frame load failure reported for an isolated-origin VS Code WebContentsView. */
+export interface VscodeViewCrash {
+  viewId: string;
+  machineId: string;
+  reason: string;
+  exitCode?: number;
+  errorCode?: number;
+  description?: string;
+}
+
 const VSCODE_OPEN_KEYS: ReadonlySet<string> = new Set(['viewId', 'machineId', 'folder', 'hubId']);
 
 const vscodeOpenSchema: Schema<VscodeOpenArgs> = {
@@ -88,6 +98,44 @@ const vscodeViewFocusSchema: Schema<VscodeViewFocus> = {
     if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
     if (typeof raw.machineId !== 'string' || !SAFE_TAB_ID_RE.test(raw.machineId)) return fail('invalid machineId');
     return ok({ viewId: raw.viewId, machineId: raw.machineId });
+  },
+};
+
+const VSCODE_CRASH_KEYS: ReadonlySet<string> = new Set(['viewId', 'machineId', 'reason', 'exitCode', 'errorCode', 'description']);
+
+const vscodeViewCrashSchema: Schema<VscodeViewCrash> = {
+  description: 'isolated-origin VS Code view crash or load failure event',
+  limits: {
+    maxViewIdLen: CONTRACT_LIMITS.maxViewIdLen,
+    maxMachineIdLen: CONTRACT_LIMITS.maxMachineIdLen,
+    maxDescriptionLen: CONTRACT_LIMITS.maxNavErrorTextLen,
+  },
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    for (const k of Object.keys(raw)) {
+      if (!VSCODE_CRASH_KEYS.has(k)) return fail('unexpected key');
+    }
+    if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
+    if (typeof raw.machineId !== 'string' || !SAFE_TAB_ID_RE.test(raw.machineId)) return fail('invalid machineId');
+    if (typeof raw.reason !== 'string' || !raw.reason || raw.reason.length > 64 || CONTROL_CHARS.test(raw.reason)) {
+      return fail('invalid reason');
+    }
+    const out: VscodeViewCrash = { viewId: raw.viewId, machineId: raw.machineId, reason: raw.reason };
+    if (raw.exitCode !== undefined) {
+      if (typeof raw.exitCode !== 'number' || !Number.isInteger(raw.exitCode)) return fail('invalid exitCode');
+      out.exitCode = raw.exitCode;
+    }
+    if (raw.errorCode !== undefined) {
+      if (typeof raw.errorCode !== 'number' || !Number.isInteger(raw.errorCode)) return fail('invalid errorCode');
+      out.errorCode = raw.errorCode;
+    }
+    if (raw.description !== undefined) {
+      if (typeof raw.description !== 'string' || raw.description.length > CONTRACT_LIMITS.maxNavErrorTextLen) {
+        return fail('invalid description');
+      }
+      if (raw.description) out.description = raw.description;
+    }
+    return ok(out);
   },
 };
 
@@ -143,5 +191,13 @@ export const VSCODE_ENDPOINTS = {
     windows: ALL_WINDOWS,
     modes: ALL_MODES,
     params: vscodeViewFocusSchema,
+  },
+  'vscode.viewCrash': {
+    name: 'vscode.viewCrash',
+    channel: 'desktop:vscode-view-crash',
+    kind: 'event',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: vscodeViewCrashSchema,
   },
 } as const satisfies Record<string, EndpointSpec<unknown, unknown>>;

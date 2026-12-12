@@ -35,6 +35,7 @@ import { NewTabGroup, type PluginDef } from './api';
 import { togglePanel } from '../components/RightBar';
 import { transfersPlugin } from './transfers';
 import { basketPlugin } from './basket';
+import { outputPlugin } from './output';
 import { CODE_VIEW, CodeIcon, codePaneFolder, codePaneTitle, VSCODE_PLUGIN } from './vscode/view';
 import { agentsPlugin } from './agents';
 import { dictationAvailable } from './ai/available';
@@ -525,6 +526,7 @@ export const appPlugins: readonly PluginDef[] = [
   databasesPlugin,
   collabPlugin,
   basketPlugin,
+  outputPlugin,
 ];
 
 setPanelCommand((panel) => ({ run: () => togglePanel(panel.id) }));

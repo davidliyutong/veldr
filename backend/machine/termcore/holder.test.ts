@@ -1,10 +1,21 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { attachPtyHolder, discoverHolders, spawnPtyHolder, type PtyExit, type PtyHolderClient } from './holder.ts';
+import {
+  attachPtyHolder,
+  discoverHolders,
+  exitRecordPath,
+  exitReservationPath,
+  PtyHolderStartupError,
+  readExitRecord,
+  removeOrphanExitReservations,
+  spawnPtyHolder,
+  type PtyExit,
+  type PtyHolderClient,
+} from './holder.ts';
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
 const BUILD_SH = posix.join(REPO_ROOT, 'native/build.sh');
@@ -408,5 +419,60 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
 
     await client2.stop();
     await waitFor(() => !existsSync(sockPath), 3000, 'socket unlink after late stop');
+  });
+
+  test('reports structured JSON startup errors on stdout distinguishing chdir vs execvp ENOENT', async () => {
+    const missingDir = posix.join(tmpDir, 'no-such-dir');
+    let chdirErr: unknown;
+    try {
+      await trackSpawn('bad-cwd', { argv: ['/bin/sh'], cwd: missingDir });
+    } catch (e) {
+      chdirErr = e;
+    }
+    expect(chdirErr).toBeInstanceOf(PtyHolderStartupError);
+    expect((chdirErr as PtyHolderStartupError).stage).toBe('chdir');
+    expect((chdirErr as PtyHolderStartupError).errno).toBe('ENOENT');
+    expect((chdirErr as PtyHolderStartupError).code).toBe('ENOENT');
+
+    let execErr: unknown;
+    try {
+      await trackSpawn('bad-exec', { argv: [posix.join(tmpDir, 'no-such-exe')], cwd: tmpDir });
+    } catch (e) {
+      execErr = e;
+    }
+    expect(execErr).toBeInstanceOf(PtyHolderStartupError);
+    expect((execErr as PtyHolderStartupError).stage).toBe('execvp');
+    expect((execErr as PtyHolderStartupError).errno).toBe('ENOENT');
+  });
+
+  test('pre-reserves 64-byte .exitres and renames it in place (same inode) to .exit on exit', async () => {
+    const { sockPath, client } = await trackSpawn('exitres', {
+      argv: ['/bin/sh', '-c', 'sleep 0.15; exit 0'],
+      exitGraceMs: 100,
+    });
+    const resPath = exitReservationPath(sockPath);
+    const exitPath = exitRecordPath(sockPath);
+    expect(existsSync(resPath)).toBe(true);
+    const resStat = statSync(resPath);
+    expect(resStat.size).toBe(64);
+    expect(resStat.mode & 0o777).toBe(0o600);
+
+    // An orphan .exitres without a live holder is removed while the live holder's .exitres stays.
+    const orphanPath = posix.join(tmpDir, 'orphan-dead.exitres');
+    writeFileSync(orphanPath, '0'.repeat(64));
+    const liveAddr = posix.basename(sockPath, '.sock');
+    await removeOrphanExitReservations(tmpDir, new Set([liveAddr]));
+    expect(existsSync(orphanPath)).toBe(false);
+    expect(existsSync(resPath)).toBe(true);
+
+    client.disconnect();
+    await waitFor(() => existsSync(exitPath), 3000, '.exit created via rename');
+    expect(existsSync(resPath)).toBe(false);
+    const exitStat = statSync(exitPath);
+    // Exact same inode proves in-place rename from the pre-allocated .exitres file.
+    expect(exitStat.ino).toBe(resStat.ino);
+    const parsed = await readExitRecord(sockPath);
+    expect(parsed?.exit_code).toBe(0);
+    expect(parsed?.signal).toBe(0);
   });
 });

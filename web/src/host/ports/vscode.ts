@@ -1,4 +1,4 @@
-import type { ViewRect, VscodeOpenArgs, VscodeReparentArgs, VscodeViewFocus } from '../contract';
+import type { ViewRect, VscodeOpenArgs, VscodeReparentArgs, VscodeViewCrash, VscodeViewFocus } from '../contract';
 
 /** Isolated-origin VS Code pane host port (a WebContentsView per hub and
  * machine; `available: false` in a window without it, which shows no VS
@@ -18,4 +18,6 @@ export interface VscodeHostPort {
   reparent(args: VscodeReparentArgs): Promise<boolean>;
   /** Subscribes to main-process focus reports for isolated VS Code views (for bridge window matching). */
   onFocus(fn: (focus: VscodeViewFocus) => void): () => void;
+  /** Subscribes to main-process renderer crash / main-frame load failure reports. */
+  onCrash(fn: (crash: VscodeViewCrash) => void): () => void;
 }

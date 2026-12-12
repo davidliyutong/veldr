@@ -14,6 +14,7 @@ import { whoOf, type Audit, type AuditFields } from '../audit.ts';
 import { atLeast, levelAllows, type Access, type DeviceClass, type Level } from '../access/index.ts';
 import { requestTarget } from '../access/target.ts';
 import { Fail, failOf, forbidden, unknownMachine } from '../fail.ts';
+import type { DiagnosticHub } from '../diagnostics/ring.ts';
 import type { Machine } from '../machines/machine.ts';
 import { SECURITY_HEADERS } from '#shared/lib/securityHeaders.ts';
 import type { Guard, RequestFacts } from './guard.ts';
@@ -27,6 +28,8 @@ export interface HttpOptions {
   logger: Logger;
   /** The machine of an id in a path. */
   machine: (id: string) => Machine | undefined;
+  /** Optional bounded diagnostic ring buffer for HTTP 4xx/5xx visibility. */
+  diagnostics?: DiagnosticHub;
 }
 
 /** The facts of a request the guard looks at. */
@@ -133,11 +136,38 @@ export class Http {
       await next();
       secure(c);
     });
+    const quietRateLimit = new Map<string, number>();
     app.onError((err, c) => {
       const f = failOf(err);
       // The hub's own failures; a machine's or a program's (502, 503,
       // 504) are answers, not faults of the hub.
       if (f.status === 500) o.logger(`${c.req.method} ${c.req.path}: ${f.message}`);
+      if (o.diagnostics) {
+        const isQuiet = f.status === 401 || f.status === 404;
+        let recordIt = true;
+        if (isQuiet) {
+          const key = `${c.req.method} ${c.req.path} ${f.code}`;
+          const now = Date.now();
+          const last = quietRateLimit.get(key) ?? 0;
+          if (now - last < 5_000) recordIt = false;
+          else {
+            if (quietRateLimit.size > 256) quietRateLimit.clear();
+            quietRateLimit.set(key, now);
+          }
+        }
+        if (recordIt) {
+          const mid = c.var.machine?.id;
+          o.diagnostics.record({
+            source: mid ? 'machine' : 'hub',
+            channel: mid ? `machine:${mid}` : 'hub',
+            level: f.status >= 500 ? 'error' : isQuiet ? 'info' : 'warn',
+            ...(mid ? { machineId: mid } : {}),
+            code: f.code,
+            message: `${c.req.method} ${c.req.path} -> ${f.status} ${f.code}: ${f.message}`,
+            ...(f.detail ? { detail: f.detail } : {}),
+          });
+        }
+      }
       c.header('Cache-Control', 'no-store');
       return c.json(f.body(), f.status as 400);
     });

@@ -55,11 +55,17 @@ export class TerminalStore {
       case 'backend': {
         const phase = msg.state;
         if (phase !== 'starting' && phase !== 'ready' && phase !== 'error') return false;
-        const next: BackendState = { phase, code: String(msg.code ?? ''), version: String(msg.version ?? '') };
+        const detail = typeof msg.detail === 'string' && msg.detail ? msg.detail : undefined;
+        const next: BackendState = {
+          phase,
+          code: String(msg.code ?? ''),
+          ...(detail ? { detail } : {}),
+          version: String(msg.version ?? ''),
+        };
         const prev = this.backends.get(machine);
         const hadRecords = this.records.has(machine);
         if (phase !== 'ready') this.records.delete(machine);
-        if (prev && prev.phase === next.phase && prev.code === next.code && prev.version === next.version) {
+        if (prev && prev.phase === next.phase && prev.code === next.code && prev.detail === next.detail && prev.version === next.version) {
           return phase !== 'ready' && hadRecords;
         }
         this.backends.set(machine, next);

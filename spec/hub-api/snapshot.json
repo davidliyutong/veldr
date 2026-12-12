@@ -151,6 +151,16 @@
       "kind": "http"
     },
     {
+      "method": "DELETE",
+      "path": "/api/diagnostics",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/diagnostics",
+      "kind": "http"
+    },
+    {
       "method": "GET",
       "path": "/api/gui",
       "kind": "http"
@@ -208,6 +218,16 @@
     {
       "method": "POST",
       "path": "/api/m/:id/copy-from",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/diagnostics",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/diagnostics/logs",
       "kind": "http"
     },
     {
@@ -1961,6 +1981,7 @@
     "locked",
     "log_failed",
     "login_gone",
+    "logs_failed",
     "machine_changed",
     "machine_exists",
     "machine_offline",

@@ -1,6 +1,7 @@
 // Shared types, interfaces, and WebContentsView option builder for BrowserHost.
 import type { WebPreferences, WindowOpenHandlerResponse } from 'electron';
 import type { BrowserNavError, BrowserStopFindAction, ViewRect } from '../../../web/src/host/contract';
+import type { ShellDiagnosticInput } from '../diagnostics';
 import type { BrowserUserAgents } from '../policy';
 import type { LifecycleWebContentsLike, TimerScheduler, ViewLifecycleState } from '../viewLifecycle';
 import type { FaviconCache, ProfileWhitelist } from '../webApps';
@@ -101,6 +102,7 @@ export interface BrowserWebContentsLike extends LifecycleWebContentsLike {
     event: 'did-fail-load',
     listener: (event: unknown, errorCode: number, errorDescription: string, validatedURL: string, isMainFrame: boolean) => void,
   ): void;
+  on(event: 'render-process-gone', listener: (event: unknown, details: { reason: string; exitCode: number }) => void): void;
   on(event: 'before-input-event', listener: (event: { preventDefault(): void }, input: BrowserInputEventLike) => void): void;
   on(event: 'input-event', listener: (event: unknown, inputEvent: BrowserRawInputEventLike) => void): void;
   on(event: 'focus', listener: () => void): void;
@@ -190,6 +192,8 @@ export interface BrowserHostDeps {
   createView(options: CreateBrowserViewOptions): BrowserWebContentsViewLike;
   /** Optional custom view id generator for popups (deterministic in tests). */
   nextPopupId?: () => string;
+  /** Optional diagnostic sink for browser renderer crashes and load failures. */
+  onDiagnostic?: (entry: ShellDiagnosticInput) => void;
   now?: () => number;
   setTimer?: TimerScheduler;
 }

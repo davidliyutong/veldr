@@ -52,10 +52,11 @@ export class TermError extends ApiError {
 
 export type BackendPhase = 'starting' | 'ready' | 'error';
 
-/** What a machine's terminal backend is doing, with the code of an error. */
+/** What a machine's terminal backend is doing, with the code and optional detail of an error. */
 export interface BackendState {
   phase: BackendPhase;
   code: string;
+  detail?: string;
   version: string;
 }
 

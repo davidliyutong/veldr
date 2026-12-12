@@ -15,6 +15,7 @@
 //       * cookies, `localStorage`, `sessionStorage`, auth headers, bearer/API
 //         tokens, URL credentials, and sensitive query parameters.
 //   - Bounded output size and bounded execution timeout.
+import { defaultRedactor, stripSensitiveUrlParts, truncateUtf8 } from '../../web/src/lib/redact';
 import type { BrowserWebContentsLike, TrackedBrowserViewHandle, TrackedBrowserViewSummary } from './browserHost';
 import { safeWebUrl } from './policy';
 
@@ -28,36 +29,6 @@ export const MAX_EXTRACTED_TITLE_CHARS = 256;
 export const MAX_EXTRACTED_LABEL_CHARS = 256;
 export const DEFAULT_EXTRACT_TIMEOUT_MS = 5_000;
 export const MAX_EXTRACT_TIMEOUT_MS = 15_000;
-
-const SENSITIVE_QUERY_KEYS = new Set([
-  'token',
-  'access_token',
-  'id_token',
-  'refresh_token',
-  'auth',
-  'authorization',
-  'api_key',
-  'apikey',
-  'key',
-  'secret',
-  'password',
-  'passwd',
-  'session',
-  'session_id',
-  'sid',
-  'code',
-  'jwt',
-  'csrf',
-  'cookie',
-  'oauth_token',
-  'signature',
-  'sig',
-  'x-amz-security-token',
-  'x-amz-signature',
-]);
-
-const AUTH_OR_SECRET_RE =
-  /(?:(?:^|\b)(?:authorization\s*:\s*[^\n]+|cookie\s*:\s*[^\n]+|set-cookie\s*:\s*[^\n]+|x-csrf-token\s*:\s*[^\n]+|bearer\s+[A-Za-z0-9._~+/=-]{16,}|basic\s+[A-Za-z0-9+/=]{12,})|\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{20,}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bAKIA[0-9A-Z]{16}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b)/gi;
 
 export interface ExtractedLink {
   text: string;
@@ -112,43 +83,27 @@ export interface BrowserExtractorOptions {
 export function sanitizeExtractedUrl(raw: string, origin: string): string {
   if (typeof raw !== 'string' || !safeWebUrl(raw, origin)) return '';
   try {
-    const u = new URL(raw);
-    u.username = '';
-    u.password = '';
-    for (const k of [...u.searchParams.keys()]) {
-      if (SENSITIVE_QUERY_KEYS.has(k.toLowerCase())) u.searchParams.delete(k);
-    }
-    return u.toString();
+    return stripSensitiveUrlParts(new URL(raw)).toString();
   } catch {
     return '';
   }
 }
 
 /** Host-side defense-in-depth text sanitizer: strips any residual HTML/form/hidden
- * markup, scrubs auth headers/cookies/tokens, and clamps to maxBytes UTF-8. */
+ * markup, scrubs auth headers/cookies/tokens via SecretRedactor, and clamps to maxBytes UTF-8. */
 export function sanitizeExtractedText(raw: string, maxBytes = MAX_EXTRACTED_TEXT_BYTES): { text: string; truncated: boolean } {
-  let s = String(raw ?? '')
+  const htmlStripped = String(raw ?? '')
     .replace(/<(script|style|noscript|template)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
     .replace(/<[^>]+(?:\bhidden\b|aria-hidden\s*=\s*["']true["']|display\s*:\s*none|visibility\s*:\s*hidden)[^>]*>[\s\S]*?<\/[^>]+>/gi, '')
     .replace(/<input\b[^>]*\/?>/gi, '')
     .replace(/<(textarea|select)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(AUTH_OR_SECRET_RE, '[redacted]')
-    .replace(/\r\n?/g, '\n')
+    .replace(/<[^>]+>/g, ' ');
+  const cleaned = defaultRedactor
+    .redactText(htmlStripped)
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
-
-  let truncated = false;
-  if (Buffer.byteLength(s, 'utf8') > maxBytes) {
-    let end = maxBytes;
-    const buf = Buffer.from(s, 'utf8');
-    // Avoid splitting a multi-byte UTF-8 sequence.
-    while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
-    s = buf.subarray(0, end).toString('utf8');
-    truncated = true;
-  }
-  return { text: s, truncated };
+  return truncateUtf8(cleaned, maxBytes);
 }
 
 /** Fixed, read-only extraction script evaluated ONLY inside an isolated world.

@@ -107,6 +107,7 @@ export function sshSecrets(host: VaultHost): SSHSecrets {
             const rec = { time: formatRFC3339(new Date()), m: machine, tool: SSH_TOOL, result: Result.Allowed };
             if (!(await host.record(null, 'vault.access', rec).catch(() => false))) return null;
             host.touch();
+            host.registerSecret?.(out, 'vault:ssh');
             return out;
           },
         };

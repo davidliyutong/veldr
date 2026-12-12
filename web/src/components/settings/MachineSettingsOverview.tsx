@@ -16,6 +16,7 @@ import { forgetSecret, secretStatus, type SecretKind, type SecretStatus } from '
 
 import { confirmDialog } from '../../dialog';
 import {
+  backendText,
   coreVersion,
   failureText,
   isMachineAttempting,
@@ -268,7 +269,7 @@ export function MachineSettingsOverview({ m, viewOnly, onReplaced }: MachineSett
         {m.error && <div className="setting-desc">{m.error}</div>}
       </SettingItem>
       {m.kind === 'ssh' && !viewOnly && !m.code && sshLogin && <SecretRow m={m} />}
-      {m.hc?.kind && <CoreRow m={m} />}
+      {(m.status === 'ready' || m.hc) && !m.code && <CoreRow m={m} />}
       {!m.code && (
         <>
           <h4 className="settings-group">{t('menu.troubleshooting')}</h4>
@@ -415,25 +416,41 @@ function SecretRow({ m }: { m: MachineState }) {
 const TERMINAL_CORE = 'machines.terminalCore';
 
 function CoreRow({ m }: { m: MachineState }) {
-  const hc = m.hc!;
-  const kind = hc.kind!;
+  const hc = m.hc;
+  const kind = hc?.kind;
   const wanted = effectiveValue(TERMINAL_CORE, m.id);
-  const pending = (wanted === 'internal' || wanted === 'herdr-core') && wanted !== kind;
-  const status = hc.state === 'ready' ? 'running' : hc.state === 'error' ? 'error' : 'busy';
+  const pending = !!kind && (wanted === 'internal' || wanted === 'herdr-core') && wanted !== kind;
+  const state = hc?.state;
+  const status = state === 'ready' ? 'running' : state === 'error' ? 'error' : state === 'starting' ? 'busy' : 'stopped';
+  const errCode = hc?.error?.code || hc?.code || '';
+  const errDetail = hc?.error?.detail || '';
   return (
     <SettingItem
       data-row="core"
       title={t('settings.machine.core')}
       control={
         <>
-          <Badge tone="neutral" data-kind={kind}>
-            {t(kind === 'internal' ? 'core.kind.internal' : 'core.kind.herdrCore')}
-          </Badge>
-          {hc.version && <span className="muted small">{coreVersion(hc.version)}</span>}
-          <StatusBadge status={status}>{t(`core.state.${hc.state}`)}</StatusBadge>
+          {kind && (
+            <Badge tone="neutral" data-kind={kind}>
+              {t(kind === 'internal' ? 'core.kind.internal' : 'core.kind.herdrCore')}
+            </Badge>
+          )}
+          {hc?.version && <span className="muted small">{coreVersion(hc.version)}</span>}
+          <StatusBadge status={status}>{t(state ? `core.state.${state}` : 'core.state.idle')}</StatusBadge>
         </>
       }
     >
+      {state === 'error' && errCode && (
+        <div className="setting-desc error" data-core-error={errCode}>
+          {backendText(errCode)}
+        </div>
+      )}
+      {state === 'error' && errDetail && (
+        <details className="setting-desc small" data-core-detail="">
+          <summary>{t('core.technicalDetails')}</summary>
+          <pre className="small">{errDetail}</pre>
+        </details>
+      )}
       {pending && (
         <div className="setting-desc">
           {t('core.pending')} {/* The setting that asks for it, one click away. */}

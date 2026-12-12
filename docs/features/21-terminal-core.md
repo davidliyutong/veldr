@@ -54,7 +54,8 @@ A future release removes herdr-core as a core the node starts or installs: `back
 ## Invariants
 
 - The hc protocol's generation 1 only grows; herdr-core's release is pinned in `backend/scripts/hcdist.ts`.
-- The pty-holder's wire protocol (`native/pty-holder/protocol.h`, its HELLO `v`) and the core's database migrations (`backend/machine/termcore/store.ts`) are contracts across releases: a newer node adopts the terminals an older one left ([AGENTS.md](../../AGENTS.md) rule 7).
+- The pty-holder's wire protocol (`native/pty-holder/protocol.h`, its HELLO `v`), exit record format (`<addr>.exit`, pre-reserved at start in `<addr>.exitres` so exit commits survive `ENOSPC` without changing the final file format), and the core's database migrations (`backend/machine/termcore/store.ts`) are contracts across releases: a newer node adopts the terminals an older one left ([AGENTS.md](../../AGENTS.md) rule 7).
+- During runtime, metadata updates in `termcore/server.ts` (OSC title, cwd, resize, finish status) degrade gracefully on `SQLITE_FULL` instead of crashing the node, while pre-spawn terminal registration fails closed with `no_space` without spawning an unrecorded holder.
 - `HCStatus`'s `digest` and `embedded` are set only while herdr-core runs or would start, so a hub of an earlier release, which checks them, accepts the node's own core; the hub's herdr-core digest checks apply only to herdr-core and to nodes that report no kind.
 - The hc client registers a channel a reply opens before it reads the next frame, since the channel's frames follow at once (`backend/shared/proto/hc`).
 - The chat host and other hidden terminals are hidden by their reserved name and label together (`hidden` of `backend/shared/proto/agentproto`); a label alone hides nothing, since any program can set one.

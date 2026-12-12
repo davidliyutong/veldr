@@ -177,6 +177,7 @@ const shared = {
     focus: (viewId: string) => sendValidated('vscode.focus', viewId),
     reparent: (args: EndpointParams<'vscode.reparent'>) => invokeValidated('vscode.reparent', args),
     onFocus: (fn: (focus: EndpointParams<'vscode.viewFocus'>) => void) => listenEndpoint('vscode.viewFocus', fn),
+    onCrash: (fn: (crash: EndpointParams<'vscode.viewCrash'>) => void) => listenEndpoint('vscode.viewCrash', fn),
   },
   metrics: () => invokeVoid('metrics.sample'),
   notifications: {
@@ -227,6 +228,15 @@ const shared = {
     reveal: (id: string) => invokeValidated('downloads.reveal', id),
     open: (id: string) => invokeValidated('downloads.open', id),
   },
+  diagnosticsMain: {
+    list: () => invokeVoid('diagnostics.list'),
+    clear: () => invokeVoid('diagnostics.clear'),
+    onEntry: (fn: (entry: EndpointParams<'diagnostics.entry'>) => void) => listenEndpoint('diagnostics.entry', fn),
+  },
+  diagnosticsDetached: {
+    list: () => invokeVoid('diagnostics.list'),
+    onEntry: (fn: (entry: EndpointParams<'diagnostics.entry'>) => void) => listenEndpoint('diagnostics.entry', fn),
+  },
   forwards: {
     open: (args: EndpointParams<'forwards.open'>) => invokeValidated('forwards.open', args),
     set: (args: EndpointParams<'forwards.set'>) => invokeValidated('forwards.set', args),
@@ -274,6 +284,7 @@ export function desktopShellFor(
       vscode: shared.vscode,
       ...(permits('forwards.list') && { forwards: shared.forwards }),
       downloads: shared.downloads,
+      diagnostics: shared.diagnosticsDetached,
       materials,
     };
   }
@@ -294,6 +305,7 @@ export function desktopShellFor(
     ...(permits('hubs.list') && { hubs: shared.hubs }),
     ...(permits('forwards.list') && { forwards: shared.forwards }),
     downloads: shared.downloads,
+    diagnostics: shared.diagnosticsMain,
     metrics: shared.metrics,
     notifications: shared.notifications,
     verifyUser: shared.verifyUser,

@@ -70,6 +70,7 @@ export interface DesktopVscode {
   focus: SendMethod<'vscode.focus'>;
   reparent: CallMethod<'vscode.reparent'>;
   onFocus: EventMethod<'vscode.viewFocus'>;
+  onCrash?: EventMethod<'vscode.viewCrash'>;
 }
 
 export interface DesktopVerifyUser {
@@ -118,6 +119,13 @@ export interface DesktopDownloads {
   open: CallMethod<'downloads.open'>;
 }
 
+/** Bounded desktop shell diagnostics (contract/diagnostics.ts). */
+export interface DesktopDiagnostics {
+  list: CallMethod<'diagnostics.list'>;
+  clear?: CallMethod<'diagnostics.clear'>;
+  onEntry: EventMethod<'diagnostics.entry'>;
+}
+
 /** Preload bridge exposed on window.desktopShell in the main window (derived
  * from HOST_ENDPOINTS). Only web/src/host/desktop/ may access this directly. */
 export interface DesktopShell {
@@ -143,6 +151,7 @@ export interface DesktopShell {
   hubs?: DesktopHubs;
   forwards?: DesktopForwards;
   downloads?: DesktopDownloads;
+  diagnostics?: DesktopDiagnostics;
   metrics?: CallMethod<'metrics.sample'>;
   notifications?: DesktopNotifications;
   windows?: DesktopWindows;
@@ -169,5 +178,6 @@ export type DetachedDesktopShell = Pick<
   | 'vscode'
   | 'forwards'
   | 'downloads'
+  | 'diagnostics'
   | 'materials'
 >;

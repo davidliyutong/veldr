@@ -1,6 +1,7 @@
 import type { HostMode } from '../contract';
 import type { BrowserHostPort } from './browser';
 import type { CloseConfirmPort } from './closeConfirm';
+import type { DiagnosticsPort } from './diagnostics';
 import type { DownloadsPort } from './downloads';
 import type { ForwardsPort, HubsPort, ProfilesPort } from './extensions';
 import type { FileDropPort } from './fileDrop';
@@ -17,6 +18,7 @@ import type { WindowPort } from './window';
 
 export type { BrowserHostPort } from './browser';
 export type { CloseConfirmPort } from './closeConfirm';
+export type { DiagnosticsPort } from './diagnostics';
 export type { DownloadsPort } from './downloads';
 export type { ForwardsPort, HubsPort, ProfilesPort } from './extensions';
 export type { FileDropPort } from './fileDrop';
@@ -58,4 +60,6 @@ export interface HostPorts {
   readonly forwards: ForwardsPort;
   /** Where downloads were saved on this computer, shown or opened (desktop). */
   readonly downloads: DownloadsPort;
+  /** Bounded desktop shell diagnostics (available even when hub is offline). */
+  readonly diagnostics: DiagnosticsPort;
 }

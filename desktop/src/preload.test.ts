@@ -10,6 +10,7 @@ const shell = exposed.desktopShell as DesktopShell;
 const common = [
   'answerClose',
   'browser',
+  'diagnostics',
   'downloads',
   'hubs',
   'materials',
@@ -31,6 +32,7 @@ const common = [
 const remoteCommon = [
   'answerClose',
   'browser',
+  'diagnostics',
   'downloads',
   'forwards',
   'hubs',
@@ -208,6 +210,7 @@ test('detached tab windows bridge exposes only per-window methods and validates 
     'answerClose',
     'browser',
     'detached',
+    'diagnostics',
     'downloads',
     'materials',
     'mode',

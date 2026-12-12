@@ -12,6 +12,7 @@ import type { NotificationTarget } from '../host';
 import * as L from '../term/layout';
 import type { PluginView } from '../term/layout';
 import { isStandalonePage, registerStandaloneRoute } from '../windowMode';
+import { setPanelDefaultPlace } from '../state/store';
 import type { ObjectKind, ObjectRef } from '../objects';
 import {
   type AgentContextKind,
@@ -158,6 +159,13 @@ export function definePlugins(list: PluginDef[]) {
   }
   const prev = plugins;
   plugins = list;
+  const defaultBottom = new Set<string>();
+  for (const p of list) {
+    for (const panel of p.panels ?? []) {
+      if (panel.defaultPlace === 'bottom') defaultBottom.add(panel.id);
+    }
+  }
+  setPanelDefaultPlace((id) => (defaultBottom.has(id) ? 'bottom' : 'right'));
   for (const old of prev) {
     if (!seen.has(old.id)) {
       clearStandaloneRoutes(old.id);

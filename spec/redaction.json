@@ -1,0 +1,167 @@
+{
+  "version": 1,
+  "placeholder": "[key]",
+  "minSecretLength": 6,
+  "commonLowEntropyWords": [
+    "password",
+    "secret",
+    "token",
+    "default",
+    "localhost",
+    "example",
+    "undefined",
+    "null",
+    "true",
+    "false",
+    "bearer",
+    "admin",
+    "public",
+    "private",
+    "system",
+    "unknown",
+    "changeme",
+    "placeholder",
+    "redacted",
+    "123456",
+    "12345678",
+    "qwerty",
+    "abcdef"
+  ],
+  "ansiPattern": "\\u001b\\[[0-?]*[ -/]*[@-~]|\\u001b\\][^\\u0007\\u001b]*(?:\\u0007|\\u001b\\\\)|\\u001b[PX^_][^\\u001b]*\\u001b\\\\|\\u001b[@-Z\\\\-_]",
+  "sensitiveQueryKeys": [
+    "token",
+    "access_token",
+    "id_token",
+    "refresh_token",
+    "auth",
+    "authorization",
+    "api_key",
+    "apikey",
+    "key",
+    "secret",
+    "password",
+    "passwd",
+    "session",
+    "session_id",
+    "sid",
+    "code",
+    "jwt",
+    "csrf",
+    "cookie",
+    "oauth_token",
+    "private_token",
+    "signature",
+    "sig",
+    "x-amz-security-token",
+    "x-amz-signature"
+  ],
+  "sensitiveHeaders": [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-csrf-token",
+    "x-api-key",
+    "x-goog-api-key"
+  ],
+  "patterns": [
+    {
+      "name": "private_key_pem",
+      "source": "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+      "flags": "g",
+      "replacement": "[key]",
+      "detect": true
+    },
+    {
+      "name": "header_line",
+      "source": "(^|\\b)((?:authorization|proxy-authorization|cookie|set-cookie|x-csrf-token)\\s*:\\s*)[^\\r\\n]+",
+      "flags": "gi",
+      "replacement": "$1$2[key]",
+      "detect": false
+    },
+    {
+      "name": "header_token",
+      "source": "\\b((?:x-api-key|x-goog-api-key)\\s*:\\s*)\\S+",
+      "flags": "gi",
+      "replacement": "$1[key]",
+      "detect": false
+    },
+    {
+      "name": "bearer_token",
+      "source": "\\b(Bearer\\s+)\\S+",
+      "flags": "gi",
+      "replacement": "$1[key]",
+      "detect": true
+    },
+    {
+      "name": "basic_auth",
+      "source": "\\b(Basic\\s+)[A-Za-z0-9+/=]{12,}",
+      "flags": "gi",
+      "replacement": "$1[key]",
+      "detect": false
+    },
+    {
+      "name": "jwt",
+      "source": "\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b",
+      "flags": "g",
+      "replacement": "[key]",
+      "detect": true
+    },
+    {
+      "name": "openai_or_anthropic_key",
+      "source": "\\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}",
+      "flags": "g",
+      "replacement": "[key]",
+      "detect": true
+    },
+    {
+      "name": "google_api_key",
+      "source": "\\bAIza[0-9A-Za-z_-]{16,}",
+      "flags": "g",
+      "replacement": "[key]",
+      "detect": true
+    },
+    {
+      "name": "github_token",
+      "source": "\\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\\b",
+      "flags": "g",
+      "replacement": "[key]",
+      "detect": true
+    },
+    {
+      "name": "gitlab_token",
+      "source": "\\bglpat-[A-Za-z0-9_-]{20,}\\b",
+      "flags": "g",
+      "replacement": "[key]",
+      "detect": true
+    },
+    {
+      "name": "slack_token",
+      "source": "\\bxox[abprs]-[A-Za-z0-9-]{10,}\\b",
+      "flags": "g",
+      "replacement": "[key]",
+      "detect": true
+    },
+    {
+      "name": "aws_access_key",
+      "source": "\\bAKIA[0-9A-Z]{16}\\b",
+      "flags": "g",
+      "replacement": "[key]",
+      "detect": true
+    },
+    {
+      "name": "url_basic_auth",
+      "source": "\\b([a-z][a-z0-9+.-]*:\\/\\/)[^\\s/@:]+:[^\\s/@]+@",
+      "flags": "gi",
+      "replacement": "$1[key]@",
+      "detect": true
+    },
+    {
+      "name": "query_param",
+      "source": "([?&]|\\b)(key|api_key|apikey|token|access_token|id_token|refresh_token|oauth_token|private_token|password|passwd|secret|sig|signature|x-amz-security-token|x-amz-signature)=[^\\s&\"'<>#]+",
+      "flags": "gi",
+      "replacement": "$1$2=[key]",
+      "detect": false
+    }
+  ]
+}

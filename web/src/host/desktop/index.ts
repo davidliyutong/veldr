@@ -328,6 +328,9 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       onFocus(fn) {
         return shell.vscode ? shell.vscode.onFocus(fn) : noop;
       },
+      onCrash(fn) {
+        return shell.vscode?.onCrash ? shell.vscode.onCrash(fn) : noop;
+      },
     },
 
     hubs: {
@@ -399,6 +402,24 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       },
       onChanged(fn) {
         return !isLocal() && shell.forwards ? shell.forwards.onChanged(fn) : noop;
+      },
+    },
+
+    diagnostics: {
+      get available() {
+        return Boolean(shell.diagnostics);
+      },
+      get canClear() {
+        return typeof shell.diagnostics?.clear === 'function';
+      },
+      list() {
+        return shell.diagnostics ? shell.diagnostics.list() : Promise.resolve([]);
+      },
+      clear() {
+        return shell.diagnostics?.clear ? shell.diagnostics.clear() : Promise.resolve(false);
+      },
+      onEntry(fn) {
+        return shell.diagnostics ? shell.diagnostics.onEntry(fn) : noop;
       },
     },
   };

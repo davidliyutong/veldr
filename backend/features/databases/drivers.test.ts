@@ -8,7 +8,7 @@ import { Fail } from '#kernel/fail.ts';
 import { MongoDriver, buildMongoUri, type MongoClientLike } from './drivers/mongodb.ts';
 import { MysqlDriver, type MysqlConnLike, type MysqlPoolLike } from './drivers/mysql.ts';
 import { PostgresDriver, type PgClientLike, type PgPoolLike } from './drivers/postgres.ts';
-import { SqliteDriver } from './drivers/sqlite.ts';
+import { mapSqliteError, SqliteDriver } from './drivers/sqlite.ts';
 import { ConflictFail, SQLITE_ROWID_COL, sanitizeDbError } from './types.ts';
 
 const dirs: string[] = [];
@@ -632,7 +632,7 @@ describe('MongoDriver (mock client)', () => {
     );
     expect(uri).toBe('mongodb://u%401:p%3Aa%2Fs%40s@127.0.0.1:27017/app');
     expect(sanitizeDbError(new Error('failed mongodb://alice:secret@db.internal:27017/app'))).toBe(
-      'failed mongodb://***@db.internal:27017/app',
+      'failed mongodb://[key]@db.internal:27017/app',
     );
     await drv.close();
   });
@@ -855,5 +855,98 @@ describe('deleteRows: several rows at once, all or none', () => {
     expect(Object.keys(deleteManyFilters[0]!)).toEqual(['$or']);
     expect(docs).toHaveLength(0);
     await drv.close();
+  });
+});
+
+describe('system error classification (ENOSPC / SQLITE_FULL / PG 53100 / MySQL 1114)', () => {
+  test('SqliteDriver maps real node:sqlite SQLITE_FULL to 507 no_space', () => {
+    const mem = new DatabaseSync(':memory:');
+    mem.exec('PRAGMA page_size = 1024; PRAGMA max_page_count = 2; CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);');
+    let rawErr: unknown;
+    try {
+      mem.prepare('INSERT INTO blobs (id, body) VALUES (?, ?)').run(1, 'x'.repeat(65536));
+    } catch (e) {
+      rawErr = e;
+    } finally {
+      mem.close();
+    }
+    expect(rawErr).toBeDefined();
+    const mapped = mapSqliteError(rawErr);
+    expect(mapped.code).toBe('no_space');
+    expect(mapped.status).toBe(507);
+  });
+
+  test('PostgresDriver maps SQLSTATE 53100 (disk_full) to 507 no_space', async () => {
+    const pool: PgPoolLike = {
+      query: async (sql: string) => {
+        if (sql.includes('information_schema.columns')) {
+          return {
+            rows: [
+              { column_name: 'id', data_type: 'integer', udt_name: 'int4', is_nullable: 'NO', column_default: null },
+              { column_name: 'v', data_type: 'text', udt_name: 'text', is_nullable: 'YES', column_default: null },
+            ],
+            rowCount: 2,
+          };
+        }
+        if (sql.includes('information_schema.table_constraints')) return { rows: [{ column_name: 'id' }], rowCount: 1 };
+        const err = Object.assign(new Error('could not extend file: No space left on device'), { code: '53100' });
+        throw err;
+      },
+      connect: async () => {
+        throw new Error('unused');
+      },
+      end: async () => {},
+    };
+    const drv = new PostgresDriver(pool, { database: 'app', readOnly: false });
+    await expect(drv.insertRow({ table: 't', values: { id: 1, v: 'a' } })).rejects.toMatchObject({
+      code: 'no_space',
+      status: 507,
+    });
+  });
+
+  test('MysqlDriver maps errno 1114 (ER_RECORD_FILE_FULL) to 507 no_space', async () => {
+    const pool: MysqlPoolLike = {
+      execute: async (sql: string) => {
+        if (sql.includes('FROM information_schema.TABLES')) {
+          return [[{ TABLE_SCHEMA: 'app', TABLE_NAME: 't', TABLE_TYPE: 'BASE TABLE' }], []];
+        }
+        if (sql.includes('FROM information_schema.COLUMNS')) {
+          return [
+            [
+              {
+                TABLE_SCHEMA: 'app',
+                TABLE_NAME: 't',
+                COLUMN_NAME: 'id',
+                DATA_TYPE: 'int',
+                IS_NULLABLE: 'NO',
+                COLUMN_KEY: 'PRI',
+                COLUMN_DEFAULT: null,
+              },
+              {
+                TABLE_SCHEMA: 'app',
+                TABLE_NAME: 't',
+                COLUMN_NAME: 'v',
+                DATA_TYPE: 'text',
+                IS_NULLABLE: 'YES',
+                COLUMN_KEY: '',
+                COLUMN_DEFAULT: null,
+              },
+            ],
+            [],
+          ];
+        }
+        const err = Object.assign(new Error("The table 't' is full"), { errno: 1114, code: 'ER_RECORD_FILE_FULL' });
+        throw err;
+      },
+      getConnection: async () => {
+        throw new Error('unused');
+      },
+      end: async () => {},
+    };
+    const drv = new MysqlDriver(pool, { database: 'app', readOnly: false });
+    await expect(drv.insertRow({ table: 't', values: { id: 1, v: 'a' } })).rejects.toMatchObject({
+      code: 'no_space',
+      status: 507,
+    });
   });
 });

@@ -9,7 +9,7 @@
 // shows it as it is after the code's text, since no translation can say
 // it (a usage limit's wording and reset time, git's refusal). It is never
 // the hub's own prose.
-import { sanitize } from './redact.ts';
+import { defaultRedactor } from './redact.ts';
 
 /** The header that carries a failure's code where the answer's body is
  * the message as plain text (a file or a download opened in a browser tab:
@@ -37,10 +37,10 @@ export class Fail extends Error {
   readonly detail?: string;
 
   constructor(code: string, status = 400, message = code, o: FailOptions = {}) {
-    super(message);
+    super(defaultRedactor.redactText(message));
     this.code = code;
     this.status = status;
-    const detail = o.detail === undefined ? '' : sanitize(o.detail);
+    const detail = o.detail === undefined ? '' : defaultRedactor.redactLine(o.detail);
     if (detail) this.detail = detail;
   }
 

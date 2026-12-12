@@ -12,6 +12,7 @@
 import { z } from 'zod';
 import { read, sameSig, stat, write, type Sig } from '#shared/host/userfile.ts';
 import type { Logger } from '#shared/lib/log.ts';
+import { defaultRedactor } from '#shared/lib/redact.ts';
 import { AGENT_KINDS, API_TYPES, FIM_STYLES, ID_RE, LOCAL_ID, MAX_MODELS, MAX_NAME, MODEL_ID_RE, type Entry } from './types.ts';
 import { checkBaseUrl } from './url.ts';
 
@@ -172,6 +173,7 @@ export type CredentialResolution = { status: 'ok'; apiKey: string } | { status: 
 export class Credentials {
   readonly path: string;
   #keys = new Map<string, KeyRecord>();
+  #redactions = new Map<string, () => void>();
   #sig: Sig = { exists: false, mtimeNs: 0n, size: 0 };
   #read = false;
   readonly #log: Logger;
@@ -179,6 +181,21 @@ export class Credentials {
   constructor(path: string, log: Logger) {
     this.path = path;
     this.#log = log;
+  }
+
+  #registerKey(id: string, apiKey: string): void {
+    this.#redactions.get(id)?.();
+    this.#redactions.set(id, defaultRedactor.register(apiKey, `provider:${id}`));
+  }
+
+  #unregisterKey(id: string): void {
+    this.#redactions.get(id)?.();
+    this.#redactions.delete(id);
+  }
+
+  #clearRedactions(): void {
+    for (const dispose of this.#redactions.values()) dispose();
+    this.#redactions.clear();
   }
 
   #load(): void {
@@ -193,6 +210,7 @@ export class Credentials {
       const r = read(this.path);
       this.#sig = r.sig;
       this.#keys.clear();
+      this.#clearRedactions();
       if (r.data === null) return;
       const j = JSON.parse(r.data.toString('utf8')) as { keys?: Record<string, unknown> };
       for (const [id, v] of Object.entries(j.keys ?? {})) {
@@ -216,6 +234,7 @@ export class Credentials {
           ...(boundUrl !== undefined ? { baseUrl: boundUrl } : {}),
           setAt: typeof rec.setAt === 'string' ? rec.setAt : '',
         });
+        this.#registerKey(id, rec.apiKey);
       }
     } catch (e) {
       this.#log(`ai credentials: ${(e as Error).message}`);
@@ -270,12 +289,14 @@ export class Credentials {
     if (!u.ok) throw new Error(`baseUrl: ${u.why}`);
     this.#load();
     this.#keys.set(id, { apiKey, baseUrl: u.url, setAt: new Date().toISOString() });
+    this.#registerKey(id, apiKey);
     this.#save();
   }
 
   delete(id: string): boolean {
     this.#load();
     if (!this.#keys.delete(id)) return false;
+    this.#unregisterKey(id);
     this.#save();
     return true;
   }

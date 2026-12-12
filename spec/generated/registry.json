@@ -655,6 +655,11 @@
       "when": "terminal"
     },
     {
+      "id": "view.panel.output",
+      "section": "view",
+      "when": "terminal"
+    },
+    {
       "id": "browser.forwards",
       "section": "view",
       "when": "terminal"
@@ -857,6 +862,7 @@
     "command.view.panel.git",
     "command.view.panel.monitor",
     "command.view.panel.next",
+    "command.view.panel.output",
     "command.view.panel.previous",
     "command.view.panel.search",
     "command.view.panel.usage",

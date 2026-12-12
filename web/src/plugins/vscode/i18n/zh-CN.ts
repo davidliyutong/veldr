@@ -38,4 +38,5 @@ export const zhCN: Record<keyof typeof en, string> = {
   'code.stopConfirm': '停止 VS Code',
   'code.stopDone': '{machine} 上的 VS Code 已停止。',
   'code.stopFailed': '无法停止 {machine} 上的 VS Code：{error}',
+  'code.crashed': 'VS Code 视图意外停止（{detail}）。',
 };

@@ -29,6 +29,7 @@
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { watchFiles } from '#shared/host/userfile.ts';
+import { defaultRedactor } from '#shared/lib/redact.ts';
 import { assertLocalHubPathAllowed } from '#kernel/access/hubstate.ts';
 import { besideSettings } from '#kernel/config/paths.ts';
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
@@ -187,6 +188,9 @@ const SQLITE_ENGINE_STATUS: Readonly<Record<string, number>> = {
   [QueryFailCode.Constraint]: 409,
   [QueryFailCode.QueryFailed]: 400,
   busy: 503,
+  no_space: 507,
+  corrupt_store: 500,
+  read_only_fs: 403,
 };
 
 /** Translates machine-agent Fail codes (such as `conflict`, `read_only`,
@@ -343,12 +347,14 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         fn: (driver: DbDriver, summary: DbConnectionSummary) => Promise<T>,
       ): Promise<T> => {
         const { summary, credentials } = store.resolve(connId);
+        const disposePassword = credentials.password ? defaultRedactor.register(credentials.password, `db:${connId}`) : undefined;
         try {
           return await sessions.withSession(
             connId,
             summary.engine,
             () => openDriver(summary, credentials),
             (driver) => fn(driver, summary),
+            disposePassword,
           );
         } finally {
           scheduleReap();
@@ -415,14 +421,19 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
       ctx.api.post('/connections/:connId/test', ctx.mutating('connection_test'), async (c) => {
         const connId = parseConnId(c.req.param('connId'));
         const { summary, credentials } = store.resolve(connId);
+        const disposePassword = credentials.password ? defaultRedactor.register(credentials.password, `db:${connId}`) : undefined;
         Object.assign(c.var.audit, { connId, engine: summary.engine });
         const start = Date.now();
-        const driver = await openDriver(summary, credentials);
         try {
-          await driver.ping(c.req.raw.signal);
-          return json(c, { ok: true, latencyMs: Date.now() - start });
+          const driver = await openDriver(summary, credentials);
+          try {
+            await driver.ping(c.req.raw.signal);
+            return json(c, { ok: true, latencyMs: Date.now() - start });
+          } finally {
+            await driver.close().catch(() => {});
+          }
         } finally {
-          await driver.close().catch(() => {});
+          disposePassword?.();
         }
       });
 

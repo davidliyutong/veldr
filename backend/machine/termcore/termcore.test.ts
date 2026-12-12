@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
+import { DatabaseSync } from 'node:sqlite';
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
@@ -27,7 +28,7 @@ import { TerminalCore } from '../core.ts';
 import { serveHC } from '../coreop.ts';
 import { FakeCore } from '../testdata/fakehc.ts';
 import { EventBus } from './events.ts';
-import { execInHolder } from './holder.ts';
+import { execInHolder, exitRecordPath, exitReservationPath } from './holder.ts';
 import { InternalCoreServer } from './server.ts';
 import { VtTracker, sameForeground } from './vt.ts';
 
@@ -143,6 +144,130 @@ describe('termcore units', () => {
     expect(sameForeground(base, { ...base, pid: 43 })).toBe(false);
     expect(sameForeground(base, { ...base, name: 'bash' })).toBe(false);
     expect(sameForeground(base, { ...base, cwd: '/var' })).toBe(false);
+  });
+
+  test('unit: pre-registration SQLITE_FULL rejects terminal.run with no_space without spawning any holder, while runtime OSC persistence never crashes node', async () => {
+    if (process.platform === 'win32') return;
+    // Generate a genuine node:sqlite SQLITE_FULL error (errcode 13).
+    const mem = new DatabaseSync(':memory:');
+    mem.exec('PRAGMA page_size = 1024; PRAGMA max_page_count = 2; CREATE TABLE t(x TEXT);');
+    let realSqliteFull: unknown;
+    try {
+      mem.prepare('INSERT INTO t VALUES (?)').run('x'.repeat(32768));
+    } catch (e) {
+      realSqliteFull = e;
+    } finally {
+      mem.close();
+    }
+    expect(realSqliteFull).toBeDefined();
+
+    const root = mkdtempSync('/tmp/tc-full-');
+    const logs: string[] = [];
+    const dirs = makeDirs(root, 'u');
+    const core = new InternalCoreServer({
+      dirs,
+      session: 'sess-full',
+      ptyHolderBin: posix.join(root, 'never-invoked-holder'),
+      heartbeatMs: 0,
+      foregroundPollMs: 0,
+      logger: (line) => logs.push(line),
+    });
+    try {
+      await core.start();
+      const internal = core as unknown as {
+        store: { upsertTerminal: (rec: unknown) => void };
+        terminals: Map<
+          string,
+          {
+            meta: { title: string; cwd: string; address: string; sock_path: string; state: string };
+            vt: VtTracker;
+            rawRing: { push(c: Uint8Array): void };
+            streams: Set<unknown>;
+            lastSeq: bigint;
+          }
+        >;
+        handleHolderData: (term: unknown, raw: Uint8Array, seq: bigint) => void;
+        ptyDir: string;
+      };
+      const origUpsert = internal.store.upsertTerminal.bind(internal.store);
+      internal.store.upsertTerminal = () => {
+        throw realSqliteFull;
+      };
+
+      // 1. Pre-registration failure rejects terminal.run with no_space and spawns ZERO holders.
+      const { conn } = await dialCore(core.socketPath);
+      try {
+        let err: unknown;
+        try {
+          await conn.call('terminal.run', { argv: ['/bin/sh'], cwd: dirs.home });
+        } catch (e) {
+          err = e;
+        }
+        expect(err).toBeInstanceOf(HCError);
+        expect((err as HCError).kind).toBe('no_space');
+        expect(existsSync(internal.ptyDir) ? readdirSync(internal.ptyDir) : []).toEqual([]);
+      } finally {
+        conn.close();
+      }
+
+      // 2. Runtime OSC title & cwd update hitting real SQLITE_FULL does NOT throw,
+      //    preserves in-memory state, and emits a rate-limited log warning.
+      const fakeTerm = {
+        meta: {
+          address: 't99',
+          name: '',
+          state: 'live',
+          sock_path: posix.join(internal.ptyDir, 't99.sock'),
+          argv: ['/bin/sh'],
+          cwd: '/tmp',
+          title: '',
+          cols: 80,
+          rows: 24,
+          pid: 12345,
+          created_ms: Date.now(),
+          finished_ms: null,
+          reason: null,
+          exit_code: null,
+          signal: null,
+          parent: null,
+          labels: {},
+          keep: false,
+        },
+        vt: new VtTracker(80, 24),
+        rawRing: { push: () => {} },
+        streams: new Set(),
+        lastSeq: 0n,
+      };
+      expect(() =>
+        internal.handleHolderData(fakeTerm, Buffer.from('\x1b]2;NewTitle\x07\x1b]7;file://host/tmp/newcwd\x07'), 48n),
+      ).not.toThrow();
+      expect(fakeTerm.meta.title).toBe('NewTitle');
+      expect(fakeTerm.meta.cwd).toBe('/tmp/newcwd');
+      expect(logs.some((l) => l.includes('no_space'))).toBe(true);
+
+      // Restore store and verify a second server adoption stops zero terminals.
+      internal.store.upsertTerminal = origUpsert;
+      await core.stop({ killTerminals: false });
+      const core2 = new InternalCoreServer({
+        dirs,
+        session: 'sess-full',
+        ptyHolderBin: posix.join(root, 'never-invoked-holder'),
+        heartbeatMs: 0,
+        foregroundPollMs: 0,
+      });
+      await core2.start();
+      const { conn: conn2 } = await dialCore(core2.socketPath);
+      try {
+        const list = await conn2.call<{ terminals: Terminal[] }>('terminal.list', {});
+        expect(list.terminals).toEqual([]);
+      } finally {
+        conn2.close();
+        await core2.stop({ killTerminals: true });
+      }
+    } finally {
+      await core.stop({ killTerminals: true }).catch(() => {});
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -888,6 +1013,88 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       } finally {
         conn.close();
       }
+    }
+  });
+
+  test('kept terminal .exitres survives node restart, cleans orphan .exitres, and renames in-place to .exit when exiting offline', async () => {
+    const dirs = nextDirs('exitres-restart');
+    const go = posix.join(dirs.home, 'go');
+    const core1 = new InternalCoreServer({
+      dirs,
+      session: 'sess-exitres',
+      ptyHolderBin: holderBin,
+      heartbeatMs: 0,
+      foregroundPollMs: 0,
+      exitGraceMs: 100,
+    });
+    cleanupCores.push(core1);
+    await core1.start();
+    let addr = '';
+    const { conn: c1 } = await dialCore(core1.socketPath);
+    try {
+      const term = await c1.call<Terminal>('terminal.run', {
+        argv: ['/bin/sh', '-c', `while [ ! -e '${go}' ]; do sleep 0.02; done; exit 0`],
+        cwd: dirs.home,
+        keep: true,
+      });
+      addr = term.address;
+    } finally {
+      c1.close();
+    }
+
+    const ptyDir = posix.join(dirs.run, 'pty');
+    const sockPath = posix.join(ptyDir, `${addr}.sock`);
+    const resPath = exitReservationPath(sockPath);
+    const exitPath = exitRecordPath(sockPath);
+    expect(existsSync(resPath)).toBe(true);
+    const resIno = statSync(resPath).ino;
+
+    // Node 1 detaches (idle exit) and an orphan .exitres is left behind.
+    await core1.stop({ killTerminals: false });
+    const orphanRes = posix.join(ptyDir, 'dead999.exitres');
+    writeFileSync(orphanRes, '0'.repeat(64));
+
+    // Node 2 adopts (calling removeExitRecords & orphan cleanup): live .exitres stays, orphan is deleted.
+    const core2 = new InternalCoreServer({
+      dirs,
+      session: 'sess-exitres',
+      ptyHolderBin: holderBin,
+      heartbeatMs: 0,
+      foregroundPollMs: 0,
+      exitGraceMs: 100,
+    });
+    cleanupCores.push(core2);
+    await core2.start();
+    expect(existsSync(resPath)).toBe(true);
+    expect(statSync(resPath).ino).toBe(resIno);
+    expect(existsSync(orphanRes)).toBe(false);
+
+    // Node 2 also detaches before the kept terminal exits cleanly with exit 0.
+    await core2.stop({ killTerminals: false });
+    writeFileSync(go, '');
+    await waitFor(() => existsSync(exitPath) && !existsSync(sockPath), 5000, 'offline .exit rename and holder exit');
+    expect(existsSync(resPath)).toBe(false);
+    expect(statSync(exitPath).ino).toBe(resIno);
+
+    // Node 3 starts: reads .exit and records normal exit 0 (never holder_lost / never respawned).
+    const core3 = new InternalCoreServer({
+      dirs,
+      session: 'sess-exitres',
+      ptyHolderBin: holderBin,
+      heartbeatMs: 0,
+      foregroundPollMs: 0,
+      exitGraceMs: 100,
+    });
+    cleanupCores.push(core3);
+    await core3.start();
+    const { conn: c3 } = await dialCore(core3.socketPath);
+    try {
+      const rec = await c3.call<Terminal>('terminal.get', { terminal: addr });
+      expect(rec.state).toBe('finished');
+      expect(rec.reason).toBe('exited');
+      expect(rec.exit_code).toBe(0);
+    } finally {
+      c3.close();
     }
   });
 });

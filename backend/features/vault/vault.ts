@@ -16,6 +16,7 @@ import { Fail } from '#kernel/fail.ts';
 import type { FeatureContext } from '#kernel/feature.ts';
 import type { Client, Ctx } from '#kernel/http/env.ts';
 import type { AgentStream } from '#kernel/machines/transport/session.ts';
+import { defaultRedactor } from '#shared/lib/redact.ts';
 import { formatRFC3339 } from '#shared/lib/times.ts';
 import type { Header, VaultProcess, VaultRequest, VaultResponse, VaultRun } from '#shared/proto/agentproto/index.ts';
 import { hubDBBeside, type Access } from './accesslog.ts';
@@ -103,11 +104,14 @@ export class Vault {
   #lockCap: number | undefined;
   #fileWork = false;
   #stopped = false;
+  #disposeVerifyKey?: () => void;
+  readonly #secretDisposers = new Set<() => void>();
 
   constructor(ctx: FeatureContext, o: VaultOptions) {
     this.ctx = ctx;
     this.o = o;
     this.desktop = desktopOf(o.verifyKey ?? '');
+    if (o.verifyKey) this.#disposeVerifyKey = defaultRedactor.register(o.verifyKey, 'vault:verifyKey');
     const start = performance.now();
     const mono = o.mono ?? (() => performance.now() - start);
     this.gate = new Gate(() => ({ wall: this.now().getTime(), mono: mono() }));
@@ -128,6 +132,10 @@ export class Vault {
       touch: () => this.touch(),
       refuseProof: (c, e, p) => this.refuseProof(c, e, p),
       record: (c, event, rec) => this.record(c, event, rec),
+      registerSecret: (value, tag) => {
+        if (this.#stopped) return;
+        this.#secretDisposers.add(defaultRedactor.register(value, tag));
+      },
     };
     this.#requests = new PendingRequests(this.#host);
     this.#access = new AccessRecorder(this.#host);
@@ -449,11 +457,17 @@ export class Vault {
     }
   }
 
+  #clearReleasedSecrets(): void {
+    for (const dispose of this.#secretDisposers) dispose();
+    this.#secretDisposers.clear();
+  }
+
   /** Locks the vault, with the key's lock held: the key, every session and
    * nonce, and the unlock's cap go. */
   async lockStore(s: Store): Promise<void> {
     await s.lock();
     this.gate.endAll();
+    this.#clearReleasedSecrets();
     this.#lockCap = undefined;
   }
 
@@ -619,6 +633,9 @@ export class Vault {
   /** Ends the timers (the hub stops). */
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#disposeVerifyKey?.();
+    this.#disposeVerifyKey = undefined;
+    this.#clearReleasedSecrets();
     if (this.#lockTimer) clearTimeout(this.#lockTimer);
     this.#lockTimer = null;
     this.#access.stop();

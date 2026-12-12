@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { extended } from '#shared/testdata/extended.ts';
+import { classifySystemError } from '#shared/lib/syserr.ts';
 import { DB, DEFAULT_BUSY_TIMEOUT, NewerError, UnsafeError, open } from './index.ts';
 
 // v1 and v2 are a schema's two versions; each records that it ran.
@@ -238,4 +239,22 @@ test('TestPathsQuoted', () => {
   expect(fs.existsSync(path)).toBe(true);
   for (const name of fs.readdirSync(dir)) expect(['chat x.db', 'chat x.db-wal', 'chat x.db-shm']).toContain(name);
   expect(runs(openT(path, v1))).toHaveLength(1); // the database opened again is the same
+});
+
+test('wrapped store: SQLITE_FULL error from real node:sqlite classifies as no_space along cause chain', () => {
+  const path = join(temp(), 'full.db');
+  const db = openT(path, v1);
+  // Trigger a real node:sqlite SQLITE_FULL (errcode 13) via max_page_count.
+  db.exec('PRAGMA max_page_count = 3');
+  let rawErr: unknown;
+  try {
+    db.prepare('INSERT INTO chats (id) VALUES (?)').run('x'.repeat(65536));
+  } catch (e) {
+    rawErr = e;
+  }
+  expect(rawErr).toBeDefined();
+  const wrapped = new Error(`store: ${path}: database or disk is full`, { cause: rawErr });
+  const classified = classifySystemError(wrapped);
+  expect(classified?.code).toBe('no_space');
+  expect(classified?.httpStatus).toBe(507);
 });

@@ -107,7 +107,8 @@ export function requestTarget(method: string, path: string, access: Access): Req
       // the machine's management; the terminals' own operations are the
       // terminal protocol's (/api/v1/term).
       sub === 'hc' ||
-      sub === 'privacy'
+      sub === 'privacy' ||
+      sub === 'diagnostics'
     ) {
       operation = 'machines';
     }
@@ -211,6 +212,9 @@ export function requestTarget(method: string, path: string, access: Access): Req
   }
   if (path === '/api/perf') {
     return { tags: [], operation: 'monitor', isBootstrapRead: false };
+  }
+  if (path === '/api/diagnostics') {
+    return { tags: [], operation: 'machines', isBootstrapRead: false };
   }
 
   // Any other path outside /api/ is no route of the hub (the UI's files

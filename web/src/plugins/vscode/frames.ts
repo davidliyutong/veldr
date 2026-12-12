@@ -44,9 +44,20 @@ interface FramesState {
   windows: Record<string, string>;
   /** Currently focused isolated native VS Code view (`viewId` === `frameKey`). */
   nativeFocused?: string;
+  /** Crash or load-failure info by frameKey, cleared when the view reloads or is removed. */
+  crashed: Record<string, { reason: string; detail?: string }>;
 }
 
-export const useFrames = create<FramesState>(() => ({ frames: {}, shown: {}, stopped: {}, windows: {} }));
+export const useFrames = create<FramesState>(() => ({ frames: {}, shown: {}, stopped: {}, windows: {}, crashed: {} }));
+
+export function setFrameCrashed(k: string, crash?: { reason: string; detail?: string }): void {
+  useFrames.setState((s) => {
+    const next = { ...s.crashed };
+    if (crash) next[k] = crash;
+    else delete next[k];
+    return { crashed: next };
+  });
+}
 
 /**
  * The frames to keep: one for each pane on screen whose machine has

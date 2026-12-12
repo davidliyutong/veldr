@@ -197,7 +197,7 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
             hc,
           },
         );
-      expect(await Promise.all([request(), request()])).toEqual(['', '']);
+      expect(await Promise.all([request(), request()])).toEqual([{ code: '' }, { code: '' }]);
       const events = tc.audit.records().map((x) => x.event);
       expect(events.filter((x) => x === 'term.install')).toHaveLength(1);
       expect(events.filter((x) => x === 'term.start')).toHaveLength(1);

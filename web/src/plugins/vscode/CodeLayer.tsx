@@ -25,6 +25,7 @@ import {
   frameKey,
   nativeViewFocused,
   nextFrames,
+  setFrameCrashed,
   setNativeFocused,
   setStopped,
   showSlot,
@@ -153,16 +154,29 @@ export const CodeLayer = memo(function CodeLayer() {
   // With the plugin turned off or unmounted, destroy live native views and clear state.
   useEffect(() => destroyLiveFrames, []);
 
-  // Subscribe to main-process focus events so bridge window matching works
-  // across isolated renderer processes.
+  // Subscribe to main-process focus & crash events so bridge window matching
+  // works and renderer crashes show a recovery prompt instead of a white screen.
   useEffect(() => {
-    const offFocus = host().vscode.onFocus((ev) => {
+    const v = host().vscode;
+    const offFocus = v.onFocus((ev) => {
       nativeViewFocused(ev.viewId);
     });
+    const offCrash =
+      v.onCrash?.((ev) => {
+        const detail =
+          ev.description ||
+          (ev.exitCode !== undefined
+            ? `${ev.reason} (exit ${ev.exitCode})`
+            : ev.errorCode !== undefined
+              ? `${ev.reason} (${ev.errorCode})`
+              : ev.reason);
+        setFrameCrashed(ev.viewId, { reason: ev.reason, detail });
+      }) ?? (() => {});
     const onHostFocus = () => setNativeFocused(undefined);
     window.addEventListener('focus', onHostFocus);
     return () => {
       offFocus();
+      offCrash();
       window.removeEventListener('focus', onHostFocus);
     };
   }, []);
@@ -185,7 +199,12 @@ export const CodeSlot = memo(function CodeSlot({ m, pane, view }: { m: string; p
   const ref = useRef<HTMLDivElement>(null);
   const off = useCodeOff(m);
   const k = frameKey(m, view.id);
+  const crashed = useFrames((s) => s.crashed?.[k]);
   const folder = typeof view.folder === 'string' ? view.folder : '';
+  const handleReload = () => {
+    setFrameCrashed(k, undefined);
+    reloadCode(m, view.id);
+  };
   const actions: ActionBarItem[] = off
     ? []
     : [
@@ -196,11 +215,14 @@ export const CodeSlot = memo(function CodeSlot({ m, pane, view }: { m: string; p
           command: 'code.reload',
           priority: 10,
           inMenu: true,
-          onPress: () => reloadCode(m, view.id),
+          onPress: handleReload,
         },
       ];
   usePaneHeader({ actions });
-  useLayoutEffect(() => (off ? undefined : showSlot({ m, id: view.id, folder }, ref.current!)), [m, view.id, folder, off]);
+  useLayoutEffect(
+    () => (off || crashed ? undefined : showSlot({ m, id: view.id, folder }, ref.current!)),
+    [m, view.id, folder, off, crashed],
+  );
   // The pane may have moved without changing its size.
   useLayoutEffect(() => {
     if (ref.current) nudgeNativeViews(ref.current.ownerDocument);
@@ -213,7 +235,15 @@ export const CodeSlot = memo(function CodeSlot({ m, pane, view }: { m: string; p
   }, [m, pane, k]);
   return (
     <div className="code-slot" ref={ref} data-frame={k}>
-      {off && <CodeOffNote m={m} off={off} />}
+      {off ? (
+        <CodeOffNote m={m} off={off} />
+      ) : crashed ? (
+        <div className="code-off" data-code-off="crashed">
+          <EmptyState icon={<RotateCw />} action={{ label: t('command.code.reload'), onPress: handleReload }}>
+            {t('code.crashed', { detail: crashed.detail || crashed.reason })}
+          </EmptyState>
+        </div>
+      ) : null}
     </div>
   );
 });

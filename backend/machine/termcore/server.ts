@@ -10,6 +10,8 @@ import type { Server, Socket } from 'node:net';
 import { join } from 'node:path';
 import type { Dirs } from '#shared/host/hostdirs.ts';
 import { discard, type Logger } from '#shared/lib/log.ts';
+import { defaultRedactor } from '#shared/lib/redact.ts';
+import { classifySystemError } from '#shared/lib/syserr.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import type { AttachParams, Exit, Foreground, Terminal } from '#shared/proto/hc/types.ts';
 import { GENERATION, Kind, encodeFrame } from '#shared/proto/hc/wire.ts';
@@ -25,6 +27,7 @@ import {
   exitRecordPath,
   readExitRecord,
   removeExitRecords,
+  removeOrphanExitReservations,
   spawnPtyHolder,
   stopHoldersAndOrphans,
   type PtyExit,
@@ -40,6 +43,8 @@ const DEFAULT_FG_POLL_MS = 1000;
  * back as a new shell when the core runs again stays until it is removed). */
 export const FINISHED_RETENTION_MS = 24 * 60 * 60_000;
 const PRUNE_FINISHED_MS = 60 * 60_000;
+/** Minimum interval between rate-limited persistence failure warnings per code. */
+const PERSIST_WARN_INTERVAL_MS = 10_000;
 /** Waits between the tries to attach again to a holder that closed the
  * connection but still listens. */
 const REATTACH_WAITS_MS = [0, 500, 2000];
@@ -138,6 +143,7 @@ export class InternalCoreServer {
   private readonly bus: wire.EventBus;
   private fgTimer: ReturnType<typeof setInterval> | undefined;
   private pruneTimer: ReturnType<typeof setInterval> | undefined;
+  private readonly persistWarnAt = new Map<string, number>();
   private started = false;
   private stopping = false;
 
@@ -233,8 +239,8 @@ export class InternalCoreServer {
         term.holder = null;
         Object.assign(term.meta, { state: 'finished', finished_ms: now, reason: 'server_stop' });
         term.foreground = null;
-        if (term.meta.keep && !term.autoRm) this.store?.upsertTerminal(toPersisted(term));
-        else this.store?.deleteTerminal(term.meta.address);
+        if (term.meta.keep && !term.autoRm) this.tryPersist('stop_upsert', () => this.store?.upsertTerminal(toPersisted(term)));
+        else this.tryPersist('stop_delete', () => this.store?.deleteTerminal(term.meta.address));
       }
       await stopHoldersAndOrphans(live, this.ptyDir, this.execDir);
     } else
@@ -253,6 +259,27 @@ export class InternalCoreServer {
     return join(this.opts.dirs.run, 'pty-exec');
   }
 
+  /** Runs a non-critical runtime SQLite state update (OSC title/cwd, resize,
+   * finish/prune) without crashing the node on SQLITE_FULL / ENOSPC: keeps
+   * in-memory state intact and emits a rate-limited diagnostic warning.
+   * NEVER use this for spawn pre-registration (rpcRun). */
+  private tryPersist(op: string, fn: () => void): void {
+    try {
+      fn();
+    } catch (e) {
+      const sys = classifySystemError(e);
+      const code = sys?.code ?? 'io';
+      const now = this.opts.now?.() ?? Date.now();
+      const key = `${op}:${code}`;
+      const last = this.persistWarnAt.get(key) ?? 0;
+      if (now - last >= PERSIST_WARN_INTERVAL_MS) {
+        this.persistWarnAt.set(key, now);
+        const detail = defaultRedactor.redactLine((e as Error)?.message ?? String(e));
+        this.logger(`termcore: persist ${op} failed (${code}): ${detail}`);
+      }
+    }
+  }
+
   /** Removes the records of terminals finished longer ago than
    * FINISHED_RETENTION_MS, with what the node keeps of their screens. A kept
    * terminal that gets a new shell when the core runs again stays. */
@@ -265,7 +292,7 @@ export class InternalCoreServer {
       if (m.keep && (m.reason === 'server_stop' || m.reason === 'holder_lost')) continue;
       const rec = toRecord(term);
       this.terminals.delete(m.address);
-      this.store?.deleteTerminal(m.address);
+      this.tryPersist('prune', () => this.store?.deleteTerminal(m.address));
       this.bus.emit({ type: 'removed', terminal: m.address, data: {}, record: rec });
       n++;
     }
@@ -301,6 +328,12 @@ export class InternalCoreServer {
       }
     }
 
+    // Remove orphaned *.exitres for holders that are no longer live before
+    // respawning kept terminals (which reuse their address), while keeping
+    // live holders' reservations intact.
+    const liveAddrs = new Set<string>(adopted);
+    await removeOrphanExitReservations(this.ptyDir, liveAddrs);
+
     const now = Date.now();
     for (const [addr, row] of persisted) {
       if (adopted.has(addr)) continue;
@@ -312,7 +345,7 @@ export class InternalCoreServer {
       const left = row.state === 'live' && row.sock_path ? await readExitRecord(row.sock_path) : undefined;
       if (left && left.pid === row.pid && !(row.keep && left.signal > 0)) {
         const rec = { ...row, state: 'finished', finished_ms: now, reason: 'exited', ...exitFields(left) };
-        store.upsertTerminal(rec);
+        this.tryPersist('adopt_exit', () => store.upsertTerminal(rec));
         this.terminals.set(addr, makeManaged(rec, false));
         continue;
       }
@@ -325,18 +358,20 @@ export class InternalCoreServer {
           return null;
         });
         if (term) {
+          liveAddrs.add(addr);
           this.terminals.set(addr, term);
-          store.upsertTerminal(toPersisted(term));
+          this.tryPersist('adopt_respawn', () => store.upsertTerminal(toPersisted(term)));
           continue;
         }
       }
       const rec = row.state === 'live' ? { ...row, state: 'finished', finished_ms: now, reason: 'holder_lost' } : row;
-      if (row.state === 'live') store.upsertTerminal(rec);
+      if (row.state === 'live') this.tryPersist('adopt_lost', () => store.upsertTerminal(rec));
       this.terminals.set(addr, makeManaged(rec, false));
     }
     // Every exit left is known now (read above, or heard from a holder
-    // adopted): none is kept.
-    await removeExitRecords(this.ptyDir);
+    // adopted): remove *.exit / *.tmp and any orphaned *.exitres while
+    // preserving reservations belonging to live holders.
+    await removeExitRecords(this.ptyDir, 0, liveAddrs);
   }
 
   /** A new shell for a kept terminal at its address: its name, labels,
@@ -452,12 +487,12 @@ export class InternalCoreServer {
 
     if (delta.titleChanged !== undefined) {
       term.meta.title = delta.titleChanged;
-      this.store?.upsertTerminal(toPersisted(term));
+      this.tryPersist('title', () => this.store?.upsertTerminal(toPersisted(term)));
       this.bus.emit({ type: 'title', terminal: term.meta.address, data: { title: term.meta.title }, record: toRecord(term) });
     }
     if (delta.cwdChanged !== undefined) {
       term.meta.cwd = delta.cwdChanged;
-      this.store?.upsertTerminal(toPersisted(term));
+      this.tryPersist('cwd', () => this.store?.upsertTerminal(toPersisted(term)));
     }
     if (delta.statusChanged !== undefined) {
       this.bus.emit({ type: 'status', terminal: term.meta.address, data: delta.statusChanged, record: toRecord(term) });
@@ -472,7 +507,7 @@ export class InternalCoreServer {
     const cwd = processCwd(term.meta.pid);
     if (!cwd || cwd === (term.vt.cwd || term.meta.cwd)) return;
     term.meta.cwd = term.vt.cwd = cwd;
-    this.store?.upsertTerminal(toPersisted(term));
+    this.tryPersist('follow_cwd', () => this.store?.upsertTerminal(toPersisted(term)));
   }
 
   private handleHolderExit(term: ManagedTerminal, exit: PtyExit): void {
@@ -497,10 +532,10 @@ export class InternalCoreServer {
     const rec = toRecord(term);
     if (term.autoRm) {
       this.terminals.delete(term.meta.address);
-      this.store?.deleteTerminal(term.meta.address);
+      this.tryPersist('finish_delete', () => this.store?.deleteTerminal(term.meta.address));
       this.bus.emit({ type: 'removed', terminal: term.meta.address, data: {}, record: rec });
     } else {
-      this.store?.upsertTerminal(toPersisted(term));
+      this.tryPersist('finish_upsert', () => this.store?.upsertTerminal(toPersisted(term)));
       this.bus.emit({
         type: 'finished',
         terminal: term.meta.address,
@@ -621,7 +656,7 @@ export class InternalCoreServer {
     term.meta.rows = rows;
     term.vt.resize(cols, rows);
     await term.holder.resize(cols, rows).catch(() => {});
-    this.store?.upsertTerminal(toPersisted(term));
+    this.tryPersist('resize', () => this.store?.upsertTerminal(toPersisted(term)));
     for (const st of term.streams) if (st !== origin && st.resizeNotifications) st.sendResize(cols, rows);
     this.bus.emit({ type: 'size', terminal: term.meta.address, data: { cols, rows }, record: toRecord(term) });
   }
@@ -720,7 +755,8 @@ export class InternalCoreServer {
       }
       cli.fail(id, 'unsupported', `unknown method ${JSON.stringify(method)}`, -32601);
     } catch (e) {
-      cli.fail(id, 'internal', (e as Error).message);
+      const sys = classifySystemError(e);
+      cli.fail(id, sys?.code ?? 'internal', defaultRedactor.redactLine((e as Error).message));
     }
   }
 
@@ -748,8 +784,18 @@ export class InternalCoreServer {
       keep: r.keep,
     });
     // Record ownership before spawning the holder so a crash between spawn and
-    // completion never leaves an unrecorded holder behind.
-    this.store.upsertTerminal(provisional);
+    // completion never leaves an unrecorded holder behind. Must NOT swallow
+    // persistence errors (unlike runtime tryPersist): if pre-registration fails
+    // (e.g. SQLITE_FULL / ENOSPC), fail the spawn immediately without launching
+    // any holder so the next adoptHolders never kills a user terminal.
+    try {
+      this.store.upsertTerminal(provisional);
+    } catch (e) {
+      const sys = classifySystemError(e);
+      const msg = defaultRedactor.redactLine((e as Error).message);
+      this.logger(`termcore: pre-register ${address} failed (${sys?.code ?? 'internal'}): ${msg}`);
+      return cli.fail(id, sys?.code ?? 'internal', msg);
+    }
     let client: PtyHolderClient;
     try {
       client = await spawnPtyHolder(this.opts.ptyHolderBin, {
@@ -771,7 +817,9 @@ export class InternalCoreServer {
       } catch {
         // store already closed
       }
-      return cli.fail(id, 'spawn_failed', (e as Error).message);
+      const sys = classifySystemError(e);
+      const msg = defaultRedactor.redactLine((e as Error).message);
+      return cli.fail(id, sys?.code ?? 'spawn_failed', msg);
     }
     // The core stopped while the holder started: nothing would own it.
     const store = this.store;

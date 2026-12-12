@@ -70,6 +70,8 @@ export interface GUIStatus {
   vgl_preload?: string;
   error?: string;
   error_detail?: GUIErrorDetail;
+  /** Redacted error explaining why the GPU display fell back to CPU Xvfb. */
+  gpu_fallback_error?: string;
   procs?: GUIProc[];
   video?: boolean;
   video_encoders?: string[];

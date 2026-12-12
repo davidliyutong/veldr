@@ -14,6 +14,7 @@ const tests = [
   'csp',
   'detached',
   'devMode',
+  'diagnostics',
   'downloads',
   'hub',
   'hubBridge',

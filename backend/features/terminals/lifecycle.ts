@@ -6,6 +6,8 @@
 // agent hashes it again and runs it only when it is the build's. Nodes of
 // earlier releases report no kind: they run herdr-core.
 import type { Logger } from '#shared/lib/log.ts';
+import { defaultRedactor } from '#shared/lib/redact.ts';
+import { classifyErrnoName, classifySystemError } from '#shared/lib/syserr.ts';
 import { ChunkWriter, HCCode, Op, readLine, type CoreChoice, type HCStatus, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Audit } from '#kernel/audit.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
@@ -89,17 +91,42 @@ export interface EnsureOptions {
   timeoutMs: number;
 }
 
+/** Result of bringing a machine's terminal core up: empty `code` when ready,
+ * else the machine/system error code with an optional redacted detail string. */
+export interface EnsureResult {
+  readonly code: string;
+  readonly detail?: string;
+}
+
+const OK_RESULT: EnsureResult = { code: '' };
+
+function detailOf(err: unknown, rep?: Reply): string | undefined {
+  const raw = rep?.detail ?? rep?.error ?? (err instanceof Error ? err.message : err ? String(err) : '');
+  const clean = raw ? defaultRedactor.redactLine(raw) : '';
+  return clean || undefined;
+}
+
+function classifiedCode(err: unknown, rep: Reply | undefined, fallback: string): string {
+  if (rep?.code) {
+    if (classifyErrnoName(rep.code, rep.error ?? rep.code)) return rep.code;
+  }
+  const sys = classifySystemError(err) ?? (rep?.error ? classifySystemError(rep.error) : undefined);
+  if (sys) return sys.code;
+  return fallback;
+}
+
 /** Makes the machine's terminal core run the executable this build carries
- * and returns once it answers: "" when it runs, else the code of why not. */
-export async function ensure(m: Machine, o: EnsureOptions, d: LifecycleDeps): Promise<string> {
+ * and returns once it answers: `{ code: '' }` when it runs, else the error
+ * code and optional redacted technical detail of why not. */
+export async function ensure(m: Machine, o: EnsureOptions, d: LifecycleDeps): Promise<EnsureResult> {
   const info = m.state().info;
-  if (!online(m) || !info) return Code.Offline;
+  if (!online(m) || !info) return { code: Code.Offline };
   const signal = AbortSignal.any([o.signal, AbortSignal.timeout(o.timeoutMs)]);
   let st: HCStatus;
   try {
     st = await hcStatus(m, signal, o.timeoutMs, o.core);
-  } catch {
-    return Code.Offline;
+  } catch (e) {
+    return { code: Code.Offline, detail: detailOf(e) };
   }
   let gz: Uint8Array | null = null;
   let digest = '';
@@ -115,8 +142,9 @@ export async function ensure(m: Machine, o: EnsureOptions, d: LifecycleDeps): Pr
     // one the hub's release recorded for the platform.
     const expected = await d.embeddedHC?.(info.os, info.arch);
     if (expected && expected !== st.embedded) {
-      d.logger(`term ${o.id}: the machine build carries herdr-core ${st.embedded}, not the release's ${expected}`);
-      return Code.Install;
+      const msg = `the machine build carries herdr-core ${st.embedded}, not the release's ${expected}`;
+      d.logger(`term ${o.id}: ${msg}`);
+      return { code: Code.Install, detail: defaultRedactor.redactLine(msg) };
     }
     digest = st.embedded;
   } else if (d.hc && herdr)
@@ -125,7 +153,7 @@ export async function ensure(m: Machine, o: EnsureOptions, d: LifecycleDeps): Pr
     } catch {
       // none in this build for the machine's platform
     }
-  if (o.stopped()) return st.running ? '' : Code.Stopped;
+  if (o.stopped()) return st.running ? OK_RESULT : { code: Code.Stopped };
   if (st.atomic_ensure) return ensureAtomically(m, o, d, signal, digest, gz);
   // Below: nodes of earlier releases, which run herdr-core alone.
   let installed = false;
@@ -140,19 +168,21 @@ export async function ensure(m: Machine, o: EnsureOptions, d: LifecycleDeps): Pr
       if (e instanceof AgentError) r = e.reply;
     }
     if (!r?.ok || !r.hc) {
-      d.logger(`term ${o.id}: install: ${err ? (err as Error).message : ''} ${r?.error ?? ''}`);
-      return Code.Install;
+      const detail = detailOf(err, r);
+      const code = classifiedCode(err, r, Code.Install);
+      d.logger(`term ${o.id}: install (${code}): ${detail ?? ''}`);
+      return { code, ...(detail ? { detail } : {}) };
     }
     d.audit.log(null, 'term.install', { machine: o.id, digest });
     st = r.hc;
     installed = true;
   }
-  if (!st.digest && !st.running) return Code.NotBundled;
+  if (!st.digest && !st.running) return { code: Code.NotBundled };
   // The running core is from another build (or a restart was asked for):
   // its successor adopts the programs, which keep running.
   const action = !st.running ? 'start' : installed || o.restart ? 'restart' : '';
-  if (!action) return '';
-  if (o.stopped() && !st.running) return Code.Stopped;
+  if (!action) return OK_RESULT;
+  if (o.stopped() && !st.running) return { code: Code.Stopped };
   let rep: Reply | undefined;
   let err: unknown;
   try {
@@ -162,11 +192,13 @@ export async function ensure(m: Machine, o: EnsureOptions, d: LifecycleDeps): Pr
     if (e instanceof AgentError) rep = e.reply;
   }
   if (err || !rep?.hc?.running) {
-    d.logger(`term ${o.id}: ${action}: ${err ? (err as Error).message : ''} ${rep?.error ?? ''}`);
-    return Code.Start;
+    const detail = detailOf(err, rep);
+    const code = classifiedCode(err, rep, Code.Start);
+    d.logger(`term ${o.id}: ${action} (${code}): ${detail ?? ''}`);
+    return { code, ...(detail ? { detail } : {}) };
   }
   d.audit.log(null, `term.${action}`, { machine: o.id, version: rep.hc.version ?? '' });
-  return '';
+  return OK_RESULT;
 }
 
 /** A current node serializes the entire ensure, including its own status
@@ -178,7 +210,7 @@ async function ensureAtomically(
   signal: AbortSignal,
   digest: string,
   gz: Uint8Array | null,
-): Promise<string> {
+): Promise<EnsureResult> {
   let rep: Reply | undefined;
   let err: unknown;
   let uploading = false;
@@ -208,10 +240,13 @@ async function ensureAtomically(
   if (rep?.hc_installed) d.audit.log(null, 'term.install', { machine: o.id, digest });
   if (rep?.ok && rep.hc?.running) {
     if (rep.hc_action) d.audit.log(null, `term.${rep.hc_action}`, { machine: o.id, version: rep.hc.version ?? '' });
-    return '';
+    return OK_RESULT;
   }
-  d.logger(`term ${o.id}: ensure: ${err ? (err as Error).message : (rep?.error ?? '')}`);
-  if (rep?.code === HCCode.NotInstalled) return Code.NotBundled;
-  if (rep?.code === HCCode.InstallFailed || (uploading && !rep)) return Code.Install;
-  return Code.Start;
+  const detail = detailOf(err, rep);
+  let code: string;
+  if (rep?.code === HCCode.NotInstalled) code = Code.NotBundled;
+  else if (rep?.code === HCCode.InstallFailed || (uploading && !rep)) code = classifiedCode(err, rep, Code.Install);
+  else code = classifiedCode(err, rep, Code.Start);
+  d.logger(`term ${o.id}: ensure (${code}): ${detail ?? ''}`);
+  return { code, ...(detail ? { detail } : {}) };
 }

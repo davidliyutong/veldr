@@ -136,7 +136,66 @@ static size_t json_escape_str(char *dst, size_t dst_cap, const char *src) {
     return out;
 }
 
-static void report_startup_error(int ready_fd, const char *msg, int errnum) {
+typedef enum {
+    STAGE_UNKNOWN = 0,
+    STAGE_ARGS = 1,
+    STAGE_OPENPTY = 2,
+    STAGE_SOCK_BIND = 3,
+    STAGE_EXIT_RESERVE = 4,
+    STAGE_FORK = 5,
+    STAGE_SETSID = 6,
+    STAGE_TIOCSCTTY = 7,
+    STAGE_DUP2 = 8,
+    STAGE_CHDIR = 9,
+    STAGE_EXECVP = 10,
+    STAGE_NONBLOCK = 11
+} StartupStage;
+
+typedef struct {
+    uint16_t stage;
+    int32_t errnum;
+} ExecError;
+
+static const char *stage_name(StartupStage stage) {
+    switch (stage) {
+        case STAGE_ARGS:         return "args";
+        case STAGE_OPENPTY:      return "openpty";
+        case STAGE_SOCK_BIND:    return "sock_bind";
+        case STAGE_EXIT_RESERVE: return "exit_reserve";
+        case STAGE_FORK:         return "fork";
+        case STAGE_SETSID:       return "setsid";
+        case STAGE_TIOCSCTTY:    return "tiocsctty";
+        case STAGE_DUP2:         return "dup2";
+        case STAGE_CHDIR:        return "chdir";
+        case STAGE_EXECVP:       return "execvp";
+        case STAGE_NONBLOCK:     return "nonblock";
+        default:                 return "startup";
+    }
+}
+
+static const char *errno_symbol(int errnum) {
+    switch (errnum) {
+        case ENOSPC:       return "ENOSPC";
+#ifdef EDQUOT
+        case EDQUOT:       return "EDQUOT";
+#endif
+        case EROFS:        return "EROFS";
+        case EACCES:       return "EACCES";
+        case EPERM:        return "EPERM";
+        case ENOENT:       return "ENOENT";
+        case EMFILE:       return "EMFILE";
+        case ENFILE:       return "ENFILE";
+        case EAGAIN:       return "EAGAIN";
+        case ENAMETOOLONG: return "ENAMETOOLONG";
+        case EBUSY:        return "EBUSY";
+        case EADDRINUSE:   return "EADDRINUSE";
+        case ENOMEM:       return "ENOMEM";
+        case ENOTDIR:      return "ENOTDIR";
+        default:           return NULL;
+    }
+}
+
+static void report_startup_error_stage(int ready_fd, StartupStage stage, const char *msg, int errnum) {
     char raw[512];
     if (errnum != 0) {
         snprintf(raw, sizeof(raw), "%s: %s", msg, strerror(errnum));
@@ -147,7 +206,21 @@ static void report_startup_error(int ready_fd, const char *msg, int errnum) {
         char escaped[768];
         char line[1024];
         json_escape_str(escaped, sizeof(escaped), raw);
-        int n = snprintf(line, sizeof(line), "{\"ok\":false,\"error\":\"%s\"}\n", escaped);
+        const char *sym = errno_symbol(errnum);
+        int n;
+        if (sym) {
+            n = snprintf(
+                line, sizeof(line),
+                "{\"ok\":false,\"stage\":\"%s\",\"errno\":\"%s\",\"errnum\":%d,\"error\":\"%s\"}\n",
+                stage_name(stage), sym, errnum, escaped
+            );
+        } else {
+            n = snprintf(
+                line, sizeof(line),
+                "{\"ok\":false,\"stage\":\"%s\",\"errnum\":%d,\"error\":\"%s\"}\n",
+                stage_name(stage), errnum, escaped
+            );
+        }
         if (n > 0) {
             size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
             (void)write_all_fd(ready_fd, line, len);
@@ -155,6 +228,10 @@ static void report_startup_error(int ready_fd, const char *msg, int errnum) {
     } else {
         fprintf(stderr, "pty-holder: %s\n", raw);
     }
+}
+
+static void report_startup_error(int ready_fd, const char *msg, int errnum) {
+    report_startup_error_stage(ready_fd, STAGE_UNKNOWN, msg, errnum);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -353,6 +430,8 @@ typedef struct {
     dev_t sock_dev;
     ino_t sock_ino;
     bool sock_bound;
+    int exit_res_fd;
+    char exit_res_path[PATH_MAX];
 
     int listen_fd;
     int master_fd;
@@ -716,24 +795,135 @@ static bool socket_lost(const HolderState *st);
  * removed and made again): the path may be another terminal's by then. The
  * node removes it once it knows. Best effort: without it the node does as
  * with a holder of an earlier release. */
-static void write_exit_record(const HolderState *st) {
-    if (!st->sock_bound || !st->sock_path || socket_lost(st)) return;
+static bool format_exit_paths(const char *sock_path, char *exit_path, size_t exit_cap, char *res_path, size_t res_cap) {
+    if (!sock_path) return false;
     static const char suffix[] = ".sock";
-    size_t len = strlen(st->sock_path);
+    size_t len = strlen(sock_path);
     size_t slen = sizeof(suffix) - 1;
-    size_t base = (len > slen && strcmp(st->sock_path + len - slen, suffix) == 0) ? len - slen : len;
-    if (base > INT_MAX) return;
+    size_t base = (len > slen && strcmp(sock_path + len - slen, suffix) == 0) ? len - slen : len;
+    if (base > INT_MAX) return false;
+    if (exit_path && exit_cap > 0) {
+        int n = snprintf(exit_path, exit_cap, "%.*s%s", (int)base, sock_path, PTY_HOLDER_EXIT_SUFFIX);
+        if (n < 0 || (size_t)n >= exit_cap) return false;
+    }
+    if (res_path && res_cap > 0) {
+        int n = snprintf(res_path, res_cap, "%.*s%s", (int)base, sock_path, PTY_HOLDER_EXIT_RES_SUFFIX);
+        if (n < 0 || (size_t)n >= res_cap) return false;
+    }
+    return true;
+}
+
+static bool is_space_or_ro_errno(int err) {
+    if (err == ENOSPC || err == EROFS) return true;
+#ifdef EDQUOT
+    if (err == EDQUOT) return true;
+#endif
+    return false;
+}
+
+static bool pwrite_all_fd(int fd, const void *buf, size_t len, off_t offset) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = pwrite(fd, p + off, len - off, offset + (off_t)off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += (size_t)n;
+    }
+    return true;
+}
+
+/* Pre-allocates <addr>.exitres (64 bytes, 0600, O_CREAT|O_EXCL|O_NOFOLLOW)
+ * during startup so writing the exit record on child exit cannot fail with
+ * ENOSPC. Fails startup immediately on ENOSPC/EDQUOT/EROFS; falls back to the
+ * legacy exit temp-file path on non-space errors (e.g. stale file). */
+static bool reserve_exit_record(HolderState *st, int ready_fd) {
+    char res_path[PATH_MAX];
+    if (!format_exit_paths(st->sock_path, NULL, 0, res_path, sizeof(res_path))) {
+        return true;
+    }
+    int fd = open(res_path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        int err = errno;
+        if (is_space_or_ro_errno(err)) {
+            report_startup_error_stage(ready_fd, STAGE_EXIT_RESERVE, "failed to reserve exit record", err);
+            return false;
+        }
+        return true;
+    }
+#if defined(__linux__)
+    int fr = posix_fallocate(fd, 0, PTY_HOLDER_EXIT_RES_BYTES);
+    if (fr != 0 && is_space_or_ro_errno(fr)) {
+        close(fd);
+        (void)unlink(res_path);
+        report_startup_error_stage(ready_fd, STAGE_EXIT_RESERVE, "failed to allocate exit record", fr);
+        return false;
+    }
+#endif
+    uint8_t zeros[PTY_HOLDER_EXIT_RES_BYTES];
+    memset(zeros, 0, sizeof(zeros));
+    if (!pwrite_all_fd(fd, zeros, sizeof(zeros), 0) || fsync(fd) != 0) {
+        int err = errno;
+        close(fd);
+        (void)unlink(res_path);
+        if (is_space_or_ro_errno(err)) {
+            report_startup_error_stage(ready_fd, STAGE_EXIT_RESERVE, "failed to write exit record reservation", err);
+            return false;
+        }
+        return true;
+    }
+    st->exit_res_fd = fd;
+    memcpy(st->exit_res_path, res_path, strlen(res_path) + 1);
+    return true;
+}
+
+static void cleanup_exit_reservation(HolderState *st, bool unlink_file) {
+    if (st->exit_res_fd >= 0) {
+        close(st->exit_res_fd);
+        st->exit_res_fd = -1;
+    }
+    if (st->exit_res_path[0] != '\0') {
+        if (unlink_file) (void)unlink(st->exit_res_path);
+        st->exit_res_path[0] = '\0';
+    }
+}
+
+static void write_exit_record(HolderState *st) {
+    if (!st->sock_bound || !st->sock_path || socket_lost(st)) {
+        cleanup_exit_reservation(st, false);
+        return;
+    }
     char path[PATH_MAX];
+    if (!format_exit_paths(st->sock_path, path, sizeof(path), NULL, 0)) return;
+    char line[64];
+    int w = snprintf(line, sizeof(line), "%d %d %ld\n", st->exit_code, st->exit_signal, (long)st->child_pid);
+    if (w <= 0 || (size_t)w >= sizeof(line)) return;
+
+    /* Preferred path: overwrite the pre-reserved file in place, truncate to
+     * exact record length, fsync, and atomically rename to <addr>.exit. */
+    if (st->exit_res_fd >= 0 && st->exit_res_path[0] != '\0') {
+        int fd = st->exit_res_fd;
+        st->exit_res_fd = -1;
+        bool ok = pwrite_all_fd(fd, line, (size_t)w, 0) && ftruncate(fd, (off_t)w) == 0 && fsync(fd) == 0;
+        if (close(fd) != 0) ok = false;
+        if (ok && rename(st->exit_res_path, path) == 0) {
+            st->exit_res_path[0] = '\0';
+            return;
+        }
+        (void)unlink(st->exit_res_path);
+        st->exit_res_path[0] = '\0';
+    }
+
+    /* Fallback path when reservation was unavailable. */
     char tmp[PATH_MAX];
-    int n = snprintf(path, sizeof(path), "%.*s%s", (int)base, st->sock_path, PTY_HOLDER_EXIT_SUFFIX);
-    if (n < 0 || (size_t)n >= sizeof(path)) return;
-    n = snprintf(tmp, sizeof(tmp), "%s.%ld.tmp", path, (long)getpid());
+    int n = snprintf(tmp, sizeof(tmp), "%s.%ld.tmp", path, (long)getpid());
     if (n < 0 || (size_t)n >= sizeof(tmp)) return;
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
-    char line[64];
-    int w = snprintf(line, sizeof(line), "%d %d %ld\n", st->exit_code, st->exit_signal, (long)st->child_pid);
-    bool ok = w > 0 && (size_t)w < sizeof(line) && write(fd, line, (size_t)w) == (ssize_t)w;
+    bool ok = write(fd, line, (size_t)w) == (ssize_t)w;
     if (close(fd) != 0) ok = false;
     if (!ok || rename(tmp, path) != 0) (void)unlink(tmp);
 }
@@ -1016,7 +1206,7 @@ static bool validate_and_prepare_sock_path(const char *sock_path, int ready_fd) 
     struct sockaddr_un addr;
     size_t len = strlen(sock_path);
     if (len == 0 || len >= sizeof(addr.sun_path)) {
-        report_startup_error(ready_fd, "unix socket path is empty or exceeds sun_path limit", 0);
+        report_startup_error_stage(ready_fd, STAGE_SOCK_BIND, "unix socket path is empty or exceeds sun_path limit", ENAMETOOLONG);
         return false;
     }
 
@@ -1061,7 +1251,7 @@ static bool validate_and_prepare_sock_path(const char *sock_path, int ready_fd) 
         memcpy(dir, sock_path, dlen);
         dir[dlen] = '\0';
         if (!mkdir_p_0700(dir)) {
-            report_startup_error(ready_fd, "failed to create socket parent directory", errno);
+            report_startup_error_stage(ready_fd, STAGE_SOCK_BIND, "failed to create socket parent directory", errno);
             return false;
         }
     }
@@ -1099,18 +1289,18 @@ static int bind_unix_socket(const char *sock_path, dev_t *out_dev, ino_t *out_in
     (void)umask(old_umask);
 
     if (bind_rc != 0) {
-        report_startup_error(ready_fd, "bind(AF_UNIX) failed", bind_err);
+        report_startup_error_stage(ready_fd, STAGE_SOCK_BIND, "bind(AF_UNIX) failed", bind_err);
         close(fd);
         return -1;
     }
     if (chmod_rc != 0) {
-        report_startup_error(ready_fd, "chmod(0600) on socket failed", chmod_err);
+        report_startup_error_stage(ready_fd, STAGE_SOCK_BIND, "chmod(0600) on socket failed", chmod_err);
         (void)unlink(sock_path);
         close(fd);
         return -1;
     }
     if (listen(fd, 8) != 0) {
-        report_startup_error(ready_fd, "listen(AF_UNIX) failed", errno);
+        report_startup_error_stage(ready_fd, STAGE_SOCK_BIND, "listen(AF_UNIX) failed", errno);
         (void)unlink(sock_path);
         close(fd);
         return -1;
@@ -1189,7 +1379,7 @@ static bool spawn_pty_child(HolderState *st, const char *cwd, char **child_argv,
     int master_fd = -1;
     int slave_fd = -1;
     if (openpty(&master_fd, &slave_fd, NULL, NULL, &ws) != 0) {
-        report_startup_error(ready_fd, "openpty failed", errno);
+        report_startup_error_stage(ready_fd, STAGE_OPENPTY, "openpty failed", errno);
         return false;
     }
     (void)set_cloexec(master_fd);
@@ -1208,7 +1398,7 @@ static bool spawn_pty_child(HolderState *st, const char *cwd, char **child_argv,
 
     pid_t pid = fork();
     if (pid < 0) {
-        report_startup_error(ready_fd, "fork(child) failed", errno);
+        report_startup_error_stage(ready_fd, STAGE_FORK, "fork(child) failed", errno);
         close(master_fd);
         close(slave_fd);
         close(exec_pipe[0]);
@@ -1230,20 +1420,20 @@ static bool spawn_pty_child(HolderState *st, const char *cwd, char **child_argv,
         }
 
         if (setsid() < 0) {
-            int e = errno;
-            (void)write_all_fd(exec_pipe[1], &e, sizeof(e));
+            ExecError ee = { (uint16_t)STAGE_SETSID, (int32_t)errno };
+            (void)write_all_fd(exec_pipe[1], &ee, sizeof(ee));
             _exit(126);
         }
         if (ioctl(slave_fd, TIOCSCTTY, 0) < 0) {
-            int e = errno;
-            (void)write_all_fd(exec_pipe[1], &e, sizeof(e));
+            ExecError ee = { (uint16_t)STAGE_TIOCSCTTY, (int32_t)errno };
+            (void)write_all_fd(exec_pipe[1], &ee, sizeof(ee));
             _exit(126);
         }
         if (dup2(slave_fd, STDIN_FILENO) < 0 ||
             dup2(slave_fd, STDOUT_FILENO) < 0 ||
             dup2(slave_fd, STDERR_FILENO) < 0) {
-            int e = errno;
-            (void)write_all_fd(exec_pipe[1], &e, sizeof(e));
+            ExecError ee = { (uint16_t)STAGE_DUP2, (int32_t)errno };
+            (void)write_all_fd(exec_pipe[1], &ee, sizeof(ee));
             _exit(126);
         }
 
@@ -1251,15 +1441,15 @@ static bool spawn_pty_child(HolderState *st, const char *cwd, char **child_argv,
 
         if (cwd && cwd[0] != '\0') {
             if (chdir(cwd) != 0) {
-                int e = errno;
-                (void)write_all_fd(exec_pipe[1], &e, sizeof(e));
+                ExecError ee = { (uint16_t)STAGE_CHDIR, (int32_t)errno };
+                (void)write_all_fd(exec_pipe[1], &ee, sizeof(ee));
                 _exit(126);
             }
         }
 
         execvp(child_argv[0], child_argv);
-        int e = errno;
-        (void)write_all_fd(exec_pipe[1], &e, sizeof(e));
+        ExecError ee = { (uint16_t)STAGE_EXECVP, (int32_t)errno };
+        (void)write_all_fd(exec_pipe[1], &ee, sizeof(ee));
         _exit(127);
     }
 
@@ -1267,7 +1457,7 @@ static bool spawn_pty_child(HolderState *st, const char *cwd, char **child_argv,
     close(slave_fd);
     close(exec_pipe[1]);
 
-    int child_err = 0;
+    ExecError child_err = { 0, 0 };
     size_t got = 0;
     uint8_t *ep = (uint8_t *)&child_err;
     while (got < sizeof(child_err)) {
@@ -1285,12 +1475,19 @@ static bool spawn_pty_child(HolderState *st, const char *cwd, char **child_argv,
         int wst = 0;
         while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
         close(master_fd);
-        report_startup_error(ready_fd, "failed to exec child command", child_err);
+        StartupStage stage = (StartupStage)child_err.stage;
+        const char *msg = stage == STAGE_CHDIR ? "chdir failed"
+                        : stage == STAGE_EXECVP ? "execvp failed"
+                        : stage == STAGE_SETSID ? "setsid failed"
+                        : stage == STAGE_TIOCSCTTY ? "ioctl(TIOCSCTTY) failed"
+                        : stage == STAGE_DUP2 ? "dup2 failed"
+                        : "failed to exec child command";
+        report_startup_error_stage(ready_fd, stage, msg, (int)child_err.errnum);
         return false;
     }
 
     if (set_nonblock(master_fd) != 0) {
-        report_startup_error(ready_fd, "fcntl(O_NONBLOCK) on PTY master failed", errno);
+        report_startup_error_stage(ready_fd, STAGE_NONBLOCK, "fcntl(O_NONBLOCK) on PTY master failed", errno);
         (void)kill(-pid, SIGKILL);
         int wst = 0;
         while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
@@ -1650,6 +1847,7 @@ static int run_holder(const Options *opts, int ready_fd) {
     HolderState st;
     memset(&st, 0, sizeof(st));
     st.sock_path = opts->sock_path;
+    st.exit_res_fd = -1;
     st.listen_fd = -1;
     st.master_fd = -1;
     st.sig_read_fd = -1;
@@ -1717,6 +1915,13 @@ static int run_holder(const Options *opts, int ready_fd) {
     }
     st.sock_bound = true;
 
+    if (!reserve_exit_record(&st, ready_fd)) {
+        if (st.child_pgid > 0) (void)kill(-st.child_pgid, SIGKILL);
+        int wst = 0;
+        while (waitpid(st.child_pid, &wst, 0) < 0 && errno == EINTR) {}
+        goto fail;
+    }
+
     /* Signal readiness to the --detach parent and redirect stdio to /dev/null. */
     if (ready_fd >= 0) {
         char escaped_sock[512];
@@ -1766,6 +1971,7 @@ static int run_holder(const Options *opts, int ready_fd) {
     client_close(&st.client);
     if (st.listen_fd >= 0) close(st.listen_fd);
     if (st.master_fd >= 0) close(st.master_fd);
+    cleanup_exit_reservation(&st, !socket_lost(&st));
     unlink_owned_socket(&st);
     g_sig_write_fd = -1;
     if (st.sig_read_fd >= 0) close(st.sig_read_fd);
@@ -1779,6 +1985,7 @@ fail:
     client_close(&st.client);
     if (st.listen_fd >= 0) close(st.listen_fd);
     if (st.master_fd >= 0) close(st.master_fd);
+    cleanup_exit_reservation(&st, true);
     unlink_owned_socket(&st);
     g_sig_write_fd = -1;
     if (st.sig_read_fd >= 0) close(st.sig_read_fd);
@@ -1925,7 +2132,10 @@ int main(int argc, char **argv) {
     /* Holder failed before becoming ready: reap it so we leave no zombie. */
     int wst = 0;
     while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
-    if (used > 0) {
+    if (used > 0 && strncmp(buf, "{\"ok\":false", 11) == 0) {
+        (void)write_all_fd(STDOUT_FILENO, buf, used);
+        if (buf[used - 1] != '\n') (void)write_all_fd(STDOUT_FILENO, "\n", 1);
+    } else if (used > 0) {
         fprintf(stderr, "pty-holder: startup failed: %s", buf);
         if (buf[used - 1] != '\n') fputc('\n', stderr);
     } else {

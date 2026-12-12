@@ -9,7 +9,7 @@ import { en } from '../i18n/en';
 import { zhCN } from '../i18n/zh-CN';
 import { deployText, failureText } from '../lib/machine';
 
-const CODES = ['platform_unsupported', 'cpu_unsupported', 'libs_missing', 'build_unavailable'];
+const CODES = ['platform_unsupported', 'cpu_unsupported', 'libs_missing', 'build_unavailable', 'no_space'];
 
 describe('deployment failures', () => {
   beforeAll(() => setLocale('en'));

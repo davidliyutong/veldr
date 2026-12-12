@@ -1,0 +1,94 @@
+{
+  "description": "Shared SecretRedactor vectors verified byte-for-byte by backend/shared/lib/redact.ts and web/src/lib/redact.ts",
+  "textCases": [
+    {
+      "name": "preserves multiline stack trace and indentation while redacting tokens",
+      "input": "Error: upstream failed for sk-proj-0123456789abcdefghij\n    at callApi (/app/client.ts:42:10)\n    at async run (/app/index.ts:12:3)",
+      "expected": "Error: upstream failed for [key]\n    at callApi (/app/client.ts:42:10)\n    at async run (/app/index.ts:12:3)"
+    },
+    {
+      "name": "strips ANSI CSI and OSC escape sequences and control chars",
+      "input": "\u001b[31mERROR\u001b[0m: \u001b]0;evil-title\u0007failed\u0000\u0007\n\tindented line\r\nnext line",
+      "expected": "ERROR: failed\n\tindented line\nnext line"
+    },
+    {
+      "name": "redacts all token families",
+      "input": "sk-12345678 pk-abcdefgh rk-87654321 AIzaSyD0123456789abcdef ghp_0123456789abcdefghij0123 github_pat_1234567890abcdefghij glpat-abcdefghij1234567890 xoxb-1234567890-abcdef AKIAIOSFODNN7EXAMPLE",
+      "expected": "[key] [key] [key] [key] [key] [key] [key] [key] [key]"
+    },
+    {
+      "name": "redacts Bearer, Basic, JWT, and sensitive HTTP headers",
+      "input": "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef123456\nCookie: sid=topsecret; theme=dark\nSet-Cookie: sid=topsecret; HttpOnly\nX-CSRF-Token: csrf_secret_value\nx-api-key: rawsecretvalue\nStandalone Bearer my.tok.en and Basic dXNlcjpwYXNzd29yZA== and eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjoiYWxpY2UifQ.sig1234567890",
+      "expected": "Authorization: [key]\nCookie: [key]\nSet-Cookie: [key]\nX-CSRF-Token: [key]\nx-api-key: [key]\nStandalone Bearer [key] and Basic [key] and [key]"
+    },
+    {
+      "name": "redacts multiline PEM private keys",
+      "input": "key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890\nABCDEF\n-----END RSA PRIVATE KEY-----\nafter",
+      "expected": "key:\n[key]\nafter"
+    },
+    {
+      "name": "redacts truncated PEM private keys without end marker",
+      "input": "leaked:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=",
+      "expected": "leaked:\n[key]"
+    },
+    {
+      "name": "redacts URL credentials and sensitive query parameters",
+      "input": "fetch https://alice:s3cr3t@api.example.com/v1?token=abc123&sig=deadbeef&tab=1&password=hunter2",
+      "expected": "fetch https://[key]@api.example.com/v1?token=[key]&sig=[key]&tab=1&password=[key]"
+    },
+    {
+      "name": "UTF-8 safe truncation on CJK boundary produces no replacement char",
+      "input": "你好世界",
+      "maxBytes": 7,
+      "expected": "你好"
+    },
+    {
+      "name": "UTF-8 safe truncation on 4-byte emoji boundary produces no replacement char",
+      "input": "hi😀ok",
+      "maxBytes": 5,
+      "expected": "hi"
+    },
+    {
+      "name": "UTF-8 safe truncation exact emoji boundary keeps emoji",
+      "input": "hi😀ok",
+      "maxBytes": 6,
+      "expected": "hi😀"
+    },
+    {
+      "name": "registered custom unprefixed secret is redacted",
+      "secrets": ["myCustomGatewaySecret9942"],
+      "input": "connecting with key=plain value myCustomGatewaySecret9942 failed",
+      "expected": "connecting with key=[key] value [key] failed"
+    },
+    {
+      "name": "short or low-entropy registered secrets are ignored",
+      "secrets": ["short", "password", "aaaaaa", "ababab", "localhost"],
+      "input": "short password aaaaaa ababab localhost",
+      "expected": "short password aaaaaa ababab localhost"
+    }
+  ],
+  "lineCases": [
+    {
+      "name": "collapses whitespace and strips ANSI on single line",
+      "input": "\u001b[31mYou've hit your limit\u001b[0m\n· resets 3pm (Asia/Shanghai) Bearer abc.def sk-abcdefghijklmnop",
+      "expected": "You've hit your limit · resets 3pm (Asia/Shanghai) Bearer [key] [key]"
+    },
+    {
+      "name": "redacts caller key option and truncates with ellipsis",
+      "input": "key ABCD and ABCD",
+      "key": "ABCD",
+      "expected": "key [key] and [key]"
+    },
+    {
+      "name": "bounds length with trailing ellipsis",
+      "input": "aaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "maxChars": 20,
+      "expected": "aaaaaaaaaabbbbbbbbb…"
+    },
+    {
+      "name": "redacts git HTTPS URL credentials",
+      "input": "fatal: Authentication failed for 'https://me:ghp_0123456789abcdefghij0123@github.com/o/r.git/'",
+      "expected": "fatal: Authentication failed for 'https://[key]@github.com/o/r.git/'"
+    }
+  ]
+}

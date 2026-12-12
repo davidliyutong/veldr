@@ -239,9 +239,13 @@ export class SpeechWorkerManager {
     this.proc = child;
     this.initializedKey = '';
 
+    let stderrTail = '';
     child.stderr?.on('data', (chunk: Buffer) => {
       const line = chunk.toString('utf8').trim();
-      if (line) this.logger(`ai speech-worker: ${line.slice(0, 240)}`);
+      if (line) {
+        stderrTail = (stderrTail ? `${stderrTail}\n${line}` : line).slice(-1024);
+        this.logger(`ai speech-worker: ${line.slice(0, 240)}`);
+      }
     });
     child.stdin?.on('error', () => {});
 
@@ -269,17 +273,26 @@ export class SpeechWorkerManager {
       }
     });
 
-    const onExit = () => {
-      if (this.proc === child) this.proc = null;
+    let exited = false;
+    const onExit = (code?: number | null | Error, signal?: NodeJS.Signals | null) => {
+      if (exited) return;
+      exited = true;
+      const wasActive = this.proc === child;
+      if (wasActive) this.proc = null;
       this.initializedKey = '';
+      if (wasActive && (code instanceof Error || (code !== 0 && code !== null) || signal)) {
+        const why = code instanceof Error ? code.message : signal ? `signal ${signal}` : `exit code ${code}`;
+        const tail = stderrTail ? ` (${stderrTail.split('\n').at(-1)})` : '';
+        this.logger(`ai speech-worker: exited unexpectedly (${why})${tail}`);
+      }
       const w = this.initWaiter;
       this.initWaiter = undefined;
       w?.reject(new Fail('provider_error', 502, 'speech worker exited'));
       for (const cb of [...this.sessions.values()]) cb.onError('provider_error');
       this.sessions.clear();
     };
-    child.once('exit', onExit);
-    child.once('error', onExit);
+    child.once('exit', (code, signal) => onExit(code, signal));
+    child.once('error', (e) => onExit(e));
 
     const initSignal = AbortSignal.timeout(this.initTimeoutMs);
     const initPromise = new Promise<Record<string, unknown>>((resolve, reject) => {

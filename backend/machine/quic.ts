@@ -6,6 +6,8 @@ import { statSync } from 'node:fs';
 import { posix } from 'node:path';
 import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
+import { defaultRedactor } from '#shared/lib/redact.ts';
+import { classifySystemError } from '#shared/lib/syserr.ts';
 import { writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { StreamMux } from '#shared/proto/mux.ts';
 import { QuicMux } from '#shared/proto/quicmux.ts';
@@ -122,15 +124,28 @@ export async function serveTransportUpgrade(conn: Conn, h: Header, opts: ServeTr
   // An explicit helper (tests, <ENV_PREFIX>QUIC_BIN) as it is; else the one
   // this build carries, verified just now, never a file it did not check.
   let bin: string | undefined;
+  let installErr: unknown;
   if (opts.quicBin?.trim() || process.env[brandEnv('QUIC_BIN')]?.trim())
     bin = resolveNodeQuicBinary({ quicBin: opts.quicBin, hostDir: opts.hostDir });
   else
     try {
       bin = (await installCarriedQuic(posix.join(opts.hostDir, `${SLUG}-quic`))) ?? resolveNodeQuicBinary({ hostDir: opts.hostDir });
     } catch (e) {
+      installErr = e;
       opts.logger(`quic: install: ${(e as Error).message}`);
     }
   if (!bin) {
+    const sys = installErr ? classifySystemError(installErr) : undefined;
+    if (sys) {
+      const detail = defaultRedactor.redactLine(sys.rawMessage);
+      await writeLine(conn.stream, {
+        ok: false,
+        code: sys.code,
+        error: `${sys.code}: ${detail}`,
+        ...(detail ? { detail } : {}),
+      } satisfies Reply);
+      return;
+    }
     await writeLine(conn.stream, {
       ok: false,
       code: 'unsupported',

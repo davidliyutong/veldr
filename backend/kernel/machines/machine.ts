@@ -7,6 +7,8 @@ import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/
 import { Reader } from '#shared/lib/streamio.ts';
 import { retryDelay } from '#shared/lib/wait.ts';
 import type { Logger } from '#shared/lib/log.ts';
+import { classifySystemError } from '#shared/lib/syserr.ts';
+import type { DiagnosticHub } from '../diagnostics/ring.ts';
 import { offline } from '../fail.ts';
 import { AuthRequiredError, SSHTimeoutError } from './transport/ssh.ts';
 import { deployCode } from './transport/errors.ts';
@@ -89,6 +91,8 @@ export interface MachineDeps {
   /** Whether the local machine has an agent here (not on Windows). */
   localSupported: boolean;
   timing?: Partial<Timing>;
+  /** Optional bounded diagnostic ring buffer for structured dial & core error history. */
+  diagnostics?: DiagnosticHub;
 }
 
 /** A wait that wake() or an abort ends early. */
@@ -273,12 +277,35 @@ export class Machine {
         delete st.failure;
       }
     });
+    if (err !== undefined && this.deps.diagnostics) {
+      const code = deployCode(err) ?? classifySystemError(err)?.code;
+      const text = errorText(err);
+      this.deps.diagnostics.record({
+        source: 'machine',
+        channel: `machine:${this.id}`,
+        level: status === 'auth_required' ? 'warn' : 'error',
+        machineId: this.id,
+        ...(code ? { code } : {}),
+        message: `machine ${this.label}: ${text}`,
+      });
+    }
   }
 
   /** Publishes the state of the hub's connection to the machine's
    * terminal core; undefined when the hub has none. */
   setHC(hc: HCState | undefined): void {
     if (JSON.stringify(hc) === JSON.stringify(this.st.hc)) return;
+    if (hc?.state === 'error' && hc.code && hc.code !== 'no_core' && this.deps.diagnostics) {
+      this.deps.diagnostics.record({
+        source: 'machine',
+        channel: `machine:${this.id}`,
+        level: 'error',
+        machineId: this.id,
+        code: hc.code,
+        message: `machine ${this.label}: terminal service error (${hc.code})`,
+        ...(hc.error?.detail ? { detail: hc.error.detail } : {}),
+      });
+    }
     this.update((st) => {
       if (hc) st.hc = { ...hc };
       else delete st.hc;

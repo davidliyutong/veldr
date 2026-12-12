@@ -7,6 +7,7 @@
 // affectedRows counts matched rows).
 import mysql, { type PoolOptions } from 'mysql2/promise';
 import { Fail } from '#kernel/fail.ts';
+import { classifySystemError } from '#shared/lib/syserr.ts';
 import {
   assertSqlIdentifier,
   buildDeleteQuery,
@@ -83,6 +84,8 @@ function mysqlFailure(e: unknown): Fail {
     return new Fail(QueryFailCode.Constraint, 409, msg);
   }
   if (code === 'ECONNREFUSED' || code === 'ETIMEDOUT' || code === 'ENOTFOUND') return new Fail('connect_failed', 502, msg);
+  const sys = classifySystemError(e);
+  if (sys) return new Fail(sys.code, sys.httpStatus, msg);
   return new Fail(QueryFailCode.QueryFailed, 400, msg);
 }
 

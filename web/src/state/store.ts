@@ -280,9 +280,18 @@ const PANEL_PLACES_KEY = 'panelPlaces';
 const DOCK_KEY = 'dock';
 const DOCK_HEIGHT_KEY = 'dockHeight';
 
-/** Where a panel is placed: at the bottom when listed so, else at the right. */
+let panelDefaultPlaceFn: (id: string) => PanelPlace = () => 'right';
+
+/** Registers a lookup for a panel's default placement (set by plugins/registry.ts). */
+export function setPanelDefaultPlace(fn: (id: string) => PanelPlace): void {
+  panelDefaultPlaceFn = fn;
+}
+
+/** Where a panel is placed: user override if stored, else its default ('right' unless declared 'bottom'). */
 export function panelPlace(id: string, places: Readonly<Record<string, PanelPlace>> = useStore.getState().panelPlaces): PanelPlace {
-  return places[id] === 'bottom' ? 'bottom' : 'right';
+  const explicit = places[id];
+  if (explicit === 'bottom' || explicit === 'right') return explicit;
+  return panelDefaultPlaceFn(id);
 }
 
 /** Whether a panel is shown, in the right sidebar or in the dock. */
@@ -290,13 +299,14 @@ export function panelShown(id: string, s: Pick<UIState, 'panel' | 'dock'> = useS
   return s.panel === id || s.dock === id;
 }
 
-/** The panels placed at the bottom, as saved (panel id → 'right' |
- * 'bottom'; one not listed is at the right). */
+/** Explicit panel placement overrides as saved (panel id → 'right' | 'bottom'). */
 function loadPlaces(): Record<string, PanelPlace> {
   const raw = loadPref<unknown>(PANEL_PLACES_KEY, {});
   const out: Record<string, PanelPlace> = {};
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    for (const [id, place] of Object.entries(raw)) if (id && place === 'bottom') out[id] = 'bottom';
+    for (const [id, place] of Object.entries(raw)) {
+      if (id && (place === 'bottom' || place === 'right')) out[id] = place;
+    }
   }
   return out;
 }
@@ -314,8 +324,8 @@ function loadShown(places: Record<string, PanelPlace>): { panel?: string; dock?:
   const panel = str(loadPref<unknown>('panel', null));
   const dock = str(loadPref<unknown>(DOCK_KEY, null));
   return {
-    panel: panel && panelPlace(panel, places) === 'right' ? panel : undefined,
-    dock: dock && panelPlace(dock, places) === 'bottom' ? dock : undefined,
+    panel: panel && places[panel] !== 'bottom' ? panel : undefined,
+    dock: dock && places[dock] !== 'right' ? dock : undefined,
   };
 }
 
@@ -478,7 +488,8 @@ export const useStore = create<UIState>((set, get) => ({
     const s = get();
     if (!id || panelPlace(id, s.panelPlaces) === place) return;
     const { [id]: _was, ...rest } = s.panelPlaces;
-    const panelPlaces: Record<string, PanelPlace> = place === 'bottom' ? { ...rest, [id]: 'bottom' } : rest;
+    const isDefault = place === panelDefaultPlaceFn(id);
+    const panelPlaces: Record<string, PanelPlace> = isDefault ? rest : { ...rest, [id]: place };
     savePref(PANEL_PLACES_KEY, panelPlaces);
     set({ panelPlaces });
     // Shown where it was, it is shown where it goes.
