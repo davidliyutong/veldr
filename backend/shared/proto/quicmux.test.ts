@@ -570,11 +570,37 @@ describe('QuicMux lifecycle & streams', () => {
     expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamData && f.streamId === streamB.id).length).toBe(1);
     expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.Datagram).length).toBe(1);
 
-    // Granting 1 KiB STREAM_CREDIT to Stream A immediately unblocks the 5th chunk.
+    // Granting 1 KiB STREAM_CREDIT to Stream A immediately unblocks the 5th chunk (re-exhausting credit).
     h.emitRaw(encodeQuicStreamCredit(streamA.id, 1024));
     await fifthP;
     expect(fifthDone).toBe(true);
     expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamData && f.streamId === streamA.id).length).toBe(5);
+
+    // Block Stream A on outbound credit again, then destroy() it: STREAM_RESET must
+    // fire immediately and reject the pending write without deadlocking sibling streams.
+    streamA.on('error', () => {});
+    let sixthErr: Error | null | undefined;
+    const sixthSettled = new Promise<void>((resolve) =>
+      streamA.write(Buffer.from([100]), (e?: Error | null) => {
+        sixthErr = e;
+        resolve();
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamData && f.streamId === streamA.id).length).toBe(5);
+
+    streamA.destroy(new Error('cancel_write_blocked'));
+    await sixthSettled;
+    expect(sixthErr).toBeInstanceOf(Error);
+    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamReset && f.streamId === streamA.id).length).toBe(1);
+
+    // Sibling Stream B and datagrams still work cleanly after cancelling write-blocked Stream A.
+    await new Promise<void>((resolve, reject) =>
+      streamB.write(Buffer.from('b-after-reset'), (e?: Error | null) => (e ? reject(e) : resolve())),
+    );
+    expect(mux.sendDatagram(Buffer.from('dg-after-reset'))).toBe(true);
+    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamData && f.streamId === streamB.id).length).toBe(2);
+    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.Datagram).length).toBe(2);
 
     mux.close();
   });

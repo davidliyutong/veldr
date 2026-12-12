@@ -722,6 +722,51 @@ describe('RtcHelperManager & RtcTransport', () => {
     await manager.shutdown();
   });
 
+  test('caps inbound FrameCredit batch against maxMessage so small preHandlerQueueCap cannot deadlock Go waitRecvCredit', async () => {
+    let rig!: FakeHelperRig;
+    const manager = new RtcHelperManager({
+      enabled: true,
+      idleTimeoutMs: 0,
+      spawnProcess: () => {
+        rig = createFakeHelper({ maxMessage: 131072 });
+        return rig.proc;
+      },
+    });
+
+    // 1. preQueueCap <= maxMessage (64 KiB <= 128 KiB): effectiveBatch clamps to 1,
+    //    so consuming a 1 KiB frame flushes FrameCredit(1024) immediately instead of
+    //    leaving Go's recvCredit below a subsequent 64 KiB frame.
+    const smallCap = await manager.openSession({ role: 'offerer', preHandlerQueueCap: 64 * 1024 });
+    await smallCap.setRemoteDescription({ type: 'answer', sdp: 'v=0\r\n' });
+    await smallCap.waitForOpen(2000);
+
+    const smallGrant = Promise.withResolvers<{ sid: number; lane: number; grant: number }>();
+    rig.onCredit((entry) => {
+      if (entry.sid === smallCap.sid && entry.lane === RtcLaneId.Bulk) smallGrant.resolve(entry);
+    });
+    smallCap.lanes.bulk.onMessage(() => {});
+    rig.emitData(smallCap.sid, RtcLaneId.Bulk, Buffer.alloc(1024, 0x55));
+    expect(await smallGrant.promise).toEqual({ sid: smallCap.sid, lane: RtcLaneId.Bulk, grant: 1024 });
+
+    // 2. Default 4 MiB preQueueCap with 128 KiB maxMessage keeps full 256 KiB batching.
+    const defaultCap = await manager.openSession({ role: 'offerer' });
+    await defaultCap.setRemoteDescription({ type: 'answer', sdp: 'v=0\r\n' });
+    await defaultCap.waitForOpen(2000);
+    defaultCap.lanes.bulk.onMessage(() => {});
+    rig.emitData(defaultCap.sid, RtcLaneId.Bulk, Buffer.alloc(1024, 0x66));
+    await flush();
+    expect(rig.receivedCredits.some((c) => c.sid === defaultCap.sid && c.lane === RtcLaneId.Bulk)).toBe(false);
+
+    const batchedGrant = Promise.withResolvers<{ sid: number; lane: number; grant: number }>();
+    rig.onCredit((entry) => {
+      if (entry.sid === defaultCap.sid && entry.lane === RtcLaneId.Bulk) batchedGrant.resolve(entry);
+    });
+    rig.emitData(defaultCap.sid, RtcLaneId.Bulk, Buffer.alloc(255 * 1024, 0x77));
+    expect(await batchedGrant.promise).toEqual({ sid: defaultCap.sid, lane: RtcLaneId.Bulk, grant: 256 * 1024 });
+
+    await manager.shutdown();
+  });
+
   test('does not pause sibling session when one session triggers stdin pipe backpressure', async () => {
     let rig!: FakeHelperRig;
     const manager = new RtcHelperManager({

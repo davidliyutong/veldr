@@ -383,10 +383,12 @@ class RtcLaneImpl implements Lane {
     this.messageHandler = undefined;
   }
 
-  private noteInboundConsumed(bytes: number): void {
-    if (this.id === RtcLaneId.Media || bytes <= 0 || this.session.isClosed) return;
-    this.inboundConsumed += bytes;
-    if (this.inboundConsumed >= this.inboundCreditBatch) {
+  flushInboundCreditIfNeeded(): void {
+    if (this.id === RtcLaneId.Media || this.inboundConsumed <= 0 || this.session.isClosed) return;
+    // Cap batch threshold so withheld credit can never leave Go's waitRecvCredit
+    // with less than one maxMessage (avoiding deadlock when preQueueCap <= maxMessage + batch).
+    const effectiveBatch = Math.min(this.inboundCreditBatch, Math.max(1, this.preQueueCap - this.session.maxMessage));
+    if (this.inboundConsumed >= effectiveBatch) {
       let grant = this.inboundConsumed;
       this.inboundConsumed = 0;
       while (grant > 0) {
@@ -395,6 +397,12 @@ class RtcLaneImpl implements Lane {
         grant -= chunk;
       }
     }
+  }
+
+  private noteInboundConsumed(bytes: number): void {
+    if (this.id === RtcLaneId.Media || bytes <= 0 || this.session.isClosed) return;
+    this.inboundConsumed += bytes;
+    this.flushInboundCreditIfNeeded();
   }
 
   private emitDrain(): void {
@@ -689,6 +697,9 @@ class RtcSessionImpl implements RtcTransport {
         }
         this._maxMessage = ev.maxMessage;
         this._isOpen = true;
+        for (const lane of this.laneById) {
+          lane?.flushInboundCreditIfNeeded();
+        }
         const hasMedia = Boolean(ev.media) && Boolean(this.media);
         const info: RtcOpenInfo = {
           maxMessage: ev.maxMessage,
