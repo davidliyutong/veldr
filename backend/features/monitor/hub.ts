@@ -14,6 +14,8 @@ import { settings } from './settings.ts';
 
 /** Bounds a signal's JSON. */
 const MAX_SIGNAL_BODY = 4 << 10;
+/** Bounds a removable-volume action's JSON. */
+const MAX_VOLUME_BODY = 4 << 10;
 
 /** Short hub-side TTL for metrics/processes snapshots (shorter than the 1 s
  * minimum poll interval so single-tab polling always gets fresh samples while
@@ -31,6 +33,9 @@ export interface MonitorOptions {
 const signalBody = z
   .object({ pid: z.int(), signal: z.string().optional() })
   .transform((b) => ({ pid: b.pid, signal: b.signal?.trim().toUpperCase() || 'TERM' }));
+
+/** A removable-volume action's body: block device id only. */
+const volumeBody = z.object({ id: z.string().trim().min(1).max(256) }).transform((b) => ({ id: b.id }));
 
 /** A request's JSON body of at most limit bytes read with schema; a body
  * that is too large, not JSON or not of the schema fails with bad_request. */
@@ -97,5 +102,21 @@ export const monitorFeature = (o: MonitorOptions = {}) =>
         cache.invalidate(`${m.id}\0processes`);
         return answer(c, r);
       });
+      api.get('/volumes', async (c) => {
+        const m = c.var.machine;
+        return answer(c, await ctx.call(m, monitorProtocol, 'volumesList', {}, { signal: c.req.raw.signal }));
+      });
+      const volumeAct = (action: 'mount' | 'unmount' | 'eject') =>
+        api.post(`/volumes/${action}`, ctx.mutating(`volume.${action}`), async (c) => {
+          const p = await readJSON(c, MAX_VOLUME_BODY, volumeBody);
+          Object.assign(c.var.audit, { volume: p.id, action });
+          const m = c.var.machine;
+          const r = await ctx.call(m, monitorProtocol, 'volumeAct', { id: p.id, action }, { signal: c.req.raw.signal });
+          cache.invalidatePrefix(`${m.id}\0metrics`);
+          return answer(c, r);
+        });
+      volumeAct('mount');
+      volumeAct('unmount');
+      volumeAct('eject');
     },
   });

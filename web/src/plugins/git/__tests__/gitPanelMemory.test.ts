@@ -17,26 +17,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
-let followed: string | undefined;
-/** By machine and workspace ("m/ws"), when set: the focused terminal's
- * directory (none while an editor has the focus) and the directory of the
- * terminal focused last. */
-let places: Record<string, { focused?: string; recent?: string }> | undefined;
-const here = () => {
-  const m = useStore.getState().machineId;
-  const layout = m ? useTerms.getState().machines[m]?.layout : undefined;
-  return places?.[`${m}/${layout?.workspaces[layout.selected]?.id}`];
-};
 vi.mock('../../../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 vi.mock('../../monaco', () => ({ createEditor: vi.fn(), createDiffEditor: vi.fn(), loadMonaco: vi.fn() }));
 
+import { actions } from '../../../actions';
+import { noteFocus, resetHistory } from '../../../paneHistory';
 import { useStore } from '../../../state/store';
 import { useTerms } from '../../../state/terms';
 import type { Layout } from '../../../term/layout';
 import type { MachineState } from '../../../lib/machine';
 import { t } from '../../../i18n';
 import { useSettings } from '../../../settings';
-import { FileExplorerService, type FileExplorerApi } from '../../platform';
 import { GIT_TAB_KEY, GitPanel } from '../GitPanel';
 import { writePersistent } from '../../../lib/persistentState';
 import { forgetPanels } from '../memory';
@@ -44,7 +35,6 @@ import { forgetRepos, useGit } from '../state';
 import type { StatusFile } from '../api';
 import { settle } from '../../../__tests__/fakeTerms';
 import { inPanel } from '../../../__tests__/inPanel';
-import { withService } from '../../../__tests__/fixtures';
 
 /** The repository the panel shows (its name, which the picker shows when
  * there are several). */
@@ -53,11 +43,6 @@ const shownRepo = (host: HTMLElement) => host.querySelector<HTMLElement>('.git-b
  * follows. */
 const repoPick = (host: HTMLElement) =>
   host.querySelector<HTMLButtonElement>(`[data-panel-header] button[aria-label="${t('git.repository')}"]`);
-
-withService(FileExplorerService, {
-  followedDir: () => (places ? here()?.focused : followed),
-  recentDirectory: () => (places ? here()?.recent : undefined),
-} as FileExplorerApi);
 
 const ROOT = '/home/u/repo';
 const INNER = `${ROOT}/vendor/lib`;
@@ -84,8 +69,14 @@ describe('the Git panel', () => {
   };
   /** The followed directory moves (a terminal's cd). */
   const cd = async (dir: string) => {
-    followed = dir;
-    await act(async () => useTerms.setState({}));
+    await act(async () =>
+      useTerms.setState((s) => ({
+        machines: {
+          ...s.machines,
+          m: { ...s.machines.m, terminals: { t1: { address: 't1', cwd: dir } } },
+        },
+      })),
+    );
   };
   const button = (label: string, within: ParentNode = host) =>
     [...within.querySelectorAll<HTMLButtonElement>('button')].find(
@@ -102,7 +93,8 @@ describe('the Git panel', () => {
     });
 
   beforeEach(async () => {
-    followed = ROOT;
+    vi.spyOn(actions, 'openView').mockResolvedValue('view:diff');
+    resetHistory();
     hold = repoError = undefined;
     asked.length = 0;
     forgetRepos();
@@ -110,6 +102,18 @@ describe('the Git panel', () => {
     useStore.setState({ panelScopes: {} });
     writePersistent(GIT_TAB_KEY, undefined);
     useGit.setState({ repos: {} });
+    useTerms.setState({
+      machines: {
+        m: {
+          terminals: { t1: { address: 't1', cwd: ROOT } },
+          layout: {
+            version: 2,
+            workspaces: [{ id: 'w1', name: '', cwd: '', tabs: [{ root: { terminal: 't1' }, focused: 't1' }], selected: 0 }],
+            selected: 0,
+          },
+        },
+      },
+    });
     vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
       const url = new URL(input, 'http://x');
       const action = url.pathname.split('/').pop()!;
@@ -155,11 +159,14 @@ describe('the Git panel', () => {
     await act(async () => root.unmount());
     host.remove();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     useSettings.setState((st) => {
       const values = { ...st.values };
       delete values['git.changesView'];
       return { values };
     });
+    useTerms.setState({ machines: {} });
+    resetHistory();
   });
 
   // A terminal's cd inside the repository: the same view, its state
@@ -296,9 +303,55 @@ describe('the Git panel across machines and workspaces', () => {
     for (let i = 0; i < 4; i++) await act(async () => settle());
   };
   const title = () => shownRepo(host);
-  const layout = (...ids: string[]): Layout => ({
+  const layoutA = (): Layout => ({
     version: 2,
-    workspaces: ids.map((id) => ({ id, name: '', cwd: '', tabs: [], selected: 0 })),
+    workspaces: [
+      {
+        id: 'a1',
+        name: '',
+        cwd: '',
+        tabs: [
+          {
+            root: {
+              split: 'horizontal',
+              ratio: 0.5,
+              children: [{ terminal: 'at1' }, { view: { id: 'pA', plugin: 'monitor', kind: 'panel', panel: 'monitor' } }],
+            },
+            focused: 'at1',
+          },
+        ],
+        selected: 0,
+      },
+      {
+        id: 'a2',
+        name: '',
+        cwd: '',
+        tabs: [{ root: { terminal: 'at2' }, focused: 'at2' }],
+        selected: 0,
+      },
+    ],
+    selected: 0,
+  });
+  const layoutB = (): Layout => ({
+    version: 2,
+    workspaces: [
+      {
+        id: 'b1',
+        name: '',
+        cwd: '',
+        tabs: [
+          {
+            root: {
+              split: 'horizontal',
+              ratio: 0.5,
+              children: [{ terminal: 'bt1' }, { view: { id: 'pB', plugin: 'monitor', kind: 'panel', panel: 'monitor' } }],
+            },
+            focused: 'view:pB',
+          },
+        ],
+        selected: 0,
+      },
+    ],
     selected: 0,
   });
   const show = async (m: string, ws = 0) => {
@@ -343,13 +396,21 @@ describe('the Git panel across machines and workspaces', () => {
       }
       return json({});
     });
-    places = {
-      'A/a1': { focused: '/a/repo/src', recent: '/a/repo/src' },
-      'A/a2': { focused: '/a/other', recent: '/a/other' },
-      // An editor has the focus on B; its terminal focused last is in /b/proj.
-      'B/b1': { recent: '/b/proj/lib' },
-    };
-    useTerms.setState({ machines: { A: { terminals: {}, layout: layout('a1', 'a2') }, B: { terminals: {}, layout: layout('b1') } } });
+    resetHistory();
+    noteFocus({ m: 'A', pane: 'at1' });
+    noteFocus({ m: 'B', pane: 'bt1' });
+    useTerms.setState({
+      machines: {
+        A: {
+          terminals: { at1: { address: 'at1', cwd: '/a/repo/src' }, at2: { address: 'at2', cwd: '/a/other' } },
+          layout: layoutA(),
+        },
+        B: {
+          terminals: { bt1: { address: 'bt1', cwd: '/b/proj/lib' } },
+          layout: layoutB(),
+        },
+      },
+    });
     const s = useStore.getState();
     s.setViewOnly(false);
     s.setMachines([
@@ -367,7 +428,7 @@ describe('the Git panel across machines and workspaces', () => {
     await act(async () => root.unmount());
     host.remove();
     vi.unstubAllGlobals();
-    places = undefined;
+    resetHistory();
     useTerms.setState({ machines: {} });
   });
 
@@ -375,9 +436,23 @@ describe('the Git panel across machines and workspaces', () => {
   // machine is asked about its own directories only.
   it('asks each machine about its own directories only', async () => {
     expect(title()).toBe('repo');
-    // An editor takes the focus on A: the panel stays.
-    places!['A/a1'] = { recent: '/a/repo/src' };
-    await act(async () => useTerms.setState({}));
+    // A panel without a directory takes the focus on A: the panel stays.
+    await act(async () =>
+      useTerms.setState((s) => ({
+        machines: {
+          ...s.machines,
+          A: {
+            ...s.machines.A,
+            layout: {
+              ...s.machines.A.layout!,
+              workspaces: s.machines.A.layout!.workspaces.map((w, i) =>
+                i === 0 ? { ...w, tabs: [{ ...w.tabs[0], focused: 'view:pA' }] } : w,
+              ),
+            },
+          },
+        },
+      })),
+    );
     await flush();
     expect(title()).toBe('repo');
     for (let i = 0; i < 2; i++) {
@@ -407,7 +482,17 @@ describe('the Git panel across machines and workspaces', () => {
     expect(title()).toBe('other');
     hold = new Promise<void>((r) => (release = r));
     // a1's terminal went elsewhere in its repository meanwhile.
-    places!['A/a1'] = { focused: '/a/repo/docs', recent: '/a/repo/docs' };
+    await act(async () =>
+      useTerms.setState((s) => ({
+        machines: {
+          ...s.machines,
+          A: {
+            ...s.machines.A,
+            terminals: { ...s.machines.A.terminals, at1: { address: 'at1', cwd: '/a/repo/docs' } },
+          },
+        },
+      })),
+    );
     await show('A', 0);
     expect(title()).toBe('repo');
     hold = undefined;
@@ -426,8 +511,8 @@ describe('focused editor and diff pane tracking for nested repositories', () => 
   };
 
   beforeEach(async () => {
-    places = undefined;
-    followed = undefined;
+    vi.spyOn(actions, 'openView').mockResolvedValue('view:diff');
+    resetHistory();
     forgetRepos();
     forgetPanels();
     useGit.setState({ repos: {} });

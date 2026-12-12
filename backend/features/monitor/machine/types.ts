@@ -2,7 +2,7 @@
 // the wire (#features/monitor/protocol.ts). Optional members are left out
 // when the machine does not report them.
 import type { z } from 'zod';
-import type { metrics, processes } from '../protocol.ts';
+import type { metrics, processes, removableVolume, volumeActResult, volumeAction, volumesList } from '../protocol.ts';
 
 export type Metrics = z.input<typeof metrics>;
 export type CPU = Metrics['cpu'];
@@ -16,6 +16,10 @@ export type Temp = NonNullable<Sensors['temps']>[number];
 export type Fan = NonNullable<Sensors['fans']>[number];
 export type Processes = z.input<typeof processes>;
 export type Process = NonNullable<Processes['processes']>[number];
+export type RemovableVolume = z.input<typeof removableVolume>;
+export type VolumesList = z.input<typeof volumesList>;
+export type VolumeAction = z.output<typeof volumeAction>;
+export type VolumeActResult = z.input<typeof volumeActResult>;
 
 /** Cumulative bytes of one network interface. */
 export interface NetCounter {

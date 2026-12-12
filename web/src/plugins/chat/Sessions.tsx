@@ -16,7 +16,6 @@ import { useProviders } from '../../ai/providers';
 import { Archive, Copy, Eye, EyeOff, MessageSquareShare, MessagesSquare, RefreshCw, SquareTerminal } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type JSX, type MouseEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { paneDirectory } from '../../actions';
 import { resumeArgv, resumeInTerminal } from '../../agentTerminal';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { AgentIcon } from '../../components/AgentIcon';
@@ -28,7 +27,8 @@ import { onAgentActivity, shortPath } from '../../lib/machine';
 import { useMinuteClock } from '../../lib/scheduler';
 import { useSettings } from '../../settings';
 import { useStore } from '../../state/store';
-import { terms, useTerms } from '../../state/terms';
+import { resolveMachineTarget, useMachineDirectory } from '../../state/panelScope';
+import { useTerms } from '../../state/terms';
 import { copyWithFeedback, ErrorState, IconButton, List, ListRow, LoadingState, Tooltip, undoToast } from '../../ui';
 import * as L from '../../term/layout';
 import { CHAT_PROVIDERS, ChatFailure, chatApi, isChatProviderEnabled, reasonText } from './api';
@@ -57,14 +57,11 @@ export interface PastSessionsProps {
   filter?: string;
 }
 
-/** The directory of machine m's focused pane (paneDirectory), else of its
- * selected workspace. */
+/** The directory of machine m's focused pane (or recent pane / selected
+ * workspace), via the shared platform target resolver. */
 export function focusedDirectory(m: string): string | undefined {
-  const layout = terms.layout(m);
-  if (!layout) return undefined;
-  const pane = L.focusedPane(layout);
-  const leaf = pane ? L.findLeaf(layout, pane) : null;
-  return (leaf ? paneDirectory(m, leaf) : undefined) || L.selectedWorkspace(layout)?.cwd || undefined;
+  const r = resolveMachineTarget(useTerms.getState().machines[m], m, undefined, 'any');
+  return r.focusedDir ?? r.recentDir;
 }
 
 /** The absolute directory whose sessions are listed: dir with "~" as the
@@ -102,7 +99,7 @@ function merged(list: PastSession[], more: PastSession[]): PastSession[] {
 }
 
 export function PastSessions({ m, cwd, filter }: PastSessionsProps): JSX.Element | null {
-  const focused = useTerms(() => (cwd === undefined ? focusedDirectory(m) : undefined));
+  const focused = useMachineDirectory(m, { paneKinds: 'any', enabled: cwd === undefined });
   const home = useStore((s) => s.machines[m]?.info?.home);
   const viewOnly = useStore((s) => s.viewOnly);
   const registryRev = useProviders((s) => `${s.loaded}:${s.rev}`);

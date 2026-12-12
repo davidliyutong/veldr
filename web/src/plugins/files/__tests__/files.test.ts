@@ -18,7 +18,8 @@ import { useMenu, isItem, type MenuItem } from '../../../contextMenu';
 import { useDialog } from '../../../dialog';
 import { isRenameKey, renameKeyHint } from '../../../rowKeys';
 import { t } from '../../../i18n';
-import { FilesPanel, followedDir } from '../FilesPanel';
+import { followedDir } from '../../../state/panelScope';
+import { FilesPanel } from '../FilesPanel';
 import { errorText as filesErrorText, FilesError } from '../api';
 import {
   compileFilter,

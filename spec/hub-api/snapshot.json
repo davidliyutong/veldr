@@ -791,6 +791,26 @@
       "kind": "http"
     },
     {
+      "method": "GET",
+      "path": "/api/m/:id/p/monitor/volumes",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/monitor/volumes/eject",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/monitor/volumes/mount",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/monitor/volumes/unmount",
+      "kind": "http"
+    },
+    {
       "method": "POST",
       "path": "/api/m/:id/p/search/search",
       "kind": "http"
@@ -1933,6 +1953,7 @@
     "file_version",
     "forbidden",
     "forward_local_only",
+    "fs_unsupported",
     "full",
     "gesture",
     "git_failed",
@@ -2012,6 +2033,7 @@
     "not_helper",
     "not_installed",
     "not_ready",
+    "not_removable",
     "not_running",
     "not_sqlite",
     "not_ssh",
@@ -2041,6 +2063,7 @@
     "payload_too_large",
     "permission_denied",
     "plugin_disabled",
+    "polkit_denied",
     "port_in_use",
     "port_proxy_disabled",
     "prf_required",
@@ -2097,6 +2120,7 @@
     "too_many_sessions",
     "transport",
     "trash_unavailable",
+    "udisks_missing",
     "unauthenticated",
     "unavailable",
     "unknown",
@@ -2123,6 +2147,8 @@
     "vault_session",
     "version",
     "version_unsupported",
+    "volume_busy",
+    "volume_failed",
     "wait",
     "warming",
     "weak_export_passphrase",

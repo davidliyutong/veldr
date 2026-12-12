@@ -1479,8 +1479,8 @@ describe('Ports panel', () => {
 
       // Refresh, in the header's "⋯" and the empty space's menu, reads both
       // machines again; no group has a Refresh of its own (Listening's head
-      // holds only its machine).
-      expect([...el.querySelectorAll('[data-group-head] button')].every((b) => b.classList.contains('ui-scope'))).toBe(true);
+      // holds only its machine scope selector).
+      expect([...el.querySelectorAll('[data-group-head] button')].every((b) => b.closest('.ui-scope-group') !== null)).toBe(true);
       const refresh = (await moreMenu(el)).find((i) => i.label === t('ui.refresh'))!;
       await act(async () => {
         refresh.run!();

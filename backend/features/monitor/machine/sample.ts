@@ -5,6 +5,7 @@ import { availableParallelism, cpus, hostname, loadavg, totalmem, uptime, type C
 import type { Bounded } from './io.ts';
 import type { Rates, Ticks } from './rates.ts';
 import { emptyMemory, type Metrics } from './types.ts';
+import type { BinaryCheck, VolumeCmdRunner } from './volumes.ts';
 import { cwdOf } from '../../../machine/sys/proc.ts';
 
 /** Bounds a process's command line in the answers, in bytes. */
@@ -39,6 +40,9 @@ export interface MonitorOptions {
   /** macOS: a process's working directory (libproc, the user's own); null
    * when it cannot be read. */
   cwdOf: (pid: number) => string | null;
+  /** Optional volume tool overrides (unit tests). */
+  volumeRunner?: VolumeCmdRunner;
+  volumeHasBinary?: BinaryCheck;
 }
 
 export const MONITOR_DEFAULTS: MonitorOptions = {

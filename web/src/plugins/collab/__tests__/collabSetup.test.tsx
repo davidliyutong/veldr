@@ -59,8 +59,6 @@ const chatStub = stubPlugin('chat', { viewStatus: { openTarget, renameTarget } a
 function createFakeExplorer(): FileExplorerApi {
   return {
     fileMenuEntries: () => [],
-    followedDir: () => undefined,
-    recentDirectory: () => undefined,
     copyText: vi.fn(async () => {}),
     stat: vi.fn(async () => []),
     write: vi.fn(async () => ({})),

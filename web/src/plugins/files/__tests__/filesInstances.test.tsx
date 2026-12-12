@@ -248,6 +248,22 @@ describe('two explorers at once', () => {
     }
   });
 
+  it('tracks the locked background machine’s active terminal directory instead of falling back to home', async () => {
+    // Move machine b's focused shell q1 into /home/b/proj while machine a stays shown.
+    await act(async () =>
+      hub.push({
+        t: 'snapshot',
+        m: 'b',
+        terminals: [FakeHub.term('q1', { cwd: '/home/b/proj', foreground: { name: 'zsh', cwd: '/home/b/proj' } })],
+      }),
+    );
+    await flush();
+    await flush();
+    expect(useStore.getState().machineId).toBe('a');
+    expect(treeOf(PANE).store.getState().root).toBe('/home/b/proj');
+    expect(rows(pane())).toEqual(['/home/b/proj/y.py']);
+  });
+
   it('keeps the trees of a bounded number of panes', () => {
     for (let i = 0; i < MAX_PANE_TREES + 5; i++) treeOf(`view:extra${i}`);
     const ids = allTrees().map((tr) => tr.id);

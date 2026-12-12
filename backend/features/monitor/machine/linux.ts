@@ -305,12 +305,13 @@ export async function linuxMetrics(s: Sampling): Promise<Metrics> {
         return sysfsSensors(io, o.sysRoot, o.readMs, sensorSignal);
       });
   const stamped = (path: string) => proc(path).then((data) => ({ data, at: Date.now() }));
+  const skipCounter = Promise.resolve<{ data: string | null; at: number }>({ data: null, at: 0 });
   const [load, up, mem, net, disk, disks, gpus, sensed] = await Promise.all([
     proc('loadavg'),
     proc('uptime'),
     proc('meminfo'),
-    stamped('net/dev'),
-    stamped('diskstats'),
+    s.summary ? skipCounter : stamped('net/dev'),
+    s.summary ? skipCounter : stamped('diskstats'),
     s.summary ? Promise.resolve([]) : linuxDisks(s),
     linuxGPUs(s),
     sensors,
@@ -336,23 +337,30 @@ export async function linuxMetrics(s: Sampling): Promise<Metrics> {
 async function linuxCPU(s: Sampling, m: Metrics): Promise<void> {
   const { o, rates } = s;
   const stat = parseProcStat((await s.io.text(join(o.procRoot, 'stat'), o.readMs)) ?? '');
-  if (stat) {
-    let prev = rates.cpu;
-    let cur = stat;
-    rates.cpu = cur;
-    if (!prev) {
-      await new Promise((r) => setTimeout(r, o.cpuGapMs));
-      const again = s.signal.aborted ? null : parseProcStat((await s.io.text(join(o.procRoot, 'stat'), o.readMs)) ?? '');
-      if (again) {
-        prev = cur;
-        cur = again;
-        rates.cpu = again;
-      } else prev = { total: { total: 0, idle: 0 }, cores: [] }; // since boot
+  if (!stat) return;
+  const now = Date.now();
+  if (rates.hasCpuAnchor()) {
+    const rate = rates.sampleCpu(now, stat);
+    if (rate) {
+      m.cpu.usagePct = rate.usagePct;
+      if (rate.perCore) m.cpu.perCore = rate.perCore;
+      return;
     }
-    m.cpu.usagePct = cpuDeltaPct(prev.total, cur.total);
-    if (cur.cores.length > 0 && cur.cores.length === prev.cores.length)
-      m.cpu.perCore = cur.cores.map((c, i) => cpuDeltaPct(prev.cores[i], c));
   }
+  await new Promise((r) => setTimeout(r, o.cpuGapMs));
+  const again = s.signal.aborted ? null : parseProcStat((await s.io.text(join(o.procRoot, 'stat'), o.readMs)) ?? '');
+  const pairNow = Date.now();
+  const rate = again
+    ? rates.recordCpuPair(pairNow, stat, again)
+    : (() => {
+        rates.seedCpu(pairNow, stat);
+        return {
+          usagePct: cpuDeltaPct({ total: 0, idle: 0 }, stat.total),
+          perCore: stat.cores.length > 0 ? stat.cores.map((c) => cpuDeltaPct({ total: 0, idle: 0 }, c)) : undefined,
+        };
+      })();
+  m.cpu.usagePct = rate.usagePct;
+  if (rate.perCore) m.cpu.perCore = rate.perCore;
 }
 
 /** The file systems of /proc/mounts with their usage (statfs); one whose

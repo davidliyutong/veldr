@@ -501,6 +501,7 @@ A plugin's routes are below `/api/p/<plugin>/` and `/api/m/{id}/p/<plugin>/` ([2
 | `POST /api/m/{id}/p/browser/forwards`, `PUT /api/m/{id}/p/browser/forwards/{port}`, `DELETE /api/m/{id}/p/browser/forwards/{port}` | Makes, changes or stops the forward of a machine's port. |
 | `GET /api/m/{id}/p/browser/listening`, `POST /api/m/{id}/p/browser/listening/{port}/stop` | The ports the user's programs listen on; ends the program on one. |
 | `GET /api/m/{id}/p/monitor/metrics`, `GET /api/m/{id}/p/monitor/processes`, `POST /api/m/{id}/p/monitor/signal` | Live figures, the process table, a signal to a process ([34](features/34-system-monitor.md)). |
+| `GET /api/m/{id}/p/monitor/volumes`, `POST /api/m/{id}/p/monitor/volumes/mount`, `POST /api/m/{id}/p/monitor/volumes/unmount`, `POST /api/m/{id}/p/monitor/volumes/eject` | On-demand removable external storage volumes (`machines` operation category, [34](features/34-system-monitor.md)). |
 | `GET /api/p/usage`, `GET /api/p/usage/cost` | AI usage, and its cost at API prices ([29](features/29-ai-usage.md)). |
 | `POST /api/p/usage/refresh`, `POST /api/m/{id}/p/usage/agy-read` | Polls the machines now; the second also reads Antigravity with `agy` once. |
 | `GET /api/m/{id}/p/usage/deepseek-key`, `PUT /api/m/{id}/p/usage/deepseek-key` | Whether the machine has a DeepSeek key; sets or removes it. |

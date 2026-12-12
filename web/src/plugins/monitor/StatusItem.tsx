@@ -7,8 +7,9 @@
 // page for them, keeps the pointer's way to it across other rows (the kit's
 // corridor) and opens only while the key is held.
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Activity } from 'lucide-react';
+import { Activity, Lock } from 'lucide-react';
 import { useSettings } from '../../settings';
+import { SIDEBAR, usePanelScope } from '../../state/panelScope';
 import { useStore } from '../../state/store';
 import { HoverCard, type HoverTriggers } from '../../ui';
 import { t } from '../../i18n';
@@ -29,8 +30,9 @@ function refreshMs(val: unknown): number {
 export function MonitorStatusItem() {
   const shown = useSettings((s) => s.values['monitor.statusBar']?.value !== false);
   const intervalMs = useSettings((s) => refreshMs(s.values['monitor.refreshSeconds']?.value));
-  const machineId = useStore((s) => s.machineId);
-  const machine = useStore((s) => (s.machineId ? s.machines[s.machineId] : undefined));
+  const scope = usePanelScope('monitor.status', SIDEBAR);
+  const machineId = scope.m;
+  const machine = useStore((s) => (machineId ? s.machines[machineId] : undefined));
   const metrics = useMonitor((s) => (machineId ? s.machines[machineId]?.metrics : undefined));
 
   const viewOnly = useStore((s) => s.viewOnly);
@@ -139,7 +141,7 @@ export function MonitorStatusItem() {
     <HoverCard
       label={label}
       title={<DashboardTitle machineId={machineId} />}
-      content={<DashboardCard machineId={machineId} where="status" />}
+      content={<DashboardCard machineId={machineId} where="status" scope={scope} />}
       placement="top end"
       className="monitor-popover"
       onOpenChange={setOpen}
@@ -148,13 +150,14 @@ export function MonitorStatusItem() {
     >
       <button
         type="button"
-        className={`monitor-status-item level-${level}`}
+        className={`monitor-status-item level-${level}${scope.following ? '' : ' locked'}`}
         data-monitor-anchor=""
+        data-monitor-locked={scope.following ? undefined : ''}
         aria-label={label}
         onPointerEnter={pointerOver}
         onPointerLeave={pointerOut}
       >
-        <Activity />
+        {scope.following ? <Activity /> : <Lock />}
         {metrics ? (
           <span className="monitor-status-nums">
             <span className="monitor-status-metric">

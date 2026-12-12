@@ -14,12 +14,10 @@
 // and runs what it does in it (inTree): two explorers show two machines.
 
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ChevronsDownUp, Download, Eye, EyeOff, FileText, FolderPlus, Info, LocateFixed, RefreshCw, Regex, Trash2 } from 'lucide-react';
-import { current, paneDirectory } from '../../actions';
-import { recentSpots } from '../../paneHistory';
+import { ChevronsDownUp, Download, Eye, EyeOff, FileText, FolderPlus, FolderSync, Info, RefreshCw, Regex, Trash2 } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
-import { PanelInstance, usePanelScope } from '../../state/panelScope';
+import { PanelInstance, recentDirectory, useWorkbenchTarget } from '../../state/panelScope';
 import * as L from '../../term/layout';
 import { openMenu } from '../../contextMenu';
 import { InlineRename } from '../../ui/InlineRename';
@@ -91,7 +89,6 @@ import {
   type TreeState,
 } from './tree';
 import {
-  attachFollowedDir,
   clip,
   CLIP_TYPE,
   copyAcross,
@@ -139,85 +136,42 @@ export function dragOutUrl(m: string, paths: string[], isDir: (p: string) => boo
   return `application/octet-stream:${name.replace(/:/g, '_')}:${location.origin}${downloadUrl(m, paths)}`;
 }
 
-/** The directory the tree follows: the focused terminal's (a VS Code
- * pane's folder), the workspace's without a focused pane; undefined while
- * another pane (a preview, an editor) has the focus, which keeps the tree
- * where it is in that workspace (another workspace or machine takes
- * recentDirectory instead). */
-export function followedDir(): string | undefined {
-  const c = current();
-  if (!c) return undefined;
-  const leaf = c.tab && c.focused ? L.leafOf(c.tab.root, c.focused) : null;
-  if (!leaf) return c.ws?.cwd || undefined;
-  if (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf)) return paneDirectory(c.m, leaf) ?? (c.ws?.cwd || undefined);
-  return undefined;
-}
-
-/** The directory of the terminal or VS Code pane of the workspace shown
- * that had the focus last (the focus history, paneHistory.ts), for a
- * panel drawn while a pane without one has the focus: a panel opened as a
- * pane, in a tab of its own, follows the pane the user was in. */
-export function recentDirectory(): string | undefined {
-  const c = current();
-  if (!c?.ws) return undefined;
-  for (const s of recentSpots()) {
-    if (s.m !== c.m) continue;
-    const leaf = c.ws.tabs.map((tab) => L.leafOf(tab.root, s.pane)).find(Boolean);
-    if (leaf && (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf))) {
-      const dir = paneDirectory(c.m, leaf);
-      if (dir) return dir;
-    }
-  }
-  return c.ws.cwd || undefined;
-}
-
-attachFollowedDir(followedDir, recentDirectory);
-
-/** The workspace shown (its id), of the machine shown. */
-const shownWorkspace = (): string | undefined => current()?.ws?.id;
-
 /** Where the tree is rooted for machine m and workspace ws, from where it
  * is (st) and the directory followed. In the workspace the root was taken
  * for, it follows the focused terminal or VS Code pane and stays where it
  * is while another pane has the focus; another workspace or machine takes
- * the directory of its terminal or VS Code pane focused last
- * (recentDirectory), else its own, so the tree never shows another
- * workspace's or machine's directory. Without following, the root stays
- * where the user put it on its machine, also after another machine and a
- * reload (lastRoot), and a machine never shown starts at its workspace's
- * directory (recentDirectory). */
+ * the directory of its terminal or VS Code pane focused last (`recent`),
+ * else its own, so the tree never shows another workspace's or machine's
+ * directory. Without following, the root stays where the user put it on its
+ * machine, also after another machine and a reload (lastRoot), and a machine
+ * never shown starts at its workspace's directory (`recent`). */
 export function rootFor(
   st: Pick<TreeState, 'm' | 'ws' | 'root' | 'follow'>,
   m: string,
   ws: string | undefined,
   followed: string | undefined,
   home: string | undefined,
+  recent?: string,
 ): string {
   const sameMachine = st.m === m;
   const samePlace = sameMachine && st.ws === ws;
   const here = st.follow ? (followed ?? (samePlace ? st.root : undefined)) : sameMachine ? st.root : lastRoot(m);
-  return here ?? recentDirectory() ?? home ?? '/';
+  return here ?? recent ?? recentDirectory(m, ws) ?? home ?? '/';
 }
 
 export function FilesPanel() {
-  // The machine shown: the pane's (the one the sidebar shows), or the one
-  // pinned in the header's scope row. Only the machine shown has the panes
-  // the tree follows.
-  const scope = usePanelScope('files');
+  // Target machine, workspace and active directory from the unified platform
+  // scope: tracks the focused/recent pane directory on the target machine
+  // even when locked to a background machine.
+  const scope = useWorkbenchTarget('files');
   const m = scope.m ?? null;
-  const shownMachine = useStore((s) => s.machineId);
-  const here = !!m && m === shownMachine;
-  const home = useStore((s) => (m ? s.machines[m]?.info?.home : undefined));
+  const home = scope.home;
   const machineStatus = useStore((s) => (m ? s.machines[m]?.status : undefined));
   const viewOnly = useStore((s) => s.viewOnly);
   const layout = useTerms((s) => (m ? s.machines[m]?.layout : undefined));
-  // Both stores: the focused pane is in the layout, the shown machine in the UI's.
-  const paneDir = useTerms(followedDir);
-  const paneDir2 = useStore(followedDir);
-  const followed = here ? (paneDir ?? paneDir2) : undefined;
-  const ws1 = useTerms(shownWorkspace);
-  const ws2 = useStore(shownWorkspace);
-  const ws = here ? (ws1 ?? ws2) : undefined;
+  const followed = scope.focusedDir;
+  const recent = scope.recentDir;
+  const ws = scope.wsId;
   // This explorer's tree, and what it does run in it.
   const instance = useContext(PanelInstance);
   const tree = useMemo(() => treeOf(instance), [instance]);
@@ -279,14 +233,12 @@ export function FilesPanel() {
   );
 
   // The root (rootFor), taken before the panel is painted: another
-  // machine's tree is never drawn, nor asked about, under this one's. A
-  // machine pinned that is not shown has no panes to follow: its root is
-  // where it was left, else its home.
+  // machine's tree is never drawn, nor asked about, under this one's.
   useLayoutEffect(() => {
     if (!m) return;
     const st = tree.store.getState();
-    T(() => showRoot(m, here ? rootFor(st, m, ws, followed, home) : ((st.m === m ? st.root : lastRoot(m)) ?? home ?? '/'), ws));
-  }, [m, here, ws, followed, s.follow, home, tree]);
+    T(() => showRoot(m, rootFor(st, m, ws, followed, home, recent), ws));
+  }, [m, ws, followed, recent, s.follow, home, tree]);
 
   // Auto-reveal and highlight the active editor file when it changes (while
   // staying within the current root, without changing the user's root).
@@ -457,7 +409,6 @@ export function FilesPanel() {
     return cur && kinds.has(cur) ? dirOf(cur, isDir(cur)) : root;
   };
   const ro: DisabledReason | undefined = viewOnly ? 'viewOnly' : undefined;
-  const notFollowable: DisabledReason | undefined = here ? undefined : { text: t('files.followElsewhere') };
   const goTo = (p: string) =>
     T(() => {
       if (!m) return;
@@ -500,10 +451,9 @@ export function FilesPanel() {
           {
             id: 'files.follow',
             label: t('files.follow'),
-            icon: LocateFixed,
+            icon: FolderSync,
             pressed: s.follow,
             priority: 10,
-            disabledReason: notFollowable,
             inMenu: true,
             onPress: () => T(() => setFollow(!s.follow)),
           },

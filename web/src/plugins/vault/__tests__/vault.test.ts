@@ -602,6 +602,21 @@ describe('vault', () => {
     act(() => vaultMessage('local', { type: 'resolved', id: 'r3', answer: 'deny' }));
     await act(async () => root.render(createElement(SetupGuide)));
     expect(host.querySelector('[data-note="local"]')?.textContent).toBe(t('vault.localNote'));
+
+    // Defaults to the currently active machine instead of always picking order[0].
+    await act(async () => {
+      useStore.setState({
+        machines: {
+          local: { id: 'local', label: 'This Mac', kind: 'local', info: { home: '/Users/me', data_dir: '/Users/me/.veldr' } },
+          gpu: { id: 'gpu', label: 'GPU Box', kind: 'ssh', info: { home: '/home/gpu', data_dir: '/home/gpu/.veldr' } },
+        } as never,
+        order: ['local', 'gpu'],
+        machineId: 'gpu',
+      });
+      root.render(createElement(SetupGuide));
+    });
+    expect(host.querySelector('[data-snippet="claude"]')?.textContent).toContain('/home/gpu/.veldr/bin/veldr-mcp');
+    expect(host.querySelector('[data-note="local"]')).toBeNull();
   });
 
   it('gives each machine its setup', () => {

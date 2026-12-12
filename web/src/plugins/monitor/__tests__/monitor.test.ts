@@ -29,7 +29,7 @@ import {
   tempLevel,
 } from '../model';
 import type { Metrics, ProcessInfo, ProcessesReply } from '../api';
-import { fetchMetrics, fetchProcesses, useMonitor } from '../state';
+import { actOnVolume, fetchMetrics, fetchProcesses, fetchVolumes, useMonitor } from '../state';
 import { MachineHoverMonitor, MonitorStatusItem } from '../StatusItem';
 import { processNames, TaskManagerPanel } from '../TaskManagerPanel';
 import { terminalFinder } from '../terminals';
@@ -1023,6 +1023,70 @@ describe('monitor UI components', () => {
       setVis(false);
     }
   });
+
+  it('omits throughput history points on summary=1 polls and supports locking MonitorStatusItem to a remote machine', async () => {
+    const cpuMetrics: Metrics = {
+      ...sampleMetrics,
+      hostname: 'cpu-box',
+      cpu: { ...sampleMetrics.cpu, usagePct: 11 },
+      gpus: [],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const m = /\/api\/m\/([^/]+)\//.exec(url)?.[1];
+        const base = m === 'cpu' ? cpuMetrics : sampleMetrics;
+        const body = url.includes('summary=1')
+          ? {
+              ...base,
+              network: { rxBytesPerSec: 0, txBytesPerSec: 0, rxBytes: 0, txBytes: 0 },
+              diskIO: { readBytesPerSec: 0, writeBytesPerSec: 0, readBytes: 0, writeBytes: 0 },
+              disks: [],
+            }
+          : base;
+        return new Response(JSON.stringify(body), { status: 200 });
+      }),
+    );
+
+    useStore.setState({
+      order: ['gpu', 'cpu'],
+      machineId: 'gpu',
+      panelScopes: {},
+      machines: {
+        gpu: { id: 'gpu', label: 'GPU Server', kind: 'ssh', status: 'ready', platform: 'linux/amd64', enabled: true, updated_at: 0 },
+        cpu: { id: 'cpu', label: 'CPU Box', kind: 'ssh', status: 'ready', platform: 'linux/amd64', enabled: true, updated_at: 0 },
+      },
+    });
+
+    await act(async () => root.render(createElement(MonitorStatusItem)));
+    // Summary poll records CPU/mem in history, but must NOT inject 0s into rx/tx/diskRead/diskWrite.
+    const sumPt = useMonitor.getState().machines.gpu?.history.at(-1);
+    expect(sumPt?.cpu).toBe(42.3);
+    expect(sumPt?.rx).toBeUndefined();
+    expect(sumPt?.diskRead).toBeUndefined();
+
+    // Open status popover -> upgrades to full metrics (populates rx/tx/diskRead/diskWrite) and exposes machine lock switch.
+    const btn = host.querySelector<HTMLButtonElement>('.monitor-status-item')!;
+    await act(async () => btn.click());
+    const fullPt = useMonitor.getState().machines.gpu?.history.at(-1);
+    expect(fullPt?.rx).toBe(sampleMetrics.network.rxBytesPerSec);
+    expect(fullPt?.diskRead).toBe(sampleMetrics.diskIO.readBytesPerSec);
+
+    // Lock status bar to GPU Server, then switch active machine to CPU Box: status bar stays on GPU Server!
+    const lockBtn = document.body.querySelector<HTMLButtonElement>('[data-monitor-status-scope] [data-scope-lock]')!;
+    await act(async () => lockBtn.click());
+    expect(host.querySelector('[data-monitor-locked]')).not.toBeNull();
+    await act(async () => useStore.getState().selectMachine('cpu'));
+    expect(host.querySelector('.monitor-status-item')!.textContent).toContain('42%');
+    expect(document.body.querySelector('[data-monitor-card="status"]')?.getAttribute('data-machine')).toBe('gpu');
+
+    // Unlock -> follows active machine (CPU Box) again.
+    await act(async () => document.body.querySelector<HTMLButtonElement>('[data-monitor-status-scope] [data-scope-lock]')!.click());
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    expect(host.querySelector('[data-monitor-locked]')).toBeNull();
+    expect(host.querySelector('.monitor-status-item')!.textContent).toContain('11%');
+    useStore.setState({ panelScopes: {} });
+  });
 });
 
 describe('monitor state abort and loading-flag races', () => {
@@ -1188,6 +1252,75 @@ describe('monitor state abort and loading-flag races', () => {
       useMenu.setState({ menu: undefined });
       vi.clearAllTimers();
       vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('actOnVolume forces a fresh post-mutation volumes scan, keeps volumeBusy until it settles, and ignores older overlapping scans', async () => {
+    const volBefore = {
+      id: '/dev/sdb1',
+      wholeDisk: '/dev/sdb',
+      label: 'USB',
+      bus: 'usb' as const,
+      mounted: false,
+      ejectable: true,
+      totalBytes: 64 * 1024 ** 3,
+    };
+    const volAfter = { ...volBefore, mounted: true, mountPoint: '/media/alice/USB' };
+
+    const volumeGets: Array<{ resolve: (r: Response) => void }> = [];
+    let resolveAct: ((r: Response) => void) | undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/volumes')) {
+          return new Promise<Response>((resolve) => volumeGets.push({ resolve }));
+        }
+        if (url.endsWith('/volumes/mount')) {
+          return new Promise<Response>((resolve) => {
+            resolveAct = resolve;
+          });
+        }
+        return Promise.resolve(new Response(JSON.stringify(sampleMetrics), { status: 200 }));
+      }),
+    );
+
+    try {
+      // 1. Pre-mutation volumes scan starts and remains in flight.
+      const staleScan = fetchVolumes('mvol');
+      expect(volumeGets).toHaveLength(1);
+
+      // 2. User triggers Mount while pre-mutation scan is still in flight.
+      const actDone = actOnVolume('mvol', '/dev/sdb1', 'mount');
+      expect(useMonitor.getState().machines.mvol?.volumeBusy?.['/dev/sdb1']).toBe('mount');
+
+      // 3. POST /volumes/mount succeeds -> actOnVolume MUST dispatch a fresh forced GET /volumes
+      //    (not reuse the stale in-flight scan) and keep volumeBusy until the forced refresh settles.
+      resolveAct!(new Response(JSON.stringify({ volume: volAfter, mountPoint: '/media/alice/USB' }), { status: 200 }));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(volumeGets).toHaveLength(2);
+      expect(useMonitor.getState().machines.mvol?.volumeBusy?.['/dev/sdb1']).toBe('mount');
+
+      // 4. Post-mutation GET /volumes (#2) resolves -> actOnVolume completes, clears volumeBusy, updates state.
+      volumeGets[1]!.resolve(new Response(JSON.stringify({ supported: true, volumes: [volAfter] }), { status: 200 }));
+      await actDone;
+      expect(useMonitor.getState().machines.mvol?.volumeBusy?.['/dev/sdb1']).toBeUndefined();
+      expect(useMonitor.getState().machines.mvol?.volumes?.volumes?.[0]).toMatchObject({
+        id: '/dev/sdb1',
+        mounted: true,
+        mountPoint: '/media/alice/USB',
+      });
+
+      // 5. Stale pre-mutation GET /volumes (#1) resolves late -> sequence guard ignores it.
+      volumeGets[0]!.resolve(new Response(JSON.stringify({ supported: true, volumes: [volBefore] }), { status: 200 }));
+      await staleScan;
+      expect(useMonitor.getState().machines.mvol?.volumes?.volumes?.[0]).toMatchObject({
+        id: '/dev/sdb1',
+        mounted: true,
+        mountPoint: '/media/alice/USB',
+      });
+    } finally {
       vi.unstubAllGlobals();
     }
   });

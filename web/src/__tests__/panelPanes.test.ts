@@ -23,7 +23,7 @@ import { openPaneMenu, paneMenu } from '../menus';
 import { PaneHeader } from '../components/PaneHeader';
 import { closeMenu, isItem, useMenu } from '../contextMenu';
 import { noteFocus, resetHistory } from '../paneHistory';
-import { recentDirectory } from '../plugins/files/FilesPanel';
+import { recentDirectory } from '../state/panelScope';
 import type { PanelDef, PluginDef } from '../plugins/api';
 import type { DropTarget } from '../paneDrag';
 import { t } from '../i18n';

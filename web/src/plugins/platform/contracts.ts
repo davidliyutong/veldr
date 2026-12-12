@@ -129,8 +129,6 @@ export type FileWriteExpect = { mtime: number; size: number } | 'new' | 'force';
 
 export interface FileExplorerApi {
   fileMenuEntries(m: string, paths: readonly string[], opts?: FileMenuOptions): MenuEntry[];
-  followedDir(): string | undefined;
-  recentDirectory(): string | undefined;
   copyText(text: string): Promise<void>;
   stat(m: string, paths: string[]): Promise<FileStatEntry[]>;
   write(m: string, path: string, text: string, expect: FileWriteExpect): Promise<FileWriteResult>;

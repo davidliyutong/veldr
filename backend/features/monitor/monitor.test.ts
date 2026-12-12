@@ -22,9 +22,21 @@ afterEach(async () => {
 
 test('routes', async () => {
   const { problems, checked } = await checkGuarded(offlineHub(), offlineHub('view'), { machine: 'x' });
-  expect([problems, checked]).toEqual([[], ['POST /api/m/:id/p/monitor/signal']]);
+  expect([problems, checked.sort()]).toEqual([
+    [],
+    [
+      'POST /api/m/:id/p/monitor/signal',
+      'POST /api/m/:id/p/monitor/volumes/eject',
+      'POST /api/m/:id/p/monitor/volumes/mount',
+      'POST /api/m/:id/p/monitor/volumes/unmount',
+    ],
+  ]);
   const gets = offlineHub().hub.http.app.routes.filter((r) => r.method === 'GET' && r.path.includes('/p/monitor/'));
-  expect([...new Set(gets.map((r) => r.path))].sort()).toEqual(['/api/m/:id/p/monitor/metrics', '/api/m/:id/p/monitor/processes']);
+  expect([...new Set(gets.map((r) => r.path))].sort()).toEqual([
+    '/api/m/:id/p/monitor/metrics',
+    '/api/m/:id/p/monitor/processes',
+    '/api/m/:id/p/monitor/volumes',
+  ]);
 });
 
 // A signal names a process above 1 (invalid_pid before the machine is
@@ -264,4 +276,99 @@ test('caches and coalesces metrics/processes, invalidates processes on signal, a
   const p4 = await tc.request('GET', '/api/m/x/p/monitor/processes');
   expect(((await p4.json()) as { total: number }).total).toBe(3);
   expect(procCalls).toBe(3);
+});
+
+test('removable volumes routes audit mutations, invalidate metrics cache, and reject monitor-only grants', async () => {
+  let metricsCalls = 0;
+  const volCalls: Array<[string, unknown]> = [];
+  const sampleVol = {
+    id: '/dev/sdb1',
+    wholeDisk: '/dev/sdb',
+    label: 'USB',
+    bus: 'usb',
+    mounted: true,
+    mountPoint: '/media/u/USB',
+    ejectable: true,
+    totalBytes: 1024,
+  };
+  const serve = async (h: Header, conn: AgentStream) => {
+    try {
+      const params = (h.params_length ? await readBody(conn.reader, h.params_length) : (h.params ?? {})) as Record<string, unknown>;
+      if (h.action === 'metrics') {
+        const n = ++metricsCalls;
+        await writeLine(conn.stream, {
+          ok: true,
+          plugin: {
+            hostname: 'box',
+            os: 'linux',
+            arch: 'amd64',
+            uptimeSec: n,
+            timestampMs: n,
+            cpu: { usagePct: 1, cores: 2, load1: 0, load5: 0, load15: 0 },
+            memory: { totalBytes: 1, usedBytes: 1, availableBytes: 0, usedPct: 100, swapTotalBytes: 0, swapUsedBytes: 0 },
+            gpus: [],
+            network: { rxBytesPerSec: 0, txBytesPerSec: 0, rxBytes: 0, txBytes: 0 },
+            diskIO: { readBytesPerSec: 0, writeBytesPerSec: 0, readBytes: 0, writeBytes: 0 },
+            disks: [],
+          },
+        } satisfies Reply);
+      } else if (h.action === 'volumesList') {
+        volCalls.push(['volumesList', params]);
+        await writeLine(conn.stream, { ok: true, plugin: { supported: true, volumes: [sampleVol] } } satisfies Reply);
+      } else if (h.action === 'volumeAct') {
+        volCalls.push(['volumeAct', params]);
+        await writeLine(conn.stream, { ok: true, plugin: { volume: sampleVol, mountPoint: '/media/u/USB' } } satisfies Reply);
+      } else if (h.action === 'signal') {
+        await writeLine(conn.stream, {
+          ok: true,
+          plugin: { ok: true, pid: params.pid as number, signal: params.signal as string },
+        } satisfies Reply);
+      }
+    } finally {
+      conn.reader.release();
+      closeStream(conn.stream);
+    }
+  };
+  const machines = testMachines([sshSpec('x')], { dial: agentDialer({ serve }) });
+  const tc = testHub({ features: [monitorFeature()], machines, settings: { ...ON } });
+  stops.push(running(tc.hub));
+  await waitFor('x ready', () => machines.get('x')!.ready);
+
+  // Prime metrics cache.
+  expect(((await (await tc.request('GET', '/api/m/x/p/monitor/metrics')).json()) as { uptimeSec: number }).uptimeSec).toBe(1);
+  expect(metricsCalls).toBe(1);
+
+  const list = await tc.request('GET', '/api/m/x/p/monitor/volumes');
+  expect([list.status, await list.json()]).toEqual([200, { supported: true, volumes: [sampleVol] }]);
+
+  const bad = await tc.request('POST', '/api/m/x/p/monitor/volumes/mount', { body: '{"id":""}' });
+  expect(bad.status).toBe(400);
+
+  const act = await tc.request('POST', '/api/m/x/p/monitor/volumes/mount', { body: '{"id":"/dev/sdb1"}' });
+  expect([act.status, await act.json()]).toEqual([200, { volume: sampleVol, mountPoint: '/media/u/USB' }]);
+  expect(tc.audit.records().at(-1)).toMatchObject({
+    event: 'monitor.volume.mount',
+    machine: 'x',
+    volume: '/dev/sdb1',
+    action: 'mount',
+    status: 200,
+  });
+  expect(volCalls).toEqual([
+    ['volumesList', {}],
+    ['volumeAct', { id: '/dev/sdb1', action: 'mount' }],
+  ]);
+
+  // Metrics cache was invalidated by the volume mutation.
+  expect(((await (await tc.request('GET', '/api/m/x/p/monitor/metrics')).json()) as { uptimeSec: number }).uptimeSec).toBe(2);
+  expect(metricsCalls).toBe(2);
+
+  // A remote caller holding only monitor:operate can read /metrics and send /signal,
+  // but is denied (403) on /volumes and /volumes/mount.
+  tc.access.deleteGrant('*', '*');
+  tc.access.setGrant({ subject: 'mon-only', tag: 'plugin:monitor', level: 'operate' });
+  const asMonOnly = (method: string, path: string, body?: string) => tc.request(method, path, { body, desktop: false, user: 'mon-only' });
+  expect((await asMonOnly('GET', '/api/m/x/p/monitor/metrics')).status).toBe(200);
+  expect((await asMonOnly('POST', '/api/m/x/p/monitor/signal', '{"pid":42,"signal":"TERM"}')).status).toBe(200);
+  expect((await asMonOnly('GET', '/api/m/x/p/monitor/volumes')).status).toBe(403);
+  expect((await asMonOnly('POST', '/api/m/x/p/monitor/volumes/mount', '{"id":"/dev/sdb1"}')).status).toBe(403);
 });

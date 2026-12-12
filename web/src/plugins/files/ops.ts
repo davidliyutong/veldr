@@ -20,10 +20,10 @@ import {
   FilePlus,
   FolderOpen,
   FolderPlus,
+  FolderSync,
   FolderTree,
   FolderUp,
   Info,
-  LocateFixed,
   Pencil,
   RefreshCw,
   Search,
@@ -32,7 +32,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { createElement } from 'react';
-import { actions, current, paneDirectory } from '../../actions';
+import { actions, current } from '../../actions';
 import { panelScopeKey } from '../../state/panelScope';
 import { confirmDialog } from '../../dialog';
 import { confirmOrStopAsking } from '../../askAgain';
@@ -66,7 +66,6 @@ import type { DropVerdict } from '../../ui/DropTarget';
 import { clearCut, objectClipboardData, pathRefs, writeClipboard, type DragOffer, type PathRefs } from '../../ui/objectTransfer';
 import { hasSqliteExtension } from '../../lib/sqliteSniff';
 import { DatabasesService, resolveService, SearchService, serviceRegistry, type FileExplorerApi, type FileMenuOptions } from '../platform';
-import { recentSpots } from '../../paneHistory';
 import { settingValue } from '../../settings';
 import {
   attachExplorerOps,
@@ -1204,7 +1203,7 @@ function viewEntries(): MenuEntry[] {
     { label: t('files.collapseAll'), icon: createElement(ChevronsDownUp), run: collapseAll },
     'sep',
     { label: t('files.showHidden'), icon: createElement(s.hidden ? Check : EyeOff), run: () => setHidden(!s.hidden) },
-    { label: t('files.follow'), icon: createElement(s.follow ? Check : LocateFixed), run: () => setFollow(!s.follow) },
+    { label: t('files.follow'), icon: createElement(s.follow ? Check : FolderSync), run: () => setFollow(!s.follow) },
   ];
 }
 
@@ -1254,43 +1253,8 @@ function panelMenuOf(m: string, isDir: (p: string) => boolean): MenuEntry[] {
   return out;
 }
 
-const defaultFollowedDir = (): string | undefined => {
-  const c = current();
-  if (!c) return undefined;
-  const leaf = c.tab && c.focused ? L.leafOf(c.tab.root, c.focused) : null;
-  if (!leaf) return c.ws?.cwd || undefined;
-  if (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf)) return paneDirectory(c.m, leaf) ?? (c.ws?.cwd || undefined);
-  return undefined;
-};
-
-const defaultRecentDirectory = (): string | undefined => {
-  const c = current();
-  if (!c?.ws) return undefined;
-  for (const s of recentSpots()) {
-    if (s.m !== c.m) continue;
-    const leaf = c.ws.tabs.map((tab) => L.leafOf(tab.root, s.pane)).find(Boolean);
-    if (leaf && (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf))) {
-      const dir = paneDirectory(c.m, leaf);
-      if (dir) return dir;
-    }
-  }
-  return c.ws.cwd || undefined;
-};
-
-let followedDirHook: () => string | undefined = defaultFollowedDir;
-let recentDirectoryHook: () => string | undefined = defaultRecentDirectory;
-
-/** Wires FilesPanel's directory accessors into FileExplorerService without an
- * import cycle (FilesPanel imports ops.ts). */
-export function attachFollowedDir(followed: () => string | undefined, recent: () => string | undefined): void {
-  followedDirHook = followed;
-  recentDirectoryHook = recent;
-}
-
 export const fileExplorerApi: FileExplorerApi = {
   fileMenuEntries,
-  followedDir: () => followedDirHook(),
-  recentDirectory: () => recentDirectoryHook(),
   copyText,
   stat: (m, paths) => filesApi.stat(m, paths),
   write: (m, path, text, expect) => filesApi.write(m, path, text, expect),

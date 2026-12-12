@@ -16,7 +16,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: () => {} } })
 import { loadPref, useStore } from '../state/store';
 import { FakeHub, settle } from './fakeTerms';
 import type { MachineState } from '../lib/machine';
-import { panelScopeKey, SIDEBAR, usePanelScope, type PanelScope } from '../state/panelScope';
+import { panelScopeKey, SIDEBAR, usePanelScope, useWorkbenchTarget, type PanelScope, type WorkbenchTargetScope } from '../state/panelScope';
 import { FOLLOW, ScopeSelector } from '../ui/ScopeSelector';
 import { t } from '../i18n';
 
@@ -112,6 +112,41 @@ describe('usePanelScope', () => {
     const s = probe('monitor', 'view:tm');
     expect(s.current).toMatchObject({ following: true, m: 'n', ws: 'nw1nw1nw', followed: { m: 'n', ws: 'nw1nw1nw' } });
   });
+
+  it('useWorkbenchTarget resolves the locked background machine’s active workspace and terminal directory instead of falling back to home', async () => {
+    hub.machine('bg', [FakeHub.term('bg1', { cwd: '/srv/train/exp1' })], {
+      version: 2,
+      workspaces: [
+        { id: 'bgw1bgw1', name: 'train', cwd: '/srv/train', tabs: [{ root: { terminal: 'bg1' }, focused: 'bg1' }], selected: 0 },
+      ],
+      selected: 0,
+    });
+    useStore
+      .getState()
+      .setMachines([
+        { ...machine('m'), info: { home: '/home/m' } } as unknown as MachineState,
+        { ...machine('bg'), info: { home: '/home/bg' } } as unknown as MachineState,
+      ]);
+    useStore.getState().selectMachine('m');
+    hub.model.subscribe('bg');
+    await settle();
+
+    const seen: { current?: WorkbenchTargetScope } = {};
+    function TargetProbe() {
+      seen.current = useWorkbenchTarget('search', { instance: SIDEBAR });
+      return null;
+    }
+    await act(async () => root.render(createElement(TargetProbe)));
+    // Lock search panel to background machine 'bg' while 'm' remains shown.
+    await act(async () => seen.current!.pin({ m: 'bg' }));
+    expect(seen.current).toMatchObject({
+      following: false,
+      m: 'bg',
+      wsId: 'bgw1bgw1',
+      focusedDir: '/srv/train/exp1',
+      cwd: '/srv/train/exp1',
+    });
+  });
 });
 
 describe('the scope selector', () => {
@@ -160,5 +195,28 @@ describe('the scope selector', () => {
     await wheel();
     await wheel();
     expect(changes).toEqual(['m', 'n']);
+  });
+
+  it('toggles between Follow Mode and Locked Mode in one click via its lock button', async () => {
+    const changes: Array<string | undefined> = [];
+    await act(async () => root.render(createElement(Selector, { changes })));
+    const group = () => host.querySelector<HTMLElement>('.ui-scope-group')!;
+    const lockBtn = () => host.querySelector<HTMLButtonElement>('[data-scope-lock]')!;
+    expect(group().dataset.scopeMode).toBe('follow');
+    expect(button().classList.contains('ui-scope-locked')).toBe(false);
+    expect(lockBtn().getAttribute('aria-pressed')).toBe('false');
+
+    // One click locks to the currently followed target ('m').
+    await act(async () => lockBtn().click());
+    expect(changes).toEqual(['m']);
+    expect(group().dataset.scopeMode).toBe('locked');
+    expect(button().classList.contains('ui-scope-locked')).toBe(true);
+    expect(lockBtn().getAttribute('aria-pressed')).toBe('true');
+
+    // Clicking the lock button again returns to Follow Mode.
+    await act(async () => lockBtn().click());
+    expect(changes).toEqual(['m', undefined]);
+    expect(group().dataset.scopeMode).toBe('follow');
+    expect(button().classList.contains('ui-scope-locked')).toBe(false);
   });
 });
