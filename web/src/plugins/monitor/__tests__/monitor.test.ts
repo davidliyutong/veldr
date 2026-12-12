@@ -29,7 +29,7 @@ import {
   tempLevel,
 } from '../model';
 import type { Metrics, ProcessInfo, ProcessesReply } from '../api';
-import { fetchMetrics, fetchProcesses, useMonitor } from '../state';
+import { actOnVolume, fetchMetrics, fetchProcesses, fetchVolumes, useMonitor } from '../state';
 import { MachineHoverMonitor, MonitorStatusItem } from '../StatusItem';
 import { processNames, TaskManagerPanel } from '../TaskManagerPanel';
 import { terminalFinder } from '../terminals';
@@ -1252,6 +1252,75 @@ describe('monitor state abort and loading-flag races', () => {
       useMenu.setState({ menu: undefined });
       vi.clearAllTimers();
       vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('actOnVolume forces a fresh post-mutation volumes scan, keeps volumeBusy until it settles, and ignores older overlapping scans', async () => {
+    const volBefore = {
+      id: '/dev/sdb1',
+      wholeDisk: '/dev/sdb',
+      label: 'USB',
+      bus: 'usb' as const,
+      mounted: false,
+      ejectable: true,
+      totalBytes: 64 * 1024 ** 3,
+    };
+    const volAfter = { ...volBefore, mounted: true, mountPoint: '/media/alice/USB' };
+
+    const volumeGets: Array<{ resolve: (r: Response) => void }> = [];
+    let resolveAct: ((r: Response) => void) | undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/volumes')) {
+          return new Promise<Response>((resolve) => volumeGets.push({ resolve }));
+        }
+        if (url.endsWith('/volumes/mount')) {
+          return new Promise<Response>((resolve) => {
+            resolveAct = resolve;
+          });
+        }
+        return Promise.resolve(new Response(JSON.stringify(sampleMetrics), { status: 200 }));
+      }),
+    );
+
+    try {
+      // 1. Pre-mutation volumes scan starts and remains in flight.
+      const staleScan = fetchVolumes('mvol');
+      expect(volumeGets).toHaveLength(1);
+
+      // 2. User triggers Mount while pre-mutation scan is still in flight.
+      const actDone = actOnVolume('mvol', '/dev/sdb1', 'mount');
+      expect(useMonitor.getState().machines.mvol?.volumeBusy?.['/dev/sdb1']).toBe('mount');
+
+      // 3. POST /volumes/mount succeeds -> actOnVolume MUST dispatch a fresh forced GET /volumes
+      //    (not reuse the stale in-flight scan) and keep volumeBusy until the forced refresh settles.
+      resolveAct!(new Response(JSON.stringify({ volume: volAfter, mountPoint: '/media/alice/USB' }), { status: 200 }));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(volumeGets).toHaveLength(2);
+      expect(useMonitor.getState().machines.mvol?.volumeBusy?.['/dev/sdb1']).toBe('mount');
+
+      // 4. Post-mutation GET /volumes (#2) resolves -> actOnVolume completes, clears volumeBusy, updates state.
+      volumeGets[1]!.resolve(new Response(JSON.stringify({ supported: true, volumes: [volAfter] }), { status: 200 }));
+      await actDone;
+      expect(useMonitor.getState().machines.mvol?.volumeBusy?.['/dev/sdb1']).toBeUndefined();
+      expect(useMonitor.getState().machines.mvol?.volumes?.volumes?.[0]).toMatchObject({
+        id: '/dev/sdb1',
+        mounted: true,
+        mountPoint: '/media/alice/USB',
+      });
+
+      // 5. Stale pre-mutation GET /volumes (#1) resolves late -> sequence guard ignores it.
+      volumeGets[0]!.resolve(new Response(JSON.stringify({ supported: true, volumes: [volBefore] }), { status: 200 }));
+      await staleScan;
+      expect(useMonitor.getState().machines.mvol?.volumes?.volumes?.[0]).toMatchObject({
+        id: '/dev/sdb1',
+        mounted: true,
+        mountPoint: '/media/alice/USB',
+      });
+    } finally {
       vi.unstubAllGlobals();
     }
   });

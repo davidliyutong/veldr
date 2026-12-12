@@ -16,6 +16,7 @@ import {
   buildLinuxVolumeCmd,
   classifyDarwinVolumeError,
   classifyLinuxVolumeError,
+  DARWIN_DISKUTIL_PATH,
   isProtectedMount,
   listRemovableVolumes,
   parseDarwinDiskList,
@@ -919,6 +920,70 @@ describe('macOS diskutil -plist parsing, actions, and error classification', () 
     const list = await listRemovableVolumes(makeCtx({ io, run }));
     expect(list.volumes!.map((v) => v.id)).toEqual(['/dev/sdb1', '/dev/sdb2']);
     expect(lsblkCalls).toBe(before + 1);
+  });
+
+  test('aborted scanDarwinVolumes propagates abort instead of returning empty volumes or not_removable', async () => {
+    // 1. Abort during `diskutil list` -> listRemovableVolumes and actOnRemovableVolume both propagate AbortError (not Fail('not_removable')).
+    const acList = new AbortController();
+    const listCtx = makeCtx({
+      platform: 'darwin',
+      hasBinary: (p) => p === DARWIN_DISKUTIL_PATH,
+      signal: acList.signal,
+      run: async (_file, args) => {
+        if (args[0] === 'list') acList.abort();
+        throw new DOMException('Aborted', 'AbortError');
+      },
+    });
+    const listErr = await listRemovableVolumes(listCtx).catch((e: unknown) => e);
+    expect(listErr).toBeInstanceOf(DOMException);
+    expect((listErr as DOMException).name).toBe('AbortError');
+
+    const acAct = new AbortController();
+    const actCtx = makeCtx({
+      platform: 'darwin',
+      hasBinary: (p) => p === DARWIN_DISKUTIL_PATH,
+      signal: acAct.signal,
+      run: async (_file, args) => {
+        if (args[0] === 'list') acAct.abort();
+        throw new DOMException('Aborted', 'AbortError');
+      },
+    });
+    const actErr = await actOnRemovableVolume(actCtx, 'disk4s2', 'unmount').catch((e: unknown) => e);
+    expect(actErr).not.toBeInstanceOf(Fail);
+    expect((actErr as DOMException).name).toBe('AbortError');
+
+    // 2. Abort mid-scan during `diskutil info` -> rejects with AbortError instead of partial/empty list.
+    const acInfo = new AbortController();
+    const infoCtx = makeCtx({
+      platform: 'darwin',
+      hasBinary: (p) => p === DARWIN_DISKUTIL_PATH,
+      signal: acInfo.signal,
+      run: async (_file, args) => {
+        if (args[0] === 'list') return { exitCode: 0, stdout: DARWIN_LIST_EXTERNAL, stderr: '' };
+        acInfo.abort();
+        throw new DOMException('Aborted', 'AbortError');
+      },
+    });
+    const infoErr = await listRemovableVolumes(infoCtx).catch((e: unknown) => e);
+    expect(infoErr).toBeInstanceOf(DOMException);
+    expect((infoErr as DOMException).name).toBe('AbortError');
+  });
+
+  test('Linux eject tolerates udisksctl NotMounted without space on sibling unmount', async () => {
+    const calls: string[][] = [];
+    const ctx = makeCtx({
+      run: async (_file, args) => {
+        calls.push(args);
+        if (args[0] === '--help') return { exitCode: 0, stdout: LSBLK_HELP_237, stderr: '' };
+        if (args[0] === '--json') return { exitCode: 0, stdout: LSBLK_JSON_237, stderr: '' };
+        if (args[0] === 'unmount') {
+          return { exitCode: 1, stdout: '', stderr: 'Error unmounting /dev/sdb1: GDBus.Error:org.freedesktop.UDisks2.Error.NotMounted' };
+        }
+        return { exitCode: 0, stdout: '', stderr: '' };
+      },
+    });
+    await actOnRemovableVolume(ctx, '/dev/sdb1', 'eject');
+    expect(calls.some((a) => a[0] === 'power-off' && a.includes('/dev/sdb'))).toBe(true);
   });
 
   test('classifies macOS dissentingPid unmount failures as volume_busy', () => {

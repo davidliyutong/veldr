@@ -1150,6 +1150,7 @@ export function buildDarwinVolume(
 }
 
 async function scanDarwinVolumes(ctx: VolumeContext): Promise<ScanOutcome> {
+  ctx.signal.throwIfAborted();
   const run = ctx.run ?? execVolumeCmd;
   const hasBinary = ctx.hasBinary ?? defaultHasBinary;
   const diskutil = ctx.diskutilPath ?? DARWIN_DISKUTIL_PATH;
@@ -1162,17 +1163,20 @@ async function scanDarwinVolumes(ctx: VolumeContext): Promise<ScanOutcome> {
     timeoutMs: ctx.cmdTimeoutMs,
     signal: ctx.signal,
   }).catch(() => null);
+  ctx.signal.throwIfAborted();
   if (!listRes || listRes.exitCode !== 0) {
     return { supported: true, volumes: [], protectedWholeDisks: new Set() };
   }
 
   const disks = parseDarwinDiskList(listRes.stdout);
   const infoOf = async (id: string): Promise<Record<string, unknown> | null> => {
+    ctx.signal.throwIfAborted();
     const r = await run(diskutil, ['info', '-plist', id], {
       env: ctx.env,
       timeoutMs: ctx.cmdTimeoutMs,
       signal: ctx.signal,
     }).catch(() => null);
+    ctx.signal.throwIfAborted();
     if (!r || r.exitCode !== 0) return null;
     const doc = parsePlist(r.stdout);
     return doc && typeof doc === 'object' && !Array.isArray(doc) ? (doc as Record<string, unknown>) : null;
@@ -1201,6 +1205,7 @@ async function scanDarwinVolumes(ctx: VolumeContext): Promise<ScanOutcome> {
           timeoutMs: ctx.cmdTimeoutMs,
           signal: ctx.signal,
         }).catch(() => null);
+        ctx.signal.throwIfAborted();
         if (containerList && containerList.exitCode === 0) {
           const apfsDisks = parseDarwinDiskList(containerList.stdout);
           for (const ad of apfsDisks) {
@@ -1325,6 +1330,14 @@ export async function actOnRemovableVolume(ctx: VolumeContext, id: string, actio
     if (!udisksctl) {
       throw new Fail('udisks_missing', 501, 'udisksctl is not installed on this machine');
     }
+    const isAlreadyMounted = (stderr: string, stdout: string) => {
+      const lower = `${stderr}\n${stdout}`.toLowerCase();
+      return lower.includes('alreadymounted') || lower.includes('already mounted');
+    };
+    const isNotMounted = (stderr: string, stdout: string) => {
+      const lower = `${stderr}\n${stdout}`.toLowerCase();
+      return lower.includes('notmounted') || lower.includes('not mounted');
+    };
     if (action === 'eject') {
       // Unmount every mounted partition on the same removable whole disk first.
       const siblings = snap.volumes.filter((v) => (v.wholeDisk ?? v.id) === whole && v.mounted);
@@ -1334,7 +1347,7 @@ export async function actOnRemovableVolume(ctx: VolumeContext, id: string, actio
         }
         const uRes = await run(udisksctl, buildLinuxVolumeCmd('unmount', s.id), { env: ctx.env, timeoutMs, signal: ctx.signal });
         if (uRes.timedOut) throw new Fail('volume_failed', 504, 'volume operation timed out');
-        if (uRes.exitCode !== 0 && !uRes.stderr.toLowerCase().includes('not mounted')) {
+        if (uRes.exitCode !== 0 && !isNotMounted(uRes.stderr, uRes.stdout)) {
           throw classifyLinuxVolumeError(uRes.stderr, uRes.stdout);
         }
       }
@@ -1349,8 +1362,8 @@ export async function actOnRemovableVolume(ctx: VolumeContext, id: string, actio
     const res = await run(udisksctl, buildLinuxVolumeCmd(action, vol.id), { env: ctx.env, timeoutMs, signal: ctx.signal });
     if (res.timedOut) throw new Fail('volume_failed', 504, 'volume operation timed out');
     if (res.exitCode !== 0) {
-      const lower = `${res.stderr}\n${res.stdout}`.toLowerCase();
-      const idempotent = (action === 'mount' && lower.includes('alreadymounted')) || (action === 'unmount' && lower.includes('notmounted'));
+      const idempotent =
+        (action === 'mount' && isAlreadyMounted(res.stderr, res.stdout)) || (action === 'unmount' && isNotMounted(res.stderr, res.stdout));
       if (!idempotent) throw classifyLinuxVolumeError(res.stderr, res.stdout);
     }
     const parsedMount = action === 'mount' ? parseUdisksMountedAt(res.stdout) : undefined;

@@ -86,6 +86,13 @@ const inflightProcesses = new Map<string, InFlight>();
 const inflightVolumes = new Map<string, InFlight>();
 const latestMetricsSeq = new Map<string, number>();
 let nextMetricsSeq = 0;
+const latestVolumesSeq = new Map<string, number>();
+let nextVolumesSeq = 0;
+
+export interface FetchVolumesOptions {
+  /** Bypass an already in-flight scan (used by post-mutation refreshes). */
+  force?: boolean;
+}
 
 function attachSignal(map: Map<string, InFlight>, key: string, flight: InFlight, signal?: AbortSignal): Promise<void> {
   if (!signal) {
@@ -340,14 +347,17 @@ export function subscribeProcesses(m: string, intervalMs: number): () => void {
 }
 
 /** Fetches removable storage volumes for machine m on demand (never polled
- * alongside 2 s metrics; deduplicated in flight). */
-export function fetchVolumes(m: string, signal?: AbortSignal): Promise<void> {
+ * alongside 2 s metrics; deduplicated in flight unless `opts.force` is set, and
+ * sequence-guarded so an older pre-mutation scan can never overwrite a newer
+ * post-mutation snapshot). */
+export function fetchVolumes(m: string, signal?: AbortSignal, opts?: FetchVolumesOptions): Promise<void> {
   if (signal?.aborted) return Promise.resolve();
   const existing = inflightVolumes.get(m);
-  if (existing) return attachSignal(inflightVolumes, m, existing, signal);
+  if (existing && !opts?.force) return attachSignal(inflightVolumes, m, existing, signal);
   const ac = new AbortController();
+  const seq = ++nextVolumesSeq;
   patchMachine(m, (cur) => ({ ...cur, volumesLoading: true }));
-  const flight: InFlight = { promise: undefined as unknown as Promise<void>, ac, waiters: 0 };
+  const flight: InFlight = { promise: undefined as unknown as Promise<void>, ac, waiters: 0, seq };
   const clearIfIdle = () => {
     const active = inflightVolumes.get(m);
     if (!active || active === flight) patchMachine(m, (cur) => ({ ...cur, volumesLoading: false }));
@@ -359,14 +369,27 @@ export function fetchVolumes(m: string, signal?: AbortSignal): Promise<void> {
         clearIfIdle();
         return;
       }
-      patchMachine(m, (cur) => ({ ...cur, volumes, volumesLoading: false, volumesError: undefined }));
+      const prevSeq = latestVolumesSeq.get(m) ?? 0;
+      if (seq < prevSeq) {
+        clearIfIdle();
+        return;
+      }
+      latestVolumesSeq.set(m, seq);
+      const stillLoading = Boolean(inflightVolumes.get(m) && inflightVolumes.get(m) !== flight);
+      patchMachine(m, (cur) => ({ ...cur, volumes, volumesLoading: stillLoading, volumesError: undefined }));
     })
     .catch((err) => {
       if (ac.signal.aborted) {
         clearIfIdle();
         return;
       }
-      patchMachine(m, (cur) => ({ ...cur, volumesLoading: false, volumesError: errorText(err) }));
+      const prevSeq = latestVolumesSeq.get(m) ?? 0;
+      if (seq < prevSeq) {
+        clearIfIdle();
+        return;
+      }
+      const stillLoading = Boolean(inflightVolumes.get(m) && inflightVolumes.get(m) !== flight);
+      patchMachine(m, (cur) => ({ ...cur, volumesLoading: stillLoading, volumesError: errorText(err) }));
     })
     .finally(() => {
       if (inflightVolumes.get(m) === flight) inflightVolumes.delete(m);
@@ -376,13 +399,14 @@ export function fetchVolumes(m: string, signal?: AbortSignal): Promise<void> {
 }
 
 /** Runs mount / unmount / safe-eject on a removable volume, tracks per-volume
- * busy state, and refreshes the volumes list and metrics cache on completion. */
+ * busy state until the forced post-mutation volume refresh settles, and
+ * refreshes metrics as well. */
 export async function actOnVolume(m: string, id: string, action: VolumeAction): Promise<VolumeActReply> {
   patchMachine(m, (cur) => ({ ...cur, volumeBusy: { ...cur.volumeBusy, [id]: action } }));
   try {
     const reply = await monitorApi.volumeAct(m, id, action);
-    void fetchVolumes(m);
     void fetchMetrics(m);
+    await fetchVolumes(m, undefined, { force: true }).catch(() => {});
     return reply;
   } finally {
     patchMachine(m, (cur) => {
