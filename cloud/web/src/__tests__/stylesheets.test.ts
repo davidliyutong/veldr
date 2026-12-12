@@ -81,9 +81,9 @@ describe('the stylesheets the portal loads', () => {
     expect(bare).toEqual([]);
   });
 
-  it('size the page by the pointer: the desktop app’s root under a mouse, the touch root and sizes under a finger', () => {
+  it('size the page by the pointer: the portal’s root under a mouse, the touch root and sizes under a finger', () => {
     const base = uncommented(stylesheet('../styles/base.css'));
-    expect(base).toMatch(/:root \{[^}]*font-size: var\(--ds-font-root\);/);
+    expect(base).toMatch(/:root \{[^}]*font-size: var\(--ds-font-portal-root\);/);
     const coarse = /@media \(pointer: coarse\) \{\s*:root \{([^}]*)\}/.exec(base)?.[1] ?? '';
     expect(coarse).toContain('font-size: var(--ds-touch-root);');
     expect(coarse).toContain('--h-row: var(--ds-touch-row);');

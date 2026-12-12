@@ -92,7 +92,10 @@ export interface Tokens {
    * lengths of its rows, bars, controls and keys in CSS pixels at that
    * root, written in rem. */
   touch: { root: number; size: Record<string, number> };
-  font: { root: number; size: Record<string, number> };
+  /** The desktop's root font size, which the sizes and font sizes are in
+   * rem of; the Cloud Portal's root under a mouse (portalRoot); and the
+   * font sizes in CSS pixels at the root, written in rem. */
+  font: { root: number; portalRoot: number; size: Record<string, number> };
   /** The stacking order of what floats over the content (z-index), from
    * the lowest: a layer always covers the ones below it, whichever opened
    * last, so each is one distinct number. */
@@ -201,7 +204,7 @@ export function parse(text: string): Tokens {
     'density',
     'contrast',
   ]);
-  const font = object(raw.font ?? {}, 'font', ['root', 'size']);
+  const font = object(raw.font ?? {}, 'font', ['root', 'portalRoot', 'size']);
   const touch = object(raw.touch ?? {}, 'touch', ['root', 'size']);
   const term = object(raw.terminal ?? {}, 'terminal', ['light', 'dark']);
   if (!Array.isArray(raw.themes ?? [])) throw new Error('themes is not a list');
@@ -224,7 +227,11 @@ export function parse(text: string): Tokens {
     metric: group(raw.metric, 'metric', number),
     size: group(raw.size, 'size', number),
     touch: { root: touch.root === undefined ? 0 : number(touch.root, 'touch.root'), size: group(touch.size, 'touch.size', number) },
-    font: { root: font.root === undefined ? 0 : number(font.root, 'font.root'), size: group(font.size, 'font.size', number) },
+    font: {
+      root: font.root === undefined ? 0 : number(font.root, 'font.root'),
+      portalRoot: font.portalRoot === undefined ? 0 : number(font.portalRoot, 'font.portalRoot'),
+      size: group(font.size, 'font.size', number),
+    },
     layer: group(raw.layer, 'layer', number),
     motion: group(raw.motion, 'motion', number),
     density: group(raw.density, 'density', (v, what) => group(v, what, number)),
@@ -286,6 +293,7 @@ export function parse(text: string): Tokens {
   for (const [c, level] of Object.entries(t.contrast))
     for (const n of keys(level.color)) if (!Object.hasOwn(t.color, n)) throw new Error(`contrast.${c}.color.${n}: no such color`);
   if (t.font.root <= 0) throw new Error('font.root must be positive');
+  if (t.font.portalRoot <= 0) throw new Error('font.portalRoot must be positive');
   if (t.touch.root <= 0) throw new Error('touch.root must be positive');
   if (t.themes.length === 0) throw new Error('themes has no themes');
   const seen = new Set<string>();
@@ -386,10 +394,10 @@ export function renderCSS(t: Tokens): string {
       for (const n of keys(t.metric)) b += `  --ds-metric-${kebab(n)}: ${num(t.metric[n]!)}px;\n`;
       for (const n of keys(t.size)) b += `  --ds-size-${kebab(n)}: ${rem(t.size[n]!, t.font.root)};\n`;
       for (const n of keys(t.font.size)) b += `  --ds-font-size-${kebab(n)}: ${rem(t.font.size[n]!, t.font.root)};\n`;
-      // The root font size these rems are of, for a page that chooses its
-      // root by the pointer (the Cloud Portal: this one for a mouse, the
-      // touch root for a finger).
-      b += `  --ds-font-root: ${num(t.font.root)}px;\n`;
+      // The Cloud Portal's root font size under a mouse (the touch root
+      // under a finger): a page read in a browser, larger than the
+      // desktop's root, which the rems above are of.
+      b += `  --ds-font-portal-root: ${num(t.font.portalRoot)}px;\n`;
       // The touch sizes are in rem of the touch root, the root font size
       // of the pages that set it (the Mobile PWA, the Cloud Portal on a
       // touch screen).

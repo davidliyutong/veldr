@@ -5,15 +5,17 @@
    greys, accent, type, radii and status colors as the desktop app.
 
    Sizes follow the pointer, the layout the width (lib/layout.tsx): under a
-   mouse the root is the desktop app's (13 px), so the kit's rem sizes are
-   its own; under a finger the root is the touch root (16 px, which iOS does
-   not zoom fields of) and rows, bars and controls take the touch sizes, in
-   either layout (an iPad held sideways is wide and touched). */
+   mouse the root is the portal's (15 px), larger than the desktop app's
+   13 px, since a page read in a browser has no UI font size setting, and
+   the kit's rem sizes grow with it; under a finger the root is the touch
+   root (16 px, which iOS does not zoom fields of) and rows, bars and
+   controls take the touch sizes, in either layout (an iPad held sideways is
+   wide and touched). */
 :root {
   color-scheme: dark;
   font-family:
     -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
-  font-size: var(--ds-font-root);
+  font-size: var(--ds-font-portal-root);
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
   --safe-top: env(safe-area-inset-top, 0px);

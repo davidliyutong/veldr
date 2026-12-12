@@ -36,7 +36,7 @@ const sample = `{
   "metric": { "rowHeight": 26, "radius": 6 },
   "size": { "toolbar": 28 },
   "touch": { "root": 16, "size": { "row": 44, "keyCap": 40 } },
-  "font": { "root": 13, "size": { "base": 13, "small": 11 } },
+  "font": { "root": 13, "portalRoot": 15, "size": { "base": 13, "small": 11 } },
   "layer": { "contentFloat": 40, "tooltip": 100 },
   "motion": { "enter": 140, "exit": 100 },
   "density": { "roomy": { "toolbar": 39 } },
@@ -76,9 +76,9 @@ test('generate', () => {
     '  --ds-font-size-base: 1rem;\n',
     '  --ds-font-size-small: 0.8462rem;\n',
     '  --ds-size-toolbar: 2.1538rem;\n',
-    // The root those rems are of, for a page that picks its root by the
-    // pointer (the Cloud Portal).
-    '  --ds-font-root: 13px;\n',
+    // The Cloud Portal's root under a mouse, larger than the desktop's root
+    // the rems are of.
+    '  --ds-font-portal-root: 15px;\n',
     // Touch sizes are in rem of the touch root, which the pages that use
     // them set as their root font size.
     '  --ds-touch-root: 16px;\n',
@@ -142,6 +142,8 @@ test('refuses', () => {
     'theme twice': ['"id": "second"', '"id": "first"'],
     'theme no accent': ['"id": "second", "accent"', '"id": "second", "other"'],
     'no font root': ['"root": 13, ', ''],
+    'no portal root': ['"portalRoot": 15, ', ''],
+    'zero portal root': ['"portalRoot": 15', '"portalRoot": 0'],
     'no materials': ['"materials": [', '"materials": [], "x": ['],
     'material twice': ['"id": "frost"', '"id": "solid"'],
     'opaque material with a backdrop': ['{ "id": "solid" }', '{ "id": "solid", "windows": "mica" }'],
