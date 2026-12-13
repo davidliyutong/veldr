@@ -8,7 +8,7 @@
 //   - pruneArtifactCache 24h .part retention without following symlinks
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { tempDir } from '#shared/testdata/tempdir.ts';
@@ -295,6 +295,19 @@ describe('shared/artifacts/downloader', () => {
     expect(refusal('pkg/fifo', 'FIFO')).toContain('type FIFO');
     expect(refusal('pkg/bin/app', 'File')).toBe('');
     expect(refusal('pkg/bin/link', 'SymbolicLink', './app')).toBe('');
+    // Windows backslash separators and drive prefixes are rejected in both entry names and linkpaths.
+    expect(refusal('pkg\\..\\evil', 'File')).toContain('\\');
+    expect(refusal('pkg/a\\b', 'File')).toContain('\\');
+    expect(refusal('C:/Windows/win.ini', 'File')).toContain('absolute');
+    expect(refusal('c:evil.txt', 'File')).toContain('absolute');
+    expect(refusal('pkg/C:/evil.txt', 'File')).toContain('absolute');
+    expect(refusal('pkg/D:evil.txt', 'File')).toContain('absolute');
+    expect(refusal('pkg/link', 'SymbolicLink', '..\\outside')).toContain('\\');
+    expect(refusal('pkg/link', 'SymbolicLink', 'C:/Windows/win.ini')).toContain('absolute');
+    expect(refusal('pkg/link', 'SymbolicLink', 'c:foo')).toContain('absolute');
+    expect(refusal('pkg/hard', 'Link', 'pkg\\a')).toContain('leaving');
+    expect(refusal('pkg/hard', 'Link', 'C:/a')).toContain('leaving');
+    expect(refusal('pkg/hard', 'Link', 'pkg/D:a')).toContain('leaving');
 
     const dir = tempDir('dl-prune-');
     const outside = join(tempDir('dl-outside-'), 'secret.txt');
@@ -330,5 +343,114 @@ describe('shared/artifacts/downloader', () => {
     // Symlink target outside cache is untouched.
     expect(readFileSync(outside, 'utf8')).toBe('keep me');
     expect(mkdirSync).toBeDefined();
+  });
+
+  test('savePartMeta unlinks temporary sidecar file on rename error', async () => {
+    const dir = tempDir('dl-meta-tmp-');
+    const dest = join(dir, 'pkg.bin');
+    const metaPath = `${dest}.part.json`;
+    // Blocking rename(tmp, metaPath) with a non-empty directory triggers savePartMeta failure deterministically.
+    mkdirSync(metaPath);
+    writeFileSync(join(metaPath, 'blocker'), 'x');
+    currentBody = Buffer.from('small-payload');
+    currentEtag = '"meta-err-1"';
+
+    await expect(
+      downloadArtifactResumable({
+        url: `${baseUrl}/pkg.bin`,
+        dest,
+        maxBytes: 1 << 20,
+      }),
+    ).rejects.toThrow();
+
+    expect(readdirSync(dir).filter((name) => name.includes('.tmp.'))).toEqual([]);
+  });
+
+  test('honors removePartOnAbort when signal aborts during verification or finalization', async () => {
+    const dir = tempDir('dl-abort-verify-');
+    currentBody = Buffer.alloc(1 << 20, 0x41);
+    currentEtag = '"abort-verify-1"';
+    const expected = sha256(currentBody);
+
+    // 1. Resumed 416 already-complete path: aborting inside onVerifying / hashFileAsync removes .part & .part.json.
+    const dest416 = join(dir, 'full416.bin');
+    writeFileSync(`${dest416}.part`, currentBody, { mode: 0o600 });
+    writeFileSync(`${dest416}.part.json`, JSON.stringify({ url: `${baseUrl}/full416.bin`, etag: currentEtag, updatedAt: Date.now() }), {
+      mode: 0o600,
+    });
+    const ac416 = new AbortController();
+    await expect(
+      downloadArtifactResumable({
+        url: `${baseUrl}/full416.bin`,
+        dest: dest416,
+        maxBytes: 2 << 20,
+        expectedSha256: expected,
+        signal: ac416.signal,
+        removePartOnAbort: true,
+        onVerifying: () => ac416.abort(new Error('user cancelled during 416 verify')),
+      }),
+    ).rejects.toThrow('user cancelled during 416 verify');
+    expect(existsSync(dest416)).toBe(false);
+    expect(existsSync(`${dest416}.part`)).toBe(false);
+    expect(existsSync(`${dest416}.part.json`)).toBe(false);
+
+    // 2. Resumed 206 path: aborting mid-hashFileAsync removes .part & .part.json.
+    const dest206 = join(dir, 'resumed206.bin');
+    writeFileSync(`${dest206}.part`, currentBody.subarray(0, 512 << 10), { mode: 0o600 });
+    writeFileSync(`${dest206}.part.json`, JSON.stringify({ url: `${baseUrl}/resumed206.bin`, etag: currentEtag, updatedAt: Date.now() }), {
+      mode: 0o600,
+    });
+    const ac206 = new AbortController();
+    await expect(
+      downloadArtifactResumable({
+        url: `${baseUrl}/resumed206.bin`,
+        dest: dest206,
+        maxBytes: 2 << 20,
+        expectedSha256: expected,
+        signal: ac206.signal,
+        removePartOnAbort: true,
+        onVerifying: () => {
+          queueMicrotask(() => ac206.abort(new Error('user cancelled during 206 hash')));
+        },
+      }),
+    ).rejects.toThrow('user cancelled during 206 hash');
+    expect(existsSync(dest206)).toBe(false);
+    expect(existsSync(`${dest206}.part`)).toBe(false);
+    expect(existsSync(`${dest206}.part.json`)).toBe(false);
+
+    // 3. Fresh 200 path: aborting during finalization removes .part when removePartOnAbort=true and preserves it when false.
+    const dest200Remove = join(dir, 'fresh-remove.bin');
+    const acRemove = new AbortController();
+    await expect(
+      downloadArtifactResumable({
+        url: `${baseUrl}/fresh-remove.bin`,
+        dest: dest200Remove,
+        maxBytes: 2 << 20,
+        expectedSha256: expected,
+        signal: acRemove.signal,
+        removePartOnAbort: true,
+        onVerifying: () => acRemove.abort(new Error('abort fresh remove')),
+      }),
+    ).rejects.toThrow('abort fresh remove');
+    expect(existsSync(dest200Remove)).toBe(false);
+    expect(existsSync(`${dest200Remove}.part`)).toBe(false);
+    expect(existsSync(`${dest200Remove}.part.json`)).toBe(false);
+
+    const dest200Keep = join(dir, 'fresh-keep.bin');
+    const acKeep = new AbortController();
+    await expect(
+      downloadArtifactResumable({
+        url: `${baseUrl}/fresh-keep.bin`,
+        dest: dest200Keep,
+        maxBytes: 2 << 20,
+        expectedSha256: expected,
+        signal: acKeep.signal,
+        removePartOnAbort: false,
+        onVerifying: () => acKeep.abort(new Error('abort fresh keep')),
+      }),
+    ).rejects.toThrow('abort fresh keep');
+    expect(existsSync(dest200Keep)).toBe(false);
+    expect(existsSync(`${dest200Keep}.part`)).toBe(true);
+    expect(existsSync(`${dest200Keep}.part.json`)).toBe(true);
   });
 });

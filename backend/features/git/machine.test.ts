@@ -16,7 +16,9 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { Op } from '#shared/proto/agentproto/index.ts';
+import { Fail } from '#shared/lib/fail.ts';
 import { extended } from '#shared/testdata/extended.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { AgentError, closeStream } from '#kernel/machines/transport/session.ts';
 import { MAX_NESTED_DEPTH, MAX_NESTED_REPOS, MAX_WATCHED } from './machine/read.ts';
 import { MAX_SCAN_DIRS, MAX_SUMMARIES, folderEntries } from './machine/repos.ts';
@@ -155,6 +157,78 @@ describe('the checks (unit)', () => {
     ];
     for (const p of bad) {
       await expect(writeIndex(repo, p, 5000)).rejects.toThrow();
+    }
+    const bigErr = await writeIndex(repo, { path: 'a.txt', text: 'x'.repeat((8 << 20) + 1) }, 5000).catch((e) => e);
+    expect(bigErr).toBeInstanceOf(Fail);
+    expect([(bigErr as Fail).code, (bigErr as Fail).status]).toEqual(['too_large', 413]);
+  });
+
+  test('writeIndex classifies OS storage/permission errors while preserving explicit Fails', async () => {
+    const dir = tempDir('git-writeindex-syserr-');
+    const gitDir = join(dir, '.git');
+    mkdirSync(gitDir, { recursive: true });
+    writeFileSync(join(gitDir, 'index'), 'fake-index');
+
+    const stubRepo = (indexPath = join(gitDir, 'index')) =>
+      new Repo(
+        {
+          run: (_d, _r, rn) => {
+            const [cmd] = rn.args;
+            const ok = (out = '') => Promise.resolve({ out: Buffer.from(out), err: Buffer.alloc(0), code: 0, cut: false });
+            if (cmd === 'hash-object') return ok('1'.repeat(40) + '\n');
+            if (cmd === 'rev-parse') return ok(indexPath + '\n');
+            if (cmd === 'ls-files') return ok('');
+            if (cmd === 'ls-tree') return ok('');
+            if (cmd === 'update-index') return ok('');
+            return Promise.reject(new Fail('git_failed', 400, `unexpected ${cmd}`));
+          },
+          expand: (p) => p,
+        },
+        dir,
+        false,
+      );
+
+    // Raw OS storage/permission errors inside the lock/commit section map via failFromSystemError and clean up index.lock.
+    for (const [errno, wantCode, wantStatus] of [
+      ['ENOSPC', 'no_space', 507],
+      ['EROFS', 'read_only_fs', 403],
+      ['EACCES', 'denied', 403],
+    ] as const) {
+      const err = await writeIndex(stubRepo(), { path: 'a.txt', text: 'hello' }, 5000, {
+        beforeIndexCommit: () => {
+          throw Object.assign(new Error(`${errno}: write failed`), { code: errno });
+        },
+      }).catch((e) => e);
+      expect(err).toBeInstanceOf(Fail);
+      expect([errno, (err as Fail).code, (err as Fail).status]).toEqual([errno, wantCode, wantStatus]);
+      expect(existsSync(join(gitDir, 'index.lock'))).toBe(false);
+    }
+
+    // Explicit Fail (e.g. index_busy on EEXIST) is preserved without reclassification.
+    writeFileSync(join(gitDir, 'index.lock'), 'held');
+    try {
+      const busyErr = await writeIndex(stubRepo(), { path: 'a.txt', text: 'hello' }, 5000).catch((e) => e);
+      expect(busyErr).toBeInstanceOf(Fail);
+      expect([(busyErr as Fail).code, (busyErr as Fail).status]).toEqual(['index_busy', 409]);
+    } finally {
+      rmSync(join(gitDir, 'index.lock'), { force: true });
+    }
+
+    // Missing index parent directory classifies ENOENT as not_found (404).
+    const missErr = await writeIndex(stubRepo(join(dir, 'no-such-git', 'index')), { path: 'a.txt', text: 'hello' }, 5000).catch((e) => e);
+    expect(missErr).toBeInstanceOf(Fail);
+    expect([(missErr as Fail).code, (missErr as Fail).status]).toEqual(['not_found', 404]);
+
+    // Real EACCES from openNoLinks on a read-only .git directory classifies as denied (403).
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      chmodSync(gitDir, 0o555);
+      try {
+        const permErr = await writeIndex(stubRepo(), { path: 'a.txt', text: 'hello' }, 5000).catch((e) => e);
+        expect(permErr).toBeInstanceOf(Fail);
+        expect([(permErr as Fail).code, (permErr as Fail).status]).toEqual(['denied', 403]);
+      } finally {
+        chmodSync(gitDir, 0o755);
+      }
     }
   });
 

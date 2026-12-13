@@ -108,10 +108,15 @@ export function OutputPanel() {
 
   useEffect(() => {
     initDesktopDiagnostics();
+  }, []);
+
+  useEffect(() => {
+    // Re-fetch when caller capabilities hydrate or change live via /ws {t: 'access'}.
+    void caps;
     const ac = new AbortController();
     void refreshHubDiagnostics(ac.signal);
     return () => ac.abort();
-  }, []);
+  }, [caps]);
 
   useEffect(() => {
     if (!remoteMachineId) return;

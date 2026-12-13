@@ -17,8 +17,9 @@ import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { SLUG } from '#shared/lib/brand.ts';
-import { AgentError } from '#kernel/machines/transport/session.ts';
-import { localSpec, sshSpec, TEST_INFO, testHub, testMachines, waitFor } from '#kernel/testing.ts';
+import { Op, writeLine } from '#shared/proto/agentproto/index.ts';
+import { AgentError, closeStream } from '#kernel/machines/transport/session.ts';
+import { agentDialer, localSpec, running, sshSpec, TEST_INFO, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import { ERROR_CODE_HEADER, offline } from '#kernel/fail.ts';
 import { fileTransfersFeature, statStatus } from './hub.ts';
 import { serveFile, TransferFail } from './serve.ts';
@@ -314,6 +315,32 @@ describe('upload', () => {
 
     res = await upload({ name: 'a', dir: 'proj' }, 'x');
     expect([res.status, await res.json()]).toEqual([400, { error: 'bad_request', message: 'dir must be absolute' }]);
+  });
+
+  test('refuses mode=overwrite via query or header without modifying existing files', async () => {
+    const into = at('no-overwrite');
+    const diskInto = diskAt('no-overwrite');
+    mkdirSync(diskInto, { recursive: true });
+    writeFileSync(join(diskInto, 'keep.txt'), 'original');
+
+    const byQuery = await upload({ name: 'keep.txt', dir: into, mode: 'overwrite' }, 'clobbered');
+    expect([byQuery.status, ((await byQuery.json()) as { error: string }).error]).toEqual([400, 'bad_request']);
+    expect(readFileSync(join(diskInto, 'keep.txt'), 'utf8')).toBe('original');
+
+    const byHeader = await fetch(`${fc.url}/api/m/local/upload?${query({ name: 'keep.txt', dir: into })}`, {
+      method: 'POST',
+      headers: { 'X-Upload-Mode': 'overwrite' },
+      body: 'clobbered',
+    });
+    expect([byHeader.status, ((await byHeader.json()) as { error: string }).error]).toEqual([400, 'bad_request']);
+    expect(readFileSync(join(diskInto, 'keep.txt'), 'utf8')).toBe('original');
+
+    // Non-overwrite modes (e.g. rename) remain allowed and pick a unique name.
+    const renamed = await upload({ name: 'keep.txt', dir: into, mode: 'rename' }, 'second');
+    expect(renamed.status).toBe(200);
+    expect(((await renamed.json()) as { path: string }).path).toBe(at('no-overwrite/keep-1.txt'));
+    expect(readFileSync(join(diskInto, 'keep.txt'), 'utf8')).toBe('original');
+    expect(readFileSync(join(diskInto, 'keep-1.txt'), 'utf8')).toBe('second');
   });
 
   test('a cancelled upload leaves no file', async () => {
@@ -771,5 +798,81 @@ describe('downloads panel', () => {
     expect(del.status).toBe(200);
     expect((await fetch(`${fc.url}/api/m/local/uploads/${abortId}`)).status).toBe(404);
     expect(existsSync(join(into, 'aborted.bin'))).toBe(false);
+  });
+
+  test('GET /uploads/:uploadId maps transport/timeout and non-not_found AgentErrors to 502 while preserving 404 for missing or legacy nodes', async () => {
+    const dial = agentDialer({
+      serve: async (h, conn) => {
+        const st = conn.stream;
+        if (h.op === Op.FsWrite && h.action === 'query') {
+          switch (h.upload_id) {
+            case 'missing-lease-01':
+              await writeLine(st, { ok: false, code: 'not_found', error: 'upload not found' });
+              break;
+            case 'legacy-nocode-01':
+              await writeLine(st, { ok: false, error: 'path required' });
+              break;
+            case 'legacy-badprm-01':
+              await writeLine(st, { ok: false, code: 'bad_params', error: 'unknown action "query"' });
+              break;
+            case 'agent-denied-001':
+              await writeLine(st, { ok: false, code: 'denied', error: 'permission denied' });
+              break;
+            case 'stream-reset-001':
+              // Close stream without writing a reply -> Session throws AgentError without reply (transport/timeout).
+              conn.reader.release();
+              st.destroy();
+              return;
+            default:
+              await writeLine(st, { ok: true });
+          }
+          conn.reader.release();
+          closeStream(st);
+          return;
+        }
+        await writeLine(st, { ok: false, error: 'unexpected op' });
+        conn.reader.release();
+        closeStream(st);
+      },
+    });
+    const machines = testMachines([localSpec(), sshSpec('off', 'off', 'off', false)], { dial });
+    const tc = testHub({ features: [fileTransfersFeature()], machines });
+    const stopHub = running(tc.hub);
+    try {
+      await waitFor('local ready', () => machines.get('local')!.ready);
+
+      // Missing lease and pre-Plan-05 node rejections -> 404 not_found.
+      for (const id of ['missing-lease-01', 'legacy-nocode-01', 'legacy-badprm-01']) {
+        const res = await tc.request('GET', `/api/m/local/uploads/${id}`);
+        expect([id, res.status, ((await res.json()) as { error: string }).error]).toEqual([id, 404, 'not_found']);
+      }
+
+      // Other AgentError codes -> 502 (never misclassified as 404).
+      const deniedRes = await tc.request('GET', '/api/m/local/uploads/agent-denied-001');
+      expect([deniedRes.status, ((await deniedRes.json()) as { error: string }).error]).toEqual([502, 'denied']);
+
+      // Stream reset / AgentError without reply -> 502 transport (never resets resumable upload to byte 0).
+      const resetRes = await tc.request('GET', '/api/m/local/uploads/stream-reset-001');
+      expect([resetRes.status, ((await resetRes.json()) as { error: string }).error]).toEqual([502, 'transport']);
+
+      // Plain non-AgentError transport/timeout failure from machine.request -> 502 transport.
+      const m = machines.get('local')!;
+      const origRequest = m.request.bind(m);
+      m.request = async () => {
+        throw new Error('yamux stream reset');
+      };
+      try {
+        const errRes = await tc.request('GET', '/api/m/local/uploads/plain-error-0001');
+        expect([errRes.status, ((await errRes.json()) as { error: string }).error]).toEqual([502, 'transport']);
+      } finally {
+        m.request = origRequest;
+      }
+
+      // Offline machine Fail is preserved as 409 offline.
+      const offRes = await tc.request('GET', '/api/m/off/uploads/missing-lease-01');
+      expect([offRes.status, ((await offRes.json()) as { error: string }).error]).toEqual([409, 'offline']);
+    } finally {
+      await stopHub();
+    }
   });
 });

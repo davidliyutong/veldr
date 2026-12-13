@@ -349,6 +349,9 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
         if (!uploadDir) throw new Fail('offline', 503, 'machine not connected');
         const q = queryOf(c);
         const meta = parseResumableMeta(q, c.req.raw.headers);
+        if (meta.mode === 'overwrite') {
+          throw new Fail('bad_request', 400, 'overwrite mode is not allowed on /upload');
+        }
         let target;
         try {
           target = uploadTarget({ name: q.get('name') ?? '', dir: q.get('dir') ?? '', uploadId: meta.uploadId }, uploadDir, now());
@@ -427,10 +430,14 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           );
         } catch (e) {
           if (e instanceof Fail) throw e;
-          if (e instanceof AgentError && e.reply?.code === 'not_found') {
-            throw new Fail('not_found', 404, e.reply.error ?? 'upload not found');
+          if (e instanceof AgentError && e.reply) {
+            const code = e.reply.code;
+            if (!code || code === 'not_found' || code === 'bad_params') {
+              throw new Fail('not_found', 404, e.reply.error ?? 'upload not found');
+            }
+            throw new Fail(code, 502, e.reply.error ?? e.message, { detail: e.reply.detail });
           }
-          throw new Fail('not_found', 404, 'upload not found');
+          throw new Fail('transport', 502, (e as Error).message);
         }
         if (!rep.upload) throw new Fail('not_found', 404, 'upload not found');
         noStore(c);
@@ -1282,7 +1289,7 @@ export const filesFeature = (o: FilesOptions = {}): FilesFeature => {
         const offset = p.offset ?? 0;
         auditTargets(c.var.audit, p);
         c.var.audit.size = size;
-        if (p.replace) c.var.audit.replace = true;
+        if (p.replace || p.mode === 'overwrite') c.var.audit.replace = true;
         if (p.uploadId) c.var.audit.uploadId = p.uploadId;
         assertLocalHubPathAllowed({
           machine: c.var.machine,
