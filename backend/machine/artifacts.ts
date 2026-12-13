@@ -24,10 +24,7 @@ import { createHash, randomBytes, type BinaryToTextEncoding } from 'node:crypto'
 import { createReadStream } from 'node:fs';
 import { lstat, mkdir, open, readdir, rm } from 'node:fs/promises';
 import { posix } from 'node:path';
-import { Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
-import { createGunzip } from 'node:zlib';
-import { extract, type ReadEntry } from 'tar';
+import { entryMode, refusal, unpackTarGzSafe } from '#shared/artifacts/downloader.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { downloadURLRefusal, redactURLs, shownURL } from '#shared/lib/urls.ts';
@@ -175,78 +172,15 @@ export async function download(
 }
 
 /** Why an entry of a tarball refuses the archive, "" when it may be
- * unpacked. name is its path in the archive, whose first component (the
- * archive's own directory) is stripped. */
-export function refusal(name: string, type: string, linkpath = ''): string {
-  if (name.startsWith('/')) return `${name}: an absolute path`;
-  const parts = name.split('/');
-  if (parts.includes('..')) return `${name}: a path with ".."`;
-  const rel = parts.slice(1).join('/');
-  switch (type) {
-    case 'Directory':
-    case 'File':
-    case 'OldFile':
-    case 'ContiguousFile':
-      return '';
-    case 'SymbolicLink': {
-      if (linkpath.startsWith('/')) return `${name}: a link to an absolute path`;
-      const target = posix.normalize(posix.join(posix.dirname(rel), linkpath));
-      if (target === '..' || target.startsWith('../')) return `${name}: a link leaving the release`;
-      return '';
-    }
-    case 'Link':
-      // A hard link names its target from the archive's root.
-      if (linkpath.startsWith('/') || linkpath.split('/').includes('..')) return `${name}: a link leaving the release`;
-      return '';
-  }
-  return `${name}: an entry of type ${type}`;
-}
-
-/** The mode an entry is written with: the owner's bits (and the owner may
- * always read and write it), others' read and execute bits. */
-export const entryMode = (mode: number, dir: boolean): number => (mode & 0o755) | (dir ? 0o700 : 0o600);
+ * unpacked (canonical implementation in #shared/artifacts/downloader.ts). */
+export { entryMode, refusal };
 
 /** Unpacks a gzipped tarball into dest (which exists), its top directory
  * stripped; throws when an entry refuses it (refusal) or it unpacks to more
  * than maxUnpacked bytes. With keep, only the entries whose path below the
  * top directory it takes are written (every entry is still checked). */
 export async function unpack(tarball: string, dest: string, maxUnpacked: number, keep?: (rel: string) => boolean): Promise<void> {
-  let refused: Error | null = null;
-  let n = 0;
-  const x = extract({
-    cwd: dest,
-    strip: 1,
-    strict: true,
-    preservePaths: false,
-    preserveOwner: false,
-    noMtime: true,
-    filter: (path: string, entry: unknown) => {
-      if (refused) return false;
-      const e = entry as ReadEntry;
-      const why = refusal(path, e.type, e.linkpath ?? '');
-      if (why) {
-        refused = new Error(`the tarball has ${why}`);
-        x.abort(refused);
-        return false;
-      }
-      if (keep && !keep(path.split('/').slice(1).join('/'))) return false;
-      if (typeof e.mode === 'number') e.mode = entryMode(e.mode, e.type === 'Directory');
-      return true;
-    },
-  });
-  const count = new Transform({
-    transform(b: Buffer, _enc, cb) {
-      n += b.length;
-      if (n > maxUnpacked) cb(new Error(`the tarball unpacks to more than ${maxUnpacked} bytes`));
-      else cb(null, b);
-    },
-  });
-  try {
-    await pipeline(createReadStream(tarball, { highWaterMark: 256 << 10 }), createGunzip(), count, x);
-  } catch (e) {
-    throw refused ?? e;
-  }
-  if (refused) throw refused;
+  await unpackTarGzSafe(tarball, dest, maxUnpacked, { strip: 1, keep });
 }
 
 /** Removes the entries of l's directory other than keep unused for

@@ -31,12 +31,15 @@ export interface FileVersion {
   mtime: number;
 }
 
-/** The version in a file response's ETag (W/"<size hex>-<mtime hex>",
- * backend/features/files serve.ts; the mtime of a file changed before 1970
- * is below 0, "-" before its digits). */
+/** The version in a file response's ETag: strong `"<ino hex>-<size hex>-<mtime hex>"`
+ * (backend/features/files/serve.ts) or legacy weak `W/"<size hex>-<mtime hex>"`
+ * (mtime before 1970 is negative, with "-" before its digits). */
 export function versionOf(etag: string | null): FileVersion | undefined {
-  const m = /^W\/"([0-9a-f]+)-(-?[0-9a-f]+)"$/i.exec(etag ?? '');
-  return m ? { size: parseInt(m[1], 16), mtime: parseInt(m[2], 16) } : undefined;
+  if (!etag) return undefined;
+  const strong = /^"[0-9a-f]+-([0-9a-f]+)-(-?[0-9a-f]+)"$/i.exec(etag);
+  if (strong) return { size: parseInt(strong[1], 16), mtime: parseInt(strong[2], 16) };
+  const weak = /^W\/"([0-9a-f]+)-(-?[0-9a-f]+)"$/i.exec(etag);
+  return weak ? { size: parseInt(weak[1], 16), mtime: parseInt(weak[2], 16) } : undefined;
 }
 
 /** The first n bytes of a file of machine m (fewer when it is shorter),
@@ -114,13 +117,143 @@ export class UploadDisconnected extends ApiError {
   }
 }
 
+export interface UploadLeaseInfo {
+  readonly uploadId: string;
+  readonly offset: number;
+  readonly totalBytes: number;
+  readonly leaseExpiresAt: number;
+}
+
 export interface UploadOptions {
-  /** Bytes of the body sent so far. */
+  /** Bytes of the body sent so far (total including any resumed offset). */
   onProgress?(sent: number): void;
   /** The whole body is sent; the server is writing the file. */
   onSent?(): void;
-  /** Aborts the request; the agent then removes what it wrote. */
+  /** Aborts the request; the agent then removes what it wrote (or keeps a lease until explicitly aborted). */
   signal?: AbortSignal;
+  /** Resumable leased upload token. */
+  uploadId?: string;
+  /** Byte offset already persisted on the machine (zero-copy sliced from Blob/File). */
+  offset?: number;
+  /** Declared total file size in bytes. */
+  totalBytes?: number;
+  /** Source file fingerprint validated across resume attempts. */
+  sourceFingerprint?: string;
+  /** Optional file mtime (ms) to preserve. */
+  mtimeMs?: number;
+}
+
+/** Generates a URL-safe random uploadId accepted by the hub (UPLOAD_ID_RE). */
+export function newUploadId(): string {
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  return btoa(String.fromCharCode(...b))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
+
+const FINGERPRINT_SAMPLE = 64 << 10;
+
+async function sha256HexBytes(data: Uint8Array): Promise<string> {
+  if (typeof crypto !== 'undefined' && crypto.subtle?.digest) {
+    try {
+      const digest = await crypto.subtle.digest('SHA-256', data as BufferSource);
+      return Array.from(new Uint8Array(digest), (x) => x.toString(16).padStart(2, '0')).join('');
+    } catch {
+      // fall back to fast non-crypto digest in restricted test environments
+    }
+  }
+  // FNV-1a 64-bit fallback when WebCrypto subtle is unavailable (e.g. insecure test context).
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < data.length; i++) {
+    h1 = Math.imul(h1 ^ data[i], 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ data[i], 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
+/** Computes a lightweight fingerprint of an upload source (`size + lastModified +
+ * hash(head64KB + tail64KB)` for File/Blob, or `machine:path:size` for RemoteFile)
+ * so resumed uploads detect local source edits before slicing. */
+export async function fingerprintUploadBody(body: UploadBody): Promise<string> {
+  if (isRemoteFile(body)) {
+    return `remote:${body.machine ?? ''}:${body.path ?? body.name}:${body.size}`;
+  }
+  const lastMod = typeof (body as File).lastModified === 'number' ? (body as File).lastModified : 0;
+  if (body.size === 0 || typeof body.slice !== 'function') {
+    return `blob:${body.size}:${lastMod}:empty`;
+  }
+  try {
+    const headEnd = Math.min(body.size, FINGERPRINT_SAMPLE);
+    const tailStart = Math.max(headEnd, body.size - FINGERPRINT_SAMPLE);
+    const readSlice = async (b: Blob): Promise<Uint8Array> => {
+      if (typeof b.arrayBuffer === 'function') return new Uint8Array(await b.arrayBuffer());
+      return new Uint8Array(0);
+    };
+    const head = await readSlice(body.slice(0, headEnd));
+    const tail = tailStart < body.size ? await readSlice(body.slice(tailStart, body.size)) : new Uint8Array(0);
+    const combined = new Uint8Array(head.length + tail.length);
+    combined.set(head, 0);
+    combined.set(tail, head.length);
+    const hash = await sha256HexBytes(combined);
+    return `blob:${body.size}:${lastMod}:${hash}`;
+  } catch {
+    return `blob:${body.size}:${lastMod}`;
+  }
+}
+
+/** Queries a leased upload's persisted byte offset from the hub. Returns null
+ * ONLY when no lease exists (404) or the endpoint is unsupported (400/405/501);
+ * propagates transient network/5xx errors and cancellations so callers do not
+ * mistakenly reset a resumable upload back to offset 0. */
+export async function queryUploadLease(basePath: string, uploadId: string, signal?: AbortSignal): Promise<UploadLeaseInfo | null> {
+  if (signal?.aborted) throw new UploadCancelled();
+  let res: Response;
+  try {
+    res = await fetch(`${basePath}/uploads/${encodeURIComponent(uploadId)}`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal,
+    });
+  } catch {
+    throw signal?.aborted ? new UploadCancelled() : new UploadDisconnected();
+  }
+  if (res.status === 404 || res.status === 400 || res.status === 405 || res.status === 501) return null;
+  if (!res.ok) {
+    let j: AnswerBody = {};
+    try {
+      j = await res.json();
+    } catch {
+      /* not JSON */
+    }
+    throw new ApiError(failureCode(res, j), typeof j.message === 'string' ? j.message : res.statusText, res.status, failureDetail(j));
+  }
+  try {
+    const j = (await res.json()) as Partial<UploadLeaseInfo>;
+    if (typeof j.uploadId === 'string' && typeof j.offset === 'number' && j.offset >= 0) {
+      return {
+        uploadId: j.uploadId,
+        offset: j.offset,
+        totalBytes: typeof j.totalBytes === 'number' ? j.totalBytes : 0,
+        leaseExpiresAt: typeof j.leaseExpiresAt === 'number' ? j.leaseExpiresAt : 0,
+      };
+    }
+  } catch {
+    if (signal?.aborted) throw new UploadCancelled();
+  }
+  return null;
+}
+
+/** Explicitly aborts and deletes a leased upload's staged temporary file on the
+ * remote machine. Best-effort; never throws. */
+export async function abortUploadLease(basePath: string, uploadId: string): Promise<void> {
+  try {
+    await fetch(`${basePath}/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE' });
+  } catch {
+    // best-effort cleanup
+  }
 }
 
 /** A file of a machine sent on to another (a drop or a paste of another
@@ -257,7 +390,15 @@ export async function uploadFile(m: string, name: string, body: UploadBody, dir?
   if (isRemoteFile(body) && body.machine && body.path) {
     const direct = await copyFromHub<RemoteStat>(
       `/api/m/${encodeURIComponent(m)}/copy-from`,
-      { from: body.machine, path: body.path, name, ...(dir ? { dir } : {}) },
+      {
+        from: body.machine,
+        path: body.path,
+        name,
+        ...(dir ? { dir } : {}),
+        ...(opts.uploadId ? { uploadId: opts.uploadId } : {}),
+        ...(opts.offset ? { offset: opts.offset } : {}),
+        ...(opts.sourceFingerprint ? { sourceFingerprint: opts.sourceFingerprint } : {}),
+      },
       opts,
       (d) => d.stat as RemoteStat,
     );
@@ -265,6 +406,12 @@ export async function uploadFile(m: string, name: string, body: UploadBody, dir?
   }
   const q = new URLSearchParams({ name });
   if (dir) q.set('dir', dir);
+  if (opts.uploadId && opts.offset && opts.offset > 0) {
+    q.set('uploadId', opts.uploadId);
+    q.set('offset', String(opts.offset));
+    if (opts.totalBytes !== undefined) q.set('totalBytes', String(opts.totalBytes));
+    if (opts.sourceFingerprint) q.set('sourceFingerprint', opts.sourceFingerprint);
+  }
   return sendBody(`/api/m/${encodeURIComponent(m)}/upload?${q}`, body, opts) as Promise<RemoteStat>;
 }
 
@@ -288,16 +435,18 @@ export function sendBody(url: string, body: UploadBody, opts: SendOptions = {}):
 }
 
 async function streamBody(url: string, from: UploadBody, opts: SendOptions): Promise<unknown> {
+  const offset = opts.offset && opts.offset > 0 ? opts.offset : 0;
   // Another machine's file: its machine answers first, so a file it cannot
   // read fails as itself, not as the upload's lost connection.
   let body: Pick<Blob, 'stream'>;
   try {
-    body = isRemoteFile(from) ? await from.open(opts.signal) : from;
+    if (isRemoteFile(from)) body = await from.open(opts.signal);
+    else body = offset > 0 ? from.slice(offset) : from;
   } catch (e) {
     throw opts.signal?.aborted ? new UploadCancelled() : e;
   }
   const reader = body.stream().getReader();
-  let sent = 0;
+  let sent = offset;
   const stream = new ReadableStream<Uint8Array>(
     {
       async pull(c) {
@@ -315,10 +464,22 @@ async function streamBody(url: string, from: UploadBody, opts: SendOptions): Pro
     },
     { highWaterMark: 0 },
   );
+  const headers: Record<string, string> = {};
+  if (opts.uploadId) headers['X-Upload-Id'] = opts.uploadId;
+  if (offset > 0) headers['X-Upload-Offset'] = String(offset);
+  if (opts.totalBytes !== undefined) headers['X-Upload-Total'] = String(opts.totalBytes);
+  if (opts.sourceFingerprint) headers['X-Upload-Fingerprint'] = opts.sourceFingerprint;
+  if (opts.mtimeMs !== undefined) headers['X-Upload-Mtime'] = String(opts.mtimeMs);
   let res: Response;
   try {
     // duplex: a streamed body (not in the DOM types yet).
-    res = await fetch(url, { method: 'POST', body: stream, signal: opts.signal, duplex: 'half' } as RequestInit);
+    res = await fetch(url, {
+      method: 'POST',
+      ...(Object.keys(headers).length ? { headers } : {}),
+      body: stream,
+      signal: opts.signal,
+      duplex: 'half',
+    } as RequestInit);
   } catch {
     throw opts.signal?.aborted ? new UploadCancelled() : new UploadDisconnected();
   }

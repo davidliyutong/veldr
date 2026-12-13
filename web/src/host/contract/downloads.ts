@@ -25,9 +25,13 @@ export type DownloadRevealResult = 'shown' | 'unknown' | 'missing';
 /** How opening a download went: as revealing, or a program (refused: it is
  * shown instead), or the system could not open it. */
 export type DownloadOpenResult = 'opened' | 'unknown' | 'missing' | 'program' | 'failed';
+/** How resuming an interrupted download in Electron went: resumed in place
+ * on the existing .crdownload, no longer resumable, or unknown to the shell. */
+export type DownloadResumeResult = 'resumed' | 'not_resumable' | 'unknown';
 
 const REVEAL_RESULTS: ReadonlySet<string> = new Set(['shown', 'unknown', 'missing']);
 const OPEN_RESULTS: ReadonlySet<string> = new Set(['opened', 'unknown', 'missing', 'program', 'failed']);
+const RESUME_RESULTS: ReadonlySet<string> = new Set(['resumed', 'not_resumable', 'unknown']);
 
 const downloadIdSchema: Schema<string> = {
   description: 'download id',
@@ -103,5 +107,15 @@ export const DOWNLOAD_ENDPOINTS = {
     params: downloadIdSchema,
     result: enumSchema<DownloadOpenResult>(OPEN_RESULTS, 'open result'),
     fallback: 'unknown' as DownloadOpenResult,
+  },
+  'downloads.resume': {
+    name: 'downloads.resume',
+    channel: 'desktop:downloads-resume',
+    kind: 'call',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: downloadIdSchema,
+    result: enumSchema<DownloadResumeResult>(RESUME_RESULTS, 'resume result'),
+    fallback: 'unknown' as DownloadResumeResult,
   },
 } as const satisfies Record<string, EndpointSpec<unknown, unknown>>;

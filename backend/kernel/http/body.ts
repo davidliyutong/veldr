@@ -1,7 +1,9 @@
 // Bodies between HTTP and an agent's stream, without holding a file in
 // memory: what the agent sends after its reply as a response body (a
 // file's bytes, an archive's chunks), read as fast as the client takes it,
-// and a request's body sent to the agent as chunks.
+// and a request's body sent to the agent as chunks with optional duplex
+// early-reply listening so machine-side ENOSPC/offset errors abort upstream
+// HTTP reads within milliseconds instead of draining gigabytes.
 import { ChunkReader, ChunkWriter, readLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { Fail } from '../fail.ts';
 import { closeStream, type AgentStream } from '../machines/transport/session.ts';
@@ -18,6 +20,8 @@ export interface Transfer {
   /** Aborted to break the transfer off while the client is still there
    * (the downloads panel). */
   readonly cancelled?: AbortSignal;
+  /** Byte range served by this response (start offset, length of this slice, total file size). */
+  range?(start: number, length: number, total: number): void;
   /** Bytes of the body as they go out. */
   sent?(n: number): void;
   /** Why the transfer failed, as the downloads panel names it; the first
@@ -111,47 +115,148 @@ export function agentBody(conn: AgentStream, src: { length: number } | 'chunked'
   );
 }
 
+export interface SendChunksOptions {
+  /** When true, concurrently listens for an early JSON reply line from the
+   * agent while streaming chunks so ENOSPC or validation errors abort the
+   * upstream body read immediately without draining remaining bytes. */
+  readonly earlyReply?: boolean;
+}
+
+type EarlyResult = { ok: true; rep: Reply } | { ok: false; err: unknown };
+
+function startEarlyReply(conn: AgentStream, enabled: boolean | undefined) {
+  let settled: EarlyResult | undefined;
+  const promise: Promise<EarlyResult> | undefined = enabled
+    ? readLine<Reply>(conn.reader).then(
+        (rep): EarlyResult => (settled = { ok: true, rep }),
+        (err): EarlyResult => (settled = { ok: false, err }),
+      )
+    : undefined;
+  return {
+    promise,
+    peek(): Reply | undefined {
+      if (!settled) return undefined;
+      if (settled.ok) return settled.rep;
+      throw settled.err;
+    },
+    async race<T>(p: Promise<T>): Promise<{ kind: 'val'; val: T } | { kind: 'early'; res: EarlyResult }> {
+      if (!promise) return { kind: 'val', val: await p };
+      if (settled) return { kind: 'early', res: settled };
+      // Prevent unhandledRejection when early wins and we subsequently tear down streams.
+      p.catch(() => {});
+      return Promise.race([p.then((val) => ({ kind: 'val' as const, val })), promise.then((res) => ({ kind: 'early' as const, res }))]);
+    },
+  };
+}
+
 /** Sends a body to the agent on conn as ChunkWriter chunks: bytes, or a
  * request's body as it arrives, rejecting with 413 too_large (and tearing down
  * the stream without an end marker so the agent keeps nothing) if it exceeds
  * limit bytes. Then writes the end marker and returns the line the agent
- * answers with; conn is closed. A body that breaks off (the client went away)
- * is not ended with the marker, so the agent keeps nothing of it: the error is
- * thrown. */
-export async function sendChunks(conn: AgentStream, req: Request | Uint8Array, limit: number): Promise<Reply> {
+ * answers with; conn is closed. With earlyReply, listens concurrently for an
+ * early agent reply (e.g. ENOSPC) and cancels upstream reads immediately. */
+export async function sendChunks(
+  conn: AgentStream,
+  req: Request | Uint8Array,
+  limit: number,
+  opts: SendChunksOptions = {},
+): Promise<Reply> {
   const cw = new ChunkWriter(conn.stream);
   const put = (b: Uint8Array) => cw.write(b);
+  const early = startEarlyReply(conn, opts.earlyReply);
   let finished = false;
   try {
     if (req instanceof Uint8Array) {
       if (req.byteLength > limit) throw new Fail('too_large', 413, `more than ${limit} bytes`);
-      if (req.byteLength > 0) await put(req);
+      for (let off = 0; off < req.byteLength;) {
+        const hit = early.peek();
+        if (hit) {
+          conn.stream.destroy();
+          finished = true;
+          return hit;
+        }
+        const end = Math.min(req.byteLength, off + (256 << 10));
+        const step = await early.race(put(req.subarray(off, end)));
+        if (step.kind === 'early') {
+          conn.stream.destroy();
+          if (step.res.ok) {
+            finished = true;
+            return step.res.rep;
+          }
+          throw step.res.err;
+        }
+        off = end;
+      }
     } else if (req.body) {
       const cl = req.headers.get('Content-Length');
       const declared = cl !== null && /^\d+$/.test(cl) ? Number(cl) : -1;
       if (declared > limit) throw new Fail('too_large', 413, `more than ${limit} bytes`);
       const r = req.body.getReader();
       let n = 0;
+      let stoppedEarly: Reply | undefined;
       try {
         for (;;) {
-          const { done, value } = await r.read();
+          const hit = early.peek();
+          if (hit) {
+            stoppedEarly = hit;
+            await r.cancel().catch(() => {});
+            break;
+          }
+          const readStep = await early.race(r.read());
+          if (readStep.kind === 'early') {
+            await r.cancel().catch(() => {});
+            if (readStep.res.ok) {
+              stoppedEarly = readStep.res.rep;
+              break;
+            }
+            throw readStep.res.err;
+          }
+          const { done, value } = readStep.val;
           if (done) break;
           if (value.byteLength === 0) continue;
           if (n + value.byteLength > limit) {
-            void r.cancel().catch(() => {});
+            await r.cancel().catch(() => {});
             throw new Fail('too_large', 413, `more than ${limit} bytes`);
           }
-          await put(value);
+          const writeStep = await early.race(put(value));
+          if (writeStep.kind === 'early') {
+            await r.cancel().catch(() => {});
+            if (writeStep.res.ok) {
+              stoppedEarly = writeStep.res.rep;
+              break;
+            }
+            throw writeStep.res.err;
+          }
           n += value.byteLength;
         }
       } finally {
-        r.releaseLock();
+        try {
+          r.releaseLock();
+        } catch {
+          // already cancelled/released
+        }
+      }
+      if (stoppedEarly) {
+        conn.stream.destroy();
+        finished = true;
+        return stoppedEarly;
       }
       // A host that ends the body of a request whose client went away.
       if (req.signal.aborted || (declared >= 0 && n < declared)) throw new Error('unexpected EOF');
     }
+    const preFinish = early.peek();
+    if (preFinish) {
+      conn.stream.destroy();
+      finished = true;
+      return preFinish;
+    }
     await cw.finish();
     finished = true;
+    if (early.promise) {
+      const res = await early.promise;
+      if (res.ok) return res.rep;
+      throw res.err;
+    }
     return await readLine<Reply>(conn.reader);
   } catch (e) {
     if (!finished) conn.stream.destroy();
@@ -164,8 +269,10 @@ export async function sendChunks(conn: AgentStream, req: Request | Uint8Array, l
 
 export interface PipeOptions {
   /** Aborts the transfer: tears down both streams without an end marker so
-   * the destination agent removes its temporary file. */
+   * the destination agent removes its temporary file (or preserves a lease). */
   readonly signal?: AbortSignal;
+  /** Concurrently listen for an early error reply from the destination agent. */
+  readonly earlyReply?: boolean;
   /** Bytes piped to the destination so far. */
   onProgress?(sent: number): void;
   /** All bytes have been sent to the destination and it is finishing the file. */
@@ -176,7 +283,8 @@ export interface PipeOptions {
  * destination agent's ChunkWriter stream (`fs.write` or `files.upload`) on the
  * hub, without buffering the file in memory or routing bytes through the
  * client. Aborting, truncating, or exceeding limit destroys both streams
- * without writing the chunk end marker so the destination keeps nothing. */
+ * without writing the chunk end marker. With earlyReply, an early error from
+ * the destination immediately aborts reading from the source. */
 export async function pipeAgentChunks(
   src: AgentStream,
   dst: AgentStream,
@@ -192,6 +300,7 @@ export async function pipeAgentChunks(
     throw new Fail('too_large', 413, `more than ${limit} bytes`);
   }
   const cw = new ChunkWriter(dst.stream);
+  const early = startEarlyReply(dst, opts.earlyReply);
   let srcClosed = false;
   let finished = false;
   const onAbort = () => {
@@ -207,10 +316,36 @@ export async function pipeAgentChunks(
     let sent = 0;
     while (left > 0) {
       if (opts.signal?.aborted) throw new Error('aborted');
-      const chunk = await src.reader.chunk(left);
+      const hit = early.peek();
+      if (hit) {
+        src.stream.destroy();
+        dst.stream.destroy();
+        finished = true;
+        return hit;
+      }
+      const chunkStep = await early.race(src.reader.chunk(left));
+      if (chunkStep.kind === 'early') {
+        src.stream.destroy();
+        dst.stream.destroy();
+        if (chunkStep.res.ok) {
+          finished = true;
+          return chunkStep.res.rep;
+        }
+        throw chunkStep.res.err;
+      }
+      const chunk = chunkStep.val;
       if (!chunk || chunk.length === 0) throw new Error('unexpected EOF');
       if (sent + chunk.length > limit) throw new Fail('too_large', 413, `more than ${limit} bytes`);
-      await cw.write(chunk);
+      const writeStep = await early.race(cw.write(chunk));
+      if (writeStep.kind === 'early') {
+        src.stream.destroy();
+        dst.stream.destroy();
+        if (writeStep.res.ok) {
+          finished = true;
+          return writeStep.res.rep;
+        }
+        throw writeStep.res.err;
+      }
       sent += chunk.length;
       left -= chunk.length;
       opts.onProgress?.(sent);
@@ -219,9 +354,20 @@ export async function pipeAgentChunks(
     closeStream(src.stream);
     srcClosed = true;
     if (opts.signal?.aborted) throw new Error('aborted');
+    const preFinish = early.peek();
+    if (preFinish) {
+      dst.stream.destroy();
+      finished = true;
+      return preFinish;
+    }
     opts.onSent?.();
     await cw.finish();
     finished = true;
+    if (early.promise) {
+      const res = await early.promise;
+      if (res.ok) return res.rep;
+      throw res.err;
+    }
     return await readLine<Reply>(dst.reader);
   } catch (e) {
     if (!srcClosed) src.stream.destroy();

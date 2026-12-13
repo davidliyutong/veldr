@@ -55,6 +55,17 @@ describe('uploads', () => {
   test('upload into a directory', () => {
     const t = uploadTarget({ name: 'shot.png', dir: '' }, '/home/u/.veldr/uploads', now);
     expect([t.mkdirs, t.unique, t.path.slice(0, t.path.lastIndexOf('/'))]).toEqual([true, undefined, '/home/u/.veldr/uploads']);
+    // Resumable uploads with empty dir derive a deterministic unique path from uploadId across timestamps.
+    const r1 = uploadTarget({ name: 'shot.png', dir: '', uploadId: 'lease-abc-123456' }, '/home/u/.veldr/uploads', now);
+    const r2 = uploadTarget(
+      { name: 'shot.png', dir: '', uploadId: 'lease-abc-123456' },
+      '/home/u/.veldr/uploads',
+      new Date(now.getTime() + 60_000),
+    );
+    expect(r1).toEqual(r2);
+    expect(r1.mkdirs).toBe(true);
+    expect(r1.unique).toBe(true);
+    expect(r1.path).toMatch(/^\/home\/u\/\.veldr\/uploads\/upload-[0-9a-f]{16}-shot\.png$/);
     // Into a pane's directory under the file's own name, without replacing.
     const cases: Record<string, string> = {
       'my shot.png': '/home/u/proj/my shot.png',

@@ -232,6 +232,7 @@ const shared = {
     saved: (ids: string[]) => invokeValidated('downloads.saved', ids),
     reveal: (id: string) => invokeValidated('downloads.reveal', id),
     open: (id: string) => invokeValidated('downloads.open', id),
+    resume: (id: string) => invokeValidated('downloads.resume', id),
   },
   diagnosticsMain: {
     list: () => invokeVoid('diagnostics.list'),

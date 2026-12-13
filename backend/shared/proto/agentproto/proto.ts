@@ -197,6 +197,14 @@ export interface Header {
   unique?: boolean;
   paths?: string[];
   chunked?: boolean;
+  /** fs.write: hub listens concurrently for an early error reply while sending chunks. */
+  early_reply?: boolean;
+  /** fs.write: resumable leased upload token, declared total bytes, source fingerprint, conflict mode, and mtime. */
+  upload_id?: string;
+  total_bytes?: number;
+  source_fingerprint?: string;
+  upload_mode?: 'overwrite' | 'rename' | 'skip' | 'fail';
+  mtime_ms?: number;
   // code-server, gui, hc
   action?: string;
   version?: string;
@@ -256,6 +264,15 @@ export interface Reply {
   entries_length?: number;
   transport_upgrade?: TransportUpgradeReply;
   logs?: LogsReply;
+  /** fs.write / upload lease handshake or query reply. */
+  upload?: UploadLeaseReply;
+}
+
+export interface UploadLeaseReply {
+  upload_id: string;
+  offset: number;
+  total_bytes: number;
+  lease_expires_at: number;
 }
 
 export interface LogsReply {
@@ -344,6 +361,8 @@ export interface Stat {
   mode: number;
   /** Unix milliseconds. */
   mtime: number;
+  /** File inode for strong HTTP ETag validation (absent from earlier releases). */
+  ino?: number;
   is_dir: boolean;
   is_link?: boolean;
 }

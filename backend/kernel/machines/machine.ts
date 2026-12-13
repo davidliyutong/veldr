@@ -11,7 +11,7 @@ import { classifySystemError } from '#shared/lib/syserr.ts';
 import type { DiagnosticHub } from '../diagnostics/ring.ts';
 import { offline } from '../fail.ts';
 import { AuthRequiredError, SSHTimeoutError } from './transport/ssh.ts';
-import { deployCode } from './transport/errors.ts';
+import { DeployCode, deployCode } from './transport/errors.ts';
 import { closeStream, type AgentStream, type Session } from './transport/session.ts';
 import { Unusable, validTarget, type Deploy, type HCState, type Spec, type State, type Status } from './spec.ts';
 
@@ -595,6 +595,14 @@ export class Machine {
         }
         if (e instanceof SSHTimeoutError) {
           await waitAfterTimeout(e);
+          continue;
+        }
+        // Remote disk full during deployment is non-transient: surface the
+        // failure and park until the user retries rather than hammering the disk.
+        if (deployCode(e) === DeployCode.NoSpace) {
+          this.setStatus('error', e);
+          this.paused = true;
+          await parkStopped();
           continue;
         }
         let wait = backoff;

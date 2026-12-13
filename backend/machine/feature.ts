@@ -12,6 +12,7 @@ import type { CoreKind, Header, NodeInfo, Reply } from '#shared/proto/agentproto
 import type { Action, Protocol } from '#shared/proto/protocol.ts';
 import type { MuxStream } from '#shared/proto/mux.ts';
 import type { Conn } from './stream.ts';
+import type { LeasedUploadStore } from './uploads.ts';
 
 /** One hub's session of the agent, as the machine sides of features see
  * it. */
@@ -68,6 +69,8 @@ export interface MachineEnv {
   sessions(): MachineSession[];
   /** Ends with the agent. */
   readonly signal: AbortSignal;
+  /** Shared leased upload store for resumable uploads on this node. */
+  readonly uploads?: LeasedUploadStore;
 }
 
 /** What one action gets besides its params. */

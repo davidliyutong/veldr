@@ -69,6 +69,107 @@ const BULK_STREAM_WINDOW = 4 << 20;
 const noStore = (c: Ctx) => c.header('Cache-Control', 'no-store');
 const queryOf = (c: Ctx) => new URL(c.req.url).searchParams;
 
+/** Valid resumable upload token (URL-safe, no path separators). */
+const UPLOAD_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+
+type ResumableMeta = {
+  uploadId?: string;
+  offset?: number;
+  totalBytes?: number;
+  sourceFingerprint?: string;
+  mtimeMs?: number;
+  mode?: 'overwrite' | 'rename' | 'skip' | 'fail';
+};
+
+/** Parses optional resumable upload parameters from query params or X-Upload-* headers
+ * (query params take precedence). */
+function parseResumableMeta(q: URLSearchParams, headers: Headers): ResumableMeta {
+  const pick = (qk: string, hk: string): string | null => q.get(qk) ?? headers.get(hk);
+  const out: ResumableMeta = {};
+  const uploadId = pick('uploadId', 'X-Upload-Id');
+  if (uploadId !== null && uploadId !== '') {
+    if (!UPLOAD_ID_RE.test(uploadId)) throw new Fail('bad_request', 400, 'invalid uploadId');
+    out.uploadId = uploadId;
+  }
+  const offsetRaw = pick('offset', 'X-Upload-Offset');
+  if (offsetRaw !== null && offsetRaw !== '') {
+    const n = wholeNumber(offsetRaw);
+    if (n === undefined) throw new Fail('bad_request', 400, 'invalid offset');
+    out.offset = n;
+  }
+  const totalRaw = pick('totalBytes', 'X-Upload-Total');
+  if (totalRaw !== null && totalRaw !== '') {
+    const n = wholeNumber(totalRaw);
+    if (n === undefined) throw new Fail('bad_request', 400, 'invalid totalBytes');
+    out.totalBytes = n;
+  }
+  const fp = pick('sourceFingerprint', 'X-Upload-Fingerprint');
+  if (fp !== null && fp !== '') {
+    if (fp.length > 256 || /[\0\r\n]/.test(fp)) throw new Fail('bad_request', 400, 'invalid sourceFingerprint');
+    out.sourceFingerprint = fp;
+  }
+  const mtimeRaw = pick('mtimeMs', 'X-Upload-Mtime');
+  if (mtimeRaw !== null && mtimeRaw !== '') {
+    const n = wholeNumber(mtimeRaw, true);
+    if (n === undefined) throw new Fail('bad_request', 400, 'invalid mtimeMs');
+    out.mtimeMs = n;
+  }
+  const mode = pick('mode', 'X-Upload-Mode');
+  if (mode !== null && mode !== '') {
+    if (mode !== 'overwrite' && mode !== 'rename' && mode !== 'skip' && mode !== 'fail') {
+      throw new Fail('bad_request', 400, 'invalid mode');
+    }
+    out.mode = mode;
+  }
+  return out;
+}
+
+const UPLOAD_STATUS_BY_CODE: Record<string, number> = {
+  too_large: 413,
+  no_space: 507,
+  offset_mismatch: 409,
+  upload_mismatch: 409,
+  busy: 409,
+  incomplete: 409,
+};
+
+/** Maps a failed upload reply to its HTTP status and error code (507 for no_space,
+ * 413 for too_large, 409 for offset_mismatch/upload_mismatch/busy/incomplete). */
+function uploadFailure(rep: Reply, useAgentFail: boolean): Fail {
+  const code = rep.code || 'failed';
+  const msg = rep.error ?? '';
+  switch (code) {
+    case 'too_large':
+      return new Fail('too_large', 413, msg || 'file too large');
+    case 'no_space':
+      return new Fail('no_space', 507, msg || 'no space left on device', { detail: rep.detail });
+    case 'offset_mismatch':
+    case 'upload_mismatch':
+    case 'busy':
+    case 'incomplete':
+      return new Fail(code, 409, msg || code, { detail: rep.detail });
+    default:
+      return useAgentFail ? agentFail(code, msg, rep.detail) : new Fail(code, 502, msg, { detail: rep.detail });
+  }
+}
+
+/** Remaps pre-reply errors from `open()` so upload-specific failures (e.g.
+ * offset_mismatch, upload_mismatch, busy, no_space) carry HTTP 409/413/507
+ * instead of agentFail's generic 400. */
+function remapUploadFail(e: unknown): never {
+  if (e instanceof Fail) {
+    const status = UPLOAD_STATUS_BY_CODE[e.code];
+    if (status !== undefined && e.status !== status) {
+      throw new Fail(e.code, status, e.message, { detail: e.detail });
+    }
+    throw e;
+  }
+  if (e instanceof AgentError && e.reply) {
+    throw uploadFailure(e.reply, true);
+  }
+  throw e;
+}
+
 /** A request's declared length, -1 when not known. */
 function contentLength(req: Request): number {
   const h = req.headers.get('Content-Length');
@@ -187,7 +288,12 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
         const maxNum = maxRaw !== null && /^\d+$/.test(maxRaw) ? Number(maxRaw) : undefined;
         const maxSize = maxNum !== undefined && Number.isSafeInteger(maxNum) && maxNum < Number.MAX_SAFE_INTEGER ? maxNum : undefined;
         const dl = q.get('download') === '1';
-        if (c.req.method === 'GET' && !c.req.raw.headers.get('Range') && !c.req.raw.headers.get('If-None-Match')) {
+        if (
+          c.req.method === 'GET' &&
+          !c.req.raw.headers.get('Range') &&
+          !c.req.raw.headers.get('If-None-Match') &&
+          !c.req.raw.headers.get('If-Range')
+        ) {
           return serveFileDirect(c.var.machine, path, dl, maxSize, { request: signal }, statStatus);
         }
         let st: Stat;
@@ -229,17 +335,17 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
       });
 
       // Writes the body to a file on the machine: dropped files and pasted
-      // images handed to agents (names.ts uploadTarget). The agent writes
-      // into a private file and renames it once the end marker came: an
-      // upload cut short leaves nothing.
+      // images handed to agents (names.ts uploadTarget). Supports resumable
+      // leased uploads (uploadId/offset) and earlyReply early-stop on ENOSPC.
       one.post('/upload', ctx.writable, async (c) => {
         const m = c.var.machine;
         const uploadDir = m.state().info?.upload_dir;
         if (!uploadDir) throw new Fail('offline', 503, 'machine not connected');
         const q = queryOf(c);
+        const meta = parseResumableMeta(q, c.req.raw.headers);
         let target;
         try {
-          target = uploadTarget({ name: q.get('name') ?? '', dir: q.get('dir') ?? '' }, uploadDir, now());
+          target = uploadTarget({ name: q.get('name') ?? '', dir: q.get('dir') ?? '', uploadId: meta.uploadId }, uploadDir, now());
         } catch (e) {
           throw new Fail('bad_request', 400, (e as Error).message);
         }
@@ -256,29 +362,102 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           throw forbidden();
         }
         const size = contentLength(c.req.raw);
-        ctx.audit.log(c.var.who, 'file.upload', { machine: m.id, path: target.path, size });
-        if (size > maxUpload) throw new Fail('too_large', 413, `more than ${maxUpload} bytes`);
+        const offset = meta.offset ?? 0;
+        ctx.audit.log(c.var.who, 'file.upload', {
+          machine: m.id,
+          path: target.path,
+          size,
+          ...(meta.uploadId ? { uploadId: meta.uploadId, offset } : {}),
+        });
+        if (size > maxUpload || (size >= 0 && offset + size > maxUpload)) {
+          throw new Fail('too_large', 413, `more than ${maxUpload} bytes`);
+        }
+        if (meta.totalBytes !== undefined && meta.totalBytes > maxUpload) {
+          throw new Fail('too_large', 413, `more than ${maxUpload} bytes`);
+        }
+        const remainingLimit = Math.max(0, maxUpload - offset);
         let rep: Reply;
         try {
-          const { conn } = await m.open({ op: Op.FsWrite, ...target }, { signal: c.req.raw.signal });
-          rep = await sendChunks(conn, c.req.raw, maxUpload);
+          const { reply: init, conn } = await m.open(
+            {
+              op: Op.FsWrite,
+              ...target,
+              early_reply: true,
+              ...(meta.uploadId ? { upload_id: meta.uploadId } : {}),
+              ...(meta.offset !== undefined ? { offset: meta.offset } : {}),
+              ...(meta.totalBytes !== undefined ? { total_bytes: meta.totalBytes } : {}),
+              ...(meta.sourceFingerprint ? { source_fingerprint: meta.sourceFingerprint } : {}),
+              ...(meta.mode ? { upload_mode: meta.mode } : {}),
+              ...(meta.mtimeMs !== undefined ? { mtime_ms: meta.mtimeMs } : {}),
+            },
+            { signal: c.req.raw.signal },
+          );
+          if (offset > 0 && !init.upload) {
+            conn.reader.release();
+            conn.stream.destroy();
+            throw new Fail('outdated', 409, "the machine's node does not support resumable uploads");
+          }
+          rep = await sendChunks(conn, c.req.raw, remainingLimit, { earlyReply: true });
         } catch (e) {
           if (e instanceof Fail) throw e;
+          if (e instanceof AgentError && e.reply) throw uploadFailure(e.reply, false);
           throw new Fail('transport', 502, (e as Error).message);
         }
-        if (!rep.ok) {
-          if (rep.code === 'too_large') throw new Fail('too_large', 413, rep.error ?? 'file too large');
-          throw new Fail(rep.code || 'failed', 502, rep.error ?? '');
-        }
+        if (!rep.ok) throw uploadFailure(rep, false);
         o.onMutate?.(m.id, [rep.stat?.path ?? target.path]);
         noStore(c);
         return c.json(rep.stat ?? null);
       });
 
+      // Queries persisted byte offset and lease expiry of a resumable upload.
+      one.get('/uploads/:uploadId', ctx.writable, async (c) => {
+        const uploadId = c.req.param('uploadId') ?? '';
+        if (!UPLOAD_ID_RE.test(uploadId)) throw new Fail('bad_request', 400, 'invalid uploadId');
+        let rep: Reply;
+        try {
+          rep = await c.var.machine.request(
+            { op: Op.FsWrite, action: 'query', upload_id: uploadId },
+            { signal: c.req.raw.signal, timeoutMs: STAT_MS },
+          );
+        } catch (e) {
+          if (e instanceof Fail) throw e;
+          if (e instanceof AgentError && e.reply?.code === 'not_found') {
+            throw new Fail('not_found', 404, e.reply.error ?? 'upload not found');
+          }
+          throw new Fail('not_found', 404, 'upload not found');
+        }
+        if (!rep.upload) throw new Fail('not_found', 404, 'upload not found');
+        noStore(c);
+        return c.json({
+          uploadId: rep.upload.upload_id,
+          offset: rep.upload.offset,
+          totalBytes: rep.upload.total_bytes,
+          leaseExpiresAt: rep.upload.lease_expires_at,
+        });
+      });
+
+      // Explicitly aborts and immediately deletes a resumable upload's staged file.
+      one.delete('/uploads/:uploadId', ctx.writable, async (c) => {
+        const uploadId = c.req.param('uploadId') ?? '';
+        if (!UPLOAD_ID_RE.test(uploadId)) throw new Fail('bad_request', 400, 'invalid uploadId');
+        ctx.audit.log(c.var.who, 'file.upload.abort', { machine: c.var.machine.id, uploadId });
+        try {
+          await c.var.machine.request(
+            { op: Op.FsWrite, action: 'abort', upload_id: uploadId },
+            { signal: c.req.raw.signal, timeoutMs: STAT_MS },
+          );
+        } catch (e) {
+          if (e instanceof Fail) throw e;
+          if (!(e instanceof AgentError)) throw new Fail('transport', 502, (e as Error).message);
+        }
+        noStore(c);
+        return c.json({ removed: true });
+      });
+
       // Copies a file directly between two machines on the hub: opens
-      // Op.FsRead on the source machine and streams chunks straight into
-      // Op.FsWrite on this machine (same exclusive naming as /upload),
-      // reporting NDJSON progress and tearing down both streams on cancel.
+      // Op.FsRead on the source machine (optionally from offset) and streams
+      // chunks straight into Op.FsWrite on this machine (same exclusive naming
+      // as /upload), reporting NDJSON progress and supporting resumable leases.
       one.post(
         '/copy-from',
         ctx.writable,
@@ -288,6 +467,9 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
             path: z.string().min(1),
             name: z.string().optional(),
             dir: z.string().optional(),
+            uploadId: z.string().regex(UPLOAD_ID_RE).optional(),
+            offset: z.number().int().min(0).optional(),
+            sourceFingerprint: z.string().max(256).optional(),
           }),
           { limit: MAX_BODY },
         ),
@@ -295,10 +477,10 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           const m = c.var.machine;
           const uploadDir = m.state().info?.upload_dir;
           if (!uploadDir) throw new Fail('offline', 503, 'machine not connected');
-          const { from, path: fromPath, name, dir } = c.req.valid('json');
+          const { from, path: fromPath, name, dir, uploadId, offset = 0, sourceFingerprint } = c.req.valid('json');
           let target;
           try {
-            target = uploadTarget({ name: name || posix.basename(fromPath), dir: dir ?? '' }, uploadDir, now());
+            target = uploadTarget({ name: name || posix.basename(fromPath), dir: dir ?? '', uploadId }, uploadDir, now());
           } catch (e) {
             throw new Fail('bad_request', 400, (e as Error).message);
           }
@@ -314,31 +496,54 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
             ctx.audit.log(c.var.who, 'denied.hub_file', { machine: m.id, path: target.path });
             throw forbidden();
           }
-          const opened = await openSourceFile(ctx, c, from, fromPath, maxUpload);
+          const opened = await openSourceFile(ctx, c, from, fromPath, maxUpload, offset);
           ctx.audit.log(c.var.who, 'file.copy_from', {
             from: opened.src.id,
             fromPath,
             machine: m.id,
             path: target.path,
             size: opened.stat.size,
+            ...(uploadId ? { uploadId, offset } : {}),
           });
           let dstConn: AgentStream;
           try {
-            ({ conn: dstConn } = await m.open({ op: Op.FsWrite, ...target }, { signal: c.req.raw.signal }));
+            const { reply: init, conn } = await m.open(
+              {
+                op: Op.FsWrite,
+                ...target,
+                early_reply: true,
+                ...(uploadId ? { upload_id: uploadId, offset, total_bytes: opened.stat.size } : {}),
+                ...(sourceFingerprint ? { source_fingerprint: sourceFingerprint } : {}),
+              },
+              { signal: c.req.raw.signal },
+            );
+            if (offset > 0 && !init.upload) {
+              conn.reader.release();
+              conn.stream.destroy();
+              throw new Fail('outdated', 409, "the machine's node does not support resumable uploads");
+            }
+            dstConn = conn;
           } catch (e) {
             opened.conn.reader.release();
             opened.conn.stream.destroy();
             if (e instanceof Fail) throw e;
+            if (e instanceof AgentError && e.reply) throw uploadFailure(e.reply, false);
             throw new Fail('transport', 502, (e as Error).message);
           }
-          return copyStreamResponse(opened.conn, dstConn, opened.stat.size, maxUpload, c.req.raw.signal, (rep) => {
-            if (!rep.ok) {
-              if (rep.code === 'too_large') throw new Fail('too_large', 413, rep.error ?? 'file too large');
-              throw new Fail(rep.code || 'failed', 502, rep.error ?? '');
-            }
-            o.onMutate?.(m.id, [rep.stat?.path ?? target.path]);
-            return { t: 'done', stat: rep.stat ?? null };
-          });
+          return copyStreamResponse(
+            opened.conn,
+            dstConn,
+            Math.max(0, opened.stat.size - offset),
+            opened.stat.size,
+            offset,
+            maxUpload,
+            c.req.raw.signal,
+            (rep) => {
+              if (!rep.ok) throw uploadFailure(rep, false);
+              o.onMutate?.(m.id, [rep.stat?.path ?? target.path]);
+              return { t: 'done', stat: rep.stat ?? null };
+            },
+          );
         },
       );
 
@@ -372,6 +577,7 @@ async function openSourceFile(
   from: string,
   fromPath: string,
   maxSize: number,
+  offset = 0,
 ): Promise<{ src: Machine; conn: AgentStream; stat: Stat }> {
   const src = ctx.machines.get(from);
   if (!src) throw new Fail('not_found', 404, 'unknown machine');
@@ -393,7 +599,7 @@ async function openSourceFile(
   let conn: AgentStream;
   try {
     ({ reply, conn } = await src.open(
-      { op: Op.FsRead, path: fromPath, offset: 0, length: maxSize + 1, max_size: maxSize },
+      { op: Op.FsRead, path: fromPath, offset, length: Math.max(0, maxSize + 1 - offset), max_size: maxSize },
       { signal: c.req.raw.signal },
     ));
   } catch (e) {
@@ -421,6 +627,11 @@ async function openSourceFile(
     conn.stream.destroy();
     throw new Fail('too_large', 413, 'file too large');
   }
+  if (offset > st.size) {
+    conn.reader.release();
+    conn.stream.destroy();
+    throw new Fail('offset_mismatch', 409, 'offset past source end');
+  }
   conn.stream.growWindow?.(BULK_STREAM_WINDOW);
   return { src, conn, stat: st };
 }
@@ -431,7 +642,9 @@ async function openSourceFile(
 function copyStreamResponse(
   srcConn: AgentStream,
   dstConn: AgentStream,
-  size: number,
+  remaining: number,
+  total: number,
+  baseOffset: number,
   limit: number,
   requestSignal: AbortSignal,
   onDone: (rep: Reply) => Record<string, unknown>,
@@ -464,19 +677,21 @@ function copyStreamResponse(
       };
       let lastSent = -1;
       let lastAt = 0;
-      void pipeAgentChunks(srcConn, dstConn, size, limit, {
+      void pipeAgentChunks(srcConn, dstConn, remaining, limit, {
         signal: stop.signal,
+        earlyReply: true,
         onProgress(sent) {
+          const combined = baseOffset + sent;
           const nowMs = Date.now();
-          if (sent === size || nowMs - lastAt >= COPY_PROGRESS_MS) {
-            lastSent = sent;
+          if (combined === total || nowMs - lastAt >= COPY_PROGRESS_MS) {
+            lastSent = combined;
             lastAt = nowMs;
-            emit({ t: 'progress', sent, total: size });
+            emit({ t: 'progress', sent: combined, total });
           }
         },
         onSent() {
-          if (lastSent !== size) emit({ t: 'progress', sent: size, total: size });
-          emit({ t: 'sent', sent: size, total: size });
+          if (lastSent !== total) emit({ t: 'progress', sent: total, total });
+          emit({ t: 'sent', sent: total, total });
         },
       })
         .then((rep) => {
@@ -615,12 +830,14 @@ export function writeParams(q: URLSearchParams): { path: string; expect?: Entry;
   return { path, expect: { path, exists: true, size, mtime } };
 }
 
-/** An upload's query: path, and replace=1 to write the file there instead
- * of taking a free name. */
-export function uploadParams(q: URLSearchParams): { path: string; replace?: true } {
+/** An upload's query (and optional X-Upload-* headers): path, replace=1 to
+ * write the file there instead of taking a free name, and optional resumable
+ * lease metadata. */
+export function uploadParams(q: URLSearchParams, headers?: Headers): { path: string; replace?: true } & ResumableMeta {
   const path = q.get('path') ?? '';
   if (!path) throw new Fail('bad_request', 400, 'path required');
-  return q.get('replace') === '1' ? { path, replace: true } : { path };
+  const meta = headers ? parseResumableMeta(q, headers) : parseResumableMeta(q, new Headers());
+  return { path, ...(q.get('replace') === '1' ? { replace: true as const } : {}), ...meta };
 }
 
 /** The status of a failure the agent answered with code, as for every
@@ -658,23 +875,34 @@ export function conflictOf(message: string): Entry {
 async function send(
   m: Machine,
   action: 'write' | 'upload',
-  params: { path: string },
+  params: Record<string, unknown> & { path: string },
   body: Uint8Array | Request,
   limit: number,
   signal: AbortSignal,
+  opts: { earlyReply?: boolean; offset?: number } = {},
 ): Promise<Result> {
-  const { conn } = await open(m, filesProtocol, action, params, { signal });
+  const wireParams = opts.earlyReply ? { ...params, earlyReply: true } : params;
+  let init: unknown;
+  let conn: AgentStream;
+  try {
+    ({ result: init, conn } = await open(m, filesProtocol, action, wireParams as never, { signal }));
+  } catch (e) {
+    if (action === 'upload') remapUploadFail(e);
+    throw e;
+  }
+  if ((opts.offset ?? 0) > 0 && !(init as { upload?: unknown }).upload) {
+    conn.reader.release();
+    conn.stream.destroy();
+    throw new Fail('outdated', 409, "the machine's node does not support resumable uploads");
+  }
   let rep: Reply;
   try {
-    rep = await sendChunks(conn, body, limit);
+    rep = await sendChunks(conn, body, limit, { earlyReply: opts.earlyReply });
   } catch (e) {
     if (e instanceof Fail) throw e;
     throw new Fail('transport', 502, (e as Error).message);
   }
-  if (!rep.ok) {
-    if (rep.code === 'too_large') throw new Fail('too_large', 413, rep.error ?? 'file too large');
-    throw agentFail(rep.code || 'failed', rep.error ?? '', rep.detail);
-  }
+  if (!rep.ok) throw uploadFailure(rep, true);
   const r = result.safeParse(rep.plugin ?? {});
   if (!r.success) throw new Fail('invalid_result', 502, `files.${action}: ${r.error.message}`);
   return r.data;
@@ -961,9 +1189,9 @@ export const filesFeature = (o: FilesOptions = {}): FilesFeature => {
       });
 
       // Copies a file directly from another machine into a folder on this
-      // machine (as /p/files/upload, supporting replace=true): reads Op.FsRead
-      // on the source machine and pipes straight into files.upload on this
-      // machine, streaming NDJSON progress back to the client.
+      // machine (as /p/files/upload, supporting replace=true and resumable
+      // uploadId/offset): reads Op.FsRead on the source machine and pipes
+      // straight into files.upload on this machine, streaming NDJSON progress.
       api.post(
         '/copy-from',
         ctx.mutating('copy_from'),
@@ -973,15 +1201,19 @@ export const filesFeature = (o: FilesOptions = {}): FilesFeature => {
             fromPath: z.string().min(1),
             path: z.string().min(1),
             replace: z.boolean().optional(),
+            uploadId: z.string().regex(UPLOAD_ID_RE).optional(),
+            offset: z.number().int().min(0).optional(),
+            sourceFingerprint: z.string().max(256).optional(),
           }),
           { limit: MAX_BODY },
         ),
         async (c) => {
-          const { from, fromPath, path, replace } = c.req.valid('json');
+          const { from, fromPath, path, replace, uploadId, offset = 0, sourceFingerprint } = c.req.valid('json');
           c.var.audit.from = from;
           c.var.audit.fromPath = fromPath;
           c.var.audit.path = path;
           if (replace) c.var.audit.replace = true;
+          if (uploadId) c.var.audit.uploadId = uploadId;
           assertLocalHubPathAllowed({
             machine: c.var.machine,
             level: c.var.level,
@@ -989,40 +1221,60 @@ export const filesFeature = (o: FilesOptions = {}): FilesFeature => {
             paths: [path],
             settingsPath: ctx.settings.path,
           });
-          const opened = await openSourceFile(ctx, c, from, fromPath, maxUpload);
+          const opened = await openSourceFile(ctx, c, from, fromPath, maxUpload, offset);
           c.var.audit.size = opened.stat.size;
-          const params = replace ? { path, replace: true } : { path };
+          const params = {
+            path,
+            ...(replace ? { replace: true } : {}),
+            earlyReply: true,
+            ...(uploadId ? { uploadId, offset, totalBytes: opened.stat.size } : {}),
+            ...(sourceFingerprint ? { sourceFingerprint } : {}),
+          };
           let dstConn: AgentStream;
           try {
-            ({ conn: dstConn } = await open(c.var.machine, filesProtocol, 'upload', params, { signal: c.req.raw.signal }));
+            const { result: init, conn } = await open(c.var.machine, filesProtocol, 'upload', params, { signal: c.req.raw.signal });
+            if (offset > 0 && !init.upload) {
+              conn.reader.release();
+              conn.stream.destroy();
+              throw new Fail('outdated', 409, "the machine's node does not support resumable uploads");
+            }
+            dstConn = conn;
           } catch (e) {
             opened.conn.reader.release();
             opened.conn.stream.destroy();
-            throw e;
+            remapUploadFail(e);
           }
-          return copyStreamResponse(opened.conn, dstConn, opened.stat.size, maxUpload, c.req.raw.signal, (rep) => {
-            if (!rep.ok) {
-              if (rep.code === 'too_large') throw new Fail('too_large', 413, rep.error ?? 'file too large');
-              throw agentFail(rep.code || 'failed', rep.error ?? '', rep.detail);
-            }
-            const parsed = result.safeParse(rep.plugin ?? {});
-            if (!parsed.success) throw new Fail('invalid_result', 502, `files.copy_from: ${parsed.error.message}`);
-            noteMutated(c.var.machine.id, [path, ...(parsed.data.paths ?? [])]);
-            return { t: 'done', result: parsed.data };
-          });
+          return copyStreamResponse(
+            opened.conn,
+            dstConn,
+            Math.max(0, opened.stat.size - offset),
+            opened.stat.size,
+            offset,
+            maxUpload,
+            c.req.raw.signal,
+            (rep) => {
+              if (!rep.ok) throw uploadFailure(rep, true);
+              const parsed = result.safeParse(rep.plugin ?? {});
+              if (!parsed.success) throw new Fail('invalid_result', 502, `files.copy_from: ${parsed.error.message}`);
+              noteMutated(c.var.machine.id, [path, ...(parsed.data.paths ?? [])]);
+              return { t: 'done', result: parsed.data };
+            },
+          );
         },
       );
 
       // Uploads a file from the browser (the body, at most MAX_UPLOAD bytes)
       // into a folder: under a free name, or over the file there with
-      // replace=1. The body streams to the machine, which writes nothing
-      // there until all of it came.
+      // replace=1. Supports leased resumable uploads (uploadId/offset) and
+      // duplex earlyReply on ENOSPC.
       api.post('/upload', ctx.mutating('upload'), async (c) => {
-        const p = uploadParams(queryOf(c));
+        const p = uploadParams(queryOf(c), c.req.raw.headers);
         const size = contentLength(c.req.raw);
+        const offset = p.offset ?? 0;
         auditTargets(c.var.audit, p);
         c.var.audit.size = size;
         if (p.replace) c.var.audit.replace = true;
+        if (p.uploadId) c.var.audit.uploadId = p.uploadId;
         assertLocalHubPathAllowed({
           machine: c.var.machine,
           level: c.var.level,
@@ -1030,65 +1282,54 @@ export const filesFeature = (o: FilesOptions = {}): FilesFeature => {
           paths: [p.path],
           settingsPath: ctx.settings.path,
         });
-        if (size > maxUpload) throw new Fail('too_large', 413, `more than ${maxUpload} bytes`);
-        const r = await send(c.var.machine, 'upload', p, c.req.raw, maxUpload, c.req.raw.signal);
+        if (size > maxUpload || (size >= 0 && offset + size > maxUpload) || (p.totalBytes !== undefined && p.totalBytes > maxUpload)) {
+          throw new Fail('too_large', 413, `more than ${maxUpload} bytes`);
+        }
+        const remainingLimit = Math.max(0, maxUpload - offset);
+        const r = await send(c.var.machine, 'upload', p, c.req.raw, remainingLimit, c.req.raw.signal, {
+          earlyReply: true,
+          offset,
+        });
         noteMutated(c.var.machine.id, [p.path, ...(r.paths ?? [])]);
         noStore(c);
         return c.json(r);
       });
 
-      // Copies a file directly from another machine into a folder on this
-      // machine (as /p/files/upload, supporting replace=true): reads Op.FsRead
-      // on the source machine and pipes straight into files.upload on this
-      // machine, streaming NDJSON progress back to the client.
-      api.post(
-        '/copy-from',
-        ctx.mutating('copy_from'),
-        jsonBody(
-          z.object({
-            from: z.string().min(1),
-            fromPath: z.string().min(1),
-            path: z.string().min(1),
-            replace: z.boolean().optional(),
-          }),
-          { limit: MAX_BODY },
-        ),
-        async (c) => {
-          const { from, fromPath, path, replace } = c.req.valid('json');
-          c.var.audit.from = from;
-          c.var.audit.fromPath = fromPath;
-          c.var.audit.path = path;
-          if (replace) c.var.audit.replace = true;
-          assertLocalHubPathAllowed({
-            machine: c.var.machine,
-            level: c.var.level,
-            action: HubFileAction.Upload,
-            paths: [path],
-            settingsPath: ctx.settings.path,
-          });
-          const opened = await openSourceFile(ctx, c, from, fromPath, maxUpload);
-          c.var.audit.size = opened.stat.size;
-          const params = replace ? { path, replace: true } : { path };
-          let dstConn: AgentStream;
-          try {
-            ({ conn: dstConn } = await open(c.var.machine, filesProtocol, 'upload', params, { signal: c.req.raw.signal }));
-          } catch (e) {
-            opened.conn.reader.release();
-            opened.conn.stream.destroy();
-            throw e;
+      // Queries persisted byte offset and lease expiry of a resumable explorer upload.
+      api.get('/uploads/:uploadId', ctx.writable, async (c) => {
+        const uploadId = c.req.param('uploadId') ?? '';
+        if (!UPLOAD_ID_RE.test(uploadId)) throw new Fail('bad_request', 400, 'invalid uploadId');
+        let res;
+        try {
+          res = await ctx.call(c.var.machine, filesProtocol, 'uploadQuery', { uploadId }, { signal: c.req.raw.signal });
+        } catch (e) {
+          if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message)) {
+            throw new Fail('not_found', 404, 'upload not found');
           }
-          return copyStreamResponse(opened.conn, dstConn, opened.stat.size, maxUpload, c.req.raw.signal, (rep) => {
-            if (!rep.ok) {
-              if (rep.code === 'too_large') throw new Fail('too_large', 413, rep.error ?? 'file too large');
-              throw agentFail(rep.code || 'failed', rep.error ?? '', rep.detail);
-            }
-            const parsed = result.safeParse(rep.plugin ?? {});
-            if (!parsed.success) throw new Fail('invalid_result', 502, `files.copy_from: ${parsed.error.message}`);
-            noteMutated(c.var.machine.id, [path, ...(parsed.data.paths ?? [])]);
-            return { t: 'done', result: parsed.data };
-          });
-        },
-      );
+          throw e;
+        }
+        if (!res.lease) throw new Fail('not_found', 404, 'upload not found');
+        noStore(c);
+        return c.json(res.lease);
+      });
+
+      // Explicitly aborts and deletes a resumable explorer upload's staged temp file.
+      api.delete('/uploads/:uploadId', ctx.mutating('upload_abort'), async (c) => {
+        const uploadId = c.req.param('uploadId') ?? '';
+        if (!UPLOAD_ID_RE.test(uploadId)) throw new Fail('bad_request', 400, 'invalid uploadId');
+        c.var.audit.uploadId = uploadId;
+        try {
+          const res = await ctx.call(c.var.machine, filesProtocol, 'uploadAbort', { uploadId }, { signal: c.req.raw.signal });
+          noStore(c);
+          return c.json(res);
+        } catch (e) {
+          if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message)) {
+            noStore(c);
+            return c.json({ removed: false });
+          }
+          throw e;
+        }
+      });
 
       // Reveal in Finder: only for the hub's own machine (its agent runs on
       // the hub's host) and a client on that host, whose screen the window

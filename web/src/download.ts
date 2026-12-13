@@ -31,7 +31,7 @@ export function canDownload(m: string): boolean {
   return !(hostMode() === 'local' && useStore.getState().machines[m]?.kind === 'local');
 }
 
-export type DownloadStatus = 'starting' | 'downloading' | 'done' | 'failed' | 'cancelled';
+export type DownloadStatus = 'starting' | 'downloading' | 'interrupted' | 'done' | 'failed' | 'cancelled';
 
 export interface Download {
   id: string;
@@ -62,7 +62,7 @@ export interface Download {
  * unknown: the hub has not seen the id yet, or no longer knows it. */
 export interface DownloadEvent {
   id: string;
-  state: 'running' | 'done' | 'failed' | 'cancelled' | 'unknown';
+  state: 'running' | 'interrupted' | 'done' | 'failed' | 'cancelled' | 'unknown';
   sent?: number;
   total?: number;
   name?: string;
@@ -200,7 +200,16 @@ export function downloadEvent(ev: DownloadEvent) {
     // somehow, as the browser's downloads tell. Before its request arrives,
     // a download is not known yet.
     if (l.cancelling) end(ev.id, { status: 'cancelled' });
-    else if (x.status === 'downloading') end(ev.id, { status: 'failed', error: 'lost' });
+    else if (x.status === 'downloading' || x.status === 'interrupted') end(ev.id, { status: 'failed', error: 'lost' });
+    return;
+  }
+  if (ev.state === 'interrupted') {
+    if (l.timer) {
+      clearTimeout(l.timer);
+      l.timer = undefined;
+    }
+    l.speed = new Speed();
+    list.patch(ev.id, { ...p, status: 'interrupted', waiting: undefined, sent, speed: 0, error: ev.error || 'interrupted' });
     return;
   }
   if (ev.state !== 'running') {
@@ -212,10 +221,10 @@ export function downloadEvent(ev: DownloadEvent) {
     clearTimeout(l.timer);
     l.timer = undefined;
   }
-  const first = x.status === 'starting' || p.name !== undefined || p.size !== undefined;
+  const first = x.status === 'starting' || x.status === 'interrupted' || p.name !== undefined || p.size !== undefined;
   const speed = l.speed.add(sent, first);
   if (speed === undefined) return;
-  list.patch(ev.id, { ...p, status: 'downloading', waiting: undefined, sent, speed });
+  list.patch(ev.id, { ...p, status: 'downloading', waiting: undefined, error: undefined, sent, speed });
 }
 
 /** Cancels a download: the hub breaks off the response, so the browser's
@@ -240,8 +249,31 @@ export function cancelAllDownloads() {
   for (const x of useDownloads.getState().active) cancelDownload(x.id);
 }
 
-/** Downloads the same paths again. */
+/** Resumes an interrupted download in place through Electron's DownloadItem
+ * when available and resumable; otherwise falls back to starting a fresh
+ * download of the same paths. */
+export async function resumeDownload(x: Download): Promise<void> {
+  if (hostCaps().downloads) {
+    conn.send({ t: 'download.watch', ids: [x.id] });
+    const res = await host().downloads.resume(x.id);
+    if (res === 'resumed') {
+      if (find(x.id)) list.patch(x.id, { status: 'downloading', waiting: undefined, error: undefined });
+      return;
+    }
+  }
+  if (find(x.id)) {
+    conn.send({ t: 'download.cancel', id: x.id });
+    end(x.id, { status: 'cancelled' });
+  }
+  startDownload(x.m, x.paths);
+}
+
+/** Downloads the same paths again, resuming in place if interrupted. */
 export function retryDownload(x: Download) {
+  if (x.status === 'interrupted') {
+    void resumeDownload(x);
+    return;
+  }
   startDownload(x.m, x.paths);
 }
 

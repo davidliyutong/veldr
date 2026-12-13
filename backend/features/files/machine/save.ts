@@ -15,7 +15,7 @@
 // (partial_write). Through a symbolic link the link's target is written
 // (the caller resolves it); the link stays.
 import { randomBytes } from 'node:crypto';
-import { close, constants, fchmod, fstat, fstatSync, fsync, ftruncate, lstatSync, read, unlinkSync, write, type Stats } from 'node:fs';
+import { close, constants, fstat, fstatSync, fsync, ftruncate, lstatSync, read, unlinkSync, write, type Stats } from 'node:fs';
 import {
   chmod,
   lstat,
@@ -33,9 +33,17 @@ import { posix } from 'node:path';
 import { promisify } from 'node:util';
 import { Fail } from '#shared/lib/fail.ts';
 import { ChunkReader } from '#shared/proto/agentproto/index.ts';
-import { notePending, UPLOAD_TEMP_PREFIX } from '#machine/pending.ts';
+import { UPLOAD_TEMP_PREFIX } from '#machine/pending.ts';
 import { codeOf, errCode } from '#machine/guard.ts';
 import { openNoLinks, renameNoReplace } from '#machine/sys/fs.ts';
+import {
+  LeasedUploadStore,
+  PartialWriteError,
+  numberedPath,
+  receiveChunks,
+  type UploadMode,
+  type UploadLeaseState,
+} from '#machine/uploads.ts';
 import type { Entry } from '../protocol.ts';
 import { entryOf } from './stat.ts';
 
@@ -44,15 +52,12 @@ const writeAsync = promisify(write);
 const syncAsync = promisify(fsync);
 const readAsync = promisify(read);
 const fstatAsync = promisify(fstat);
-const fchmodAsync = promisify(fchmod);
 const truncateAsync = promisify(ftruncate);
 const closeAsync = promisify(close);
 const saving = new Map<string, Promise<unknown>>();
 
 /** Prefix of private 0600 temporary files streamed beside upload targets. */
 export const UPLOAD_TMP_PREFIX = UPLOAD_TEMP_PREFIX;
-
-const defaultFileMode = (): number => 0o666 & ~process.umask();
 
 /** A save rechecks the descriptor after earlier writes to the same inode,
  * including writes through another hard link. */
@@ -115,19 +120,14 @@ export interface Expect {
 }
 
 /** A write that failed after the file was truncated: the file may hold
- * part of the text. */
-export class PartialError extends Error {
-  readonly cause: unknown;
-  constructor(cause: unknown) {
-    super(cause instanceof Error ? cause.message : String(cause));
-    this.cause = cause;
-  }
-}
+ * part of the text. Re-exported from machine/uploads.ts so both save and
+ * upload share one type. */
+export { PartialWriteError as PartialError };
 
 /** The failure of a save as the plugin answers it: partial_write with the
  * cause's code (no_space…) as its message, which the UIs show with it. */
 export function saveErr(e: unknown): Fail {
-  if (e instanceof PartialError) return new Fail('partial_write', 500, codeOf(e.cause).code);
+  if (e instanceof PartialWriteError) return new Fail('partial_write', 500, codeOf(e.cause).code);
   return codeOf(e);
 }
 
@@ -282,7 +282,7 @@ export async function createFile(p: string, src: Source, w: Expect, fill: Fill =
         await fillSynced(fd, src, fill);
       } catch (e) {
         removeOwn(real, fd);
-        throw codeOf(e instanceof PartialError ? e.cause : e);
+        throw codeOf(e instanceof PartialWriteError ? e.cause : e);
       }
       return entryOf(p, await fstatAsync(fd));
     });
@@ -296,7 +296,7 @@ async function fillSynced(fd: number, src: Source, fill: Fill): Promise<void> {
     await fill(fd, src);
     await syncAsync(fd);
   } catch (e) {
-    throw new PartialError(e);
+    throw new PartialWriteError(e);
   }
 }
 
@@ -320,27 +320,17 @@ function removeOwn(p: string, fd: number): void {
   }
 }
 
-/** Receives a ChunkWriter body (at most limit bytes) with sink. It reads
- * the body to its end marker whatever happens (a full disk, too much
- * text): the hub sends all of it before it reads the answer. A body that
- * breaks off throws. */
-export async function receive(chunks: ChunkReader, limit: number, sink: (b: Buffer) => Promise<void> | void): Promise<void> {
-  let n = 0;
-  let err: unknown = null;
-  for await (const b of chunks) {
-    if (err) continue;
-    n += b.length;
-    if (n > limit) {
-      err = new Fail('too_large', 413, `more than ${limit} bytes`);
-      continue;
-    }
-    try {
-      await sink(b);
-    } catch (e) {
-      err = e;
-    }
-  }
-  if (err) throw err;
+/** Receives a ChunkWriter body (at most limit bytes) with sink. When earlyStop
+ * is false (default / older hub), reads the body to its end marker whatever
+ * happens so yamux never deadlocks; when earlyStop is true (new hub declaring
+ * earlyReply), throws immediately on the first error. */
+export async function receive(
+  chunks: ChunkReader,
+  limit: number,
+  sink: (b: Buffer) => Promise<void> | void,
+  earlyStop = false,
+): Promise<void> {
+  await receiveChunks(chunks, limit, sink, { earlyStop });
 }
 
 /** Receives an editor's text in full. */
@@ -360,6 +350,8 @@ export interface UploadFileOptions {
    * while it exists, for housekeeping to remove it if the node ends
    * meanwhile (#machine/pending.ts). */
   pending?: string;
+  /** Shared leased upload store (creates a transient one when omitted). */
+  store?: LeasedUploadStore;
   /** Target path (guard-checked; links resolved when replace is set). */
   path: string;
   /** Incoming ChunkWriter body. */
@@ -368,6 +360,22 @@ export interface UploadFileOptions {
   limit: number;
   /** Replace path instead of claiming a free name (path, name-1.ext…). */
   replace?: boolean;
+  /** Explicit conflict mode (takes precedence over replace when set). */
+  mode?: UploadMode;
+  /** Optional preservation mtime in Unix ms. */
+  mtimeMs?: number;
+  /** Resumable upload token. */
+  uploadId?: string;
+  /** Client's starting byte offset when resuming. */
+  offset?: number;
+  /** Declared total file size in bytes. */
+  totalBytes?: number;
+  /** Client source fingerprint for resume integrity validation. */
+  sourceFingerprint?: string;
+  /** True when the hub listens concurrently for early errors. */
+  earlyReply?: boolean;
+  /** Called right after staging/resume is ready and before reading chunks. */
+  onReady?: (lease?: UploadLeaseState) => Promise<void>;
   /** Non-replacing rename (machine/sys renameNoReplace; injectable for tests). */
   rename?: (from: string, to: string) => void;
   /** Atomic replacing rename (fs.promises.rename; injectable for tests). */
@@ -385,176 +393,42 @@ export async function checkUploadReplaceTarget(p: string): Promise<void> {
   if (lfi && !lfi.isFile() && !lfi.isSymbolicLink()) throw notRegular(p);
 }
 
-/** Streams an upload directly into a private 0600 temp file in the target's
- * parent directory (same filesystem, 1x disk I/O) and atomically renames it
- * into place:
- *   - Without replace: atomically claims the first free name via renameNoReplace
- *     and applies umask-filtered permissions via fchmod on the open fd.
- *   - With replace: creates atomically when absent; when a regular file exists,
- *     opens it with openNoLinks (O_WRONLY | O_NOFOLLOW) to verify permissions
- *     and symlink safety, then atomically swaps it in place for single-link
- *     owned files on the same filesystem (preserving mode), or rewrites in place
- *     for hard-linked / foreign-owned files so hard links and inode stay intact.
- *   - Falls back to staging + copy ONLY when the parent directory is unwritable
- *     for replace (e.g. 0555 dir with a writable file) or on EXDEV. */
+/** Streams an upload through the unified machine LeasedUploadStore:
+ * private 0600 temp file beside the target via openNoLinks, atomic rename or
+ * hard-link-safe in-place rewrite, read-only-dir fallback staging, leased
+ * resume when uploadId is given, and early-stop when earlyReply is set. */
 export async function uploadFile(opts: UploadFileOptions): Promise<Entry> {
-  const { base, path: abs, chunks, limit, replace = false } = opts;
-  const renameNoRep = opts.rename ?? renameNoReplace;
-  const replaceRename = opts.replaceRename ?? renameAsync;
+  const store = opts.store ?? new LeasedUploadStore({ hostDir: opts.pending, baseDir: opts.base });
   const fill = opts.fill ?? copyInto;
-
-  let realDir = '';
-  let tmpPath = '';
-  let fd = -1;
-  let tempErr: unknown;
-  try {
-    realDir = await realpath(dirname(abs));
-    opts.checkDir?.(join(realDir, basename(abs)));
-    for (let i = 0; i < 100 && fd < 0; i++) {
-      const candidate = join(realDir, `${UPLOAD_TMP_PREFIX}${randomBytes(8).toString('hex')}`);
-      try {
-        fd = openNoLinks(
-          candidate,
-          constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_NOCTTY,
-          0o600,
-        );
-        tmpPath = candidate;
-      } catch (e) {
-        if (errCode(e) !== 'EEXIST') throw e;
-      }
-    }
-    if (fd < 0) throw new Fail('exists', 409, `no free temp name in ${realDir}`);
-  } catch (e) {
-    tempErr = e;
-  }
-
-  if (fd < 0) {
-    const code = errCode(tempErr);
-    if (replace && (code === 'EACCES' || code === 'EPERM' || code === 'EROFS')) {
-      return await staged(base, chunks, limit, (src) => writeFile(abs, src, { force: true }, fill));
-    }
-    if (code === 'ELOOP') throw conflict(abs, await lstatOrNull(abs));
-    throw codeOf(tempErr);
-  }
-
-  const unnote = await notePending(opts.pending, tmpPath);
-  let size = 0;
-  let committed = false;
-  try {
-    await receive(chunks, limit, async (b) => {
-      for (let off = 0; off < b.length;) {
-        off += (await writeAsync(fd, b, off, b.length - off, size + off)).bytesWritten;
-      }
-      size += b.length;
-    });
-    await syncAsync(fd);
-
-    if (!isOwnPath(tmpPath, fd)) throw conflict(abs, await lstatOrNull(abs));
-
-    if (!replace) {
-      if (fill !== copyInto) return await createFree(abs, fileSource(fd, size), fill);
-      const realBase = join(realDir, basename(abs));
-      const mode = defaultFileMode();
-      for (let i = 0; i < 1000; i++) {
-        const destReal = numbered(realBase, i);
-        const destDisplay = numbered(abs, i);
-        if (!isOwnPath(tmpPath, fd)) throw conflict(destDisplay, await lstatOrNull(destReal));
-        try {
-          renameNoRep(tmpPath, destReal);
-          committed = true;
-        } catch (e) {
-          const code = errCode(e);
-          if (code === 'EEXIST') continue;
-          if (code === 'EXDEV') return await createFree(abs, fileSource(fd, size), fill);
-          throw codeOf(e);
-        }
-        await fchmodAsync(fd, mode);
-        return entryOf(destDisplay, await fstatAsync(fd));
-      }
-      throw new Fail('exists', 409, `no free name for ${abs}`);
-    }
-
-    // replace === true
-    const real = join(realDir, basename(abs));
-    if (fill !== copyInto) return await writeFile(abs, fileSource(fd, size), { force: true }, fill);
-
-    const lfi = await lstatOrNull(real);
-    if (lfi && !lfi.isFile() && !lfi.isSymbolicLink()) throw notRegular(abs);
-    if (!lfi) {
-      if (!isOwnPath(tmpPath, fd)) throw conflict(abs, await lstatOrNull(real));
-      try {
-        renameNoRep(tmpPath, real);
-        committed = true;
-        await fchmodAsync(fd, defaultFileMode());
-        return entryOf(abs, await fstatAsync(fd));
-      } catch (e) {
-        const code = errCode(e);
-        if (code === 'EXDEV') return await writeFile(abs, fileSource(fd, size), { force: true }, fill);
-        if (code !== 'EEXIST') throw codeOf(e);
-      }
-    }
-
-    let existingFd: number;
-    try {
-      existingFd = openNoLinks(real, constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_NOCTTY);
-    } catch (e) {
-      switch (errCode(e)) {
-        case 'ENOENT': {
-          if (!isOwnPath(tmpPath, fd)) throw conflict(abs, await lstatOrNull(real));
-          try {
-            renameNoRep(tmpPath, real);
-            committed = true;
-            await fchmodAsync(fd, defaultFileMode());
-            return entryOf(abs, await fstatAsync(fd));
-          } catch (re) {
-            if (errCode(re) === 'EEXIST' || errCode(re) === 'EXDEV') {
-              return await writeFile(abs, fileSource(fd, size), { force: true }, fill);
-            }
-            throw codeOf(re);
-          }
-        }
-        case 'ELOOP':
-          throw conflict(abs, await lstatOrNull(real));
-        case 'EISDIR':
-        case 'ENXIO':
-          throw notRegular(abs);
-      }
-      throw codeOf(e);
-    }
-
-    try {
-      return await withFileWrite(abs, existingFd, async () => {
-        const cur = await fstatAsync(existingFd);
-        if (!cur.nlink) throw conflict(abs, await lstatOrNull(real));
-        const own = await fstatAsync(fd);
-        const sameOwner = process.geteuid === undefined || cur.uid === process.geteuid();
-        if (cur.nlink === 1 && cur.dev === own.dev && sameOwner && isOwnPath(tmpPath, fd) && isOwnPath(real, existingFd)) {
-          await fchmodAsync(fd, cur.mode & 0o777);
-          try {
-            await replaceRename(tmpPath, real);
-            committed = true;
-            return entryOf(abs, await fstatAsync(fd));
-          } catch (e) {
-            if (errCode(e) !== 'EXDEV') throw codeOf(e);
-            await fchmodAsync(fd, 0o600).catch(() => {});
-          }
-        }
-        try {
-          await truncateAsync(existingFd, 0);
-        } catch (e) {
-          throw codeOf(e);
-        }
-        await fillSynced(existingFd, fileSource(fd, size), fill);
-        return entryOf(abs, await fstatAsync(existingFd));
-      });
-    } finally {
-      await closeAsync(existingFd).catch(() => {});
-    }
-  } finally {
-    if (!committed) removeOwn(tmpPath, fd);
-    await closeAsync(fd).catch(() => {});
-    await unnote();
-  }
+  const mode: UploadMode = opts.mode ?? (opts.replace ? 'overwrite' : 'rename');
+  const res = await store.receiveAndCommit({
+    path: opts.path,
+    mode,
+    mtimeMs: opts.mtimeMs,
+    chunks: opts.chunks,
+    limit: opts.limit,
+    uploadId: opts.uploadId,
+    offset: opts.offset,
+    totalBytes: opts.totalBytes,
+    sourceFingerprint: opts.sourceFingerprint,
+    earlyReply: opts.earlyReply,
+    base: opts.base,
+    pending: opts.pending,
+    onReady: opts.onReady,
+    checkDir: opts.checkDir,
+    rename: opts.rename ?? renameNoReplace,
+    replaceRename: opts.replaceRename ?? renameAsync,
+    fill,
+    fallbackWrite: async (targetPath, src) => {
+      const e = await writeFile(targetPath, src, { force: true }, fill);
+      return { path: e.path, stat: await stat(e.path) };
+    },
+    fallbackCreateFree: async (targetPath, src) => {
+      const e = await createFree(targetPath, src, fill);
+      return { path: e.path, stat: await stat(e.path) };
+    },
+  });
+  return entryOf(res.path, res.stat);
 }
 
 /** Receives an upload into a new file (0600) of the data directory's
@@ -617,14 +491,7 @@ export async function pruneStaged(base: string, now: Date, retention = STAGING_R
 
 /** p for i 0, else p with -i before its extension (a name that is all
  * extension, .env, gets it at the end). */
-export function numbered(p: string, i: number): string {
-  if (i === 0) return p;
-  const dir = dirname(p);
-  const base = basename(p);
-  let ext = posix.extname(base);
-  if (ext === base) ext = '';
-  return join(dir, `${base.slice(0, base.length - ext.length)}-${i}${ext}`);
-}
+export const numbered = numberedPath;
 
 /** Creates p or, when that is taken, the first free name-1.ext,
  * name-2.ext… (a new file, never one that is there) and writes src into it. */

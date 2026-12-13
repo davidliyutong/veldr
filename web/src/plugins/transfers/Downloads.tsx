@@ -7,7 +7,7 @@
 // Source Path). The same design as the uploads (Transfers.tsx); see
 // download.ts.
 
-import { ArrowDownToLine, Copy, ExternalLink, FolderOpen, FolderSearch, RotateCw, X } from 'lucide-react';
+import { ArrowDownToLine, Copy, ExternalLink, FolderOpen, FolderSearch, Play, RotateCw, X } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { t } from '../../i18n';
 import type { MenuEntry } from '../../contextMenu';
@@ -24,6 +24,7 @@ import {
   forgetDownload,
   openDownload,
   restoreDownloadHistory,
+  resumeDownload,
   retryDownload,
   revealDownload,
   useSavedDownloads,
@@ -50,6 +51,10 @@ export function downloadDetail(x: Download): string {
       const line = t('transfers.progress', { sent: formatSize(x.sent), size: formatSize(x.size), speed });
       return x.speed > 0 ? `${line} · ${t('transfers.left', { time: duration(((x.size - x.sent) * 1000) / x.speed) })}` : line;
     }
+    case 'interrupted': {
+      const label = t('downloads.interrupted');
+      return x.size !== undefined ? `${label} · ${formatSize(x.sent)} / ${formatSize(x.size)}` : label;
+    }
     case 'done':
       return x.ended !== undefined
         ? t('transfers.doneIn', { size: formatSize(x.sent), time: duration(x.ended - x.started), speed: formatSize(Math.round(x.speed)) })
@@ -65,6 +70,7 @@ export function downloadDetail(x: Download): string {
  * its source on the machine, and the row's own actions. */
 export function downloadMenu(x: Download, saved: { path: string; open: boolean } | undefined): MenuEntry[] {
   const running = x.status === 'starting' || x.status === 'downloading';
+  const interrupted = x.status === 'interrupted';
   const opener = serviceRegistry.peek(FileOpenerService);
   const one = x.paths.length === 1 ? x.paths[0] : undefined;
   const known = !!useStore.getState().machines[x.m];
@@ -94,10 +100,17 @@ export function downloadMenu(x: Download, saved: { path: string; open: boolean }
       run: () => void copyWithFeedback(x.paths.join('\n')),
     },
     'sep',
-    running
-      ? { label: t('downloads.cancel'), icon: <X />, danger: true, run: () => void confirmCancel(x.name, () => cancelDownload(x.id)) }
-      : { label: t('downloads.retry'), icon: <RotateCw />, disabled: !known, run: () => retryDownload(x) },
-    ...(running ? [] : [{ label: t('transfers.forget'), icon: <X />, run: () => forgetDownload(x.id) }]),
+    ...(interrupted
+      ? [
+          { label: t('downloads.resume'), icon: <Play />, disabled: !known, run: () => void resumeDownload(x) },
+          { label: t('downloads.cancel'), icon: <X />, danger: true, run: () => cancelDownload(x.id) },
+        ]
+      : running
+        ? [{ label: t('downloads.cancel'), icon: <X />, danger: true, run: () => void confirmCancel(x.name, () => cancelDownload(x.id)) }]
+        : [
+            { label: t('downloads.retry'), icon: <RotateCw />, disabled: !known, run: () => retryDownload(x) },
+            { label: t('transfers.forget'), icon: <X />, run: () => forgetDownload(x.id) },
+          ]),
   ];
 }
 
@@ -126,6 +139,20 @@ function Row({ x }: { x: Download }) {
 function Actions({ x }: { x: Download }) {
   const saved = useSavedDownloads((s) => (x.status === 'done' ? s[x.id] : undefined));
   const known = useStore((s) => !!s.machines[x.m]);
+  if (x.status === 'interrupted') {
+    return (
+      <>
+        <IconButton
+          icon={Play}
+          label={t('downloads.resume')}
+          data-download-resume=""
+          disabledReason={known ? undefined : 'offline'}
+          onPress={() => void resumeDownload(x)}
+        />
+        <IconButton icon={X} label={t('downloads.cancel')} data-download-cancel="" onPress={() => cancelDownload(x.id)} />
+      </>
+    );
+  }
   return (
     <>
       {saved?.open && (
@@ -143,7 +170,7 @@ function Actions({ x }: { x: Download }) {
   );
 }
 
-const running = (x: Download) => x.status === 'starting' || x.status === 'downloading';
+const running = (x: Download) => x.status === 'starting' || x.status === 'downloading' || x.status === 'interrupted';
 
 /** The downloads of this browser, as the popover lists them. */
 export const downloadsSection: TransferSection<Download> = {

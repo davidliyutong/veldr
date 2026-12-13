@@ -136,6 +136,15 @@ export const usage = z.object({
 });
 export type Usage = z.infer<typeof usage>;
 
+/** Leased resumable upload state reported by files.uploadQuery or upload handshake. */
+export const uploadLease = z.object({
+  uploadId: z.string(),
+  offset: z.number().int().min(0),
+  totalBytes: z.number().int().min(0),
+  leaseExpiresAt: z.number(),
+});
+export type UploadLease = z.infer<typeof uploadLease>;
+
 export const filesProtocol = defineProtocol('files', {
   /** The state of paths, in their order. The agent waits at most 10 s for
    * them (a dead mount) and runs at most 8 stats at once. */
@@ -201,8 +210,38 @@ export const filesProtocol = defineProtocol('files', {
   },
   /** A file into path under a free name (name-1.ext… when taken), or with
    * replace over the file there; received in full before anything at path
-   * changes. Streams (above). */
-  upload: { params: z.object({ path, replace: z.boolean().optional() }), result: z.object({}), stream: true },
+   * changes. Optional uploadId/offset/totalBytes/sourceFingerprint enable
+   * leased resumable staging; earlyReply enables duplex early-stop on error.
+   * Streams (above). */
+  upload: {
+    params: z.object({
+      path,
+      replace: z.boolean().optional(),
+      mode: z.enum(['overwrite', 'rename', 'skip', 'fail']).optional(),
+      uploadId: z.string().optional(),
+      offset: z.number().int().min(0).optional(),
+      totalBytes: z.number().int().min(0).optional(),
+      sourceFingerprint: z.string().optional(),
+      mtimeMs: z.number().optional(),
+      earlyReply: z.boolean().optional(),
+    }),
+    result: z.object({
+      upload: uploadLease.optional(),
+    }),
+    stream: true,
+  },
+  /** Queries persisted byte offset and lease expiry of a resumable upload. */
+  uploadQuery: {
+    params: z.object({ uploadId: z.string().min(1) }),
+    result: z.object({ lease: uploadLease.nullable() }),
+    timeoutMs: 15_000,
+  },
+  /** Explicitly aborts and deletes a resumable upload's staged temp file and lease. */
+  uploadAbort: {
+    params: z.object({ uploadId: z.string().min(1) }),
+    result: z.object({ removed: z.boolean() }),
+    timeoutMs: 15_000,
+  },
   /** Shows path in the system's file manager (the hub asks only for its
    * own machine, for a client on its host). */
   reveal: { params: z.object({ path }), result, timeoutMs: 30_000 },

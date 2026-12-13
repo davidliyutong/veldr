@@ -31,11 +31,17 @@
 // (the own executable is the running one) before it is used or cached.
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { createGunzip, gzip } from 'node:zlib';
+import {
+  ArtifactChecksumError,
+  DEFAULT_PART_RETENTION_MS,
+  downloadArtifactResumable,
+  pruneArtifactCache,
+} from '#shared/artifacts/downloader.ts';
 import { waitForResult } from '#shared/lib/wait.ts';
 import { archiveMember, archiveName, bareName, type BuildDigests, type BuildPayload } from './builds.ts';
 import { DeployCode, Unsupported } from './errors.ts';
@@ -222,23 +228,15 @@ export async function download(
   return collect(res.body as unknown as AsyncIterable<Uint8Array>, max, url);
 }
 
-/** Applies the cache's retention: what was not used for CACHE_RETENTION_MS
- * goes. */
+/** Applies the cache's retention: unused cached archives/manifests go after
+ * CACHE_RETENTION_MS (14d), and incomplete `.part` / `.part.json` files go
+ * after 24h without following symlinks. */
 export async function pruneCache(cacheDir: string, now = Date.now()): Promise<void> {
-  let names: string[];
-  try {
-    names = await readdir(cacheDir);
-  } catch {
-    return;
-  }
-  for (const f of names) {
-    const p = join(cacheDir, f);
-    try {
-      if (now - (await stat(p)).mtimeMs > CACHE_RETENTION_MS) await rm(p, { force: true });
-    } catch {
-      // gone
-    }
-  }
+  await pruneArtifactCache(cacheDir, {
+    nowMs: now,
+    retentionMs: CACHE_RETENTION_MS,
+    partRetentionMs: DEFAULT_PART_RETENTION_MS,
+  });
 }
 
 const exists = (p: string) =>
@@ -555,20 +553,31 @@ export class Release {
         `no machine build for ${key} (${reasons.join('; ')}); put ${archiveName(key)} of the release into the hub's --agent-dir`,
       );
     }
-    let r: { bytes: Buffer; digest: string };
     try {
-      r = await download(url, MAX_ARCHIVE, ARCHIVE_TIMEOUT_MS, { signal, fetch: this.o.fetch });
-      archiveOK(r);
+      // Stream directly to disk with Range + If-Range resume and streaming
+      // SHA-256 verification (avoids buffering 55-256 MiB via Buffer.concat).
+      await downloadArtifactResumable({
+        url,
+        dest: file,
+        maxBytes: MAX_ARCHIVE,
+        expectedSha256: d.archive,
+        timeoutMs: ARCHIVE_TIMEOUT_MS,
+        fetch: this.o.fetch,
+        signal,
+        keepPartOnError: true,
+        fileMode: 0o600,
+        dirMode: 0o700,
+      });
     } catch (e) {
       if (signal?.aborted) throw e;
-      reasons.push(`the download failed: ${(e as Error).message}`);
-      this.log(`machine build ${key}: the download from ${url} failed: ${(e as Error).message}`);
+      const why = e instanceof ArtifactChecksumError ? `sha256 ${e.got} is not the release's ${e.expected}` : (e as Error).message;
+      reasons.push(`the download failed: ${why}`);
+      this.log(`machine build ${key}: the download from ${url} failed: ${why}`);
       throw new Unsupported(
         DeployCode.BuildUnavailable,
         `no machine build for ${key} (${reasons.join('; ')}); put ${archiveName(key)} of the release into the hub's --agent-dir, or let the hub or the machine reach ${url}`,
       );
     }
-    await this.keep(file, r.bytes);
-    return { kind: 'archive', bytes: r.bytes };
+    return { kind: 'archive', bytes: await readFile(file) };
   }
 }

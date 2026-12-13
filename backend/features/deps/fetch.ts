@@ -5,21 +5,20 @@
 //   - No URL userinfo, query parameters, or fragments
 //   - Private / link-local / loopback / cloud-metadata SSRF guard (literal + DNS)
 //   - Bounded response bodies (MAX_MANIFEST_BYTES / MAX_SIG_BYTES / MAX_SDK_TARBALL)
-import { lookup } from 'node:dns/promises';
 import { gunzipSync } from 'node:zlib';
 import { Fail } from '#kernel/fail.ts';
+import {
+  assertPublicDns,
+  isDisallowedPublicHost,
+  isLoopbackHost,
+  isPrivateOrReservedIp,
+  readBoundedResponse,
+  strictUrlRefusal,
+  type DnsLookupLike,
+  type FetchLike,
+} from '#shared/artifacts/downloader.ts';
 import { MAX_MANIFEST_BYTES, MAX_SIG_BYTES, isValidSemver, type ManifestChannel } from '#shared/artifacts/manifest.ts';
 import { sha256Hex, sha512Sri } from '#shared/artifacts/store.ts';
-import {
-  isLoopbackIp,
-  isNonPublicHost,
-  isPrivateOrReservedIp as isSharedPrivateOrReservedIp,
-  isPrivateOrReservedIpv4,
-  isPrivateOrReservedIpv6,
-  parseIpv4,
-  parseIpv6,
-  unwrapIpLiteral,
-} from '#shared/lib/ip.ts';
 import { downloadURLRefusal, shownURL } from '#shared/lib/urls.ts';
 import { CLAUDE_SDK, MAX_SDK_TARBALL, MAX_SDK_UNPACKED, NPM_REGISTRY, tarballURL } from '#features/chat/claudesdk.ts';
 
@@ -28,7 +27,8 @@ const UPSTREAM = ['vel', 'dr'].join('');
 
 const MANIFEST_FETCH_TIMEOUT_MS = 15_000;
 const REGISTRY_FETCH_TIMEOUT_MS = 60_000;
-const MAX_URL_LENGTH = 1024;
+
+export { assertPublicDns, isLoopbackHost, isPrivateOrReservedIp, type DnsLookupLike, type FetchLike };
 
 export interface ManifestUrlValidationOptions {
   /** Permits loopback hosts (127.0.0.1, ::1, localhost) and loopback http in unit tests ONLY. */
@@ -45,142 +45,17 @@ export function manifestSignatureUrl(manifestUrl: string): string {
   return `${manifestUrl}.sig`;
 }
 
-/** Whether host is an explicit loopback address or localhost name. */
-export function isLoopbackHost(host: string): boolean {
-  const raw = host.trim().toLowerCase();
-  if (!raw || raw.includes('..')) return false;
-  if (isLoopbackIp(raw)) return true;
-  if (raw.startsWith('[') || raw.includes(':')) return false;
-  return raw.replace(/\.+$/, '') === 'localhost';
-}
-
-/** Whether ip (v4 or v6) is non-global / private / loopback / link-local / multicast / reserved. */
-export function isPrivateOrReservedIp(rawIp: string): boolean {
-  return isSharedPrivateOrReservedIp(rawIp, { blockAllIpv4Mapped: true, blockAllNat64: true });
-}
-
 /** Whether a hostname is disallowed for public manifest mirror fetches (SSRF guard). */
 export function isDisallowedManifestHost(hostname: string): boolean {
-  return isNonPublicHost(hostname, {
-    blockAllIpv4Mapped: true,
-    blockAllNat64: true,
-    blockSingleLabel: true,
-    blockInternalNames: true,
-  });
+  return isDisallowedPublicHost(hostname);
 }
 
 /** Validates a manifest mirror URL: HTTPS-only, no credentials/query/fragment,
  * no private/loopback/metadata IP or local hostname (unless allowLoopback in tests).
  * Returns an error string on refusal, or undefined when valid. */
 export function manifestUrlRefusal(raw: string, opts: ManifestUrlValidationOptions = {}): string | undefined {
-  const trimmed = raw.trim();
-  if (!trimmed) return 'manifest URL is empty';
-  if (trimmed.length > MAX_URL_LENGTH) return `manifest URL exceeds ${MAX_URL_LENGTH} characters`;
-  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return 'manifest URL contains control characters';
-
-  let u: URL;
-  try {
-    u = new URL(trimmed);
-  } catch {
-    return 'not a valid URL';
-  }
-
-  const loopback = Boolean(opts.allowLoopback) && isLoopbackHost(u.hostname);
-  if (u.protocol !== 'https:' && !(loopback && u.protocol === 'http:')) {
-    return 'must use https';
-  }
-  if (!u.hostname) return 'missing host';
-  if (u.username !== '' || u.password !== '') return 'credentials are forbidden in manifest URL';
-  if (u.search !== '' || trimmed.includes('?')) return 'query parameters are forbidden in manifest URL';
-  if (u.hash !== '' || trimmed.includes('#')) return 'fragments are forbidden in manifest URL';
-
-  if (!loopback && isDisallowedManifestHost(u.hostname)) {
-    return 'private, loopback, or local addresses are not allowed for manifest URLs';
-  }
-  return undefined;
+  return strictUrlRefusal(raw, { allowLoopback: opts.allowLoopback, label: 'manifest URL' });
 }
-
-export type DnsLookupLike = (hostname: string, options: { all: true; verbatim: true }) => Promise<readonly { address: string }[]>;
-
-/** Strict fail-closed check for a resolved DNS IP string: must parse as an
- * unzoned canonical IPv4 or IPv6 address (never a zoned IPv6 like `fe80::1%en0`,
- * never a malformed string or hostname) and must not be private, loopback,
- * link-local, mapped, NAT64, or reserved. */
-function isPublicResolvedIp(raw: unknown): boolean {
-  if (typeof raw !== 'string') return false;
-  const addr = raw.trim();
-  if (!addr || addr.includes('%')) return false;
-  const v4 = parseIpv4(addr);
-  if (v4) return !isPrivateOrReservedIpv4(v4);
-  const v6 = parseIpv6(addr, { allowZone: false });
-  if (v6) return !isPrivateOrReservedIpv6(v6, { blockAllIpv4Mapped: true, blockAllNat64: true });
-  return false;
-}
-
-export async function assertPublicDns(hostname: string, lookupFn: DnsLookupLike = lookup): Promise<void> {
-  const trimmed = hostname.trim();
-  if (isDisallowedManifestHost(trimmed)) {
-    throw new Fail('manifest_url_refused', 400, 'private, loopback, or invalid host refused');
-  }
-  const clean = unwrapIpLiteral(trimmed);
-  if (!clean) {
-    throw new Fail('manifest_url_refused', 400, 'invalid host');
-  }
-  if (parseIpv4(clean) || parseIpv6(clean, { allowZone: false })) {
-    if (!isPublicResolvedIp(clean)) {
-      throw new Fail('manifest_url_refused', 400, 'private IP address refused');
-    }
-    return;
-  }
-  let records: readonly { address: string }[];
-  try {
-    records = await lookupFn(clean, { all: true, verbatim: true });
-  } catch {
-    // Let fetch report the network/DNS failure uniformly.
-    return;
-  }
-  for (const r of records) {
-    if (!isPublicResolvedIp(r?.address)) {
-      throw new Fail('manifest_url_refused', 400, `manifest host ${clean} resolved to a private, reserved, or unparseable IP address`);
-    }
-  }
-}
-
-async function readBoundedResponse(res: Response, maxBytes: number, url: string): Promise<Buffer> {
-  if (res.status >= 300 && res.status < 400) {
-    await res.body?.cancel().catch(() => {});
-    throw new Fail('manifest_redirect_refused', 502, `redirects are refused for ${shownURL(url)}`);
-  }
-  if (!res.ok || !res.body) {
-    await res.body?.cancel().catch(() => {});
-    throw new Fail('manifest_fetch_failed', 502, `GET ${shownURL(url)} returned HTTP ${res.status}`);
-  }
-  const declaredLen = Number(res.headers.get('content-length') ?? '0');
-  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-    await res.body.cancel().catch(() => {});
-    throw new Fail('manifest_too_large', 502, `${shownURL(url)} exceeds ${maxBytes} bytes`);
-  }
-  const reader = res.body.getReader();
-  const chunks: Buffer[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        throw new Fail('manifest_too_large', 502, `${shownURL(url)} exceeds ${maxBytes} bytes`);
-      }
-      chunks.push(Buffer.from(value));
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, total);
-}
-
-export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 export interface FetchManifestOptions {
   readonly fetch?: FetchLike;

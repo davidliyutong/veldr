@@ -9,7 +9,6 @@
 // return, on a mount that stopped answering, holds a thread of the pool,
 // not the node), and a file is opened to be read without blocking on a
 // FIFO (O_NONBLOCK) and read only when it is a regular file.
-import { randomBytes } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
@@ -18,11 +17,11 @@ import { ZipFile } from 'yazl';
 import { NotRegular, READ_FLAGS, openRegular as openRegularStat } from '#shared/host/regular.ts';
 import { write } from '#shared/lib/streamio.ts';
 import { ChunkReader, ChunkWriter, MAX_INLINE, writeLine, type Header, type Reply, type Stat } from '#shared/proto/agentproto/index.ts';
-import { notePending, UPLOAD_TEMP_PREFIX } from './pending.ts';
 import type { Conn } from './stream.ts';
 import { folders, type DirEntry } from './sys/dirnames.ts';
+import { LeasedUploadStore, uploadErrorOf } from './uploads.ts';
 
-const { basename, dirname, extname, join } = posix;
+const { basename, extname, join } = posix;
 
 /** Bounds a listing. */
 const MAX_LIST = 20000;
@@ -30,6 +29,8 @@ const MAX_LIST = 20000;
 const MAX_ARCHIVE_PATHS = 1000;
 /** Expanded yamux receive window for bulk file uploads (4 MiB). */
 const BULK_STREAM_WINDOW = 4 << 20;
+/** Maximum upload size accepted by Op.FsWrite (64 GiB ceiling). */
+const MAX_FS_WRITE = 64 * 2 ** 30;
 /** How a file to read is opened: never blocking on a FIFO, never a
  * terminal's controlling one. */
 export { READ_FLAGS };
@@ -52,6 +53,7 @@ export function statOf(path: string, fi: Stats, isLink: boolean): Stat {
     size: fi.size,
     mode: fi.mode & 0o777,
     mtime: Math.floor(fi.mtimeMs),
+    ...(Number.isSafeInteger(fi.ino) ? { ino: fi.ino } : {}),
     is_dir: fi.isDirectory(),
     ...(isLink ? { is_link: true } : {}),
   };
@@ -91,7 +93,14 @@ export async function openRegular(path: string): Promise<{ fh: fsp.FileHandle; f
 /** Serves fs.stat, fs.list, fs.read and fs.write for path (expanded);
  * pending is this host's directory of the agent, where an upload's
  * temporary file is noted while it exists (pending.ts). */
-export async function serveFS(conn: Conn, h: Header, path: string, fs: FsCalls = FS_CALLS, pending?: string): Promise<void> {
+export async function serveFS(
+  conn: Conn,
+  h: Header,
+  path: string,
+  fs: FsCalls = FS_CALLS,
+  pending?: string,
+  uploads?: LeasedUploadStore,
+): Promise<void> {
   const st = conn.stream;
   switch (h.op) {
     case 'fs.stat': {
@@ -183,7 +192,7 @@ export async function serveFS(conn: Conn, h: Header, path: string, fs: FsCalls =
       return;
     }
     case 'fs.write':
-      return writeUpload(conn, h, path, pending);
+      return serveFsWrite(conn, h, path, pending, uploads);
   }
   return writeLine(st, fail(`unknown fs op ${JSON.stringify(h.op)}`));
 }
@@ -197,89 +206,82 @@ async function copyOut(r: Readable, w: Conn['stream']): Promise<void> {
   }
 }
 
-/** fs.write: the reply, then the file as chunks (ChunkWriter) into a
- * temporary file beside path, renamed over it once complete (with unique,
- * onto the first free name), then a second reply with its state. */
-async function writeUpload(conn: Conn, h: Header, path: string, pending?: string): Promise<void> {
+/** fs.write: delegates to LeasedUploadStore (openNoLinks, no_space error code,
+ * atomic commit, leased resumable staging, and earlyReply early-stop). Also
+ * supports action === 'query' | 'abort' for leased upload inspection/cleanup. */
+async function serveFsWrite(conn: Conn, h: Header, path: string, pending?: string, uploads?: LeasedUploadStore): Promise<void> {
   const st = conn.stream;
-  const dir = dirname(path);
-  if (h.mkdirs) {
-    try {
-      await fsp.mkdir(dir, { recursive: true, mode: 0o755 });
-    } catch (e) {
-      return writeLine(st, fail(e));
-    }
-  }
-  const tmp = join(dir, `${UPLOAD_TEMP_PREFIX}${randomBytes(6).toString('hex')}`);
-  let fh: fsp.FileHandle;
-  try {
-    fh = await fsp.open(tmp, 'wx', 0o600);
-  } catch (e) {
-    return writeLine(st, fail(e));
-  }
-  const unnote = await notePending(pending, tmp);
-  let done = false;
-  // Every reply is awaited here: one that fails (the hub closed the
-  // stream) while the finally block below awaits would be a rejection
-  // nobody handles, which ends the node.
-  try {
-    try {
-      st.growWindow?.(BULK_STREAM_WINDOW);
-      await writeLine(st, { ok: true });
-    } catch (e) {
-      await fh.close();
-      throw e;
-    }
-    let err: unknown;
-    try {
-      for await (const b of new ChunkReader(conn.reader)) await fh.write(b);
-    } catch (e) {
-      err = e;
-    } finally {
-      await fh.close();
-    }
-    let target = path;
-    try {
-      if (err) throw err;
-      await fsp.chmod(tmp, h.args?.[0] === 'exec' ? 0o755 : 0o644);
-      if (h.unique) target = await freeName(path);
-      await fsp.rename(tmp, target);
-      done = true;
-    } catch (e) {
-      return await writeLine(st, fail(e));
-    }
-    let fi: Stats;
-    try {
-      fi = await fsp.stat(target);
-    } catch (e) {
-      return await writeLine(st, fail(e));
-    }
-    return await writeLine(st, { ok: true, stat: statOf(target, fi, false) });
-  } finally {
-    if (!done) await fsp.rm(tmp, { force: true });
-    await unnote();
-  }
-}
+  const store = uploads ?? new LeasedUploadStore({ hostDir: pending });
 
-/** Claims path, or the first free name with -1, -2… before its extension,
- * by creating it exclusively (a link there counts as taken); the upload is
- * then renamed over the empty file it claimed. */
-export async function freeName(path: string): Promise<string> {
-  const dir = dirname(path);
-  const base = basename(path);
-  let ext = extname(base);
-  if (ext === base) ext = ''; // .env
-  const stem = base.slice(0, base.length - ext.length);
-  for (let i = 0; i < 1000; i++) {
-    const p = i === 0 ? path : join(dir, `${stem}-${i}${ext}`);
-    try {
-      await (await fsp.open(p, 'wx', 0o644)).close();
-      return p;
-    } catch (e) {
-      if (errCode(e) !== 'EEXIST') throw e;
-    }
+  if (h.action === 'query') {
+    const id = h.upload_id ?? '';
+    const lease = await store.query(id, pending);
+    if (!lease) return writeLine(st, { ok: false, code: 'not_found', error: 'upload not found' });
+    return writeLine(st, {
+      ok: true,
+      upload: {
+        upload_id: lease.uploadId,
+        offset: lease.offset,
+        total_bytes: lease.totalBytes,
+        lease_expires_at: lease.leaseExpiresAt,
+      },
+    });
   }
-  throw new Error(`no free name for ${base}`);
+
+  if (h.action === 'abort') {
+    const id = h.upload_id ?? '';
+    await store.abort(id, pending);
+    return writeLine(st, { ok: true });
+  }
+
+  const mode = h.upload_mode ?? (h.unique ? 'rename' : 'overwrite');
+  const fileMode = h.args?.[0] === 'exec' ? 0o755 : 0o644;
+  let replied = false;
+  try {
+    const result = await store.receiveAndCommit({
+      path,
+      mkdirs: h.mkdirs,
+      mode,
+      fileMode,
+      mtimeMs: h.mtime_ms,
+      chunks: new ChunkReader(conn.reader),
+      limit: MAX_FS_WRITE,
+      uploadId: h.upload_id,
+      offset: h.offset,
+      totalBytes: h.total_bytes,
+      sourceFingerprint: h.source_fingerprint,
+      earlyReply: h.early_reply,
+      pending,
+      onReady: async (lease) => {
+        st.growWindow?.(BULK_STREAM_WINDOW);
+        await writeLine(st, {
+          ok: true,
+          ...(lease
+            ? {
+                upload: {
+                  upload_id: lease.uploadId,
+                  offset: lease.offset,
+                  total_bytes: lease.totalBytes,
+                  lease_expires_at: lease.leaseExpiresAt,
+                },
+              }
+            : {}),
+        });
+        replied = true;
+      },
+    });
+    return await writeLine(st, { ok: true, stat: statOf(result.path, result.stat, false) });
+  } catch (e) {
+    const f = uploadErrorOf(e);
+    const rep: Reply = {
+      ok: false,
+      code: f.code,
+      error: f.message,
+      ...(f.detail ? { detail: f.detail } : {}),
+    };
+    if (!replied) return await writeLine(st, rep);
+    return await writeLine(st, rep).catch(() => {});
+  }
 }
 
 /** The names of roots at the archive's root: their base names, a repeated

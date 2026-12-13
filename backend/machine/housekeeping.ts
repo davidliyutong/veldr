@@ -32,14 +32,22 @@ export const HOST_EXE_RETENTION_MS = 180 * DAY;
 /** A build's file an install left behind (the hub's upload, the machine's
  * download or the local install was interrupted) goes after this long. */
 export const STAGING_RETENTION_MS = 60 * 60_000;
+/** Content-addressed resumable build partials (.partial.<sha256>) survive
+ * transient disconnects and are cleaned up after 24 hours. */
+export const PARTIAL_RETENTION_MS = DAY;
+/** A .partial.<sha256>.lock whose holder is gone or idle past this limit is
+ * considered stale and removed. */
+export const STALE_LOCK_MS = 30 * 60_000;
 /** How often a running agent applies its rules: a node runs for weeks. */
 export const HOUSEKEEP_MS = DAY;
 
 /** The temporary files of an install: the ssh script's .upload.<pid> (the
- * executable) with its .in (the download or the upload, up to 256 MiB) and
- * .rc (wget's empty configuration), the local install's
+ * executable) with its .in/.rc/.err/.st scratch files, and the local install's
  * <name>.upload.<pid>. */
-const STAGED = /^\.upload\.\d+(\.in|\.rc)?$|\.upload\.\d+$/;
+const STAGED = /^\.upload\.\d+(\.in|\.rc|\.err|\.st)?$|\.upload\.\d+$/;
+/** Content-addressed partial build payloads and their lock directories. */
+const PARTIAL = /^\.partial\.[a-f0-9]{64}$/;
+const PARTIAL_LOCK = /^\.partial\.[a-f0-9]{64}\.lock$/;
 
 const touch = async (p: string, now: Date) => {
   try {
@@ -96,7 +104,14 @@ export async function pruneTermcoreDBs(base: string, mine: string, now: Date, lo
 }
 
 /** Applies the retention rules once. */
-export async function housekeepOnce(base: string, host: string, logger: Logger, now = new Date(), own = ownDirs()): Promise<void> {
+export async function housekeepOnce(
+  base: string,
+  host: string,
+  logger: Logger,
+  now = new Date(),
+  own = ownDirs(),
+  activeUploadIds?: ReadonlySet<string>,
+): Promise<void> {
   for (const d of own) await touch(d, now);
   await touch(host, now);
   // The Xvfb packages' host directory (the default instance's).
@@ -107,9 +122,13 @@ export async function housekeepOnce(base: string, host: string, logger: Logger, 
   await pruneOlder(posix.join(host, 'cs-data', 'logs'), now.getTime() - UPLOAD_RETENTION_MS, logger);
   await pruneHosts(posix.join(base, HOSTS_DIR), posix.basename(host), now, logger);
   await pruneTermcoreDBs(base, hostid.id(), now, logger);
-  // Uploads' temporary files a node that ended left beside their targets.
-  await sweepPending(host, logger, now.getTime());
-  await pruneStaged([posix.join(home, AGENT_DIR)], now.getTime() - STAGING_RETENTION_MS, logger);
+  // Uploads' temporary files a node that ended left beside their targets (respecting active leases).
+  await sweepPending(host, logger, now.getTime(), { activeUploadIds });
+  await pruneStaged([posix.join(home, AGENT_DIR)], now.getTime() - STAGING_RETENTION_MS, logger, {
+    nowMs: now.getTime(),
+    partialCutoff: now.getTime() - PARTIAL_RETENTION_MS,
+    lockCutoff: now.getTime() - STALE_LOCK_MS,
+  });
 }
 
 /** Other hosts' directories in dir; mine is this host's, and those this
@@ -178,21 +197,81 @@ export async function pruneOlder(dir: string, cutoff: number, logger: Logger): P
   }
 }
 
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
 /** Removes what interrupted installs left in the builds' and runtimes'
- * directories (dirs: their parents) before cutoff (ms). */
-export async function pruneStaged(dirs: string[], cutoff: number, logger: Logger): Promise<void> {
+ * directories (dirs: their parents): scratch .upload.* past cutoff (1h),
+ * resumable .partial.<sha256> past partialCutoff (24h), and stale
+ * .partial.<sha256>.lock directories whose holder exited or aged past
+ * lockCutoff (30m). Never follows symlinks. */
+export async function pruneStaged(
+  dirs: string[],
+  cutoff: number,
+  logger: Logger,
+  opts?: { nowMs?: number; partialCutoff?: number; lockCutoff?: number },
+): Promise<void> {
+  const nowMs = opts?.nowMs ?? cutoff + STAGING_RETENTION_MS;
+  const partialCutoff = opts?.partialCutoff ?? nowMs - PARTIAL_RETENTION_MS;
+  const lockCutoff = opts?.lockCutoff ?? nowMs - STALE_LOCK_MS;
   for (const parent of dirs)
     for (const d of await entries(parent)) {
       const dir = posix.join(parent, d);
+      try {
+        if (!(await fsp.lstat(dir)).isDirectory()) continue;
+      } catch {
+        continue;
+      }
       for (const name of await entries(dir)) {
-        if (!STAGED.test(name)) continue;
         const p = posix.join(dir, name);
-        try {
-          const st = await fsp.lstat(p);
-          if (!st.isFile() || st.mtimeMs > cutoff) continue;
-          await fsp.rm(p, { force: true });
-        } catch (e) {
-          logger(`prune ${name}: ${(e as Error).message}`);
+        if (STAGED.test(name)) {
+          try {
+            const st = await fsp.lstat(p);
+            if (!st.isFile() || st.mtimeMs > cutoff) continue;
+            await fsp.rm(p, { force: true });
+          } catch (e) {
+            logger(`prune ${name}: ${(e as Error).message}`);
+          }
+          continue;
+        }
+        if (PARTIAL.test(name)) {
+          try {
+            const st = await fsp.lstat(p);
+            if ((!st.isFile() && !st.isSymbolicLink()) || st.mtimeMs > partialCutoff) continue;
+            await fsp.rm(p, { force: true });
+          } catch (e) {
+            logger(`prune ${name}: ${(e as Error).message}`);
+          }
+          continue;
+        }
+        if (PARTIAL_LOCK.test(name)) {
+          try {
+            const st = await fsp.lstat(p);
+            if (st.isSymbolicLink()) {
+              await fsp.rm(p, { force: true });
+              continue;
+            }
+            if (!st.isDirectory()) continue;
+            let stale = st.mtimeMs <= lockCutoff;
+            if (!stale) {
+              const pidText = await fsp.readFile(posix.join(p, 'pid'), 'utf8').catch(() => '');
+              const pid = Number.parseInt(pidText.trim(), 10);
+              if (Number.isInteger(pid) && pid > 0) {
+                stale = !pidAlive(pid);
+              } else if (nowMs - st.mtimeMs > 60_000) {
+                stale = true;
+              }
+            }
+            if (stale) await fsp.rm(p, { recursive: true, force: true });
+          } catch (e) {
+            logger(`prune ${name}: ${(e as Error).message}`);
+          }
         }
       }
     }
@@ -208,11 +287,12 @@ export async function housekeep(o: {
   logger: Logger;
   signal: AbortSignal;
   everyMs?: number;
+  activeUploadIds?: () => ReadonlySet<string>;
   extra?: Array<(now: Date) => void | Promise<void>>;
 }): Promise<void> {
   while (!o.signal.aborted) {
     const now = new Date();
-    await housekeepOnce(o.base, o.host, o.logger, now);
+    await housekeepOnce(o.base, o.host, o.logger, now, ownDirs(), o.activeUploadIds?.());
     if (o.run) await pruneTempSockets(o.run, now.getTime(), o.logger);
     for (const f of o.extra ?? [])
       try {
