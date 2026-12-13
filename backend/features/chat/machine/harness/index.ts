@@ -15,7 +15,7 @@ import {
   type LoadedManagedBundle,
 } from './bundle.ts';
 import { resolveClaudeModel, resolveCodexContextLimits } from './models.ts';
-import { compileCodexCliFlags } from './toml.ts';
+import { compileCodexCliFlags, tomlKey } from './toml.ts';
 import type { CompiledHarnessPlan, CoreHarnessConfig, HarnessCompileInput, HarnessMcpServer } from './types.ts';
 
 export {
@@ -25,7 +25,7 @@ export {
   resolveCodexContextLimits,
   runtimeCodexModelMaxWindow,
 } from './models.ts';
-export { compileCodexCliFlags, toTomlLiteral } from './toml.ts';
+export { compileCodexCliFlags, tomlKey, toTomlLiteral } from './toml.ts';
 export {
   coreHarnessConfigFromSettings,
   patchAppliedReport,
@@ -194,7 +194,7 @@ export function compileHarnessPlan(input: HarnessCompileInput): CompiledHarnessP
   if (kind === 'codex') {
     const threadConfig: Record<string, unknown> = {};
     for (const s of mcpServers) {
-      threadConfig[`mcp_servers.${s.name}`] = {
+      threadConfig[`mcp_servers.${tomlKey(s.name)}`] = {
         command: s.command,
         args: [...s.args],
         ...(Object.keys(s.env).length > 0 ? { env: { ...s.env } } : {}),
@@ -203,7 +203,7 @@ export function compileHarnessPlan(input: HarnessCompileInput): CompiledHarnessP
       };
     }
     for (const h of httpMcpServers) {
-      threadConfig[`mcp_servers.${h.name}`] = {
+      threadConfig[`mcp_servers.${tomlKey(h.name)}`] = {
         url: h.url,
         ...(h.headers && Object.keys(h.headers).length > 0 ? { http_headers: { ...h.headers } } : {}),
         ...(h.toolTimeoutSec ? { tool_timeout_sec: h.toolTimeoutSec } : {}),

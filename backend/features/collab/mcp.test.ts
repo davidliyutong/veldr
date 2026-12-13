@@ -823,10 +823,13 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
       ['/api/p/collab/config/save', {}],
       ['/api/p/collab/config/file', { path: 'rules/x.md' }],
       ['/api/p/collab/config/folders', {}],
+      ['/api/p/collab/config/publish', { files: [{ path: 'rules/x.md', content: '# hi\n' }] }],
     ] as const) {
       const refused = await post(path, body);
       expect([path, refused.status]).toEqual([path, 403]);
     }
+    const delRefused = await operator.req('/api/p/collab/config/releases/v1', { method: 'DELETE' }, { desktop: false });
+    expect(delRefused.status).toBe(403);
     expect(fs.existsSync(join(operator.configRepoDir, 'rules', 'x.md'))).toBe(false);
   });
 

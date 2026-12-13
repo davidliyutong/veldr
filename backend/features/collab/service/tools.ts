@@ -192,7 +192,15 @@ export async function toolOpenFile(
     createdBySession: session.sessionId,
     metadata: { path: normalizedPath, ...(line ? { line } : {}) },
   });
-  ctx.openings.add({ action: 'open_file', nodeId, workspaceId, path: normalizedPath, ...(line ? { line } : {}), focus });
+  ctx.openings.add({
+    action: 'open_file',
+    nodeId,
+    workspaceId,
+    path: normalizedPath,
+    ...(line ? { line } : {}),
+    ownerUser: session.ownerUser,
+    focus,
+  });
   return { ok: true, objectId, nodeId, workspaceId, path: normalizedPath, ...(line ? { line } : {}), focus };
 }
 
@@ -236,7 +244,7 @@ export async function toolOpenPreview(
     createdBySession: session.sessionId,
     metadata: { path: normalizedPath, kind: 'preview' },
   });
-  ctx.openings.add({ action: 'open_preview', nodeId, workspaceId, path: normalizedPath, focus });
+  ctx.openings.add({ action: 'open_preview', nodeId, workspaceId, path: normalizedPath, ownerUser: session.ownerUser, focus });
   return { ok: true, objectId, nodeId, workspaceId, path: normalizedPath, focus };
 }
 
@@ -260,7 +268,7 @@ export function toolNotifyUser(ctx: ServiceContext, session: CollabSession, args
     level,
     createdAt: ctx.now(),
   };
-  ctx.emit({ kind: 'notify', notification }, session.nodeId);
+  ctx.emit({ kind: 'notify', notification }, session.nodeId, session.ownerUser);
   return { ok: true, id };
 }
 

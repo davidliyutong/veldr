@@ -291,5 +291,32 @@ describe('collab policy & SensitiveActionGate', () => {
     expect(() => assertNoTransferableSecretsOrApprovals({ metadata: { credentials: 'x' } })).toThrow(Fail);
     expect(() => assertNoTransferableSecretsOrApprovals({ text: 'Use sk-proj-abcdefghijklmnopqrstuvwxyz12345' })).toThrow(Fail);
     expect(() => assertNoTransferableSecretsOrApprovals({ text: 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc' })).toThrow(Fail);
+
+    // Shared spec/redaction.json secret patterns (JWT, Google API key, GitLab PAT, pk-/rk-, URL credentials).
+    const secretSamples = [
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
+      'key=AIzaSyDummyKey1234567890abcd',
+      'token glpat-abcdefghijklmnopqrstuvwx',
+      'pk-live-1234567890abcdef',
+      'rk-test-1234567890abcdef',
+      'postgres://alice:s3cr3tp4ss@db.example.com:5432/prod',
+      'https://user:supersecret@git.example.com/org/repo.git',
+    ];
+    for (const sample of secretSamples) {
+      let err: unknown;
+      try {
+        assertNoTransferableSecretsOrApprovals({ text: `See ${sample} for access` });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Fail);
+      expect((err as Fail).code).toBe('non_transferable_data');
+      expect((err as Fail).status).toBe(400);
+
+      // Also blocked inside metadata (including nested objects/arrays).
+      expect(() => assertNoTransferableSecretsOrApprovals({ metadata: { note: sample } })).toThrow(Fail);
+      expect(() => assertNoTransferableSecretsOrApprovals({ metadata: { nested: { items: [sample] } } })).toThrow(Fail);
+    }
+    expect(() => assertNoTransferableSecretsOrApprovals({ metadata: { nested: { password: 'x' } } })).toThrow(Fail);
   });
 });

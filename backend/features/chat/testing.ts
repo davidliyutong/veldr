@@ -546,6 +546,8 @@ export interface RigOptions {
   host?: (h: FakeChatHost) => void;
   /** Optional vault workspace env resolver. */
   workspaceEnv?: import('./hub.ts').ChatOptions['workspaceEnv'];
+  /** Optional session-only managed config env resolver (feature 47). */
+  collabEnv?: import('./hub.ts').ChatOptions['collabEnv'];
   /** Optional Managed Config state resolver (feature 47). */
   managedConfig?: import('./hub.ts').ChatOptions['managedConfig'];
   /** Whether chats collaborate (feature 47). */
@@ -610,6 +612,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
     now: () => Date.now() + offset,
     version: () => o.version ?? 'test',
     workspaceEnv: o.workspaceEnv,
+    collabEnv: o.collabEnv,
     managedConfig: o.managedConfig,
     collabChats: o.collabChats,
   });

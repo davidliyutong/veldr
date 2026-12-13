@@ -153,7 +153,10 @@ function shown(m: CollabMessage) {
 
 /** Tells the pages of the receiver's machine message m as it is now. */
 export function tellMessage(ctx: Pick<ServiceContext, 'store' | 'emit'>, m: CollabMessage): void {
-  ctx.emit({ kind: 'message', message: m }, ctx.store.getSession(m.toSessionId)?.nodeId ?? '');
+  const to = ctx.store.getSession(m.toSessionId);
+  const from = to ? undefined : ctx.store.getSession(m.fromSessionId);
+  const ownerUser = to?.ownerUser ?? from?.ownerUser;
+  ctx.emit({ kind: 'message', message: m }, to?.nodeId ?? from?.nodeId ?? '', ownerUser);
 }
 
 /** Marks m delivered to its receiver by via (once) and tells the pages. */

@@ -356,6 +356,7 @@ export function createHub(o: HubOptions): Hub {
           deviceClass: c.var.deviceClass,
           deviceId: c.env.deviceId,
           caller,
+          hubLevel: () => o.access.levelOf(c.var.who, c.var.client, []),
         }),
       { compress: true },
     );

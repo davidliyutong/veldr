@@ -106,10 +106,18 @@ export async function toolStartAgent(
     createdBySession: session.sessionId,
     metadata: { agentKind, cwd },
   });
-  ctx.emit({ kind: 'session_updated', session: agentView(ctx, created) }, nodeId);
+  ctx.emit({ kind: 'session_updated', session: agentView(ctx, created) }, nodeId, created.ownerUser);
   // Every agent started is shown in a tab of its workspace; focus (which
   // the user confirmed) also selects it.
-  ctx.openings.add({ action: 'open_agent', nodeId, workspaceId, sessionId: created.sessionId, agentKind, focus });
+  ctx.openings.add({
+    action: 'open_agent',
+    nodeId,
+    workspaceId,
+    sessionId: created.sessionId,
+    agentKind,
+    ownerUser: session.ownerUser,
+    focus,
+  });
   // The first task goes to the chat once its session is registered, so
   // that the agent's first calls act as it. The agent runs either way: a
   // task the chat refused is told, for the caller to send it again

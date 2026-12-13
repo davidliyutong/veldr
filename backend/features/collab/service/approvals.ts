@@ -28,6 +28,11 @@ export function requireActiveSession(ctx: ServiceContext, sessionId: string, pri
   if (!ctx.isWorkspaceMcpEnabled(session.nodeId, session.workspaceId)) {
     throw new Fail('collab_mcp_disabled', 403, 'collaboration MCP is disabled for this workspace');
   }
+  // Enforce the owning user's live machine/collab grant on the session's node
+  // before dispatching any MCP tool (including tools that do not call enforcePolicy).
+  if (!ctx.authorizeNode(session, session.nodeId, 'collab', 'collab', 'operate')) {
+    throw new Fail('forbidden', 403, `user '${session.ownerUser}' lacks 'operate' permission for 'collab' on node ${session.nodeId}`);
+  }
   return session;
 }
 

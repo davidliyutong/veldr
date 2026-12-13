@@ -75,7 +75,7 @@ export interface CollabServiceOptions {
   defaultWaitSeconds?: () => number;
   pollIntervalMs?: number;
   now?: () => number;
-  broadcast?: (data: Record<string, unknown>, machine?: string) => void;
+  broadcast?: (data: Record<string, unknown>, machine?: string, ownerUser?: string) => void;
   /** Checks whether session's ownerUser is authorized to perform operation
    * (with optional plugin tags) at requiredLevel on targetNodeId. */
   authorizeNode?: (
@@ -85,6 +85,9 @@ export interface CollabServiceOptions {
     plugin: string | undefined,
     requiredLevel: Level,
   ) => boolean;
+  /** Checks whether session's ownerUser holds hub-wide (all-machines)
+   * authorization for operation (with optional plugin tags) at requiredLevel. */
+  authorizeAllNodes?: (session: CollabSession, operation: Operation, plugin: string | undefined, requiredLevel: Level) => boolean;
 }
 
 export interface ToolCallContext {
@@ -142,7 +145,7 @@ export interface ServiceContext {
   readonly hubId: () => string;
   readonly getWorkspace: (nodeId: string, workspaceId: string) => WorkspaceState;
   readonly isWorkspaceMcpEnabled: (nodeId: string, workspaceId: string) => boolean;
-  readonly emit: (data: Record<string, unknown>, machine?: string) => void;
+  readonly emit: (data: Record<string, unknown>, machine?: string, ownerUser?: string) => void;
   readonly authorizeNode: (
     session: CollabSession,
     targetNodeId: string,
@@ -150,6 +153,7 @@ export interface ServiceContext {
     plugin: string | undefined,
     requiredLevel: Level,
   ) => boolean;
+  readonly authorizeAllNodes: (session: CollabSession, operation: Operation, plugin: string | undefined, requiredLevel: Level) => boolean;
   readonly enforcePolicy: (input: EnforcePolicyInput) => Promise<void>;
   readonly resolveActiveSessionId: (sessionId: string) => { targetId: string; redirectedFrom?: string };
   readonly supersedeSession: (input: SupersedeSessionInput) => SupersedeSessionResult;

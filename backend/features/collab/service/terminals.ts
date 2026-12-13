@@ -306,7 +306,7 @@ export async function toolRunInPane(
   });
   // Every terminal run is shown in a tab of its workspace; focus (which the
   // user confirmed) also selects it.
-  ctx.openings.add({ action: 'open_terminal', nodeId, workspaceId, terminalId: created.terminalId, focus });
+  ctx.openings.add({ action: 'open_terminal', nodeId, workspaceId, terminalId: created.terminalId, ownerUser: session.ownerUser, focus });
   return {
     terminalId: created.terminalId,
     nodeId,

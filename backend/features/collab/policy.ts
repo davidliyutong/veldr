@@ -5,6 +5,7 @@
 // within each user's flat trust pool (docs/features/47-agent-collab.md).
 import { randomBytes } from 'node:crypto';
 import { Fail } from '#kernel/fail.ts';
+import { detectSecretPatterns } from '#shared/lib/redact.ts';
 import {
   MAX_PENDING_APPROVALS,
   MAX_PENDING_QUESTIONS,
@@ -22,41 +23,35 @@ import {
 const FORBIDDEN_TRANSFER_KEY_RE =
   /^(?:approval|approvalId|approvalToken|approvals|credential|credentials|secret|secrets|token|tokens|password|passwd|apiKey|api_key|auth|authorization|cookie|cookies|vault|vaultEnv|env)$/i;
 
-/** Secret-looking value patterns rejected from inter-agent transfers. */
-const TRANSFER_SECRET_PATTERNS: readonly RegExp[] = [
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
-  /\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{20,}\b/,
-  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
-  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
-  /\bAKIA[0-9A-Z]{16}\b/,
-  /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/,
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b/i,
-];
-
-/** Verifies that a message/handoff payload carries neither approval tokens nor
- * credentials. Throws Fail('non_transferable_data', 400) if detected. */
-export function assertNoTransferableSecretsOrApprovals(input: { text?: string; metadata?: Record<string, unknown> }): void {
-  if (input.metadata) {
-    for (const key of Object.keys(input.metadata)) {
+function assertCleanMetadata(value: unknown, depth = 0): void {
+  if (depth > 8 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    if (detectSecretPatterns(value).length > 0) {
+      throw new Fail('non_transferable_data', 400, 'credentials cannot transfer across messages or handoffs');
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) assertCleanMetadata(item, depth + 1);
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
       if (FORBIDDEN_TRANSFER_KEY_RE.test(key)) {
         throw new Fail('non_transferable_data', 400, `field '${key}' cannot transfer across messages or handoffs`);
       }
-      const val = input.metadata[key];
-      if (typeof val === 'string') {
-        for (const pat of TRANSFER_SECRET_PATTERNS) {
-          if (pat.test(val)) {
-            throw new Fail('non_transferable_data', 400, 'credentials cannot transfer across messages or handoffs');
-          }
-        }
-      }
+      assertCleanMetadata(val, depth + 1);
     }
   }
-  if (input.text) {
-    for (const pat of TRANSFER_SECRET_PATTERNS) {
-      if (pat.test(input.text)) {
-        throw new Fail('non_transferable_data', 400, 'credentials cannot transfer across messages or handoffs');
-      }
-    }
+}
+
+/** Verifies that a message/handoff payload carries neither approval tokens nor
+ * credentials (using the shared spec/redaction.json detector). Throws
+ * Fail('non_transferable_data', 400) if detected. */
+export function assertNoTransferableSecretsOrApprovals(input: { text?: string; metadata?: Record<string, unknown> }): void {
+  if (input.metadata) assertCleanMetadata(input.metadata);
+  if (input.text && detectSecretPatterns(input.text).length > 0) {
+    throw new Fail('non_transferable_data', 400, 'credentials cannot transfer across messages or handoffs');
   }
 }
 

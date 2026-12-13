@@ -25,6 +25,8 @@ export interface ActivityEntry {
   sessionId: string;
   nodeId: string;
   workspaceId: string;
+  /** Authenticated hub user who owns the session behind this activity entry. */
+  ownerUser?: string;
   tool: string;
   /** The agent session the call was about (a message's receiver, the
    * agent started, stopped or deleted). */
@@ -81,9 +83,9 @@ export function deliveryOf(result: unknown): Pick<ActivityEntry, 'delivery'> {
 export class Activity {
   private readonly items: ActivityEntry[] = [];
   private readonly now: () => number;
-  private readonly emit: (data: Record<string, unknown>, machine?: string) => void;
+  private readonly emit: (data: Record<string, unknown>, machine?: string, ownerUser?: string) => void;
 
-  constructor(now: () => number, emit: (data: Record<string, unknown>, machine?: string) => void) {
+  constructor(now: () => number, emit: (data: Record<string, unknown>, machine?: string, ownerUser?: string) => void) {
     this.now = now;
     this.emit = emit;
   }
@@ -92,7 +94,7 @@ export class Activity {
     const entry: ActivityEntry = { ...e, id: `act_${randomBytes(8).toString('hex')}`, at: this.now() };
     this.items.push(entry);
     this.prune();
-    this.emit({ kind: 'activity', entry }, entry.nodeId);
+    this.emit({ kind: 'activity', entry }, entry.nodeId, entry.ownerUser);
   }
 
   /** The entries kept, the oldest first. */

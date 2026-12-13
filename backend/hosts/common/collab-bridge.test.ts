@@ -8,7 +8,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Access } from '#kernel/access/index.ts';
+import { Access, OWNER_USER } from '#kernel/access/index.ts';
 import { noAudit } from '#kernel/audit.ts';
 import { channelPair, type Channel, type ChannelOpen } from '#kernel/channel.ts';
 import { hubModules } from '#kernel/config/registry.ts';
@@ -276,5 +276,53 @@ describe('a paired desktop browser control channel', () => {
     });
     expect(await bridge.readView('bv', { client: 'desktop' })).toMatchObject({ status: 'ok', text: 'real' });
     expect(called.length).toBe(1);
+  });
+
+  test("user-attributed calls reach only that user's paired desktop, never another user's", async () => {
+    const { hub, bridge } = testHub();
+    const alice = desktopApp('alice-only');
+    await attach(hub, alice, desktopPeer('alice', 'dev_a'));
+    // Bob (another user with no desktop attached) gets unavailable and never sends an RPC to Alice's desktop.
+    expect(await bridge.readView('m1|bv1', { client: 'desktop', origin: devicePrincipal('dev_b'), ownerUser: 'bob' })).toMatchObject({
+      status: 'unavailable',
+      code: 'unavailable',
+    });
+    expect(await bridge.takeOver('m1|bv1', { client: 'desktop', origin: devicePrincipal('dev_b'), ownerUser: 'bob' })).toMatchObject({
+      status: 'unavailable',
+      code: 'unavailable',
+      takenOver: false,
+    });
+    expect(alice.calls).toEqual([]);
+    // Alice herself reaches her desktop cleanly.
+    expect(await bridge.readView('m1|bv1', { client: 'desktop', origin: devicePrincipal('dev_a'), ownerUser: 'alice' })).toMatchObject({
+      status: 'ok',
+      text: 'alice-only',
+    });
+  });
+
+  test("unattributed paired desktop (user: '') belongs to OWNER_USER: non-owner gets unavailable, OWNER_USER reaches it, events attribute to OWNER_USER", async () => {
+    const { hub, bridge } = testHub();
+    const ownerApp = desktopApp('owner-legacy');
+    const seenOwners: Array<string | undefined> = [];
+    bridge.onTakeoverEvent?.((_ev, ownerUser) => void seenOwners.push(ownerUser));
+    expect(await attach(hub, ownerApp, { desktop: false, remote: '127.0.0.1', deviceId: 'dev_legacy', deviceClass: 'desktop' })).toBe(200);
+
+    // Non-owner bob cannot route RPCs to the unattributed owner desktop.
+    expect(await bridge.readView('m1|bv1', { client: 'desktop', origin: devicePrincipal('dev_bob'), ownerUser: 'bob' })).toMatchObject({
+      status: 'unavailable',
+      code: 'unavailable',
+    });
+    expect(ownerApp.calls).toEqual([]);
+
+    // OWNER_USER reaches it and takeover events attribute to OWNER_USER.
+    expect(
+      await bridge.readView('m1|bv1', { client: 'desktop', origin: devicePrincipal('dev_other'), ownerUser: OWNER_USER }),
+    ).toMatchObject({
+      status: 'ok',
+      text: 'owner-legacy',
+    });
+    ownerApp.takeover('m1|bv1');
+    await waitFor('owner takeover event', () => seenOwners.length === 1);
+    expect(seenOwners).toEqual([OWNER_USER]);
   });
 });

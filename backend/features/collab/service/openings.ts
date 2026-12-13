@@ -15,9 +15,9 @@ export const MAX_OPENINGS = 200;
 export class Openings {
   private readonly items = new Map<string, CollabOpening>();
   private readonly now: () => number;
-  private readonly emit: (data: Record<string, unknown>, machine?: string) => void;
+  private readonly emit: (data: Record<string, unknown>, machine?: string, ownerUser?: string) => void;
 
-  constructor(now: () => number, emit: (data: Record<string, unknown>, machine?: string) => void) {
+  constructor(now: () => number, emit: (data: Record<string, unknown>, machine?: string, ownerUser?: string) => void) {
     this.now = now;
     this.emit = emit;
   }
@@ -31,7 +31,7 @@ export class Openings {
       if (this.items.size <= MAX_OPENINGS) break;
       this.items.delete(id);
     }
-    this.emit({ kind: 'opening', opening }, opening.nodeId);
+    this.emit({ kind: 'opening', opening }, opening.nodeId, opening.ownerUser);
     return opening;
   }
 
@@ -52,7 +52,7 @@ export class Openings {
     const o = this.items.get(id);
     if (!o) return false;
     this.items.delete(id);
-    this.emit({ kind: 'opening_done', id }, o.nodeId);
+    this.emit({ kind: 'opening_done', id }, o.nodeId, o.ownerUser);
     return true;
   }
 

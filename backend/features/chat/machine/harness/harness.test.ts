@@ -17,6 +17,7 @@ import {
   compileHarnessPreview,
   coreHarnessConfigFromSettings,
   resolveClaudeModel,
+  tomlKey,
   type CoreHarnessConfig,
   type HarnessCompileInput,
   type HarnessMcpServer,
@@ -364,5 +365,49 @@ describe('AgentHarnessCompiler', () => {
       status: 'unsupported',
       detail: 'model_no_1m_variant',
     });
+  });
+
+  test('Codex TOML overrides quote dotted MCP server names so they do not split into nested tables', () => {
+    const root = tempDir('harness-dotted-');
+    const version = 'v1-dotted01';
+    const verDir = join(root, 'versions', version);
+    mkdirSync(join(verDir, 'mcp'), { recursive: true, mode: 0o700 });
+    writeFileSync(
+      join(verDir, 'mcp', 'dotted.json'),
+      JSON.stringify({
+        mcpServers: {
+          'acme.docs': { command: '/usr/bin/env', args: ['node', 'docs.js'] },
+          'corp.v2.api': { type: 'http', url: 'https://mcp.example.com/v2' },
+          plain_srv: { command: '/usr/bin/env', args: ['node', 'plain.js'] },
+        },
+      }),
+      'utf8',
+    );
+    symlinkSync(verDir, join(root, 'current'));
+
+    expect(tomlKey('plain_srv')).toBe('plain_srv');
+    expect(tomlKey('acme.docs')).toBe('"acme.docs"');
+
+    const plan = compileHarnessPlan({
+      kind: 'codex',
+      surface: 'terminal',
+      cwd: tempDir('harness-dotted-cwd-'),
+      managedBundleRoot: root,
+      managed: { enabled: true, version },
+      coreConfig: {},
+    });
+
+    const cfg = plan.codex!.threadConfig;
+    expect('mcp_servers.acme.docs' in cfg).toBe(false);
+    expect('mcp_servers.corp.v2.api' in cfg).toBe(false);
+    expect(cfg['mcp_servers."acme.docs"']).toMatchObject({ command: '/usr/bin/env', args: ['node', 'docs.js'] });
+    expect(cfg['mcp_servers."corp.v2.api"']).toMatchObject({ url: 'https://mcp.example.com/v2' });
+    expect(cfg['mcp_servers.plain_srv']).toMatchObject({ command: '/usr/bin/env', args: ['node', 'plain.js'] });
+
+    const flags = plan.codex!.cliConfigFlags;
+    expect(flags.some((f) => f.startsWith('mcp_servers."acme.docs"='))).toBe(true);
+    expect(flags.some((f) => f.startsWith('mcp_servers."corp.v2.api"='))).toBe(true);
+    expect(flags.some((f) => f.startsWith('mcp_servers.plain_srv='))).toBe(true);
+    expect(flags.some((f) => f.startsWith('mcp_servers.acme.docs='))).toBe(false);
   });
 });

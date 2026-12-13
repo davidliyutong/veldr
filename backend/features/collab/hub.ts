@@ -18,6 +18,7 @@ import { Fail, forbidden } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
 import type { Channel, ChannelHandlers } from '#kernel/channel.ts';
 import type { Client, Ctx } from '#kernel/http/env.ts';
+import type { Page } from '#kernel/pages.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import { Op, readLine, writeLine } from '#shared/proto/agentproto/index.ts';
 import { hubDBBeside } from '#shared/store/index.ts';
@@ -91,7 +92,44 @@ function principalOf(c: Ctx): CollabPrincipal | undefined {
  * the desktop app's own windows reach its stdio channel (BrowserCaller). */
 function browserCaller(c: Ctx): BrowserCaller {
   const origin = principalOf(c);
-  return { client: effectiveBrowserClient(c), ...(origin ? { origin } : {}) };
+  return {
+    client: effectiveBrowserClient(c),
+    ...(origin ? { origin } : {}),
+    ownerUser: callerUser(c),
+    isAdmin: atLeast(c.var.hubLevel, 'admin'),
+  };
+}
+
+/** Real-time collab `/ws` event kinds that carry per-user private pool data
+ * and must be restricted to the owning user and hub admins. */
+const USER_PRIVATE_COLLAB_EVENTS: ReadonlySet<string> = new Set([
+  'message',
+  'approval_created',
+  'approval_resolved',
+  'approvals_cancelled',
+  'question_created',
+  'question_resolved',
+  'questions_cancelled',
+  'notify',
+  'session_updated',
+  'session_ended',
+  'session_superseded',
+  'agent_state',
+  'delivery',
+  'opening',
+  'opening_done',
+  'activity',
+  'browser_takeover',
+  'browser_view_closed',
+]);
+
+function pageUser(p: Page): string {
+  if (p.client === 'desktop') return OWNER_USER;
+  return p.who.user || OWNER_USER;
+}
+
+function pageIsHubAdmin(p: Page): boolean {
+  return atLeast(p.hubLevel ? p.hubLevel() : p.level, 'admin');
 }
 
 /** Whether the caller of c may decide a `browser_act` approval of a session
@@ -285,6 +323,8 @@ export interface CollabFeature extends FeatureDef {
   ): SupersedeSessionResult | undefined;
   /** Successor chat id if chatId on nodeId was already handed over (read-only). */
   chatSupersededBy(nodeId: string, chatId: string): string | undefined;
+  /** Workspace id of a collaborating chat session on nodeId, if registered. */
+  chatWorkspace(nodeId: string, chatId: string): string | undefined;
 }
 
 function lazyTerminalBridge(src?: TerminalBridge | (() => TerminalBridge | undefined)): TerminalBridge | undefined {
@@ -483,12 +523,28 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
           const caller = ctx.callerForUser(session.ownerUser, client, 'desktop');
           return atLeast(caller.machineLevel(targetNodeId, operation, plugin), requiredLevel);
         },
-        broadcast: (data, machine) => {
+        authorizeAllNodes: (session, operation, plugin, requiredLevel) => {
+          const origin = store.sessionOrigin(session.sessionId);
+          const client: Client = origin === DESKTOP_PRINCIPAL ? 'desktop' : 'remote';
+          const caller = ctx.callerForUser(session.ownerUser, client, 'desktop');
+          return atLeast(caller.allMachinesLevel(operation, plugin), requiredLevel);
+        },
+        broadcast: (data, machine = '', ownerUser) => {
           if (data.kind === 'message') {
             const msg = data.message as { createdAt?: unknown } | undefined;
             noteMessage(typeof msg?.createdAt === 'number' ? msg.createdAt : now());
           }
-          ctx.broadcast(data, machine);
+          const kind = typeof data.kind === 'string' ? data.kind : '';
+          const isPrivate = USER_PRIVATE_COLLAB_EVENTS.has(kind);
+          if (!isPrivate && !ownerUser) {
+            ctx.broadcast(data, machine);
+            return;
+          }
+          ctx.pages.broadcast({ t: 'plugin', plugin: 'collab', m: machine, data }, (p) => {
+            if (p.caller && !p.caller.mayHear('collab', machine)) return false;
+            if (pageIsHubAdmin(p)) return true;
+            return Boolean(ownerUser) && pageUser(p) === ownerUser;
+          });
         },
       });
       svc = service;
@@ -515,7 +571,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       // holds operate on collab (and non-admins see only their own pool), and
       // every mutation checks Caller.machineLevel(nodeId, 'collab', 'collab')
       // plus workspace/session ownership.
-      const isAdmin = (c: Ctx): boolean => c.var.level !== undefined && atLeast(c.var.level, 'admin');
+      const isAdmin = (c: Ctx): boolean => atLeast(c.var.hubLevel, 'admin');
       const mayCollabNode = (c: Ctx, nodeId: string): boolean => atLeast(ctx.caller(c).machineLevel(nodeId, 'collab', 'collab'), 'operate');
       const requireCollabNode = (c: Ctx, nodeId: string): void => {
         if (!mayCollabNode(c, nodeId)) throw forbidden();
@@ -543,17 +599,36 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       };
       const requireSessionOwner = (c: Ctx, ownerUser: string | undefined): void => {
         if (isAdmin(c)) return;
-        if (ownerUser && ownerUser !== callerUser(c)) throw forbidden();
+        if (!ownerUser || ownerUser !== callerUser(c)) throw forbidden();
+      };
+      const requireBrowserViewOwner = (c: Ctx, viewId: string): void => {
+        if (isAdmin(c)) return;
+        const owner = service.browserViewOwner(viewId);
+        if (owner && owner !== callerUser(c)) throw forbidden();
+        if (opts.browserCdp?.decider) {
+          const decider = opts.browserCdp.decider(principalOf(c), callerUser(c));
+          if (decider?.kind === BrowserDeciderKind.User && decider.user !== '' && decider.user !== callerUser(c)) {
+            throw forbidden();
+          }
+        }
       };
       const maySeeWorkspace = (c: Ctx, w: { nodeId: string; ownerUser?: string }): boolean =>
         mayCollabNode(c, w.nodeId) && (isAdmin(c) || !w.ownerUser || w.ownerUser === callerUser(c));
       const maySeeSession = (c: Ctx, s: { nodeId: string; ownerUser?: string }): boolean =>
-        mayCollabNode(c, s.nodeId) && (isAdmin(c) || !s.ownerUser || s.ownerUser === callerUser(c));
+        mayCollabNode(c, s.nodeId) && (isAdmin(c) || (Boolean(s.ownerUser) && s.ownerUser === callerUser(c)));
       const maySeeSessionId = (c: Ctx, nodeId: string, sessionId: string): boolean => {
         if (!mayCollabNode(c, nodeId)) return false;
         if (isAdmin(c)) return true;
         const s = store.getSession(sessionId);
-        return !s || !s.ownerUser || s.ownerUser === callerUser(c);
+        return Boolean(s) && Boolean(s!.ownerUser) && s!.ownerUser === callerUser(c);
+      };
+      const maySeeOwned = (c: Ctx, nodeId: string, ownerUser: string | undefined): boolean =>
+        mayCollabNode(c, nodeId) && (isAdmin(c) || (Boolean(ownerUser) && ownerUser === callerUser(c)));
+      const maySeeTakeover = (c: Ctx, t: { viewId: string; ownerUser?: string }): boolean => {
+        if (!mayBrowserView(c, t.viewId)) return false;
+        if (isAdmin(c)) return true;
+        const owner = t.ownerUser || service.browserViewOwner(t.viewId);
+        return Boolean(owner) && owner === callerUser(c);
       };
 
       // 1. Overall snapshot (filtered to caller's authorized machines & user pool)
@@ -571,9 +646,9 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
           approvals: snap.approvals.filter((a) => maySeeSessionId(c, a.nodeId, a.agentSessionId)),
           questions: snap.questions.filter((q) => maySeeSessionId(c, q.nodeId, q.agentSessionId)),
           nodeActivations: snap.nodeActivations.filter((a) => mayCollabNode(c, a.nodeId)),
-          openings: snap.openings.filter((o) => mayCollabNode(c, o.nodeId)),
-          activity: snap.activity.filter((e) => mayCollabNode(c, e.nodeId)),
-          takeovers: snap.takeovers.filter((t) => mayBrowserView(c, t.viewId)),
+          openings: snap.openings.filter((o) => maySeeOwned(c, o.nodeId, o.ownerUser)),
+          activity: snap.activity.filter((e) => maySeeOwned(c, e.nodeId, e.ownerUser ?? store.getSession(e.sessionId)?.ownerUser)),
+          takeovers: snap.takeovers.filter((t) => maySeeTakeover(c, t)),
         });
       });
 
@@ -694,7 +769,10 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const id = c.req.param('id');
         if (!/^open_[0-9a-f]{16}$/.test(id)) throw new Fail('invalid_opening', 400, 'invalid opening id');
         const op = service.openings.get(id);
-        if (op) requireCollabNode(c, op.nodeId);
+        if (op) {
+          requireCollabNode(c, op.nodeId);
+          requireSessionOwner(c, op.ownerUser);
+        }
         return c.json({ ok: service.openings.done(id) });
       });
 
@@ -772,7 +850,8 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       // app's own windows.
       const browserDecider = (sessionId: string): BrowserDecider | undefined => {
         const origin = store.sessionOrigin(sessionId);
-        return opts.browserCdp?.decider ? opts.browserCdp.decider(origin) : { kind: BrowserDeciderKind.Desktop };
+        const ownerUser = store.getSession(sessionId)?.ownerUser;
+        return opts.browserCdp?.decider ? opts.browserCdp.decider(origin, ownerUser) : { kind: BrowserDeciderKind.Desktop };
       };
       api.post('/approvals/:id', ctx.mutating('approval'), async (c) => {
         const id = c.req.param('id');
@@ -861,7 +940,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       // own machine: told to an administrator only, as those routes open the
       // hub's state directory to administrators alone.
       const repository = (c: Ctx): ConfigRepository | null => {
-        if (!configRepo || !atLeast(c.var.level, 'admin')) return null;
+        if (!configRepo || !atLeast(c.var.hubLevel, 'admin')) return null;
         return { node: listNodes().find((n) => n.local)?.id ?? null, path: configRepo.dir };
       };
       api.get('/config', async (c) => {
@@ -914,8 +993,8 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       // machine), and a save there makes a version. Both are the
       // administrators', as the repository's folder is.
       const requireConfigAdmin = (c: Ctx): ManagedConfigRepo => {
+        if (!atLeast(c.var.hubLevel, 'admin')) throw new Fail('forbidden', 403, 'the managed config is edited by administrators');
         if (!configRepo) throw new Fail('config_repo_unavailable', 503, 'managed config repository is not configured');
-        if (!atLeast(c.var.level, 'admin')) throw new Fail('forbidden', 403, 'the managed config is edited by administrators');
         return configRepo;
       };
       const saveBody = z.object({
@@ -973,7 +1052,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         confirmationToken: z.string().max(128).optional(),
       });
       api.post('/config/publish', hubConfigMeta, ctx.mutating('config_publish'), async (c) => {
-        if (!atLeast(ctx.caller(c).allMachinesLevel('collab', 'collab'), 'operate')) throw forbidden();
+        if (!atLeast(c.var.hubLevel, 'admin')) throw new Fail('forbidden', 403, 'the managed config is published by administrators');
         const b = await parseJson(c, publishBody, MAX_JSON_BODY);
         const result = await service.publishConfig({
           ...b,
@@ -1013,7 +1092,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       // and any a machine runs or keeps stay. Its commit and tag stay in
       // the repository, the record of what ran where.
       api.delete('/config/releases/:version', hubConfigMeta, ctx.mutating('config_release_remove'), async (c) => {
-        if (!atLeast(c.var.level, 'admin')) throw new Fail('forbidden', 403, 'the managed config is edited by administrators');
+        if (!atLeast(c.var.hubLevel, 'admin')) throw new Fail('forbidden', 403, 'the managed config is edited by administrators');
         const version = c.req.param('version');
         if (!version || version.length > 64) throw new Fail('bad_request', 400, 'version: a version of the managed config');
         c.var.audit.version = version;
@@ -1048,6 +1127,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       api.get('/browser/:viewId/status', async (c) => {
         const viewId = c.req.param('viewId');
         requireBrowserView(c, viewId);
+        requireBrowserViewOwner(c, viewId);
         const status = await service.getBrowserTakeoverStatus(viewId, browserCaller(c), c.req.raw.signal);
         return c.json(status);
       });
@@ -1055,6 +1135,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       api.post('/browser/:viewId/takeover', ctx.mutating('browser_takeover'), async (c) => {
         const viewId = c.req.param('viewId');
         requireBrowserView(c, viewId);
+        requireBrowserViewOwner(c, viewId);
         const status = await service.takeOverBrowserView(viewId, browserCaller(c), c.req.raw.signal);
         c.var.audit.view = viewId;
         c.var.audit.taken_over = status.takenOver;
@@ -1064,6 +1145,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       api.post('/browser/:viewId/reauthorize', ctx.mutating('browser_reauthorize'), async (c) => {
         const viewId = c.req.param('viewId');
         requireBrowserView(c, viewId);
+        requireBrowserViewOwner(c, viewId);
         const status = await service.reauthorizeBrowserView(viewId, browserCaller(c), c.req.raw.signal);
         c.var.audit.view = viewId;
         c.var.audit.taken_over = status.takenOver;
@@ -1152,7 +1234,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
     registerChat: (c: Ctx, chat: { machine: string; workspace: string; id: string; kind: string; cwd: string }) => {
       if (!svc) throw new Fail('unavailable', 503, 'collaboration is not set up');
       const caller = callerUser(c);
-      if (c.var.level !== undefined && !atLeast(c.var.level, 'admin')) {
+      if (c.var.level !== undefined && !atLeast(c.var.hubLevel, 'admin')) {
         const ws = svc.store.getWorkspace(chat.machine, chat.workspace);
         if (ws.ownerUser && ws.ownerUser !== caller) {
           throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
@@ -1201,6 +1283,11 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       if (!svc || !validCollabId(chatId)) return undefined;
       const s = svc.store.getSession(chatId);
       return s && s.nodeId === nodeId ? s.supersededBy : undefined;
+    },
+    chatWorkspace: (nodeId: string, chatId: string) => {
+      if (!svc || !validCollabId(chatId)) return undefined;
+      const s = svc.store.getSession(chatId);
+      return s && s.nodeId === nodeId ? s.workspaceId : undefined;
     },
   });
 }
