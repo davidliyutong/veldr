@@ -19,9 +19,10 @@ import { z } from 'zod';
 import {
   ArtifactStore,
   DEFAULT_RETENTION_MS,
+  DEPENDENCY_DESCRIPTORS,
+  DEPENDENCY_DESCRIPTOR_MAP,
   MANAGED_DEP_IDS,
   MANIFEST_CHANNELS,
-  MODEL_CATALOG,
   PINNED_MANIFEST_PUBKEYS,
   catalogModelsSchema,
   isSafeFilename,
@@ -29,32 +30,29 @@ import {
   verifySignedManifest,
   type CatalogModel,
   type DepsManifestV1,
+  type DepsResolver,
+  type EffectiveAiRuntimePin,
+  type EffectiveCodeServerPin,
+  type EffectiveDepStatusMap,
+  type EffectiveModelCatalogPin,
+  type EffectivePin,
   type ManagedDepId,
+  type ManagedDepPinMap,
   type ManifestChannel,
   type ManifestPublicKey,
+  type NpmTarball,
   type SubscriptionGatePin,
 } from '#shared/artifacts/index.ts';
-import {
-  AI_RUNTIME,
-  aiRuntimeDefaultArchiveName,
-  detectHostAiRuntimePlatform,
-  type AiRuntimeArtifact,
-  type AiRuntimeRelease,
-} from '#shared/ai-runtime/manifest.ts';
 import { watchFile } from '#shared/host/userfile.ts';
 import { shownURL } from '#shared/lib/urls.ts';
 import { besideSettings } from '#kernel/config/paths.ts';
 import { Fail } from '#kernel/fail.ts';
 import { defineFeature, type FeatureContext, type FeatureDef } from '#kernel/feature.ts';
+import { ERROR_CODES } from './protocol.ts';
 import { jsonBody, readBody } from '#kernel/http/app.ts';
 import type { Registry } from '#features/providers/registry.ts';
-import { CLAUDE_SDK, type NpmTarball } from '#features/chat/claudesdk.ts';
-import { DEFAULT_VERSION as CODE_SERVER_DEFAULT_VERSION, PINNED as CODE_SERVER_PINNED } from '#features/vscode/artifacts.ts';
 import {
-  COMPILED_SUBSCRIPTION_GATES,
   buildDependencyDoctor,
-  compiledModelCatalogVersion,
-  summarizeSubscriptionGates,
   type CachedMachineCliStatus,
   type CachedMachineSdkStatus,
   type DependencyDoctorReport,
@@ -64,6 +62,8 @@ import {
 import { defaultChannelManifestUrl, fetchSignedManifestPair, resolveClaudeSdkFromRegistry, type FetchLike } from './fetch.ts';
 import { OverridesStore, isManagedDepId, type DepOverrideRecord, type RollbackResult, type SetOverrideInput } from './overrides.ts';
 import { DEPS_CHANNELS, DepsKey, settings, type DepsChannel } from './settings.ts';
+
+export type { EffectiveAiRuntimePin, EffectiveCodeServerPin, EffectiveModelCatalogPin };
 
 /** Daily opt-in manifest auto-check cadence (24 hours). */
 export const DEFAULT_AUTO_CHECK_MS = 24 * 60 * 60 * 1000;
@@ -99,27 +99,6 @@ function sameCatalogSig(a: CatalogFileSig, b: CatalogFileSig): boolean {
   return a.dev === b.dev && a.ino === b.ino && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && a.size === b.size;
 }
 
-export interface EffectiveCodeServerPin {
-  readonly version: string;
-  readonly sha256: Readonly<Record<string, string>>;
-  /** Single-archive SHA-256 supplied by an admin override when per-filename
-   * `sha256ByFile` was omitted (matches only the archive whose digest equals it). */
-  readonly fallbackSha256?: string;
-  readonly source: PinSource;
-}
-
-export interface EffectiveAiRuntimePin {
-  readonly release: AiRuntimeRelease;
-  readonly source: PinSource;
-}
-
-export interface EffectiveModelCatalogPin {
-  readonly version: string;
-  readonly sha256: string;
-  readonly models: readonly CatalogModel[];
-  readonly source: PinSource;
-}
-
 export interface DepsStatusResponse {
   readonly channel: DepsChannel;
   readonly manifestUrl: string;
@@ -132,33 +111,7 @@ export interface DepsStatusResponse {
   readonly manifestChannel: ManifestChannel | null;
   readonly manifestActive: boolean;
   readonly overrides: Readonly<Partial<Record<ManagedDepId, DepOverrideRecord>>>;
-  readonly effective: {
-    readonly 'claude-agent-sdk': {
-      readonly version: string;
-      readonly file: string;
-      readonly integrity: string;
-      readonly entrySha256: string;
-      readonly source: PinSource;
-    };
-    readonly 'subscription-gates': {
-      readonly version: string;
-      readonly gates: Readonly<Record<string, SubscriptionGatePin>>;
-      readonly source: PinSource;
-    };
-    readonly 'code-server': {
-      readonly version: string;
-      readonly source: PinSource;
-    };
-    readonly 'ai-runtime': {
-      readonly version: string;
-      readonly source: PinSource;
-    };
-    readonly 'model-catalog': {
-      readonly version: string;
-      readonly sha256: string;
-      readonly source: PinSource;
-    };
-  };
+  readonly effective: EffectiveDepStatusMap;
 }
 
 export interface DepsDiffEntry {
@@ -206,7 +159,7 @@ export interface DepsOptions {
   readonly now?: () => number;
 }
 
-export interface DepsFeature extends FeatureDef {
+export interface DepsFeature extends FeatureDef, DepsResolver {
   /** Effective `@anthropic-ai/claude-agent-sdk` pin (override -> verified manifest -> compiled CLAUDE_SDK). */
   effectiveClaudeSdk(): NpmTarball;
   /** Effective subscription isolation gate table (override -> verified manifest -> compiled defaults). */
@@ -277,6 +230,7 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
   let store: ArtifactStore | undefined;
   let overrides: OverridesStore | undefined;
   let cachedCatalog: CachedModelCatalog | undefined;
+  let machineSdkStatusProbe = o.machineSdkStatus;
 
   const notify = () => {
     ctxRef?.broadcast({ t: 'changed' });
@@ -328,146 +282,6 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
     if (!cached) return undefined;
     if (cached.expiresAt !== undefined && Date.parse(cached.expiresAt) <= now()) return undefined;
     return cached;
-  }
-
-  function filesWithEntry(entry: string, explicitFiles?: readonly string[]): readonly string[] {
-    if (explicitFiles) {
-      return explicitFiles.includes(entry) ? Object.freeze([...explicitFiles]) : Object.freeze([...explicitFiles, entry]);
-    }
-    return CLAUDE_SDK.files.includes(entry) ? CLAUDE_SDK.files : Object.freeze([...CLAUDE_SDK.files, entry]);
-  }
-
-  function effectiveClaudeSdkWithSource(): { readonly pin: NpmTarball; readonly source: PinSource } {
-    const ov = overrides?.get('claude-agent-sdk');
-    if (ov && ov.integrity && ov.entrySha256) {
-      const entry = ov.entry ?? CLAUDE_SDK.entry;
-      return {
-        source: 'override',
-        pin: Object.freeze({
-          name: CLAUDE_SDK.name,
-          version: ov.version,
-          file: ov.file ?? `claude-agent-sdk-${ov.version}.tgz`,
-          integrity: ov.integrity,
-          entry,
-          entrySha256: ov.entrySha256,
-          files: filesWithEntry(entry),
-        }),
-      };
-    }
-    const m = activeManifest()?.artifacts['claude-agent-sdk'];
-    if (m) {
-      const entry = m.entry ?? CLAUDE_SDK.entry;
-      return {
-        source: 'manifest',
-        pin: Object.freeze({
-          name: m.name ?? CLAUDE_SDK.name,
-          version: m.version,
-          file: m.file,
-          integrity: m.integrity,
-          entry,
-          entrySha256: m.entrySha256,
-          files: filesWithEntry(entry, m.files),
-        }),
-      };
-    }
-    return { source: 'compiled', pin: CLAUDE_SDK };
-  }
-
-  function effectiveSubscriptionGate(): { readonly gates: Readonly<Record<string, SubscriptionGatePin>>; readonly source: PinSource } {
-    const merged: Record<string, SubscriptionGatePin> = {};
-    for (const [k, v] of Object.entries(COMPILED_SUBSCRIPTION_GATES)) merged[k] = { ...v };
-    let source: PinSource = 'compiled';
-
-    const m = activeManifest()?.artifacts['subscription-gates'];
-    if (m) {
-      source = 'manifest';
-      for (const [k, v] of Object.entries(m)) {
-        merged[k] = { ...merged[k], ...v };
-      }
-    }
-
-    const ov = overrides?.get('subscription-gates');
-    if (ov) {
-      source = 'override';
-      if (ov.minVersion) {
-        merged.claude = { ...merged.claude, minVersion: ov.minVersion };
-      }
-      if (ov.gates) {
-        for (const [k, v] of Object.entries(ov.gates)) {
-          merged[k] = { ...merged[k], ...v };
-        }
-      }
-    }
-
-    return { gates: merged, source };
-  }
-
-  function effectiveCodeServer(): EffectiveCodeServerPin {
-    const ov = overrides?.get('code-server');
-    if (ov) {
-      const basePinned: Record<string, string> = {};
-      for (const [file, digest] of Object.entries(CODE_SERVER_PINNED)) {
-        // When a single-archive sha256 override is set, omit compiled release tarball
-        // digests so fallbackSha256 is not shadowed (including for DEFAULT_VERSION);
-        // keep extension VSIX digests intact.
-        if (ov.sha256 && file.startsWith('code-server-') && file.endsWith('.tar.gz')) continue;
-        basePinned[file] = digest;
-      }
-      const sha256: Record<string, string> = { ...basePinned, ...(ov.sha256ByFile ?? {}) };
-      return {
-        version: ov.version,
-        sha256,
-        ...(ov.sha256 ? { fallbackSha256: ov.sha256 } : {}),
-        source: 'override',
-      };
-    }
-    const m = activeManifest()?.artifacts['code-server'];
-    if (m) {
-      return {
-        version: m.version,
-        sha256: { ...CODE_SERVER_PINNED, ...(m.sha256 ?? {}) },
-        source: 'manifest',
-      };
-    }
-    return { version: CODE_SERVER_DEFAULT_VERSION, sha256: CODE_SERVER_PINNED, source: 'compiled' };
-  }
-
-  function effectiveAiRuntime(): EffectiveAiRuntimePin {
-    const ov = overrides?.get('ai-runtime');
-    if (ov) {
-      let artifacts: Readonly<Record<string, AiRuntimeArtifact>>;
-      if (ov.artifacts) {
-        artifacts = ov.artifacts;
-      } else if (ov.sha256) {
-        const plat = detectHostAiRuntimePlatform();
-        artifacts = plat ? { [plat]: { name: aiRuntimeDefaultArchiveName(plat), sha256: ov.sha256 } } : {};
-      } else if (ov.version === AI_RUNTIME.version) {
-        artifacts = AI_RUNTIME.artifacts;
-      } else {
-        // Never pair a new runtime version with compiled v0.1.0 checksums.
-        artifacts = {};
-      }
-      return {
-        source: 'override',
-        release: {
-          repo: AI_RUNTIME.repo,
-          version: ov.version,
-          artifacts,
-        },
-      };
-    }
-    const m = activeManifest()?.artifacts['ai-runtime'];
-    if (m) {
-      return {
-        source: 'manifest',
-        release: {
-          repo: AI_RUNTIME.repo,
-          version: m.version,
-          artifacts: m.artifacts,
-        },
-      };
-    }
-    return { source: 'compiled', release: AI_RUNTIME };
   }
 
   function loadCachedModelCatalog(version: string, expectedSha256?: string): readonly CatalogModel[] | undefined {
@@ -567,26 +381,26 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
     }
   }
 
-  function effectiveModelCatalog(): EffectiveModelCatalogPin {
-    const compiled = compiledModelCatalogVersion();
-    const ov = overrides?.get('model-catalog');
-    if (ov) {
-      const models = ov.models ?? loadCachedModelCatalog(ov.version, ov.sha256) ?? MODEL_CATALOG;
-      const sha256 =
-        ov.sha256 ??
-        (ov.models
-          ? createHash('sha256')
-              .update(JSON.stringify(ov.models.map((x) => ({ id: x.id, version: x.version, abi: x.abi }))))
-              .digest('hex')
-          : compiled.sha256);
-      return { version: ov.version, sha256, models, source: 'override' };
-    }
-    const m = activeManifest()?.artifacts['model-catalog'];
-    if (m) {
-      const models = m.models ?? loadCachedModelCatalog(m.version, m.sha256) ?? MODEL_CATALOG;
-      return { version: m.version, sha256: m.sha256, models, source: 'manifest' };
-    }
-    return { version: compiled.version, sha256: compiled.sha256, models: MODEL_CATALOG, source: 'compiled' };
+  function resolveDep<K extends ManagedDepId>(
+    id: K,
+    manifest: DepsManifestV1 | undefined = activeManifest(),
+  ): EffectivePin<ManagedDepPinMap[K]> {
+    return DEPENDENCY_DESCRIPTOR_MAP[id].resolve({
+      manifest,
+      override: overrides?.get(id),
+      loadCachedCatalog: loadCachedModelCatalog,
+    });
+  }
+
+  function artifactDir(namespace?: string): string {
+    const root = store?.rootDir ?? '';
+    if (!root) return '';
+    return namespace ? join(root, namespace) : root;
+  }
+
+  function artifactDirs(id: ManagedDepId): readonly string[] {
+    const dir = artifactDir(id);
+    return dir ? [dir] : [];
   }
 
   /** Collects read-only Hub provider status items for Dependency Doctor (zero subprocesses, zero Keychain). */
@@ -617,11 +431,16 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
     const manifestUrl = readManifestUrl();
     const cache = store?.readManifestCache() ?? { version: 1 as const, lastSeq: 0 };
     const active = activeManifest();
-    const sdk = effectiveClaudeSdkWithSource();
-    const gates = effectiveSubscriptionGate();
-    const cs = effectiveCodeServer();
-    const rt = effectiveAiRuntime();
-    const mc = effectiveModelCatalog();
+    const effective = Object.fromEntries(
+      DEPENDENCY_DESCRIPTORS.map((desc) => {
+        const eff = desc.resolve({
+          manifest: active,
+          override: overrides?.get(desc.id),
+          loadCachedCatalog: loadCachedModelCatalog,
+        });
+        return [desc.id, (desc.statusView as (e: EffectivePin<unknown>) => unknown)(eff)];
+      }),
+    ) as unknown as EffectiveDepStatusMap;
 
     return {
       channel: ch,
@@ -635,33 +454,7 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
       manifestChannel: cache.manifest?.channel ?? cache.channel ?? null,
       manifestActive: Boolean(active),
       overrides: overrides?.all() ?? {},
-      effective: {
-        'claude-agent-sdk': {
-          version: sdk.pin.version,
-          file: sdk.pin.file,
-          integrity: sdk.pin.integrity,
-          entrySha256: sdk.pin.entrySha256,
-          source: sdk.source,
-        },
-        'subscription-gates': {
-          version: summarizeSubscriptionGates(gates.gates),
-          gates: gates.gates,
-          source: gates.source,
-        },
-        'code-server': {
-          version: cs.version,
-          source: cs.source,
-        },
-        'ai-runtime': {
-          version: rt.release.version,
-          source: rt.source,
-        },
-        'model-catalog': {
-          version: mc.version,
-          sha256: mc.sha256,
-          source: mc.source,
-        },
-      },
+      effective,
     };
   }
 
@@ -682,7 +475,7 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
       overrides: overrides?.all() ?? {},
       hubProviders: readOnlyHubProviders(),
       machines: ctxRef?.machines.states() ?? [],
-      machineSdkStatus: o.machineSdkStatus,
+      machineSdkStatus: machineSdkStatusProbe,
       machineCliStatus: o.machineCliStatus,
     });
   }
@@ -690,28 +483,33 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
   /** Computes the set of active artifact filenames that retention pruning must preserve. */
   function activeArtifactKeepSet(): Set<string> {
     const keep = new Set<string>();
-    const sdk = effectiveClaudeSdkWithSource().pin;
-    keep.add(`claude-agent-sdk/${sdk.file}`);
-    keep.add(sdk.file);
-    const rt = effectiveAiRuntime().release;
-    for (const a of Object.values(rt.artifacts)) {
-      keep.add(`ai-runtime/${a.name}`);
-      keep.add(a.name);
+    const active = activeManifest();
+    for (const desc of DEPENDENCY_DESCRIPTORS) {
+      if (!desc.keepArtifacts) continue;
+      const eff = desc.resolve({
+        manifest: active,
+        override: overrides?.get(desc.id),
+        loadCachedCatalog: loadCachedModelCatalog,
+      });
+      for (const rel of (desc.keepArtifacts as (pin: unknown) => readonly string[])(eff.pin)) {
+        keep.add(rel);
+      }
     }
-    const mc = effectiveModelCatalog();
-    keep.add(`model-catalog/${mc.version}.json`);
     return keep;
   }
 
   function snapshotVersions(): Record<ManagedDepId, string> {
-    const st = buildStatus();
-    return {
-      'claude-agent-sdk': st.effective['claude-agent-sdk'].version,
-      'subscription-gates': st.effective['subscription-gates'].version,
-      'code-server': st.effective['code-server'].version,
-      'ai-runtime': st.effective['ai-runtime'].version,
-      'model-catalog': st.effective['model-catalog'].version,
-    };
+    const active = activeManifest();
+    return Object.fromEntries(
+      DEPENDENCY_DESCRIPTORS.map((desc) => {
+        const eff = desc.resolve({
+          manifest: active,
+          override: overrides?.get(desc.id),
+          loadCachedCatalog: loadCachedModelCatalog,
+        });
+        return [desc.id, (desc.versionOf as (e: EffectivePin<unknown>) => string)(eff)];
+      }),
+    ) as Record<ManagedDepId, string>;
   }
 
   /** Fetches, verifies (Ed25519 + monotonic seq + expiry + strict schema), and caches the manifest. */
@@ -787,8 +585,10 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
 
   const def = defineFeature({
     id: 'deps',
+    operation: 'settings',
     toggle: false,
     settings,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       ctxRef = ctx;
       const settingsFile = ctx.settings.path;
@@ -976,16 +776,23 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
   });
 
   return Object.assign(def, {
-    effectiveClaudeSdk: () => effectiveClaudeSdkWithSource().pin,
-    effectiveSubscriptionGate,
-    effectiveCodeServer,
-    effectiveAiRuntime,
-    effectiveModelCatalog,
-    artifactDir(namespace?: string): string {
-      const root = store?.rootDir ?? '';
-      if (!root) return '';
-      return namespace ? join(root, namespace) : root;
+    resolve: <K extends ManagedDepId>(id: K) => resolveDep(id),
+    artifactDirs,
+    registerMachineSdkStatus(fn: (machineId: string) => CachedMachineSdkStatus) {
+      machineSdkStatusProbe = fn;
     },
+    effectiveClaudeSdk: () => resolveDep('claude-agent-sdk').pin,
+    effectiveSubscriptionGate: () => {
+      const { pin, source } = resolveDep('subscription-gates');
+      return { gates: pin, source };
+    },
+    effectiveCodeServer: () => resolveDep('code-server').pin,
+    effectiveAiRuntime: () => {
+      const { pin, source } = resolveDep('ai-runtime');
+      return { release: pin, source };
+    },
+    effectiveModelCatalog: () => resolveDep('model-catalog').pin,
+    artifactDir,
     status: buildStatus,
     doctor: buildDoctor,
     onChange(fn: () => void): () => void {

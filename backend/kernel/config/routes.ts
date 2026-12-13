@@ -17,7 +17,7 @@ import { Caller } from '../access/caller.ts';
 import { atLeast } from '../access/types.ts';
 import { forbidden } from '../fail.ts';
 import type { Ctx } from '../http/env.ts';
-import { jsonBody, type Http } from '../http/app.ts';
+import { jsonBody, routeMeta, type Http } from '../http/app.ts';
 import type { Pages } from '../pages.ts';
 import { ConfigFail, detailed } from './fail.ts';
 import type { Settings, State } from './settings/index.ts';
@@ -82,7 +82,10 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
   };
 
   // Backend-owned settings only (may vary per machine).
-  app.get('/api/backend/settings', (c) =>
+  const readMeta = routeMeta({ owner: 'backend', operation: 'hub', isBootstrapRead: true });
+  const writeMeta = routeMeta({ owner: 'backend', operation: 'settings' });
+
+  app.get('/api/backend/settings', readMeta, (c) =>
     c.json({
       sections: settings.sections('backend'),
       definitions: settings.definitions('backend'),
@@ -93,17 +96,23 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
     }),
   );
 
-  app.put('/api/backend/settings', http.mutating('settings.set'), jsonBody(change, { code: 'invalid', limit: 64 << 10 }), (c) => {
-    const { key, value, machine } = c.req.valid('json');
-    Object.assign(c.var.audit, { key, value, machine });
-    requireBackendSetting(key);
-    requireLevelFor(c, key);
-    target(key, machine);
-    settings.set(key, machine, value);
-    return c.json(read(c, 'backend'));
-  });
+  app.put(
+    '/api/backend/settings',
+    writeMeta,
+    http.mutating('settings.set'),
+    jsonBody(change, { code: 'invalid', limit: 64 << 10 }),
+    (c) => {
+      const { key, value, machine } = c.req.valid('json');
+      Object.assign(c.var.audit, { key, value, machine });
+      requireBackendSetting(key);
+      requireLevelFor(c, key);
+      target(key, machine);
+      settings.set(key, machine, value);
+      return c.json(read(c, 'backend'));
+    },
+  );
 
-  app.delete('/api/backend/settings', http.mutating('settings.reset'), (c) => {
+  app.delete('/api/backend/settings', writeMeta, http.mutating('settings.reset'), (c) => {
     const key = c.req.query('key') ?? '';
     const machine = c.req.query('machine') ?? '';
     Object.assign(c.var.audit, { key, machine });
@@ -114,14 +123,14 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
     return c.json(read(c, 'backend'));
   });
 
-  app.delete('/api/backend/settings/unknown', http.mutating('settings.remove_unknown'), (c) => {
+  app.delete('/api/backend/settings/unknown', writeMeta, http.mutating('settings.remove_unknown'), (c) => {
     c.var.audit.removed = settings.removeUnknown();
     return c.json(read(c, 'backend'));
   });
 
   // Combined settings endpoints: sections, definitions and values for both halves,
   // kept for existing web UI and all-in-one callers.
-  app.get('/api/settings', (c) =>
+  app.get('/api/settings', readMeta, (c) =>
     c.json({
       sections: settings.sections(),
       definitions: settings.definitions(),
@@ -132,7 +141,7 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
     }),
   );
 
-  app.put('/api/settings', http.mutating('settings.set'), jsonBody(change, { code: 'invalid', limit: 64 << 10 }), (c) => {
+  app.put('/api/settings', writeMeta, http.mutating('settings.set'), jsonBody(change, { code: 'invalid', limit: 64 << 10 }), (c) => {
     const { key, value, machine } = c.req.valid('json');
     Object.assign(c.var.audit, { key, value, machine });
     requireLevelFor(c, key);
@@ -143,7 +152,7 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
 
   // ?key=&machine=: the global value goes back to the default, a machine's
   // own to the global one.
-  app.delete('/api/settings', http.mutating('settings.reset'), (c) => {
+  app.delete('/api/settings', writeMeta, http.mutating('settings.reset'), (c) => {
     const key = c.req.query('key') ?? '';
     const machine = c.req.query('machine') ?? '';
     Object.assign(c.var.audit, { key, machine });
@@ -155,11 +164,12 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
 
   // Removes the keys of the file no setting has (an earlier or later
   // version's), which are ignored.
-  app.delete('/api/settings/unknown', http.mutating('settings.remove_unknown'), (c) => {
+  app.delete('/api/settings/unknown', writeMeta, http.mutating('settings.remove_unknown'), (c) => {
     c.var.audit.removed = settings.removeUnknown();
     return c.json(read(c));
   });
 
+  pages.declareOutbound('settings', 'backend');
   return settings.onChange(() => {
     const state = settings.state();
     pages.each((p) => p.send({ t: 'settings', ...stateFor(state, p.caller) }));

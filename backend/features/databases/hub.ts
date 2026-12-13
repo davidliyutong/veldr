@@ -39,7 +39,7 @@ import type { Ctx } from '#kernel/http/env.ts';
 import { MongoDriver } from './drivers/mongodb.ts';
 import { MysqlDriver } from './drivers/mysql.ts';
 import { PostgresDriver } from './drivers/postgres.ts';
-import { databasesProtocol } from './protocol.ts';
+import { databasesProtocol, ERROR_CODES } from './protocol.ts';
 import { DEFAULT_IDLE_MINUTES, DEFAULT_MAX_SESSIONS, SessionManager } from './sessions.ts';
 import { settings } from './settings.ts';
 import { ConnectionStore } from './store.ts';
@@ -51,19 +51,25 @@ import {
   deleteRowBodySchema,
   deleteRowsBodySchema,
   EngineFail,
+  fetchCellBodySchema,
   insertRowBodySchema,
+  isBytesTag,
   MAX_BODY,
+  MAX_CELL_EXPORT_BYTES,
+  MAX_CELL_FULL_BYTES,
   MAX_DELETE_BODY,
   MAX_FILTERS,
   MAX_IDENT_LEN,
   MAX_PAGE,
   MAX_PAGE_SIZE,
+  MAX_ROW_BODY,
   MAX_SORTS,
   QueryFailCode,
   rowFilterSchema,
   rowSortSchema,
   sqliteDeleteBodySchema,
   sqliteDeleteRowsBodySchema,
+  sqliteFetchCellBodySchema,
   sqliteInsertBodySchema,
   sqliteUpdateBodySchema,
   updateConnectionSchema,
@@ -71,6 +77,7 @@ import {
   type DbConnectionSummary,
   type DbCredentials,
   type DbDriver,
+  type FetchCellResult,
   type QueryRowsInput,
   type RowFilter,
   type RowSort,
@@ -104,6 +111,53 @@ const json = (c: Ctx, body: object, status: 200 | 201 = 200) => {
   noStore(c);
   return c.json(body, status);
 };
+
+/** Streams a single cell's full value as a download attachment without
+ * base64-wrapping binary payloads in JSON. */
+function cellDownloadResponse(table: string, column: string, res: FetchCellResult): Response {
+  const safeBase = `${table}_${column}`.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 96) || 'cell';
+  let bytes: Uint8Array;
+  let contentType: string;
+  let ext: string;
+  if (res.kind === 'bytes' && isBytesTag(res.value)) {
+    bytes = Buffer.from(res.value.base64, 'base64');
+    contentType = 'application/octet-stream';
+    ext = 'bin';
+  } else if (res.kind === 'text' && typeof res.value === 'string') {
+    bytes = Buffer.from(res.value, 'utf8');
+    contentType = 'text/plain; charset=utf-8';
+    ext = 'txt';
+  } else {
+    bytes = Buffer.from(JSON.stringify(res.value, null, 2), 'utf8');
+    contentType = 'application/json; charset=utf-8';
+    ext = 'json';
+  }
+  const chunkSize = 64 * 1024;
+  let offset = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset >= bytes.byteLength) {
+        controller.close();
+        return;
+      }
+      const end = Math.min(offset + chunkSize, bytes.byteLength);
+      controller.enqueue(bytes.subarray(offset, end));
+      offset = end;
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': contentType,
+      'Content-Length': String(bytes.byteLength),
+      'Content-Disposition': `attachment; filename="${safeBase}.${ext}"`,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Cell-Sha256': res.sha256,
+      'X-Cell-Byte-Length': String(res.byteLength),
+    },
+  });
+}
 
 const filtersArraySchema = z.array(rowFilterSchema).max(MAX_FILTERS);
 const sortsArraySchema = z.array(rowSortSchema).max(MAX_SORTS);
@@ -217,6 +271,12 @@ export function mapMachineError(e: unknown): never {
     if (e.code === 'too_many_sessions') {
       throw new Fail(e.code, 429, e.message, { detail: e.detail });
     }
+    if (e.code === 'too_large') {
+      throw new Fail(e.code, 413, e.message, { detail: e.detail });
+    }
+    if (e.code === 'ambiguous_row') {
+      throw new Fail(e.code, 409, e.message, { detail: e.detail });
+    }
     const status = SQLITE_ENGINE_STATUS[e.code];
     if (status !== undefined) {
       // The node's refusal carries SQLite's words as its detail
@@ -234,8 +294,10 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
 
   const def = defineFeature({
     id: 'databases',
+    operation: 'databases',
     defaultOff: true,
     settings,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const settingsFile = ctx.settings.path;
       const openDriver = o.openDriver ?? defaultOpenDriver;
@@ -459,10 +521,30 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         return json(c, res);
       });
 
+      ctx.api.post('/connections/:connId/cell', jsonBody(fetchCellBodySchema, { limit: MAX_BODY }), async (c) => {
+        const connId = parseConnId(c.req.param('connId'));
+        const body = c.req.valid('json');
+        const maxBytes = body.download ? MAX_CELL_EXPORT_BYTES : MAX_CELL_FULL_BYTES;
+        const res = await runWithConnection(connId, (driver) =>
+          driver.fetchCell(
+            {
+              ...(body.schema ? { schema: body.schema } : {}),
+              table: body.table,
+              key: body.key,
+              column: body.column,
+              maxBytes,
+            },
+            c.req.raw.signal,
+          ),
+        );
+        if (body.download) return cellDownloadResponse(body.table, body.column, res);
+        return json(c, res);
+      });
+
       ctx.api.post(
         '/connections/:connId/rows',
         ctx.mutating('row_insert'),
-        jsonBody(insertRowBodySchema, { limit: MAX_BODY }),
+        jsonBody(insertRowBodySchema, { limit: MAX_ROW_BODY }),
         async (c) => {
           const connId = parseConnId(c.req.param('connId'));
           const body = c.req.valid('json');
@@ -476,7 +558,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
       ctx.api.patch(
         '/connections/:connId/rows',
         ctx.mutating('row_update'),
-        jsonBody(updateRowBodySchema, { limit: MAX_BODY }),
+        jsonBody(updateRowBodySchema, { limit: MAX_ROW_BODY }),
         async (c) => {
           const connId = parseConnId(c.req.param('connId'));
           const body = c.req.valid('json');
@@ -575,10 +657,44 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         }
       });
 
+      ctx.machineApi.post('/sqlite/cell', jsonBody(sqliteFetchCellBodySchema, { limit: MAX_BODY }), async (c) => {
+        const body = c.req.valid('json');
+        assertLocalHubPathAllowed({
+          machine: c.var.machine,
+          level: c.var.level,
+          action: 'read',
+          paths: [body.path],
+          settingsPath: ctx.settings.path,
+        });
+        const maxBytes = body.download ? MAX_CELL_EXPORT_BYTES : MAX_CELL_FULL_BYTES;
+        try {
+          const res = await ctx.call(
+            c.var.machine,
+            databasesProtocol,
+            'cell',
+            {
+              path: body.path,
+              table: body.table,
+              key: body.key,
+              column: body.column,
+              maxBytes,
+            },
+            { signal: c.req.raw.signal },
+          );
+          if (body.download) return cellDownloadResponse(body.table, body.column, res);
+          return json(c, res);
+        } catch (e) {
+          if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message)) {
+            throw new Fail('outdated', 400, "the machine's node does not support single-cell fetch");
+          }
+          mapMachineError(e);
+        }
+      });
+
       ctx.machineApi.post(
         '/sqlite/rows',
         ctx.mutating('sqlite_insert'),
-        jsonBody(sqliteInsertBodySchema, { limit: MAX_BODY }),
+        jsonBody(sqliteInsertBodySchema, { limit: MAX_ROW_BODY }),
         async (c) => {
           const body = c.req.valid('json');
           Object.assign(c.var.audit, { path: body.path, table: body.table });
@@ -605,7 +721,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
       ctx.machineApi.patch(
         '/sqlite/rows',
         ctx.mutating('sqlite_update'),
-        jsonBody(sqliteUpdateBodySchema, { limit: MAX_BODY }),
+        jsonBody(sqliteUpdateBodySchema, { limit: MAX_ROW_BODY }),
         async (c) => {
           const body = c.req.valid('json');
           Object.assign(c.var.audit, { path: body.path, table: body.table });

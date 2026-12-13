@@ -28,7 +28,7 @@ import {
 import { discard } from '#shared/lib/log.ts';
 import type { Channel, ChannelHandlers } from '#kernel/channel.ts';
 import { aiFeature, type AiOptions } from './hub.ts';
-import { RUNTIME_ABI_VERSION, type CatalogModel } from './models/catalog.ts';
+import { RUNTIME_ABI_VERSION, type CatalogModel } from '#shared/artifacts/model-catalog.ts';
 import { detectHostAiRuntimePlatform, type AiRuntimeRelease } from '#shared/ai-runtime/manifest.ts';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { SubscriptionGatePin } from '#shared/artifacts/manifest.ts';

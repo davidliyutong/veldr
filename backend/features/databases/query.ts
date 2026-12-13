@@ -14,8 +14,10 @@
 //     regex metacharacters so operator injection and ReDoS are impossible.
 import { Fail } from '#kernel/fail.ts';
 import {
+  assertNoTruncatedKeyOrChanges,
   coerceSqlParam,
   DEFAULT_PAGE_SIZE,
+  isTruncatedRef,
   MAX_FILTERS,
   MAX_IDENT_LEN,
   MAX_PAGE,
@@ -265,10 +267,10 @@ function buildMatchPredicates(
 }
 
 /** A single-row write's key names exactly the row identity's columns, none of
- * them NULL. Each driver chooses an identity that is unique and never NULL, so
+ * them NULL or truncated. Each driver chooses an identity that is unique and never NULL, so
  * the key matches one row at most: a NULL would match every row holding NULL
  * there, another column would make the key something other than the identity. */
-function assertRowKey(key: Record<string, unknown>, primaryKeys: readonly string[]): void {
+export function assertRowKey(key: Record<string, unknown>, primaryKeys: readonly string[]): void {
   if (primaryKeys.length === 0) {
     throw new Fail('no_primary_key', 400, 'table has no primary key; single-row edits require a primary key');
   }
@@ -279,6 +281,9 @@ function assertRowKey(key: Record<string, unknown>, primaryKeys: readonly string
     if (key[pk] === null || key[pk] === undefined) {
       throw new Fail('bad_request', 400, `primary key column must not be null: ${pk}`);
     }
+    if (isTruncatedRef(key[pk])) {
+      throw new Fail('bad_request', 400, `cannot address row because primary key column "${pk}" is truncated`);
+    }
   }
   for (const col of Object.keys(key)) {
     if (!primaryKeys.includes(col)) throw new Fail('bad_request', 400, `not a primary key column: ${col}`);
@@ -286,7 +291,9 @@ function assertRowKey(key: Record<string, unknown>, primaryKeys: readonly string
 }
 
 /** Builds a 100% parameterized single-row UPDATE with optimistic concurrency
- * predicates requiring every column in `original` to match the current DB row. */
+ * predicates requiring every non-truncated column in `original` to match the
+ * current DB row (truncated columns are verified by sha256 inside the same
+ * transaction before executing UPDATE). */
 export function buildUpdateQuery(
   dialect: SqlDialect,
   spec: {
@@ -301,6 +308,7 @@ export function buildUpdateQuery(
     sqliteRowId?: SqliteRowIdName;
   },
 ): BuiltSqlMutation {
+  assertNoTruncatedKeyOrChanges(spec.key, spec.primaryKeys, spec.original, spec.changes);
   assertRowKey(spec.key, spec.primaryKeys);
   const changeEntries = Object.entries(spec.changes);
   if (changeEntries.length === 0) throw new Fail('bad_request', 400, 'at least one column change is required');
@@ -321,9 +329,12 @@ export function buildUpdateQuery(
 
   const keyClauses = buildMatchPredicates(dialect, spec.key, spec.knownColumns, binder, 'key', spec.sqliteRowId);
   // Avoid duplicating key predicates already added above while still verifying
-  // every column provided in `original`.
+  // every non-truncated column provided in `original` (truncated columns are
+  // verified by sha256 inside the same transaction).
   const remainingOrig: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(spec.original)) {
+    assertKnownColumn(k, spec.knownColumns, 'original column');
+    if (isTruncatedRef(v)) continue;
     if (!Object.hasOwn(spec.key, k)) remainingOrig[k] = v;
     else if (spec.key[k] !== v) {
       // Include mismatched original value too so conflict triggers rather than silently ignoring it.
@@ -341,7 +352,9 @@ export function buildUpdateQuery(
 }
 
 /** Builds a 100% parameterized single-row DELETE with optimistic concurrency
- * predicates requiring `original` to match the current DB row. */
+ * predicates requiring every non-truncated column in `original` to match the
+ * current DB row (truncated columns are verified by sha256 inside the same
+ * transaction before executing DELETE). */
 export function buildDeleteQuery(
   dialect: SqlDialect,
   spec: {
@@ -354,6 +367,7 @@ export function buildDeleteQuery(
     sqliteRowId?: SqliteRowIdName;
   },
 ): BuiltSqlMutation {
+  assertNoTruncatedKeyOrChanges(spec.key, spec.primaryKeys, spec.original);
   assertRowKey(spec.key, spec.primaryKeys);
   if (Object.keys(spec.original).length === 0) {
     throw new Fail('bad_request', 400, 'original row snapshot is required for conflict detection');
@@ -363,6 +377,8 @@ export function buildDeleteQuery(
   const keyClauses = buildMatchPredicates(dialect, spec.key, spec.knownColumns, binder, 'key', spec.sqliteRowId);
   const remainingOrig: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(spec.original)) {
+    assertKnownColumn(k, spec.knownColumns, 'original column');
+    if (isTruncatedRef(v)) continue;
     if (!Object.hasOwn(spec.key, k) || spec.key[k] !== v) remainingOrig[k] = v;
   }
   const origClauses =
@@ -373,7 +389,8 @@ export function buildDeleteQuery(
   return { sql, params: binder.params };
 }
 
-/** Builds a parameterized SELECT by primary key to read the current row on conflict. */
+/** Builds a parameterized SELECT by primary key to read the current row on conflict
+ * or to verify truncated column digests inside a write transaction. */
 export function buildSelectByKeyQuery(
   dialect: SqlDialect,
   spec: {
@@ -382,15 +399,44 @@ export function buildSelectByKeyQuery(
     knownColumns: ReadonlySet<string>;
     key: Record<string, unknown>;
     sqliteRowId?: SqliteRowIdName;
+    limit?: number;
+    forUpdate?: boolean;
   },
 ): BuiltSqlMutation {
   const target = qualifyTable(dialect, spec.table, spec.schema);
   const binder = new ParamBinder(dialect);
   const clauses = buildMatchPredicates(dialect, spec.key, spec.knownColumns, binder, 'key', spec.sqliteRowId);
   const proj = dialect === 'sqlite' && spec.sqliteRowId ? `${rowIdProjection(spec.sqliteRowId)}, *` : '*';
-  const limitPh = binder.bind(1);
+  const limitPh = binder.bind(spec.limit ?? 1);
+  const lock = spec.forUpdate && dialect !== 'sqlite' ? ' FOR UPDATE' : '';
   return {
-    sql: `SELECT ${proj} FROM ${target} WHERE ${clauses.join(' AND ')} LIMIT ${limitPh}`,
+    sql: `SELECT ${proj} FROM ${target} WHERE ${clauses.join(' AND ')} LIMIT ${limitPh}${lock}`,
+    params: binder.params,
+  };
+}
+
+/** Builds a parameterized single-column SELECT by primary key for on-demand full cell fetch. */
+export function buildSelectCellByKeyQuery(
+  dialect: SqlDialect,
+  spec: {
+    schema?: string;
+    table: string;
+    knownColumns: ReadonlySet<string>;
+    primaryKeys: readonly string[];
+    key: Record<string, unknown>;
+    column: string;
+    sqliteRowId?: SqliteRowIdName;
+  },
+): BuiltSqlMutation {
+  assertRowKey(spec.key, spec.primaryKeys);
+  assertKnownColumn(spec.column, spec.knownColumns, 'cell column');
+  const target = qualifyTable(dialect, spec.table, spec.schema);
+  const binder = new ParamBinder(dialect);
+  const clauses = buildMatchPredicates(dialect, spec.key, spec.knownColumns, binder, 'key', spec.sqliteRowId);
+  const colExpr = sqlColumnExpr(dialect, spec.column, spec.sqliteRowId);
+  const limitPh = binder.bind(2);
+  return {
+    sql: `SELECT ${colExpr} AS ${quoteSqlIdent(dialect, spec.column)} FROM ${target} WHERE ${clauses.join(' AND ')} LIMIT ${limitPh}`,
     params: binder.params,
   };
 }
@@ -518,7 +564,7 @@ export function buildMongoSort(sort: readonly RowSort[]): Record<string, 1 | -1>
 }
 
 /** Builds an atomic MongoDB match filter combining `_id` key and optimistic
- * `original` field values, every field wrapped in explicit `$eq`. */
+ * non-truncated `original` field values, every field wrapped in explicit `$eq`. */
 export function buildMongoOptimisticMatch(
   key: Record<string, unknown>,
   original: Record<string, unknown>,
@@ -527,6 +573,7 @@ export function buildMongoOptimisticMatch(
   if (!Object.hasOwn(key, '_id')) {
     throw new Fail('bad_request', 400, 'missing _id key for MongoDB document');
   }
+  assertNoTruncatedKeyOrChanges(key, ['_id'], original);
   const origEntries = Object.entries(original);
   if (origEntries.length === 0) {
     throw new Fail('bad_request', 400, 'original document snapshot is required for conflict detection');
@@ -538,6 +585,7 @@ export function buildMongoOptimisticMatch(
   }
   for (const [k, v] of origEntries) {
     assertMongoField(k, 'original field');
+    if (isTruncatedRef(v)) continue;
     if (Object.hasOwn(key, k) && key[k] === v) continue;
     clauses.push({ [k]: { $eq: coerce(k, v) } });
   }

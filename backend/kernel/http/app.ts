@@ -11,14 +11,69 @@ import type { z } from 'zod';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { whoOf, type Audit, type AuditFields } from '../audit.ts';
-import { atLeast, deviceClassAllows, levelAllows, type Access, type DeviceClass, type Level } from '../access/index.ts';
+import { atLeast, deviceClassAllows, levelAllows, type Access, type DeviceClass, type Level, type Operation } from '../access/index.ts';
 import { requestTarget } from '../access/target.ts';
 import { Fail, failOf, forbidden, unknownMachine } from '../fail.ts';
 import type { DiagnosticHub } from '../diagnostics/ring.ts';
 import type { Machine } from '../machines/machine.ts';
+import type { EndpointKind, Owner } from '../ownership.ts';
 import { SECURITY_HEADERS } from '#shared/lib/securityHeaders.ts';
 import type { Guard, RequestFacts } from './guard.ts';
 import type { Ctx, Env } from './env.ts';
+
+/** Declarative metadata attached to a route (in-place via `routeMeta` / `ctx.meta`,
+ * on a mount via `ctx.route(prefix, meta)`, or via `defineFeature`). Evaluated
+ * directly by `scripts/ownership.ts` and `scripts/hub-api.ts` to generate the
+ * zero-import `kernel/ownership.ts` table and `spec/hub-api/snapshot.json`. */
+export interface RouteMeta {
+  readonly owner?: Owner;
+  readonly kind?: EndpointKind;
+  readonly operation?: Operation;
+  readonly subOp?: string;
+  readonly isBootstrapRead?: boolean;
+  readonly perMachinePlugin?: string | null;
+  /** Exclude plugin resource tag (e.g., monitor/volumes and chat/host/stop require machine grant only). */
+  readonly machineOnly?: boolean;
+  /** Path parameter name carrying the target machine ID (auto-inferred as 'id' for /api/m/:id and /m/:id; null disables). */
+  readonly machineParam?: string | null;
+  /** Plugin resource tag (auto-set by ctx.api/ctx.machineApi unless machineOnly; null disables). */
+  readonly pluginTag?: string | null;
+}
+
+export interface DeclaredRoute {
+  readonly method: string;
+  readonly path: string;
+  readonly kind: EndpointKind;
+  readonly owner: Owner;
+  readonly operation?: Operation;
+  readonly subOp?: string;
+  readonly isBootstrapRead?: boolean;
+  readonly perMachinePlugin?: string;
+  readonly machineParam?: string;
+  readonly pluginTag?: string;
+}
+
+const ROUTE_META_SYM = Symbol('routeMeta');
+
+/** Attaches declarative route metadata in-place on a Hono route registration
+ * without altering handler types (works alongside `jsonBody`, `mutating`, etc.). */
+export function routeMeta(meta: RouteMeta): MiddlewareHandler<Env> {
+  const mw: MiddlewareHandler<Env> = async (_c, next) => {
+    await next();
+  };
+  (mw as unknown as Record<symbol, RouteMeta>)[ROUTE_META_SYM] = meta;
+  return mw;
+}
+
+/** Extracts declarative route metadata attached via `routeMeta`, if any. */
+export function routeMetaOf(handler: unknown): RouteMeta | undefined {
+  if (typeof handler !== 'function') return undefined;
+  return (handler as unknown as Record<symbol, RouteMeta | undefined>)[ROUTE_META_SYM];
+}
+
+function hasMachineIdParam(path: string): boolean {
+  return path === '/api/m/:id' || path.startsWith('/api/m/:id/') || path.startsWith('/m/:id/');
+}
 
 export interface HttpOptions {
   guard: Guard;
@@ -56,6 +111,8 @@ function secure(c: Ctx): void {
 export class Http {
   readonly app = new Hono<Env>();
   readonly options: HttpOptions;
+  private readonly routeBases = new Map<string, RouteMeta>();
+  private readonly routeOverrides = new Map<string, RouteMeta>();
 
   constructor(o: HttpOptions) {
     this.options = o;
@@ -181,6 +238,63 @@ export class Http {
     app.notFound((c) => {
       c.header('Cache-Control', 'no-store');
       return c.json(new Fail('not_found', 404, `no route for ${c.req.method} ${c.req.path}`).body(), 404);
+    });
+  }
+
+  /** Records feature/mount default metadata for a mounted route. */
+  recordRouteBase(method: string, path: string, meta: RouteMeta): void {
+    const key = `${method} ${path}`;
+    const prev = this.routeBases.get(key);
+    this.routeBases.set(key, prev ? { ...prev, ...meta } : { ...meta });
+  }
+
+  /** Records per-route override metadata (extracted from `routeMeta` middleware). */
+  recordRouteMeta(method: string, path: string, meta: RouteMeta): void {
+    const key = `${method} ${path}`;
+    const prev = this.routeOverrides.get(key);
+    this.routeOverrides.set(key, prev ? { ...prev, ...meta } : { ...meta });
+  }
+
+  /** Every registered endpoint on this hub with its resolved declarative metadata,
+   * in registration order (excluding global `ALL /*` guard middleware). */
+  declaredRoutes(): DeclaredRoute[] {
+    const inline = new Map<string, RouteMeta>();
+    const order: Array<{ method: string; path: string; key: string }> = [];
+    const seen = new Set<string>();
+    for (const r of this.app.routes) {
+      if (r.method === 'ALL' && r.path === '/*') continue;
+      const key = `${r.method} ${r.path}`;
+      const meta = routeMetaOf(r.handler);
+      if (meta) {
+        const prev = inline.get(key);
+        inline.set(key, prev ? { ...prev, ...meta } : { ...meta });
+      }
+      if (!seen.has(key)) {
+        seen.add(key);
+        order.push({ method: r.method, path: r.path, key });
+      }
+    }
+    return order.map(({ method, path, key }) => {
+      const merged: RouteMeta = {
+        ...this.routeBases.get(key),
+        ...this.routeOverrides.get(key),
+        ...inline.get(key),
+      };
+      const machineParam = merged.machineParam === null ? undefined : (merged.machineParam ?? (hasMachineIdParam(path) ? 'id' : undefined));
+      const pluginTag = merged.machineOnly || merged.pluginTag === null ? undefined : (merged.pluginTag ?? undefined);
+      const perMachinePlugin = merged.perMachinePlugin === null ? undefined : (merged.perMachinePlugin ?? undefined);
+      return {
+        method,
+        path,
+        kind: merged.kind ?? 'http',
+        owner: merged.owner ?? 'backend',
+        ...(merged.operation ? { operation: merged.operation } : {}),
+        ...(merged.subOp ? { subOp: merged.subOp } : {}),
+        ...(merged.isBootstrapRead ? { isBootstrapRead: true } : {}),
+        ...(perMachinePlugin ? { perMachinePlugin } : {}),
+        ...(machineParam ? { machineParam } : {}),
+        ...(pluginTag ? { pluginTag } : {}),
+      };
     });
   }
 

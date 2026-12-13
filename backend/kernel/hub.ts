@@ -11,9 +11,9 @@ import type { Audit } from './audit.ts';
 import { DiagnosticHub } from './diagnostics/ring.ts';
 import { PresenceArbitrator } from './devices/presence.ts';
 import type { Store as Settings } from './config/settings/index.ts';
-import { enableSetting, type FeatureContext, type FeatureDef, type ServiceOptions } from './feature.ts';
+import { enableSetting, routeMeta, type FeatureContext, type FeatureDef, type RouteMeta, type ServiceOptions } from './feature.ts';
 import { Fail, featureOff } from './fail.ts';
-import { Http } from './http/app.ts';
+import { Http, routeMetaOf } from './http/app.ts';
 import type { Env, Peer } from './http/env.ts';
 import type { Guard } from './http/guard.ts';
 import type { Machine } from './machines/machine.ts';
@@ -46,6 +46,8 @@ export interface Hub {
   readonly machines: Machines;
   /** Bounded diagnostic ring buffer for hub, machine, feature, and audit events. */
   readonly diagnostics: DiagnosticHub;
+  /** Features mounted on this hub (for declarative ownership and API snapshot generation). */
+  readonly features: readonly FeatureDef[];
   /** Answers a request. */
   fetch(req: Request, peer: Peer): Promise<Response>;
   /** Runs the machines and the features' services until signal ends. */
@@ -74,10 +76,12 @@ function pathPattern(path: string): RegExp {
  * its gate and middleware would run before the other's handler. */
 function checkOverlaps(mounts: ReadonlyArray<{ feature: FeatureDef; prefix: string; sub: Hono<Env> }>): void {
   const routes = mounts.flatMap(({ feature, prefix, sub }) =>
-    sub.routes.map((r) => {
-      const path = r.path === '/' ? prefix : prefix + r.path;
-      return { feature, method: r.method, path, pattern: pathPattern(path), sample: path.replace(/:[^/]+/g, 'x') };
-    }),
+    sub.routes
+      .filter((r) => !routeMetaOf(r.handler))
+      .map((r) => {
+        const path = r.path === '/' ? prefix : prefix + r.path;
+        return { feature, method: r.method, path, pattern: pathPattern(path), sample: path.replace(/:[^/]+/g, 'x') };
+      }),
   );
   for (const x of routes)
     for (const y of routes)
@@ -99,13 +103,14 @@ export function createHub(o: HubOptions): Hub {
     diagnostics,
   });
   const presence = o.presence ?? new PresenceArbitrator();
-  const pages = new Pages({ logger: o.logger, audit, presence });
-  const uiPages = new Pages({ logger: o.logger, audit, trackActive: false });
+  const pages = new Pages({ logger: o.logger, audit, presence, defaultOwner: 'backend' });
+  const uiPages = new Pages({ logger: o.logger, audit, trackActive: false, defaultOwner: 'ui' });
+  pages.declareOutbound('plugin', 'backend');
   const services: Array<{ name: string; feature: FeatureDef; fn: (signal: AbortSignal) => Promise<void>; whileEnabled: boolean }> = [];
   const enabledCleanups = new Set<() => void>();
   const forgetters: Array<(id: string) => void> = [];
   const streams = new Map<string, { feature: FeatureDef; serve: AgentServe }>();
-  const mounts: Array<{ feature: FeatureDef; prefix: string; sub: Hono<Env>; pre: MiddlewareHandler<Env>[] }> = [];
+  const mounts: Array<{ feature: FeatureDef; prefix: string; sub: Hono<Env>; pre: MiddlewareHandler<Env>[]; meta?: RouteMeta }> = [];
 
   const forget = (machine: string) => {
     for (const fn of forgetters) {
@@ -227,14 +232,19 @@ export function createHub(o: HubOptions): Hub {
       if (!enabled(f)) throw featureOff();
       await next();
     };
-    const route = (prefix: string): Hono<Env> => {
+    const route = (prefix: string, meta?: RouteMeta): Hono<Env> => {
       const sub = new Hono<Env>();
       const pre: MiddlewareHandler<Env>[] = [];
       if (f.toggle !== false) pre.push(gate);
       if (prefix.includes(':id')) pre.push(http.machine);
-      mounts.push({ feature: f, prefix, sub, pre });
+      mounts.push({ feature: f, prefix, sub, pre, meta });
       return sub;
     };
+    if (f.wsEvents) {
+      for (const ev of f.wsEvents) {
+        if (ev.direction === 'out') pages.declareOutbound(ev.type, ev.owner ?? f.owner ?? 'backend');
+      }
+    }
     const prefix = f.audit ?? f.id;
     const featureLogger = diagnostics.asLogger(`feature:${f.id}`, { source: 'feature', pluginId: f.id }, o.logger);
     const ctx: FeatureContext = {
@@ -246,9 +256,10 @@ export function createHub(o: HubOptions): Hub {
       presence,
       audit,
       enabledFor: () => enabled(f),
-      api: route(`/api/p/${f.id}`),
-      machineApi: route(`/api/m/:id/p/${f.id}`),
+      api: route(`/api/p/${f.id}`, { pluginTag: f.id }),
+      machineApi: route(`/api/m/:id/p/${f.id}`, { pluginTag: f.id }),
       route,
+      meta: routeMeta,
       machine: http.machine,
       mutating: (event) =>
         http.mutating((c) => [prefix, c.var.event ?? event].filter(Boolean).join('.'), f.toggle === false ? {} : { plugin: f.id }),
@@ -304,20 +315,36 @@ export function createHub(o: HubOptions): Hub {
   // A route that would (a use() or all('/*') under a shared prefix, or the
   // same route twice) is refused here.
   checkOverlaps(mounts);
-  for (const { prefix, sub, pre } of mounts) {
+  for (const { feature, prefix, sub, pre, meta: mountMeta } of mounts) {
     const seen = new Set<string>();
+    const baseMeta: RouteMeta = {
+      owner: feature.owner ?? 'backend',
+      ...(feature.operation ? { operation: feature.operation } : {}),
+      ...mountMeta,
+    };
     for (const r of sub.routes) {
       const path = r.path === '/' ? prefix : prefix + r.path;
       const key = `${r.method} ${path}`;
-      const handlers = seen.has(key) ? [r.handler] : [...pre, r.handler];
-      seen.add(key);
-      if (r.method === 'ALL') http.app.all(path, ...(handlers as [MiddlewareHandler<Env>]));
-      else http.app.on(r.method, path, ...(handlers as [MiddlewareHandler<Env>]));
+      const rmeta = routeMetaOf(r.handler);
+      if (rmeta) {
+        http.recordRouteMeta(r.method, path, rmeta);
+        continue;
+      }
+      if (!seen.has(key)) {
+        seen.add(key);
+        http.recordRouteBase(r.method, path, baseMeta);
+        const handlers = [...pre, r.handler];
+        if (r.method === 'ALL') http.app.all(path, ...(handlers as [MiddlewareHandler<Env>]));
+        else http.app.on(r.method, path, ...(handlers as [MiddlewareHandler<Env>]));
+      } else {
+        if (r.method === 'ALL') http.app.all(path, r.handler as MiddlewareHandler<Env>);
+        else http.app.on(r.method, path, r.handler as MiddlewareHandler<Env>);
+      }
     }
   }
 
   // The pages' event channel (pages.ts).
-  http.app.get('/ws', (c) => {
+  http.app.get('/ws', routeMeta({ owner: 'backend', kind: 'ws', operation: 'hub', isBootstrapRead: true }), (c) => {
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
     const caller = new Caller(o.access, c.var.who, c.var.client, c.var.deviceClass);
     return c.env.upgrade(
@@ -353,6 +380,7 @@ export function createHub(o: HubOptions): Hub {
     presence,
     machines: o.machines,
     diagnostics,
+    features: o.features,
     fetch: (req, peer) => Promise.resolve(http.app.fetch(req, peer)),
     async run(signal) {
       try {

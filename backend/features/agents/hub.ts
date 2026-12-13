@@ -30,7 +30,7 @@ import { CoalesceCache } from '#shared/lib/cache.ts';
 import { TranscriptLimits, type TranscriptRef } from '#shared/proto/agentproto/index.ts';
 import { defineFeature } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
-import { agentsProtocol, terminalAddress } from './protocol.ts';
+import { agentsProtocol, ERROR_CODES, terminalAddress } from './protocol.ts';
 
 /** Resolves a machine serves at once; more are answered 429 busy. */
 export const MAX_RESOLVING = 8;
@@ -98,6 +98,8 @@ export function parseTailRef(raw: string): TranscriptRef | null {
 export const agentsFeature = (o: AgentsOptions = {}) =>
   defineFeature({
     id: 'agents',
+    operation: 'attention',
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const limit = o.maxResolving ?? MAX_RESOLVING;
       const tailLimit = o.maxTailing ?? MAX_TAILING;

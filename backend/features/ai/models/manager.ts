@@ -34,7 +34,7 @@ import {
   type ModelCatalogEntry,
   type ModelId,
   type ModelRole,
-} from './catalog.ts';
+} from '#shared/artifacts/model-catalog.ts';
 
 export type { CatalogModel, ModelCatalogEntry };
 

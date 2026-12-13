@@ -131,6 +131,12 @@ export const en = {
   'databases.rows.setNullNamed': 'Set {column} to NULL',
   'databases.rows.idFixed': 'A document’s _id stays as it is',
   'databases.rows.bytes': '[{n} bytes]',
+  'databases.rows.truncated': 'Truncated ({n} bytes)',
+  'databases.rows.truncatedPreview': '{preview}… (truncated, {n} bytes)',
+  'databases.rows.loadFullValue': 'Load full value',
+  'databases.rows.loadingFullValue': 'Loading…',
+  'databases.rows.truncatedReadOnly': 'Truncated ({n} bytes) — load full value to edit',
+  'databases.rows.truncatedKeyReadOnly': 'Rows whose primary key column is truncated cannot be edited or deleted.',
   'databases.rows.noPrimaryKey': 'No primary key — single-row edits are disabled.',
   'databases.rows.range': '{from}–{to} of {total} rows',
   'databases.rows.rangeOpen': 'Rows {from}–{to}',
@@ -168,4 +174,5 @@ export const en = {
   'databases.error.busy': 'The database is busy: another program is writing to it. Try again shortly.',
   'databases.error.session_closed': 'The database session was closed. Try again.',
   'databases.error.too_many': 'There are too many saved connections. Delete one first.',
+  'databases.error.too_large': 'The cell value or query response exceeds the maximum allowed size.',
 } as const;

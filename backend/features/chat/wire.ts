@@ -76,6 +76,9 @@ export const MAX_SUBS_PER_MACHINE = 32;
  * in bytes. */
 export const MAX_PAGE_ID = 64;
 
+/** Public top-level inbound operations (`op`) accepted on `/api/p/chat/ws`. */
+export const INBOUND_OPS = ['attach', 'command', 'detach'] as const;
+
 /** The operations a page's command may have. */
 export const COMMAND_OPS: ReadonlySet<string> = new Set([
   chat.CommandOp.Prompt,

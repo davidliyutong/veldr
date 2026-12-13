@@ -403,3 +403,30 @@ export const gitProtocol = defineProtocol('git', {
   ...(Object.fromEntries(WRITES.map((w) => [w, write])) as Record<Write, typeof write>),
   writeIndex: { params, result: writeIndexResult, timeoutMs: WRITE_MS },
 });
+
+/** Public /ws events handled by the git feature. */
+export const WS_EVENTS = [{ type: 'git.watch', direction: 'in', owner: 'backend' }] as const;
+
+/** Public HTTP/protocol error codes emitted by the git feature. */
+export const ERROR_CODES = [
+  'auth_required',
+  'bad_params',
+  'bad_ref',
+  'bad_request',
+  'busy',
+  'cancelled',
+  'conflicts',
+  'denied',
+  'diverged',
+  'empty_message',
+  'failed',
+  'git_failed',
+  'git_missing',
+  'index_busy',
+  'index_conflict',
+  'not_a_repo',
+  'not_found',
+  'stale',
+  'timeout',
+  'too_large',
+] as const;

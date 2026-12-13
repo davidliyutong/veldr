@@ -11,6 +11,7 @@
 // follows them (the phones' notifications and home list).
 import { Op, type CoreChoice, type PrivacyStatus } from '#shared/proto/agentproto/index.ts';
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
+import { ERROR_CODES, WS_EVENTS } from './protocol.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
@@ -106,9 +107,12 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
   };
   const def = defineFeature({
     id: 'terminals',
+    operation: 'terminal',
     toggle: false,
     audit: 'term',
     settings,
+    wsEvents: WS_EVENTS,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const timing: Timing = { ...DEFAULT_TIMING, ...o.timing };
       machines = ctx.machines;
@@ -158,13 +162,13 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
       // The channel serves every machine: what the client may do is its
       // level on the machine a message names, asked at each message and
       // again when the grants change (client.ts), never the request's.
-      ctx.route('/api/v1').get('/term', (c) => {
+      ctx.route('/api/v1').get('/term', ctx.meta({ kind: 'ws', isBootstrapRead: true }), (c) => {
         if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
         const caller = ctx.caller(c);
         return c.env.upgrade((ch) => h.connect(ch, caller));
       });
 
-      const api = ctx.route('/api');
+      const api = ctx.route('/api', { operation: 'machines' });
       // The terminal core of a machine: the installed executable's digest,
       // whether a core answers, its version, session and socket.
       api.get('/m/:id/hc', ctx.machine, async (c) => {

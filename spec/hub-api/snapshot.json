@@ -446,6 +446,11 @@
       "kind": "http"
     },
     {
+      "method": "POST",
+      "path": "/api/m/:id/p/databases/sqlite/cell",
+      "kind": "http"
+    },
+    {
       "method": "GET",
       "path": "/api/m/:id/p/databases/sqlite/rows",
       "kind": "http"
@@ -1188,6 +1193,11 @@
     {
       "method": "PATCH",
       "path": "/api/p/databases/connections/:connId",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/databases/connections/:connId/cell",
       "kind": "http"
     },
     {

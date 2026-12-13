@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { defineProtocol } from '#shared/proto/protocol.ts';
 import {
   deleteRowsSchema,
+  MAX_CELL_EXPORT_BYTES,
   MAX_FILTERS,
   MAX_PAGE,
   MAX_PAGE_SIZE,
@@ -74,6 +75,24 @@ export const databasesProtocol = defineProtocol('databases', {
     result: rowsResult,
     timeoutMs: QUERY_TIMEOUT_MS,
   },
+  /** On-demand full single-cell read by unique key (bounded by maxBytes).
+   * Older nodes refuse with unknown action. */
+  cell: {
+    params: z.object({
+      path: sqlitePathSchema,
+      table: z.string().min(1).max(128),
+      key: rowRecordSchema,
+      column: z.string().min(1).max(128),
+      maxBytes: z.number().int().min(1).max(MAX_CELL_EXPORT_BYTES).optional(),
+    }),
+    result: z.object({
+      value: z.unknown(),
+      byteLength: z.number().int().nonnegative(),
+      sha256: z.string(),
+      kind: z.enum(['text', 'bytes', 'json', 'null', 'primitive']),
+    }),
+    timeoutMs: QUERY_TIMEOUT_MS,
+  },
   insert: {
     params: z.object({
       path: sqlitePathSchema,
@@ -139,3 +158,29 @@ export const databasesProtocol = defineProtocol('databases', {
     timeoutMs: 10_000,
   },
 });
+
+/** Public HTTP/protocol error codes emitted by the databases feature. */
+export const ERROR_CODES = [
+  'ambiguous_row',
+  'auth_failed',
+  'bad_request',
+  'busy',
+  'conflict',
+  'connect_failed',
+  'constraint',
+  'credential_corrupt',
+  'credential_key_invalid',
+  'credential_key_unsafe',
+  'denied',
+  'no_primary_key',
+  'not_a_file',
+  'not_found',
+  'not_sqlite',
+  'outdated',
+  'query_failed',
+  'read_only',
+  'session_closed',
+  'too_large',
+  'too_many',
+  'too_many_sessions',
+] as const;

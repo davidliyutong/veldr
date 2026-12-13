@@ -8,10 +8,14 @@ import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { bool, defineModule } from '#kernel/config/settings/index.ts';
 import { ROUTE_OWNERSHIP, WS_EVENTS } from '#kernel/ownership.ts';
 import {
+  checkOwnershipFileSync,
   checkRouteOwnership,
   checkSettingsOwnership,
   checkUiDependencyDirection,
   checkWsEvents,
+  collectOwnershipData,
+  extractSpecifiers,
+  renderOwnershipModule,
   runAllOwnershipChecks,
 } from './ownership.ts';
 
@@ -51,6 +55,33 @@ describe('ownership check script', () => {
       { type: 'oops', direction: 'out' as const, owner: 'backend' as const, channel: '/api/ui/ws' as const },
     ];
     expect(checkWsEvents(inbound, badChannel).some((e) => e.includes("must have owner 'ui'"))).toBe(true);
+
+    const outbound = {
+      '/ws': WS_EVENTS.filter((e) => e.channel === '/ws' && e.direction === 'out'),
+      '/api/ui/ws': WS_EVENTS.filter((e) => e.channel === '/api/ui/ws' && e.direction === 'out'),
+    };
+    expect(checkWsEvents(inbound, WS_EVENTS, outbound)).toEqual([]);
+    const extraOut = {
+      ...outbound,
+      '/ws': [
+        ...outbound['/ws'],
+        { type: 'unregistered_out', direction: 'out' as const, owner: 'backend' as const, channel: '/ws' as const },
+      ],
+    };
+    expect(checkWsEvents(inbound, WS_EVENTS, extraOut).some((e) => e.includes('unregistered_out'))).toBe(true);
+  });
+
+  test('renderOwnershipModule emits zero imports and checkOwnershipFileSync detects drift', () => {
+    const data = collectOwnershipData();
+    const rendered = renderOwnershipModule(data);
+    expect(extractSpecifiers(rendered)).toEqual([]);
+    expect(checkOwnershipFileSync(REPO_ROOT, data)).toEqual([]);
+
+    const root = mkdtempSync(join(tmpdir(), 'ownership-sync-'));
+    temps.push(root);
+    mkdirSync(join(root, 'backend/kernel'), { recursive: true });
+    writeFileSync(join(root, 'backend/kernel/ownership.ts'), '// stale\n');
+    expect(checkOwnershipFileSync(root, data).some((e) => e.includes('out of date'))).toBe(true);
   });
 
   test('checkSettingsOwnership catches backend code reading UI-owned settings', () => {

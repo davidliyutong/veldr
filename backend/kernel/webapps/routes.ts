@@ -5,7 +5,7 @@
 //                         broadcasts {t:'webApps', rev} to desktop windows)
 import { createMiddleware } from 'hono/factory';
 import { Fail } from '../fail.ts';
-import { readBody, type Http } from '../http/app.ts';
+import { readBody, routeMeta, type Http } from '../http/app.ts';
 import type { Ctx, Env } from '../http/env.ts';
 import type { Pages } from '../pages.ts';
 import type { WebApps } from './store.ts';
@@ -39,13 +39,14 @@ const json = (c: Ctx, v: object) => {
  * function that stops the broadcast subscription. */
 export function webAppsRoutes(http: Http, { webApps, pages, uiPages }: WebAppsRoutesDeps): () => void {
   const { app } = http;
+  const meta = routeMeta({ owner: WEBAPPS_ROUTE_OWNER, operation: 'settings' });
 
-  app.get('/api/web-apps', desktopOnly, (c) => {
+  app.get('/api/web-apps', meta, desktopOnly, (c) => {
     webApps.reload();
     return json(c, webApps.state());
   });
 
-  app.put('/api/web-apps', desktopOnly, http.mutating('webapps.set'), async (c) => {
+  app.put('/api/web-apps', meta, desktopOnly, http.mutating('webapps.set'), async (c) => {
     const bytes = await readBody(c.req.raw, WEBAPPS_MAX_BODY);
     let raw: unknown;
     try {
@@ -63,6 +64,8 @@ export function webAppsRoutes(http: Http, { webApps, pages, uiPages }: WebAppsRo
     return json(c, next);
   });
 
+  pages.declareOutbound('webApps', WEBAPPS_ROUTE_OWNER);
+  uiPages?.declareOutbound('webApps', WEBAPPS_ROUTE_OWNER);
   const stop = webApps.onChange((rev) => {
     const msg = { t: 'webApps', rev };
     const desktopOnlyPage = (p: { client: string }) => p.client === 'desktop';

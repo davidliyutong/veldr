@@ -22,7 +22,16 @@ import { HubFileAction, hubStateExcludes, isLocalHubPathDenied, localHubReadDeni
 import { defineFeature } from '#kernel/feature.ts';
 import { Fail, forbidden } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
-import { MAX_GLOBS, MAX_QUERY, MAX_RESULTS, SEARCH_MS, searchProtocol, type searchResult, type SearchParams } from './protocol.ts';
+import {
+  ERROR_CODES,
+  MAX_GLOBS,
+  MAX_QUERY,
+  MAX_RESULTS,
+  SEARCH_MS,
+  searchProtocol,
+  type searchResult,
+  type SearchParams,
+} from './protocol.ts';
 import { settings } from './settings.ts';
 
 /** Bounds a search's JSON. */
@@ -116,7 +125,9 @@ export function withoutDenied(r: SearchAnswer, denied: ((abs: string) => boolean
 export const searchFeature = (o: SearchOptions = {}) =>
   defineFeature({
     id: 'search',
+    operation: 'search',
     settings,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const limit = o.timeoutMs ?? SEARCH_MS;
       ctx.machineApi.post('/search', async (c) => {

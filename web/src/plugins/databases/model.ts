@@ -8,11 +8,13 @@ import {
   Engine,
   isBytesValue,
   isObjectIdValue,
+  isTruncatedCell,
   type CreateConnectionBody,
   type DbConnectionSummary,
   type DbObject,
   type QueryRowsResult,
   type RemoteEngine,
+  type TruncatedCellValue,
   type UpdateConnectionBody,
 } from './api';
 
@@ -96,6 +98,14 @@ export function updateBody(f: ConnFormState): UpdateConnectionBody {
 export interface RowField {
   text: string;
   isNull: boolean;
+  /** Present while the cell is still truncated (read-only until full value is loaded). */
+  truncated?: Pick<TruncatedCellValue, 'byteLength' | 'sha256' | 'preview'>;
+  /** True while fetching the full cell value from the hub/node. */
+  loadingFull?: boolean;
+  /** Baseline full value loaded on demand, used to detect whether the user modified it. */
+  loadedValue?: unknown;
+  /** True once a truncated cell's full value has been loaded (distinguishes undefined/null loaded values). */
+  loaded?: boolean;
 }
 
 /** What the row dialog does: add a row, or change one. */
@@ -127,6 +137,11 @@ export function extractKey(row: Record<string, unknown>, primaryKeys: readonly s
     if (Object.hasOwn(row, pk)) key[pk] = row[pk];
   }
   return key;
+}
+
+/** Whether any primary key column of `row` was truncated (making the row non-editable). */
+export function hasTruncatedKey(row: Record<string, unknown>, primaryKeys: readonly string[]): boolean {
+  return primaryKeys.some((pk) => isTruncatedCell(row[pk]));
 }
 
 /** A table, view or collection as the pane names it (schema and name). */
@@ -188,6 +203,7 @@ export const isNumericType = (type: string): boolean => NUMERIC_TYPE.test(type.t
 export const CellKind = {
   Null: 'null',
   Bytes: 'bytes',
+  Truncated: 'truncated',
   Object: 'object',
   Value: 'value',
 } as const;
@@ -195,6 +211,7 @@ export type CellKind = (typeof CellKind)[keyof typeof CellKind];
 
 export function cellKind(v: unknown): CellKind {
   if (v === null || v === undefined) return CellKind.Null;
+  if (isTruncatedCell(v)) return CellKind.Truncated;
   if (isBytesValue(v)) return CellKind.Bytes;
   if (typeof v !== 'object' || isObjectIdValue(v)) return CellKind.Value;
   return CellKind.Object;

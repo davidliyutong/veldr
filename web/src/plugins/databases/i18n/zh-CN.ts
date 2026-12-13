@@ -129,6 +129,12 @@ export const zhCN: Record<keyof typeof en, string> = {
   'databases.rows.setNullNamed': '将 {column} 设为 NULL',
   'databases.rows.idFixed': '文档的 _id 不可更改',
   'databases.rows.bytes': '[{n} 字节]',
+  'databases.rows.truncated': '已截断（{n} 字节）',
+  'databases.rows.truncatedPreview': '{preview}…（已截断，{n} 字节）',
+  'databases.rows.loadFullValue': '加载完整值',
+  'databases.rows.loadingFullValue': '正在加载…',
+  'databases.rows.truncatedReadOnly': '已截断（{n} 字节）——加载完整值后可编辑',
+  'databases.rows.truncatedKeyReadOnly': '主键列被截断的行不可编辑或删除。',
   'databases.rows.noPrimaryKey': '该表无主键，单条编辑已禁用。',
   'databases.rows.range': '第 {from}–{to} 行，共 {total} 行',
   'databases.rows.rangeOpen': '第 {from}–{to} 行',
@@ -166,4 +172,5 @@ export const zhCN: Record<keyof typeof en, string> = {
   'databases.error.busy': '数据库正忙：另一个程序正在写入。请稍后重试。',
   'databases.error.session_closed': '数据库会话已关闭，请重试。',
   'databases.error.too_many': '已保存的连接过多，请先删除一个。',
+  'databases.error.too_large': '该单元格或查询结果超过允许的大小上限。',
 };

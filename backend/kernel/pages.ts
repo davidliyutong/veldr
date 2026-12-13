@@ -13,6 +13,7 @@ import type { Audit, Who } from './audit.ts';
 import { CloseCode, parseJSON, type Channel, type ChannelHandlers } from './channel.ts';
 import { normalizeMobilePushPolicy, PresenceArbitrator, type MobilePushPolicy } from './devices/presence.ts';
 import type { Client } from './http/env.ts';
+import type { EventChannel, Owner, WsEventOwnership } from './ownership.ts';
 
 /** A message from a page: its type and what else it carries. */
 export type Inbound = { t: string } & Record<string, unknown>;
@@ -58,6 +59,8 @@ export interface PagesOptions {
   trackActive?: boolean;
   /** Shared presence arbitrator; created internally when omitted and trackActive is true. */
   presence?: PresenceArbitrator;
+  /** Default owner ('backend' for /ws, 'ui' for /api/ui/ws) of events on this channel. */
+  defaultOwner?: Owner;
 }
 
 export interface ActiveReportOptions {
@@ -128,6 +131,9 @@ export class Pages {
   private readonly pages = new Set<PageImpl>();
   private readonly pagesById = new Map<string, PageImpl>();
   private readonly handlers = new Map<string, (p: Page, m: Inbound) => void>();
+  private readonly inboundOwners = new Map<string, Owner>();
+  private readonly outboundOwners = new Map<string, Owner>();
+  private readonly defaultOwner: Owner;
   private readonly openers: Array<(p: Page) => (() => void) | void> = [];
   private readonly presence?: PresenceArbitrator;
   private nextId = 0;
@@ -136,10 +142,12 @@ export class Pages {
   constructor(o: PagesOptions) {
     this.options = o;
     this.maxBuffered = o.maxBuffered ?? 8 << 20;
+    this.defaultOwner = o.defaultOwner ?? 'backend';
     if (o.trackActive !== false) {
       this.presence = o.presence ?? new PresenceArbitrator({ ...(o.maxIdleMs !== undefined ? { maxIdleMs: o.maxIdleMs } : {}) });
     }
     this.on('ping', (p, m) => p.send({ t: 'pong', rid: m.rid }));
+    this.declareOutbound('pong', this.defaultOwner);
     if (o.trackActive !== false) {
       this.on('active', (p, m) => {
         const idle = typeof m.idle === 'number' && Number.isFinite(m.idle) ? m.idle : 0;
@@ -152,6 +160,7 @@ export class Pages {
           ...(mobilePolicy !== undefined ? { mobilePolicy } : {}),
         });
       });
+      this.declareOutbound('access', 'backend');
     }
   }
 
@@ -160,10 +169,33 @@ export class Pages {
     return [...this.handlers.keys()].sort();
   }
 
+  /** Declares an outbound event tag emitted on this channel (used to generate
+   * `WS_EVENTS` in `kernel/ownership.ts` and `spec/hub-api/snapshot.json`). */
+  declareOutbound(type: string, owner: Owner = this.defaultOwner): void {
+    const existing = this.outboundOwners.get(type);
+    if (existing && existing !== owner) {
+      throw new Error(`pages: outbound event '${type}' declared with conflicting owners (${existing} vs ${owner})`);
+    }
+    this.outboundOwners.set(type, owner);
+  }
+
+  /** All inbound and outbound events registered on this channel. */
+  declaredEvents(channel: EventChannel): WsEventOwnership[] {
+    const out: WsEventOwnership[] = [];
+    for (const type of [...this.handlers.keys()].sort()) {
+      out.push({ type, direction: 'in', owner: this.inboundOwners.get(type) ?? this.defaultOwner, channel });
+    }
+    for (const type of [...this.outboundOwners.keys()].sort()) {
+      out.push({ type, direction: 'out', owner: this.outboundOwners.get(type)!, channel });
+    }
+    return out;
+  }
+
   /** Handles the messages of type t. */
-  on(t: string, fn: (p: Page, m: Inbound) => void): void {
+  on(t: string, fn: (p: Page, m: Inbound) => void, owner: Owner = this.defaultOwner): void {
     if (this.handlers.has(t)) throw new Error(`pages: ${t} is handled already`);
     this.handlers.set(t, fn);
+    this.inboundOwners.set(t, owner);
   }
 
   /** Runs fn for each page that connects, after it is listed: it sends the

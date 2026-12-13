@@ -192,3 +192,18 @@ export const usageProtocol = defineProtocol('usage', {
     timeoutMs: SESSION_MS,
   },
 });
+
+/** Public HTTP/protocol error codes emitted by the AI usage feature. */
+export const ERROR_CODES = [
+  'bad_key',
+  'bad_params',
+  'bad_request',
+  'busy',
+  'compressed',
+  'failed',
+  'not_found',
+  'not_running',
+  'provider_off',
+  'timeout',
+  'too_large',
+] as const;

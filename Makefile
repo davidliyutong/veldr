@@ -70,11 +70,14 @@ check:
 
 # The design tokens of the web UI and the hub's terminal color defaults,
 # from spec/tokens.json; then what the clients take from the registered
-# settings and commands (spec/generated) and the tables of settings and
-# commands in docs/reference.md.
+# settings and commands (spec/generated), the tables of settings and commands
+# in docs/reference.md, the zero-import ownership table (backend/kernel/ownership.ts)
+# and the backend API contract snapshot (spec/hub-api/snapshot.json).
 tokens:
 	bun backend/scripts/tokens.ts
 	pnpm -C backend registry
+	cd backend && bun scripts/ownership.ts --write
+	cd backend && bun scripts/hub-api.ts --write
 
 # Runs Linux-specific backend tests (sys, /proc sessions, gpupick, display,
 # real Xvfb GUI integration) inside a Linux container from any host with Docker.

@@ -16,7 +16,7 @@ import {
 } from '#shared/proto/agentproto/index.ts';
 import type { Limits, Timing } from './timing.ts';
 import type { Viewer } from './viewer.ts';
-import { parseAgentEvent, roleEvent, sharedCodecs, windowEvent, windowOf } from './wire.ts';
+import { parseAgentEvent, roleEvent, sharedCodecs, VIEWER_INPUT_COMMANDS, windowEvent, windowOf } from './wire.ts';
 
 export interface RouterDeps {
   /** Queues a command for the agent; nothing while not attached. */
@@ -32,7 +32,7 @@ export interface RouterDeps {
 
 /** The commands of viewers passed on to the agent as input, only from the
  * hub in control and never from a viewer (a user below operate). */
-const INPUT = new Set(['focus', 'close', 'pointer', 'button', 'wheel', 'key', 'release', 'clipboard', 'clipboard_request', 'text']);
+const INPUT: ReadonlySet<string> = new Set(VIEWER_INPUT_COMMANDS);
 
 /** The streams machines encode on the CPU. */
 const CPU_CODECS: readonly string[] = ['vp8'];

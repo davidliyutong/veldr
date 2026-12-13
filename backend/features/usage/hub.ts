@@ -29,7 +29,7 @@ import { defineFeature } from '#kernel/feature.ts';
 import { Fail, offline } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
 import type { Ctx } from '#kernel/http/env.ts';
-import { usageProtocol } from './protocol.ts';
+import { ERROR_CODES, usageProtocol } from './protocol.ts';
 import { SESSION_PROVIDERS } from './providers.ts';
 import { settings } from './settings.ts';
 import { hubDBFile } from './store.ts';
@@ -81,7 +81,9 @@ const keyBody = z.object({ key: z.string() });
 export const usageFeature = (o: UsageOptions = {}) =>
   defineFeature({
     id: 'usage',
+    operation: 'usage',
     settings,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const machine = (id: string) => {
         const m = ctx.machines.get(id);

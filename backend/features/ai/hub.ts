@@ -4,10 +4,12 @@
 // entries itself: verified coding agents run once for text (the hub's
 // subscription runner), and the local engine (its workers and models).
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
+import { ERROR_CODES } from './protocol.ts';
 import type { AiRuntimeRelease } from '#shared/ai-runtime/manifest.ts';
+import type { DepsResolver } from '#shared/artifacts/descriptors.ts';
 import type { SubscriptionGatePin } from '#shared/artifacts/manifest.ts';
 import { DEFAULT_AI_LIMITS, type AiLimits } from './limits.ts';
-import type { CatalogModel } from './models/catalog.ts';
+import type { CatalogModel } from '#shared/artifacts/model-catalog.ts';
 import { ModelManager } from './models/manager.ts';
 import { LlamaWorkerManager } from './native/llama.ts';
 import { RuntimeManager } from './native/runtime-manager.ts';
@@ -71,6 +73,8 @@ export interface AiOptions {
   claudeSdkExtraSeedDirs?: () => readonly string[];
   /** Subscribe to dependency updates (depsFeature.onChange) to refresh providers & evict workers. */
   onDepsChange?: (fn: () => void) => () => void;
+  /** Shared managed-dependency resolver (features/deps). */
+  deps?: DepsResolver;
   /** Override concurrency/timeout/token limits in tests. */
   limits?: Partial<AiLimits>;
   /** Clock in ms (tests). */
@@ -83,8 +87,10 @@ export interface AiOptions {
 export function aiFeature(o: AiOptions = {}): FeatureDef {
   return defineFeature({
     id: 'ai',
+    operation: 'ai',
     defaultOff: true,
     settings,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const store = o.store ?? new WorkerAiStore(aiHubDBFile(ctx.settings.path), ctx.logger);
       const limits: AiLimits = {
@@ -100,14 +106,22 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
       let speech!: SpeechWorkerManager;
       let lastRuntimeDir: string | undefined;
 
+      const resolveAiRuntime = o.resolveAiRuntime ?? (o.deps ? () => o.deps!.resolve('ai-runtime').pin : undefined);
+      const aiRuntimeExtraSeedDirs = o.aiRuntimeExtraSeedDirs ?? (o.deps ? () => o.deps!.artifactDirs('ai-runtime') : undefined);
+      const resolveModelCatalog = o.resolveModelCatalog ?? (o.deps ? () => o.deps!.resolve('model-catalog').pin.models : undefined);
+      const resolveSubscriptionGates = o.resolveSubscriptionGates ?? (o.deps ? () => o.deps!.resolve('subscription-gates').pin : undefined);
+      const resolveClaudeSdk = o.resolveClaudeSdk ?? (o.deps ? () => o.deps!.resolve('claude-agent-sdk').pin : undefined);
+      const claudeSdkExtraSeedDirs = o.claudeSdkExtraSeedDirs ?? (o.deps ? () => o.deps!.artifactDirs('claude-agent-sdk') : undefined);
+      const onDepsChange = o.onDepsChange ?? (o.deps ? (fn: () => void) => o.deps!.onChange(fn) : undefined);
+
       const runtime =
         o.runtime ??
         new RuntimeManager({
           runtimeDir: o.runtimeDir,
           cacheDir: o.runtimeCacheDir,
-          resolveRelease: o.resolveAiRuntime,
+          resolveRelease: resolveAiRuntime,
           seedDirs: o.seedDirs,
-          extraSeedDirs: o.aiRuntimeExtraSeedDirs,
+          extraSeedDirs: aiRuntimeExtraSeedDirs,
           offline: o.offline,
           fetch: o.fetch,
           onBroadcast: (ev) => {
@@ -142,7 +156,7 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
       const models = new ModelManager({
         modelsDir: o.modelsDir,
         catalog: o.modelCatalog,
-        resolveCatalog: o.resolveModelCatalog,
+        resolveCatalog: resolveModelCatalog,
         seedDirs: o.seedDirs,
         offline: o.offline,
         fetch: o.fetch,
@@ -185,8 +199,8 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
         }
       };
       subscriptions?.setAllowOptIn?.(allowOptIn);
-      if (o.resolveSubscriptionGates) subscriptions?.setGate?.(o.resolveSubscriptionGates);
-      if (o.resolveClaudeSdk) subscriptions?.setClaudeSdkPin?.(o.resolveClaudeSdk, o.claudeSdkExtraSeedDirs);
+      if (resolveSubscriptionGates) subscriptions?.setGate?.(resolveSubscriptionGates);
+      if (resolveClaudeSdk) subscriptions?.setClaudeSdkPin?.(resolveClaudeSdk, claudeSdkExtraSeedDirs);
 
       const unsubSettings = ctx.settings.onChange((changes) => {
         if (!changes.some((c) => c.key === 'ai.allowOptInSubscriptions')) return;
@@ -197,11 +211,11 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
       });
 
       const gateKey = (kind: string): string => {
-        const g = o.resolveSubscriptionGates?.()[kind];
+        const g = resolveSubscriptionGates?.()[kind];
         return `${g?.verified ?? ''}|${g?.minVersion ?? ''}`;
       };
       const lastGates = new Map<string, string>(SUBSCRIPTION_KINDS.map((k) => [k, gateKey(k)]));
-      const unsubDeps = o.onDepsChange?.(() => {
+      const unsubDeps = onDepsChange?.(() => {
         const nextDir = resolveRuntimeDir();
         if (nextDir !== lastRuntimeDir) {
           lastRuntimeDir = nextDir;

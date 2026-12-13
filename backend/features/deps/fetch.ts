@@ -20,7 +20,7 @@ import {
 import { MAX_MANIFEST_BYTES, MAX_SIG_BYTES, isValidSemver, type ManifestChannel } from '#shared/artifacts/manifest.ts';
 import { sha256Hex, sha512Sri } from '#shared/artifacts/store.ts';
 import { downloadURLRefusal, shownURL } from '#shared/lib/urls.ts';
-import { CLAUDE_SDK, MAX_SDK_TARBALL, MAX_SDK_UNPACKED, NPM_REGISTRY, tarballURL } from '#features/chat/claudesdk.ts';
+import { CLAUDE_SDK, MAX_SDK_TARBALL, MAX_SDK_UNPACKED, NPM_REGISTRY, tarballURL } from '#shared/artifacts/pins/claude-sdk.ts';
 
 // Fixed upstream release host prefix (kept decoupled from downstream brand slug).
 const UPSTREAM = ['vel', 'dr'].join('');

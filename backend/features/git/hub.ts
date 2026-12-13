@@ -27,7 +27,19 @@ import type { Ctx } from '#kernel/http/env.ts';
 import { closeStream } from '#kernel/machines/transport/session.ts';
 import type { Page } from '#kernel/pages.ts';
 import { CoalesceCache } from '#shared/lib/cache.ts';
-import { BODY_READS, gitProtocol, params, rawFollows, READS, WRITES, type BodyRead, type Params, type Read } from './protocol.ts';
+import {
+  BODY_READS,
+  ERROR_CODES,
+  gitProtocol,
+  params,
+  rawFollows,
+  READS,
+  WRITES,
+  WS_EVENTS,
+  type BodyRead,
+  type Params,
+  type Read,
+} from './protocol.ts';
 import { settings } from './settings.ts';
 import { GitWatches, GitWatchUnsupported, type GitWatcher, type GitWatchMessage } from './watch.ts';
 
@@ -214,7 +226,10 @@ export const gitFeature = (o: GitOptions = {}): GitFeature => {
   let onFilesMutated: ((machineId: string, paths: readonly string[]) => void) | undefined;
   const def = defineFeature({
     id: 'git',
+    operation: 'git',
     settings,
+    wsEvents: WS_EVENTS,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const cache = new CoalesceCache<unknown>({
         ttlMs: 0,

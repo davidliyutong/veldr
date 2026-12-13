@@ -82,3 +82,6 @@ export const historyProtocol = defineProtocol('history', {
     timeoutMs: CLEAR_MS,
   },
 });
+
+/** Public HTTP/protocol error codes emitted by the terminal history feature. */
+export const ERROR_CODES = ['bad_params', 'bad_reply', 'bad_request', 'busy', 'io', 'not_found', 'not_running', 'timeout'] as const;

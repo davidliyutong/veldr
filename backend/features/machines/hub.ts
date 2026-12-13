@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { sample } from '#shared/host/perf.ts';
 import { atLeast } from '#kernel/access/index.ts';
 import { defineFeature } from '#kernel/feature.ts';
+import { ERROR_CODES, WS_EVENTS } from './protocol.ts';
 import { settings } from './settings.ts';
 import { Fail } from '#kernel/fail.ts';
 import { jsonBody } from '#kernel/http/app.ts';
@@ -93,9 +94,12 @@ const label = z.string().transform((s) => s.trim());
 export const machinesFeature = (o: MachinesFeatureOptions) =>
   defineFeature({
     id: 'machines',
+    operation: 'machines',
     toggle: false,
     audit: 'machine',
     settings,
+    wsEvents: WS_EVENTS,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const { machines, pages } = ctx;
       // The machines a caller may know of: those it holds any grant on (a
@@ -174,8 +178,8 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
       });
 
       const api = ctx.route('/api');
-      api.get('/machines', (c) => c.json(listFor(ctx.caller(c))));
-      api.get('/perf', (c) => c.json(sample()));
+      api.get('/machines', ctx.meta({ operation: 'hub', isBootstrapRead: true }), (c) => c.json(listFor(ctx.caller(c))));
+      api.get('/perf', ctx.meta({ operation: 'monitor' }), (c) => c.json(sample()));
 
       // The Host aliases of the hub host's ssh configuration that are no
       // machine's target yet: each alias with its HostName and User,
@@ -413,7 +417,7 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
         c.json({ cancelled: logins.cancel(c.var.machine.id, c.req.query('login') || undefined) }),
       );
 
-      one.get('/auth', ctx.writable, async (c) => {
+      one.get('/auth', ctx.meta({ kind: 'ws' }), ctx.writable, async (c) => {
         const m = c.var.machine;
         if (m.kind !== 'ssh') throw new Fail('not_ssh', 400, 'not an ssh machine');
         // A stored target validTarget refuses never reaches ssh.

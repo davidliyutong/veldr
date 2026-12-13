@@ -4,6 +4,7 @@
 import type { MiddlewareHandler } from 'hono';
 import { z } from 'zod';
 import { defineFeature, type FeatureContext, type FeatureDef } from '#kernel/feature.ts';
+import { ERROR_CODES } from './protocol.ts';
 import type { Client, Env } from '#kernel/http/env.ts';
 import { watchFiles } from '#shared/host/userfile.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
@@ -30,7 +31,9 @@ export function vaultFeature(opts: VaultOptions = {}): VaultFeature {
   let instance: Vault | undefined;
   const def = defineFeature({
     id: 'vault',
+    operation: 'vault',
     settings,
+    errorCodes: ERROR_CODES,
     setup(ctx: FeatureContext) {
       const v: Vault = new Vault(ctx, opts);
       instance = v;

@@ -61,9 +61,9 @@ async function jsonOf(req: Request, limit: number): Promise<unknown> {
 
 export function routes(ctx: FeatureContext, mgr: Manager, o: RoutesOptions): void {
   const { timing, limits } = mgr;
-  const windows = ctx.route('/m/:id/gui');
+  const windows = ctx.route('/m/:id/gui', { pluginTag: 'gui' });
 
-  windows.get('/:win/ws', (c) => {
+  windows.get('/:win/ws', ctx.meta({ kind: 'ws' }), (c) => {
     const m = c.var.machine;
     const id = windowId(c.req.param('win'));
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
@@ -129,7 +129,7 @@ export function routes(ctx: FeatureContext, mgr: Manager, o: RoutesOptions): voi
     return c.body(null, 204);
   });
 
-  const api = ctx.route('/api/m/:id/gui');
+  const api = ctx.route('/api/m/:id/gui', { pluginTag: 'gui' });
 
   // Overrides for now, kept by the hub in memory: never written to the
   // settings, gone when restored or when the hub restarts.

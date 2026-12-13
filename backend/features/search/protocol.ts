@@ -70,3 +70,17 @@ export const searchResult = z.looseObject({
 export const searchProtocol = defineProtocol('search', {
   search: { params: searchParams, result: searchResult, timeoutMs: SEARCH_MS },
 });
+
+/** Public HTTP/protocol error codes emitted by the project search feature. */
+export const ERROR_CODES = [
+  'bad_params',
+  'bad_regex',
+  'bad_request',
+  'busy',
+  'cancelled',
+  'denied',
+  'failed',
+  'not_dir',
+  'not_found',
+  'timeout',
+] as const;

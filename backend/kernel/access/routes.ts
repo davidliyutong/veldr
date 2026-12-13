@@ -36,7 +36,7 @@ import type { HubIdentity } from '../devices/identity.ts';
 import { Fail } from '../fail.ts';
 import { hubName } from '../hublink/hubname.ts';
 import type { OfferEndpoints } from '../hublink/remote-types.ts';
-import { jsonBody, type Http } from '../http/app.ts';
+import { jsonBody, routeMeta, type Http } from '../http/app.ts';
 import type { Machines } from '../machines/manager.ts';
 import type { Pages } from '../pages.ts';
 import {
@@ -172,9 +172,10 @@ export function knownCapabilities(caps: CallerCapabilities, named?: string): Cal
 export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
   const { app } = http;
   const { access, pages, machines, pluginIds, identity, offerEndpoints } = deps;
+  const accessMeta = routeMeta({ owner: ACCESS_ROUTE_OWNER, operation: 'access' });
 
   // Caller capability query (available to any authenticated user).
-  app.get('/api/access/capabilities', (c) => {
+  app.get('/api/access/capabilities', routeMeta({ owner: ACCESS_ROUTE_OWNER, operation: 'hub', isBootstrapRead: true }), (c) => {
     const machineParam = c.req.query('machine')?.trim();
     const tagsParam = c.req.query('tags')?.trim();
     const requestedTags = tagsParam
@@ -199,7 +200,7 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
   });
 
   // Full management snapshot (admin-only).
-  app.get('/api/access', (c) => {
+  app.get('/api/access', accessMeta, (c) => {
     requireAdmin(c);
     return c.json({
       rev: access.rev,
@@ -217,13 +218,14 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
 
   // ---- Users ----
 
-  app.get('/api/access/users', (c) => {
+  app.get('/api/access/users', accessMeta, (c) => {
     requireAdmin(c);
     return c.json({ rev: access.rev, users: access.listUsers() });
   });
 
   app.post(
     '/api/access/users',
+    accessMeta,
     http.mutating('access.user_create', {}, 'admin'),
     jsonBody(createUserSchema, { code: 'invalid', limit: 8 << 10 }),
     (c) => {
@@ -236,6 +238,7 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
 
   app.patch(
     '/api/access/users/:uid',
+    accessMeta,
     http.mutating('access.user_update', {}, 'admin'),
     jsonBody(updateUserSchema, { code: 'invalid', limit: 8 << 10 }),
     (c) => {
@@ -247,7 +250,7 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
     },
   );
 
-  app.delete('/api/access/users/:uid', http.mutating('access.user_delete', {}, 'admin'), (c) => {
+  app.delete('/api/access/users/:uid', accessMeta, http.mutating('access.user_delete', {}, 'admin'), (c) => {
     const uid = c.req.param('uid') ?? '';
     const keepGrants = c.req.query('keepGrants') === '1';
     access.deleteUser(uid, { removeGrants: !keepGrants });
@@ -257,13 +260,14 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
 
   // ---- Grants ----
 
-  app.get('/api/access/grants', (c) => {
+  app.get('/api/access/grants', accessMeta, (c) => {
     requireAdmin(c);
     return c.json({ rev: access.rev, grants: access.listGrants() });
   });
 
   app.put(
     '/api/access/grants',
+    accessMeta,
     http.mutating('access.grant_set', {}, 'admin'),
     jsonBody(setGrantSchema, { code: 'invalid', limit: 8 << 10 }),
     (c) => {
@@ -274,7 +278,7 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
     },
   );
 
-  app.delete('/api/access/grants', http.mutating('access.grant_delete', {}, 'admin'), (c) => {
+  app.delete('/api/access/grants', accessMeta, http.mutating('access.grant_delete', {}, 'admin'), (c) => {
     const subject = c.req.query('subject') ?? '';
     const tag = c.req.query('tag') ?? '';
     if (!subject || !tag) throw new Fail('invalid', 400, 'subject and tag query parameters are required');
@@ -285,7 +289,7 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
 
   // ---- Resource Tags ----
 
-  app.get('/api/access/tags', (c) => {
+  app.get('/api/access/tags', accessMeta, (c) => {
     requireAdmin(c);
     const kindParam = c.req.query('kind')?.trim();
     const resourceId = c.req.query('resourceId')?.trim() || undefined;
@@ -299,6 +303,7 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
 
   app.put(
     '/api/access/tags',
+    accessMeta,
     http.mutating('access.tags_set', {}, 'admin'),
     jsonBody(setTagsSchema, { code: 'invalid', limit: 16 << 10 }),
     (c) => {
@@ -309,7 +314,7 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
     },
   );
 
-  app.delete('/api/access/tags', http.mutating('access.tags_delete', {}, 'admin'), (c) => {
+  app.delete('/api/access/tags', accessMeta, http.mutating('access.tags_delete', {}, 'admin'), (c) => {
     const kind = c.req.query('kind')?.trim() ?? '';
     const resourceId = c.req.query('resourceId')?.trim() ?? '';
     const tag = c.req.query('tag')?.trim() || undefined;
@@ -321,13 +326,14 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
 
   // ---- Pending Pairing Requests ----
 
-  app.get('/api/access/pair-requests', (c) => {
+  app.get('/api/access/pair-requests', accessMeta, (c) => {
     requireAdmin(c);
     return c.json({ rev: access.rev, requests: access.listPendingPairRequests() });
   });
 
   app.post(
     '/api/access/pair-requests/:rid/approve',
+    accessMeta,
     http.mutating('access.pair_approve', {}, 'admin'),
     jsonBody(approvePairSchema, { code: 'invalid', limit: 4 << 10 }),
     async (c) => {
@@ -343,7 +349,7 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
     },
   );
 
-  app.delete('/api/access/pair-requests/:rid', http.mutating('access.pair_reject', {}, 'admin'), (c) => {
+  app.delete('/api/access/pair-requests/:rid', accessMeta, http.mutating('access.pair_reject', {}, 'admin'), (c) => {
     const rid = c.req.param('rid') ?? '';
     access.rejectPairRequest(rid);
     Object.assign(c.var.audit, { request_id: rid });
@@ -369,13 +375,14 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
     return code;
   };
 
-  app.get('/api/access/pair-codes', (c) => {
+  app.get('/api/access/pair-codes', accessMeta, (c) => {
     requireAdmin(c);
     return c.json({ rev: access.rev, codes: access.pairCodes.list(), limits: codeLimits() });
   });
 
   app.post(
     '/api/access/pair-codes',
+    accessMeta,
     http.mutating('access.pair_code_issue', {}, 'admin'),
     jsonBody(issuePairCodeSchema, { code: 'invalid', limit: 4 << 10 }),
     (c) => {
@@ -432,12 +439,12 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
     },
   );
 
-  app.get('/api/access/pair-codes/:cid', (c) => {
+  app.get('/api/access/pair-codes/:cid', accessMeta, (c) => {
     requireAdmin(c);
     return c.json({ rev: access.rev, code: codeOf(c.req.param('cid') ?? '') });
   });
 
-  app.post('/api/access/pair-codes/:cid/approve', http.mutating('access.pair_code_approve', {}, 'admin'), async (c) => {
+  app.post('/api/access/pair-codes/:cid/approve', accessMeta, http.mutating('access.pair_code_approve', {}, 'admin'), async (c) => {
     const cid = c.req.param('cid') ?? '';
     const { approved, code } = await access.approvePairCode(cid);
     Object.assign(c.var.audit, {
@@ -450,7 +457,7 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
     return c.json({ rev: access.rev, approved, code });
   });
 
-  app.delete('/api/access/pair-codes/:cid', http.mutating('access.pair_code_cancel', {}, 'admin'), (c) => {
+  app.delete('/api/access/pair-codes/:cid', accessMeta, http.mutating('access.pair_code_cancel', {}, 'admin'), (c) => {
     const cid = c.req.param('cid') ?? '';
     const code = access.cancelPairCode(cid);
     Object.assign(c.var.audit, { code_id: cid, state: code.state });
