@@ -210,6 +210,8 @@ export interface CollabChats {
   ): { redirectedMessages: number; reparentedChildren: string[]; activeWorkers: readonly unknown[] } | undefined;
   /** Successor chat id if chat was already handed over (read-only). */
   supersededBy?(machine: string, chat: string): string | undefined;
+  /** Workspace id of an existing registered collaborating chat on machine, if any. */
+  workspaceOf?(machine: string, chat: string): string | undefined;
 }
 
 export interface HandoverState {
@@ -634,8 +636,8 @@ export function routes(
         throw failOf(e);
       }
     }
-    const collab = collaborates(c, b.workspace);
-    const effectiveWs = b.workspace || board.workspaceOf(c.var.machine.id, id) || '';
+    const effectiveWs = b.workspace || board.workspaceOf(c.var.machine.id, id) || collabChats?.workspaceOf?.(c.var.machine.id, id) || '';
+    const collab = collaborates(c, effectiveWs);
     const managed = board.managedFor(c.var.machine.id, effectiveWs);
     const res = await ask(
       c,
@@ -656,7 +658,7 @@ export function routes(
     const newId = res.chat?.id;
     if (typeof newId !== 'string' || !chat.validChatID(newId)) throw failOf(protocolError("the chat host's answer has no chat"));
     c.var.audit.forked_chat = newId;
-    if (collab) registerCollab(c, b.workspace, res.chat!);
+    if (collab) registerCollab(c, effectiveWs, res.chat!);
     return c.json({ chat: res.chat, ...(vault ? { vault } : {}) });
   });
 
@@ -702,8 +704,9 @@ export function routes(
     } catch (e) {
       throw failOf(e);
     }
-    const collab = collaborates(c, b.workspace);
-    const effectiveWs = b.workspace || board.workspaceOf(c.var.machine.id, b.chat) || '';
+    const effectiveWs =
+      b.workspace || board.workspaceOf(c.var.machine.id, b.chat) || collabChats?.workspaceOf?.(c.var.machine.id, b.chat) || '';
+    const collab = collaborates(c, effectiveWs);
     const managed = board.managedFor(c.var.machine.id, effectiveWs);
     const res = await ask(
       c,
@@ -724,7 +727,7 @@ export function routes(
     const newId = res.chat?.id;
     if (typeof newId !== 'string' || !chat.validChatID(newId)) throw failOf(protocolError("the chat host's answer has no chat"));
     c.var.audit.switched_chat = newId;
-    if (collab) registerCollab(c, b.workspace, res.chat!);
+    if (collab) registerCollab(c, effectiveWs, res.chat!);
     let handover:
       | {
           fromSessionId: string;
@@ -741,7 +744,7 @@ export function routes(
       });
       handoverState?.markHandedOver(c.var.machine.id, b.chat, newId);
       const made = res.chat!;
-      const sup = collabChats?.supersede?.(c.var.machine.id, b.workspace, b.chat, {
+      const sup = collabChats?.supersede?.(c.var.machine.id, effectiveWs, b.chat, {
         id: newId,
         kind: typeof made.kind === 'string' ? made.kind : b.targetKind,
         cwd: typeof made.cwd === 'string' ? made.cwd : '',

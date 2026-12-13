@@ -4,7 +4,10 @@
 
 const BARE_KEY = /^[A-Za-z0-9_-]+$/;
 
-function tomlKey(k: string): string {
+/** Encodes a single TOML key segment, quoting whenever it contains `.` or
+ * other non-bare-key characters so dotted names stay one key rather than
+ * splitting into nested tables. */
+export function tomlKey(k: string): string {
   return BARE_KEY.test(k) ? k : JSON.stringify(k);
 }
 

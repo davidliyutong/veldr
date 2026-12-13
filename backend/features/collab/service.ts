@@ -23,6 +23,7 @@ import {
   type ManagedConfigRelease,
   type NodeConfigActivation,
   nodePrincipal,
+  parseWorkspaceKey,
   type SupersedeSessionInput,
   type SupersedeSessionResult,
   type TerminalBridge,
@@ -111,8 +112,9 @@ export class CollabService {
   private readonly defaultWaitSeconds: () => number;
   private readonly pollIntervalMs: number;
   private readonly now: () => number;
-  private readonly broadcastFn?: (data: Record<string, unknown>, machine?: string) => void;
+  private readonly broadcastFn?: (data: Record<string, unknown>, machine?: string, ownerUser?: string) => void;
   private readonly authorizeNodeFn: NonNullable<CollabServiceOptions['authorizeNode']>;
+  private readonly authorizeAllNodesFn: NonNullable<CollabServiceOptions['authorizeAllNodes']>;
 
   /** Active in-flight MCP waits/calls per workspaceKey so disabling MCP cancels them immediately. */
   private readonly activeCalls = new Map<string, Set<AbortController>>();
@@ -156,18 +158,38 @@ export class CollabService {
     this.now = opts.now ?? Date.now;
     this.broadcastFn = opts.broadcast;
     this.authorizeNodeFn = opts.authorizeNode ?? (() => true);
+    this.authorizeAllNodesFn = opts.authorizeAllNodes ?? (() => true);
+
+    const workspaceOwnerOf = (wsKey: string): { nodeId: string; ownerUser?: string } => {
+      const ref = parseWorkspaceKey(wsKey);
+      if (!ref) return { nodeId: '' };
+      const ws = this.store.getWorkspace(ref.nodeId, ref.workspaceId);
+      if (ws.ownerUser) return { nodeId: ref.nodeId, ownerUser: ws.ownerUser };
+      const owners = this.store.sessionOwnersInWorkspace(ref.nodeId, ref.workspaceId);
+      return { nodeId: ref.nodeId, ...(owners.size === 1 ? { ownerUser: [...owners][0] } : {}) };
+    };
 
     this.approvals = new SensitiveActionGate({
       now: this.now,
-      onCreated: (rec) => this.emit({ kind: 'approval_created', approval: rec }, rec.nodeId),
-      onResolved: (rec) => this.emit({ kind: 'approval_resolved', approval: rec }, rec.nodeId),
-      onCancelledWorkspace: (wsKey, ids) => this.emit({ kind: 'approvals_cancelled', workspaceKey: wsKey, ids }),
+      onCreated: (rec) =>
+        this.emit({ kind: 'approval_created', approval: rec }, rec.nodeId, this.store.getSession(rec.agentSessionId)?.ownerUser),
+      onResolved: (rec) =>
+        this.emit({ kind: 'approval_resolved', approval: rec }, rec.nodeId, this.store.getSession(rec.agentSessionId)?.ownerUser),
+      onCancelledWorkspace: (wsKey, ids) => {
+        const w = workspaceOwnerOf(wsKey);
+        this.emit({ kind: 'approvals_cancelled', workspaceKey: wsKey, ids }, w.nodeId, w.ownerUser);
+      },
     });
     this.questions = new QuestionManager({
       now: this.now,
-      onCreated: (rec) => this.emit({ kind: 'question_created', question: rec }, rec.nodeId),
-      onResolved: (rec) => this.emit({ kind: 'question_resolved', question: rec }, rec.nodeId),
-      onCancelledWorkspace: (wsKey, ids) => this.emit({ kind: 'questions_cancelled', workspaceKey: wsKey, ids }),
+      onCreated: (rec) =>
+        this.emit({ kind: 'question_created', question: rec }, rec.nodeId, this.store.getSession(rec.agentSessionId)?.ownerUser),
+      onResolved: (rec) =>
+        this.emit({ kind: 'question_resolved', question: rec }, rec.nodeId, this.store.getSession(rec.agentSessionId)?.ownerUser),
+      onCancelledWorkspace: (wsKey, ids) => {
+        const w = workspaceOwnerOf(wsKey);
+        this.emit({ kind: 'questions_cancelled', workspaceKey: wsKey, ids }, w.nodeId, w.ownerUser);
+      },
     });
     this.delivery = new DeliveryQueue({
       store: this.store,
@@ -186,11 +208,11 @@ export class CollabService {
 
     this.openings = new Openings(
       () => this.now(),
-      (data, machine) => this.emit(data, machine),
+      (data, machine, ownerUser) => this.emit(data, machine, ownerUser),
     );
     this.activity = new Activity(
       () => this.now(),
-      (data, machine) => this.emit(data, machine),
+      (data, machine, ownerUser) => this.emit(data, machine, ownerUser),
     );
     this.mcp = new McpLinks({
       store: this.store,
@@ -218,9 +240,10 @@ export class CollabService {
       hubId: () => this.hubId(),
       getWorkspace: (nodeId, workspaceId) => this.getWorkspace(nodeId, workspaceId),
       isWorkspaceMcpEnabled: (nodeId, workspaceId) => this.isWorkspaceMcpEnabled(nodeId, workspaceId),
-      emit: (data, machine) => this.emit(data, machine),
+      emit: (data, machine, ownerUser) => this.emit(data, machine, ownerUser),
       authorizeNode: (session, targetNodeId, operation, plugin, requiredLevel) =>
         this.authorizeNodeFn(session, targetNodeId, operation, plugin, requiredLevel),
+      authorizeAllNodes: (session, operation, plugin, requiredLevel) => this.authorizeAllNodesFn(session, operation, plugin, requiredLevel),
       enforcePolicy: (input) => enforcePolicy(this.ctx, input),
       resolveActiveSessionId: (sessionId) => this.resolveActiveSessionId(sessionId),
       supersedeSession: (input) => this.supersedeSession(input),
@@ -248,6 +271,12 @@ export class CollabService {
     return this.browserRuntime.getTakeoverStatus(viewId, caller, signal);
   }
 
+  /** Owning user of a browser view (from takeover state, tracked browser object,
+   * in-flight browser ops, or pending browser_act approvals). */
+  browserViewOwner(viewId: string): string | undefined {
+    return this.browserRuntime.viewOwner(viewId);
+  }
+
   /** A delivery of messages the hub ended, or held for the hourly bound,
    * is activity of the agent it went to (tool WAKE_ACTIVITY), by the first
    * message's sender; the pages are told each that starts or ends
@@ -264,6 +293,7 @@ export class CollabService {
         ...(ev.error ? { error: ev.error } : {}),
       },
       r.nodeId,
+      r.ownerUser,
     );
     if (ev.kind === 'started') return;
     const from = ev.messages[0]?.fromSessionId;
@@ -271,6 +301,7 @@ export class CollabService {
       sessionId: r.sessionId,
       nodeId: r.nodeId,
       workspaceId: r.workspaceId,
+      ownerUser: r.ownerUser,
       tool: WAKE_ACTIVITY,
       ...(from ? { agent: from } : {}),
       ...(ev.via ? { via: ev.via } : {}),
@@ -279,8 +310,8 @@ export class CollabService {
     });
   }
 
-  private emit(data: Record<string, unknown>, machine = ''): void {
-    this.broadcastFn?.(data, machine);
+  private emit(data: Record<string, unknown>, machine = '', ownerUser?: string): void {
+    this.broadcastFn?.(data, machine, ownerUser);
   }
 
   private workspaceDefaults(): { mcpEnabled: boolean; managedConfigEnabled: boolean } {
@@ -382,6 +413,7 @@ export class CollabService {
         cancelledQuestions,
       },
       nodeId,
+      after.ownerUser || undefined,
     );
     // Its agents' servers answer, or refuse, from now on.
     if (before.mcpEnabled !== after.mcpEnabled) {
@@ -396,7 +428,7 @@ export class CollabService {
     if (!s || s.status === 'closed') return;
     const v = agentView(this.ctx, s);
     if (this.toldStates.has(sessionId)) this.toldStates.set(sessionId, toldKey(v));
-    this.emit({ kind: 'session_updated', session: v }, s.nodeId);
+    this.emit({ kind: 'session_updated', session: v }, s.nodeId, s.ownerUser);
   }
 
   /** A node relayed a request of the agent session sessionId (its tools,
@@ -485,12 +517,13 @@ export class CollabService {
         detail: stopped.failed.map((f) => `${f.kind} ${f.id}: ${f.error}`).join(', '),
       });
     }
+    const wsOwner = this.store.getWorkspace(nodeId, workspaceId).ownerUser || undefined;
     const endedSessions: string[] = [];
     for (const s of this.store.listSessions({ nodeId, workspaceId })) {
       if (this.endSession(s.sessionId)) endedSessions.push(s.sessionId);
     }
     this.store.deleteWorkspace(nodeId, workspaceId);
-    this.emit({ kind: 'workspace_removed', nodeId, workspaceId, workspaceKey: workspaceKey(ref) }, nodeId);
+    this.emit({ kind: 'workspace_removed', nodeId, workspaceId, workspaceKey: workspaceKey(ref) }, nodeId, wsOwner);
     return { removed: true, stoppedAgents: stopped.stoppedAgents, closedTerminals: stopped.closedTerminals, endedSessions };
   }
 
@@ -504,7 +537,11 @@ export class CollabService {
     for (const w of this.store.listWorkspaces()) {
       if (w.nodeId !== nodeId || !this.store.deleteWorkspace(nodeId, w.workspaceId)) continue;
       // To every page: the machine is no more, so none is told as its.
-      this.emit({ kind: 'workspace_removed', nodeId, workspaceId: w.workspaceId, workspaceKey: w.workspaceKey });
+      this.emit(
+        { kind: 'workspace_removed', nodeId, workspaceId: w.workspaceId, workspaceKey: w.workspaceKey },
+        '',
+        w.ownerUser || undefined,
+      );
     }
     this.store.forgetNode(nodeId);
   }
@@ -577,6 +614,7 @@ export class CollabService {
           ...(v.mcp ? { mcp: v.mcp } : {}),
         },
         nodeId,
+        s.ownerUser,
       );
     }
     // What waits for an agent may go in once its state changed.
@@ -673,11 +711,12 @@ export class CollabService {
       createdBySession: session.sessionId,
       metadata: { agentKind: session.agentKind, cwd: session.cwd },
     });
-    this.emit({ kind: 'session_updated', session: agentView(this.ctx, session) }, session.nodeId);
+    this.emit({ kind: 'session_updated', session: agentView(this.ctx, session) }, session.nodeId, session.ownerUser);
     return session;
   }
 
   endSession(sessionId: string): boolean {
+    const prev = this.store.getSession(sessionId);
     const ok = this.store.deleteSession(sessionId);
     if (ok) {
       this.store.pruneClosedSessions();
@@ -686,7 +725,7 @@ export class CollabService {
       this.openings.forgetSession(sessionId);
       this.delivery.cancelSession(sessionId);
       this.approvals.cancelSession(sessionId);
-      this.emit({ kind: 'session_ended', sessionId });
+      this.emit({ kind: 'session_ended', sessionId }, prev?.nodeId ?? '', prev?.ownerUser);
     }
     return ok;
   }
@@ -704,7 +743,7 @@ export class CollabService {
     // Off, what waits stays queued until the agent checks it; on, it goes.
     if (!enabled) this.delivery.cancelSession(sessionId);
     else this.delivery.pump(sessionId);
-    this.emit({ kind: 'session_updated', session: agentView(this.ctx, session) }, session.nodeId);
+    this.emit({ kind: 'session_updated', session: agentView(this.ctx, session) }, session.nodeId, session.ownerUser);
     return session;
   }
 
@@ -718,7 +757,7 @@ export class CollabService {
       throw new Fail('not_stopped', 409, 'the agent is not stopped');
     this.store.setAgentStopped(sessionId, true);
     this.delivery.pump(sessionId);
-    this.emit({ kind: 'session_updated', session: agentView(this.ctx, session) }, session.nodeId);
+    this.emit({ kind: 'session_updated', session: agentView(this.ctx, session) }, session.nodeId, session.ownerUser);
     return session;
   }
 
@@ -782,8 +821,9 @@ export class CollabService {
         redirectedMessages: tx.redirectedMessages.length,
       },
       tx.to.nodeId,
+      tx.to.ownerUser,
     );
-    this.emit({ kind: 'session_updated', session: agentView(this.ctx, tx.to) }, tx.to.nodeId);
+    this.emit({ kind: 'session_updated', session: agentView(this.ctx, tx.to) }, tx.to.nodeId, tx.to.ownerUser);
     for (const childId of tx.reparentedChildren) this.tellSession(childId);
 
     if (input.reason === 'switch_agent' || activeWorkers.length > 0) {
@@ -941,7 +981,7 @@ export class CollabService {
     nodeActivations: NodeConfigActivation[];
     openings: CollabOpening[];
     activity: ActivityEntry[];
-    takeovers: { viewId: string; reason?: string; at: number }[];
+    takeovers: { viewId: string; reason?: string; at: number; ownerUser?: string }[];
   } {
     const superseded: Record<string, string> = {};
     for (const link of this.store.listSuperseded()) superseded[link.fromSessionId] = link.toSessionId;
@@ -1000,6 +1040,9 @@ export class CollabService {
         if (ctx.verifiedNodeId && prev.nodeId !== ctx.verifiedNodeId) {
           throw new Fail('session_node_mismatch', 403, `session ${sessionId} does not belong to node ${ctx.verifiedNodeId}`);
         }
+        if (!this.ctx.authorizeNode(prev, prev.nodeId, 'collab', 'collab', 'operate')) {
+          throw new Fail('forbidden', 403, `user '${prev.ownerUser}' lacks 'operate' permission for 'collab' on node ${prev.nodeId}`);
+        }
         const existing = this.store.getMessageByDeliveryId(sessionId, prev.supersededBy, args.deliveryId);
         if (existing) {
           return {
@@ -1023,6 +1066,7 @@ export class CollabService {
         sessionId,
         nodeId: session.nodeId,
         workspaceId: session.workspaceId,
+        ownerUser: session.ownerUser,
         tool: toolName.slice(0, 64),
         ...subjectOf(toolName, args, result),
         ...deliveryOf(result),
@@ -1058,6 +1102,7 @@ export class CollabService {
         client: ctx.client,
         ...(ctx.verifiedNodeId ? { viaNode: true } : {}),
         origin: this.store.sessionOrigin(session.sessionId) ?? '',
+        ownerUser: session.ownerUser,
       };
       switch (toolName) {
         // 1. Identity & discovery

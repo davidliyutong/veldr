@@ -277,4 +277,26 @@ describe('a paired desktop browser control channel', () => {
     expect(await bridge.readView('bv', { client: 'desktop' })).toMatchObject({ status: 'ok', text: 'real' });
     expect(called.length).toBe(1);
   });
+
+  test("user-attributed calls reach only that user's paired desktop, never another user's", async () => {
+    const { hub, bridge } = testHub();
+    const alice = desktopApp('alice-only');
+    await attach(hub, alice, desktopPeer('alice', 'dev_a'));
+    // Bob (another user with no desktop attached) gets unavailable and never sends an RPC to Alice's desktop.
+    expect(await bridge.readView('m1|bv1', { client: 'desktop', origin: devicePrincipal('dev_b'), ownerUser: 'bob' })).toMatchObject({
+      status: 'unavailable',
+      code: 'unavailable',
+    });
+    expect(await bridge.takeOver('m1|bv1', { client: 'desktop', origin: devicePrincipal('dev_b'), ownerUser: 'bob' })).toMatchObject({
+      status: 'unavailable',
+      code: 'unavailable',
+      takenOver: false,
+    });
+    expect(alice.calls).toEqual([]);
+    // Alice herself reaches her desktop cleanly.
+    expect(await bridge.readView('m1|bv1', { client: 'desktop', origin: devicePrincipal('dev_a'), ownerUser: 'alice' })).toMatchObject({
+      status: 'ok',
+      text: 'alice-only',
+    });
+  });
 });

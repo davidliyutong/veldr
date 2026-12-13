@@ -10,91 +10,218 @@ import {
   type BrowserTakeoverEvent,
   type BrowserTakeoverStatus,
   type CollabSession,
+  type TrackedObject,
   validBrowserViewId,
 } from '../types.ts';
 import type { ServiceContext } from './types.ts';
 
+/** Extracts the machine prefix `<machineId>` from a desktop browser pane
+ * viewId (`<machineId>|<paneId>`), or undefined for unprefixed popup/legacy ids. */
+export function viewMachineId(viewId: string): string | undefined {
+  const sep = viewId.indexOf('|');
+  return sep > 0 ? viewId.slice(0, sep) : undefined;
+}
+
+function trackedBrowserOwner(ctx: ServiceContext, tracked: TrackedObject): string | undefined {
+  if (tracked.createdBySession) {
+    const creator = ctx.store.getSession(tracked.createdBySession);
+    if (creator?.ownerUser) return creator.ownerUser;
+  }
+  const ws = ctx.getWorkspace(tracked.nodeId, tracked.workspaceId);
+  if (ws.ownerUser) return ws.ownerUser;
+  const owners = ctx.store.sessionOwnersInWorkspace(tracked.nodeId, tracked.workspaceId);
+  return owners.size === 1 ? [...owners][0] : undefined;
+}
+
+function resolveBrowserViewTarget(
+  ctx: ServiceContext,
+  session: CollabSession,
+  viewId: string,
+  args: Record<string, unknown>,
+  toolLabel: string,
+): { nodeId: string; workspaceId: string; tracked?: TrackedObject } {
+  if (!viewId || !validBrowserViewId(viewId)) {
+    throw new Fail('invalid_view', 400, `${toolLabel} requires a valid viewId`);
+  }
+  const tracked = ctx.store.getObject(viewId);
+  if (tracked && tracked.objectKind !== 'browser') {
+    throw new Fail('invalid_view', 400, 'target object is not a browser view');
+  }
+  const prefixNode = viewMachineId(viewId);
+  const argNodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : undefined;
+  if (tracked && prefixNode && tracked.nodeId !== prefixNode) {
+    throw new Fail('forbidden', 403, 'browser view machine mismatch');
+  }
+  if (prefixNode && argNodeId && argNodeId !== prefixNode) {
+    throw new Fail('forbidden', 403, 'browser view belongs to a different node');
+  }
+  if (tracked && argNodeId && argNodeId !== tracked.nodeId) {
+    throw new Fail('forbidden', 403, 'browser view belongs to a different node');
+  }
+
+  const nodeId = prefixNode ?? tracked?.nodeId ?? argNodeId ?? session.nodeId;
+  const workspaceId =
+    tracked?.workspaceId ?? (typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId);
+
+  if (!prefixNode && !tracked) {
+    if (!ctx.authorizeAllNodes(session, 'collab', 'collab', 'operate')) {
+      throw new Fail('forbidden', 403, `user '${session.ownerUser}' lacks hub-wide 'operate' permission for unprefixed browser view`);
+    }
+  }
+  if (!ctx.authorizeNode(session, nodeId, 'collab', 'collab', 'operate')) {
+    throw new Fail('forbidden', 403, `user '${session.ownerUser}' lacks 'operate' permission for 'collab' on node ${nodeId}`);
+  }
+  if (tracked) {
+    const owner = trackedBrowserOwner(ctx, tracked);
+    if (owner && owner !== session.ownerUser) {
+      throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
+    }
+  }
+  return { nodeId, workspaceId, tracked };
+}
+
 /** Tracks active browser automation ops and user-taken-over views for CollabService. */
 export class BrowserAutomationRuntime {
   /** Active in-flight P9 browser automation calls per viewId so user takeover aborts them immediately. */
-  private readonly activeBrowserOps = new Map<string, Set<AbortController>>();
+  private readonly activeBrowserOps = new Map<string, Set<{ ac: AbortController; ownerUser: string }>>();
   /** Browser views locked out by user takeover until explicitly re-authorized. */
-  private readonly takenOverViews = new Map<string, { reason?: 'user_input' | 'explicit' | 'devtools'; at: number }>();
+  private readonly takenOverViews = new Map<string, { reason?: 'user_input' | 'explicit' | 'devtools'; at: number; ownerUser?: string }>();
   private readonly ctx: ServiceContext;
   private readonly unsubTakeover?: () => void;
 
   constructor(ctx: ServiceContext) {
     this.ctx = ctx;
-    this.unsubTakeover = ctx.browserCdp.onTakeoverEvent?.((ev) => this.handleTakeoverEvent(ev));
+    this.unsubTakeover = ctx.browserCdp.onTakeoverEvent?.((ev, ownerUser) => this.handleTakeoverEvent(ev, ownerUser));
   }
 
   /** The views the user took over, which agents drive no more until the
    * user gives them back (the pages' snapshot). */
-  takeovers(): { viewId: string; reason?: string; at: number }[] {
+  takeovers(): { viewId: string; reason?: string; at: number; ownerUser?: string }[] {
     return [...this.takenOverViews].map(([viewId, t]) => ({ viewId, ...t }));
   }
 
+  /** Resolves the owning authenticated user of a browser view from takeover
+   * state, tracked browser objects, in-flight browser ops, or pending approvals. */
+  viewOwner(viewId: string): string | undefined {
+    const taken = this.takenOverViews.get(viewId)?.ownerUser;
+    if (taken) return taken;
+    const tracked = this.ctx.store.getObject(viewId);
+    if (tracked?.objectKind === 'browser') {
+      const owner = trackedBrowserOwner(this.ctx, tracked);
+      if (owner) return owner;
+    }
+    const ops = this.activeBrowserOps.get(viewId);
+    if (ops) {
+      for (const entry of ops) {
+        if (entry.ownerUser) return entry.ownerUser;
+      }
+    }
+    for (const a of this.ctx.approvals.list({ pendingOnly: true })) {
+      if (a.objectId === viewId && a.action.startsWith('browser_act:')) {
+        const owner = this.ctx.store.getSession(a.agentSessionId)?.ownerUser;
+        if (owner) return owner;
+      }
+    }
+    return undefined;
+  }
+
+  private assertViewOwner(viewId: string, caller: BrowserCaller): string | undefined {
+    const existingOwner = this.viewOwner(viewId);
+    if (!caller.isAdmin && existingOwner && (!caller.ownerUser || existingOwner !== caller.ownerUser)) {
+      throw new Fail('forbidden', 403, 'browser view belongs to another user');
+    }
+    return existingOwner;
+  }
+
+  private abortOps(viewId: string, reason: Fail, ownerUser?: string): void {
+    const ops = this.activeBrowserOps.get(viewId);
+    if (!ops) return;
+    for (const entry of [...ops]) {
+      if (ownerUser && entry.ownerUser && entry.ownerUser !== ownerUser) continue;
+      ops.delete(entry);
+      entry.ac.abort(reason);
+    }
+    if (ops.size === 0) this.activeBrowserOps.delete(viewId);
+  }
+
   /** Handles takeover/reauthorize/close events pushed from Desktop over stdio or hublink. */
-  handleTakeoverEvent(ev: BrowserTakeoverEvent): void {
+  handleTakeoverEvent(ev: BrowserTakeoverEvent, eventOwnerUser?: string): void {
     if (!ev || typeof ev.viewId !== 'string' || !ev.viewId) return;
+    const machine = viewMachineId(ev.viewId) ?? '';
+    const ownerUser = eventOwnerUser || this.viewOwner(ev.viewId);
     if (ev.kind === 'user_takeover') {
       const reason = ev.reason === 'user_input' || ev.reason === 'explicit' || ev.reason === 'devtools' ? ev.reason : 'user_input';
-      this.takenOverViews.set(ev.viewId, { reason, at: ev.at || this.ctx.now() });
+      const at = ev.at || this.ctx.now();
+      this.takenOverViews.set(ev.viewId, { reason, at, ...(ownerUser ? { ownerUser } : {}) });
       this.ctx.approvals.cancelObject(ev.viewId, 'browser_act:');
-      const ops = this.activeBrowserOps.get(ev.viewId);
-      if (ops) {
-        for (const ac of [...ops]) ac.abort(new Fail('user_takeover', 409, 'user took control of browser view'));
-        this.activeBrowserOps.delete(ev.viewId);
-      }
-      this.ctx.emit({ kind: 'browser_takeover', viewId: ev.viewId, takenOver: true, reason, at: ev.at || this.ctx.now() });
+      this.abortOps(ev.viewId, new Fail('user_takeover', 409, 'user took control of browser view'), eventOwnerUser);
+      this.ctx.emit({ kind: 'browser_takeover', viewId: ev.viewId, takenOver: true, reason, at }, machine, ownerUser);
       return;
     }
     if (ev.kind === 'takeover_cleared') {
+      const prevOwner = this.takenOverViews.get(ev.viewId)?.ownerUser ?? ownerUser;
+      if (eventOwnerUser && prevOwner && prevOwner !== eventOwnerUser) return;
       this.takenOverViews.delete(ev.viewId);
-      this.ctx.emit({ kind: 'browser_takeover', viewId: ev.viewId, takenOver: false, reason: 'reauthorized', at: this.ctx.now() });
+      this.ctx.emit(
+        { kind: 'browser_takeover', viewId: ev.viewId, takenOver: false, reason: 'reauthorized', at: this.ctx.now() },
+        machine,
+        prevOwner,
+      );
       return;
     }
     if (ev.kind === 'view_closed') {
+      const prevOwner = this.takenOverViews.get(ev.viewId)?.ownerUser ?? ownerUser;
+      if (eventOwnerUser && prevOwner && prevOwner !== eventOwnerUser) return;
       this.takenOverViews.delete(ev.viewId);
       this.ctx.approvals.cancelObject(ev.viewId, 'browser_act:');
-      const ops = this.activeBrowserOps.get(ev.viewId);
-      if (ops) {
-        for (const ac of [...ops]) ac.abort(new Fail('not_found', 404, 'browser view was closed'));
-        this.activeBrowserOps.delete(ev.viewId);
-      }
-      this.ctx.emit({ kind: 'browser_view_closed', viewId: ev.viewId, at: ev.at || this.ctx.now() });
+      this.abortOps(ev.viewId, new Fail('not_found', 404, 'browser view was closed'), eventOwnerUser);
+      this.ctx.emit({ kind: 'browser_view_closed', viewId: ev.viewId, at: ev.at || this.ctx.now() }, machine, prevOwner);
     }
   }
 
-  /** Explicit user takeover of a browser view (aborts in-flight CDP ops, detaches debugger, locks view). */
+  /** Explicit user takeover of a browser view (verifies ownership & desktop
+   * channel before mutating hub state, cancelling approvals, or aborting ops). */
   async takeOverView(viewId: string, caller: BrowserCaller, signal?: AbortSignal): Promise<BrowserTakeoverStatus> {
     if (!viewId || !validBrowserViewId(viewId)) throw new Fail('invalid_view', 400, 'invalid viewId');
-    const at = this.ctx.now();
-    this.takenOverViews.set(viewId, { reason: 'explicit', at });
-    this.ctx.approvals.cancelObject(viewId, 'browser_act:');
-    const ops = this.activeBrowserOps.get(viewId);
-    if (ops) {
-      for (const ac of [...ops]) ac.abort(new Fail('user_takeover', 409, 'user took control of browser view'));
-      this.activeBrowserOps.delete(viewId);
-    }
-    this.ctx.emit({ kind: 'browser_takeover', viewId, takenOver: true, reason: 'explicit', at });
+    const existingOwner = this.assertViewOwner(viewId, caller);
     const res = await this.ctx.browserCdp.takeOver(viewId, { ...caller, reason: 'explicit', signal });
+    if (res.status !== 'ok') {
+      const existing = this.takenOverViews.get(viewId);
+      return {
+        ...res,
+        viewId,
+        takenOver: Boolean(existing),
+        ...(existing?.reason ? { reason: existing.reason } : {}),
+        ...(existing?.at !== undefined ? { takenOverAt: existing.at } : {}),
+      };
+    }
+    const at = res.takenOverAt ?? this.ctx.now();
+    const ownerUser = existingOwner ?? caller.ownerUser;
+    this.takenOverViews.set(viewId, { reason: 'explicit', at, ...(ownerUser ? { ownerUser } : {}) });
+    this.ctx.approvals.cancelObject(viewId, 'browser_act:');
+    this.abortOps(viewId, new Fail('user_takeover', 409, 'user took control of browser view'));
+    this.ctx.emit({ kind: 'browser_takeover', viewId, takenOver: true, reason: 'explicit', at }, viewMachineId(viewId) ?? '', ownerUser);
     return {
       ...res,
       viewId,
       takenOver: true,
       reason: res.reason ?? 'explicit',
-      takenOverAt: res.takenOverAt ?? at,
+      takenOverAt: at,
     };
   }
 
   /** Explicit user re-authorization unlocking agent browser automation on `viewId`. */
   async reauthorizeView(viewId: string, caller: BrowserCaller, signal?: AbortSignal): Promise<BrowserTakeoverStatus> {
     if (!viewId || !validBrowserViewId(viewId)) throw new Fail('invalid_view', 400, 'invalid viewId');
+    const existingOwner = this.assertViewOwner(viewId, caller);
     const res = await this.ctx.browserCdp.reauthorize(viewId, { ...caller, signal });
     if (res.status === 'ok' && !res.takenOver) {
       this.takenOverViews.delete(viewId);
-      this.ctx.emit({ kind: 'browser_takeover', viewId, takenOver: false, reason: 'reauthorized', at: this.ctx.now() });
+      this.ctx.emit(
+        { kind: 'browser_takeover', viewId, takenOver: false, reason: 'reauthorized', at: this.ctx.now() },
+        viewMachineId(viewId) ?? '',
+        existingOwner ?? caller.ownerUser,
+      );
       return { ...res, viewId, takenOver: false };
     }
     const existing = this.takenOverViews.get(viewId);
@@ -113,11 +240,17 @@ export class BrowserAutomationRuntime {
   /** Queries current takeover status of `viewId` from desktop and backend cache. */
   async getTakeoverStatus(viewId: string, caller: BrowserCaller, signal?: AbortSignal): Promise<BrowserTakeoverStatus> {
     if (!viewId || !validBrowserViewId(viewId)) throw new Fail('invalid_view', 400, 'invalid viewId');
+    const existingOwner = this.assertViewOwner(viewId, caller);
     const remote = await this.ctx.browserCdp.takeoverStatus(viewId, { ...caller, signal });
     const local = this.takenOverViews.get(viewId);
     if (remote.status === 'ok') {
       if (remote.takenOver && !local) {
-        this.takenOverViews.set(viewId, { reason: remote.reason ?? 'user_input', at: remote.takenOverAt ?? this.ctx.now() });
+        const ownerUser = existingOwner ?? caller.ownerUser;
+        this.takenOverViews.set(viewId, {
+          reason: remote.reason ?? 'user_input',
+          at: remote.takenOverAt ?? this.ctx.now(),
+          ...(ownerUser ? { ownerUser } : {}),
+        });
       }
       return {
         ...remote,
@@ -138,18 +271,20 @@ export class BrowserAutomationRuntime {
     return this.takenOverViews.has(viewId);
   }
 
-  markTakenOver(viewId: string, reason: 'user_input' | 'explicit' | 'devtools' = 'user_input'): void {
-    this.takenOverViews.set(viewId, { reason, at: this.ctx.now() });
+  markTakenOver(viewId: string, reason: 'user_input' | 'explicit' | 'devtools' = 'user_input', ownerUser?: string): void {
+    const owner = ownerUser ?? this.viewOwner(viewId);
+    this.takenOverViews.set(viewId, { reason, at: this.ctx.now(), ...(owner ? { ownerUser: owner } : {}) });
   }
 
-  trackOp<T>(viewId: string, parentSignal: AbortSignal, fn: (opSignal: AbortSignal) => Promise<T>): Promise<T> {
+  trackOp<T>(viewId: string, ownerUser: string, parentSignal: AbortSignal, fn: (opSignal: AbortSignal) => Promise<T>): Promise<T> {
     const ac = new AbortController();
+    const entry = { ac, ownerUser };
     let set = this.activeBrowserOps.get(viewId);
     if (!set) {
       set = new Set();
       this.activeBrowserOps.set(viewId, set);
     }
-    set.add(ac);
+    set.add(entry);
     const onParentAbort = () => ac.abort(parentSignal.reason);
     if (parentSignal.aborted) ac.abort(parentSignal.reason);
     else parentSignal.addEventListener('abort', onParentAbort, { once: true });
@@ -158,7 +293,7 @@ export class BrowserAutomationRuntime {
       parentSignal.removeEventListener('abort', onParentAbort);
       const cur = this.activeBrowserOps.get(viewId);
       if (cur) {
-        cur.delete(ac);
+        cur.delete(entry);
         if (cur.size === 0) this.activeBrowserOps.delete(viewId);
       }
     });
@@ -167,7 +302,7 @@ export class BrowserAutomationRuntime {
   disableAll(): void {
     this.unsubTakeover?.();
     for (const [viewId, set] of [...this.activeBrowserOps.entries()]) {
-      for (const ac of [...set]) ac.abort(new Fail('collab_mcp_disabled', 403, 'collaboration MCP was disabled'));
+      for (const entry of [...set]) entry.ac.abort(new Fail('collab_mcp_disabled', 403, 'collaboration MCP was disabled'));
       this.activeBrowserOps.delete(viewId);
     }
   }
@@ -219,7 +354,7 @@ export async function toolOpenBrowser(
     createdBySession: session.sessionId,
     metadata: { url: safeUrl },
   });
-  ctx.openings.add({ action: 'open_browser', nodeId, workspaceId, url: safeUrl, paneId, focus });
+  ctx.openings.add({ action: 'open_browser', nodeId, workspaceId, url: safeUrl, paneId, ownerUser: session.ownerUser, focus });
   return { ok: true, viewId, nodeId, workspaceId, url: safeUrl, focus };
 }
 
@@ -245,10 +380,30 @@ export async function toolListBrowser(
     signal,
   });
   const res = await ctx.browser.listViews({ ...caller, nodeId, workspaceId, signal });
+  const allowUnprefixed = ctx.authorizeAllNodes(session, 'collab', 'collab', 'operate');
+  const views = [];
+  for (const v of res.views) {
+    const url = sanitizeBrowserUrl(v.url, ctx.forbiddenBrowserOrigins);
+    if (!url) continue;
+    const prefixNode = viewMachineId(v.viewId);
+    const tracked = ctx.store.getObject(v.viewId);
+    if (tracked) {
+      if (tracked.objectKind !== 'browser' || tracked.nodeId !== nodeId) continue;
+      const owner = trackedBrowserOwner(ctx, tracked);
+      if (owner && owner !== session.ownerUser) continue;
+    }
+    if (prefixNode) {
+      if (prefixNode !== nodeId) continue;
+    } else if (!tracked) {
+      if (v.nodeId && v.nodeId !== nodeId) continue;
+      if (!allowUnprefixed) continue;
+    }
+    views.push({ ...v, nodeId: prefixNode ?? tracked?.nodeId ?? nodeId, url });
+  }
   return {
     status: res.status,
     ...(res.code ? { code: res.code } : {}),
-    views: res.views.map((v) => ({ ...v, url: sanitizeBrowserUrl(v.url, ctx.forbiddenBrowserOrigins) })).filter((v) => v.url !== ''),
+    views,
   };
 }
 
@@ -260,14 +415,7 @@ export async function toolReadBrowser(
   signal: AbortSignal,
 ) {
   const viewId = typeof args.viewId === 'string' ? args.viewId : '';
-  if (!viewId || !validBrowserViewId(viewId)) throw new Fail('invalid_view', 400, 'read_browser requires a valid viewId');
-  const tracked = ctx.store.getObject(viewId);
-  if (tracked && tracked.objectKind !== 'browser') {
-    throw new Fail('invalid_view', 400, 'target object is not a browser view');
-  }
-  const nodeId = tracked?.nodeId ?? (typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId);
-  const workspaceId =
-    tracked?.workspaceId ?? (typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId);
+  const { nodeId, workspaceId, tracked } = resolveBrowserViewTarget(ctx, session, viewId, args, 'read_browser');
 
   await ctx.enforcePolicy({
     session,
@@ -420,19 +568,12 @@ export async function toolBrowserAct(
   signal: AbortSignal,
 ) {
   const { viewId, action, params } = normalizeAndValidateBrowserAct(args, ctx.forbiddenBrowserOrigins);
-  const tracked = ctx.store.getObject(viewId);
-  if (tracked && tracked.objectKind !== 'browser') {
-    throw new Fail('invalid_view', 400, 'target object is not a browser view');
-  }
+  const { nodeId, workspaceId, tracked } = resolveBrowserViewTarget(ctx, session, viewId, args, 'browser_act');
   if (tracked && typeof tracked.metadata?.url === 'string' && tracked.metadata.url) {
     if (!isSafeBrowserAutomationUrl(tracked.metadata.url, ctx.forbiddenBrowserOrigins)) {
       throw new Fail('invalid_url', 403, 'refused automation on unsafe or Hub-origin view');
     }
   }
-
-  const nodeId = tracked?.nodeId ?? (typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId);
-  const workspaceId =
-    tracked?.workspaceId ?? (typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId);
   const approvalAction = `browser_act:${action}`;
 
   // If the view is already locked out by user takeover, still reject any mismatched
@@ -456,11 +597,15 @@ export async function toolBrowserAct(
   }
   // A browser the session's calls do not reach (another's, or none
   // attached) asks nobody for an approval no one could give.
-  if ((caller.client === 'desktop' || caller.viaNode) && ctx.browserCdp.decider && !ctx.browserCdp.decider(caller.origin)) {
+  if (
+    (caller.client === 'desktop' || caller.viaNode) &&
+    ctx.browserCdp.decider &&
+    !ctx.browserCdp.decider(caller.origin, caller.ownerUser)
+  ) {
     return { status: 'unavailable', code: 'unavailable', message: 'no desktop browser serves this session', viewId, action };
   }
 
-  return runtime.trackOp(viewId, signal, async (opSignal) => {
+  return runtime.trackOp(viewId, session.ownerUser, signal, async (opSignal) => {
     try {
       // Strict §10 + §9.2 per-action approval bound to (agentSessionId, viewId, browser_act:<action>).
       await ctx.enforcePolicy({
@@ -519,7 +664,7 @@ export async function toolBrowserAct(
       { ...caller, nodeId, workspaceId, signal: opSignal },
     );
     if (raw.status === 'user_takeover' || raw.code === 'user_takeover') {
-      runtime.markTakenOver(viewId, 'user_input');
+      runtime.markTakenOver(viewId, 'user_input', session.ownerUser);
       return {
         status: 'user_takeover',
         code: 'user_takeover',
@@ -541,11 +686,7 @@ export async function toolBrowserTakeoverStatus(
   signal: AbortSignal,
 ) {
   const viewId = typeof args.viewId === 'string' ? args.viewId : '';
-  if (!viewId || !validBrowserViewId(viewId)) throw new Fail('invalid_view', 400, 'browser_takeover_status requires a valid viewId');
-  const tracked = ctx.store.getObject(viewId);
-  const nodeId = tracked?.nodeId ?? (typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId);
-  const workspaceId =
-    tracked?.workspaceId ?? (typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId);
+  const { nodeId, workspaceId, tracked } = resolveBrowserViewTarget(ctx, session, viewId, args, 'browser_takeover_status');
 
   await ctx.enforcePolicy({
     session,

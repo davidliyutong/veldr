@@ -432,6 +432,8 @@ export interface CollabOpening {
    * that its view's id is `<nodeId>|<paneId>`. */
   url?: string;
   paneId?: string;
+  /** Authenticated hub user who owns the session that requested this opening. */
+  ownerUser?: string;
   /** Shown as well: its tab selected and given the keyboard (confirmed by
    * the user, as any focus change); otherwise the tab opens behind. */
   focus: boolean;
@@ -485,6 +487,10 @@ export interface BrowserCaller {
    * (sessionOrigin). Only the desktop app's own windows (DESKTOP_PRINCIPAL)
    * reach the built-in hub's stdio channel, its owner's browser. */
   origin?: CollabPrincipal;
+  /** Authenticated hub user the browser call acts for (when known). */
+  ownerUser?: string;
+  /** True when the HTTP caller holds hub-wide admin authorization. */
+  isAdmin?: boolean;
 }
 
 /** A browser call's context: its caller, the session's node and workspace. */
@@ -575,11 +581,11 @@ export interface BrowserCdpBridge {
   ): Promise<BrowserTakeoverStatus>;
   reauthorize(viewId: string, ctx: BrowserCaller & { signal?: AbortSignal }): Promise<BrowserTakeoverStatus>;
   takeoverStatus(viewId: string, ctx: BrowserCaller & { signal?: AbortSignal }): Promise<BrowserTakeoverStatus>;
-  onTakeoverEvent?(listener: (ev: BrowserTakeoverEvent) => void): () => void;
+  onTakeoverEvent?(listener: (ev: BrowserTakeoverEvent, ownerUser?: string) => void): () => void;
   /** Who decides the `browser_act` approvals of a session acting for
    * origin: the user of the browser its calls reach (undefined while they
    * reach none). Without it, the desktop app's own windows decide. */
-  decider?(origin: CollabPrincipal | undefined): BrowserDecider | undefined;
+  decider?(origin: CollabPrincipal | undefined, ownerUser?: string): BrowserDecider | undefined;
 }
 
 /** Who decides a `browser_act` approval: the desktop app's own windows

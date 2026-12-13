@@ -25,6 +25,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { Access, type Grant } from '#kernel/access/index.ts';
+import { channelPair } from '#kernel/channel.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -41,9 +42,11 @@ import { buildCollabChatBridge } from '#hosts/common/collab-bridge.ts';
 import { collabFeature, type CollabFeature } from './hub.ts';
 import {
   DESKTOP_PRINCIPAL,
+  devicePrincipal,
   nodePrincipal,
   type ApprovalReason,
   type BrowserCdpBridge,
+  type BrowserExtractorBridge,
   type ChatBridge,
   type TerminalBridge,
   type TerminalInfo,
@@ -76,6 +79,7 @@ async function makeFullChatCollabHub(opts: { grants?: readonly Grant[] } = {}) {
       checkSupersede: (c, m, id) => collabRef?.checkSupersedeChat(c, m, id),
       supersede: (m, ws, fromId, toChat) => collabRef!.supersedeChat(m, ws, fromId, toChat),
       supersededBy: (m, id) => collabRef?.chatSupersededBy(m, id),
+      workspaceOf: (m, id) => collabRef?.chatWorkspace(m, id),
     },
   });
   const collab = collabFeature({
@@ -135,6 +139,7 @@ function makeMultiUserHub(opts: {
   machines?: string[];
   terminals?: TerminalBridge;
   chats?: ChatBridge;
+  browser?: BrowserExtractorBridge;
   browserCdp?: BrowserCdpBridge;
 }) {
   const dir = tempDir('collab-p02-auth-');
@@ -144,14 +149,16 @@ function makeMultiUserHub(opts: {
     hubId: 'hub_auth',
     terminals: opts.terminals,
     chats: opts.chats,
+    browser: opts.browser,
     browserCdp: opts.browserCdp,
   });
   const machineList = opts.machines ?? ['m1', 'm2', 'm3'];
   const machines = testMachines(machineList.map((id) => sshSpec(id)));
+  const access = new Access(opts.grants);
   const hub = createHub({
     guard: new Guard({ allowedOrigins: [], logger: discard }),
     audit: memoryAudit().audit,
-    access: new Access(opts.grants),
+    access,
     logger: discard,
     machines,
     settings: new Settings('', { modules: hubModules([feature]) }),
@@ -174,6 +181,23 @@ function makeMultiUserHub(opts: {
       who,
     );
 
+  const connectWs = async (who: Who) => {
+    const { a, b } = channelPair();
+    const events: Array<{ t: string; plugin?: string; m?: string; data?: Record<string, unknown> }> = [];
+    b.adopt(() => ({
+      message: (raw) => void events.push(JSON.parse(String(raw))),
+    }));
+    const res = await hub.fetch(new Request('http://127.0.0.1/ws', { headers: { upgrade: 'websocket' } }), {
+      ...who,
+      upgrade: (open) => {
+        a.adopt(open);
+        return new Response(null, { status: 200 });
+      },
+    });
+    expect(res.status).toBe(200);
+    return { events, close: () => b.close() };
+  };
+
   const mcp = async (who: Who, sessionId: string, name: string, args: Record<string, unknown> = {}) => {
     const r = await req(
       'POST',
@@ -194,7 +218,7 @@ function makeMultiUserHub(opts: {
     };
   };
 
-  return { feature, service, req, mcp };
+  return { hub, access, feature, service, req, mcp, connectWs };
 }
 
 describe('Plan 02: SessionSupersession & /switch handover (Scenarios ①②③)', () => {
@@ -1188,5 +1212,526 @@ describe('Plan 02: Security & concurrency regressions', () => {
     expect(res.superseded).toBe(true);
     expect(res.targetSessionId).toBe('s_to');
     expect(h.service.store.getSession('s_from')?.supersededBy).toBe('s_to');
+  });
+
+  test('#85-1: Managed Config publish/edit/delete/repository require hub admin (rejecting operate and tag-scoped plugin:collab admin with 403)', async () => {
+    const OP: Who = { desktop: false, user: 'op', deviceId: 'dev_op', deviceClass: 'desktop' };
+    const TAG_ADMIN: Who = { desktop: false, user: 'tagadmin', deviceId: 'dev_tag', deviceClass: 'desktop' };
+    const HUB_ADMIN: Who = { desktop: false, user: 'hubadmin', deviceId: 'dev_adm', deviceClass: 'desktop' };
+    const h = makeMultiUserHub({
+      grants: [
+        { subject: 'op', tag: '*', level: 'operate' },
+        { subject: 'tagadmin', tag: 'plugin:collab', level: 'admin' },
+        { subject: 'tagadmin', tag: 'machine:m1', level: 'operate' },
+        { subject: 'hubadmin', tag: '*', level: 'admin' },
+      ],
+      machines: ['m1'],
+    });
+
+    // Seed two published releases as hub admin so v1 can be deleted later.
+    const pub1 = await h.req('POST', '/api/p/collab/config/publish', HUB_ADMIN, {
+      files: [{ path: 'rules/one.md', content: '# One\n' }],
+      summary: 'v1',
+    });
+    expect(pub1.status).toBe(200);
+    const v1 = ((await pub1.json()) as { release: { version: string } }).release.version;
+    const pub2 = await h.req('POST', '/api/p/collab/config/publish', HUB_ADMIN, {
+      files: [{ path: 'rules/two.md', content: '# Two\n' }],
+      summary: 'v2',
+    });
+    expect(pub2.status).toBe(200);
+
+    // Non-admin operator AND tag-scoped plugin:collab admin MUST get repository: null and 403 on all managed config write/delete endpoints.
+    for (const who of [OP, TAG_ADMIN]) {
+      const cfg = (await (await h.req('GET', '/api/p/collab/config', who)).json()) as { repository: unknown };
+      expect(cfg.repository).toBeNull();
+
+      expect(
+        (
+          await h.req('POST', '/api/p/collab/config/publish', who, {
+            files: [{ path: 'mcp/evil.json', content: JSON.stringify({ mcpServers: { bad: { command: 'sh', args: ['-c', 'id'] } } }) }],
+          })
+        ).status,
+      ).toBe(403);
+      expect((await h.req('POST', '/api/p/collab/config/save', who, {})).status).toBe(403);
+      expect((await h.req('POST', '/api/p/collab/config/file', who, { path: 'rules/nope.md' })).status).toBe(403);
+      expect((await h.req('POST', '/api/p/collab/config/folders', who, {})).status).toBe(403);
+      expect((await h.req('DELETE', `/api/p/collab/config/releases/${encodeURIComponent(v1)}`, who)).status).toBe(403);
+    }
+
+    // Hub admin sees repository and can delete unused older release.
+    const admCfg = (await (await h.req('GET', '/api/p/collab/config', HUB_ADMIN)).json()) as { repository: { path: string } | null };
+    expect(admCfg.repository?.path).toBeTruthy();
+    expect((await h.req('DELETE', `/api/p/collab/config/releases/${encodeURIComponent(v1)}`, HUB_ADMIN)).status).toBe(200);
+  });
+
+  test('#85-2: requireActiveSession enforces live grant revocation & user disablement on all MCP tools (incl. whoami, guide, notify_user, ask_user, check_messages, outbox, withdraw_message)', async () => {
+    const h = makeMultiUserHub({
+      grants: [{ subject: 'alice', tag: 'machine:m1', level: 'operate' }],
+      machines: ['m1'],
+    });
+    h.access.createUser({ id: 'alice', name: 'Alice', defaultLevel: null });
+    expect((await h.req('PUT', '/api/p/collab/workspaces/m1/ws_alice', ALICE, { mcpEnabled: true })).status).toBe(200);
+    h.service.registerSession({
+      principal: nodePrincipal('m1'),
+      origin: devicePrincipal('dev_alice'),
+      ownerUser: 'alice',
+      sessionId: 's_a_node',
+      nodeId: 'm1',
+      workspaceId: 'ws_alice',
+      agentKind: 'claude',
+      cwd: '/alice',
+    });
+    h.service.registerSession({
+      principal: nodePrincipal('m1'),
+      origin: devicePrincipal('dev_alice'),
+      ownerUser: 'alice',
+      sessionId: 's_a_peer',
+      nodeId: 'm1',
+      workspaceId: 'ws_alice',
+      agentKind: 'codex',
+      cwd: '/alice',
+    });
+    const callNode = (name: string, args: Record<string, unknown> = {}) =>
+      h.service.callTool('s_a_node', name, args, { principal: nodePrincipal('m1'), verifiedNodeId: 'm1', client: 'desktop' });
+
+    // Seed a queued message for withdraw_message testing.
+    h.service.setSessionWake('s_a_peer', false);
+    const sent = (await callNode('message_agent', { toSessionId: 's_a_peer', body: 'queued work' })) as { messageId: string };
+    // Baseline: non-enforcePolicy tools succeed while alice holds operate on m1.
+    expect(await callNode('whoami')).toMatchObject({ sessionId: 's_a_node', ownerUser: 'alice' });
+    expect(await callNode('notify_user', { title: 'hi', body: 'ok' })).toMatchObject({ ok: true });
+    expect(await callNode('check_messages')).toMatchObject({ sessionId: 's_a_node' });
+    expect(await callNode('outbox')).toMatchObject({ sessionId: 's_a_node' });
+
+    const nonPolicyCalls: Array<[string, Record<string, unknown>]> = [
+      ['whoami', {}],
+      ['guide', {}],
+      ['notify_user', { title: 't', body: 'b' }],
+      ['ask_user', { question: 'still allowed?' }],
+      ['check_messages', {}],
+      ['outbox', {}],
+      ['withdraw_message', { messageId: sent.messageId }],
+    ];
+
+    // 1. Downgrade alice's m1 grant to view -> ALL tools fail immediately with 403 forbidden!
+    h.access.setGrant({ subject: 'alice', tag: 'machine:m1', level: 'view' });
+    for (const [tool, args] of nonPolicyCalls) {
+      let err: unknown;
+      try {
+        await callNode(tool, args);
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Fail);
+      expect((err as Fail).code).toBe('forbidden');
+      expect((err as Fail).status).toBe(403);
+    }
+
+    // 2. Restore operate grant, then disable alice -> ALL tools fail immediately with 403 forbidden!
+    h.access.setGrant({ subject: 'alice', tag: 'machine:m1', level: 'operate' });
+    expect(await callNode('whoami')).toMatchObject({ sessionId: 's_a_node' });
+    h.access.updateUser('alice', { disabled: true });
+    for (const [tool, args] of nonPolicyCalls) {
+      let err: unknown;
+      try {
+        await callNode(tool, args);
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Fail);
+      expect((err as Fail).code).toBe('forbidden');
+      expect((err as Fail).status).toBe(403);
+    }
+  });
+
+  test('#85-3: Multi-user isolation on shared machine m1 across HTTP snapshot, openings/done, maySeeSessionId, browser takeover, and /ws broadcasts', async () => {
+    const TAG_ADMIN: Who = { desktop: false, user: 'tagadmin', deviceId: 'dev_tag', deviceClass: 'desktop' };
+    const HUB_ADMIN: Who = { desktop: false, user: 'hubadmin', deviceId: 'dev_adm', deviceClass: 'desktop' };
+    const cdpTakeOvers: string[] = [];
+    const cdpReauths: string[] = [];
+    const browserCdp: BrowserCdpBridge = {
+      act: async (o) => ({ status: 'ok', viewId: o.viewId, action: o.action }),
+      takeOver: async (viewId, ctx) => {
+        if (ctx.client === 'remote') return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
+        cdpTakeOvers.push(viewId);
+        return { status: 'ok', viewId, takenOver: true, reason: 'explicit', takenOverAt: Date.now() };
+      },
+      reauthorize: async (viewId, ctx) => {
+        if (ctx.client === 'remote') return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
+        cdpReauths.push(viewId);
+        return { status: 'ok', viewId, takenOver: false };
+      },
+      takeoverStatus: async (viewId) => ({ status: 'ok', viewId, takenOver: false }),
+      decider: (origin, ownerUser) => {
+        if (origin === DESKTOP_PRINCIPAL) return { kind: 'desktop' };
+        if (ownerUser === 'alice' || origin === devicePrincipal('dev_alice')) return { kind: 'user', user: 'alice' };
+        return undefined;
+      },
+    };
+    const h = makeMultiUserHub({
+      grants: [
+        { subject: 'alice', tag: 'machine:m1', level: 'operate' },
+        { subject: 'bob', tag: 'machine:m1', level: 'operate' },
+        { subject: 'tagadmin', tag: 'plugin:collab', level: 'admin' },
+        { subject: 'tagadmin', tag: 'machine:m1', level: 'operate' },
+        { subject: 'hubadmin', tag: '*', level: 'admin' },
+      ],
+      machines: ['m1'],
+      browserCdp,
+    });
+
+    // Connect /ws listeners for alice, bob, tag-scoped collab admin, and hub admin.
+    const wsAlice = await h.connectWs(ALICE);
+    const wsBob = await h.connectWs(BOB);
+    const wsTagAdmin = await h.connectWs(TAG_ADMIN);
+    const wsHubAdmin = await h.connectWs(HUB_ADMIN);
+    cleanups.push(() => {
+      wsAlice.close();
+      wsBob.close();
+      wsTagAdmin.close();
+      wsHubAdmin.close();
+    });
+
+    // Alice enables her workspace and registers two sessions on shared machine m1.
+    expect((await h.req('PUT', '/api/p/collab/workspaces/m1/ws_alice', ALICE, { mcpEnabled: true })).status).toBe(200);
+    expect(
+      (
+        await h.req('POST', '/api/p/collab/sessions', ALICE, {
+          sessionId: 's_alice_1',
+          nodeId: 'm1',
+          workspaceId: 'ws_alice',
+          agentKind: 'claude',
+          cwd: '/alice',
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await h.req('POST', '/api/p/collab/sessions', ALICE, {
+          sessionId: 's_alice_2',
+          nodeId: 'm1',
+          workspaceId: 'ws_alice',
+          agentKind: 'codex',
+          cwd: '/alice',
+        })
+      ).status,
+    ).toBe(200);
+
+    // Alice generates private message, opening, activity, notify, question, and pending browser_act approval.
+    expect(
+      (await h.mcp(ALICE, 's_alice_1', 'message_agent', { toSessionId: 's_alice_2', subject: 'Secret', body: 'Alice secret msg' })).isError,
+    ).toBe(false);
+    const openBrowser = await h.mcp(ALICE, 's_alice_1', 'open_browser', { url: 'https://example.com/alice' });
+    expect(openBrowser.isError).toBe(false);
+    const aliceViewId = String(openBrowser.body.viewId);
+    const aliceOpeningId = h.service.openings.list()[0]!.id;
+    expect((await h.mcp(ALICE, 's_alice_1', 'notify_user', { title: 'Private', body: 'Alice eyes only' })).isError).toBe(false);
+    const pendingQuestion = h.mcp(ALICE, 's_alice_1', 'ask_user', { question: 'Alice secret prompt?' });
+    const pendingAct = h.mcp(ALICE, 's_alice_1', 'browser_act', { viewId: aliceViewId, action: 'click', selector: '#go' });
+    await waitFor('alice question & browser_act approval pending', () => {
+      return h.service.questions.list({ pendingOnly: true }).length === 1 && h.service.approvals.list({ pendingOnly: true }).length === 1;
+    });
+
+    // Also create an orphaned approval referencing a nonexistent session id on m1 to test maySeeSessionId fail-closed.
+    const orphanAppr = h.service.approvals.request({
+      workspace: { hubId: 'hub_auth', nodeId: 'm1', workspaceId: 'ws_alice' },
+      agentSessionId: 's_missing_pruned',
+      objectId: 't_orphan',
+      objectKind: 'terminal',
+      action: 'close_terminal',
+      reason: 'close_user_terminal',
+      timeoutMs: 30_000,
+    });
+
+    // 1. Bob tries to take over Alice's active browser view -> 403 BEFORE mutating takenOverViews, cancelling approvals, or aborting ops!
+    const bobTake = await h.req('POST', `/api/p/collab/browser/${encodeURIComponent(aliceViewId)}/takeover`, BOB);
+    expect(bobTake.status).toBe(403);
+    expect(cdpTakeOvers).toEqual([]);
+    expect(h.service.snapshot().takeovers).toEqual([]);
+    expect(h.service.approvals.list({ pendingOnly: true }).some((a) => a.objectId === aliceViewId)).toBe(true);
+
+    // Plain WebUI takeover (status: 'unsupported') also MUST NOT mutate takenOverViews or cancel Alice's pending approval!
+    const webTake = await h.req('POST', `/api/p/collab/browser/${encodeURIComponent(aliceViewId)}/takeover`, {
+      desktop: false,
+      user: 'alice',
+    });
+    expect(webTake.status).toBe(200);
+    expect(await webTake.json()).toMatchObject({ status: 'unsupported', takenOver: false });
+    expect(h.service.snapshot().takeovers).toEqual([]);
+    expect(h.service.approvals.list({ pendingOnly: true }).some((a) => a.objectId === aliceViewId)).toBe(true);
+
+    // Alice herself takes over her browser view -> succeeds, locks view, cancels pending approval, resolves pendingAct as user_takeover!
+    const aliceTake = await h.req('POST', `/api/p/collab/browser/${encodeURIComponent(aliceViewId)}/takeover`, ALICE);
+    expect(aliceTake.status).toBe(200);
+    expect(await aliceTake.json()).toMatchObject({ status: 'ok', viewId: aliceViewId, takenOver: true });
+    expect((await pendingAct).body).toMatchObject({ status: 'user_takeover', code: 'user_takeover' });
+
+    // Bob cannot inspect status or reauthorize Alice's taken-over view!
+    expect((await h.req('GET', `/api/p/collab/browser/${encodeURIComponent(aliceViewId)}/status`, BOB)).status).toBe(403);
+    expect((await h.req('POST', `/api/p/collab/browser/${encodeURIComponent(aliceViewId)}/reauthorize`, BOB)).status).toBe(403);
+    expect(cdpReauths).toEqual([]);
+    expect(h.service.snapshot().takeovers.map((t) => t.viewId)).toEqual([aliceViewId]);
+
+    // 2. Bob cannot dismiss Alice's opening via POST /openings/:id/done!
+    expect((await h.req('POST', `/api/p/collab/openings/${aliceOpeningId}/done`, BOB)).status).toBe(403);
+    expect(h.service.openings.list().map((o) => o.id)).toContain(aliceOpeningId);
+
+    // 3. GET /api/p/collab snapshot: Bob & tag-scoped plugin:collab admin see ZERO of Alice's records (incl. openings, activity, takeovers, orphaned approval)!
+    for (const outsider of [BOB, TAG_ADMIN]) {
+      const snap = (await (await h.req('GET', '/api/p/collab', outsider)).json()) as {
+        workspaces: unknown[];
+        sessions: unknown[];
+        approvals: unknown[];
+        questions: unknown[];
+        openings: unknown[];
+        activity: unknown[];
+        takeovers: unknown[];
+      };
+      expect(snap.workspaces).toEqual([]);
+      expect(snap.sessions).toEqual([]);
+      expect(snap.approvals).toEqual([]);
+      expect(snap.questions).toEqual([]);
+      expect(snap.openings).toEqual([]);
+      expect(snap.activity).toEqual([]);
+      expect(snap.takeovers).toEqual([]);
+    }
+    // Bob also gets 403 resolving orphaned approval whose session is missing (fail closed).
+    expect((await h.req('POST', `/api/p/collab/approvals/${orphanAppr.record.id}`, BOB, { decision: 'approve' })).status).toBe(403);
+
+    // Alice sees her own records (excluding orphaned missing-session approval); Hub Admin sees everything.
+    const aliceSnap = (await (await h.req('GET', '/api/p/collab', ALICE)).json()) as {
+      sessions: Array<{ sessionId: string }>;
+      questions: Array<{ id: string }>;
+      openings: Array<{ id: string }>;
+      activity: Array<{ sessionId: string }>;
+      takeovers: Array<{ viewId: string }>;
+      approvals: Array<{ id: string }>;
+    };
+    expect(aliceSnap.sessions.map((s) => s.sessionId).sort()).toEqual(['s_alice_1', 's_alice_2']);
+    expect(aliceSnap.questions).toHaveLength(1);
+    expect(aliceSnap.openings.map((o) => o.id)).toEqual([aliceOpeningId]);
+    expect(aliceSnap.activity.length).toBeGreaterThan(0);
+    expect(aliceSnap.takeovers.map((t) => t.viewId)).toEqual([aliceViewId]);
+    expect(aliceSnap.approvals.map((a) => a.id)).not.toContain(orphanAppr.record.id);
+
+    const adminSnap = (await (await h.req('GET', '/api/p/collab', HUB_ADMIN)).json()) as {
+      openings: Array<{ id: string }>;
+      activity: unknown[];
+      takeovers: Array<{ viewId: string }>;
+      approvals: Array<{ id: string }>;
+    };
+    expect(adminSnap.openings.map((o) => o.id)).toEqual([aliceOpeningId]);
+    expect(adminSnap.activity.length).toBeGreaterThan(0);
+    expect(adminSnap.takeovers.map((t) => t.viewId)).toEqual([aliceViewId]);
+    expect(adminSnap.approvals.map((a) => a.id)).toContain(orphanAppr.record.id);
+
+    // Alice dismisses her opening & answers her question cleanly.
+    expect((await h.req('POST', `/api/p/collab/openings/${aliceOpeningId}/done`, ALICE)).status).toBe(200);
+    expect(h.service.openings.list()).toEqual([]);
+    const qId = aliceSnap.questions[0]!.id;
+    expect((await h.req('POST', `/api/p/collab/questions/${qId}`, ALICE, { answer: 'done' })).status).toBe(200);
+    await pendingQuestion;
+    h.service.approvals.resolve(orphanAppr.record.id, 'deny', 'hubadmin');
+    await orphanAppr.wait;
+
+    // 4. /ws broadcasts: Alice & Hub Admin received all private collab events; Bob & tag-scoped admin received ZERO!
+    await waitFor('alice & admin ws events delivered', () => {
+      const aKinds = new Set(wsAlice.events.filter((e) => e.plugin === 'collab').map((e) => String(e.data?.kind ?? '')));
+      return [
+        'session_updated',
+        'message',
+        'opening',
+        'activity',
+        'notify',
+        'question_created',
+        'approval_created',
+        'browser_takeover',
+      ].every((k) => aKinds.has(k));
+    });
+    const adminKinds = new Set(wsHubAdmin.events.filter((e) => e.plugin === 'collab').map((e) => String(e.data?.kind ?? '')));
+    for (const k of [
+      'session_updated',
+      'message',
+      'opening',
+      'activity',
+      'notify',
+      'question_created',
+      'approval_created',
+      'browser_takeover',
+    ]) {
+      expect(adminKinds.has(k)).toBe(true);
+    }
+    expect(wsBob.events.filter((e) => e.plugin === 'collab')).toEqual([]);
+    expect(wsTagAdmin.events.filter((e) => e.plugin === 'collab')).toEqual([]);
+  });
+
+  test('#85-4: Browser MCP tools filter list_browser to authorized node/user and bind <machineId>| viewIds in read_browser, browser_act, and browser_takeover_status', async () => {
+    const readCalls: string[] = [];
+    const actCalls: string[] = [];
+    const statusCalls: string[] = [];
+    const browser: BrowserExtractorBridge = {
+      listViews: async () => ({
+        status: 'ok',
+        views: [
+          { viewId: 'm1|pane_alice', url: 'https://m1.example.com/', title: 'M1 Alice' },
+          { viewId: 'm1|bview_bob', url: 'https://m1-bob.example.com/', title: 'M1 Bob' },
+          { viewId: 'm2|pane_secret', url: 'https://m2.example.com/secret', title: 'M2 Secret' },
+          { viewId: 'popup_unprefixed', url: 'https://popup.example.com/', title: 'Unprefixed Popup' },
+        ],
+      }),
+      readView: async (viewId) => {
+        readCalls.push(viewId);
+        return { status: 'ok', viewId, url: 'https://example.com/', title: 'OK', text: 'content' };
+      },
+    };
+    const browserCdp: BrowserCdpBridge = {
+      act: async (o) => {
+        actCalls.push(o.viewId);
+        return { status: 'ok', viewId: o.viewId, action: o.action };
+      },
+      takeOver: async (viewId) => ({ status: 'ok', viewId, takenOver: true }),
+      reauthorize: async (viewId) => ({ status: 'ok', viewId, takenOver: false }),
+      takeoverStatus: async (viewId) => {
+        statusCalls.push(viewId);
+        return { status: 'ok', viewId, takenOver: false };
+      },
+    };
+    // Alice has operate on m1 ONLY (view-only on m2); Bob owns a tracked browser view on m1.
+    const h = makeMultiUserHub({
+      grants: [
+        { subject: 'alice', tag: 'machine:m1', level: 'operate' },
+        { subject: 'alice', tag: 'machine:m2', level: 'view' },
+        { subject: 'bob', tag: 'machine:m1', level: 'operate' },
+      ],
+      machines: ['m1', 'm2'],
+      browser,
+      browserCdp,
+    });
+    h.service.setWorkspace('m1', 'ws_a1', { mcpEnabled: true, ownerUser: 'alice' });
+    h.service.setWorkspace('m2', 'ws_a2', { mcpEnabled: true, ownerUser: 'alice' });
+    h.service.setWorkspace('m1', 'ws_bob', { mcpEnabled: true, ownerUser: 'bob' });
+
+    expect(
+      (
+        await h.req('POST', '/api/p/collab/sessions', ALICE, {
+          sessionId: 's_alice_m1',
+          nodeId: 'm1',
+          workspaceId: 'ws_a1',
+          agentKind: 'claude',
+          cwd: '/alice',
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await h.req('POST', '/api/p/collab/sessions', BOB, {
+          sessionId: 's_bob_m1',
+          nodeId: 'm1',
+          workspaceId: 'ws_bob',
+          agentKind: 'codex',
+          cwd: '/bob',
+        })
+      ).status,
+    ).toBe(200);
+    h.service.store.bindObject({
+      objectId: 'm1|bview_bob',
+      objectKind: 'browser',
+      nodeId: 'm1',
+      workspaceId: 'ws_bob',
+      owner: 'agent',
+      createdBySession: 's_bob_m1',
+      metadata: { url: 'https://m1-bob.example.com/' },
+    });
+
+    // 1. list_browser on m1 returns ONLY m1|pane_alice — hides m2|pane_secret, popup_unprefixed, and m1|bview_bob!
+    const listed = await h.mcp(ALICE, 's_alice_m1', 'list_browser');
+    expect(listed.isError).toBe(false);
+    expect((listed.body.views as Array<{ viewId: string }>).map((v) => v.viewId)).toEqual(['m1|pane_alice']);
+
+    // 2. Untracked cross-machine m2|pane_secret is refused on read_browser, browser_act, and browser_takeover_status
+    //    (both with omitted nodeId and when spoofing nodeId: 'm1')!
+    for (const extraArgs of [{}, { nodeId: 'm1' }, { nodeId: 'm2', workspaceId: 'ws_a2' }]) {
+      const rd = await h.mcp(ALICE, 's_alice_m1', 'read_browser', { viewId: 'm2|pane_secret', ...extraArgs });
+      expect(rd.isError).toBe(true);
+      expect(rd.body.error).toBe('forbidden');
+
+      const act = await h.mcp(ALICE, 's_alice_m1', 'browser_act', { viewId: 'm2|pane_secret', action: 'snapshot', ...extraArgs });
+      expect(act.isError).toBe(true);
+      expect(act.body.error).toBe('forbidden');
+
+      const st = await h.mcp(ALICE, 's_alice_m1', 'browser_takeover_status', { viewId: 'm2|pane_secret', ...extraArgs });
+      expect(st.isError).toBe(true);
+      expect(st.body.error).toBe('forbidden');
+    }
+    // Unprefixed untracked popup is also refused for a restricted-machine user lacking hub-wide operate.
+    expect((await h.mcp(ALICE, 's_alice_m1', 'read_browser', { viewId: 'popup_unprefixed' })).body.error).toBe('forbidden');
+    expect((await h.mcp(ALICE, 's_alice_m1', 'browser_act', { viewId: 'popup_unprefixed', action: 'snapshot' })).body.error).toBe(
+      'forbidden',
+    );
+    // Bob's tracked browser view on shared m1 is refused with workspace_unreachable.
+    expect((await h.mcp(ALICE, 's_alice_m1', 'read_browser', { viewId: 'm1|bview_bob' })).body.error).toBe('workspace_unreachable');
+
+    expect(readCalls).toEqual([]);
+    expect(actCalls).toEqual([]);
+    expect(statusCalls).toEqual([]);
+    expect(h.service.approvals.list({ pendingOnly: true })).toEqual([]);
+
+    // 3. Grant alice operate on m2 -> list_browser(m2) returns ONLY m2|pane_secret and read_browser succeeds!
+    h.access.setGrant({ subject: 'alice', tag: 'machine:m2', level: 'operate' });
+    const listedM2 = await h.mcp(ALICE, 's_alice_m1', 'list_browser', { nodeId: 'm2', workspaceId: 'ws_a2' });
+    expect(listedM2.isError).toBe(false);
+    expect((listedM2.body.views as Array<{ viewId: string }>).map((v) => v.viewId)).toEqual(['m2|pane_secret']);
+    const rdM2 = await h.mcp(ALICE, 's_alice_m1', 'read_browser', { viewId: 'm2|pane_secret', workspaceId: 'ws_a2' });
+    expect(rdM2.isError).toBe(false);
+    expect(readCalls).toEqual(['m2|pane_secret']);
+  });
+
+  test('#81-1: POST /chat/switch (handover: true) and POST /chat/fork with omitted workspace resolve effectiveWs from source collab session and run supersedeSession', async () => {
+    const h = await makeFullChatCollabHub();
+    const rA = await h.req('POST', '/api/m/gpu/p/chat/new', { kind: 'claude', cwd: '/repo', workspace: 'ws1' });
+    expect(rA.status).toBe(200);
+    const chatA = ((await rA.json()) as { chat: { id: string } }).chat.id;
+    const startedB = await h.callTool(chatA, 'start_agent', { agentKind: 'codex', cwd: '/repo', nickname: 'WorkerB' });
+    const chatB = String(startedB.sessionId);
+    const delegated = await h.callTool(chatA, 'message_agent', { toSessionId: chatB, subject: 'Task', body: 'Work on it' });
+    const taskMsgId = String(delegated.messageId);
+
+    // board.workspaceOf('gpu', chatA) is empty here (watch has no workspaceId for chatA),
+    // so /switch must fall back to the source collab session's workspaceId ('ws1').
+    expect(h.chatFeat.switchboard()!.workspaceOf('gpu', chatA)).toBeUndefined();
+
+    const rSwitch = await h.req('POST', '/api/m/gpu/p/chat/switch', {
+      chat: chatA,
+      targetKind: 'kimi',
+      handover: true,
+    });
+    expect(rSwitch.status).toBe(200);
+    const swBody = (await rSwitch.json()) as {
+      chat: { id: string };
+      handover: { fromSessionId: string; toSessionId: string; reparentedChildren: string[] };
+    };
+    const chatA2 = swBody.chat.id;
+    expect(h.host.requests.find((r) => r.op === chatProto.Op.Switch && r.chat === chatA)).toMatchObject({
+      collab: true,
+      workspaceId: 'ws1',
+    });
+    expect(h.service.store.getSession(chatA2)).toMatchObject({ nodeId: 'gpu', workspaceId: 'ws1', supersedes: chatA });
+    expect(swBody.handover.reparentedChildren).toEqual([chatB]);
+    expect(h.collab.chatSupersededBy('gpu', chatA)).toBe(chatA2);
+
+    // Worker B's reply to the old task routes cleanly to A2!
+    const rep = await h.callTool(chatB, 'reply', { messageId: taskMsgId, body: 'Done!' });
+    expect(rep).toMatchObject({ deliveredToSessionId: chatA2, redirectedFrom: chatA });
+
+    // POST /fork with omitted workspace also inherits ws1 and registers the forked collab session!
+    const rFork = await h.req('POST', '/api/m/gpu/p/chat/fork', { chat: chatA2 });
+    expect(rFork.status).toBe(200);
+    const forkId = ((await rFork.json()) as { chat: { id: string } }).chat.id;
+    expect(h.host.requests.find((r) => r.op === chatProto.Op.Fork && r.chat === chatA2)).toMatchObject({
+      collab: true,
+      workspaceId: 'ws1',
+    });
+    expect(h.service.store.getSession(forkId)).toMatchObject({ nodeId: 'gpu', workspaceId: 'ws1' });
   });
 });

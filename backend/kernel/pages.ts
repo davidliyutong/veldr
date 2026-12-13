@@ -31,6 +31,9 @@ export interface Page {
    * gets it (access/caller.ts): what a message naming a machine may do.
    * Without it, no such message is served. */
   readonly caller?: Caller;
+  /** Live untagged hub-level authorization for this page's user/client
+   * (undefined for tag-only or disabled users). */
+  readonly hubLevel?: () => Level | undefined;
   send(msg: object): void;
   close(): void;
 }
@@ -43,6 +46,7 @@ export interface PageInfo {
   deviceClass?: DeviceClass;
   deviceId?: string;
   caller?: Caller;
+  hubLevel?: () => Level | undefined;
 }
 
 export interface PagesOptions {
@@ -77,6 +81,7 @@ class PageImpl implements Page {
   readonly deviceClass?: DeviceClass;
   readonly deviceId?: string;
   readonly caller?: Caller;
+  readonly hubLevel?: () => Level | undefined;
   /** When the user last used this page (ms); 0 before it reported. */
   active = 0;
   activeSeq = 0;
@@ -93,6 +98,7 @@ class PageImpl implements Page {
     this.deviceClass = info.deviceClass;
     this.deviceId = info.deviceId;
     this.caller = info.caller;
+    this.hubLevel = info.hubLevel;
     this.pages = pages;
   }
 

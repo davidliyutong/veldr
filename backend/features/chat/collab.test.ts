@@ -64,20 +64,64 @@ describe('collaborating chats', () => {
     await r.call('POST', m('fork'), JSON.stringify({ chat: id, workspace: 'w_off' }));
     expect(f.requests.at(-1)!.collab).toBeUndefined();
 
-    // A chat whose session could not be registered is made all the same.
-    const refusing: CollabChats = {
-      ...collabChats,
-      started: () => {
-        throw new Error('invalid workspace');
-      },
-    };
-    const r2 = await start({ collabChats: refusing });
-    expect((await r2.call('POST', m('new'), body('w_on')))[0]).toBe(200);
-    expect(r2.lastAudit()).toMatchObject({ event: 'chat.new', collab: false });
-
     // A deleted chat's session ends with it.
     expect(await r.call('DELETE', m(`chat?chat=${id}`))).toEqual([200, {}]);
     expect(deleted).toEqual([`gpu/${id}`]);
+  });
+
+  test('fork and switch with omitted workspace inherit effectiveWs from source collab session and invoke supersede', async () => {
+    const started: Array<Parameters<CollabChats['started']>[1]> = [];
+    const superseded: Array<{ machine: string; workspace: string; fromId: string; toId: string }> = [];
+    const workspaces = new Map<string, string>();
+    const collabChats: CollabChats = {
+      enabled: (machine, ws) => machine === 'gpu' && ws === 'w_on',
+      started: (_c, made) => {
+        started.push(made);
+        workspaces.set(`${made.machine}/${made.id}`, made.workspace);
+      },
+      deleted: () => {},
+      workspaceOf: (machine, id) => workspaces.get(`${machine}/${id}`),
+      supersede: (machine, workspace, fromId, toChat) => {
+        superseded.push({ machine, workspace, fromId, toId: toChat.id });
+        return { redirectedMessages: 0, reparentedChildren: [], activeWorkers: [] };
+      },
+    };
+    const r = await start({ collabChats });
+    const [, created] = await r.call('POST', m('new'), JSON.stringify({ kind: 'claude', cwd: '/work/proj', workspace: 'w_on' }));
+    const srcId = (created.chat as { id: string }).id;
+
+    // Fork with workspace omitted -> falls back to effectiveWs ('w_on'), sets collab: true, registers successor.
+    const [fkStatus, forked] = await r.call('POST', m('fork'), JSON.stringify({ chat: srcId }));
+    expect(fkStatus).toBe(200);
+    const forkId = (forked.chat as { id: string }).id;
+    expect(r.host.requests.at(-1)).toMatchObject({ op: chat.Op.Fork, chat: srcId, collab: true, workspaceId: 'w_on' });
+    expect(started.at(-1)).toMatchObject({ machine: 'gpu', workspace: 'w_on', id: forkId });
+
+    // Switch with handover: true and workspace omitted -> sets collab: true, registers successor, calls supersede with effectiveWs.
+    const [swStatus, switched] = await r.call('POST', m('switch'), JSON.stringify({ chat: srcId, targetKind: 'codex', handover: true }));
+    expect(swStatus).toBe(200);
+    const switchId = (switched.chat as { id: string }).id;
+    expect(r.host.requests.find((req) => req.op === chat.Op.Switch && req.chat === srcId)).toMatchObject({
+      op: chat.Op.Switch,
+      chat: srcId,
+      collab: true,
+      workspaceId: 'w_on',
+    });
+    expect(started.at(-1)).toMatchObject({ machine: 'gpu', workspace: 'w_on', id: switchId });
+    expect(superseded).toEqual([{ machine: 'gpu', workspace: 'w_on', fromId: srcId, toId: switchId }]);
+  });
+
+  test('a chat whose session could not be registered is made all the same', async () => {
+    const refusing: CollabChats = {
+      enabled: (machine, ws) => machine === 'gpu' && ws === 'w_on',
+      started: () => {
+        throw new Error('invalid workspace');
+      },
+      deleted: () => {},
+    };
+    const r2 = await start({ collabChats: refusing });
+    expect((await r2.call('POST', m('new'), JSON.stringify({ kind: 'claude', cwd: '/work/proj', workspace: 'w_on' })))[0]).toBe(200);
+    expect(r2.lastAudit()).toMatchObject({ event: 'chat.new', collab: false });
   });
 
   // Making chats does not let one collaborate: a caller who may not use

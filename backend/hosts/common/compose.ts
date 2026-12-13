@@ -147,6 +147,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
       checkSupersede: (c, m, id) => collab.checkSupersedeChat(c, m, id),
       supersede: (m, ws, fromId, toChat) => collab.supersedeChat(m, ws, fromId, toChat),
       supersededBy: (m, id) => collab.chatSupersededBy(m, id),
+      workspaceOf: (m, id) => collab.chatWorkspace(m, id),
     },
   });
   const desktopBrowser = buildCollabDesktopBrowserBridge(o.desktopControl);

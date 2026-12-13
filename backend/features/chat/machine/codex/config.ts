@@ -3,6 +3,7 @@
 // models model/list offers, their efforts, the modes).
 import * as chat from '#shared/proto/chatproto/index.ts';
 import type { McpServer } from '../adapter.ts';
+import { tomlKey } from '../harness/toml.ts';
 import { isObj } from './mapping.ts';
 import { Mode, type Capabilities, type ConfigOption, type ModelOption, type SlashCommand } from '#shared/proto/chatproto/index.ts';
 import type {
@@ -108,7 +109,7 @@ export function mcpConfig(servers: readonly McpServer[]): Record<string, unknown
   if (servers.length === 0) return undefined;
   return Object.fromEntries(
     servers.map((s) => [
-      `mcp_servers.${s.name}`,
+      `mcp_servers.${tomlKey(s.name)}`,
       {
         command: s.command,
         args: [...s.args],
@@ -125,7 +126,7 @@ export function mcpConfig(servers: readonly McpServer[]): Record<string, unknown
  * by request, nothing written to ~/.codex/config.toml. */
 export function mcpOffConfig(names: readonly string[]): Record<string, unknown> | undefined {
   if (names.length === 0) return undefined;
-  return Object.fromEntries(names.map((n) => [`mcp_servers.${n}.enabled`, false]));
+  return Object.fromEntries(names.map((n) => [`mcp_servers.${tomlKey(n)}.enabled`, false]));
 }
 
 /** The names of the MCP servers config/read's answer says the user's
