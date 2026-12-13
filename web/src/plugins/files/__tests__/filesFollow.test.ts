@@ -18,7 +18,7 @@ import type { MachineState } from '../../../lib/machine';
 import { FilesPanel } from '../FilesPanel';
 import { setFollow, showRoot, useTree } from '../tree';
 import { actions } from '../../../actions';
-import { noteFocus, resetHistory } from '../../../paneHistory';
+import { noteFocus, resetHistory } from '../../../workbench/paneHistory';
 import { FakeHub, settle } from '../../../__tests__/fakeTerms';
 import { inPanel } from '../../../__tests__/inPanel';
 

@@ -38,7 +38,7 @@ Every format is parsed on the machine into bounded ACP-shaped events, the input 
 
 ### A curtain over the terminal
 
-- The preview is an overlay inside the terminal's host (`web/src/components/terminalPreview`): it never changes the terminal's size, so the program never redraws for it, and `split` keeps the keyboard in the terminal. Its form is kept in the browser's storage only, never in the synced layout.
+- The preview is a shared cross-client overlay (`web/src/terminalPreview`, mounted inside the desktop terminal's host via the `agents` plugin's `terminalOverlays` contribution slot): it never changes the terminal's size, so the program never redraws for it, and `split` keeps the keyboard in the terminal. Its form is kept in the browser's storage only, never in the synced layout.
 - The terminal's host is a stacking context of its own (`isolation: isolate` in `styles/workspace.css`), since a pane is not one: otherwise the curtain's z-index would be the page's and draw it over the app's overlays and other panes' menus.
 - The curtain is marked `data-term-overlay`, so the terminal's pane leaves it the wheel, presses and context menu, and a press starts no terminal selection.
 - What the curtain asks of its client is one injected object (`setTerminalPreviewHost` in `host.ts`), so its modules import no client's store and the Mobile PWA reuses them with its own records, routes and forms.

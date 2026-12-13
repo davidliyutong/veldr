@@ -17,7 +17,7 @@ import { FakeHub, settle } from './fakeTerms';
 import type { MachineState } from '../lib/machine';
 import { agentStartItems, Palette } from '../components/Palette';
 import { setLocale } from '../i18n';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

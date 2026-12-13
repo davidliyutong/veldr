@@ -112,9 +112,9 @@ vi.mock('../plugins/monaco', () => ({
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
 import type { MachineState } from '../lib/machine';
-import type { Layout } from '../term/layout';
+import type { Layout } from '../workbench/layout';
 import { anyUnsaved, unsavedPanes } from '../state/panes';
-import { confirmUnsaved, dropEdit, dropGoneEdits, keptEdit } from '../unsaved';
+import { confirmUnsaved, dropEdit, dropGoneEdits, keptEdit } from '../workbench/unsaved';
 import { useDialog } from '../dialog';
 import { EditorPane } from '../plugins/files/EditorPane';
 import { fileExplorerApi } from '../plugins/files/ops';

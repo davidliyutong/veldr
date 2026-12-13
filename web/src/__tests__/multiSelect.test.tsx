@@ -23,12 +23,12 @@ import { ContextMenu } from '../ui/Menu';
 import { useMenu, isItem, type MenuItem } from '../contextMenu';
 import { useDialog } from '../dialog';
 import { clearMulti, ofWsKey, selectedIds, useMulti, WORKSPACES, wsKey } from '../state/multiSelect';
-import { blockSlot } from '../reorderDrag';
+import { blockSlot } from '../workbench/reorderDrag';
 import { actions } from '../actions';
-import { resetClosed } from '../closedPanes';
+import { resetClosed } from '../workbench/closedPanes';
 import { conn } from '../lib/conn';
 // The menus' items are the commands', which the app defines at its start.
-import '../commands';
+import '../commands/commands';
 
 /** The workspaces selected, of machine m (the sidebar's selection spans machines). */
 const wsIds = (m = 'm') =>

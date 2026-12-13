@@ -1,16 +1,16 @@
 // The plugins the app has and which of them are on (api.ts).
-import { createElement, useMemo, useSyncExternalStore } from 'react';
+import { createElement, memo, useMemo, useSyncExternalStore } from 'react';
 import { create } from 'zustand';
 import { canUsePlugin, useAccess } from '../access';
 import { PluginBoundary, type PluginBoundaryProps } from '../components/PluginBoundary';
 import type { MenuEntry } from '../contextMenu';
-import { DETACHED_CORE_COMMANDS } from '../detachedCommands';
+import { DETACHED_CORE_COMMANDS } from '../workbench/detachedCommands';
 import { t } from '../i18n';
 import { statusRank, type AgentStatus } from '../lib/machine';
 import { builtinDefaults, setSetting, useSettings, type Section } from '../settings';
 import type { NotificationTarget } from '../host';
-import * as L from '../term/layout';
-import type { PluginView } from '../term/layout';
+import * as L from '../workbench/layout';
+import type { PluginView } from '../workbench/layout';
 import { isStandalonePage, registerStandaloneRoute } from '../windowMode';
 import { setPanelDefaultPlace } from '../state/store';
 import type { ObjectKind, ObjectRef } from '../objects';
@@ -26,6 +26,8 @@ import {
   type PaneViewDef,
   type PluginDef,
   type SidebarSectionDef,
+  type TerminalOverlayDef,
+  type TerminalOverlayProps,
   type UnopenedAgent,
   type ViewSeenOptions,
   type WorkspaceDialogSectionDef,
@@ -341,6 +343,57 @@ export function PluginOverlays() {
     ),
   );
 }
+
+function terminalOverlayStateKey(list: readonly PluginDef[], fn: (p: PluginDef) => boolean): string {
+  let key = '';
+  for (const p of list) {
+    if (!p.terminalOverlays?.length) continue;
+    key += fn(p) ? '1' : '0';
+  }
+  return key;
+}
+
+/** Terminal overlays contributed by active (non-suspended) plugins.
+ * Subscribes narrowly to the enable-switch, access, and suspension state of
+ * plugins that declare terminal overlays so unrelated preference changes never
+ * re-render terminals. */
+export function useTerminalOverlays(): Array<{ plugin: PluginDef; overlay: TerminalOverlayDef }> {
+  const list = usePluginList((s) => s.list);
+  const enabledKey = useSettings((s) => terminalOverlayStateKey(list, (p) => pluginSwitchOn(p, s.values)));
+  const accessKey = useAccess((s) => terminalOverlayStateKey(list, (p) => canUsePlugin(s.capabilities, p.id)));
+  const suspendedKey = useSyncExternalStore(subscribeSuspendedPlugins, () => terminalOverlayStateKey(list, (p) => isPluginSuspended(p.id)));
+  return useMemo(() => {
+    const out: Array<{ plugin: PluginDef; overlay: TerminalOverlayDef }> = [];
+    let idx = 0;
+    for (const plugin of list) {
+      if (!plugin.terminalOverlays?.length) continue;
+      if (enabledKey[idx] === '1' && accessKey[idx] === '1' && suspendedKey[idx] === '0') {
+        for (const overlay of plugin.terminalOverlays) out.push({ plugin, overlay });
+      }
+      idx++;
+    }
+    return out;
+  }, [list, enabledKey, accessKey, suspendedKey]);
+}
+
+/** Renders all active plugins' terminal overlays inside isolated error boundaries. */
+export const TerminalOverlays = memo(function TerminalOverlays(props: TerminalOverlayProps) {
+  const overlays = useTerminalOverlays();
+  if (!overlays.length) return null;
+  return createElement(
+    'span',
+    { 'data-terminal-overlays': '', style: { display: 'contents' } },
+    overlays.map(({ plugin, overlay }) =>
+      createElement(PluginBoundary, {
+        key: `${plugin.id}:${overlay.id}`,
+        plugin: t(plugin.title),
+        pluginId: plugin.id,
+        compact: true,
+        children: createElement(overlay.component, props),
+      }),
+    ),
+  );
+});
 
 /** Left-sidebar sections registered by active plugins. */
 export function useSidebarSections(): Array<{ plugin: PluginDef; section: SidebarSectionDef }> {
@@ -889,7 +942,7 @@ export function useViewStatus(m: string, view: PluginView): AgentStatus | undefi
 
 /** What the app shows about a plugin's pane: its drawer's title and path,
  * or the plugin's name while its drawer is missing or off. */
-export function describeView(m: string, view: import('../term/layout').PluginView) {
+export function describeView(m: string, view: import('../workbench/layout').PluginView) {
   const { def } = paneView(view.plugin, view.kind);
   return {
     def,

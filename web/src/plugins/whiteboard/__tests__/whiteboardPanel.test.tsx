@@ -16,7 +16,7 @@ import { storage } from '../../../brand';
 import { useDialog } from '../../../dialog';
 import { useStore } from '../../../state/store';
 import { useTerms } from '../../../state/terms';
-import type * as L from '../../../term/layout';
+import type * as L from '../../../workbench/layout';
 import type { WhiteboardSummary } from '../api';
 import { applyWhiteboardMessage, copyTitle, useWhiteboards } from '../state';
 import { closeMenu, useMenu, isItem } from '../../../contextMenu';

@@ -13,7 +13,7 @@ import { t } from '../../i18n';
 import { baseName } from '../../lib/paths';
 import { useSettings } from '../../settings';
 import { terms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { EmptyState, ErrorState, LoadingState, PaneHeaderActions, type ActionBarItem } from '../../ui';
 import type { PaneViewProps } from '../api';
 import { createDiffEditor, setLanguage, type DiffEditor, type Monaco } from '../monaco';

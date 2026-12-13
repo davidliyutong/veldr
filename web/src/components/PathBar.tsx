@@ -13,7 +13,7 @@ import { IconButton } from '../ui/IconButton';
 import { copyWithFeedback } from '../ui/toast';
 import { Tooltip } from '../ui/Tooltip';
 import { t } from '../i18n';
-import { isMac } from '../keys';
+import { isMac } from '../commands/keys';
 import { errorText } from '../lib/api';
 import { listDir, type RemoteStat } from '../lib/files';
 import { crumbs, normalizeDir, parentOf } from '../lib/paths';

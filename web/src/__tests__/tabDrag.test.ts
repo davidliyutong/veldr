@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { edgeBox, nearestEdge, otherTab } from '../tabDrag';
+import { edgeBox, nearestEdge, otherTab } from '../workbench/tabDrag';
 
 describe('dragging a tab onto a pane', () => {
   it('takes the edge nearest to the pointer, also in the middle', () => {

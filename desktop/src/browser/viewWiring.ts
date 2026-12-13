@@ -9,7 +9,7 @@ import {
   type BrowserPopupOpen,
   type BrowserShortcutEvent,
 } from '../../../web/src/host/contract';
-import { strokeOf } from '../../../web/src/keys';
+import { strokeOf } from '../../../web/src/commands/keys';
 import { channels } from '../bridge';
 import { browserViewPreferences, DEFAULT_BROWSER_USER_AGENT_MODE, popupGate, safeWebUrl, type BrowserUserAgentMode } from '../policy';
 import type { LifecycleItem } from '../viewLifecycle';

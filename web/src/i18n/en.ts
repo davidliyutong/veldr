@@ -24,6 +24,7 @@ import { en as outputEn } from '../plugins/output/i18n/en';
 import { en as aiProvidersEn } from '../ai/i18n/en';
 import { en as conversationEn } from '../conversation/i18n/en';
 import { en as mentionsEn } from '../mentions/i18n/en';
+import { en as terminalPreviewEn } from '../terminalPreview/i18n/en';
 import { depsEn } from './deps.en';
 import { errorsEn } from './errors.en';
 import { kitEn } from './kit.en';
@@ -1918,6 +1919,7 @@ export const en = {
   ...aiProvidersEn,
   ...conversationEn,
   ...mentionsEn,
+  ...terminalPreviewEn,
   ...depsEn,
   ...errorsEn,
   ...kitEn,

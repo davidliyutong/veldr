@@ -8,7 +8,7 @@ import { actions, current } from '../../actions';
 import { useStore } from '../../state/store';
 import { settingValue } from '../../settings';
 import { host, hostCaps, type BrowserPopupOpen, type RemoteForwardsChangedEvent } from '../../host';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { answer, apiErrorText, ApiError, ClientCode, errorText as appErrorText, failureOf, jsonInit, withDetail } from '../../lib/api';
 import { onReconnect } from '../../lib/reconnect';
 import { isLoopbackName, isOwnAddress } from '../../lib/webUrl';

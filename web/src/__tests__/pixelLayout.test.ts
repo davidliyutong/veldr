@@ -12,7 +12,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import {
   computePixelLayout,
   DEFAULT_DIVIDER_PX,

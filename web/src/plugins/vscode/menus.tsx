@@ -1,10 +1,10 @@
 // Context menu contributions owned by the VS Code plugin.
-import { commandItem } from '../../commandItem';
+import { commandItem } from '../../commands/commandItem';
 import type { MenuEntry } from '../../contextMenu';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
-import * as L from '../../term/layout';
-import type { PluginView } from '../../term/layout';
+import * as L from '../../workbench/layout';
+import type { PluginView } from '../../workbench/layout';
 import { mediaExt } from '../../terminal/links';
 import type { MenuContext, PluginMenusDef } from '../api';
 import { openCode, openInCode } from './actions';

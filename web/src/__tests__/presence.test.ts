@@ -26,7 +26,7 @@ vi.mock('../lib/transport', () => ({
   openChannel: (path: string) => new FakeSocket(path) as unknown as WebSocket,
 }));
 
-vi.mock('../sound', () => ({
+vi.mock('../attention/sound', () => ({
   unlockAudio: vi.fn(),
 }));
 

@@ -79,7 +79,7 @@ import { GONE_GRACE_MS, SETTLE_MS, watchMessage } from '../gone';
 import { FakeHub, settle } from '../../../__tests__/fakeTerms';
 import type { RemoteStat } from '../../../lib/files';
 import { inPanel } from '../../../__tests__/inPanel';
-import * as L from '../../../term/layout';
+import * as L from '../../../workbench/layout';
 import { tooltipText } from '../../../__tests__/tooltipText';
 
 // The explorer is on (Reveal in Explorer asks).

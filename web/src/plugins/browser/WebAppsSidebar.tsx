@@ -37,7 +37,7 @@ import { hostCaps } from '../../host';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import {
   loadWebApps,
   makeWebAppId,

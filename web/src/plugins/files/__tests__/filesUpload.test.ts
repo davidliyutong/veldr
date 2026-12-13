@@ -23,7 +23,7 @@ import { innerFolders, readEntries, uploadInto, type Picked } from '../upload';
 import { copyInto, menuFor, moveInto, numbered, panelMenu, pasteFiles } from '../ops';
 import { dragOutUrl, FilesPanel } from '../FilesPanel';
 import { useTree } from '../tree';
-import { cancelUpload, uploadPlaced, useTransfers } from '../../../transfers';
+import { cancelUpload, uploadPlaced, useTransfers } from '../../../transfers/transfers';
 import { UploadCancelled } from '../../../lib/files';
 import { FakeHub, settle } from '../../../__tests__/fakeTerms';
 import { inPanel } from '../../../__tests__/inPanel';

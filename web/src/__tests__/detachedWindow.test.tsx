@@ -68,10 +68,10 @@ import {
   parseDetachedTab,
   thisWindowId,
   useDetachedTabs,
-} from '../detachedWindow';
-import { isOutsideWindow, otherTab, visibleSlotToLayoutSlot } from '../tabDrag';
-import { startPaneDrag } from '../paneDrag';
-import { tabMenu } from '../menus';
+} from '../workbench/detachedWindow';
+import { isOutsideWindow, otherTab, visibleSlotToLayoutSlot } from '../workbench/tabDrag';
+import { startPaneDrag } from '../workbench/paneDrag';
+import { tabMenu } from '../commands/menus';
 import { isItem } from '../contextMenu';
 import { Workspace } from '../components/Workspace';
 import { DetachedTabApp } from '../components/DetachedTabApp';
@@ -81,21 +81,21 @@ import { CodeLayer } from '../plugins/vscode/CodeLayer';
 import { BrowserLayer } from '../plugins/browser/BrowserLayer';
 import { Dialogs } from '../components/Dialogs';
 import { actions, current, focusPaneInLayout } from '../actions';
-import { commandEnabled } from '../keymap';
-import { useKeys } from '../keybindings';
+import { commandEnabled } from '../commands/keymap';
+import { useKeys } from '../commands/keybindings';
 import { useSettings } from '../settings';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import { registerPane, setUnsaved, withPane } from '../state/panes';
-import { keepEdit, keptEdit } from '../unsaved';
-import { resetKeptPanes } from '../keptPanes';
+import { keepEdit, keptEdit } from '../workbench/unsaved';
+import { resetKeptPanes } from '../workbench/keptPanes';
 import { useFrames as useCodeFrames } from '../plugins/vscode/frames';
 import { useFrames as useBrowserFrames } from '../plugins/browser/frames';
 import { editWorkspaceDialog, useDialog } from '../dialog';
 import { vaultPlugin } from '../plugins/vault';
 import { resetVaultState, useVault } from '../plugins/vault/api';
-import { updateBadge } from '../notify';
-import { noteViewSeen } from '../seen';
+import { updateBadge } from '../attention/notify';
+import { noteViewSeen } from '../attention/seen';
 import { t } from '../i18n';
 import { definePlugins, isDetachedCommandAllowed } from '../plugins/registry';
 import { vscodePlugin } from '../plugins/vscode';
@@ -103,8 +103,8 @@ import { parseGuiPath } from '../plugins/gui/route';
 import { registerStandaloneRoute } from '../windowMode';
 import { flushMicrotasks, stubPlugin } from './fixtures';
 import { APP_NAME } from '../brand';
-import type * as L from '../term/layout';
-import '../commands';
+import type * as L from '../workbench/layout';
+import '../commands/commands';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

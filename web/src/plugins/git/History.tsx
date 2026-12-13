@@ -11,7 +11,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { Check, Copy, GitBranch, GitCommitHorizontal, GitGraph, Tag as TagIcon } from 'lucide-react';
 import { RefBadge } from './RefBadge';
 import { openMenu, type MenuEntry } from '../../contextMenu';
-import { commandItem, commandsFor } from '../../commandItem';
+import { commandItem, commandsFor } from '../../commands/commandItem';
 import { t } from '../../i18n';
 import { useSize } from '../../lib/sizes';
 import type { ObjectRef } from '../../objects';

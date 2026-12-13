@@ -12,7 +12,7 @@ import type { CommandDef, CommandTargets, HandTarget } from '../api';
 import { actions } from '../../actions';
 import { t, type MessageKey } from '../../i18n';
 import type { ObjectRef } from '../../objects';
-import { showPanel } from '../../panelPanes';
+import { showPanel } from '../../workbench/panelPanes';
 import { selectionWithin } from '../../selectionActions';
 import { useStore } from '../../state/store';
 import type { DisabledReason } from '../../ui/disabled';

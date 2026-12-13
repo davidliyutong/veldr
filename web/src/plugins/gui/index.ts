@@ -4,29 +4,23 @@
 // turned on and off by its own setting, gui.enabled, which machines can also
 // have of their own. NEVER statically imports GuiWindowPage or popup-only
 // streaming/input modules so the popup chunk stays isolated.
-import { createElement } from 'react';
-import { AppWindow } from 'lucide-react';
 import { actions } from '../../actions';
 import { registerDebugHandle } from '../../debugHandle';
-import { isDetachedWindow } from '../../detachedWindow';
+import { isDetachedWindow } from '../../workbench/detachedWindow';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { isStandalonePage } from '../../windowMode';
 import type { PaletteItem, PluginDef } from '../api';
+import { manifestBase, manifestSettings } from '../lazy';
 import { initGuiAuto } from './auto';
 import { enableGui } from './enable';
 import { GuiTray, PaneGuiButton } from './GuiMenus';
 import { GuiSettingsExtra } from './GuiSettingsExtra';
-import { parseGuiPath } from './route';
+import { guiManifest } from './manifest';
 import { useGui, type GuiState } from './state';
 
 export const guiPlugin: PluginDef = {
-  id: 'gui',
-  title: 'plugins.gui.title',
-  description: 'plugins.gui.description',
-  icon: AppWindow,
-  enableSetting: 'gui.enabled',
-  activationEvents: ['onStartupFinished'],
+  ...manifestBase(guiManifest),
   activate(ctx) {
     if (!isDetachedWindow() && !isStandalonePage()) {
       ctx.onDeactivate(initGuiAuto());
@@ -43,30 +37,9 @@ export const guiPlugin: PluginDef = {
   // The windows of the terminal's programs: the last of a terminal's
   // plugin buttons to fold, since it is how a window opened (or wanting
   // attention) is found (plugins/api.ts).
-  headerActions: [{ id: 'gui.pane', component: PaneGuiButton, priority: 50 }],
-  statusItems: [{ id: 'gui', title: 'plugins.gui.title', component: GuiTray, priority: 40 }],
-  settings: {
-    section: 'gui',
-    extra: GuiSettingsExtra,
-    extraScope: 'machine',
-    hiddenKeys: ['gui.gpuChoice'],
-  },
-  standaloneRoutes: [
-    {
-      id: 'gui',
-      match: (pathname) => {
-        const hit = parseGuiPath(pathname);
-        return hit ? { m: hit.m, id: String(hit.id) } : undefined;
-      },
-      preloadFont: false,
-      load: () =>
-        import('./GuiWindowPage').then(
-          (mod) =>
-            ({ m, id }) =>
-              createElement(mod.GuiWindowPage, { m, id: Number(id) }),
-        ),
-    },
-  ],
+  headerActions: [{ ...guiManifest.headerActions[0], component: PaneGuiButton }],
+  statusItems: [{ ...guiManifest.statusWidgets[0], component: GuiTray }],
+  settings: manifestSettings(guiManifest.settings, { extra: GuiSettingsExtra }),
   paletteItems() {
     const items: PaletteItem[] = [];
     const f = actions.focusedContext();

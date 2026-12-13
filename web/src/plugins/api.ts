@@ -10,7 +10,7 @@ import type { AgentStatus } from '../lib/machine';
 import type { SettingDef, SettingsDomainId, SettingValue } from '../settings';
 import type { NotificationTarget } from '../host';
 import type { ObjectKind, ObjectRef, ObjectRefOf } from '../objects';
-import type { Leaf, PluginView, TerminalLeaf } from '../term/layout';
+import type { Leaf, PluginView, TerminalLeaf } from '../workbench/layout';
 import type { DisabledReason } from '../ui/disabled';
 import type { StandaloneRoute } from '../windowMode';
 import type { ActivationEvent, OverlayDef, PluginCapability, PluginContext, PluginTrustTier } from './platform';
@@ -346,6 +346,22 @@ export function isStatusWidget(item: StatusItemDef): item is StatusWidgetDef {
   return typeof item === 'object' && item !== null && 'component' in item;
 }
 
+/** Props passed to a plugin overlay mounted inside a TerminalView. */
+export interface TerminalOverlayProps {
+  m: string;
+  terminal: string;
+  focused: boolean;
+  shown: boolean;
+}
+
+/** An overlay a plugin contributes inside every TerminalView (e.g. the coding
+ * agent's roll-down transcript preview curtain). */
+export interface TerminalOverlayDef {
+  /** Unique overlay id: <plugin> or <plugin>.<name>. */
+  id: string;
+  component: ComponentType<TerminalOverlayProps>;
+}
+
 /** What a terminal pane's header gives the buttons plugins add to it. */
 export interface TerminalHeaderProps {
   m: string;
@@ -611,6 +627,8 @@ export interface PluginDef {
   /** First-class background overlays and modal portals rendered independently
    * of the status bar (replaces invisible statusItems components). */
   overlays?: readonly OverlayDef[];
+  /** Overlays mounted inside every TerminalView (e.g. agent preview curtain). */
+  terminalOverlays?: readonly TerminalOverlayDef[];
   /** Lifecycle hook invoked by PluginHost with a capability-scoped
    * PluginContext when the plugin activates. */
   activate?(ctx: PluginContext): void | Promise<void>;

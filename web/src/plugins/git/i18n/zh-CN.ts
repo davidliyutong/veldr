@@ -405,4 +405,6 @@ export const zhCN: Record<keyof typeof en, string> = {
   'git.context.commit': '{repo} 中的提交 {hash}：',
   'git.context.author': '作者：{author}，{date}',
   'git.context.files': '改动了 {n} 个文件（+{added} −{deleted}）：',
+  'git.saveAgain': '再次保存',
+  'git.copyFailed': '无法使用剪贴板。',
 };

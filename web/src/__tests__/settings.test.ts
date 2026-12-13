@@ -11,7 +11,7 @@ import { providersApi, useProviders } from '../ai/providers';
 import type { ProviderView } from '../ai/types';
 import { useAccess } from '../access';
 import { resolveTheme } from '../appearance';
-import { dropZone } from '../paneDrag';
+import { dropZone } from '../workbench/paneDrag';
 import { matchesSearch, matchesText, problemText, SettingsPage, valueLabel } from '../components/SettingsPage';
 import {
   groupSettingsPages,

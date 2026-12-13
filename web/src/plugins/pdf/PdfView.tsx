@@ -24,7 +24,7 @@ import { PaneFindBar } from '../../components/FindBar';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { useFindTarget } from '../../findTarget';
 import { t } from '../../i18n';
-import { isCommandKey, keyHint } from '../../keymap';
+import { isCommandKey, keyHint } from '../../commands/keymap';
 import { docViewState, type DocKey } from '../../lib/docViewState';
 import { selectionWithin, singleLineSeedWithin } from '../../selectionActions';
 import { SELECT_SCOPE } from '../../selectionScope';

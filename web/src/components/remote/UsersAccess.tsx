@@ -28,7 +28,7 @@ import { confirmDialog } from '../../dialog';
 import { usePluginList } from '../../plugins/registry';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
-import { workspaceTitle } from '../../term/layout';
+import { workspaceTitle } from '../../workbench/layout';
 import {
   copyWithFeedback,
   EmptyState,

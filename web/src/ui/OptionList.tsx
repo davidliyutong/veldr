@@ -21,6 +21,7 @@ import { revealTop, rowOffsets, visibleRows } from '../lib/windowed';
 import { disabledReasonText } from './disabled';
 import { IconButton, IconButtonSize } from './IconButton';
 import { itemDisabled, selectable, type DropdownItem, type DropdownRow } from './options';
+import { TooltipTargets } from './Tooltip';
 
 /** The rows' heights and tops, and the height they take together. */
 export interface OptionMetrics {
@@ -157,20 +158,13 @@ export function OptionList<V extends string>(p: OptionListProps<V>) {
                   .join(' ')}
                 style={style}
                 role="option"
+                data-option-index={i}
                 data-value={r.kind === 'item' ? r.item.value : undefined}
                 aria-selected={p.selectsActive ? i === p.active : on}
                 aria-disabled={disabled || undefined}
                 aria-setsize={options}
                 aria-posinset={pos}
                 onPointerMove={() => selectable(r) && i !== p.active && p.onActive(i)}
-                onMouseEnter={(e) => {
-                  // A label or description cut by an ellipsis is the row's tooltip in full.
-                  const el = e.currentTarget;
-                  if (r.kind === 'item' && r.item.title) return void (el.title = r.item.title);
-                  const cut = [...el.querySelectorAll<HTMLElement>('.ellipsis')].some((x) => x.scrollWidth > x.clientWidth);
-                  if (!cut || r.kind !== 'item') return el.removeAttribute('title');
-                  el.title = [r.item.label, r.item.description].filter(Boolean).join(' · ') + (second ? `\n${second}` : '');
-                }}
                 onClick={(e) => p.onPress(i, e)}
                 onContextMenu={(e) => {
                   if (!disabled && r.kind === 'item' && p.onItemContextMenu) {
@@ -200,6 +194,22 @@ export function OptionList<V extends string>(p: OptionListProps<V>) {
           })}
         </div>
       )}
+      <TooltipTargets
+        container={list}
+        selector="[role='option']"
+        placement="right"
+        longPress={false}
+        content={(el) => {
+          const idx = Number(el.dataset.optionIndex);
+          const r = Number.isInteger(idx) ? p.rows[idx] : undefined;
+          if (!r || r.kind !== 'item') return undefined;
+          if (r.item.title) return r.item.title;
+          const cut = [...el.querySelectorAll<HTMLElement>('.ellipsis')].some((x) => x.scrollWidth > x.clientWidth);
+          if (!cut) return undefined;
+          const sec = secondLine(r.item);
+          return [r.item.label, r.item.description].filter(Boolean).join(' · ') + (sec ? `\n${sec}` : '');
+        }}
+      />
     </div>
   );
 }

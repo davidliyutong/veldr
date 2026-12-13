@@ -62,7 +62,7 @@ import { filesPlugin } from '../index';
 import { recheckGone, useGoneFiles } from '../gone';
 import { menuFor, useRevealable } from '../ops';
 import { showRoot } from '../tree';
-import { tabMenu } from '../../../menus';
+import { tabMenu } from '../../../commands/menus';
 import { actions } from '../../../actions';
 import { useSettings } from '../../../settings';
 import { isItem, type MenuEntry, type MenuItem } from '../../../contextMenu';

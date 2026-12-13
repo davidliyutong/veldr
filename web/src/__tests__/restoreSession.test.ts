@@ -5,7 +5,7 @@
 // terminal's directory; in every other case the directory's latest
 // conversation is continued, as without a session.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import {
   confirmSession,
   rememberAgents,
@@ -14,7 +14,7 @@ import {
   RESOLVE_TIMEOUT_MS,
   resumeSession,
   takeResume,
-} from '../restore';
+} from '../workbench/restore';
 import { FakeHub, settle } from './fakeTerms';
 import { useStore } from '../state/store';
 

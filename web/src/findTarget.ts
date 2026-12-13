@@ -14,10 +14,10 @@
 //   4. The active settings tab target (`settings`) when the settings tab is shown.
 
 import { useEffect, useRef, type RefObject } from 'react';
-import { getDetachedCurrent, isDetachedWindow, shownTabs } from './detachedWindow';
+import { getDetachedCurrent, isDetachedWindow, shownTabs } from './workbench/detachedWindow';
 import { useStore } from './state/store';
 import { useTerms } from './state/terms';
-import * as L from './term/layout';
+import * as L from './workbench/layout';
 
 /** One searchable surface registered for Cmd+F / Cmd+G / Shift+Cmd+G. */
 export interface FindTarget {

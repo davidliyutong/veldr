@@ -12,7 +12,7 @@ vi.mock('../components/TerminalView', () => ({ TerminalView: () => null }));
 
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { useSettings } from '../settings';
 import { Workspace } from '../components/Workspace';
 import { closeMenu, isItem, useMenu, type MenuEntry } from '../contextMenu';

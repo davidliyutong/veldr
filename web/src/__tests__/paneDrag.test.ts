@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { FakeHub, settle } from './fakeTerms';
-import { dropTargetAt } from '../paneDrag';
+import { dropTargetAt } from '../workbench/paneDrag';
 
 let hub: FakeHub;
 

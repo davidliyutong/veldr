@@ -1,8 +1,8 @@
 // Shared layout, focus, history, title, and undo helpers for user-level actions.
 
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { describeView, leafView } from '../plugins/registry';
-import { getDetachedCurrent, isDetachedWindow, shownTabs } from '../detachedWindow';
+import { getDetachedCurrent, isDetachedWindow, shownTabs } from '../workbench/detachedWindow';
 import type { TerminalRecord } from '../term/protocol';
 import { terms, useTerms } from '../state/terms';
 import { TOAST_PAUSE_MAX, useStore, type SettingsView } from '../state/store';
@@ -12,9 +12,9 @@ import { procName, SHELLS } from '../term/place';
 import { confirmDialog } from '../dialog';
 import { confirmOrStopAsking } from '../askAgain';
 import { settingValue } from '../settings';
-import { closingGroup, extendClosed, notifyUndoClose, rememberClosed, undoMs, type ClosedRecord } from '../closedPanes';
+import { closingGroup, extendClosed, notifyUndoClose, rememberClosed, undoMs, type ClosedRecord } from '../workbench/closedPanes';
 import { nameList } from '../state/multiSelect';
-import { isSettingsSpot, isWorkspaceSpot, noteFocus, paneOpen, type Place, type SettingsSpot } from '../paneHistory';
+import { isSettingsSpot, isWorkspaceSpot, noteFocus, paneOpen, type Place, type SettingsSpot } from '../workbench/paneHistory';
 import { pageOf } from '../components/settings/pages';
 import { t } from '../i18n';
 import { errorText } from '../lib/api';

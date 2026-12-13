@@ -15,7 +15,7 @@ import { MediaView } from '../components/MediaView';
 import { PreviewPane, PreviewPaneInHeader, previewDocView } from '../components/PreviewPane';
 import { PaneHeader } from '../components/PaneHeader';
 import { terms } from '../state/terms';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { isItem, useMenu } from '../contextMenu';
 import { activeFindTarget, resetFindTargets } from '../findTarget';
 import { docViewState, resetDocViewState } from '../lib/docViewState';

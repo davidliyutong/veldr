@@ -13,7 +13,7 @@ import { t } from '../../i18n';
 import { setUnsaved } from '../../state/panes';
 import { useStore } from '../../state/store';
 import { terms, useTerms, type MachineTerms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { ConflictError, errorText, filesApi } from './api';
 import { EDITOR_VIEW, FILES_PLUGIN, SCRATCH_KIND, SCRATCH_STORAGE } from './view';
 

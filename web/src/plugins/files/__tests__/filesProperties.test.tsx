@@ -37,7 +37,7 @@ import {
 } from '../properties';
 import { FileProperties } from '../PropertiesDialog';
 import { containSelections } from '../../../selectionScope';
-import { isMac } from '../../../keys';
+import { isMac } from '../../../commands/keys';
 
 withPlugins([filesPlugin]);
 

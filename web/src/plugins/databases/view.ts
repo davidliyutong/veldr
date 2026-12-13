@@ -5,7 +5,7 @@
 // (docs/features/50-database-viewer.md). Light enough for the plugin's lazy
 // shell (plugins/index.ts) and the file explorer to import.
 import { t } from '../../i18n';
-import type { PluginView } from '../../term/layout';
+import type { PluginView } from '../../workbench/layout';
 
 /** The plugin's id, and the kind of its pane. */
 export const DATABASES_PLUGIN = 'databases';

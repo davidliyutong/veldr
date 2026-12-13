@@ -25,15 +25,15 @@ import { ArrowDown, ArrowUp, Columns2, FileText, FoldVertical, Minus, Plus, Refr
 import type { MenuEntry } from '../../contextMenu';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { fileCopyUri, gitIndexCopyUri, workingCopies, type WorkingCopy } from '../../editor/workingCopy';
 import { confirmDialog, saveChangesDialog } from '../../dialog';
 import { t } from '../../i18n';
-import { isMac, keyLabel } from '../../keys';
+import { isMac, keyLabel } from '../../commands/keys';
 import { mediaType } from '../../lib/mediaCache';
 import { createViewScrollStore, isScrollOrigin, isScrollSnapshot, type ScrollSnapshot } from '../../lib/viewScroll';
 import type { PaneViewProps } from '../api';
-import { askUnsaved, keptEdit } from '../../unsaved';
+import { askUnsaved, keptEdit } from '../../workbench/unsaved';
 import { eolName, hasLoneCR, isMixed, restoreEols, unifiedEol, useMixedLineEndings, type MixedLineEndings } from '../../eol';
 import {
   addDiffGutterActions,
@@ -73,19 +73,7 @@ import './git.css';
 export { diffOf };
 
 /** The title of a diff pane. */
-export function diffTitle(d: DiffView): string {
-  const name = baseName(d.path);
-  switch (d.mode) {
-    case 'worktree':
-      return t('git.diff.worktreeTitle', { name });
-    case 'staged':
-      return t('git.diff.stagedTitle', { name });
-    case 'commit':
-      return `${name} (${short(d.rev ?? '')})`;
-    default:
-      return `${name} (${short(d.rev ?? '')} ↔ ${short(d.rev2 ?? '')})`;
-  }
-}
+export { diffTitle } from './manifest';
 
 /** The modes a diff pane switches between in its header: the working tree
  * against the index, the index against HEAD, a commit against its parent,
@@ -640,7 +628,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
           // A write that stopped partway changed the file: saving again
           // overwrites it, whatever it holds now.
           const again = explorer.isPartialWriteError?.(e)
-            ? { label: t('files.saveAgain'), run: () => void saveRef.current(true) }
+            ? { label: t('git.saveAgain'), run: () => void saveRef.current(true) }
             : undefined;
           const msg = explorer.errorText?.(e) ?? errorText(e);
           useStore.getState().toast(t('git.diff.saveFailed', { error: msg }), again, undefined, 'error');

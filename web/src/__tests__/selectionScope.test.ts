@@ -12,7 +12,7 @@ import {
   selectionAnchorIn,
   selectionEndpointElementsIn,
 } from '../selectionScope';
-import { isMac } from '../keys';
+import { isMac } from '../commands/keys';
 
 let off: () => void;
 

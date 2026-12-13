@@ -10,7 +10,7 @@
 // that provider is turned off, and before the machine's first answer.
 // session.ts reads the numbers.
 import { useEffect, useRef } from 'react';
-import { showPanel } from '../../panelPanes';
+import { showPanel } from '../../workbench/panelPanes';
 import { HoverCard, Tooltip, type HoverCardHandle } from '../../ui';
 import { t } from '../../i18n';
 import { agentKind } from '../../conversation/kinds';

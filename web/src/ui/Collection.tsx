@@ -76,7 +76,7 @@ import { ArrowDown, ArrowUp, Check, ChevronRight, Ellipsis, ListChecks } from 'l
 import { mergeProps } from 'react-aria';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { t } from '../i18n/kit';
-import { isMac } from '../keys';
+import { isMac } from '../commands/keys';
 import { revealTop, useScrollView, visibleRange } from '../lib/windowed';
 import type { ObjectRef } from '../objects';
 import {

@@ -9,7 +9,7 @@ import type { MenuEntry } from '../../contextMenu';
 import { host, hostCaps } from '../../host';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
-import type { PluginView } from '../../term/layout';
+import type { PluginView } from '../../workbench/layout';
 import { copyWithFeedback } from '../../ui/toast';
 import { frameKey, openDevTools, reloadPage, useFrames } from './frames';
 import { confirmAndClearProfileData, effectiveProfileId, isAppView, resolveApp, resolveProfile, webAppRow, WEBAPPS_PAGE } from './webApps';

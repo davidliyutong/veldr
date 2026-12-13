@@ -15,7 +15,7 @@ import '../desktopHosts';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { isItem, useMenu, type MenuEntry } from '../contextMenu';
-import { surfaceMenu } from '../menus';
+import { surfaceMenu } from '../commands/menus';
 import {
   pointAnchor,
   rangeAnchor,

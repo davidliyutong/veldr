@@ -7,8 +7,8 @@
 import { actions } from '../../actions';
 import { confirmDialog } from '../../dialog';
 import { terms } from '../../state/terms';
-import * as L from '../../term/layout';
-import { confirmUnsaved } from '../../unsaved';
+import * as L from '../../workbench/layout';
+import { confirmUnsaved } from '../../workbench/unsaved';
 import { t, type MessageKey } from '../../i18n';
 import { FileOpenerService, serviceRegistry } from '../platform';
 import { attachGitOps, type Stash, type StatusFile } from './api';
@@ -17,50 +17,11 @@ import { runGit } from './state';
 import { requestJump } from './graphJump';
 import { copyWithFeedback, quickInput, type PickAnchor } from '../../ui';
 
-export type DiffMode = 'worktree' | 'staged' | 'commit' | 'compare';
-
-/** A diff pane's fields ({view: {plugin: 'git', kind: 'diff', …}}). */
-export interface DiffView {
-  repo: string;
-  path: string;
-  mode: DiffMode;
-  /** The commit (commit), or the left side (compare). */
-  rev?: string;
-  /** The right side of a compare. */
-  rev2?: string;
-  /** The path on the left of a rename. */
-  orig?: string;
-  /** The left path of the revisions' rename (commit, compare), kept while
-   * the pane shows the working tree or the index, to come back to. */
-  revOrig?: string;
-  /** The parent a commit is shown against (from 1). */
-  parent?: number;
-  /** Shown untracked: nothing on the left. */
-  untracked?: boolean;
-}
+import { baseName, diffOf, join, short, type DiffMode, type DiffView } from './manifest';
+export { baseName, diffOf, join, short, type DiffMode, type DiffView };
 
 /** The keys of diff panes with unsaved edits. */
 export const dirtyDiffs = new Set<string>();
-
-/** Parses a diff pane's view fields ({view: {plugin: 'git', kind: 'diff', …}}). */
-export function diffOf(view: Record<string, unknown>): DiffView {
-  const s = (k: string) => (typeof view[k] === 'string' ? (view[k] as string) : undefined);
-  return {
-    repo: s('repo') ?? '',
-    path: s('path') ?? '',
-    mode: (s('mode') as DiffMode) ?? 'worktree',
-    rev: s('rev'),
-    rev2: s('rev2'),
-    orig: s('orig'),
-    revOrig: s('revOrig'),
-    parent: typeof view.parent === 'number' ? view.parent : undefined,
-    untracked: view.untracked === true || undefined,
-  };
-}
-
-export const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1) || p;
-export const join = (root: string, rel: string) => `${root.replace(/\/+$/, '')}/${rel}`;
-export const short = (h: string) => h.slice(0, 7);
 
 /** Opens a file's diff in a tab of the workspace, as editors open,
  * reusing the pane that shows the same one; a change of the working tree

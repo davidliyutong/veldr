@@ -45,7 +45,7 @@ async function copyRemoteText(text: string) {
   try {
     await navigator.clipboard.writeText(text);
   } catch {
-    useStore.getState().toast(t('files.copyFailed'), undefined, undefined, 'error');
+    useStore.getState().toast(t('git.copyFailed'), undefined, undefined, 'error');
   }
 }
 

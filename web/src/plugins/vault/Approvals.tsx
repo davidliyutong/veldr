@@ -13,7 +13,7 @@ import { Cpu, KeyRound, Terminal } from 'lucide-react';
 import { actions } from '../../actions';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { t } from '../../i18n';
 import { RequestCard as Request, RequestStack, Tooltip } from '../../ui';
 import {

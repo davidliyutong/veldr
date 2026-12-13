@@ -3,9 +3,9 @@
 // picked marked, and how the pick is taken. It shows from the swipe's first
 // event, before any step, so that the swipe is seen to be taken.
 import { t } from '../i18n';
-import { isMac } from '../keys';
+import { isMac } from '../commands/keys';
 import { usePanels } from '../plugins/registry';
-import { useSwipe } from '../swipe';
+import { useSwipe } from '../commands/swipe';
 
 export function PanelSwitcher() {
   const { target, ids, index, open } = useSwipe();

@@ -2,7 +2,7 @@
 // (BrowserPane.tsx), and the ids the plugin shares with its lazy shell
 // (plugins/index.ts) and the app. A type import alone: light enough for
 // that shell.
-import type { PluginView } from '../../term/layout';
+import type { PluginView } from '../../workbench/layout';
 
 /** The plugin's id, and the kind of its pane. */
 export const BROWSER_PLUGIN = 'browser';

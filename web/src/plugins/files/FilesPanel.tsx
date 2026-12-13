@@ -18,14 +18,14 @@ import { ChevronsDownUp, Download, Eye, EyeOff, FileText, FolderPlus, FolderSync
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import { PanelInstance, recentDirectory, useWorkbenchTarget } from '../../state/panelScope';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { openMenu } from '../../contextMenu';
 import { InlineRename } from '../../ui/InlineRename';
 import { pathRef } from '../../objects';
 import { hideDropHint, offerFits, resolveVerdict, showDropHint } from '../../ui/DropTarget';
 import { clipboardObjects, dragOffer, droppedObjects, endObjectDrag, pathRefs, startObjectDrag } from '../../ui/objectTransfer';
 import { t } from '../../i18n';
-import { isMac } from '../../keys';
+import { isMac } from '../../commands/keys';
 import { isDeleteKey, isRenameKey, isToggleKey } from '../../rowKeys';
 import { useSize } from '../../lib/sizes';
 import { revealTop, useScrollView, visibleRange } from '../../lib/windowed';
@@ -112,7 +112,7 @@ import {
   trash,
 } from './ops';
 import { hasClipboardFiles } from './upload';
-import { canDownload, startDownload } from '../../download';
+import { canDownload, startDownload } from '../../transfers/download';
 import { downloadUrl } from '../../lib/files';
 import { selectionCounts, selectionText, showProperties } from './properties';
 import { EDITOR_VIEW, FILES_PLUGIN } from './view';

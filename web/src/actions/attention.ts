@@ -1,8 +1,8 @@
 // Attention queue queries, status aggregation, and dismissal helpers.
 
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { describeView, viewFingerprint, viewSeen, viewStatus, viewUnopened } from '../plugins/registry';
-import { dismissAllAttention, dismissAttentionItem, isAttentionDismissed, restoreAttention } from '../dismissedAttention';
+import { dismissAllAttention, dismissAttentionItem, isAttentionDismissed, restoreAttention } from '../attention/dismissedAttention';
 import { t } from '../i18n';
 import { undoToast } from '../ui/toast';
 import { isLive, type TerminalRecord } from '../term/protocol';

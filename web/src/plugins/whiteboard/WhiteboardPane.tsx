@@ -19,8 +19,8 @@ import { t } from '../../i18n';
 import { whiteboardCopyUri, workingCopies, type WorkingCopy } from '../../editor/workingCopy';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
-import * as L from '../../term/layout';
-import { askUnsaved } from '../../unsaved';
+import * as L from '../../workbench/layout';
+import { askUnsaved } from '../../workbench/unsaved';
 import type { PaneViewProps } from '../api';
 import { saveHandlers } from '../saveKey';
 import {

@@ -15,7 +15,7 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import { configureWheelSteps, Segmented, Select, stepOption, Tabs, type SegmentOption } from '../ui';
 import { resetOverlays } from '../ui/overlay';
-import { STREAM_GAP_MS } from '../swipeSteps';
+import { STREAM_GAP_MS } from '../commands/swipeSteps';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

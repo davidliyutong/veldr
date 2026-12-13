@@ -12,12 +12,12 @@ import { FakeHub } from './fakeTerms';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import { actions } from '../actions';
-import { runCommand } from '../keymap';
-import '../commands';
-import { resetClosed } from '../closedPanes';
-import { resetHistory } from '../paneHistory';
+import { runCommand } from '../commands/keymap';
+import '../commands/commands';
+import { resetClosed } from '../workbench/closedPanes';
+import { resetHistory } from '../workbench/paneHistory';
 import { t } from '../i18n';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { resetUndoHistory, undoEntries, undoEntry, undoLatest } from '../ui/undoHistory';
 
 describe('the undo history with a terminal core', () => {

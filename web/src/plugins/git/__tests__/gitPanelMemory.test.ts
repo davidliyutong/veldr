@@ -21,10 +21,10 @@ vi.mock('../../../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}
 vi.mock('../../monaco', () => ({ createEditor: vi.fn(), createDiffEditor: vi.fn(), loadMonaco: vi.fn() }));
 
 import { actions } from '../../../actions';
-import { noteFocus, resetHistory } from '../../../paneHistory';
+import { noteFocus, resetHistory } from '../../../workbench/paneHistory';
 import { useStore } from '../../../state/store';
 import { useTerms } from '../../../state/terms';
-import type { Layout } from '../../../term/layout';
+import type { Layout } from '../../../workbench/layout';
 import type { MachineState } from '../../../lib/machine';
 import { t } from '../../../i18n';
 import { useSettings } from '../../../settings';

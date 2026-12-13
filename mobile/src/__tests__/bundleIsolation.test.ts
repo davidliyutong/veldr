@@ -64,7 +64,7 @@ describe('Mobile PWA transitive bundle isolation', () => {
       /^web\/src\/host\//,
       /^web\/src\/lib\/transport\.ts$/,
       /^web\/src\/lib\/portSocket\.ts$/,
-      /^web\/src\/detachedWindow\.ts$/,
+      /^web\/src\/(?:workbench\/)?detachedWindow\.ts$/,
       /^web\/src\/plugins\/registry\.ts$/,
       /^web\/src\/state\/terms\.ts$/,
     ];

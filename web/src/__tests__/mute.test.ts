@@ -1,7 +1,7 @@
 // Muted tabs and workspaces (term/layout.ts): kept in the layout document,
 // and a pane is muted by its tab or its workspace.
 import { describe, expect, it } from 'vitest';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 
 const layout = L.parseLayout({
   version: 2,

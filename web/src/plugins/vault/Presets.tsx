@@ -9,7 +9,7 @@ import { AlertTriangle, Folder, Layers, Link2, Pencil, Plus, TextCursorInput, Tr
 import { useStore } from '../../state/store';
 import { actions } from '../../actions';
 import { useTerms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { resolvePresetSummary, workspaceKey } from './presetsModel';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';

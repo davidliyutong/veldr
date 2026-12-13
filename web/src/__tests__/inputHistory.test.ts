@@ -3,7 +3,7 @@
 // to the field, the draft it brings back, the entries it offers (the
 // conversation's prompts, then what the page sent that they lack), and its
 // bounds; and the check of a terminal's screen for a selection list or
-// dialog (components/terminalPreview/screenMenu.ts).
+// dialog (terminalPreview/screenMenu.ts).
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   AT_DRAFT,
@@ -18,7 +18,7 @@ import {
   type FieldState,
   type HistoryWalk,
 } from '../conversation/inputHistory';
-import { screenShowsMenu } from '../components/terminalPreview/screenMenu';
+import { screenShowsMenu } from '../terminalPreview/screenMenu';
 
 afterEach(() => clearInputHistory());
 

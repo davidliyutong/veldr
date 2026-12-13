@@ -12,7 +12,7 @@ import type * as MonacoNs from 'monaco-editor';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeMenu, isItem, tidy, useMenu, type MenuEntry } from '../contextMenu';
 import { setLocale, t, translate } from '../i18n';
-import { isMac, keyLabel } from '../keys';
+import { isMac, keyLabel } from '../commands/keys';
 import { addEditorMenuItems, attachEditorMenu, EditorCommand, editorMenu } from '../plugins/monacoMenu';
 import { registerSelectionAction, type SelectionContext } from '../selectionActions';
 

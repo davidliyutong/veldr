@@ -16,11 +16,11 @@ import { createRoot, type Root } from 'react-dom/client';
 import { actions } from '../actions';
 import { Workspace } from '../components/Workspace';
 import { t } from '../i18n';
-import { withKey } from '../keymap';
+import { withKey } from '../commands/keymap';
 import type { MachineState } from '../lib/machine';
 import { useStore } from '../state/store';
 import { FakeHub, settle } from './fakeTerms';
-import '../commands';
+import '../commands/commands';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

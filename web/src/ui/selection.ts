@@ -5,7 +5,7 @@
 // state stays the caller's (the file explorer keeps it in its store);
 // these functions return the next one.
 
-import { isMac } from '../keys';
+import { isMac } from '../commands/keys';
 
 export interface Selection {
   /** The selected ids, in the order they were selected. */

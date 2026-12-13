@@ -28,18 +28,18 @@ import {
   tabsMenu,
   workspaceMenu,
   workspacesMenu,
-} from '../menus';
-import { useKeys } from '../keybindings';
-import { commandDisabledReason, commandEnabled } from '../keymap';
+} from '../commands/menus';
+import { useKeys } from '../commands/keybindings';
+import { commandDisabledReason, commandEnabled } from '../commands/keymap';
 import { t } from '../i18n';
-import '../commands';
+import '../commands/commands';
 import { vscodePlugin } from '../plugins/vscode';
 import { vscodeOn } from './fakeSettings';
 import { withPlugins } from './fixtures';
 import { clearMulti } from '../state/multiSelect';
 import { selectTabRange } from '../state/tabSelection';
 import { wsKey } from '../state/multiSelect';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 
 withPlugins([vscodePlugin]);
 

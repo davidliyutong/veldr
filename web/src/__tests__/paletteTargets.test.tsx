@@ -17,15 +17,15 @@ import { useStore } from '../state/store';
 import { FakeHub, settle } from './fakeTerms';
 import type { MachineState } from '../lib/machine';
 import { Palette } from '../components/Palette';
-import { paletteTargets, targetedItems } from '../paletteItems';
+import { paletteTargets, targetedItems } from '../commands/paletteItems';
 import { clearMulti, useMulti, wsKey } from '../state/multiSelect';
 import { selectTabRange } from '../state/tabSelection';
 import { useDialog } from '../dialog';
 import { t } from '../i18n';
-import { commandLabel } from '../keymap';
+import { commandLabel } from '../commands/keymap';
 import { isItem } from '../contextMenu';
-import { tabsMenu, workspacesMenu } from '../menus';
-import '../commands';
+import { tabsMenu, workspacesMenu } from '../commands/menus';
+import '../commands/commands';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

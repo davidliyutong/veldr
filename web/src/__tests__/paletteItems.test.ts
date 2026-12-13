@@ -12,11 +12,11 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: () => {} } })
 import { useStore } from '../state/store';
 import { FakeHub, settle } from './fakeTerms';
 import type { MachineState } from '../lib/machine';
-import { notePaletteRun, paletteItems } from '../paletteItems';
-import { commandEnabled, commandLabel, keyHint } from '../keymap';
-import { useKeys } from '../keybindings';
+import { notePaletteRun, paletteItems } from '../commands/paletteItems';
+import { commandEnabled, commandLabel, keyHint } from '../commands/keymap';
+import { useKeys } from '../commands/keybindings';
 import { locales } from '../i18n';
-import '../commands';
+import '../commands/commands';
 
 beforeEach(async () => {
   localStorage.clear();

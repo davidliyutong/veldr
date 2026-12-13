@@ -70,7 +70,7 @@ import { notifyMonacoEditorCreated, type MonacoEditorMount, type MonacoSurface }
 import { editorMenu } from '../../monacoMenu';
 import { isItem, type MenuEntry } from '../../../contextMenu';
 import { t } from '../../../i18n';
-import { keyLabel } from '../../../keys';
+import { keyLabel } from '../../../commands/keys';
 import { setToastSink } from '../../../ui/toast';
 import { tooltipText } from '../../../__tests__/tooltipText';
 import { AiHostBridge } from '../HostBridge';

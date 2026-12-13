@@ -24,7 +24,7 @@ import { setLocale, t } from '../i18n';
 import { registerPane } from '../state/panes';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

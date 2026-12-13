@@ -16,7 +16,7 @@ import { actions } from '../../actions';
 import { whenLoaded } from '../../actions/context';
 import { terms, useTerms } from '../../state/terms';
 import { useStore } from '../../state/store';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { FileOpenerService, serviceRegistry } from '../platform';
 import { ensurePluginLoaded } from '../registry';
 import { onOpening, openingDone, useCollab, type CollabOpening } from './api';

@@ -5,7 +5,7 @@ import { applyConfigCapabilities, canOperate } from './access';
 import { currentAppearance } from './appearance';
 import { storage } from './brand';
 import { loadLocale } from './i18n';
-import { loadKeybindings } from './keybindings';
+import { loadKeybindings } from './commands/keybindings';
 import { getPrefs } from './prefs';
 import { loadSettings } from './settings';
 import { useStore } from './state/store';

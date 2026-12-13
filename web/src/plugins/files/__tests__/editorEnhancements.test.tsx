@@ -35,7 +35,7 @@ import { cursorInfo, cursorLabel, statusColumn, type ModelLike, type SelectionLi
 import { isItem, useMenu } from '../../../contextMenu';
 import { registerSelectionAction } from '../../../selectionActions';
 import { containSelections } from '../../../selectionScope';
-import { isMac } from '../../../keys';
+import { isMac } from '../../../commands/keys';
 import { useSettings } from '../../../settings';
 import { useStore } from '../../../state/store';
 import { t } from '../../../i18n';

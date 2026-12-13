@@ -5,7 +5,7 @@
 
 import { TermConnection, type Socket } from '../term/connection';
 import { TermModel, setTermModel, useTerms } from '../state/terms';
-import type { Layout } from '../term/layout';
+import type { Layout } from '../workbench/layout';
 
 export interface FakeMachine {
   terminals: Array<Record<string, unknown> & { address: string }>;

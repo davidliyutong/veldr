@@ -19,7 +19,7 @@ import { hasMessage, t } from '../../i18n';
 import { readFileHead } from '../../lib/files';
 import type { MachineState } from '../../lib/machine';
 import { useLocalOverride } from '../../localOverrides';
-import { notificationPermission, onPermissionChange, requestNotifyPermission } from '../../notify';
+import { notificationPermission, onPermissionChange, requestNotifyPermission } from '../../attention/notify';
 import { PluginSettingsBoundary, usePluginList } from '../../plugins/registry';
 import {
   builtinSettingOwners,

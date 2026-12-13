@@ -27,7 +27,7 @@ import { withPlugins } from './fixtures';
 import { hoverText } from './hoverText';
 import { Sidebar } from '../components/Sidebar';
 import { Workspace } from '../components/Workspace';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

@@ -38,7 +38,7 @@ import { PaneHeader } from '../../../components/PaneHeader';
 import { Workspace } from '../../../components/Workspace';
 import { setLocale, t } from '../../../i18n';
 import type { MachineState } from '../../../lib/machine';
-import * as L from '../../../term/layout';
+import * as L from '../../../workbench/layout';
 import { FakeHub, settle } from '../../../__tests__/fakeTerms';
 import { FakeChatHub } from '../../../__tests__/chatFake';
 import { withPlugins } from '../../../__tests__/fixtures';

@@ -23,7 +23,7 @@ import { registerCorePage } from '../components/settings/pages';
 import { Workspace } from '../components/Workspace';
 import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
 import { resetAccessForTests, useAccess } from '../access';
-import { useKeys } from '../keybindings';
+import { useKeys } from '../commands/keybindings';
 import { allPlugins, definePlugins } from '../plugins/registry';
 import { Globe } from 'lucide-react';
 import { colors } from '../prefs';
@@ -35,10 +35,10 @@ import type { MachineState } from '../lib/machine';
 import { matchScore } from '../components/Palette';
 import { useDialog } from '../dialog';
 import { closeMenu, useMenu } from '../contextMenu';
-import { commandEnabled, runCommand } from '../keymap';
+import { commandEnabled, runCommand } from '../commands/keymap';
 import { storage } from '../brand';
 import { FakeHub, settle } from './fakeTerms';
-import '../commands';
+import '../commands/commands';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

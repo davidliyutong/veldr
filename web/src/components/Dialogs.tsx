@@ -3,7 +3,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { File, Folder } from 'lucide-react';
 import { closeDialog, useDialog, type DialogRequest, type NewWorkspace, type UnsavedAnswer } from '../dialog';
 import type { FolderProblem } from '../lib/paths';
-import { startDownload } from '../download';
+import { startDownload } from '../transfers/download';
 import { FileIcon } from '../fileIcons';
 import { formatSize } from '../lib/files';
 import { join, parentOf, tildePath } from '../lib/paths';

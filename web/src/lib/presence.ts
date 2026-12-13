@@ -3,7 +3,7 @@
 // `notifications.mobileWhenDesktop` preference onto the `/ws` event channel.
 import { host } from '../host';
 import { getPrefs, usePrefs } from '../prefs';
-import { unlockAudio } from '../sound';
+import { unlockAudio } from '../attention/sound';
 import { conn, mobilePushPolicyOf } from './conn';
 
 export interface InitPresenceOptions {

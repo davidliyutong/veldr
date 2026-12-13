@@ -152,7 +152,7 @@ describe('TerminalView P1 render isolation & imperative scrollbar', () => {
     expect(pane.setAppearance).toHaveBeenCalledTimes(2);
   });
 
-  it('updates scrollbar, tooltip title, and renderer attribute imperatively with zero React re-renders', () => {
+  it('updates scrollbar and renderer attribute imperatively with zero React re-renders, and renders link titles via kit Tooltip', async () => {
     const pane = panes[0];
     const rendersBefore = renderCount;
     const termHost = host.querySelector('.term-host') as HTMLDivElement;
@@ -173,11 +173,19 @@ describe('TerminalView P1 render isolation & imperative scrollbar', () => {
     pane.o.onScroll({ total: 25, offset: 0, len: 25 });
     expect(track.style.display).toBe('none');
 
-    // Title & renderer attribute updates also cause zero React re-renders.
-    pane.o.setTitle('https://example.com');
+    // Renderer attribute updates also cause zero React re-renders.
     pane.o.onRenderer('webgl');
-    expect(termHost.title).toBe('https://example.com');
     expect(termHost.dataset.renderer).toBe('webgl');
     expect(renderCount).toBe(rendersBefore);
+
+    // Link hover title uses the kit ControlledTooltip (never native host.title).
+    await act(async () => {
+      pane.o.setTitle('https://example.com');
+    });
+    expect(termHost.hasAttribute('title')).toBe(false);
+    expect(document.querySelector('[role="tooltip"]')?.textContent).toBe('https://example.com');
+    await act(async () => {
+      pane.o.setTitle('');
+    });
   });
 });

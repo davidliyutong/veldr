@@ -1,41 +1,29 @@
 // The browser plugin (docs/features/32-browser-and-ports.md,
 // docs/features/45-web-apps.md): embedded native WebContentsView browser panes,
 // Port Forwards right panel, and desktop Web Apps & Identity Pools.
-import { Globe, Network } from 'lucide-react';
-import { actions, current } from '../../actions';
+import { actions } from '../../actions';
 import { host, hostCaps } from '../../host';
 import { onReconnect } from '../../lib/reconnect';
 import { onUiEvent } from '../../lib/uiChannel';
-import { useStore } from '../../state/store';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import type { PluginDef } from '../api';
-import { browserMessage, openBrowserTab, openBrowserWebLink } from './api';
+import { manifestBase, manifestSettings } from '../lazy';
+import { openBrowserTab } from './api';
+import { appIconComponent } from './appIcons';
 import { BrowserLayer, destroyLiveFrames } from './BrowserLayer';
-import { BrowserPane, pageTitle } from './BrowserPane';
+import { BrowserPane } from './BrowserPane';
 import { ForwardsPanel } from './ForwardsPanel';
 import { focusBrowserAddress, frameKey, nativeViewId, reloadPage } from './frames';
-import { appIconComponent } from './appIcons';
+import { browserManifest, focusedBrowser } from './manifest';
 import { browserPaneMenu } from './paneMenu';
 import { BrowserSettingsPage } from './SettingsPage';
-import { loadWebApps, onWebAppsChange, openWebApp, resolveApp, useBrowserTabIndicator, useWebApps } from './webApps';
+import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand, isBrowserView } from './view';
+import { loadWebApps, openWebApp, useWebApps } from './webApps';
 import { WebAppsSidebar } from './WebAppsSidebar';
-import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand, FORWARDS_PANEL, isBrowserView, WEBAPPS_SIDEBAR } from './view';
-
-/** The focused pane of the tab shown, when it is a browser pane. */
-function focusedBrowser(): { m: string; id: string } | undefined {
-  const c = current();
-  const leaf = c?.tab && c.focused ? L.leafOf(c.tab.root, c.focused) : null;
-  return c && leaf && L.isPluginLeaf(leaf) && isBrowserView(leaf.view) ? { m: c.m, id: leaf.view.id } : undefined;
-}
 
 export const browserPlugin: PluginDef = {
-  id: BROWSER_PLUGIN,
-  title: 'browser.title',
-  description: 'browser.description',
-  icon: Globe,
-  activationEvents: ['onStartupFinished'],
-  liveViews: true,
-  overlays: [{ id: 'browser.layer', component: BrowserLayer }],
+  ...manifestBase(browserManifest),
+  overlays: [{ ...browserManifest.overlays[0], component: BrowserLayer }],
   activate(ctx) {
     if (hostCaps().webApps) {
       if (!useWebApps.getState().loaded) void loadWebApps();
@@ -56,54 +44,33 @@ export const browserPlugin: PluginDef = {
     }
     if (tasks.length) await Promise.allSettled(tasks);
   },
-  settings: {
-    section: 'browser',
-    layout: BrowserSettingsPage,
-    hasPage: () => hostCaps().webApps,
-    aliases: ['webapps', 'webApps'],
-    items: [{ label: 'browser.webApps.settingsTitle', row: 'webApps', keywords: ['webapps', 'pwa'], visible: () => hostCaps().webApps }],
-  },
-  panels: [
-    {
-      id: FORWARDS_PANEL,
-      title: 'browser.forwardsPanel.title',
-      icon: Network,
-      command: BrowserCommand.Forwards,
-      component: ForwardsPanel,
-    },
-  ],
-  sidebar: [{ id: WEBAPPS_SIDEBAR, component: WebAppsSidebar }],
+  settings: manifestSettings(browserManifest.settings, { layout: BrowserSettingsPage }),
+  panels: [{ ...browserManifest.panels[0], component: ForwardsPanel }],
+  sidebar: [{ id: browserManifest.sidebar[0].id, component: WebAppsSidebar }],
   paneViews: {
     [BROWSER_VIEW]: {
-      icon: Globe,
-      iconFor: (_m, v) => (typeof v.app === 'string' && v.app ? appIconComponent(resolveApp(v.app)) : undefined),
-      title: (_m, v) => pageTitle(v),
-      subscribe: onWebAppsChange,
-      useTabIndicator: useBrowserTabIndicator,
+      ...browserManifest.paneViews[BROWSER_VIEW],
       menu: browserPaneMenu,
       component: BrowserPane,
     },
   },
   commands: {
     [BrowserCommand.Open]: {
-      enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext(),
+      ...browserManifest.commands[BrowserCommand.Open],
       run() {
         const c = actions.focusedContext();
         if (c) void openBrowserTab(c.m);
       },
     },
     [BrowserCommand.Reload]: {
-      detached: true,
-      enabled: () => !!focusedBrowser(),
+      ...browserManifest.commands[BrowserCommand.Reload],
       run() {
         const f = focusedBrowser();
         if (f) reloadPage(frameKey(f.m, f.id));
       },
     },
     [BrowserCommand.FocusAddress]: {
-      detached: true,
-      captureInEditor: true,
-      enabled: () => !!focusedBrowser(),
+      ...browserManifest.commands[BrowserCommand.FocusAddress],
       run() {
         const f = focusedBrowser();
         if (f) focusBrowserAddress(frameKey(f.m, f.id));
@@ -111,7 +78,7 @@ export const browserPlugin: PluginDef = {
     },
   },
   newTabItems: () => [
-    { id: BROWSER_PLUGIN, title: 'browser.title', icon: Globe, run: (m) => void openBrowserTab(m) },
+    { ...browserManifest.newTabItems[0], run: (m) => void openBrowserTab(m) },
     // The desktop app's Web Apps, each with its icon and its name: those
     // the user keeps in the menu (the sidebar's Web Apps lists them all).
     ...(hostCaps().webApps
@@ -127,8 +94,6 @@ export const browserPlugin: PluginDef = {
           }))
       : []),
   ],
-  openWebLink: openBrowserWebLink,
-  onMessage: browserMessage,
   // An agent's page: the user grants a forward it needs (ask).
   openPage: (m, url, o) => openBrowserTab(m, url, { ask: true, ...o }),
 };

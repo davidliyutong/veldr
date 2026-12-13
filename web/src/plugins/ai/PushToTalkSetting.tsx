@@ -4,8 +4,8 @@
 // recorded here (any key, a modifier held or tapped twice), or none.
 import { useState } from 'react';
 import { t } from '../../i18n';
-import { keysOf, resetRules, rulesFor, saveUserRules, useKeys } from '../../keybindings';
-import { bindingLabel } from '../../keymap';
+import { keysOf, resetRules, rulesFor, saveUserRules, useKeys } from '../../commands/keybindings';
+import { bindingLabel } from '../../commands/keymap';
 import { useStore } from '../../state/store';
 import { Recorder } from '../../components/KeyboardShortcuts';
 import { SettingItem } from '../../components/settings/SettingItem';

@@ -7,13 +7,13 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { actions } from '../actions';
-import { resetClosed } from '../closedPanes';
-import { commands } from '../commands';
+import { resetClosed } from '../workbench/closedPanes';
+import { commands } from '../commands/commands';
 import { isItem } from '../contextMenu';
-import { useDetachedTabs } from '../detachedWindow';
+import { useDetachedTabs } from '../workbench/detachedWindow';
 import { en } from '../i18n/en';
 import { zhCN } from '../i18n/zh-CN';
-import { tabsMenu } from '../menus';
+import { tabsMenu } from '../commands/menus';
 import { clearMulti, useMulti } from '../state/multiSelect';
 import { useStore } from '../state/store';
 import {

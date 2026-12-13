@@ -5,7 +5,7 @@
 // the chat's workspace, which are what the server's list_agent and
 // list_terminal answer with no workspace named. No React.
 import { hasMessage, t } from '../../i18n';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import type { Status } from '../../ui/status';
 import type { CollabMcpLink, CollabSession, CollabWorkspace } from './api';
 

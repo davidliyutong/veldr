@@ -6,27 +6,27 @@
 // is neither fetched nor started. Persisted layouts keep CodeLeaf ({code: …}),
 // adapted via legacyLeafKind: 'code'. Controlled by plugins.vscode.enabled
 // (off by default).
-import { actions, current, placeOpen } from '../../actions';
+import { actions, placeOpen } from '../../actions';
 import { registerDebugHandle } from '../../debugHandle';
 import { host, hostCaps } from '../../host';
-import { t } from '../../i18n';
 import { registerNativeFocusProvider } from '../../nativeFocus';
-import { canGo } from '../../paneHistory';
+import { canGo } from '../../workbench/paneHistory';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { FileDiff, GitGraph, Power, RotateCw } from 'lucide-react';
 import { refsOf } from '../../objects';
-import type { DisabledReason } from '../../ui/disabled';
 import type { CommandDef, CommandTargets, PluginDef } from '../api';
+import { manifestBase, manifestSettings } from '../lazy';
 import { CodeEditorService, toDisposable } from '../platform';
 import { codeEditorApi, openCode, openDiff, openGitGraph, reloadCode, stopCode } from './actions';
 import { resetBridgeState } from './bridge';
 import { cancelPendingPastes, followFocusedTerminals, vscodeHubEvents } from './bridgeHandlers';
 import { CodeLayer, CodeSlot, destroyLiveFrames, VscodeHeaderActions } from './CodeLayer';
 import { focusFrame, focusedFrame, frameKey, useFrames } from './frames';
+import { codeOff, codePaneOf, focusedCodePane, vscodeMachineOf, vscodeManifest } from './manifest';
 import { codePaneMenu, vscodeMenus } from './menus';
-import { CODE_VIEW, CodeIcon, codePaneFolder, codePaneTitle, VSCODE_PLUGIN } from './view';
+import { CODE_VIEW, CodeIcon } from './view';
 
 const can = () => !useStore.getState().viewOnly && !!actions.focusedContext();
 
@@ -42,10 +42,13 @@ function terminalOf(targets?: CommandTargets): { m: string; cwd?: string; from?:
 
 /** A command of VS Code's on a terminal (CommandDef.targets): view only it
  * cannot run; without a target it acts on the focused pane, as its key does. */
-const onTerminal = (icon: CommandDef['icon'], run: (at: NonNullable<ReturnType<typeof terminalOf>>) => void): CommandDef => ({
-  targets: ['terminal'],
+const onTerminal = (
+  id: 'code.open' | 'code.diff' | 'code.gitGraph',
+  icon: CommandDef['icon'],
+  run: (at: NonNullable<ReturnType<typeof terminalOf>>) => void,
+): CommandDef => ({
+  ...vscodeManifest.commands[id],
   icon,
-  enabled: (targets) => !useStore.getState().viewOnly && (targets ? true : !!actions.focusedContext()),
   disabledReason: () => (useStore.getState().viewOnly ? 'viewOnly' : undefined),
   // No keyTargets: as the pane commands' (commands.ts), a terminal's menu is
   // opened from its pane, which a press there focuses, so its key acts on it.
@@ -55,63 +58,12 @@ const onTerminal = (icon: CommandDef['icon'], run: (at: NonNullable<ReturnType<t
   },
 });
 
-/** Whether the focused pane of the tab shown is a VS Code pane. */
-function codePaneFocused(): boolean {
-  return !!focusedCodePane();
-}
-
-/** The focused pane of the tab shown, when it is a VS Code pane: its
- * machine and its window's id. */
-function focusedCodePane(): { m: string; id: string } | undefined {
-  const c = current();
-  const leaf = c?.tab && c.focused ? L.leafOf(c.tab.root, c.focused) : null;
-  return leaf && L.isCodeLeaf(leaf) ? { m: c!.m, id: leaf.code.id } : undefined;
-}
-
-/** The VS Code pane a command acts on: its target's (the pane's menu, its
- * header's button), else the focused pane when it is one. */
-function codePaneOf(targets?: CommandTargets): { m: string; id: string } | undefined {
-  if (!targets) return focusedCodePane();
-  const ref = refsOf(targets, 'pane')[0];
-  const layout = ref ? terms.layout(ref.m) : undefined;
-  const leaf = ref && layout ? L.findLeaf(layout, ref.pane) : null;
-  return leaf && L.isCodeLeaf(leaf) ? { m: ref!.m, id: leaf.code.id } : undefined;
-}
-
-/** The machine whose VS Code a command stops: its target's (a machine's
- * menu, a VS Code pane's), else the focused pane's, else the one shown. */
-function machineOf(targets?: CommandTargets): string | undefined {
-  if (targets) return refsOf(targets, 'machine')[0]?.m;
-  return actions.focusedContext()?.m ?? useStore.getState().machineId ?? undefined;
-}
-
-/** Why a machine's VS Code panes have no window to reload: its
- * code-server stopped from this page, the machine disabled. */
-function codeOff(m: string): DisabledReason | undefined {
-  const s = useStore.getState();
-  if (useFrames.getState().stopped[m]) return { text: t('code.stopped', { machine: s.machines[m]?.label ?? m }) };
-  return s.machines[m]?.status === 'disabled' ? 'offline' : undefined;
-}
-
-/** Whether a machine is connected: its code-server can be asked to stop. */
-const connected = (m: string | undefined) => !!m && useStore.getState().machines[m]?.status === 'ready';
-
 export const vscodePlugin: PluginDef = {
-  id: VSCODE_PLUGIN,
-  title: 'plugins.vscode.title',
-  description: 'plugins.vscode.description',
-  icon: CodeIcon,
-  activationEvents: ['onStartupFinished', 'onService:vscode.editor'],
-  legacyLeafKind: 'code',
-  liveViews: true,
-  overlays: [{ id: 'vscode.layer', component: CodeLayer }],
+  ...manifestBase(vscodeManifest),
+  overlays: [{ ...vscodeManifest.overlays[0], component: CodeLayer }],
   paneViews: {
     [CODE_VIEW]: {
-      icon: CodeIcon,
-      title: codePaneTitle,
-      aboutTitle: () => t('code.title'),
-      path: (_m, view) => codePaneFolder(view),
-      directory: (_m, view) => codePaneFolder(view),
+      ...vscodeManifest.paneViews[CODE_VIEW],
       menu: codePaneMenu,
       focus: (m, _pane, view) => focusFrame(frameKey(m, view.id)),
       component: CodeSlot,
@@ -119,7 +71,7 @@ export const vscodePlugin: PluginDef = {
   },
   // Three buttons with keys and menu items of their own: the first of a
   // terminal's plugin buttons to fold (plugins/api.ts).
-  headerActions: [{ id: 'vscode.terminal', component: VscodeHeaderActions, priority: 5 }],
+  headerActions: [{ ...vscodeManifest.headerActions[0], component: VscodeHeaderActions }],
   menus: vscodeMenus,
   hubEvents: vscodeHubEvents,
   async beforeDock(m, leaves) {
@@ -133,34 +85,29 @@ export const vscodePlugin: PluginDef = {
     }
     if (tasks.length) await Promise.allSettled(tasks);
   },
-  settings: {
-    section: 'codeServer',
-    aliases: ['vscode'],
-    keywords: ['vscode'],
-  },
+  settings: manifestSettings(vscodeManifest.settings),
   // VS Code for the workspace's folder, as a tab of its own.
-  newTabItems: () => [{ id: 'code', title: 'plugins.vscode.title', icon: CodeIcon, run: (m) => void openCode(m) }],
+  newTabItems: () => [{ ...vscodeManifest.newTabItems[0], run: (m) => void openCode(m) }],
   commands: {
     'code.open': {
-      ...onTerminal(CodeIcon, (at) => void openCode(at.m, at.cwd)),
+      ...onTerminal('code.open', CodeIcon, (at) => void openCode(at.m, at.cwd)),
       run(targets) {
         if (!targets) {
           if (!can()) return;
           // On a VS Code pane it hides VS Code again, as its own cmd+j hides
           // its panel: what was shown before it (Go Back) is shown again.
-          if (codePaneFocused() && canGo(-1, placeOpen)) return actions.goPane(-1);
+          if (focusedCodePane() && canGo(-1, placeOpen)) return actions.goPane(-1);
         }
         const at = terminalOf(targets);
         if (at) void openCode(at.m, at.cwd);
       },
     },
-    'code.diff': onTerminal(FileDiff, (at) => void openDiff(at.m, at.cwd, at.from)),
-    'code.gitGraph': onTerminal(GitGraph, (at) => void openGitGraph(at.m, at.cwd, at.from)),
+    'code.diff': onTerminal('code.diff', FileDiff, (at) => void openDiff(at.m, at.cwd, at.from)),
+    'code.gitGraph': onTerminal('code.gitGraph', GitGraph, (at) => void openGitGraph(at.m, at.cwd, at.from)),
     // A VS Code pane's window loaded again, while VS Code runs for it.
     'code.reload': {
-      targets: ['pane'],
+      ...vscodeManifest.commands['code.reload'],
       icon: RotateCw,
-      enabled: (targets) => !useStore.getState().viewOnly && !!codePaneOf(targets) && !codeOff(codePaneOf(targets)!.m),
       disabledReason(targets) {
         if (useStore.getState().viewOnly) return 'viewOnly';
         const at = codePaneOf(targets);
@@ -174,12 +121,11 @@ export const vscodePlugin: PluginDef = {
     // A machine's code-server stopped, after asking: it serves every
     // window's and every client's VS Code panes there.
     'code.stop': {
-      targets: ['machine'],
+      ...vscodeManifest.commands['code.stop'],
       icon: Power,
-      enabled: (targets) => !useStore.getState().viewOnly && connected(machineOf(targets)),
-      disabledReason: (targets) => (useStore.getState().viewOnly ? 'viewOnly' : machineOf(targets) ? 'offline' : undefined),
+      disabledReason: (targets) => (useStore.getState().viewOnly ? 'viewOnly' : vscodeMachineOf(targets) ? 'offline' : undefined),
       run(targets) {
-        const m = machineOf(targets);
+        const m = vscodeMachineOf(targets);
         if (m) void stopCode(m);
       },
     },

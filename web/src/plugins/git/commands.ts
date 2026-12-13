@@ -17,10 +17,11 @@ import { refsOf, type GitChangeRef, type RepoRef } from '../../objects';
 import { useStore } from '../../state/store';
 import { followedDir, recentDirectory } from '../../state/panelScope';
 import { terms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import type { CommandDef, CommandTargets, IconComponent, RunOptions } from '../api';
 import { errorText, gitApi } from './api';
-import { createBranch, createTag, diffOf, dirtyDiffs, renameBranch, stashPush } from './ops';
+import { diffOf, focusedGitChange, gitManifest } from './manifest';
+import { createBranch, createTag, dirtyDiffs, renameBranch, stashPush } from './ops';
 import { notifyChangeAction, shownRepo } from './shownRepo';
 import { repoKey, runGit, useGit } from './state';
 
@@ -64,24 +65,6 @@ async function targetOf(targets?: CommandTargets): Promise<Target | undefined> {
 }
 
 const viewOnly = () => useStore.getState().viewOnly;
-
-/** The change shown in the focused Git diff pane (working tree or index),
- * when one has focus: what git.stage / git.unstage act on without targets. */
-function focusedChange(): { ref: GitChangeRef; pane: string; orig?: string } | undefined {
-  const m = useStore.getState().machineId;
-  if (!m) return undefined;
-  const layout = terms.layout(m);
-  const focused = layout && L.focusedPane(layout);
-  const leaf = focused ? L.findLeaf(layout, focused) : undefined;
-  if (!leaf || !L.isPluginLeaf(leaf) || leaf.view.plugin !== 'git' || leaf.view.kind !== 'diff') return undefined;
-  const d = diffOf(leaf.view);
-  if (!d.repo || !d.path || (d.mode !== 'worktree' && d.mode !== 'staged')) return undefined;
-  return {
-    ref: { kind: 'gitChange', m, repo: d.repo, path: d.path, staged: d.mode === 'staged' },
-    pane: L.viewKey(leaf.view.id),
-    orig: d.orig,
-  };
-}
 
 /** Whether a dirty working-tree or staged diff buffer exists for (m, repo, path). */
 function hasDirtyDiff(m: string, repo: string, path: string, mode?: 'worktree' | 'staged'): boolean {
@@ -138,27 +121,21 @@ function byRepo(refs: readonly GitChangeRef[]): Array<{ m: string; repo: string;
 }
 
 function stageOrUnstage(staged: boolean): CommandDef {
+  const meta = staged ? gitManifest.commands['git.unstage'] : gitManifest.commands['git.stage'];
   return {
-    targets: ['gitChange'],
-    multiple: true,
+    ...meta,
     icon: staged ? Minus : Plus,
     labelMany: staged ? 'git.unstageMany' : 'git.stageMany',
-    enabled(targets) {
-      if (viewOnly()) return false;
-      if (targets) return refsOf(targets, 'gitChange').some((r) => r.staged === staged);
-      const cur = focusedChange();
-      return !!cur && cur.ref.staged === staged;
-    },
     disabledReason(targets) {
       if (viewOnly()) return 'viewOnly';
       if (targets) return { text: t(staged ? 'git.reason.notStaged' : 'git.reason.alreadyStaged') };
-      const cur = focusedChange();
+      const cur = focusedGitChange();
       if (!cur) return { text: t('git.reason.noChange') };
       return { text: t(staged ? 'git.reason.notStaged' : 'git.reason.alreadyStaged') };
     },
     run(targets) {
       if (viewOnly()) return;
-      const cur = targets ? undefined : focusedChange();
+      const cur = targets ? undefined : focusedGitChange();
       const refs = targets
         ? refsOf(targets, 'gitChange').filter((r) => r.staged === staged)
         : cur && cur.ref.staged === staged

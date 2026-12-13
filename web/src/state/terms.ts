@@ -10,8 +10,8 @@ import { create } from 'zustand';
 import { TermConnection } from '../term/connection';
 import { TerminalStore } from '../term/store';
 import { isLive, parseOpen, type BackendState, type OpenFile, type TerminalRecord } from '../term/protocol';
-import * as L from '../term/layout';
-import { recentPanes } from '../paneHistory';
+import * as L from '../workbench/layout';
+import { recentPanes } from '../workbench/paneHistory';
 import { nextPlace, settled, SETTLE_MS, type Place } from '../term/place';
 import { currentDisplay } from '../appearance';
 import { t } from '../i18n';
@@ -28,9 +28,9 @@ import {
   replaceTerminal,
   resumeSession,
   takeResume,
-} from '../restore';
+} from '../workbench/restore';
 import { agentOf, terminalTitle } from '../lib/machine';
-import { clearDismissedForMachine } from '../dismissedAttention';
+import { clearDismissedForMachine } from '../attention/dismissedAttention';
 
 export interface MachineTerms {
   backend?: BackendState;

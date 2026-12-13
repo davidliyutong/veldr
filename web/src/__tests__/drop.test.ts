@@ -14,7 +14,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { DesktopShell, OpenedFolders } from '../host/contract';
 import { FakeUpload } from './fakeUpload';
-import { workspaceTitle } from '../term/layout';
+import { workspaceTitle } from '../workbench/layout';
 
 vi.mock('../lib/conn', () => ({
   conn: {
@@ -74,7 +74,7 @@ function answer(url: string): [number, unknown] {
 const uploads = () => FakeUpload.requests.map((r) => r.url);
 
 let store: typeof import('../state/store');
-let drop: typeof import('../drop');
+let drop: typeof import('../workbench/drop');
 let fake: typeof import('./fakeTerms');
 let hub: import('./fakeTerms').FakeHub;
 let Sidebar: typeof import('../components/Sidebar').Sidebar;
@@ -86,7 +86,7 @@ let host: HTMLDivElement;
 beforeAll(async () => {
   (globalThis as { desktopShell?: unknown }).desktopShell = shell;
   store = await import('../state/store');
-  drop = await import('../drop');
+  drop = await import('../workbench/drop');
   fake = await import('./fakeTerms');
   Sidebar = (await import('../components/Sidebar')).Sidebar;
 });

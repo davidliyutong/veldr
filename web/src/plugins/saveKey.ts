@@ -7,7 +7,7 @@
 // Monaco (its toolbar, a banner) are caught on the pane's root element; the
 // chord is never bound app-wide, Ctrl+S keeps reaching terminals.
 
-import { isMac } from '../keys';
+import { isMac } from '../commands/keys';
 
 /** The save chord as the DOM reports it: Cmd+S on macOS, Ctrl+S elsewhere;
  * with `orSaveAs`, also with Shift (Save As). */

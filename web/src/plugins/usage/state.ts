@@ -5,7 +5,7 @@
 // status bar showed (session.ts).
 import { create } from 'zustand';
 import { loadPref, savePref } from '../../state/store';
-import { dispatchNotification } from '../../notify';
+import { dispatchNotification } from '../../attention/notify';
 import { settingValue } from '../../settings';
 import { storage } from '../../brand';
 import { ApiError, ClientCode, apiFailure, codeText, failureCode, jsonBody, jsonInit } from '../../lib/api';

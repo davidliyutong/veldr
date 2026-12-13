@@ -1,6 +1,6 @@
 // Machine management actions: add, enable/disable, remove, rename, replace target, reorder, and terminal core control.
 
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { terms } from '../state/terms';
 import { useStore } from '../state/store';
 import { unfollow } from '../state/followed';

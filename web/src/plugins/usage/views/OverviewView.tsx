@@ -341,23 +341,23 @@ function AiUsageSummary() {
   return (
     <section className="usage-card" data-ai-usage-summary="">
       <div className="usage-card-line">
-        <span className="usage-heading">{t('ai.usage.panelTitle')}</span>
+        <span className="usage-heading">{t('usage.ai.panelTitle')}</span>
         <span className="spacer" />
         <button type="button" className="link" onClick={() => useStore.getState().openSettings({ page: 'ai' })}>
-          {t('ai.usage.openSettings')}
+          {t('usage.ai.openSettings')}
         </button>
       </div>
       <div className="usage-card-line small">
         <span>
-          {t('ai.usage.requests')}: <b>{summary.requests}</b>
+          {t('usage.ai.requests')}: <b>{summary.requests}</b>
         </span>
         <span className="spacer" />
         <span>
-          {t('ai.usage.tokens')}: <b>{tokens(summary.tokens)}</b>
+          {t('usage.ai.tokens')}: <b>{tokens(summary.tokens)}</b>
         </span>
         <span className="spacer" />
         <span>
-          {t('ai.usage.cost')}: <b>{money(summary.costUsdMicros / 1_000_000)}</b>
+          {t('usage.ai.cost')}: <b>{money(summary.costUsdMicros / 1_000_000)}</b>
         </span>
       </div>
     </section>

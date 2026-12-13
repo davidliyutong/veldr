@@ -44,7 +44,7 @@ import {
 } from '../model';
 import { HOVER_OPEN_MS } from '../../../ui/useHoverOpen';
 import type { TerminalRecord } from '../../../term/protocol';
-import type * as L from '../../../term/layout';
+import type * as L from '../../../workbench/layout';
 import { t } from '../../../i18n';
 
 const S1 = '0b6f5c1e-8d3a-4c2b-9e1f-2a3b4c5d6e7f';

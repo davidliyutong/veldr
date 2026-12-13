@@ -55,11 +55,11 @@ Each pane body, panel, status item, overlay and plugin settings section is wrapp
 
 ### Heavy plugins load on first use
 
-Heavy plugins register lazy stubs (`web/src/plugins/lazy.ts`), so rail icons, settings, overlays and pane titles render at once while the module loads on first use or an activation event. What a settings page shows besides its rows is named in the stub, so the settings' search finds it before the plugin loads. Where a plugin also serves latency-sensitive frame-0 actions (such as `files` opening a clicked path, [28](28-file-explorer.md#eager-shell-with-three-tier-lazy-loading)), it registers a tiny eager shell instead of a lazy stub and keeps heavy UI and secondary services behind `React.lazy` and `ctx.services.onServiceRequest`.
+Heavy plugins register lazy stubs (`web/src/plugins/lazy.ts`) backed by a co-located, heavy-dep-free `web/src/plugins/<id>/manifest.ts` shared by both the stub in `web/src/plugins/index.ts` and the full plugin implementation (`manifestBase`, `manifestSettings`), so rail icons, settings search items, overlays, terminal overlays (`terminalOverlays`), header actions, target-aware command `enabled()` predicates and pane titles never drift between the unloaded stub and the loaded module. Where a plugin also serves latency-sensitive frame-0 actions (such as `files` opening a clicked path, [28](28-file-explorer.md#eager-shell-with-three-tier-lazy-loading)), it registers a tiny eager shell instead of a lazy stub and keeps heavy UI and secondary services behind `React.lazy` and `ctx.services.onServiceRequest`.
 
 ### Hidden panes keep unsaved edits
 
-A pane's component may unmount while its pane stays in the layout (a hidden pane beyond those kept mounted, another pane maximized, its plugin turned off), so an editor's unsaved text is kept by machine and pane while it is not drawn (`web/src/unsaved.ts`): closing still asks, and Save works.
+A pane's component may unmount while its pane stays in the layout (a hidden pane beyond those kept mounted, another pane maximized, its plugin turned off), so an editor's unsaved text is kept by machine and pane while it is not drawn (`web/src/workbench/unsaved.ts`): closing still asks, and Save works.
 
 ### Swiping through tools and tabs
 

@@ -9,7 +9,7 @@ import { useEffect, useReducer } from 'react';
 import { AlertTriangle, Check, Clock, Undo2 } from 'lucide-react';
 import { closeDialog, type DialogRequest } from '../dialog';
 import { t } from '../i18n';
-import { keyHint } from '../keymap';
+import { keyHint } from '../commands/keymap';
 import { IconButton, List, RowContent } from '../ui';
 import { Dialog as Frame } from '../ui/Dialog';
 import { since } from '../ui/time';

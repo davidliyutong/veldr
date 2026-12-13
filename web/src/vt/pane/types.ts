@@ -110,8 +110,8 @@ export interface PaneOptions {
    * their paths: objectDrops.ts); undefined: the clipboard's own files or
    * text, as always. Drops on the pane are the page's (TerminalView). */
   onPasteData?(dt: DataTransfer): Promise<string | undefined> | undefined;
-  /** A tooltip for what is under the pointer (a link). */
-  setTitle(title: string): void;
+  /** A tooltip for what is under the pointer (a link), with its cells when known. */
+  setTitle(title: string, cells?: readonly Cells[]): void;
   onMath?(m: ShownMath | undefined): void;
   /** Opens find here, with a query when one line is selected. */
   onFind(text?: string): void;

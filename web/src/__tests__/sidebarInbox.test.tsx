@@ -13,10 +13,10 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: () => {}, sto
 import { Sidebar } from '../components/Sidebar';
 import { isItem, useMenu } from '../contextMenu';
 import { useStore } from '../state/store';
-import { resetDismissed } from '../dismissedAttention';
+import { resetDismissed } from '../attention/dismissedAttention';
 import { t } from '../i18n';
 import type { MachineState } from '../lib/machine';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { FakeHub, settle } from './fakeTerms';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

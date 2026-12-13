@@ -15,6 +15,7 @@ import { locale, setLocale, t } from '../i18n';
 import {
   configureTooltips,
   ContentHints,
+  ControlledTooltip,
   Dialog,
   disabledTriggerProps,
   ListRow,
@@ -552,6 +553,30 @@ describe("the kit's hints", () => {
     expect(tip().textContent).toBe('The first');
     move(q('[data-value=a]'), q('[data-open]'));
     expect(tip().textContent).toBe('Open the row');
+  });
+});
+
+describe('ControlledTooltip', () => {
+  function Demo({ content }: { content?: string }) {
+    const anchor = useRef<HTMLDivElement>(null);
+    return h('div', { ref: anchor, 'data-anchor': '' }, h(ControlledTooltip, { content, anchorRef: anchor }));
+  }
+
+  it('shows immediately when content is non-empty and hides when cleared without setting title', () => {
+    render(h(Demo, { content: undefined }));
+    expect(tip()).toBeUndefined();
+    expect(q('[data-anchor]').hasAttribute('title')).toBe(false);
+
+    render(h(Demo, { content: 'https://example.com' }));
+    expect(tip()?.textContent).toBe('https://example.com');
+    expect(q('[data-anchor]').hasAttribute('title')).toBe(false);
+
+    render(h(Demo, { content: 'https://example.org' }));
+    expect(tip()?.textContent).toBe('https://example.org');
+
+    render(h(Demo, { content: '' }));
+    wait(EXIT);
+    expect(tip()).toBeUndefined();
   });
 });
 

@@ -51,7 +51,7 @@ import {
 import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, type LucideIcon } from 'lucide-react';
 import { storage } from '../brand';
 import { openMenu, type MenuEntry } from '../contextMenu';
-import { DragClass } from '../dragClass';
+import { DragClass } from '../workbench/dragClass';
 import { t } from '../i18n/kit';
 import { ActionBar } from './ActionBar';
 import { hideDropHint, showDropHint } from './DropTarget';

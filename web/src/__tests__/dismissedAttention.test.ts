@@ -24,7 +24,7 @@ import {
   resetDismissed,
   subscribeDismissed,
   type DismissableAttentionItem,
-} from '../dismissedAttention';
+} from '../attention/dismissedAttention';
 import { APP_SLUG } from '../brand';
 import { Notifications } from '../components/Notifications';
 import { useStore } from '../state/store';

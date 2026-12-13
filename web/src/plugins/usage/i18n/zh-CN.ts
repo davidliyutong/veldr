@@ -304,4 +304,9 @@ export const zhCN: Record<keyof typeof en, string> = {
   'settings.usage.kimiRefresh': '续期 Kimi Code 的登录',
   'settings.usage.kimiRefresh.desc':
     'Kimi Code 的登录约 15 分钟有效，它只在运行时续期。打开后，登录过期时在那台机器上按 Kimi Code 自己的方式、在它的锁下续期，并把新令牌写回它的凭据文件。关闭时，只有最近运行过 Kimi Code 的机器才能读到它的用量。',
+  'usage.ai.panelTitle': 'AI 助手（近 30 天）',
+  'usage.ai.openSettings': 'AI 助手设置',
+  'usage.ai.requests': '请求数',
+  'usage.ai.tokens': 'Token 数',
+  'usage.ai.cost': '估算 API 费用',
 };

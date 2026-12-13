@@ -74,9 +74,7 @@ describe('the stylesheets the app loads', () => {
   it('are found from the entry: the app’s own and the web UI’s', () => {
     const names = sheets.map((p) => relative(REPO, p));
     expect(names).toEqual(expect.arrayContaining(['mobile/src/ui/page.css', 'web/src/styles/controls.css', 'web/src/ui/ui.css']));
-    expect(names).toEqual(
-      expect.arrayContaining(['web/src/conversation/conversation.css', 'web/src/components/terminalPreview/terminalPreview.css']),
-    );
+    expect(names).toEqual(expect.arrayContaining(['web/src/conversation/conversation.css', 'web/src/terminalPreview/terminalPreview.css']));
   });
 
   it('style hover only where a pointer hovers', () => {

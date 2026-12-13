@@ -4,7 +4,7 @@
 import type { KeyboardEvent } from 'react';
 import { hostCaps } from '../../host';
 import { hasMessage, t } from '../../i18n';
-import { isMac } from '../../keybindings';
+import { isMac } from '../../commands/keybindings';
 import type { MachineState } from '../../lib/machine';
 import { materialsAvailable } from '../../materials';
 import type { PluginDef } from '../../plugins/api';

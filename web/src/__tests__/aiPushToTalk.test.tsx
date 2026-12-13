@@ -16,9 +16,9 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
-import { useKeys, type Binding } from '../keybindings';
-import { bindingLabel, commandEnabled, handleForwardedShortcut, handleKey, installPageKeys, shellKeyContext } from '../keymap';
-import { GESTURE_DOUBLE_MS, GESTURE_HOLD_MS, GESTURE_TAP_MS, keyLabel } from '../keys';
+import { useKeys, type Binding } from '../commands/keybindings';
+import { bindingLabel, commandEnabled, handleForwardedShortcut, handleKey, installPageKeys, shellKeyContext } from '../commands/keymap';
+import { GESTURE_DOUBLE_MS, GESTURE_HOLD_MS, GESTURE_TAP_MS, keyLabel } from '../commands/keys';
 import { useSettings } from '../settings';
 import { useStore } from '../state/store';
 import { aiPlugin } from '../plugins/ai';

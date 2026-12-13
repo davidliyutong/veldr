@@ -16,7 +16,7 @@ const openTarget = vi.fn(async (_target: unknown, _o?: unknown) => 'view:chat-pa
 const openPage = vi.fn(async (_m: string, _url: string, o: { id: string }) => `view:${o.id}`);
 vi.mock('../../../lib/conn', () => ({ conn: { api: () => Promise.resolve({}), setTheme: () => {}, send: () => {}, connected: true } }));
 
-import * as L from '../../../term/layout';
+import * as L from '../../../workbench/layout';
 import { terms, useTerms } from '../../../state/terms';
 import { useStore } from '../../../state/store';
 import { useDialog } from '../../../dialog';

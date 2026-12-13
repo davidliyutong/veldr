@@ -3,7 +3,7 @@ import { ArrowRightLeft, BellOff, ChevronDown, Columns2, List, PanelLeft, Pin, P
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import {
   computePixelLayout,
   DEFAULT_DIVIDER_PX,
@@ -27,7 +27,7 @@ import {
 } from '../actions';
 import { withView } from '../state/panes';
 import { TerminalView } from './TerminalView';
-import { TerminalTabAgentIcon } from './terminalPreview/TerminalTabAgentIcon';
+import { TerminalTabAgentIcon } from './TerminalTabAgentIcon';
 import { PaneHeader } from './PaneHeader';
 import { FileTitle, LeafIcon, PluginPane, TabIndicatorMark, ViewTitle } from './PluginPane';
 
@@ -46,7 +46,7 @@ import {
 import { StatusDot } from './StatusDot';
 import { backendText, machineCodeText, machineStatusLabel, shortPath, terminalTitle } from '../lib/machine';
 import { t } from '../i18n';
-import { commandLabel, keyHint, withKey } from '../keymap';
+import { commandLabel, keyHint, withKey } from '../commands/keymap';
 import { InlineRename } from '../ui/InlineRename';
 import type { ActionBarItem } from '../ui/ActionBar';
 import { HoldButton } from '../ui/HoldButton';
@@ -60,11 +60,17 @@ import { EmptyState } from '../ui/States';
 import { Spinner } from '../ui/Spinner';
 import { MACHINE_PAGE } from './settings/pages';
 import { useRegion } from '../ui/useRegion';
-import { startTabDrag } from '../tabDrag';
-import { SETTINGS_TAB_ID, useSwipe } from '../swipe';
+import { startTabDrag } from '../workbench/tabDrag';
+import { SETTINGS_TAB_ID, useSwipe } from '../commands/swipe';
 import { TabSwitcher } from './TabSwitcher';
-import { detachedRecordForPane, detachedRecordForTab, isDetachedWindow, requestDockAll, useDetachedTabs } from '../detachedWindow';
-import { dropEdit } from '../unsaved';
+import {
+  detachedRecordForPane,
+  detachedRecordForTab,
+  isDetachedWindow,
+  requestDockAll,
+  useDetachedTabs,
+} from '../workbench/detachedWindow';
+import { dropEdit } from '../workbench/unsaved';
 import {
   isKeepableChatLeaf,
   isKeepableFileLeaf,
@@ -75,11 +81,11 @@ import {
   MAX_KEPT_FILE_PANES,
   MAX_PROTECTED_CHAT_PANES,
   resetKeptPanes,
-} from '../keptPanes';
+} from '../workbench/keptPanes';
 import { usePrefs } from '../prefs';
 import { openMenu } from '../contextMenu';
-import { allTabsMenu, moveTabsSubmenu, newTabMenu, tabBarMenu, tabMenu, tabsMenu } from '../menus';
-import { DragClass } from '../drag';
+import { allTabsMenu, moveTabsSubmenu, newTabMenu, tabBarMenu, tabMenu, tabsMenu } from '../commands/menus';
+import { DragClass } from '../workbench/drag';
 import {
   clearMulti,
   clickRow,

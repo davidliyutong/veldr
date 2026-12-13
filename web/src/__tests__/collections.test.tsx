@@ -13,7 +13,7 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import '../i18n';
 import { closeMenu, isItem, useMenu, type MenuEntry, type MenuItem } from '../contextMenu';
-import { isMac } from '../keys';
+import { isMac } from '../commands/keys';
 import { useSize } from '../lib/sizes';
 import { usePrefs } from '../prefs';
 import {

@@ -11,8 +11,8 @@ import { act } from 'react';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {} } }));
 
 import '../i18n';
-import { trackDrag } from '../drag';
-import { paneDropText } from '../paneDrag';
+import { trackDrag } from '../workbench/drag';
+import { paneDropText } from '../workbench/paneDrag';
 
 const hint = () => document.querySelector<HTMLElement>('.ui-drop-hint');
 

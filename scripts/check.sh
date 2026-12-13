@@ -240,8 +240,8 @@ while IFS= read -r entry; do
   target=$(xref_resolve "$f" "$spec")
   case "$f" in
     desktop/*)
-      if [[ "$target" == web/* && ! "$target" =~ ^web/src/(host/contract(\.ts|/[A-Za-z0-9_-]+(\.ts)?)?|keys(\.ts)?|lib/portSocket(\.ts)?|lib/redact(\.ts)?|i18n/shell(\.ts)?)$ ]]; then
-        echo "$f:$line: the shell imports '$spec' of the renderer (only host/contract, keys, lib/portSocket, lib/redact and i18n/shell)"
+      if [[ "$target" == web/* && ! "$target" =~ ^web/src/(host/contract(\.ts|/[A-Za-z0-9_-]+(\.ts)?)?|commands/keys(\.ts)?|lib/portSocket(\.ts)?|lib/redact(\.ts)?|i18n/shell(\.ts)?)$ ]]; then
+        echo "$f:$line: the shell imports '$spec' of the renderer (only host/contract, commands/keys, lib/portSocket, lib/redact and i18n/shell)"
         xref_bad=1
       fi ;;
     web/*)
@@ -286,7 +286,7 @@ done < <(
     find cloud/src cloud/local cloud/web/src -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null
   } | xref_runtime | sort | xref_specs | grep -E ":[^:]*(^|/)(web|desktop|backend|mobile|cloud|spec)/[^:]*$"
 )
-for f in web/src/keys.ts web/src/lib/portSocket.ts; do
+for f in web/src/commands/keys.ts web/src/lib/portSocket.ts; do
   hits=$(grep -nE "(\bfrom[[:space:]]+|^[[:space:]]*import[[:space:]]|import\(|require\()" "$f" | grep -vE '^[0-9]+:[[:space:]]*(//|/?\*)' || true)
   if [[ -n "$hits" ]]; then
     echo "$f imports (the shell takes it as it is: it imports nothing):"

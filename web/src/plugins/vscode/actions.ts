@@ -1,5 +1,5 @@
 // User-facing VS Code actions and CodeEditorService implementation.
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { terms } from '../../state/terms';
 import { useStore } from '../../state/store';
 import { confirmDialog } from '../../dialog';

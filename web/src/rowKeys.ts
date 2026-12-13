@@ -3,7 +3,7 @@
 // and the keys of what a row offers (F2 renames, Delete closes or removes,
 // the menu key or Shift+F10 opens its menu at the row).
 
-import { isMac } from './keys';
+import { isMac } from './commands/keys';
 import { clickSelection } from './ui/selection';
 
 /** Rows of a list carry data-nav (their id). */

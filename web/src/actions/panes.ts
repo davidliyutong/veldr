@@ -1,14 +1,14 @@
 // Pane and tab lifecycle actions: split, zoom, close, undo, pin, mute, move, rename.
 
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { workspaceCreated } from '../plugins/registry';
-import { confirmDetachedTabs, detachedRecordForTab, isDetachedWindow, useDetachedTabs } from '../detachedWindow';
+import { confirmDetachedTabs, detachedRecordForTab, isDetachedWindow, useDetachedTabs } from '../workbench/detachedWindow';
 import { isLive } from '../term/protocol';
 import { GPU_LABEL, terms } from '../state/terms';
 import { useStore } from '../state/store';
-import { adoptClosed, takeClosed, type ClosedRecord } from '../closedPanes';
+import { adoptClosed, takeClosed, type ClosedRecord } from '../workbench/closedPanes';
 import { clearMulti } from '../state/multiSelect';
-import { confirmUnsaved } from '../unsaved';
+import { confirmUnsaved } from '../workbench/unsaved';
 import { t } from '../i18n';
 import { paneName } from '../lib/machine';
 import { restartArgv } from '../agentTerminal';

@@ -13,7 +13,7 @@ import { agentKind } from '../../conversation/kinds';
 import { hasMessage, t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { copyWithFeedback, showToast, Tooltip } from '../../ui';
 import type { Status } from '../../ui/status';
 import { FileOpenerService, serviceRegistry } from '../platform';
@@ -142,7 +142,7 @@ export function folderEntries(node: string, workspace: string, cwd: string): Men
   if (!cwd) return [];
   const out: MenuEntry[] = [{ label: t('menu.copyPath'), icon: <Copy />, run: () => void copyWithFeedback(cwd) }];
   const opener = serviceRegistry.peek(FileOpenerService);
-  if (opener) out.push({ label: t('files.revealInExplorer'), icon: <FolderTree />, run: () => opener.revealInExplorer(node, cwd) });
+  if (opener) out.push({ label: t('collab.revealInExplorer'), icon: <FolderTree />, run: () => opener.revealInExplorer(node, cwd) });
   if (!useStore.getState().viewOnly)
     out.push({ label: t('menu.terminalHere'), icon: <SquareTerminal />, run: () => void terminalHere(node, workspace, cwd) });
   return out;

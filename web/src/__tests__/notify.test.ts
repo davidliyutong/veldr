@@ -3,9 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
-import { badgeCount, lookedAt, notifyAgent, requestNotifyPermission, resetNotifyForTests, updateBadge } from '../notify';
-import { dismissAttentionItem, resetDismissed } from '../dismissedAttention';
-import * as L from '../term/layout';
+import { badgeCount, lookedAt, notifyAgent, requestNotifyPermission, resetNotifyForTests, updateBadge } from '../attention/notify';
+import { dismissAttentionItem, resetDismissed } from '../attention/dismissedAttention';
+import * as L from '../workbench/layout';
 import { builtinDefaults, useSettings, type SettingValue } from '../settings';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';

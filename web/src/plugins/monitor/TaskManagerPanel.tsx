@@ -47,7 +47,7 @@ import { Highlight } from '../../components/Highlight';
 import { MachineScope } from '../../components/MachineScope';
 import { useSize } from '../../lib/sizes';
 import type { MenuEntry } from '../../contextMenu';
-import { commandItem, commandsFor } from '../../commandItem';
+import { commandItem, commandsFor } from '../../commands/commandItem';
 import type { ObjectRef } from '../../objects';
 import { confirmCheckDialog, confirmDialog } from '../../dialog';
 import { useFindTarget } from '../../findTarget';

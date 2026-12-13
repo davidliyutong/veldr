@@ -22,7 +22,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, 
 import { ArrowLeft, ArrowRight, ChevronDown, ChevronRight, ExternalLink, Globe, Network, RotateCw, Server, X } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { t } from '../../i18n';
 import { hostCaps } from '../../host';
 import { CollabLinkService, useService } from '../platform';
@@ -49,7 +49,6 @@ import {
   errorText,
   forwardedSrc,
   grantForward,
-  hostPort,
   isRemote,
   loopbackSrc,
   pageView,
@@ -991,10 +990,4 @@ function PortsList({ m, current, onOpen, onForwards }: { m: string; current?: nu
 
 /** The pane's title: for App tabs, the App's configured name (never reading
  * `url` or `title` from layout); for dev pages, its title else its URL host. */
-export function pageTitle(view: L.PluginView): string {
-  if (typeof view.app === 'string' && view.app) {
-    return resolveApp(view.app)?.name ?? t('browser.webApps.unknownAppTitle');
-  }
-  if (typeof view.title === 'string' && view.title) return view.title;
-  return typeof view.url === 'string' && view.url ? hostPort(view.url) : t('browser.title');
-}
+export { pageTitle } from './manifest';

@@ -6,8 +6,8 @@
 // which earlier versions wrote, dropped when a document is read and never
 // written.
 import { describe, expect, it } from 'vitest';
-import * as L from '../term/layout';
-import { rememberAgents, replaceTerminal, takeResume } from '../restore';
+import * as L from '../workbench/layout';
+import { rememberAgents, replaceTerminal, takeResume } from '../workbench/restore';
 import { FakeHub } from './fakeTerms';
 import vector from '../../../spec/vectors/layout/agent-leaves.json';
 

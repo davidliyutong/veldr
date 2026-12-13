@@ -7,7 +7,7 @@
 // git.tag.create on the commit (objects.ts commit), and the other commands
 // on commits (Hand to Agent, Add to Basket) end the menu. What changes the
 // repository is left out of a view-only page's.
-import { commandItem, commandsFor } from '../../commandItem';
+import { commandItem, commandsFor } from '../../commands/commandItem';
 import { confirmDialog } from '../../dialog';
 import type { MenuEntry } from '../../contextMenu';
 import { t } from '../../i18n';

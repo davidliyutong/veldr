@@ -17,13 +17,13 @@
 //   upload of the status bar's transfers (progress, Cancel), so nothing of a
 //   cancelled one stays at its destination.
 
-import { droppedItems, droppedPaths, filesAreOn } from './drop';
+import { droppedItems, droppedPaths, filesAreOn } from './workbench/drop';
 import { t } from './i18n';
 import { listDir, remoteFile, shellQuote, type RemoteFile } from './lib/files';
 import { shortPath } from './lib/machine';
 import { useStore } from './state/store';
 import { terms } from './state/terms';
-import { uploadFiles, useTransfers } from './transfers';
+import { uploadFiles, useTransfers } from './transfers/transfers';
 import { disabledReasonText } from './ui/disabled';
 import type { DropVerdict, ObjectDrop } from './ui/DropTarget';
 import { pathRefs, type DragOffer } from './ui/objectTransfer';

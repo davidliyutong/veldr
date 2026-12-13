@@ -14,7 +14,7 @@ import { t } from '../../i18n';
 import { uploadName, type RemoteFile } from '../../lib/files';
 import { shortPath } from '../../lib/machine';
 import { useStore } from '../../state/store';
-import { uploadPlaced, useTransfers, type PlacedUpload } from '../../transfers';
+import { uploadPlaced, useTransfers, type PlacedUpload } from '../../transfers/transfers';
 import { errorText, filesApi } from './api';
 import { activeTree, inTree, join, reloadDirs, select } from './tree';
 

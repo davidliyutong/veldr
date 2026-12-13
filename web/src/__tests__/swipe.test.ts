@@ -21,7 +21,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { createElement } from 'react';
 import { Files, GitBranch, Search } from 'lucide-react';
-import { isMac } from '../keys';
+import { isMac } from '../commands/keys';
 import { actions } from '../actions';
 import type { PluginDef } from '../plugins/api';
 import { useStore } from '../state/store';
@@ -41,9 +41,9 @@ import {
   swipeSign,
   useSwipe,
   workspaceKey,
-} from '../swipe';
-import * as L from '../term/layout';
-import { FIRST_STEP_PX, STEP_PX, STREAM_GAP_MS, SwipeSteps, type Step } from '../swipeSteps';
+} from '../commands/swipe';
+import * as L from '../workbench/layout';
+import { FIRST_STEP_PX, STEP_PX, STREAM_GAP_MS, SwipeSteps, type Step } from '../commands/swipeSteps';
 
 /** Feeds events {dy, t}, taking a held step when no event follows within
  * STREAM_GAP_MS, as swipe.ts does; the steps made. */

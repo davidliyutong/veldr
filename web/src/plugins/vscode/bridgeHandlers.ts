@@ -1,13 +1,13 @@
 // Incoming VS Code bridge event handlers (/ws `bridge.*` messages) and
 // focused-terminal tracking for "Send to Agent".
 import { actions, workspaceTitle } from '../../actions';
-import { startDownload } from '../../download';
+import { startDownload } from '../../transfers/download';
 import { t } from '../../i18n';
-import { commandEnabled, keyContext } from '../../keymap';
+import { commandEnabled, keyContext } from '../../commands/keymap';
 import { withPane } from '../../state/panes';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { noteFocusedTerminal, sendTarget } from './bridge';
 import { frameOfWindow, setNativeFocused, useFrames, windowFocused } from './frames';
 

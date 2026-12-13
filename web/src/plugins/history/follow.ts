@@ -33,7 +33,7 @@ import { builtinDefaults, useSettings, type SettingState } from '../../settings'
 import { setPrelude } from '../../state/preludes';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { isLive, type TerminalRecord } from '../../term/protocol';
 import {
   adoptHistory,

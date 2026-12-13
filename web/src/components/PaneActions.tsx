@@ -1,11 +1,11 @@
 import { Columns2, CornerDownLeft, Maximize2, Minimize2, PanelRight, Rows2, X } from 'lucide-react';
-import { dockCurrentTab, isDetachedWindow } from '../detachedWindow';
+import { dockCurrentTab, isDetachedWindow } from '../workbench/detachedWindow';
 import { useStore } from '../state/store';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { actions } from '../actions';
-import { paneMenu } from '../menus';
+import { paneMenu } from '../commands/menus';
 import { t } from '../i18n';
-import { moveToSidebar, panelOfView } from '../panelPanes';
+import { moveToSidebar, panelOfView } from '../workbench/panelPanes';
 import { ActionBar, IconButton, type ActionBarItem } from '../ui';
 
 /** How long a pane's own buttons stay as its header narrows, against the

@@ -18,7 +18,7 @@ import { useTerms, type MachineTerms } from '../../../state/terms';
 import { useSettings } from '../../../settings';
 import { onPrelude, preludeOf, PRELUDE_MAX_COLS, PRELUDE_MAX_ROWS, setPrelude } from '../../../state/preludes';
 import { useStore } from '../../../state/store';
-import type { Layout, TerminalLeaf } from '../../../term/layout';
+import type { Layout, TerminalLeaf } from '../../../workbench/layout';
 import type { TerminalRecord } from '../../../term/protocol';
 import { parseList, HISTORY_MAX_BYTES, type HistoryEntry } from '../api';
 import {

@@ -22,9 +22,9 @@ import { Languages, MessageSquareShare, RefreshCw, Sparkles, SquareArrowOutUpLef
 import { actions } from '../../actions';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { CopyButton, IconButton, MenuButton, Presence, Spinner, Tooltip } from '../../ui';
-import { commandItem } from '../../commandItem';
+import { commandItem } from '../../commands/commandItem';
 import type { MenuEntry } from '../../contextMenu';
 import { Markdown } from '../../markdown/Markdown';
 import { useAnchoredFloat, workspaceRect, type FloatSpot } from '../../components/anchoredFloat';

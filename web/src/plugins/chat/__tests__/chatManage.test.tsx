@@ -21,7 +21,7 @@ import { ChatSettingsExtra } from '../SettingsExtra';
 import { resetChats } from '../state';
 import { useDialog } from '../../../dialog';
 import { useStore } from '../../../state/store';
-import * as L from '../../../term/layout';
+import * as L from '../../../workbench/layout';
 import { HOLD_MS } from '../../../ui/HoldButton';
 import { FakeHub, settle } from '../../../__tests__/fakeTerms';
 import { withPlugins } from '../../../__tests__/fixtures';

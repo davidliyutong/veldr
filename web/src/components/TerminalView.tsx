@@ -3,28 +3,30 @@
 // the pointer, what a drop does (the kit's drop target: files and folders
 // as paths, objectDrops.ts), the scrollbar, and the end of the program.
 
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject, type RefObject } from 'react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { markTerminalDictationActive, notifyTerminalUserInput, registerTerminalDictationTarget } from '../term/aiHooks';
 import { isLive } from '../term/protocol';
 import { keyboardLeftBehind, registerPane } from '../state/panes';
 import { usePrefs, getPrefs } from '../prefs';
 import { appearanceOf, terminalAppearanceKey, useThemeKind } from '../appearance';
-import { handleKey, shellKeyContext } from '../keymap';
-import { uploadPasted } from '../transfers';
+import { handleKey, shellKeyContext } from '../commands/keymap';
+import { uploadPasted } from '../transfers/transfers';
 import { terminalDropText, terminalDropVerdict } from '../objectDrops';
 import { TermPane, type ShownMath } from '../vt/pane';
+import type { Cells } from '../vt/renderer';
 import { openFind, useFind } from '../vt/find';
 import { whenTermFont } from '../terminal/fonts';
-import { playSound } from '../sound';
+import { playSound } from '../attention/sound';
 import { MathPopover } from './MathPopover';
 import { FindBar } from './FindBar';
-import { TerminalPreviewCurtain } from './terminalPreview/TerminalPreviewCurtain';
+import { TerminalOverlays } from '../plugins/registry';
 import { hasMessage, t } from '../i18n';
 import { errorText } from '../lib/api';
 import { ErrorState } from '../ui/States';
+import { ControlledTooltip } from '../ui/Tooltip';
 import { takePastedObjects, useDropTarget, type DropTargetOptions } from '../ui/DropTarget';
 import { isRegionKey } from '../ui/useRegion';
 import { keepPaneZoom, keptPaneZoom, stepFont, usePaneZoom, zoomedFont } from '../zoom';
@@ -62,6 +64,63 @@ function closedText(reason: string): string {
   return hasMessage(key) ? t(key) : t('term.closed.other', { reason });
 }
 
+type LinkTipSetter = (title: string, cells?: readonly Cells[]) => void;
+
+/** Isolated link-hover tooltip so hovering terminal links never re-renders
+ * TerminalView itself. */
+const TerminalLinkTooltip = memo(function TerminalLinkTooltip({
+  hostRef,
+  cellRef,
+  setterRef,
+}: {
+  hostRef: RefObject<HTMLDivElement | null>;
+  cellRef: RefObject<{ cw: number; ch: number }>;
+  setterRef: MutableRefObject<LinkTipSetter | undefined>;
+}) {
+  const linkAnchorRef = useRef<HTMLSpanElement>(null);
+  const [hoverLink, setHoverLink] = useState<{ title: string; cells?: readonly Cells[] }>();
+  useLayoutEffect(() => {
+    setterRef.current = (nextTitle, cells) => {
+      setHoverLink((prev) => {
+        if (!nextTitle) return prev ? undefined : prev;
+        if (prev && prev.title === nextTitle && prev.cells === cells) return prev;
+        return { title: nextTitle, cells };
+      });
+    };
+    return () => {
+      setterRef.current = undefined;
+    };
+  }, [setterRef]);
+  const { cw, ch } = cellRef.current;
+  return (
+    <>
+      {hoverLink && (
+        <span
+          ref={linkAnchorRef}
+          className="term-link-anchor"
+          aria-hidden="true"
+          style={
+            hoverLink.cells?.length
+              ? {
+                  position: 'absolute',
+                  pointerEvents: 'none',
+                  left: Math.min(...hoverLink.cells.map((c) => c.from)) * cw,
+                  top: Math.min(...hoverLink.cells.map((c) => c.y)) * ch,
+                  width: Math.max(
+                    cw,
+                    (Math.max(...hoverLink.cells.map((c) => c.to)) - Math.min(...hoverLink.cells.map((c) => c.from))) * cw,
+                  ),
+                  height: (Math.max(...hoverLink.cells.map((c) => c.y)) - Math.min(...hoverLink.cells.map((c) => c.y)) + 1) * ch,
+                }
+              : { position: 'absolute', pointerEvents: 'none', inset: 0 }
+          }
+        />
+      )}
+      <ControlledTooltip content={hoverLink?.title} anchorRef={hoverLink?.cells?.length ? linkAnchorRef : hostRef} placement="top" />
+    </>
+  );
+});
+
 export const TerminalView = memo(function TerminalView({ m, terminal, focused, onActivate, shown = true }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -78,6 +137,7 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
   const [math, setMath] = useState<ShownMath>();
   const [flash, setFlash] = useState(false);
   const [cell, setCell] = useState({ cw: 8, ch: 16 });
+  const cellRef = useRef({ cw: 8, ch: 16 });
   const findHere = useFind((s) => s.m === m && s.terminal === terminal);
   /** Ends a drag along the scrollbar, if one is under way. */
   const endScrollDrag = useRef<() => void>(undefined);
@@ -86,6 +146,7 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
   const shownRef = useRef(shown);
   shownRef.current = shown;
   const titleRef = useRef('');
+  const linkTipRef = useRef<LinkTipSetter | undefined>(undefined);
   // The pane's own zoom (a pinch, zoom.ts): steps of 1 px from the font
   // setting, kept while the pane is open, also when this view unmounts.
   const [fontSteps, setFontSteps] = useState(() => keptPaneZoom(m, terminal) ?? 0);
@@ -160,9 +221,9 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
           );
           return taken ? (text ?? Promise.resolve(undefined)) : undefined;
         },
-        setTitle: (nextTitle) => {
+        setTitle: (nextTitle, cells) => {
           titleRef.current = nextTitle;
-          if (host.title !== nextTitle) host.title = nextTitle;
+          linkTipRef.current?.(nextTitle, cells);
         },
         onMath: setMath,
         onFind: (text) => openFind(m, terminal, text),
@@ -197,7 +258,10 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
             track.style.display = 'none';
           }
         },
-        onCell: (cw, ch) => setCell((prev) => (prev.cw === cw && prev.ch === ch ? prev : { cw, ch })),
+        onCell: (cw, ch) => {
+          cellRef.current = { cw, ch };
+          setCell((prev) => (prev.cw === cw && prev.ch === ch ? prev : { cw, ch }));
+        },
         onRenderer: (kind) => {
           host.dataset.renderer = kind;
         },
@@ -411,8 +475,9 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
         <div ref={thumbRef} className="term-scrollbar-thumb" />
       </div>
       <MathPopover math={math} cw={cell.cw} ch={cell.ch} host={hostRef} onClosed={() => paneRef.current?.hideMath()} />
+      <TerminalLinkTooltip hostRef={hostRef} cellRef={cellRef} setterRef={linkTipRef} />
       {findHere && <FindBar m={m} terminal={terminal} />}
-      <TerminalPreviewCurtain m={m} terminal={terminal} focused={focused} shown={shown} />
+      <TerminalOverlays m={m} terminal={terminal} focused={focused} shown={shown} />
       {drop.overlay}
       {closed && (
         <div className="term-ended soft">

@@ -18,8 +18,8 @@ import { Files, Inbox, RefreshCw, Star } from 'lucide-react';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 const openPanelInPane = vi.fn(async () => {});
 const startPanelDrag = vi.fn();
-vi.mock('../panelPanes', async (orig) => ({
-  ...(await orig<typeof import('../panelPanes')>()),
+vi.mock('../workbench/panelPanes', async (orig) => ({
+  ...(await orig<typeof import('../workbench/panelPanes')>()),
   openPanelInPane: (...a: unknown[]) => openPanelInPane(...(a as [])),
   startPanelDrag: (...a: unknown[]) => startPanelDrag(...(a as [])),
 }));

@@ -1,13 +1,13 @@
 // Workspace lifecycle actions: create, close, move, rename, and edit.
 
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { workspaceCreated } from '../plugins/registry';
-import { confirmDetachedTabs, isDetachedWindow } from '../detachedWindow';
+import { confirmDetachedTabs, isDetachedWindow } from '../workbench/detachedWindow';
 import { terms } from '../state/terms';
 import { useStore } from '../state/store';
 import { lastWorkspaceMachine } from '../state/recentDirs';
-import { closingGroup, rememberWorkspace } from '../closedPanes';
-import { confirmUnsaved } from '../unsaved';
+import { closingGroup, rememberWorkspace } from '../workbench/closedPanes';
+import { confirmUnsaved } from '../workbench/unsaved';
 import { t } from '../i18n';
 import { editWorkspaceDialog, newWorkspaceDialog, type NewWorkspace } from '../dialog';
 import { wsByMachine } from '../state/multiSelect';

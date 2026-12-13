@@ -6,7 +6,7 @@ import { Eye, Puzzle } from 'lucide-react';
 import { actions } from '../actions';
 import { registerPane } from '../state/panes';
 import { useStore } from '../state/store';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import {
   allPlugins,
   ensurePluginLoaded,

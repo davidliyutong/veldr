@@ -27,6 +27,7 @@ import {
   type PluginCapability,
   type PluginDef,
   type PluginMenusDef,
+  type PluginSettingsDef,
   type PluginSettingsLayoutProps,
   type RunOptions,
   type PluginSettingsProps,
@@ -36,14 +37,16 @@ import {
   type SidebarSectionDef,
   type StatusItemDef,
   type TabIndicator,
+  type TerminalOverlayDef,
+  type TerminalOverlayProps,
   type WorkspaceDialogSectionDef,
   type WorkspaceDialogSectionProps,
 } from './api';
 import { t, type MessageKey } from '../i18n';
-import { isDetachedWindow } from '../detachedWindow';
+import { isDetachedWindow } from '../workbench/detachedWindow';
 import type { ObjectKind } from '../objects';
 import { useStore } from '../state/store';
-import type { Leaf, PluginView } from '../term/layout';
+import type { Leaf, PluginView } from '../workbench/layout';
 import type { StandaloneRoute } from '../windowMode';
 import { isPluginSuspended, pluginHost, safeInvoke } from './platform';
 import { isDetachedCommandAllowed, pluginOn, registerPluginLoader, replacePlugin } from './registry';
@@ -150,7 +153,13 @@ export interface LazyPluginStub {
    * it has, the kinds of targets (so menus list the command), and the flags. */
   commands?: Record<
     string,
-    { enabled?(): boolean; detached?: boolean; captureInEditor?: boolean; targets?: readonly ObjectKind[]; multiple?: boolean }
+    {
+      enabled?(targets?: CommandTargets): boolean;
+      detached?: boolean;
+      captureInEditor?: boolean;
+      targets?: readonly ObjectKind[];
+      multiple?: boolean;
+    }
   >;
   settings?: LazySettingsStub;
   /** Toggleable status bar widgets mounted after first paint; rendering one
@@ -159,6 +168,8 @@ export interface LazyPluginStub {
   /** First-class background overlays / modal portals mounted independently of
    * the status bar; rendering one triggers loading the real plugin module. */
   overlays?: readonly LazyOverlayStub[];
+  /** Terminal overlays mounted inside every TerminalView. */
+  terminalOverlays?: readonly LazyOverlayStub[];
   /** Terminal header action buttons advertised synchronously before loading. */
   headerActions?: readonly LazyHeaderActionStub[];
   /** WorkspaceDialog form sections loaded lazily when WorkspaceDialog opens. */
@@ -434,7 +445,7 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
                 `commands.${id}.enabled`,
                 () => {
                   if (isDetachedWindow() && !isDetachedCommandAllowed(id)) return false;
-                  return loaded ? (loaded.commands?.[id]?.enabled?.(targets) ?? true) : (c.enabled?.() ?? true);
+                  return loaded ? (loaded.commands?.[id]?.enabled?.(targets) ?? true) : (c.enabled?.(targets) ?? true);
                 },
                 false,
               ),
@@ -504,6 +515,17 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
           const real = await ensure();
           const found = real.overlays?.find((x) => x.id === o.id);
           return { default: found?.component ?? Empty };
+        });
+        return { id: o.id, component: LazyOverlay };
+      })
+    : undefined;
+
+  const terminalOverlays: TerminalOverlayDef[] | undefined = stub.terminalOverlays?.length
+    ? stub.terminalOverlays.map((o) => {
+        const LazyOverlay = lazy<ComponentType<TerminalOverlayProps>>(async () => {
+          const real = await ensure();
+          const found = real.terminalOverlays?.find((x) => x.id === o.id);
+          return { default: found?.component ?? (Empty as unknown as ComponentType<TerminalOverlayProps>) };
         });
         return { id: o.id, component: LazyOverlay };
       })
@@ -654,6 +676,7 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
     ...(stub.capabilities !== undefined ? { capabilities: stub.capabilities } : {}),
     ...(stub.trustTier !== undefined ? { trustTier: stub.trustTier } : {}),
     ...(overlays ? { overlays } : {}),
+    ...(terminalOverlays ? { terminalOverlays } : {}),
     ...(headerActions ? { headerActions } : {}),
     ...(workspaceDialogSections ? { workspaceDialogSections } : {}),
     ...(panels ? { panels } : {}),
@@ -726,4 +749,50 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
 
   registerPluginLoader(stub.id, ensure, def);
   return def;
+}
+
+/** Shared PluginDef metadata fields carried verbatim from a co-located
+ * `plugins/<id>/manifest.ts` into its full PluginDef implementation. */
+export function manifestBase(
+  stub: LazyPluginStub,
+): Pick<
+  PluginDef,
+  | 'id'
+  | 'title'
+  | 'description'
+  | 'icon'
+  | 'enableSetting'
+  | 'activationEvents'
+  | 'capabilities'
+  | 'trustTier'
+  | 'legacyLeafKind'
+  | 'liveViews'
+  | 'standaloneRoutes'
+  | 'openWebLink'
+  | 'onMessage'
+> {
+  return {
+    id: stub.id,
+    title: stub.title,
+    ...(stub.description ? { description: stub.description } : {}),
+    icon: stub.icon,
+    ...(stub.enableSetting !== undefined ? { enableSetting: stub.enableSetting } : {}),
+    ...(stub.activationEvents?.length ? { activationEvents: stub.activationEvents } : {}),
+    ...(stub.capabilities !== undefined ? { capabilities: stub.capabilities } : {}),
+    ...(stub.trustTier !== undefined ? { trustTier: stub.trustTier } : {}),
+    ...(stub.legacyLeafKind ? { legacyLeafKind: stub.legacyLeafKind } : {}),
+    ...(stub.liveViews ? { liveViews: true } : {}),
+    ...(stub.standaloneRoutes?.length ? { standaloneRoutes: stub.standaloneRoutes } : {}),
+    ...(stub.openWebLink ? { openWebLink: stub.openWebLink } : {}),
+    ...(stub.onMessage ? { onMessage: stub.onMessage } : {}),
+  };
+}
+
+/** Merges a manifest's static settings metadata with its full UI components. */
+export function manifestSettings(
+  stub: LazySettingsStub,
+  impl: Pick<PluginSettingsDef, 'layout' | 'extra' | 'controls'> = {},
+): PluginSettingsDef {
+  const { hasLayout: _l, hasExtra: _e, controlKeys: _c, ...base } = stub;
+  return { ...base, ...impl };
 }

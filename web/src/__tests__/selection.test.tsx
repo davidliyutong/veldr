@@ -35,7 +35,7 @@ import {
   targetsOf,
   type Selection,
 } from '../ui/selection';
-import { isMac } from '../keys';
+import { isMac } from '../commands/keys';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

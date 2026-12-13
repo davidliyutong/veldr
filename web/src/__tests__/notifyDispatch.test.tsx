@@ -21,7 +21,7 @@ import {
   requestNotifyPermission,
   resetNotifyForTests,
   updateBadge,
-} from '../notify';
+} from '../attention/notify';
 import {
   createDesktopHost,
   setHostForTest,
@@ -37,7 +37,7 @@ import { applySnapshot, useUsage } from '../plugins/usage/state';
 import { SettingsPage } from '../components/SettingsPage';
 import { setLocale, t } from '../i18n';
 import type { MachineState } from '../lib/machine';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { FakeHub, settle } from './fakeTerms';
 import { withPlugins } from './fixtures';
 import { dummyPlugin, resetViewStatuses, thing } from './viewStatusPlugin';

@@ -22,6 +22,7 @@ import { zhCN as outputZhCN } from '../plugins/output/i18n/zh-CN';
 import { zhCN as aiProvidersZhCN } from '../ai/i18n/zh-CN';
 import { zhCN as conversationZhCN } from '../conversation/i18n/zh-CN';
 import { zhCN as mentionsZhCN } from '../mentions/i18n/zh-CN';
+import { zhCN as terminalPreviewZhCN } from '../terminalPreview/i18n/zh-CN';
 import { depsZhCN } from './deps.zh-CN';
 import { errorsZhCN } from './errors.zh-CN';
 import { kitZhCN } from './kit.zh-CN';
@@ -1844,6 +1845,7 @@ export const zhCN: Messages = {
   ...aiProvidersZhCN,
   ...conversationZhCN,
   ...mentionsZhCN,
+  ...terminalPreviewZhCN,
   ...depsZhCN,
   ...errorsZhCN,
   ...kitZhCN,

@@ -27,7 +27,7 @@ vi.mock('../../../web/src/vt/module.ts', async (a) => (await import('./vtStage.t
 vi.mock('../../../web/src/vt/atlas.ts', async (a) => (await import('./vtStage.ts')).atlasMock(a));
 vi.mock('../../../web/src/vt/renderer.ts', async (a) => (await import('./vtStage.ts')).rendererMock(a));
 
-import { CurtainMode, previewKey, useTerminalPreviewState } from '../../../web/src/components/terminalPreview/state.ts';
+import { CurtainMode, previewKey, useTerminalPreviewState } from '../../../web/src/terminalPreview/state.ts';
 import { tooltipText } from '../../../web/src/__tests__/tooltipText.ts';
 import { App } from '../App.tsx';
 // The page's chunks, loaded before the clock is the test's.

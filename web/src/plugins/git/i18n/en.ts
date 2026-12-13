@@ -415,4 +415,6 @@ export const en = {
   'git.context.commit': 'Commit {hash} in {repo}:',
   'git.context.author': 'Author: {author}, {date}',
   'git.context.files': '{n} files changed (+{added} −{deleted}):',
+  'git.saveAgain': 'Save Again',
+  'git.copyFailed': 'The clipboard is not available.',
 } as const;

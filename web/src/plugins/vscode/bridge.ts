@@ -5,7 +5,7 @@
 // for an iframe it has just made, and the hub goes by folder otherwise.
 
 import { useTerms, type MachineTerms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { bindWindow, frameKey, frameOfWindow, framesShowing, hasWindowFocus, useFrames, windowFocused } from './frames';
 import { agentOf, agentStatus } from '../../lib/machine';
 import { answer, jsonInit, request } from '../../lib/api';

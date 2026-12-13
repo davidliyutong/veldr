@@ -12,16 +12,16 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
-import '../commands';
-import { closingGroup, notifyUndoClose, rememberClosed, resetClosed, takeClosed } from '../closedPanes';
+import '../commands/commands';
+import { closingGroup, notifyUndoClose, rememberClosed, resetClosed, takeClosed } from '../workbench/closedPanes';
 import { undoHistoryDialog, useDialog } from '../dialog';
 import { t } from '../i18n';
 import registry from '../../../spec/generated/registry.json';
-import { useKeys } from '../keybindings';
-import { commandEnabled, handleKey, runCommand } from '../keymap';
+import { useKeys } from '../commands/keybindings';
+import { commandEnabled, handleKey, runCommand } from '../commands/keymap';
 import { collectBrowserShortcuts } from '../plugins/browser/BrowserLayer';
 import { useStore } from '../state/store';
-import type * as L from '../term/layout';
+import type * as L from '../workbench/layout';
 import { undoToast } from '../ui/toast';
 import {
   canUndo,

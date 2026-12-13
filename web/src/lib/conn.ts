@@ -3,7 +3,7 @@
 // (term/connection.ts).
 
 import type { AgentStatusEvent, MachineState } from './machine';
-import type { DownloadEvent } from '../download';
+import type { DownloadEvent } from '../transfers/download';
 import { RETRY_RESET_MS, retryDelay } from './retry';
 import { emitReconnect, onReconnect } from './reconnect';
 import { openChannel } from './transport';

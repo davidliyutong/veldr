@@ -1,10 +1,19 @@
 // The time to undo a close is the setting layout.undoClose, read when the close happens.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { closingGroup, extendClosed, hasClosed, notifyUndoClose, rememberClosed, resetClosed, takeClosed, undoMs } from '../closedPanes';
+import {
+  closingGroup,
+  extendClosed,
+  hasClosed,
+  notifyUndoClose,
+  rememberClosed,
+  resetClosed,
+  takeClosed,
+  undoMs,
+} from '../workbench/closedPanes';
 import { t } from '../i18n';
 import { useSettings } from '../settings';
 import { useStore } from '../state/store';
-import type * as L from '../term/layout';
+import type * as L from '../workbench/layout';
 
 const layout = (): L.Layout => ({
   version: 2,

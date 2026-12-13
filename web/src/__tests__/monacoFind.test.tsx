@@ -20,9 +20,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import type * as MonacoNs from 'monaco-editor';
 
 import registry from '../../../spec/generated/registry.json';
-import '../commands';
-import { installPageKeys } from '../keymap';
-import { useKeys, type Binding } from '../keybindings';
+import '../commands/commands';
+import { installPageKeys } from '../commands/keymap';
+import { useKeys, type Binding } from '../commands/keybindings';
 import { activeFindTarget, resetFindTargets } from '../findTarget';
 import { t } from '../i18n';
 import type { CodeEditor, Monaco } from '../plugins/monaco';

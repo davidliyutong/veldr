@@ -52,7 +52,7 @@ import {
   type Leaf,
   type Direction,
   type DropZone,
-} from '../term/layout';
+} from '../workbench/layout';
 import {
   decodeFrame,
   directoryOf,

@@ -6,7 +6,7 @@ import { createElement, lazy, Suspense, useCallback, useEffect, useSyncExternalS
 import { FileDiff, FilePen, Files, StickyNote } from 'lucide-react';
 import { storage } from '../../brand';
 import { t } from '../../i18n';
-import type { PluginView } from '../../term/layout';
+import type { PluginView } from '../../workbench/layout';
 import { avExt } from '../../terminal/links';
 import { isStandalonePage } from '../../windowMode';
 import { NewTabGroup, type PaneViewProps, type PluginDef } from '../api';

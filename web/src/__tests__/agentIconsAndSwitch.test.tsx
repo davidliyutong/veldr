@@ -7,8 +7,8 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentIcon } from '../components/AgentIcon';
-import { TerminalTabAgentIcon } from '../components/terminalPreview/TerminalTabAgentIcon';
-import { CurtainMode, previewKey, useTerminalPreviewState } from '../components/terminalPreview/state';
+import { TerminalTabAgentIcon } from '../components/TerminalTabAgentIcon';
+import { CurtainMode, previewKey, useTerminalPreviewState } from '../terminalPreview/state';
 import { confirmDialog } from '../dialog';
 import { activeChatTarget, EXIT_COMMAND, switchActiveCliToChat } from '../plugins/agents/switchToChat';
 import '../plugins/chat/imports';
@@ -18,7 +18,7 @@ import { applyStates, useChats } from '../plugins/chat/state';
 import { registerPane } from '../state/panes';
 import { useStore } from '../state/store';
 import { createPaneHeaderStore, PaneHeaderActions, PaneHeaderSlot, usePaneHeaderContent } from '../ui/PaneHeaderSlot';
-import type * as L from '../term/layout';
+import type * as L from '../workbench/layout';
 import { FakeHub, settle } from './fakeTerms';
 
 vi.mock('../dialog', async (importOriginal) => ({

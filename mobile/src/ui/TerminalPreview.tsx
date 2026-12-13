@@ -1,15 +1,15 @@
 // The coding agent's preview over a terminal's page (terminal/preview.ts):
-// the web UI's curtain (web/src/components/terminalPreview/TerminalPreviewCurtain.tsx)
+// the web UI's curtain (web/src/terminalPreview/TerminalPreviewCurtain.tsx)
 // laid over the terminal, its transcript read and its session chosen over
 // the phone's operations: agents.tail (a long poll of its own, ended when
 // the curtain goes or the page hides), agents.candidates and agents.choose
 // (whose outcome, unknown when the session ends first, is never sent again
 // by itself: ops/client.ts). A chunk of its own, loaded with the first
 // terminal that has a preview, with the conversation view.
-import { setTerminalPreviewHost } from '../../../web/src/components/terminalPreview/host.ts';
-import type { CandidatesAnswer } from '../../../web/src/components/terminalPreview/sessionChoice.ts';
-import { TerminalPreviewCurtain } from '../../../web/src/components/terminalPreview/TerminalPreviewCurtain.tsx';
-import type { TailResponse } from '../../../web/src/components/terminalPreview/transcript.ts';
+import { setTerminalPreviewHost } from '../../../web/src/terminalPreview/host.ts';
+import type { CandidatesAnswer } from '../../../web/src/terminalPreview/sessionChoice.ts';
+import { TerminalPreviewCurtain } from '../../../web/src/terminalPreview/TerminalPreviewCurtain.tsx';
+import type { TailResponse } from '../../../web/src/terminalPreview/transcript.ts';
 import { ApiError } from '../../../web/src/lib/api.ts';
 import { t } from '../i18n/index.ts';
 import { MobileActionUncertainError, type MobileOpsClient, type MobileWireReply } from '../ops/index.ts';

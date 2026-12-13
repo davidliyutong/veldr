@@ -11,7 +11,7 @@ import { Gauge } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { useSettings } from '../../settings';
 import { togglePanel } from '../../components/RightBar';
-import { showPanel } from '../../panelPanes';
+import { showPanel } from '../../workbench/panelPanes';
 import { HoverCard } from '../../ui';
 import { t } from '../../i18n';
 import { useMinuteClock } from '../../lib/scheduler';

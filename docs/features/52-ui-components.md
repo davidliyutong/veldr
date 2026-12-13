@@ -211,13 +211,13 @@ The Cloud's account and administration portal (`cloud/web`) is the same product 
 
 ## Invariants
 
-- Only `web/src/ui` imports React Aria; no DOM element has a native `title`; no icon button, menu (`role="menu"`) or wrapping row (`flex-wrap`) is drawn outside the kit, `ui-flow` being the one rule that wraps. `web/scripts/kitRules.mjs` (run by `scripts/check.sh`) checks them in the web UI, the Mobile PWA and the Cloud Portal; its allowlists in `spec/allowlists/` are empty and stay so.
+- Only `web/src/ui` imports React Aria; no DOM element has a native `title` attribute or imperative DOM `.title =` / `.setAttribute('title', ...)` assignment; no icon button, menu (`role="menu"`) or wrapping row (`flex-wrap`) is drawn outside the kit, `ui-flow` being the one rule that wraps. `web/scripts/kitRules.mjs` (run by `scripts/check.sh`) checks them in the web UI, the Mobile PWA and the Cloud Portal; its allowlists in `spec/allowlists/` are empty and stay so.
 - A component imports the stylesheet that styles it; no class lacks its stylesheet, no kit class or native `<select>` is used outside the kit, and no plugin's class prefix outside its plugin (`web/src/__tests__/cssOwnership.test.ts`, its allowlists empty).
 - No font size or radius is a literal outside the token files, and the Mobile PWA's and the Cloud Portal's stylesheets have no color, shadow or backdrop filter of their own (`backend/scripts/css-tokens.ts --check`).
 - No stylesheet or inline style names a z-index above 10 of its own: whatever floats takes its layer's variable and registers with the overlay stack (`web/src/__tests__/layers.test.ts`). An overlay drawn outside the stack is not marked as a float, and a native view covers it.
 - What the kit's index reaches at run time never includes the desktop UI's hub client, store or full message catalog (`web/src/__tests__/kitImports.test.ts`): the Mobile PWA and the Cloud Portal bundle it.
 - Every disabled item of the core's menus says why; only a menu's own "Nothing available" does not (`web/src/__tests__/menuParity.test.ts`).
 - A growing setting is never segmented: the hub refuses such a definition, and `backend/hosts/bun/registry.test.ts` names the settings that must grow.
-- An Undo is offered through `undoToast` or a closing's own toast (`web/src/closedPanes.ts`), which enter it in the undo history; an Undo action put on a toast any other way is missing from the history and from ⌘Z.
+- An Undo is offered through `undoToast` or a closing's own toast (`web/src/workbench/closedPanes.ts`), which enter it in the undo history; an Undo action put on a toast any other way is missing from the history and from ⌘Z.
 - No React Aria press or keyboard hook is put on a terminal pane; its keys are Ghostty's, held by the rows of `web/src/__tests__/testdata/vt-keys.json`.
 - The Cloud Portal imports the renderer's shared modules only, never `web/src/styles/base.css`, and of the hub only its brand (`scripts/check.sh`); its components style nothing inline (`cloud/web/src/__tests__/stylesheets.test.ts`).

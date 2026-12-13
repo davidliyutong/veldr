@@ -5,13 +5,13 @@
 // is no chat or its chat told neither. Its hover card (the kit's) says the
 // same in full; with the AI Usage plugin on, a click and the card's Pin as
 // Panel show its panel, else a click pins the card.
-import { showPanel } from '../../panelPanes';
+import { showPanel } from '../../workbench/panelPanes';
 import { togglePanel } from '../../components/RightBar';
 import { contextPercent, formatCost, formatTokens } from '../../conversation/format';
 import { locale, t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { HoverCard } from '../../ui';
 import { usePluginOn } from '../registry';
 import { agentName, kindIcon } from './ops';

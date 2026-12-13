@@ -36,7 +36,7 @@ import { terminalFinder } from '../terminals';
 import { APP_NAME } from '../../../brand';
 import { isItem, useMenu } from '../../../contextMenu';
 import { t } from '../../../i18n';
-import { isMac } from '../../../keys';
+import { isMac } from '../../../commands/keys';
 import { inPanel } from '../../../__tests__/inPanel';
 import { flushMicrotasks } from '../../../__tests__/fixtures';
 

@@ -394,4 +394,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'collab.error.workspace_unreachable': '目标工作区不在你的协作信任池内。',
   'collab.error.workspace_disabled': '目标工作区未启用协作 MCP。',
   'collab.error.already_superseded': '该会话已移交给其他智能体。',
+  'collab.revealInExplorer': '在资源管理器中显示',
+  'collab.revealInFinder': '在访达中显示',
+  'collab.revealInFileManager': '在文件管理器中显示',
 };

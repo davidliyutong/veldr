@@ -24,8 +24,8 @@ vi.mock('../../../lib/files', async (orig) => ({
 }));
 
 import { APP_SLUG, storage } from '../../../brand';
-import { commandItem, commandsFor } from '../../../commandItem';
-import { setTerminalPreviewHost } from '../../../components/terminalPreview/host';
+import { commandItem, commandsFor } from '../../../commands/commandItem';
+import { setTerminalPreviewHost } from '../../../terminalPreview/host';
 import { isItem, type MenuEntry, type MenuItem } from '../../../contextMenu';
 import { t } from '../../../i18n';
 import type { MachineState } from '../../../lib/machine';
@@ -317,7 +317,7 @@ describe('handing to an agent', () => {
     });
     expect(await handTo([sel('x')], terminalTargets()[0])).toBe(false);
     expect(paste).not.toHaveBeenCalled();
-    expect(toasts()[0]).toContain(t('agents.preview.sendBlocked'));
+    expect(toasts()[0]).toContain(t('terminalPreview.sendBlocked'));
     off();
   });
 

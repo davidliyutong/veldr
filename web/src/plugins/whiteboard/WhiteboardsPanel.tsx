@@ -15,7 +15,7 @@ import { ArrowDownAZ, Check, Clock, CopyPlus, ExternalLink, Pencil, PenTool, Plu
 import type { MenuEntry } from '../../contextMenu';
 import { canOperateResource, useAccess } from '../../access';
 import { storage } from '../../brand';
-import { commandItem, commandsFor } from '../../commandItem';
+import { commandItem, commandsFor } from '../../commands/commandItem';
 import { relativeTime } from '../../conversation/format';
 import { locale, t } from '../../i18n';
 import type { ObjectRef } from '../../objects';

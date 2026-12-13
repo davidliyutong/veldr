@@ -13,10 +13,10 @@ vi.mock('../host/desktop/bridge', () => ({
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { useSettings } from '../settings';
-import { useKeys } from '../keybindings';
+import { useKeys } from '../commands/keybindings';
 import { useStore } from '../state/store';
-import { commandEnabled, handleKey, runCommand } from '../keymap';
-import '../commands';
+import { commandEnabled, handleKey, runCommand } from '../commands/keymap';
+import '../commands/commands';
 import { currentZoom, registerPaneZoom, zoomStep, ZOOM_LEVELS } from '../zoom';
 import { fakeSettingsApi } from './fakeSettings';
 import { FakeHub, settle } from './fakeTerms';
