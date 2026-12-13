@@ -264,6 +264,22 @@ describe('shared/artifacts/downloader', () => {
       redirect: 'manual',
     }).catch((e) => e);
     expect(redirErr.code).toBe('redirect_refused');
+
+    // strictUrl: true defaults redirect to 'manual' even when redirect is omitted, blocking redirects to private/metadata IPs.
+    let seenRedirect: string | undefined;
+    const strictErr = await downloadArtifactResumable({
+      url: 'https://releases.example.com/app.tgz',
+      dest: join(dir, 'strict-redir.tgz'),
+      maxBytes: 1 << 20,
+      strictUrl: true,
+      lookup: async () => [{ address: '93.184.216.34' }],
+      fetch: async (_url, init) => {
+        seenRedirect = init?.redirect;
+        return new Response(null, { status: 302, headers: { Location: 'http://169.254.169.254/latest/meta-data/' } });
+      },
+    }).catch((e) => e);
+    expect(seenRedirect).toBe('manual');
+    expect(strictErr.code).toBe('redirect_refused');
   });
 
   test('URL/SSRF guards, tarball refusal() and pruneArtifactCache respect bounds and never follow symlinks', async () => {

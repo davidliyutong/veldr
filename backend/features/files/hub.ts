@@ -124,6 +124,15 @@ function parseResumableMeta(q: URLSearchParams, headers: Headers): ResumableMeta
   return out;
 }
 
+const UPLOAD_STATUS_BY_CODE: Record<string, number> = {
+  too_large: 413,
+  no_space: 507,
+  offset_mismatch: 409,
+  upload_mismatch: 409,
+  busy: 409,
+  incomplete: 409,
+};
+
 /** Maps a failed upload reply to its HTTP status and error code (507 for no_space,
  * 413 for too_large, 409 for offset_mismatch/upload_mismatch/busy/incomplete). */
 function uploadFailure(rep: Reply, useAgentFail: boolean): Fail {
@@ -142,6 +151,23 @@ function uploadFailure(rep: Reply, useAgentFail: boolean): Fail {
     default:
       return useAgentFail ? agentFail(code, msg, rep.detail) : new Fail(code, 502, msg, { detail: rep.detail });
   }
+}
+
+/** Remaps pre-reply errors from `open()` so upload-specific failures (e.g.
+ * offset_mismatch, upload_mismatch, busy, no_space) carry HTTP 409/413/507
+ * instead of agentFail's generic 400. */
+function remapUploadFail(e: unknown): never {
+  if (e instanceof Fail) {
+    const status = UPLOAD_STATUS_BY_CODE[e.code];
+    if (status !== undefined && e.status !== status) {
+      throw new Fail(e.code, status, e.message, { detail: e.detail });
+    }
+    throw e;
+  }
+  if (e instanceof AgentError && e.reply) {
+    throw uploadFailure(e.reply, true);
+  }
+  throw e;
 }
 
 /** A request's declared length, -1 when not known. */
@@ -319,7 +345,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
         const meta = parseResumableMeta(q, c.req.raw.headers);
         let target;
         try {
-          target = uploadTarget({ name: q.get('name') ?? '', dir: q.get('dir') ?? '' }, uploadDir, now());
+          target = uploadTarget({ name: q.get('name') ?? '', dir: q.get('dir') ?? '', uploadId: meta.uploadId }, uploadDir, now());
         } catch (e) {
           throw new Fail('bad_request', 400, (e as Error).message);
         }
@@ -454,7 +480,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           const { from, path: fromPath, name, dir, uploadId, offset = 0, sourceFingerprint } = c.req.valid('json');
           let target;
           try {
-            target = uploadTarget({ name: name || posix.basename(fromPath), dir: dir ?? '' }, uploadDir, now());
+            target = uploadTarget({ name: name || posix.basename(fromPath), dir: dir ?? '', uploadId }, uploadDir, now());
           } catch (e) {
             throw new Fail('bad_request', 400, (e as Error).message);
           }
@@ -856,7 +882,14 @@ async function send(
   opts: { earlyReply?: boolean; offset?: number } = {},
 ): Promise<Result> {
   const wireParams = opts.earlyReply ? { ...params, earlyReply: true } : params;
-  const { result: init, conn } = await open(m, filesProtocol, action, wireParams as never, { signal });
+  let init: unknown;
+  let conn: AgentStream;
+  try {
+    ({ result: init, conn } = await open(m, filesProtocol, action, wireParams as never, { signal }));
+  } catch (e) {
+    if (action === 'upload') remapUploadFail(e);
+    throw e;
+  }
   if ((opts.offset ?? 0) > 0 && !(init as { upload?: unknown }).upload) {
     conn.reader.release();
     conn.stream.destroy();
@@ -1209,7 +1242,7 @@ export const filesFeature = (o: FilesOptions = {}): FilesFeature => {
           } catch (e) {
             opened.conn.reader.release();
             opened.conn.stream.destroy();
-            throw e;
+            remapUploadFail(e);
           }
           return copyStreamResponse(
             opened.conn,

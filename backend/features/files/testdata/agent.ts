@@ -203,6 +203,14 @@ export function fsAgent(plugin?: PluginHandler, root?: FsRootMap) {
           let f;
           let startOffset = 0;
           if (existing) {
+            if (existing.target !== lp) {
+              await reply({ ok: false, code: 'upload_mismatch', error: 'upload target path mismatch' });
+              break;
+            }
+            if (existing.fingerprint && h.source_fingerprint && existing.fingerprint !== h.source_fingerprint) {
+              await reply({ ok: false, code: 'upload_mismatch', error: 'upload source file changed' });
+              break;
+            }
             const fi = await stat(existing.tmp).catch(() => null);
             if (!fi) {
               leases.delete(uploadId!);

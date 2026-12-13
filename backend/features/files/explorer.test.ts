@@ -197,6 +197,10 @@ describe('through the machine', () => {
     if (action === 'write' || action === 'upload') {
       if (path === '/conflict')
         return reply({ ok: false, code: 'conflict', error: `conflict: ${JSON.stringify({ path, exists: true, size: 3, mtime: 7 })}` });
+      if (action === 'upload' && path === '/in/offset-err')
+        return reply({ ok: false, code: 'offset_mismatch', error: 'upload offset mismatch: staged 0, requested 99', detail: '0' });
+      if (action === 'upload' && path === '/in/nospace-pre')
+        return reply({ ok: false, code: 'no_space', error: 'no space left on device' });
       await reply({ ok: true });
       const parts: Buffer[] = [];
       const cr = new ChunkReader(conn.reader);
@@ -382,6 +386,12 @@ describe('through the machine', () => {
       body: 'file bytes',
     });
     expect(lastAudit()).toMatchObject({ event: 'files.upload', path: '/in/f.bin', replace: true, size: 10, status: 200 });
+
+    // Pre-reply upload errors (offset_mismatch, no_space) map to 409/507 instead of agentFail's 400.
+    const offRes = await post('upload', 'tail', '?path=/in/offset-err&uploadId=explorer-lease-1&offset=99');
+    expect([offRes.status, ((await offRes.json()) as { error: string }).error]).toEqual([409, 'offset_mismatch']);
+    const nsRes = await post('upload', 'tail', '?path=/in/nospace-pre');
+    expect([nsRes.status, ((await nsRes.json()) as { error: string }).error]).toEqual([507, 'no_space']);
 
     // Over the limit: refused before anything reaches the machine.
     const raw = async (head: string, body: Buffer, keep = false) => {

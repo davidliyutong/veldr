@@ -998,6 +998,67 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
       setUploadTimeouts(60_000);
     }
   });
+
+  test('download script skips curl when .partial.<sha256> is already complete and resets on curl 22 (416) for corrupt partial', async () => {
+    reset();
+    const payload = archive;
+    const payloadSha = sha256(payload);
+    const exeSha = sha256(exe);
+
+    // 1) Pre-existing complete verified .partial.<sha256>: fake curl fails if invoked -> must skip HTTP fetch and unpack cleanly!
+    const dirComplete = mkdtempSync(join(work, 'complete-partial-'));
+    const fakeBin1 = mkdtempSync(join(work, 'bin-skip-curl-'));
+    writeFileSync(join(dirComplete, `.partial.${payloadSha}`), payload, { mode: 0o600 });
+    writeFileSync(join(fakeBin1, 'curl'), '#!/bin/sh\necho "curl should not be called" >&2\nexit 99\n', { mode: 0o755 });
+    const shComplete = installScript({
+      dir: dirComplete,
+      name: HUB_BIN,
+      exe: exeSha,
+      archive: { digest: payloadSha, member: archiveMember(key) },
+      url: 'https://example.test/release.tar.gz',
+    });
+    const r1 = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+      const p = spawn('/bin/sh', ['-c', shComplete], { env: { ...process.env, PATH: `${fakeBin1}:${process.env.PATH}` } });
+      let stdout = '';
+      let stderr = '';
+      p.stdout!.on('data', (d) => (stdout += d.toString()));
+      p.stderr!.on('data', (d) => (stderr += d.toString()));
+      p.once('close', (code) => resolve({ code, stdout, stderr }));
+    });
+    expect(r1.code).toBe(0);
+    expect(r1.stdout).toContain(`@sha256=${exeSha}`);
+    expect(readFileSync(join(dirComplete, HUB_BIN)).equals(exe)).toBe(true);
+
+    // 2) Corrupt pre-existing .partial.<sha256> where curl -C returns exit 22 (HTTP 416): resets partial and retries from 0!
+    const dir416 = mkdtempSync(join(work, 'curl-416-'));
+    const fakeBin2 = mkdtempSync(join(work, 'bin-curl-416-'));
+    const payloadFile = join(work, 'good-payload.tar.gz');
+    writeFileSync(payloadFile, payload);
+    writeFileSync(join(dir416, `.partial.${payloadSha}`), Buffer.alloc(payload.length, 0xee), { mode: 0o600 });
+    writeFileSync(
+      join(fakeBin2, 'curl'),
+      `#!/bin/sh\nfor a in "$@"; do if [ "$a" = "-C" ]; then echo "curl: (22) The requested URL returned error: 416" >&2; exit 22; fi; done\ncat ${JSON.stringify(payloadFile)}\n`,
+      { mode: 0o755 },
+    );
+    const sh416 = installScript({
+      dir: dir416,
+      name: HUB_BIN,
+      exe: exeSha,
+      archive: { digest: payloadSha, member: archiveMember(key) },
+      url: 'https://example.test/release.tar.gz',
+    });
+    const r2 = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+      const p = spawn('/bin/sh', ['-c', sh416], { env: { ...process.env, PATH: `${fakeBin2}:${process.env.PATH}` } });
+      let stdout = '';
+      let stderr = '';
+      p.stdout!.on('data', (d) => (stdout += d.toString()));
+      p.stderr!.on('data', (d) => (stderr += d.toString()));
+      p.once('close', (code) => resolve({ code, stdout, stderr }));
+    });
+    expect(r2.code).toBe(0);
+    expect(r2.stdout).toContain(`@sha256=${exeSha}`);
+    expect(readFileSync(join(dir416, HUB_BIN)).equals(exe)).toBe(true);
+  });
 });
 
 test('installScript emits content-addressed .partial.<sha256>, atomic lock, @offset handshake, and exit 5/6 codes', () => {
@@ -1018,4 +1079,15 @@ test('installScript emits content-addressed .partial.<sha256>, atomic lock, @off
   // EXIT trap must never delete $p (incomplete .partial.<sha>).
   const trapLine = uploadSh.split('\n').find((l) => l.startsWith('trap '))!;
   expect(trapLine).not.toContain('"$p"');
+
+  // Download script bounds wget output through head -c (never unbounded -c -O "$p") and handles curl 22 (416) reset.
+  const dlSh = installScript({
+    dir: '/tmp/b',
+    name: HUB_BIN,
+    exe: exeSha,
+    archive: { digest: sha, member: archiveMember(key) },
+    url: 'https://example.test/release.tar.gz',
+  });
+  expect(dlSh).not.toContain('-c -O "$p"');
+  expect(dlSh).toContain('[ "$dr" = 22 ]');
 });

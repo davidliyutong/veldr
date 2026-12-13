@@ -477,8 +477,9 @@ function fetchInto(url: string, cap: number, limitS: number): string[] {
     `  if [ "$n" -gt ${cap} ]; then rm -f "$p"; echo "the download is larger than ${cap} bytes" >&2; exit 3; fi`,
     `  if [ -s "$t.err" ]; then ${CHECK_ERR_NO_SPACE('$berr')}; fi`,
     `  dr=$(cat "$t.st" 2>/dev/null | tr -dc '0-9'); [ -n "$dr" ] || dr=$br`,
-    // curl 33: server rejected byte range; reset partial and try once from 0.
-    `  if [ "$off" -gt 0 ] && [ "$dr" = 33 ]; then`,
+    // curl 33 (server rejected byte range) or curl 22 (HTTP 4xx such as 416
+    // when partial >= remote size): reset partial and retry once from 0.
+    `  if [ "$off" -gt 0 ] && { [ "$dr" = 33 ] || [ "$dr" = 22 ]; }; then`,
     `    rm -f "$p"; off=0; rem=$((${cap} + 1))`,
     ...bounded(`run_curl`, limitS, 'the download', false),
     `    n=$(wc -c < "$p" 2>/dev/null | tr -d ' '); case "$n" in ''|*[!0-9]*) n=0 ;; esac`,
@@ -487,17 +488,15 @@ function fetchInto(url: string, cap: number, limitS: number): string[] {
     `    dr=$(cat "$t.st" 2>/dev/null | tr -dc '0-9'); [ -n "$dr" ] || dr=$br`,
     `  fi`,
     `  if [ "$br" -ne 0 ] && [ "$n" -le ${cap} ] && [ "$dr" != 33 ]; then`,
-    `    case "$berr" in *[Nn]o\\ space*|*[Qq]uota*|*[Ww]rite\\ error*) exit ${INSTALL_EXIT_NO_SPACE} ;; esac`,
+    `    ${CHECK_ERR_NO_SPACE('$berr')}`,
     `  fi`,
     `  if [ "$dr" = 23 ] && [ "$n" -le ${cap} ]; then exit ${INSTALL_EXIT_NO_SPACE}; fi`,
     `  if [ "$dr" -ne 0 ]; then [ "$n" -gt 0 ] || rm -f "$p"; exit 3; fi`,
     `elif command -v wget >/dev/null 2>&1; then`,
     `  set -- wget -q -T 10; if wget --version 2>/dev/null | grep -q 'GNU Wget'; then set -- "$@" -t 1 --max-redirect=5; LC_ALL=C wget --help 2>&1 | grep -q -- --no-config && set -- "$@" --no-config; fi`,
-    `  if [ "$off" -gt 0 ]; then`,
-    ...bounded(`WGETRC="$t.rc" "$@" -c -O "$p" ${shQuote(url)}; echo $? > "$t.st"`, limitS, 'the download', false),
-    `  else`,
+    // Always bound wget output through head -c so an oversized response can never fill disk past cap.
+    `  rm -f "$p"; off=0; rem=$((${cap} + 1))`,
     ...bounded(`{ WGETRC="$t.rc" "$@" -O - ${shQuote(url)}; echo $? > "$t.st"; } | head -c "$rem" > "$p"`, limitS, 'the download', false),
-    `  fi`,
     `  n=$(wc -c < "$p" 2>/dev/null | tr -d ' '); case "$n" in ''|*[!0-9]*) n=0 ;; esac`,
     `  if [ "$n" -gt ${cap} ]; then rm -f "$p"; echo "the download is larger than ${cap} bytes" >&2; exit 3; fi`,
     `  if [ -s "$t.err" ]; then ${CHECK_ERR_NO_SPACE('$berr')}; fi`,
@@ -556,11 +555,21 @@ export function installScript(o: {
   const lines = [prelude(o.dir, !resumableSha)];
   if (o.url) {
     if (resumableSha) {
-      lines.push(`p="$d/.partial.${resumableSha}"`, `acquire_lock "$p"`);
+      lines.push(
+        `p="$d/.partial.${resumableSha}"`,
+        `acquire_lock "$p"`,
+        // If a prior run already fetched the complete verified archive before dying, skip HTTP fetch (avoids 416 loop).
+        `psize=; if [ -f "$p" ] && [ ! -L "$p" ]; then psize=$(wc -c < "$p" 2>/dev/null | tr -d ' '); fi`,
+        `case "$psize" in ''|*[!0-9]*) psize= ;; esac`,
+        `if [ -n "$psize" ] && [ "$psize" -gt 0 ] && [ "$psize" -le ${machineDownloadCap} ] && [ "$(sum "$p")" = "${resumableSha}" ]; then`,
+        `  :`,
+        `else`,
+        ...fetchInto(o.url, machineDownloadCap, o.limitS ?? machineDownloadLimitS).map((l) => `  ${l}`),
+        `fi`,
+      );
     } else {
-      lines.push(`p="$t.in"`);
+      lines.push(`p="$t.in"`, ...fetchInto(o.url, machineDownloadCap, o.limitS ?? machineDownloadLimitS));
     }
-    lines.push(...fetchInto(o.url, machineDownloadCap, o.limitS ?? machineDownloadLimitS));
   } else if (o.resume) {
     const { sha256, size } = o.resume;
     if (!Number.isInteger(size) || size <= 0 || size > MAX_ARCHIVE) throw new Error(`invalid payload size: ${size}`);

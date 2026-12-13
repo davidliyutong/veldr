@@ -41,6 +41,8 @@ export class FakeUpload {
   static reply: ((url: string) => [number, unknown]) | undefined;
   /** Optional simulated server-side lease offsets keyed by uploadId (for resume tests). */
   static leases = new Map<string, { offset: number; totalBytes: number; leaseExpiresAt: number }>();
+  /** Optional error responder for GET .../uploads/:uploadId (for transient lease query failure tests). */
+  static leaseQueryReply: ((uploadId: string) => Response | Promise<Response> | Error | undefined) | undefined;
   /** Upload IDs explicitly aborted via DELETE .../uploads/:uploadId. */
   static abortedLeases: string[] = [];
 
@@ -60,6 +62,7 @@ export class FakeUpload {
     FakeUpload.requests = [];
     FakeUpload.reply = undefined;
     FakeUpload.leases.clear();
+    FakeUpload.leaseQueryReply = undefined;
     FakeUpload.abortedLeases = [];
   }
 
@@ -75,6 +78,9 @@ export class FakeUpload {
         FakeUpload.abortedLeases.push(uploadId);
         return Promise.resolve(Response.json({ removed: true }, { status: 200 }));
       }
+      const custom = FakeUpload.leaseQueryReply?.(uploadId);
+      if (custom instanceof Error) return Promise.reject(custom);
+      if (custom) return Promise.resolve(custom);
       const lease = FakeUpload.leases.get(uploadId);
       if (!lease) return Promise.resolve(Response.json({ error: 'not_found' }, { status: 404 }));
       return Promise.resolve(Response.json({ uploadId, ...lease }, { status: 200 }));

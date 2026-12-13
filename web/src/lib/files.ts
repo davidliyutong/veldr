@@ -204,16 +204,33 @@ export async function fingerprintUploadBody(body: UploadBody): Promise<string> {
   }
 }
 
-/** Queries a leased upload's persisted byte offset from the hub; returns null
- * when not found, expired, or unsupported by an older node. */
+/** Queries a leased upload's persisted byte offset from the hub. Returns null
+ * ONLY when no lease exists (404) or the endpoint is unsupported (400/405/501);
+ * propagates transient network/5xx errors and cancellations so callers do not
+ * mistakenly reset a resumable upload back to offset 0. */
 export async function queryUploadLease(basePath: string, uploadId: string, signal?: AbortSignal): Promise<UploadLeaseInfo | null> {
+  if (signal?.aborted) throw new UploadCancelled();
+  let res: Response;
   try {
-    const res = await fetch(`${basePath}/uploads/${encodeURIComponent(uploadId)}`, {
+    res = await fetch(`${basePath}/uploads/${encodeURIComponent(uploadId)}`, {
       method: 'GET',
       cache: 'no-store',
       signal,
     });
-    if (!res.ok) return null;
+  } catch {
+    throw signal?.aborted ? new UploadCancelled() : new UploadDisconnected();
+  }
+  if (res.status === 404 || res.status === 400 || res.status === 405 || res.status === 501) return null;
+  if (!res.ok) {
+    let j: AnswerBody = {};
+    try {
+      j = await res.json();
+    } catch {
+      /* not JSON */
+    }
+    throw new ApiError(failureCode(res, j), typeof j.message === 'string' ? j.message : res.statusText, res.status, failureDetail(j));
+  }
+  try {
     const j = (await res.json()) as Partial<UploadLeaseInfo>;
     if (typeof j.uploadId === 'string' && typeof j.offset === 'number' && j.offset >= 0) {
       return {
@@ -223,10 +240,10 @@ export async function queryUploadLease(basePath: string, uploadId: string, signa
         leaseExpiresAt: typeof j.leaseExpiresAt === 'number' ? j.leaseExpiresAt : 0,
       };
     }
-    return null;
   } catch {
-    return null;
+    if (signal?.aborted) throw new UploadCancelled();
   }
+  return null;
 }
 
 /** Explicitly aborts and deletes a leased upload's staged temporary file on the

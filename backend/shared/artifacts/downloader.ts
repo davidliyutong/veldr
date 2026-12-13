@@ -327,7 +327,7 @@ export interface DownloadArtifactOptions {
   readonly computeSha256?: boolean;
   /** Compute SHA-512 SRI even if expectedSha512Sri is omitted (default false). */
   readonly computeSha512Sri?: boolean;
-  /** Redirect behavior ('follow' default; 'manual' refuses 3xx). */
+  /** Redirect behavior ('manual' when strictUrl is true, else 'follow'; 'manual' refuses 3xx). */
   readonly redirect?: 'follow' | 'manual';
   /** Enforce strict HTTPS/no-query/SSRF DNS check on url (default false). */
   readonly strictUrl?: boolean;
@@ -539,7 +539,7 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
     try {
       res = await fetcher(opts.url, {
         method: 'GET',
-        redirect: opts.redirect ?? 'follow',
+        redirect: opts.redirect ?? (opts.strictUrl ? 'manual' : 'follow'),
         headers,
         signal,
       });

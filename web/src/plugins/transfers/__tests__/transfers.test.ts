@@ -437,4 +437,107 @@ describe('the status bar’s transfers', () => {
     await act(async () => void (await cancelDone));
     expect(FakeUpload.abortedLeases).toContain(cancelUploadId);
   });
+
+  it('detects in-place file modification on resume, preserves offset on transient lease-query 503, and never falls back to uploadDir on retryable/no_space errors', async () => {
+    // 1) In-place file modification detected even after an immediate disconnect before hash settles.
+    let currentBytes = new TextEncoder().encode('AAAAAAAAAAAAAAAAAAAA');
+    const mutableFile = new File([currentBytes], 'mutating.bin', { lastModified: 1_700_000_000_000 });
+    mutableFile.slice = ((start = 0, end = currentBytes.length) => new Blob([currentBytes.subarray(start, end)])) as File['slice'];
+
+    let firstDone!: Promise<unknown>;
+    await act(async () => {
+      firstDone = uploadFiles('ws2', [mutableFile], '/home/u/proj');
+    });
+    const req1 = FakeUpload.requests.at(-1)!;
+    const origId = req1.headers.get('X-Upload-Id')!;
+    FakeUpload.leases.set(origId, { offset: 10, totalBytes: 20, leaseExpiresAt: Date.now() + 60_000 });
+    await act(async () => req1.fail());
+    await act(async () => void (await firstDone));
+
+    // Mutate the file contents in place (same size & mtime) before manual resume.
+    currentBytes = new TextEncoder().encode('BBBBBBBBBBBBBBBBBBBB');
+    const failedMod = history().find((x) => x.name === 'mutating.bin')!;
+    expect(canResumeUpload(failedMod.id)).toBe(true);
+    let modResume!: Promise<unknown>;
+    await act(async () => {
+      modResume = resumeUpload(failedMod.id);
+      await vi.waitFor(() => expect(FakeUpload.requests.length).toBeGreaterThan(1));
+    });
+    const reqMod = FakeUpload.requests.at(-1)!;
+    expect(FakeUpload.abortedLeases).toContain(origId);
+    expect(reqMod.headers.get('X-Upload-Id')).not.toBe(origId);
+    expect(reqMod.url).not.toContain('offset=');
+    await act(async () => reqMod.sent());
+    expect(reqMod.pulled).toBe(20);
+    await act(async () => {
+      reqMod.respond(...ok('/home/u/proj/mutating.bin'));
+      expect(await modResume).toBe('/home/u/proj/mutating.bin');
+    });
+
+    // 2) Transient 503 on GET /uploads/:uploadId keeps the upload resumable without resetting to offset=0.
+    const f2 = new File(['0123456789abcdefghij'], 'lease503.bin', { lastModified: 1_700_000_000_000 });
+    let run2!: Promise<unknown>;
+    await act(async () => {
+      run2 = uploadFiles('ws2', [f2], '/home/u/proj');
+    });
+    const req2 = FakeUpload.requests.at(-1)!;
+    const id2 = req2.headers.get('X-Upload-Id')!;
+    FakeUpload.leases.set(id2, { offset: 10, totalBytes: 20, leaseExpiresAt: Date.now() + 60_000 });
+    await act(async () => req2.fail());
+    await act(async () => void (await run2));
+    const failed2 = history().find((x) => x.name === 'lease503.bin')!;
+    const reqCountBefore503 = FakeUpload.requests.length;
+
+    FakeUpload.leaseQueryReply = () => Response.json({ error: 'http_503', message: 'unavailable' }, { status: 503 });
+    await act(async () => {
+      expect(await resumeUpload(failed2.id)).toBeUndefined();
+    });
+    expect(FakeUpload.requests.length).toBe(reqCountBefore503); // never POSTed from offset 0!
+    expect(canResumeUpload(failed2.id)).toBe(true);
+
+    // Once GET /uploads/:uploadId recovers, manual resume proceeds from offset 10.
+    FakeUpload.leaseQueryReply = undefined;
+    let run2Ok!: Promise<unknown>;
+    await act(async () => {
+      run2Ok = resumeUpload(failed2.id);
+      await vi.waitFor(() => expect(FakeUpload.requests.length).toBe(reqCountBefore503 + 1));
+    });
+    const req2Res = FakeUpload.requests.at(-1)!;
+    expect(req2Res.url).toContain('offset=10');
+    await act(async () => req2Res.sent());
+    expect(req2Res.pulled).toBe(10);
+    await act(async () => {
+      req2Res.respond(...ok('/home/u/proj/lease503.bin'));
+      expect(await run2Ok).toBe('/home/u/proj/lease503.bin');
+    });
+
+    // 3) Retryable (503/offline) and no_space errors at offset=0 do NOT fall back to uploadDir;
+    //    legitimate directory refusal (403 denied) falls back with a fresh uploadId.
+    const countBeforeNoSpace = FakeUpload.requests.length;
+    let runNoSpace!: Promise<unknown>;
+    await act(async () => {
+      runNoSpace = uploadFiles('ws2', [file('full.bin', 10)], '/home/u/proj');
+    });
+    await act(async () => FakeUpload.requests.at(-1)!.respond(507, { error: 'no_space', message: 'disk full' }));
+    await act(async () => void (await runNoSpace));
+    expect(FakeUpload.requests.length).toBe(countBeforeNoSpace + 1); // no fallback request!
+
+    const countBeforeDenied = FakeUpload.requests.length;
+    let runDenied!: Promise<unknown>;
+    await act(async () => {
+      runDenied = uploadFiles('ws2', [file('ro.bin', 10)], '/readonly');
+    });
+    const deniedReq1 = FakeUpload.requests.at(-1)!;
+    const deniedId1 = deniedReq1.headers.get('X-Upload-Id')!;
+    await act(async () => deniedReq1.respond(403, { error: 'denied', message: 'permission denied' }));
+    await vi.waitFor(() => expect(FakeUpload.requests.length).toBe(countBeforeDenied + 2));
+    const fallbackReq = FakeUpload.requests.at(-1)!;
+    expect(fallbackReq.url).not.toContain('dir=');
+    expect(fallbackReq.headers.get('X-Upload-Id')).not.toBe(deniedId1);
+    expect(FakeUpload.abortedLeases).toContain(deniedId1);
+    await act(async () => {
+      fallbackReq.respond(...ok('/home/u/.veldr/uploads/ro.bin'));
+      expect(await runDenied).toEqual(['/home/u/.veldr/uploads/ro.bin']);
+    });
+  });
 });

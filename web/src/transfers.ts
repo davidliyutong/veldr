@@ -91,6 +91,7 @@ interface ResumableRecord {
   uploadId: string;
   serverFingerprint?: string;
   contentFingerprint?: string;
+  contentFingerprintPromise?: Promise<string>;
   /** Local File or RemoteFile for regular uploads. */
   readonly source?: UploadSource;
   /** PlacedUpload spec and next file index for explorer uploads. */
@@ -117,6 +118,9 @@ function isRetryableUploadError(e: unknown): boolean {
     return (
       e.code === 'offline' ||
       e.code === 'transport' ||
+      e.code === 'http_408' ||
+      e.code === 'http_429' ||
+      e.code === 'http_500' ||
       e.code === 'http_502' ||
       e.code === 'http_503' ||
       e.code === 'http_504' ||
@@ -195,7 +199,14 @@ function syncFingerprintOf(file: UploadSource): string {
 export async function runUpload(
   id: string,
   file: UploadSource,
-  resumeState?: { uploadId: string; serverFingerprint?: string; contentFingerprint?: string; dir?: string; skipAutoRetry?: boolean },
+  resumeState?: {
+    uploadId: string;
+    serverFingerprint?: string;
+    contentFingerprint?: string;
+    contentFingerprintPromise?: Promise<string>;
+    dir?: string;
+    skipAutoRetry?: boolean;
+  },
 ): Promise<string | undefined> {
   const x = find(id);
   const l = live.get(id);
@@ -209,8 +220,17 @@ export async function runUpload(
   l.uploadId = currentUploadId;
   l.leaseBase = leaseBase;
 
-  let contentFingerprintPromise: Promise<string> | undefined;
-  const ensureContentFingerprint = () => (contentFingerprintPromise ??= fingerprintUploadBody(file));
+  // Start capturing the initial head+tail content hash immediately without
+  // delaying the initial POST; backfill resumable record if it settles after a
+  // rapid disconnect so manual resume still detects in-place file edits.
+  let initialContentFp: string | undefined = resumeState?.contentFingerprint;
+  let activeContentFpPromise: Promise<string> =
+    resumeState?.contentFingerprintPromise ?? (initialContentFp ? Promise.resolve(initialContentFp) : fingerprintUploadBody(file));
+  void activeContentFpPromise.then((fp) => {
+    if (!initialContentFp) initialContentFp = fp;
+    const rec = resumable.get(id);
+    if (rec && !rec.contentFingerprint) rec.contentFingerprint = fp;
+  });
 
   const attempt = async (dir: string | undefined, offset: number) => {
     l.speed = new Speed(offset);
@@ -232,20 +252,21 @@ export async function runUpload(
     return st.path;
   };
 
-  let initialContentFp: string | undefined = resumeState?.contentFingerprint;
   const resolveResumeOffset = async (): Promise<number> => {
-    const prevContentFp = initialContentFp ?? (await ensureContentFingerprint());
+    const prevContentFp = initialContentFp ?? (await activeContentFpPromise);
     const freshFp = await fingerprintUploadBody(file);
     if (prevContentFp && freshFp !== prevContentFp) {
       // Source file changed on disk since pause/disconnect: abort stale lease and restart from 0.
       void abortUploadLease(leaseBase, currentUploadId);
       currentUploadId = newUploadId();
       initialContentFp = freshFp;
+      activeContentFpPromise = Promise.resolve(freshFp);
       currentServerFp = syncFingerprintOf(file);
       l.uploadId = currentUploadId;
       return 0;
     }
     initialContentFp = freshFp;
+    activeContentFpPromise = Promise.resolve(freshFp);
     const lease = await queryUploadLease(leaseBase, currentUploadId, l.ctl.signal);
     if (!lease || lease.offset <= 0 || lease.offset > file.size) return 0;
     return lease.offset;
@@ -256,8 +277,20 @@ export async function runUpload(
       try {
         return await attempt(activeDir, offset);
       } catch (e) {
-        if (e instanceof UploadCancelled || e instanceof UploadDisconnected) throw e;
+        if (
+          e instanceof UploadCancelled ||
+          e instanceof UploadDisconnected ||
+          isRetryableUploadError(e) ||
+          (e instanceof ApiError && e.code === 'no_space')
+        ) {
+          throw e;
+        }
         if (offset > 0) throw e;
+        // Directory refused the file (e.g. denied / not_found): clear any partial
+        // lease under activeDir and mint a fresh uploadId before falling back to uploadDir.
+        void abortUploadLease(leaseBase, currentUploadId);
+        currentUploadId = newUploadId();
+        l.uploadId = currentUploadId;
         activeDir = undefined;
         useStore.getState().toast(t('app.uploadDirFailed', { dir: x.dir!, error: errorText(e) }), showUploads(), undefined, 'error');
       }
@@ -267,19 +300,15 @@ export async function runUpload(
 
   patch(id, { started: x.started ?? Date.now(), uploadId: currentUploadId });
 
+  let needResolveOffset = Boolean(resumeState);
   let offset = 0;
-  if (resumeState) {
-    offset = await resolveResumeOffset();
-  } else {
-    // Compute head/tail content hash asynchronously without delaying the initial POST.
-    void ensureContentFingerprint().then((fp) => {
-      if (!initialContentFp) initialContentFp = fp;
-    });
-  }
-
   let autoAttempt = 0;
   for (;;) {
     try {
+      if (needResolveOffset) {
+        offset = await resolveResumeOffset();
+        needResolveOffset = false;
+      }
       const path = await runWithFallback(offset);
       end(id, { status: 'done', path });
       return path;
@@ -294,7 +323,7 @@ export async function runUpload(
         const delayMs = AUTO_RESUME_DELAYS_MS[autoAttempt++]!;
         try {
           await sleepAbortable(delayMs, l.ctl.signal);
-          offset = await resolveResumeOffset();
+          needResolveOffset = true;
           continue;
         } catch (waitErr) {
           if (waitErr instanceof UploadCancelled) {
@@ -313,6 +342,7 @@ export async function runUpload(
           uploadId: currentUploadId,
           serverFingerprint: currentServerFp,
           contentFingerprint: initialContentFp,
+          contentFingerprintPromise: activeContentFpPromise,
           source: file,
         });
       }
@@ -375,7 +405,14 @@ export async function uploadPlaced(m: string, items: PlacedUpload[]): Promise<Ar
 async function runPlaced(
   id: string,
   it: PlacedUpload,
-  resumeFrom?: { index: number; done: number; uploadId: string; serverFingerprint?: string; contentFingerprint?: string },
+  resumeFrom?: {
+    index: number;
+    done: number;
+    uploadId: string;
+    serverFingerprint?: string;
+    contentFingerprint?: string;
+    contentFingerprintPromise?: Promise<string>;
+  },
 ): Promise<string | undefined> {
   const x = find(id);
   const l = live.get(id);
@@ -389,7 +426,16 @@ async function runPlaced(
   let last: string | undefined;
   const failed: Array<[string, unknown]> = [];
   let disconnectedAt:
-    { index: number; done: number; uploadId: string; serverFingerprint?: string; contentFingerprint?: string; sent: number } | undefined;
+    | {
+        index: number;
+        done: number;
+        uploadId: string;
+        serverFingerprint?: string;
+        contentFingerprint?: string;
+        contentFingerprintPromise?: Promise<string>;
+        sent: number;
+      }
+    | undefined;
 
   for (let k = startIndex; k < it.files.length; k++) {
     const f = it.files[k];
@@ -400,31 +446,43 @@ async function runPlaced(
     let fileServerFp =
       k === startIndex && resumeFrom ? resumeFrom.serverFingerprint : canFingerprint ? syncFingerprintOf(fullSource) : undefined;
     let fileContentFp = k === startIndex && resumeFrom ? resumeFrom.contentFingerprint : undefined;
+    let fileContentFpPromise: Promise<string> | undefined =
+      k === startIndex && resumeFrom
+        ? (resumeFrom.contentFingerprintPromise ?? (fileContentFp ? Promise.resolve(fileContentFp) : undefined))
+        : canFingerprint
+          ? fingerprintUploadBody(fullSource)
+          : undefined;
+    if (fileContentFpPromise) {
+      void fileContentFpPromise.then((fp) => {
+        if (!fileContentFp) fileContentFp = fp;
+        const rec = resumable.get(id);
+        if (rec && !rec.contentFingerprint) rec.contentFingerprint = fp;
+      });
+    }
     let offset = 0;
-    if (canFingerprint) {
-      if (k === startIndex && resumeFrom) {
+    let fileSent = k === startIndex && resumeFrom ? Math.max(0, x.sent - base) : 0;
+    l.uploadId = fileUploadId;
+    l.startedUpload = true;
+    try {
+      if (canFingerprint && k === startIndex && resumeFrom) {
+        const prevContentFp = fileContentFp ?? (fileContentFpPromise ? await fileContentFpPromise : undefined);
         const freshFp = await fingerprintUploadBody(fullSource);
-        if (fileContentFp && freshFp !== fileContentFp) {
+        if (prevContentFp && freshFp !== prevContentFp) {
           void abortUploadLease(leaseBase, fileUploadId);
           fileUploadId = newUploadId();
+          l.uploadId = fileUploadId;
           fileContentFp = freshFp;
+          fileContentFpPromise = Promise.resolve(freshFp);
           fileServerFp = syncFingerprintOf(fullSource);
           offset = 0;
         } else {
           fileContentFp = freshFp;
+          fileContentFpPromise = Promise.resolve(freshFp);
           const lease = await queryUploadLease(leaseBase, fileUploadId, l.ctl.signal);
           offset = lease && lease.offset > 0 && lease.offset <= f.size ? lease.offset : 0;
         }
-      } else {
-        void fingerprintUploadBody(fullSource).then((fp) => {
-          fileContentFp = fp;
-        });
+        fileSent = offset;
       }
-    }
-    l.uploadId = fileUploadId;
-    l.startedUpload = true;
-    let fileSent = offset;
-    try {
       last = await it.send(k, {
         signal: l.ctl.signal,
         uploadId: fileUploadId,
@@ -449,6 +507,7 @@ async function runPlaced(
           uploadId: fileUploadId,
           serverFingerprint: fileServerFp,
           contentFingerprint: fileContentFp,
+          contentFingerprintPromise: fileContentFpPromise,
           sent: base + fileSent,
         };
         failed.push([f.name, e]);
@@ -474,6 +533,7 @@ async function runPlaced(
         uploadId: disconnectedAt.uploadId,
         serverFingerprint: disconnectedAt.serverFingerprint,
         contentFingerprint: disconnectedAt.contentFingerprint,
+        contentFingerprintPromise: disconnectedAt.contentFingerprintPromise,
         placed: it,
         placedIndex: disconnectedAt.index,
         placedDone: disconnectedAt.done,
@@ -516,6 +576,7 @@ export async function resumeUpload(id: string): Promise<string | undefined> {
       uploadId: rec.uploadId,
       serverFingerprint: rec.serverFingerprint,
       contentFingerprint: rec.contentFingerprint,
+      contentFingerprintPromise: rec.contentFingerprintPromise,
       dir: rec.dir,
       skipAutoRetry: true,
     });
@@ -527,6 +588,7 @@ export async function resumeUpload(id: string): Promise<string | undefined> {
       uploadId: rec.uploadId,
       serverFingerprint: rec.serverFingerprint,
       contentFingerprint: rec.contentFingerprint,
+      contentFingerprintPromise: rec.contentFingerprintPromise,
     });
   }
   return undefined;

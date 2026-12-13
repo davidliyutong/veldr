@@ -692,15 +692,63 @@ describe('downloads panel', () => {
     const lease = (await qRes.json()) as { uploadId: string; offset: number; totalBytes: number };
     expect(lease).toMatchObject({ uploadId, offset: 10, totalBytes: payload.length });
 
-    // Resume the remaining 10 bytes.
+    // Resuming with a mismatched sourceFingerprint is rejected with 409 upload_mismatch.
+    const badFpRes = await fetch(
+      `${fc.url}/api/m/local/upload?name=resumed.bin&dir=${pathParam}&uploadId=${uploadId}&offset=10&totalBytes=${payload.length}&sourceFingerprint=fp-http-WRONG`,
+      { method: 'POST', body: payload.subarray(10) },
+    );
+    expect(badFpRes.status).toBe(409);
+    expect(((await badFpRes.json()) as { error: string }).error).toBe('upload_mismatch');
+
+    // Resume the remaining 10 bytes with matching sourceFingerprint.
     const rRes = await fetch(
-      `${fc.url}/api/m/local/upload?name=resumed.bin&dir=${pathParam}&uploadId=${uploadId}&offset=10&totalBytes=${payload.length}&fingerprint=fp-http-1`,
+      `${fc.url}/api/m/local/upload?name=resumed.bin&dir=${pathParam}&uploadId=${uploadId}&offset=10&totalBytes=${payload.length}&sourceFingerprint=fp-http-1`,
       { method: 'POST', body: payload.subarray(10) },
     );
     expect(rRes.status).toBe(200);
     const done = (await rRes.json()) as { path: string; size: number };
     expect([done.path, done.size]).toEqual([`${REMOTE}/leased-http/resumed.bin`, payload.length]);
     expect(readFileSync(join(into, 'resumed.bin'), 'utf8')).toBe(payload.toString('utf8'));
+
+    // Resuming an upload with no dir (upload_dir fallback / pasted files) targets a deterministic filename derived from uploadId.
+    const noDirId = 'http-lease-nodir1';
+    const noDirPayload = Buffer.from('pasted-image-bytes!!');
+    const uploadsDisk = join(dir, 'uploads');
+    const sNoDir = connect(port, '127.0.0.1');
+    sNoDir.on('error', () => {});
+    sNoDir.write(
+      `POST /api/m/local/upload?name=paste.png HTTP/1.1\r\n` +
+        `Host: 127.0.0.1:${port}\r\n` +
+        `X-Upload-Id: ${noDirId}\r\n` +
+        `X-Upload-Total: ${noDirPayload.length}\r\n` +
+        `X-Upload-Fingerprint: fp-nodir-1\r\n` +
+        `Content-Length: ${noDirPayload.length}\r\n\r\n`,
+    );
+    sNoDir.write(noDirPayload.subarray(0, 10));
+    await waitFor('no-dir partial temp written to 10 bytes', () => {
+      const f = readdirSync(uploadsDisk).find((n) => n.startsWith(`.${SLUG}-upload-`));
+      return !!f && readFileSync(join(uploadsDisk, f)).length === 10;
+    });
+    sNoDir.destroy();
+
+    const noDirQuery = await fetch(`${fc.url}/api/m/local/uploads/${noDirId}`);
+    expect(noDirQuery.status).toBe(200);
+    expect((await noDirQuery.json()) as { offset: number }).toMatchObject({
+      uploadId: noDirId,
+      offset: 10,
+      totalBytes: noDirPayload.length,
+    });
+
+    const noDirResume = await fetch(
+      `${fc.url}/api/m/local/upload?name=paste.png&uploadId=${noDirId}&offset=10&totalBytes=${noDirPayload.length}&sourceFingerprint=fp-nodir-1`,
+      { method: 'POST', body: noDirPayload.subarray(10) },
+    );
+    expect(noDirResume.status).toBe(200);
+    const noDirDone = (await noDirResume.json()) as { path: string; size: number };
+    expect(noDirDone.size).toBe(noDirPayload.length);
+    expect(noDirDone.path).toStartWith(`${REMOTE}/uploads/`);
+    expect(noDirDone.path).toEndWith('-paste.png');
+    expect(readFileSync(fromRemote(noDirDone.path), 'utf8')).toBe(noDirPayload.toString('utf8'));
 
     // Explicit DELETE /uploads/:uploadId aborts and deletes an active/staged partial upload.
     const abortId = 'http-lease-abort2';

@@ -1,7 +1,7 @@
 // Names and paths of transfers: the names uploads get on a machine, the
 // paths of a download and the name of its archive. Paths on machines are
 // POSIX (node:path's posix).
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
 
 /** p normalized without a trailing "/": no ".", "..", repeated or
@@ -46,14 +46,20 @@ function stamp(t: Date): string {
 
 /** A unique, shell-friendly name for an upload into the machine's upload
  * directory: several clipboard images are all called "image.png", so a
- * time alone would let one overwrite another. */
-export function uploadName(original: string, now: Date): string {
+ * time alone would let one overwrite another. When `uploadId` is given for a
+ * resumable upload, the prefix is derived deterministically from `uploadId` so
+ * resumed attempts target the exact same path without overwriting collisions. */
+export function uploadName(original: string, now: Date, uploadId?: string): string {
   let base = posix
     .basename(original)
     .replace(/[^A-Za-z0-9._-]+/g, '_')
     .replace(/^[._]+|[._]+$/g, '');
   if (base === '') base = 'upload';
   if (base.length > 80) base = base.slice(-80);
+  if (uploadId) {
+    const tag = createHash('sha256').update(uploadId).digest('hex').slice(0, 16);
+    return `upload-${tag}-${base}`;
+  }
   return `${stamp(now)}-${randomBytes(4).toString('hex')}-${base}`;
 }
 
@@ -82,11 +88,16 @@ export function keptName(original: string): string {
  * name, which the agent makes unique, never replacing a file. Throws an
  * Error for a relative dir. */
 export function uploadTarget(
-  q: { name: string; dir: string },
+  q: { name: string; dir: string; uploadId?: string },
   uploadDir: string,
   now: Date,
 ): { path: string; mkdirs?: true; unique?: true } {
-  if (q.dir === '') return { path: cleanPath(posix.join(uploadDir, uploadName(q.name, now))), mkdirs: true };
+  if (q.dir === '') {
+    if (q.uploadId) {
+      return { path: cleanPath(posix.join(uploadDir, uploadName(q.name, now, q.uploadId))), mkdirs: true, unique: true };
+    }
+    return { path: cleanPath(posix.join(uploadDir, uploadName(q.name, now))), mkdirs: true };
+  }
   if (!q.dir.startsWith('/') && q.dir !== '~' && !q.dir.startsWith('~/')) throw new Error('dir must be absolute');
   return { path: cleanPath(posix.join(q.dir, keptName(q.name))), unique: true };
 }
