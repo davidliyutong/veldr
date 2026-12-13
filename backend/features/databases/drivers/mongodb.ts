@@ -6,18 +6,33 @@
 import { MongoClient, ObjectId, type MongoClientOptions } from 'mongodb';
 import { Fail } from '#kernel/fail.ts';
 import { classifySystemError } from '#shared/lib/syserr.ts';
-import { assertMongoCollection, buildMongoFilter, buildMongoOptimisticMatch, buildMongoSort, sanitizeMongoDoc } from '../query.ts';
 import {
+  assertMongoCollection,
+  assertMongoField,
+  buildMongoFilter,
+  buildMongoOptimisticMatch,
+  buildMongoSort,
+  sanitizeMongoDoc,
+} from '../query.ts';
+import {
+  assertNoTruncatedKeyOrChanges,
   ConflictFail,
   engineFail,
+  extractTruncatedRefs,
   DEFAULT_PAGE_SIZE,
   isBytesTag,
   isOidTag,
+  isTruncatedRef,
+  materializeFullCell,
+  MAX_CELL_EXPORT_BYTES,
+  MAX_CELL_FULL_BYTES,
   MAX_PAGE,
   MAX_PAGE_SIZE,
   normalizeRow,
+  normalizeRowsBounded,
   QueryFailCode,
   sanitizeDbError,
+  verifyTruncatedColumns,
   type DbColumn,
   type DbConnectionSummary,
   type DbCredentials,
@@ -27,6 +42,8 @@ import {
   type DeleteRowInput,
   type DeleteRowResult,
   type DeleteRowsInput,
+  type FetchCellInput,
+  type FetchCellResult,
   type InsertRowInput,
   type InsertRowResult,
   type QueryRowsInput,
@@ -218,7 +235,7 @@ export class MongoDriver implements DbDriver {
         .sort((a, b) => a.localeCompare(b));
       const objects: DbObject[] = [];
       for (const name of names) {
-        const sample = (await this.#db.collection(name).find({}).limit(20).toArray()).map(normalizeRow);
+        const sample = (await this.#db.collection(name).find({}).limit(20).toArray()).map((r) => normalizeRow(r));
         objects.push({
           name,
           kind: 'collection',
@@ -252,7 +269,7 @@ export class MongoDriver implements DbDriver {
         .skip((page - 1) * pageSize)
         .limit(pageSize)
         .toArray();
-      const rows = rawDocs.map(normalizeRow);
+      const rows = normalizeRowsBounded(rawDocs, { primaryKeys: ['_id'] });
       return {
         columns: inferColumns(rows),
         rows,
@@ -263,6 +280,24 @@ export class MongoDriver implements DbDriver {
         primaryKeys: ['_id'],
         readOnly: this.readOnly,
       };
+    } catch (e) {
+      throw mapMongoError(e);
+    }
+  }
+
+  async fetchCell(input: FetchCellInput): Promise<FetchCellResult> {
+    this.#assertOpen();
+    try {
+      const colName = await this.#assertCollectionExists(input.table);
+      if (!Object.hasOwn(input.key, '_id') || input.key._id === null || input.key._id === undefined || isTruncatedRef(input.key._id)) {
+        throw new Fail('bad_request', 400, 'missing or invalid _id key for MongoDB document');
+      }
+      const field = assertMongoField(input.column, 'cell field');
+      const col = this.#db.collection(colName);
+      const doc = await col.findOne({ _id: { $eq: coerceMongoValue('_id', input.key._id) } });
+      if (!doc) throw new Fail('not_found', 404, 'document not found');
+      const cap = Math.min(Math.max(1, input.maxBytes ?? MAX_CELL_FULL_BYTES), MAX_CELL_EXPORT_BYTES);
+      return materializeFullCell(doc[field], cap);
     } catch (e) {
       throw mapMongoError(e);
     }
@@ -292,10 +327,19 @@ export class MongoDriver implements DbDriver {
     try {
       const colName = await this.#assertCollectionExists(input.table);
       const col = this.#db.collection(colName);
-      const match = buildMongoOptimisticMatch(input.key, input.original, coerceMongoValue);
+      assertNoTruncatedKeyOrChanges(input.key, ['_id'], input.original, input.changes);
+      let match = buildMongoOptimisticMatch(input.key, input.original, coerceMongoValue);
       const setDoc = sanitizeMongoDoc(coerceMongoValue('', input.changes) as Record<string, unknown>, { allowId: false });
       if (Object.keys(setDoc).length === 0) {
         throw new Fail('bad_request', 400, 'at least one field change is required');
+      }
+      const truncatedRefs = extractTruncatedRefs(input.original);
+      if (truncatedRefs.length > 0) {
+        const cur = await col.findOne({ _id: { $eq: coerceMongoValue('_id', input.key._id) } });
+        if (!cur) throw new ConflictFail(null);
+        if (!verifyTruncatedColumns(cur, truncatedRefs)) throw new ConflictFail(normalizeRow(cur));
+        const extra = truncatedRefs.map(([k]) => ({ [k]: { $eq: cur[k] } }));
+        match = { $and: [match, ...extra] };
       }
       const res = await col.updateOne(match, { $set: setDoc });
       if (res.matchedCount === 0) {
@@ -318,7 +362,15 @@ export class MongoDriver implements DbDriver {
     try {
       const colName = await this.#assertCollectionExists(input.table);
       const col = this.#db.collection(colName);
-      const match = buildMongoOptimisticMatch(input.key, input.original, coerceMongoValue);
+      let match = buildMongoOptimisticMatch(input.key, input.original, coerceMongoValue);
+      const truncatedRefs = extractTruncatedRefs(input.original);
+      if (truncatedRefs.length > 0) {
+        const cur = await col.findOne({ _id: { $eq: coerceMongoValue('_id', input.key._id) } });
+        if (!cur) throw new ConflictFail(null);
+        if (!verifyTruncatedColumns(cur, truncatedRefs)) throw new ConflictFail(normalizeRow(cur));
+        const extra = truncatedRefs.map(([k]) => ({ [k]: { $eq: cur[k] } }));
+        match = { $and: [match, ...extra] };
+      }
       const res = await col.deleteOne(match);
       if (res.deletedCount === 0) {
         const cur = await col.findOne({ _id: { $eq: coerceMongoValue('_id', input.key._id) } });
@@ -341,7 +393,19 @@ export class MongoDriver implements DbDriver {
     try {
       const colName = await this.#assertCollectionExists(input.table);
       const col = this.#db.collection(colName);
-      const matches = input.rows.map((r) => buildMongoOptimisticMatch(r.key, r.original, coerceMongoValue));
+      const matches: Record<string, unknown>[] = [];
+      for (const r of input.rows) {
+        let match = buildMongoOptimisticMatch(r.key, r.original, coerceMongoValue);
+        const truncatedRefs = extractTruncatedRefs(r.original);
+        if (truncatedRefs.length > 0) {
+          const cur = await col.findOne({ _id: { $eq: coerceMongoValue('_id', r.key._id) } });
+          if (!cur) throw new ConflictFail(null);
+          if (!verifyTruncatedColumns(cur, truncatedRefs)) throw new ConflictFail(normalizeRow(cur));
+          const extra = truncatedRefs.map(([k]) => ({ [k]: { $eq: cur[k] } }));
+          match = { $and: [match, ...extra] };
+        }
+        matches.push(match);
+      }
       const filter = matches.length === 1 ? matches[0]! : { $or: matches };
       if ((await col.countDocuments(filter)) < matches.length) {
         for (const [i, match] of matches.entries()) {

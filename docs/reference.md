@@ -586,8 +586,10 @@ The databases plugin ([50](features/50-database-viewer.md)).
 | `POST /api/p/databases/connections/{connId}/test`, `DELETE /api/p/databases/connections/{connId}/session` | Tests a connection; closes its session. |
 | `GET /api/p/databases/connections/{connId}/schema` | Tables, views or collections and their columns. |
 | `GET /api/p/databases/connections/{connId}/rows`, `POST /api/p/databases/connections/{connId}/rows`, `PATCH /api/p/databases/connections/{connId}/rows`, `POST /api/p/databases/connections/{connId}/rows/delete`, `POST /api/p/databases/connections/{connId}/rows/delete-many` | Rows: read, insert, update, delete one, delete several. |
+| `POST /api/p/databases/connections/{connId}/cell` | Reads or exports one full cell value by primary key (bounded; used for cells truncated in row pages). |
 | `GET /api/m/{id}/p/databases/sqlite/schema` | The tables of a SQLite file on a machine. |
 | `GET /api/m/{id}/p/databases/sqlite/rows`, `POST /api/m/{id}/p/databases/sqlite/rows`, `PATCH /api/m/{id}/p/databases/sqlite/rows`, `POST /api/m/{id}/p/databases/sqlite/rows/delete`, `POST /api/m/{id}/p/databases/sqlite/rows/delete-many` | Its rows, as a connection's. |
+| `POST /api/m/{id}/p/databases/sqlite/cell` | Reads or exports one full SQLite cell value by primary key. |
 | `DELETE /api/m/{id}/p/databases/sqlite/session` | Closes the file. |
 
 ### Agent collaboration

@@ -191,6 +191,28 @@ export interface RowRef {
   original: Record<string, unknown>;
 }
 
+/** Truncated cell stub returned by the server when a cell exceeds the 64 KiB preview cap. */
+export interface TruncatedCellValue {
+  truncated: true;
+  byteLength: number;
+  sha256: string;
+  preview: string;
+}
+
+/** Digest reference sent in `original` for truncated cells during UPDATE/DELETE. */
+export interface TruncatedOriginalRef {
+  truncated: true;
+  byteLength: number;
+  sha256: string;
+}
+
+export interface FetchCellResult {
+  value: unknown;
+  byteLength: number;
+  sha256: string;
+  kind: 'text' | 'bytes' | 'json' | 'null' | 'primitive';
+}
+
 /** A failed request: its code, the hub's message for the log and the
  * status; a conflict's row as it is now (null: it is gone), and what the
  * database engine said (detail, its own words). */
@@ -249,6 +271,11 @@ export const databasesApi = {
   schema: (connId: string, signal?: AbortSignal) => send<DbSchemaResult>(`${connBase(connId)}/schema`, read(signal)),
   queryRows: (connId: string, params: QueryRowsParams, signal?: AbortSignal) =>
     send<QueryRowsResult>(`${connBase(connId)}/rows?${rowsSearchParams(params)}`, read(signal)),
+  fetchCell: (
+    connId: string,
+    body: { schema?: string; table: string; key: Record<string, unknown>; column: string },
+    signal?: AbortSignal,
+  ) => send<FetchCellResult>(`${connBase(connId)}/cell`, { ...jsonInit('POST', body), signal }),
   insertRow: (connId: string, body: { schema?: string; table: string; values: Record<string, unknown> }) =>
     send<{ inserted: number; row?: Record<string, unknown> }>(`${connBase(connId)}/rows`, jsonInit('POST', body)),
   updateRow: (
@@ -272,6 +299,8 @@ export const databasesApi = {
     send<DbSchemaResult>(`${sqliteBase(m)}/schema?${new URLSearchParams({ path }).toString()}`, read(signal)),
   sqliteRows: (m: string, path: string, params: QueryRowsParams, signal?: AbortSignal) =>
     send<QueryRowsResult>(`${sqliteBase(m)}/rows?${rowsSearchParams(params, { path })}`, read(signal)),
+  sqliteFetchCell: (m: string, body: { path: string; table: string; key: Record<string, unknown>; column: string }, signal?: AbortSignal) =>
+    send<FetchCellResult>(`${sqliteBase(m)}/cell`, { ...jsonInit('POST', body), signal }),
   sqliteInsertRow: (m: string, body: { path: string; table: string; values: Record<string, unknown>; allowWrite: boolean }) =>
     send<{ inserted: number; row?: Record<string, unknown> }>(`${sqliteBase(m)}/rows`, jsonInit('POST', body)),
   sqliteUpdateRow: (
@@ -340,9 +369,33 @@ export const isBytesValue = (v: unknown): v is { $type: typeof BYTES_TAG; base64
 export const isObjectIdValue = (v: unknown): v is { $oid: string } =>
   isRecord(v) && typeof v.$oid === 'string' && Object.keys(v).length === 1;
 
+/** A cell stub truncated by the server because it exceeded MAX_CELL_PREVIEW_BYTES. */
+export const isTruncatedCell = (v: unknown): v is TruncatedCellValue =>
+  isRecord(v) && v.truncated === true && typeof v.byteLength === 'number' && typeof v.sha256 === 'string' && typeof v.preview === 'string';
+
+/** Converts a loaded row into the `original` payload for UPDATE/DELETE:
+ * truncated columns carry `{ truncated: true, sha256, byteLength }` (without
+ * preview) so the server verifies them by digest inside the transaction. */
+export function toOriginalRef(row: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(row)) {
+    out[k] = isTruncatedCell(v) ? ({ truncated: true, sha256: v.sha256, byteLength: v.byteLength } satisfies TruncatedOriginalRef) : v;
+  }
+  return out;
+}
+
 /** Formats a cell value for grid display. */
 export function formatCellValue(v: unknown): { text: string; isNull: boolean } {
   if (v === null || v === undefined) return { text: t('databases.rows.null'), isNull: true };
+  if (isTruncatedCell(v)) {
+    const snippet = v.preview.slice(0, 120);
+    return {
+      text: snippet
+        ? t('databases.rows.truncatedPreview', { preview: snippet, n: v.byteLength })
+        : t('databases.rows.truncated', { n: v.byteLength }),
+      isNull: false,
+    };
+  }
   if (isBytesValue(v)) {
     const approx = Math.floor((v.base64.replace(/=+$/, '').length * 3) / 4);
     return { text: t('databases.rows.bytes', { n: approx }), isNull: false };

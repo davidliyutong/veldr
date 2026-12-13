@@ -45,8 +45,9 @@ The packages meet at named modules only (`scripts/check.sh` and `backend/scripts
 
 Every route, WebSocket endpoint, event type and setting belongs to the UI half (`ui`: local UI preferences, keybindings, Web Apps, the UI's event channel) or the backend half (`backend`: machines, terminals, chats, files, authorization, everything users share). The split serves remote mode: a desktop window of a remote hub takes its UI half from the app's built-in hub and its backend half from the remote hub over hublink, so preferences stay the user's own and only the backend half is a contract across releases ([46](features/46-remote-mode.md)).
 
-- `backend/kernel/ownership.ts` names every endpoint's and event's owner. It has no imports, because the desktop shell routes each window's requests by it.
-- UI-half modules import no backend internals, and every UI setting is `scope: 'app'`; `backend/scripts/ownership.ts` (`make check`) checks both and that every live endpoint, event and setting has an owner.
+- Route ownership, access-target categories, `/ws` events and error codes are declared in place on `defineFeature`, route registrations (`ctx.route`, `ctx.meta`, `routeMeta`) and each feature's `protocol.ts`. `make tokens` evaluates the composed hub directly (no source-text scraping) to generate the zero-import `backend/kernel/ownership.ts` table (imported by the desktop shell and `backend/kernel/access/target.ts`) and `spec/hub-api/snapshot.json`.
+- UI-half modules import no backend internals, and every UI setting is `scope: 'app'`; `backend/scripts/ownership.ts` (`make check`) checks both, that `ownership.ts` stays zero-import and in sync with live declarations, and that every live endpoint, event and setting is classified.
+- Managed external dependencies (`claude-agent-sdk`, `code-server`, `ai-runtime`, `model-catalog`, `subscription-gates`) share pure pin tables (`backend/shared/artifacts/pins/`) and a unified `DependencyDescriptor<TPin>` registry (`backend/shared/artifacts/descriptors.ts`) so `features/deps` needs no cross-feature imports (`spec/allowlists/backend-layers.json` stays empty).
 - The UI's static files belong to neither half: the desktop shell carries them and serves them to its windows; no hub serves them.
 
 ## Desktop app

@@ -38,6 +38,24 @@ export const Code = {
   NoCore: 'no_core',
 } as const;
 
+/** Client-call failure codes returned on `/api/v1/term` besides `Code`. */
+export const ClientCode = {
+  Busy: 'busy',
+  NotFound: 'not_found',
+  Refused: 'refused',
+  Unavailable: 'unavailable',
+  Usage: 'usage',
+} as const;
+
+/** Public inbound message types (`t`) accepted on `/api/v1/term`. */
+export const INBOUND_TYPES = ['ack', 'attach', 'call', 'detach', 'facts', 'focus', 'opens', 'ping', 'resize', 'sub', 'unsub'] as const;
+
+/** Public outbound message types (`t`) emitted on `/api/v1/term`. */
+export const OUTBOUND_TYPES = ['attached', 'backend', 'closed', 'event', 'open', 'pong', 'res', 'snapshot'] as const;
+
+/** Every error code emitted on `/api/v1/term`. */
+export const TERM_ERROR_CODES = [...Object.values(Code), ...Object.values(ClientCode)] as const;
+
 /** A text message from a client: absent members and nulls are empty (0,
  * "", false). */
 export interface Inbound {
@@ -62,6 +80,29 @@ export interface Inbound {
    * none (a client that only reads, the phone's home list). */
   passive: boolean;
 }
+
+/** Public JSON fields parsed on inbound `/api/v1/term` messages (checked exhaustively against `Inbound`). */
+export const INBOUND_FIELDS = [
+  'cols',
+  'display',
+  'focused',
+  'history',
+  'm',
+  'method',
+  'n',
+  'observe',
+  'params',
+  'passive',
+  'rid',
+  'rows',
+  's',
+  't',
+  'terminal',
+] as const satisfies readonly (keyof Inbound)[];
+
+// Compile-time guard: fails if a field is added to `Inbound` without updating `INBOUND_FIELDS`.
+const _assertAllInboundFieldsDeclared: Exclude<keyof Inbound, (typeof INBOUND_FIELDS)[number]> extends never ? true : never = true;
+void _assertAllInboundFieldsDeclared;
 
 const isInt = (v: unknown): v is number => Number.isSafeInteger(v);
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);

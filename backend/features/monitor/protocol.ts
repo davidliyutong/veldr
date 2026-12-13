@@ -162,3 +162,20 @@ export const monitorProtocol = defineProtocol('monitor', {
     timeoutMs: 30_000,
   },
 });
+
+/** Public HTTP/protocol error codes emitted by the system monitor feature. */
+export const ERROR_CODES = [
+  'bad_request',
+  'fs_unsupported',
+  'invalid_pid',
+  'invalid_signal',
+  'not_found',
+  'not_removable',
+  'permission_denied',
+  'polkit_denied',
+  'signal_failed',
+  'udisks_missing',
+  'unsupported',
+  'volume_busy',
+  'volume_failed',
+] as const;

@@ -43,7 +43,7 @@ import { besideSettings, settingsPath } from '#kernel/config/paths.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { settingsRoutes } from '#kernel/config/routes.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
-import type { FeatureDef } from '#kernel/feature.ts';
+import { routeMeta, type FeatureDef } from '#kernel/feature.ts';
 import { createHub, type Hub } from '#kernel/hub.ts';
 import type { Ctx } from '#kernel/http/env.ts';
 import type { Guard } from '#kernel/http/guard.ts';
@@ -127,24 +127,16 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
   // Every way to reach a model, and what each feature uses (first: the
   // features that serve or use its entries set up after it).
   const providers = providersFeature({ purposes: [...CHAT_PURPOSES, ...AI_PURPOSES] });
-  let chat!: ReturnType<typeof chatFeature>;
   // Managed external dependency channels, manual pin overrides & doctor.
   const deps = depsFeature({
     offline: o.chatSdk?.offline ?? o.ai?.offline ?? (o.codeServer as { offline?: boolean } | undefined)?.offline,
     npmRegistry: o.chatSdk?.registry,
     registry: providers.registry,
-    machineSdkStatus: (m) => chat.sdkStatus(m),
   });
   let collab!: ReturnType<typeof collabFeature>;
-  chat = chatFeature({
-    sdk: {
-      ...o.chatSdk,
-      resolvePin: () => deps.effectiveClaudeSdk(),
-      extraSeedDirs: () => {
-        const dir = deps.artifactDir('claude-agent-sdk');
-        return dir ? [dir] : [];
-      },
-    },
+  const chat = chatFeature({
+    sdk: o.chatSdk,
+    deps,
     registry: providers.registry,
     workspaceEnv: (m, ws, client) => vault.workspaceEnv(m, ws, 'chat', client),
     managedConfig: (m, ws) => collab.managedConfigState(m, ws),
@@ -174,8 +166,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     gui,
     ...vscodeFeatures({
       ...o.codeServer,
-      resolvePin: () => deps.effectiveCodeServer(),
-      onDepsChange: (fn) => deps.onChange(fn),
+      deps,
       bridgeVSIX: () => payloads.bridgeVSIX(),
     }),
     browserFeature(),
@@ -192,19 +183,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     aiFeature({
       ...o.ai,
       registry: providers.registry,
-      resolveAiRuntime: () => deps.effectiveAiRuntime().release,
-      aiRuntimeExtraSeedDirs: () => {
-        const dir = deps.artifactDir('ai-runtime');
-        return dir ? [dir] : [];
-      },
-      resolveModelCatalog: () => deps.effectiveModelCatalog().models,
-      resolveSubscriptionGates: () => deps.effectiveSubscriptionGate().gates,
-      resolveClaudeSdk: () => deps.effectiveClaudeSdk(),
-      claudeSdkExtraSeedDirs: () => {
-        const dir = deps.artifactDir('claude-agent-sdk');
-        return dir ? [dir] : [];
-      },
-      onDepsChange: (fn) => deps.onChange(fn),
+      deps,
     }),
     whiteboardFeature(),
     databasesFeature(),
@@ -309,10 +288,11 @@ export function hostRoutes(
       })
       .map((e) => ({ chosen: basename(e.path), others: e.others.map((other) => basename(other)) }));
   };
+  const configMeta = routeMeta({ owner: 'backend', operation: 'hub', isBootstrapRead: true });
   // Backend-only runtime config (build version, authorization level,
   // capabilities, SSH login support, and the hub's name, which a paired
   // phone reads on every connection to name the hub by).
-  hub.http.app.get('/api/backend/config', (c) => {
+  hub.http.app.get('/api/backend/config', configMeta, (c) => {
     const ambiguousDbs = c.var.hubLevel === 'admin' ? ambiguousHubDbs() : [];
     return c.json({
       version: VERSION,
@@ -326,7 +306,7 @@ export function hostRoutes(
     });
   });
   // Combined legacy config kept for all-in-one callers; UI-side info lives at GET /api/ui/config.
-  hub.http.app.get('/api/config', (c) =>
+  hub.http.app.get('/api/config', configMeta, (c) =>
     c.json({
       name: NAME,
       slug: SLUG,

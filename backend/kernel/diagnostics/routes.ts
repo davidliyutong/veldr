@@ -12,7 +12,7 @@ import { Op } from '#shared/proto/agentproto/index.ts';
 import { atLeast, type Access } from '../access/index.ts';
 import { Caller } from '../access/caller.ts';
 import { Fail, forbidden } from '../fail.ts';
-import type { Http } from '../http/app.ts';
+import { routeMeta, type Http } from '../http/app.ts';
 import type { Ctx } from '../http/env.ts';
 import type { Machines } from '../machines/manager.ts';
 import { AgentError } from '../machines/transport/session.ts';
@@ -70,8 +70,9 @@ function buildAuthorizer(c: Ctx, access: Access) {
 }
 
 export function diagnosticRoutes(http: Http, d: DiagnosticRoutesDeps): void {
+  const diagMeta = routeMeta({ owner: 'backend', operation: 'machines' });
   // Global + authorized machine diagnostic entries.
-  http.app.get('/api/diagnostics', (c) => {
+  http.app.get('/api/diagnostics', diagMeta, (c) => {
     if (c.var.deviceClass === 'mobile') {
       throw new Fail('device_class_denied', 403, 'operation not allowed for this device class');
     }
@@ -104,7 +105,7 @@ export function diagnosticRoutes(http: Http, d: DiagnosticRoutesDeps): void {
   });
 
   // Admin-only clear of the hub diagnostic ring buffer.
-  http.app.delete('/api/diagnostics', http.mutating('diagnostics.clear', {}, 'admin'), (c) => {
+  http.app.delete('/api/diagnostics', diagMeta, http.mutating('diagnostics.clear', {}, 'admin'), (c) => {
     if (c.var.hubLevel !== 'admin') throw forbidden();
     d.diagnostics.clear();
     return c.json({ ok: true });
@@ -112,7 +113,7 @@ export function diagnosticRoutes(http: Http, d: DiagnosticRoutesDeps): void {
 
   // Machine-scoped diagnostic entries (accessible to tag-scoped operate/admin users
   // without requiring any global hub grant).
-  http.app.get('/api/m/:id/diagnostics', http.machine, (c) => {
+  http.app.get('/api/m/:id/diagnostics', diagMeta, http.machine, (c) => {
     if (c.var.deviceClass === 'mobile') {
       throw new Fail('device_class_denied', 403, 'operation not allowed for this device class');
     }
@@ -137,7 +138,7 @@ export function diagnosticRoutes(http: Http, d: DiagnosticRoutesDeps): void {
   });
 
   // On-demand remote machine log tail via agentproto Op.Logs (64 KiB cap, double-redacted).
-  http.app.get('/api/m/:id/diagnostics/logs', http.machine, async (c) => {
+  http.app.get('/api/m/:id/diagnostics/logs', diagMeta, http.machine, async (c) => {
     if (c.var.deviceClass === 'mobile') {
       throw new Fail('device_class_denied', 403, 'operation not allowed for this device class');
     }

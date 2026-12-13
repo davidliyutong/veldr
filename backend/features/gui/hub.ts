@@ -11,6 +11,7 @@
 // Its switch is gui.enabled, which machines can have of their own: the
 // feature applies it per machine, so its routes are always there.
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
+import { ERROR_CODES, WS_EVENTS } from './protocol.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import type { Page } from '#kernel/pages.ts';
 import type { DisplayAgent } from './agent.ts';
@@ -52,8 +53,11 @@ export function guiFeature(o: GUIOptions = {}): GUIFeature {
   let mgr: Manager | undefined;
   const def = defineFeature({
     id: 'gui',
+    operation: 'gui',
     toggle: false,
     settings,
+    wsEvents: WS_EVENTS,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const now = o.now ?? Date.now;
       // A machine's windows reach the pages whose caller may view them

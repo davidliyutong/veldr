@@ -20,6 +20,7 @@ import {
   buildDeleteQuery,
   buildInsertQuery,
   buildSelectByKeyQuery,
+  buildSelectCellByKeyQuery,
   buildSelectQuery,
   buildUpdateQuery,
   quoteSqlIdent,
@@ -30,10 +31,16 @@ import {
   ambiguousRowFail,
   ConflictFail,
   engineFail,
+  extractTruncatedRefs,
+  materializeFullCell,
+  MAX_CELL_EXPORT_BYTES,
+  MAX_CELL_FULL_BYTES,
   normalizeRow,
+  normalizeRowsBounded,
   QueryFailCode,
   sanitizeDbError,
   SQLITE_ROWID_COL,
+  verifyTruncatedColumns,
   type DbColumn,
   type DbDriver,
   type DbObject,
@@ -41,6 +48,8 @@ import {
   type DeleteRowInput,
   type DeleteRowResult,
   type DeleteRowsInput,
+  type FetchCellInput,
+  type FetchCellResult,
   type InsertRowInput,
   type InsertRowResult,
   type QueryRowsInput,
@@ -238,7 +247,7 @@ export class SqliteDriver implements DbDriver {
       const countRow = db.prepare(built.countSql).get(...asSqlParams(built.countParams)) as { cnt?: number | bigint } | undefined;
       const total = countRow?.cnt !== undefined ? Number(countRow.cnt) : 0;
       const rawRows = db.prepare(built.sql).all(...asSqlParams(built.params)) as Record<string, unknown>[];
-      const rows = rawRows.map(normalizeRow);
+      const rows = normalizeRowsBounded(rawRows, { primaryKeys: meta.primaryKeys });
       return {
         columns: meta.columns,
         rows,
@@ -249,6 +258,28 @@ export class SqliteDriver implements DbDriver {
         primaryKeys: meta.primaryKeys,
         readOnly: this.readOnly || meta.kind === 'view',
       };
+    } catch (e) {
+      throw mapSqliteError(e);
+    }
+  }
+
+  async fetchCell(input: FetchCellInput): Promise<FetchCellResult> {
+    try {
+      const meta = this.#introspectTable(input.table);
+      const built = buildSelectCellByKeyQuery('sqlite', {
+        table: meta.name,
+        knownColumns: meta.knownColumns,
+        primaryKeys: meta.primaryKeys,
+        key: input.key,
+        column: input.column,
+        sqliteRowId: meta.rowId,
+      });
+      const db = this.#conn();
+      const found = db.prepare(built.sql).all(...asSqlParams(built.params)) as Record<string, unknown>[];
+      if (found.length === 0) throw new Fail('not_found', 404, 'row not found');
+      if (found.length > 1) throw ambiguousRowFail(found.length);
+      const cap = Math.min(Math.max(1, input.maxBytes ?? MAX_CELL_FULL_BYTES), MAX_CELL_EXPORT_BYTES);
+      return materializeFullCell(found[0]![input.column], cap);
     } catch (e) {
       throw mapSqliteError(e);
     }
@@ -294,15 +325,31 @@ export class SqliteDriver implements DbDriver {
         returning: true,
         sqliteRowId: meta.rowId,
       });
+      const truncatedRefs = extractTruncatedRefs(input.original);
       const byKey = buildSelectByKeyQuery('sqlite', {
         table: meta.name,
         knownColumns: meta.knownColumns,
         key: input.key,
         sqliteRowId: meta.rowId,
+        limit: truncatedRefs.length > 0 ? 2 : 1,
       });
 
       db.exec('BEGIN IMMEDIATE');
       inTx = true;
+      if (truncatedRefs.length > 0) {
+        const curRows = db.prepare(byKey.sql).all(...asSqlParams(byKey.params)) as Record<string, unknown>[];
+        if (curRows.length === 0) {
+          db.exec('ROLLBACK');
+          inTx = false;
+          throw new ConflictFail(null);
+        }
+        if (curRows.length > 1) throw ambiguousRowFail(curRows.length);
+        if (!verifyTruncatedColumns(curRows[0]!, truncatedRefs)) {
+          db.exec('ROLLBACK');
+          inTx = false;
+          throw new ConflictFail(normalizeRow(curRows[0]!));
+        }
+      }
       const updated = db.prepare(built.sql).all(...asSqlParams(built.params)) as Record<string, unknown>[];
       if (updated.length === 0) {
         const cur = db.prepare(byKey.sql).get(...asSqlParams(byKey.params)) as Record<string, unknown> | undefined;
@@ -343,27 +390,46 @@ export class SqliteDriver implements DbDriver {
       const meta = this.#introspectTable(input.table);
       if (meta.kind === 'view') throw new Fail('read_only', 403, 'cannot delete from a view');
       // Every row's statements first: a bad key refuses them all before any runs.
-      const queries = input.rows.map((row) => ({
-        del: buildDeleteQuery('sqlite', {
-          table: meta.name,
-          knownColumns: meta.knownColumns,
-          primaryKeys: meta.primaryKeys,
-          key: row.key,
-          original: row.original,
-          sqliteRowId: meta.rowId,
-        }),
-        byKey: buildSelectByKeyQuery('sqlite', {
-          table: meta.name,
-          knownColumns: meta.knownColumns,
-          key: row.key,
-          sqliteRowId: meta.rowId,
-        }),
-      }));
+      const queries = input.rows.map((row) => {
+        const truncatedRefs = extractTruncatedRefs(row.original);
+        return {
+          truncatedRefs,
+          del: buildDeleteQuery('sqlite', {
+            table: meta.name,
+            knownColumns: meta.knownColumns,
+            primaryKeys: meta.primaryKeys,
+            key: row.key,
+            original: row.original,
+            sqliteRowId: meta.rowId,
+          }),
+          byKey: buildSelectByKeyQuery('sqlite', {
+            table: meta.name,
+            knownColumns: meta.knownColumns,
+            key: row.key,
+            sqliteRowId: meta.rowId,
+            limit: truncatedRefs.length > 0 ? 2 : 1,
+          }),
+        };
+      });
 
       db.exec('BEGIN IMMEDIATE');
       inTx = true;
       let deleted = 0;
-      for (const { del, byKey } of queries) {
+      for (const { del, byKey, truncatedRefs } of queries) {
+        if (truncatedRefs.length > 0) {
+          const curRows = db.prepare(byKey.sql).all(...asSqlParams(byKey.params)) as Record<string, unknown>[];
+          if (curRows.length === 0) {
+            db.exec('ROLLBACK');
+            inTx = false;
+            throw new ConflictFail(null);
+          }
+          if (curRows.length > 1) throw ambiguousRowFail(curRows.length);
+          if (!verifyTruncatedColumns(curRows[0]!, truncatedRefs)) {
+            db.exec('ROLLBACK');
+            inTx = false;
+            throw new ConflictFail(normalizeRow(curRows[0]!));
+          }
+        }
         const n = Number(db.prepare(del.sql).run(...asSqlParams(del.params)).changes);
         if (n === 0) {
           const cur = db.prepare(byKey.sql).get(...asSqlParams(byKey.params)) as Record<string, unknown> | undefined;

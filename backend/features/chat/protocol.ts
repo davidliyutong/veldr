@@ -61,3 +61,28 @@ export const chatProtocol = defineProtocol('chat', {
    * {ok} once it is installed, else {ok: false, error}. */
   sdkUpload: { params: z.object({ pin: sdkPinSchema.optional() }), result: z.unknown(), stream: true },
 });
+
+/** Public HTTP/protocol error codes emitted by the chat feature. */
+export const ERROR_CODES = [
+  'already_superseded',
+  'auth_required',
+  'bad_request',
+  'cancelled',
+  'chat_host_outdated',
+  'chat_unavailable',
+  'collab_mcp_disabled',
+  'forbidden',
+  'handed_over',
+  'isolation_failed',
+  'not_found',
+  'provider_error',
+  'quota_exceeded',
+  'rate_limited',
+  'sdk_missing',
+  'sdk_unavailable',
+  'start_agent_failed',
+  'start_failed',
+  'timeout',
+  'upgrade_required',
+  'upgrading',
+] as const;

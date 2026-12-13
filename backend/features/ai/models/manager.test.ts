@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { discard } from '#shared/lib/log.ts';
 import { waitFor } from '#kernel/testing.ts';
-import { MODEL_CATALOG, RUNTIME_ABI_VERSION, type CatalogModel } from './catalog.ts';
+import { MODEL_CATALOG, RUNTIME_ABI_VERSION, type CatalogModel } from '#shared/artifacts/model-catalog.ts';
 import { ModelManager, type ModelDownloadEvent } from './manager.ts';
 
 function sha256(buf: Uint8Array | string): string {

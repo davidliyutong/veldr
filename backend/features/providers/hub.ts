@@ -5,6 +5,7 @@
 import { besideSettings } from '#kernel/config/paths.ts';
 import { defineModule } from '#kernel/config/settings/index.ts';
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
+import { ERROR_CODES } from './protocol.ts';
 import { watchFiles } from '#shared/host/userfile.ts';
 import { hubDBBeside } from '#shared/store/index.ts';
 import { MemoryModelCache, WorkerModelCache, type ModelCache } from './modelcache.ts';
@@ -35,8 +36,10 @@ export function providersFeature(o: ProvidersOptions): ProvidersFeature {
   return {
     ...defineFeature({
       id: 'providers',
+      operation: 'ai',
       toggle: false,
       settings,
+      errorCodes: ERROR_CODES,
       setup(ctx) {
         const file = ctx.settings.path;
         const providersFile = file ? besideSettings(file, 'ai-providers') : '';

@@ -8,7 +8,7 @@ import { Op, writeLine, type Header } from '#shared/proto/agentproto/index.ts';
 import { enableSetting } from '#kernel/feature.ts';
 import { agentDialer, checkGuarded, localSpec, running, sshSpec, TEST_ORIGIN, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import { Fail } from '#kernel/fail.ts';
-import { refusal } from '#machine/dispatch.ts';
+import { refusal, writeResult } from '#machine/dispatch.ts';
 import type { ActionContext, MachineEnv } from '#machine/feature.ts';
 import { databasesFeature, type DriverOpener } from './hub.ts';
 import { ConnectionStore } from './store.ts';
@@ -47,6 +47,7 @@ function sqliteBackedOpener(dbPath: string): { openDriver: DriverOpener; opens: 
       ping: () => inner.ping(),
       schema: async () => ({ ...(await inner.schema()), engine: summary.engine }),
       queryRows: (q) => inner.queryRows(q),
+      fetchCell: (c) => inner.fetchCell(c),
       insertRow: (i) => inner.insertRow(i),
       updateRow: (u) => inner.updateRow(u),
       deleteRow: (d) => inner.deleteRow(d),
@@ -567,6 +568,128 @@ describe('databasesFeature (Hub routes, authorization, auditing & SQLite bridge)
       expect(listed.connections).toHaveLength(0);
     } finally {
       handlers.close?.(1000, '');
+      await stop();
+    }
+  });
+
+  test('supports on-demand single-cell JSON fetch & streaming export for external and SQLite databases', async () => {
+    const dir = tempDir();
+    const home = join(dir, 'home');
+    const base = join(home, '.state');
+    const work = join(home, 'work');
+    mkdirSync(base, { recursive: true });
+    mkdirSync(work, { recursive: true });
+    const dbPath = join(work, 'big.db');
+    const bigText = 'cell-data-'.repeat(21_000); // 210 KB
+    const d = new DatabaseSync(dbPath);
+    d.exec('CREATE TABLE blobs (id INTEGER PRIMARY KEY, label TEXT, content TEXT);');
+    d.prepare('INSERT INTO blobs (id, label, content) VALUES (?, ?, ?)').run(1, 'doc', bigText);
+    d.close();
+
+    const ac = new AbortController();
+    const expand = (p: string) => (isAbsolute(p) ? p : posix.join(home, p));
+    const env: MachineEnv = {
+      instance: 'test',
+      home,
+      base,
+      host: join(base, 'hosts', 'h'),
+      run: join(base, 'run'),
+      logger: discard,
+      expand,
+      environ: () => ({}),
+      hcSocket: '',
+      coreKind: async () => null,
+      runHidden: async () => {},
+      killHidden: async () => false,
+      sessions: () => [],
+      signal: ac.signal,
+    };
+    const served = databasesMachine().start(env);
+    const opener = sqliteBackedOpener(dbPath);
+    const dial = agentDialer({
+      serve: async (h: Header, conn) => {
+        if (h.op !== Op.Plugin || h.plugin !== 'databases') {
+          await writeLine(conn.stream, { ok: false, error: 'unsupported' });
+          return;
+        }
+        const action = h.action as keyof typeof served.actions;
+        const def = databasesProtocol.actions[action];
+        const ctx: ActionContext = {
+          ...env,
+          client: 'hub',
+          session: {
+            id: 1,
+            client: 'hub',
+            live: true,
+            dialed: () => ({ open: 0, last: 0 }),
+            ask: () => Promise.reject(new Error('unused')),
+          },
+          signal: ac.signal,
+        };
+        try {
+          const params = def.params.parse(h.params ?? {});
+          const res = await (served.actions[action] as (p: unknown, c: ActionContext) => Promise<unknown>)(params, ctx);
+          await writeResult(conn, res);
+        } catch (err) {
+          await writeLine(conn.stream, refusal(err));
+        } finally {
+          conn.reader.release();
+          conn.stream.end();
+        }
+      },
+    });
+    const machines = testMachines([localSpec()], { dial });
+    const h = testHub({
+      features: [databasesFeature({ openDriver: opener.openDriver })],
+      machines,
+      settings: { [SWITCH]: true },
+    });
+    const stop = running(h.hub);
+    try {
+      await waitFor('local ready', () => machines.get('local')?.state().status === 'ready');
+
+      // 1. Machine SQLite rows truncates 210 KB cell; POST /sqlite/cell returns full JSON & streaming download.
+      const rowsRes = await h.request('GET', `/api/m/local/p/databases/sqlite/rows?path=${encodeURIComponent(dbPath)}&table=blobs`);
+      expect(rowsRes.status).toBe(200);
+      const rowsJson = await body<{ rows: Array<Record<string, unknown>> }>(rowsRes);
+      const stub = rowsJson.rows[0]!.content as { truncated: boolean; byteLength: number; sha256: string; preview: string };
+      expect(stub.truncated).toBe(true);
+      expect(stub.byteLength).toBe(Buffer.byteLength(bigText, 'utf8'));
+
+      const cellRes = await h.request('POST', '/api/m/local/p/databases/sqlite/cell', {
+        origin: ORIGIN,
+        body: JSON.stringify({ path: dbPath, table: 'blobs', key: { id: 1 }, column: 'content' }),
+      });
+      expect(cellRes.status).toBe(200);
+      const cellJson = await body<{ value: string; byteLength: number; sha256: string; kind: string }>(cellRes);
+      expect(cellJson.value).toBe(bigText);
+      expect(cellJson.sha256).toBe(stub.sha256);
+      expect(cellJson.kind).toBe('text');
+
+      const dlRes = await h.request('POST', '/api/m/local/p/databases/sqlite/cell', {
+        origin: ORIGIN,
+        body: JSON.stringify({ path: dbPath, table: 'blobs', key: { id: 1 }, column: 'content', download: true }),
+      });
+      expect(dlRes.status).toBe(200);
+      expect(dlRes.headers.get('X-Cell-Sha256')).toBe(stub.sha256);
+      expect(dlRes.headers.get('Content-Disposition')).toContain('blobs_content.txt');
+      expect(await dlRes.text()).toBe(bigText);
+
+      // 2. External connection POST /connections/:connId/cell works too.
+      const createRes = await h.request('POST', '/api/p/databases/connections', {
+        origin: ORIGIN,
+        body: JSON.stringify({ name: 'Big', engine: 'postgres', host: '127.0.0.1', port: 5432, database: 'app', username: 'u' }),
+      });
+      const { id } = (await body<{ connection: { id: string } }>(createRes)).connection;
+      const extCellRes = await h.request('POST', `/api/p/databases/connections/${id}/cell`, {
+        origin: ORIGIN,
+        body: JSON.stringify({ table: 'blobs', key: { id: 1 }, column: 'content' }),
+      });
+      expect(extCellRes.status).toBe(200);
+      expect((await body<{ value: string }>(extCellRes)).value).toBe(bigText);
+    } finally {
+      ac.abort();
+      await served.close?.();
       await stop();
     }
   });

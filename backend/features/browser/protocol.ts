@@ -61,3 +61,21 @@ export const browserProtocol = defineProtocol('browser', {
     timeoutMs: 15_000,
   },
 });
+
+/** Public HTTP/protocol error codes emitted by the browser port-forwarding feature. */
+export const ERROR_CODES = [
+  'bad_request',
+  'failed',
+  'forward_local_only',
+  'invalid_pid',
+  'listen',
+  'local_machine',
+  'machine_changed',
+  'not_found',
+  'permission_denied',
+  'port_in_use',
+  'refused',
+  'stale',
+  'too_many',
+  'unknown_machine',
+] as const;

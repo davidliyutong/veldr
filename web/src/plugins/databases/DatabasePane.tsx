@@ -29,9 +29,11 @@ import {
   dbErrorText,
   Engine,
   FilterOp,
+  isTruncatedCell,
   ObjectKind,
   parseCellInput,
   SortDir,
+  toOriginalRef,
   valueToInput,
   type DbColumn,
   type DbConnectionSummary,
@@ -50,6 +52,7 @@ import {
   emptyForm,
   extractKey,
   formFromSummary,
+  hasTruncatedKey,
   qualifiedName,
   sameObject,
   type ConflictState,
@@ -460,18 +463,71 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
 
   const openEditEditor = (row: Record<string, unknown>) => {
     if (!rowsResult) return;
+    if (hasTruncatedKey(row, rowsResult.primaryKeys)) {
+      toast(t('databases.rows.truncatedKeyReadOnly'), undefined, undefined, 'error');
+      return;
+    }
     const fields: Record<string, RowField> = {};
     for (const c of activeColumns) {
       const v = row[c.name];
-      fields[c.name] = { text: valueToInput(v), isNull: v === null || v === undefined };
+      if (isTruncatedCell(v)) {
+        fields[c.name] = {
+          text: v.preview,
+          isNull: false,
+          truncated: { byteLength: v.byteLength, sha256: v.sha256, preview: v.preview },
+        };
+      } else {
+        fields[c.name] = { text: valueToInput(v), isNull: v === null || v === undefined };
+      }
     }
     setConflict(null);
     setRowEditor({
       mode: EditorMode.Edit,
-      original: { ...row },
+      original: toOriginalRef(row),
       key: extractKey(row, rowsResult.primaryKeys),
       fields,
     });
+  };
+
+  const handleLoadFullCell = async (column: string) => {
+    if (!rowEditor || rowEditor.mode !== EditorMode.Edit || !selectedObj || !rowEditor.key) return;
+    const curField = rowEditor.fields[column];
+    if (!curField?.truncated || curField.loadingFull) return;
+    setRowEditor((prev) =>
+      prev && prev.fields[column] ? { ...prev, fields: { ...prev.fields, [column]: { ...prev.fields[column], loadingFull: true } } } : prev,
+    );
+    try {
+      const res = isSqlite
+        ? await databasesApi.sqliteFetchCell(m, { path: sqlitePath, table: selectedObj.name, key: rowEditor.key, column })
+        : await databasesApi.fetchCell(selectedConnId, {
+            ...(selectedObj.schema ? { schema: selectedObj.schema } : {}),
+            table: selectedObj.name,
+            key: rowEditor.key,
+            column,
+          });
+      setRowEditor((prev) => {
+        if (!prev || !prev.fields[column]) return prev;
+        return {
+          ...prev,
+          fields: {
+            ...prev.fields,
+            [column]: {
+              text: valueToInput(res.value),
+              isNull: res.value === null || res.value === undefined,
+              loaded: true,
+              loadedValue: res.value,
+            },
+          },
+        };
+      });
+    } catch (e) {
+      setRowEditor((prev) =>
+        prev && prev.fields[column]
+          ? { ...prev, fields: { ...prev.fields, [column]: { ...prev.fields[column], loadingFull: false } } }
+          : prev,
+      );
+      failed(e);
+    }
   };
 
   const submitRowEditor = async (ev: React.FormEvent) => {
@@ -506,9 +562,9 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
         const changes: Record<string, unknown> = {};
         for (const c of activeColumns) {
           const f = rowEditor.fields[c.name];
-          if (!f) continue;
+          if (!f || f.truncated) continue;
           const nextVal = parseCellInput(f.text, c.type, f.isNull, activeEngine);
-          const origVal = original[c.name] ?? null;
+          const origVal = f.loaded ? (f.loadedValue ?? null) : (original[c.name] ?? null);
           if (JSON.stringify(nextVal) !== JSON.stringify(origVal)) {
             changes[c.name] = nextVal;
           }
@@ -547,7 +603,12 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
 
   const handleDeleteRow = async (row: Record<string, unknown>) => {
     if (!selectedObj || !rowsResult || mutatingRow) return;
+    if (hasTruncatedKey(row, rowsResult.primaryKeys)) {
+      toast(t('databases.rows.truncatedKeyReadOnly'), undefined, undefined, 'error');
+      return;
+    }
     const key = extractKey(row, rowsResult.primaryKeys);
+    const original = toOriginalRef(row);
     const ok = await confirmDialog({
       title: t('databases.rows.delete'),
       message: t('databases.rows.deleteConfirmKey', {
@@ -566,7 +627,7 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
           path: sqlitePath,
           table: selectedObj.name,
           key,
-          original: row,
+          original,
           allowWrite: sqliteAllowWrite,
         });
       } else {
@@ -574,7 +635,7 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
           ...(selectedObj.schema ? { schema: selectedObj.schema } : {}),
           table: selectedObj.name,
           key,
-          original: row,
+          original,
         });
       }
       reload();
@@ -591,7 +652,11 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
   const handleDeleteRows = async (rows: Record<string, unknown>[]) => {
     if (!selectedObj || !rowsResult || mutatingRow || !rows.length) return;
     if (rows.length === 1) return handleDeleteRow(rows[0]!);
-    const refs = rows.map((row) => ({ key: extractKey(row, rowsResult.primaryKeys), original: row }));
+    if (rows.some((row) => hasTruncatedKey(row, rowsResult.primaryKeys))) {
+      toast(t('databases.rows.truncatedKeyReadOnly'), undefined, undefined, 'error');
+      return;
+    }
+    const refs = rows.map((row) => ({ key: extractKey(row, rowsResult.primaryKeys), original: toOriginalRef(row) }));
     const n = refs.length;
     const table = qualifiedName(selectedObj);
     const named = refs.slice(0, NAMED_KEYS).map((r) => keyText(r.key));
@@ -793,6 +858,9 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
                 }}
               />
               {rowsError && rowsResult && <ErrorNote className="db-note" text={rowsError} />}
+              {canMutateTable && rowsResult?.rows.some((r) => hasTruncatedKey(r, rowsResult.primaryKeys)) && (
+                <NoticeBar tone="warning" text={t('databases.rows.truncatedKeyReadOnly')} />
+              )}
               <RowsGrid
                 result={rowsResult}
                 columns={activeColumns}
@@ -858,6 +926,7 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
           saving={mutatingRow}
           notice={conflictNotice}
           onField={(column, field) => setRowEditor((prev) => (prev ? { ...prev, fields: { ...prev.fields, [column]: field } } : null))}
+          onLoadFull={(column) => void handleLoadFullCell(column)}
           onSubmit={(e) => void submitRowEditor(e)}
           onClose={() => {
             setRowEditor(null);

@@ -13,7 +13,7 @@
 import { z } from 'zod';
 import { requireAdmin, type Access } from '../access/index.ts';
 import { Fail, forbidden } from '../fail.ts';
-import { jsonBody, type Http } from '../http/app.ts';
+import { jsonBody, routeMeta, type Http } from '../http/app.ts';
 import type { Ctx } from '../http/env.ts';
 import {
   MAX_PAIRED_DEVICES,
@@ -67,8 +67,10 @@ function callingPhone(c: Ctx, devices: PairedDevices): PairedDevice {
 export function deviceRoutes(http: Http, deps: DeviceRoutesDeps): void {
   const { app } = http;
   const { identity, devices, access, online } = deps;
+  const devicesMeta = routeMeta({ owner: DEVICES_ROUTE_OWNER, operation: 'access' });
+  const pushMeta = routeMeta({ owner: DEVICES_ROUTE_OWNER, operation: 'attention', isBootstrapRead: true });
 
-  app.get('/api/devices', (c) => {
+  app.get('/api/devices', devicesMeta, (c) => {
     requireAdmin(c);
     return c.json({
       hubId: identity.hubId,
@@ -81,7 +83,7 @@ export function deviceRoutes(http: Http, deps: DeviceRoutesDeps): void {
     });
   });
 
-  app.delete('/api/devices/:did', http.mutating('device.revoke', {}, 'admin'), (c) => {
+  app.delete('/api/devices/:did', devicesMeta, http.mutating('device.revoke', {}, 'admin'), (c) => {
     const did = c.req.param('did') ?? '';
     const { device, disconnected } = devices.revoke(did);
     Object.assign(c.var.audit, {
@@ -101,24 +103,30 @@ export function deviceRoutes(http: Http, deps: DeviceRoutesDeps): void {
 
   // Any paired phone that may read the hub sets its own target: what it is
   // told of is still only what its user may view (kernel/devices/push.ts).
-  app.put('/api/push/target', http.mutating('device.push', { state: 'set' }, 'view'), jsonBody(pushTargetSchema, { limit: 4096 }), (c) => {
-    const device = callingPhone(c, devices);
-    c.var.audit.device = device.id;
-    const { routingId, pushPubkey } = c.req.valid('json');
-    const held = devices.pushOf(device.id);
-    if (!held) throw new Fail('push_unavailable', 409, 'this device has no push key: pair it through the Cloud');
-    // The key comes over the device's own Noise session here and from the
-    // Cloud at pairing: both must agree, so a Cloud cannot substitute its own.
-    if (normalizePushPubkey(pushPubkey) !== held.pushPubkey) {
-      throw new Fail('push_key_mismatch', 409, 'the push key differs from the one this device paired with');
-    }
-    const push = devices.setPushRoute(device.id, routingId);
-    // The phone reports its target on every connection: only a change is audited.
-    if (push.routingId === held.routingId && push.enabled === held.enabled) c.set('unchanged', true);
-    return c.json({ enabled: push.enabled });
-  });
+  app.put(
+    '/api/push/target',
+    pushMeta,
+    http.mutating('device.push', { state: 'set' }, 'view'),
+    jsonBody(pushTargetSchema, { limit: 4096 }),
+    (c) => {
+      const device = callingPhone(c, devices);
+      c.var.audit.device = device.id;
+      const { routingId, pushPubkey } = c.req.valid('json');
+      const held = devices.pushOf(device.id);
+      if (!held) throw new Fail('push_unavailable', 409, 'this device has no push key: pair it through the Cloud');
+      // The key comes over the device's own Noise session here and from the
+      // Cloud at pairing: both must agree, so a Cloud cannot substitute its own.
+      if (normalizePushPubkey(pushPubkey) !== held.pushPubkey) {
+        throw new Fail('push_key_mismatch', 409, 'the push key differs from the one this device paired with');
+      }
+      const push = devices.setPushRoute(device.id, routingId);
+      // The phone reports its target on every connection: only a change is audited.
+      if (push.routingId === held.routingId && push.enabled === held.enabled) c.set('unchanged', true);
+      return c.json({ enabled: push.enabled });
+    },
+  );
 
-  app.delete('/api/push/target', http.mutating('device.push', { state: 'cleared' }, 'view'), (c) => {
+  app.delete('/api/push/target', pushMeta, http.mutating('device.push', { state: 'cleared' }, 'view'), (c) => {
     const device = callingPhone(c, devices);
     c.var.audit.device = device.id;
     const held = devices.pushOf(device.id);
@@ -132,7 +140,7 @@ export function deviceRoutes(http: Http, deps: DeviceRoutesDeps): void {
   // it, which decides whether the phone's notifications are held back
   // (kernel/devices/push.ts). Reported at every change, it writes nothing
   // that stays and is not audited.
-  app.put('/api/push/presence', jsonBody(presenceSchema, { limit: 256 }), (c) => {
+  app.put('/api/push/presence', pushMeta, jsonBody(presenceSchema, { limit: 256 }), (c) => {
     callingPhone(c, devices);
     const set = c.env.presence;
     if (!set) throw forbidden();

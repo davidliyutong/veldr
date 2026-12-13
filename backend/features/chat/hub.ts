@@ -17,10 +17,12 @@ import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { open } from '#kernel/agent.ts';
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
+import { ERROR_CODES } from './protocol.ts';
 import { failOf, offline } from '#kernel/fail.ts';
 import { LOCAL_ID } from '#kernel/machines/spec.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import * as agentkinds from '#shared/agents/kinds.ts';
+import type { DepsResolver } from '#shared/artifacts/descriptors.ts';
 import type { Registry } from '#features/providers/registry.ts';
 import type { Client } from '#kernel/http/env.ts';
 import { createChatControl, type ChatControl } from './control.ts';
@@ -52,6 +54,8 @@ export interface ChatOptions {
    * (sdkprovision.ts): the operator's directories, offline, the registry,
    * the cache (~/.<slug>/cache/npm by default). */
   sdk?: Partial<SdkProvisionOptions>;
+  /** Shared managed-dependency resolver (features/deps). */
+  deps?: DepsResolver;
   /** Optional vault preset environment variables for a workspace's new
    * chats (feature 30); none by default. */
   workspaceEnv?: (
@@ -99,7 +103,9 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
   const stateListeners = new Set<(m: string, states: readonly chat.ChatState[], o: { full: boolean; stale: boolean }) => void>();
   const def = defineFeature({
     id: 'chat',
+    operation: 'chat',
     settings,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const timing: Timing = { ...DEFAULT_TIMING, ...o.timing };
       // Tracks chats explicitly handed over via POST /switch (handover: true)
@@ -131,6 +137,12 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
         sdk: new SdkProvision({
           cacheDir: join(userHomeDir(), DATA_DIR_NAME, 'cache', 'npm'),
           now: o.now,
+          ...(o.deps
+            ? {
+                resolvePin: () => o.deps!.resolve('claude-agent-sdk').pin,
+                extraSeedDirs: () => o.deps!.artifactDirs('claude-agent-sdk'),
+              }
+            : {}),
           ...o.sdk,
           logger: ctx.logger,
         }),
@@ -194,10 +206,12 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
     return () => void stateListeners.delete(fn);
   };
   const control = createChatControl(() => board, onStates);
+  const sdkStatus = (machineId: string): CachedSdkStatus => board?.o.sdk.cachedStatus(machineId) ?? { state: 'unknown' };
+  o.deps?.registerMachineSdkStatus?.(sdkStatus);
   return Object.assign(def, {
     switchboard: () => board,
     control,
     onStates,
-    sdkStatus: (machineId: string): CachedSdkStatus => board?.o.sdk.cachedStatus(machineId) ?? { state: 'unknown' },
+    sdkStatus,
   });
 }

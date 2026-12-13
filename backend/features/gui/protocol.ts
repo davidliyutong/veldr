@@ -6,3 +6,9 @@
 import { defineProtocol } from '#shared/proto/protocol.ts';
 
 export const guiProtocol = defineProtocol('gui', {});
+
+/** Public /ws events emitted by the program windows (GUI) feature. */
+export const WS_EVENTS = [{ type: 'gui', direction: 'out', owner: 'backend' }] as const;
+
+/** Public HTTP/protocol error codes emitted by the program windows (GUI) feature. */
+export const ERROR_CODES = ['bad_window', 'invalid', 'no_terminals', 'not_ready', 'off', 'transport', 'upgrade_required'] as const;

@@ -11,7 +11,7 @@ import { ConfigFail, detailed } from '../config/fail.ts';
 import { SECTIONS, type Keybindings } from '../config/keybindings/index.ts';
 import type { Settings } from '../config/settings/index.ts';
 import { Fail } from '../fail.ts';
-import { jsonBody, type Http } from '../http/app.ts';
+import { jsonBody, routeMeta, type Http } from '../http/app.ts';
 import type { Pages } from '../pages.ts';
 
 export interface UiRoutesDeps {
@@ -44,8 +44,11 @@ export function uiRoutes(http: Http, { settings, keybindings, version, uiPages, 
     if (machine) throw detailed('scope', 400, `setting has no per-machine values: ${key}`);
   };
 
+  const uiRead = routeMeta({ owner: 'ui', operation: 'hub', isBootstrapRead: true });
+  const uiWrite = routeMeta({ owner: 'ui', operation: 'settings' });
+
   // UI-side build & client identity (never backend authorization or ssh_login).
-  app.get('/api/ui/config', (c) =>
+  app.get('/api/ui/config', uiRead, (c) =>
     c.json({
       name: NAME,
       slug: SLUG,
@@ -55,7 +58,7 @@ export function uiRoutes(http: Http, { settings, keybindings, version, uiPages, 
   );
 
   // UI-owned settings only (all have scope 'app').
-  app.get('/api/ui/settings', (c) =>
+  app.get('/api/ui/settings', uiRead, (c) =>
     c.json({
       sections: settings.sections('ui'),
       definitions: settings.definitions('ui'),
@@ -66,7 +69,7 @@ export function uiRoutes(http: Http, { settings, keybindings, version, uiPages, 
     }),
   );
 
-  app.put('/api/ui/settings', http.mutating('settings.set'), jsonBody(change, { code: 'invalid', limit: 64 << 10 }), (c) => {
+  app.put('/api/ui/settings', uiWrite, http.mutating('settings.set'), jsonBody(change, { code: 'invalid', limit: 64 << 10 }), (c) => {
     const { key, value, machine } = c.req.valid('json');
     Object.assign(c.var.audit, { key, value, machine });
     requireUiSetting(key, machine);
@@ -74,7 +77,7 @@ export function uiRoutes(http: Http, { settings, keybindings, version, uiPages, 
     return c.json(settings.state('ui'));
   });
 
-  app.delete('/api/ui/settings', http.mutating('settings.reset'), (c) => {
+  app.delete('/api/ui/settings', uiWrite, http.mutating('settings.reset'), (c) => {
     const key = c.req.query('key') ?? '';
     const machine = c.req.query('machine') ?? '';
     Object.assign(c.var.audit, { key, machine });
@@ -83,14 +86,14 @@ export function uiRoutes(http: Http, { settings, keybindings, version, uiPages, 
     return c.json(settings.state('ui'));
   });
 
-  app.delete('/api/ui/settings/unknown', http.mutating('settings.remove_unknown'), (c) => {
+  app.delete('/api/ui/settings/unknown', uiWrite, http.mutating('settings.remove_unknown'), (c) => {
     c.var.audit.removed = settings.removeUnknown();
     return c.json(settings.state('ui'));
   });
 
   // The commands, the default bindings, the user's rules and, per
   // platform, the bindings in effect and their conflicts.
-  app.get('/api/keybindings', (c) =>
+  app.get('/api/keybindings', uiRead, (c) =>
     c.json({
       sections: SECTIONS,
       commands: keybindings.commands(),
@@ -104,6 +107,7 @@ export function uiRoutes(http: Http, { settings, keybindings, version, uiPages, 
   // Replaces the user's rules with the array in the body.
   app.put(
     '/api/keybindings',
+    uiWrite,
     http.mutating('keybindings.set'),
     jsonBody(z.array(z.unknown()), { code: 'invalid', limit: 256 << 10 }),
     (c) => {
@@ -115,11 +119,14 @@ export function uiRoutes(http: Http, { settings, keybindings, version, uiPages, 
   );
 
   // The UI-side event channel: carries UI settings and keybindings only.
-  app.get('/api/ui/ws', (c) => {
+  app.get('/api/ui/ws', routeMeta({ owner: 'ui', kind: 'ws', operation: 'hub', isBootstrapRead: true }), (c) => {
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
     return c.env.upgrade((ch) => uiPages.connect(ch, { client: c.var.client, level: c.var.level, who: c.var.who }), { compress: true });
   });
 
+  uiPages.declareOutbound('ui.settings', 'ui');
+  uiPages.declareOutbound('keybindings', 'ui');
+  legacyPages?.declareOutbound('keybindings', 'ui');
   const stops = [
     settings.onChange((changes) => {
       if (changes.length === 0 || changes.some((ch) => settings.lookup(ch.key)?.owner === 'ui')) {

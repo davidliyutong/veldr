@@ -111,3 +111,6 @@ export const agentsProtocol = defineProtocol('agents', {
     timeoutMs: RESOLVE_MS,
   },
 });
+
+/** Public HTTP/protocol error codes emitted by the agents feature. */
+export const ERROR_CODES = ['bad_request', 'busy'] as const;

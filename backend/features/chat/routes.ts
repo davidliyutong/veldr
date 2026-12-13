@@ -533,7 +533,7 @@ export function routes(
   api.get('/trusted', (c) => trusted(c, false));
   api.post('/trusted', ctx.mutating('trusted'), (c) => trusted(c, true));
 
-  api.post('/host/stop', ctx.mutating('host_stop'), async (c) => {
+  api.post('/host/stop', ctx.meta({ operation: 'machines', subOp: 'host', machineOnly: true }), ctx.mutating('host_stop'), async (c) => {
     await ask(c, { op: chat.Op.Shutdown }, { start: false });
     board.invalidateMachine(c.var.machine.id);
     invalidateOverviews(board);
@@ -764,7 +764,7 @@ export function routes(
    * collaboration server if it runs (chatproto Op.Collab; restarted), and
    * the chat is registered as the agent session of its id. A chat host of
    * an earlier build cannot (409 chat_host_outdated). */
-  api.post('/collab', ctx.mutating('collab'), async (c) => {
+  api.post('/collab', ctx.meta({ operation: 'collab', subOp: 'collab' }), ctx.mutating('collab'), async (c) => {
     let b: z.output<typeof collabBody>;
     try {
       const r = collabBody.safeParse(JSON.parse(Buffer.from(await readBody(c.req.raw, MAX_BODY)).toString('utf8')));
@@ -910,12 +910,12 @@ export function routes(
     const caller = ctx.caller(c);
     return (m: string) => caller.machineLevel(m, 'chat', 'chat') !== undefined;
   };
-  ctx.api.get('/hosts', async (c) => {
+  ctx.api.get('/hosts', ctx.meta({ operation: 'machines', subOp: 'hosts' }), async (c) => {
     const may = mayView(c);
     const hosts = await overviews(board, c.req.raw.signal, timing.overviewMs, { refresh: query(c, 'refresh') === '1' });
     return c.json({ hosts: hosts.filter((h) => may(h.machine)) });
   });
-  ctx.api.get('/states', (c) => {
+  ctx.api.get('/states', ctx.meta({ isBootstrapRead: true }), (c) => {
     const may = mayView(c);
     const { machines } = board.watch.snapshot();
     return c.json({ machines: Object.fromEntries(Object.entries(machines).filter(([m]) => may(m))) });
@@ -923,7 +923,7 @@ export function routes(
   // The page's WebSocket serves every machine's chats: what it may do is
   // its level on the machine each attach and command names, asked then and
   // again when the grants change (page.ts), never the request's.
-  ctx.api.get('/ws', (c) => {
+  ctx.api.get('/ws', ctx.meta({ kind: 'ws', isBootstrapRead: true }), (c) => {
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
     const caller = ctx.caller(c);
     return c.env.upgrade((ch) => board.connectPage(ch, caller), { compress: true });

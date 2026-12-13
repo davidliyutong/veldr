@@ -13,6 +13,7 @@ import {
   buildDeleteQuery,
   buildInsertQuery,
   buildSelectByKeyQuery,
+  buildSelectCellByKeyQuery,
   buildSelectQuery,
   buildUpdateQuery,
 } from '../query.ts';
@@ -20,9 +21,15 @@ import {
   ambiguousRowFail,
   ConflictFail,
   engineFail,
+  extractTruncatedRefs,
+  materializeFullCell,
+  MAX_CELL_EXPORT_BYTES,
+  MAX_CELL_FULL_BYTES,
   normalizeRow,
+  normalizeRowsBounded,
   QueryFailCode,
   sanitizeDbError,
+  verifyTruncatedColumns,
   type DbColumn,
   type DbConnectionSummary,
   type DbCredentials,
@@ -32,6 +39,8 @@ import {
   type DeleteRowInput,
   type DeleteRowResult,
   type DeleteRowsInput,
+  type FetchCellInput,
+  type FetchCellResult,
   type InsertRowInput,
   type InsertRowResult,
   type QueryRowsInput,
@@ -273,7 +282,7 @@ export class MysqlDriver implements DbDriver {
       const [countRaw] = await this.#pool.execute(built.countSql, built.countParams);
       const total = Number((countRaw as Record<string, unknown>[])[0]?.cnt ?? 0);
       const [rowsRaw] = await this.#pool.execute(built.sql, built.params);
-      const rows = (rowsRaw as Record<string, unknown>[]).map(normalizeRow);
+      const rows = normalizeRowsBounded(rowsRaw as Record<string, unknown>[], { primaryKeys: meta.primaryKeys });
       return {
         columns: meta.columns,
         rows,
@@ -284,6 +293,29 @@ export class MysqlDriver implements DbDriver {
         primaryKeys: meta.primaryKeys,
         readOnly: this.readOnly || meta.kind === 'view',
       };
+    } catch (e) {
+      throw mapMysqlError(e);
+    }
+  }
+
+  async fetchCell(input: FetchCellInput): Promise<FetchCellResult> {
+    this.#assertOpen();
+    try {
+      const meta = await this.#introspectTable(input.schema, input.table);
+      const built = buildSelectCellByKeyQuery('mysql', {
+        schema: meta.schema,
+        table: meta.name,
+        knownColumns: meta.knownColumns,
+        primaryKeys: meta.primaryKeys,
+        key: input.key,
+        column: input.column,
+      });
+      const [rowsRaw] = await this.#pool.execute(built.sql, built.params);
+      const found = rowsRaw as Record<string, unknown>[];
+      if (found.length === 0) throw new Fail('not_found', 404, 'row not found');
+      if (found.length > 1) throw ambiguousRowFail(found.length);
+      const cap = Math.min(Math.max(1, input.maxBytes ?? MAX_CELL_FULL_BYTES), MAX_CELL_EXPORT_BYTES);
+      return materializeFullCell(found[0]![input.column], cap);
     } catch (e) {
       throw mapMysqlError(e);
     }
@@ -344,14 +376,39 @@ export class MysqlDriver implements DbDriver {
         original: input.original,
         changes: input.changes,
       });
+      const truncatedRefs = extractTruncatedRefs(input.original);
       const byKey = buildSelectByKeyQuery('mysql', {
         schema: meta.schema,
         table: meta.name,
         knownColumns: meta.knownColumns,
         key: input.key,
       });
+      const verifyByKey =
+        truncatedRefs.length > 0
+          ? buildSelectByKeyQuery('mysql', {
+              schema: meta.schema,
+              table: meta.name,
+              knownColumns: meta.knownColumns,
+              key: input.key,
+              limit: 2,
+              forUpdate: true,
+            })
+          : undefined;
       conn = await this.#pool.getConnection();
       await conn.beginTransaction();
+      if (verifyByKey) {
+        const [curRaw] = await conn.execute(verifyByKey.sql, verifyByKey.params);
+        const curRows = curRaw as Record<string, unknown>[];
+        if (curRows.length === 0) {
+          await conn.rollback();
+          throw new ConflictFail(null);
+        }
+        if (curRows.length > 1) throw ambiguousRowFail(curRows.length);
+        if (!verifyTruncatedColumns(curRows[0]!, truncatedRefs)) {
+          await conn.rollback();
+          throw new ConflictFail(normalizeRow(curRows[0]!));
+        }
+      }
       const [hdrRaw] = await conn.execute(built.sql, built.params);
       const hdr = hdrRaw as MysqlExecHeader;
       if ((hdr.affectedRows ?? 0) === 0) {
@@ -401,26 +458,54 @@ export class MysqlDriver implements DbDriver {
       const meta = await this.#introspectTable(input.schema, input.table);
       if (meta.kind === 'view') throw new Fail('read_only', 403, 'cannot delete from a view');
       // Every row's statements first: a bad key refuses them all before any runs.
-      const queries = input.rows.map((row) => ({
-        del: buildDeleteQuery('mysql', {
-          schema: meta.schema,
-          table: meta.name,
-          knownColumns: meta.knownColumns,
-          primaryKeys: meta.primaryKeys,
-          key: row.key,
-          original: row.original,
-        }),
-        byKey: buildSelectByKeyQuery('mysql', {
-          schema: meta.schema,
-          table: meta.name,
-          knownColumns: meta.knownColumns,
-          key: row.key,
-        }),
-      }));
+      const queries = input.rows.map((row) => {
+        const truncatedRefs = extractTruncatedRefs(row.original);
+        return {
+          truncatedRefs,
+          del: buildDeleteQuery('mysql', {
+            schema: meta.schema,
+            table: meta.name,
+            knownColumns: meta.knownColumns,
+            primaryKeys: meta.primaryKeys,
+            key: row.key,
+            original: row.original,
+          }),
+          byKey: buildSelectByKeyQuery('mysql', {
+            schema: meta.schema,
+            table: meta.name,
+            knownColumns: meta.knownColumns,
+            key: row.key,
+          }),
+          verifyByKey:
+            truncatedRefs.length > 0
+              ? buildSelectByKeyQuery('mysql', {
+                  schema: meta.schema,
+                  table: meta.name,
+                  knownColumns: meta.knownColumns,
+                  key: row.key,
+                  limit: 2,
+                  forUpdate: true,
+                })
+              : undefined,
+        };
+      });
       conn = await this.#pool.getConnection();
       await conn.beginTransaction();
       let deleted = 0;
-      for (const { del, byKey } of queries) {
+      for (const { del, byKey, verifyByKey, truncatedRefs } of queries) {
+        if (verifyByKey) {
+          const [curRaw] = await conn.execute(verifyByKey.sql, verifyByKey.params);
+          const curRows = curRaw as Record<string, unknown>[];
+          if (curRows.length === 0) {
+            await conn.rollback();
+            throw new ConflictFail(null);
+          }
+          if (curRows.length > 1) throw ambiguousRowFail(curRows.length);
+          if (!verifyTruncatedColumns(curRows[0]!, truncatedRefs)) {
+            await conn.rollback();
+            throw new ConflictFail(normalizeRow(curRows[0]!));
+          }
+        }
         const [hdrRaw] = await conn.execute(del.sql, del.params);
         const n = (hdrRaw as MysqlExecHeader).affectedRows ?? 0;
         if (n === 0) {

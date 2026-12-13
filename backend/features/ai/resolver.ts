@@ -10,7 +10,7 @@ import type { Registry, Which } from '#features/providers/registry.ts';
 import { isApiEntry, type Entry } from '#features/providers/types.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { ConcurrencyLane } from './limits.ts';
-import { modelById, type CatalogModel } from './models/catalog.ts';
+import { modelById, type CatalogModel } from '#shared/artifacts/model-catalog.ts';
 import type { ModelManager } from './models/manager.ts';
 import type { LlamaWorkerManager } from './native/llama.ts';
 import type { SpeechModels, SpeechWorkerManager } from './native/speech.ts';

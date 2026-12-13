@@ -13,6 +13,7 @@ import { z } from 'zod';
 import { atLeast, OWNER_USER } from '#kernel/access/index.ts';
 import type { AuditFields } from '#kernel/audit.ts';
 import { defineFeature, type FeatureContext, type FeatureDef } from '#kernel/feature.ts';
+import { ERROR_CODES } from './protocol.ts';
 import { Fail, forbidden } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
 import type { Channel, ChannelHandlers } from '#kernel/channel.ts';
@@ -330,7 +331,9 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
 
   const def = defineFeature({
     id: 'collab',
+    operation: 'collab',
     settings,
+    errorCodes: ERROR_CODES,
     setup(ctx: FeatureContext) {
       const now = opts.now ?? Date.now;
       const settingsFile = ctx.settings.path;
@@ -503,7 +506,9 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         }
       });
 
-      const { api } = ctx;
+      const api = ctx.route('/api/p/collab', { pluginTag: 'collab', perMachinePlugin: 'collab' });
+      const wsRouteMeta = ctx.meta({ machineParam: 'node', perMachinePlugin: null });
+      const hubConfigMeta = ctx.meta({ perMachinePlugin: null });
 
       // Multi-user per-machine and per-user ownership authorization for global
       // /api/p/collab/* routes: every read filters to machines where caller
@@ -627,7 +632,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         mcpEnabled: z.boolean().optional(),
         managedConfigEnabled: z.boolean().optional(),
       });
-      api.put('/workspaces/:node/:workspace', ctx.mutating('workspace'), async (c) => {
+      api.put('/workspaces/:node/:workspace', wsRouteMeta, ctx.mutating('workspace'), async (c) => {
         const nodeId = c.req.param('node');
         const workspaceId = c.req.param('workspace');
         requireCollabNode(c, nodeId);
@@ -644,7 +649,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
 
       // Stops collaboration in a workspace and ends what it started there
       // (the agents that agents started, the terminals they ran).
-      api.post('/workspaces/:node/:workspace/stop', ctx.mutating('workspace_stop'), async (c) => {
+      api.post('/workspaces/:node/:workspace/stop', wsRouteMeta, ctx.mutating('workspace_stop'), async (c) => {
         const nodeId = c.req.param('node');
         const workspaceId = c.req.param('workspace');
         requireCollabNode(c, nodeId);
@@ -660,7 +665,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
 
       // Removes a workspace's collaboration: stopped, its sessions ended,
       // its switches forgotten.
-      api.delete('/workspaces/:node/:workspace', ctx.mutating('workspace_remove'), async (c) => {
+      api.delete('/workspaces/:node/:workspace', wsRouteMeta, ctx.mutating('workspace_remove'), async (c) => {
         const nodeId = c.req.param('node');
         const workspaceId = c.req.param('workspace');
         requireCollabNode(c, nodeId);
@@ -918,7 +923,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         confirmExecutableMcp: z.boolean().optional(),
         confirmationToken: z.string().max(128).optional(),
       });
-      api.post('/config/save', ctx.mutating('config_save'), async (c) => {
+      api.post('/config/save', hubConfigMeta, ctx.mutating('config_save'), async (c) => {
         requireConfigAdmin(c);
         const b = await parseJson(c, saveBody);
         const result = await service.saveConfig({ ...b, publisher: c.var.who.user ?? c.var.client });
@@ -943,7 +948,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       });
 
       const fileBody = z.object({ path: z.string().min(1).max(512) });
-      api.post('/config/file', ctx.mutating('config_file'), async (c) => {
+      api.post('/config/file', hubConfigMeta, ctx.mutating('config_file'), async (c) => {
         const repo = requireConfigAdmin(c);
         const b = await parseJson(c, fileBody);
         const made = await repo.createFile(b.path);
@@ -955,7 +960,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
 
       // The folders a version is made of, made when absent, for a page
       // about to show them.
-      api.post('/config/folders', ctx.mutating('config_folders'), async (c) => {
+      api.post('/config/folders', hubConfigMeta, ctx.mutating('config_folders'), async (c) => {
         const repo = requireConfigAdmin(c);
         await repo.ensureFolders();
         return c.json({ ok: true });
@@ -967,7 +972,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         confirmExecutableMcp: z.boolean().optional(),
         confirmationToken: z.string().max(128).optional(),
       });
-      api.post('/config/publish', ctx.mutating('config_publish'), async (c) => {
+      api.post('/config/publish', hubConfigMeta, ctx.mutating('config_publish'), async (c) => {
         if (!atLeast(ctx.caller(c).allMachinesLevel('collab', 'collab'), 'operate')) throw forbidden();
         const b = await parseJson(c, publishBody, MAX_JSON_BODY);
         const result = await service.publishConfig({
@@ -1007,7 +1012,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       // Takes a version off the list: the newest (the repository's HEAD)
       // and any a machine runs or keeps stay. Its commit and tag stay in
       // the repository, the record of what ran where.
-      api.delete('/config/releases/:version', ctx.mutating('config_release_remove'), async (c) => {
+      api.delete('/config/releases/:version', hubConfigMeta, ctx.mutating('config_release_remove'), async (c) => {
         if (!atLeast(c.var.level, 'admin')) throw new Fail('forbidden', 403, 'the managed config is edited by administrators');
         const version = c.req.param('version');
         if (!version || version.length > 64) throw new Fail('bad_request', 400, 'version: a version of the managed config');
@@ -1068,7 +1073,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       // 10. A paired desktop app's browser control channel over its hublink
       // session (docs/features/48): the agents' browser calls reach the
       // browser views of this hub's windows in that app.
-      api.get('/desktop', ctx.writable, (c) => {
+      api.get('/desktop', ctx.meta({ kind: 'ws' }), ctx.writable, (c) => {
         if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
         const deviceId = c.env.deviceId;
         if (!deviceId || c.var.deviceClass !== 'desktop') {

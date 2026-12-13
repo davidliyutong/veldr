@@ -43,7 +43,7 @@ import { readBody } from '#kernel/http/app.ts';
 import type { Ctx } from '#kernel/http/env.ts';
 import { closeStream } from '#kernel/machines/transport/session.ts';
 import { Forwards, type ForwardChangeOptions, type ForwardsOptions } from './forwards.ts';
-import { browserProtocol, MAX_PROBE_PORTS, type PortProtocol } from './protocol.ts';
+import { browserProtocol, ERROR_CODES, MAX_PROBE_PORTS, type PortProtocol } from './protocol.ts';
 import { forwardsDBFile, SavedForwards } from './saved.ts';
 import { DEFAULT_IDLE, settings } from './settings.ts';
 
@@ -145,7 +145,9 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
   let hasReapTimerRef = () => false;
   const def = defineFeature({
     id: 'browser',
+    operation: 'forward',
     settings,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const now = o.now ?? Date.now;
       const idleMsOf = () => {

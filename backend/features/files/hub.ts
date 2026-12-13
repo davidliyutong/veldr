@@ -42,8 +42,11 @@ import {
   MAX_FIND_LIMIT,
   MAX_STAT,
   MAX_UPLOAD,
+  ERROR_CODES,
   MAX_USAGE_PATHS,
   MAX_WRITE,
+  TRANSFERS_WS_EVENTS,
+  WS_EVENTS,
   entry,
   filesProtocol,
   result,
@@ -241,8 +244,11 @@ export interface FileTransfersOptions {
 export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
   defineFeature({
     id: 'transfers',
+    operation: 'files',
     toggle: false,
     audit: 'file',
+    wsEvents: TRANSFERS_WS_EVENTS,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const downloads = o.downloads ?? new Downloads();
       const now = o.now ?? (() => new Date());
@@ -928,7 +934,10 @@ export const filesFeature = (o: FilesOptions = {}): FilesFeature => {
   let nudgeFn: ((machineId: string, paths: readonly string[]) => void) | undefined;
   const def = defineFeature({
     id: 'files',
+    operation: 'files',
     settings,
+    wsEvents: WS_EVENTS,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const api = ctx.machineApi;
       const platform = o.platform ?? process.platform;

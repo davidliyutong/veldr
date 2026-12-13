@@ -209,6 +209,21 @@ export const databasesMachine = (o: DatabasesMachineOptions = {}) =>
           }
         },
 
+        cell: async (p, ctx) => {
+          const resolved = resolveSqliteFile(p.path, ctx);
+          try {
+            const driver = await openDriver(resolved, true);
+            return await driver.fetchCell({
+              table: p.table,
+              key: p.key,
+              column: p.column,
+              ...(p.maxBytes !== undefined ? { maxBytes: p.maxBytes } : {}),
+            });
+          } catch (e) {
+            encodeWireError(e);
+          }
+        },
+
         insert: async (p, ctx) => {
           if (p.allowWrite !== true) {
             throw new Fail('read_only', 403, 'SQLite editing must be explicitly enabled');

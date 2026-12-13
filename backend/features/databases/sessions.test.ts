@@ -10,6 +10,7 @@ function fakeDriver(onClose: () => void): DbDriver {
     ping: async () => {},
     schema: async () => ({ engine: 'postgres', database: 'd', readOnly: false, objects: [] }),
     queryRows: async () => ({ columns: [], rows: [], page: 1, pageSize: 50, total: 0, hasMore: false, primaryKeys: [], readOnly: false }),
+    fetchCell: async () => ({ value: null, byteLength: 4, sha256: '0'.repeat(64), kind: 'null' }),
     insertRow: async () => ({ inserted: 1 }),
     updateRow: async () => ({ updated: 1 }),
     deleteRow: async () => ({ deleted: 1 }),

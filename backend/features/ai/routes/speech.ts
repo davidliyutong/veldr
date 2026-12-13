@@ -9,7 +9,7 @@ import type { AiRouteContext } from './context.ts';
 export function registerSpeechRoutes(rctx: AiRouteContext): void {
   const { ctx, deps, resolver } = rctx;
 
-  ctx.api.get('/speech/ws', ctx.writable, (c) => {
+  ctx.api.get('/speech/ws', ctx.meta({ owner: 'ui', kind: 'ws' }), ctx.writable, (c) => {
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
     const ready = resolver.speechReady();
     if (!ready.ok && (ready.code === 'not_configured' || ready.code === 'provider_missing' || ready.code === 'provider_disabled')) {

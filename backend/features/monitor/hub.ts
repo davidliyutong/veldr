@@ -9,7 +9,7 @@ import { defineFeature } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
 import type { Ctx } from '#kernel/http/env.ts';
-import { MAX_PID, monitorProtocol } from './protocol.ts';
+import { ERROR_CODES, MAX_PID, monitorProtocol } from './protocol.ts';
 import { settings } from './settings.ts';
 
 /** Bounds a signal's JSON. */
@@ -66,7 +66,9 @@ const answer = (c: Ctx, result: unknown) => {
 export const monitorFeature = (o: MonitorOptions = {}) =>
   defineFeature({
     id: 'monitor',
+    operation: 'monitor',
     settings,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const api = ctx.machineApi;
       const cache = new CoalesceCache<unknown>({ ttlMs: MONITOR_CACHE_TTL_MS, maxEntries: MONITOR_CACHE_MAX, now: o.now });
@@ -102,12 +104,13 @@ export const monitorFeature = (o: MonitorOptions = {}) =>
         cache.invalidate(`${m.id}\0processes`);
         return answer(c, r);
       });
-      api.get('/volumes', async (c) => {
+      const volumeMeta = ctx.meta({ operation: 'machines', subOp: 'volumes', machineOnly: true });
+      api.get('/volumes', volumeMeta, async (c) => {
         const m = c.var.machine;
         return answer(c, await ctx.call(m, monitorProtocol, 'volumesList', {}, { signal: c.req.raw.signal }));
       });
       const volumeAct = (action: 'mount' | 'unmount' | 'eject') =>
-        api.post(`/volumes/${action}`, ctx.mutating(`volume.${action}`), async (c) => {
+        api.post(`/volumes/${action}`, volumeMeta, ctx.mutating(`volume.${action}`), async (c) => {
           const p = await readJSON(c, MAX_VOLUME_BODY, volumeBody);
           Object.assign(c.var.audit, { volume: p.id, action });
           const m = c.var.machine;

@@ -14,9 +14,11 @@
 // agents' bridge streams (op bridge); idle code-servers released after
 // --code-server-idle.
 import { createMiddleware } from 'hono/factory';
+import type { DepsResolver } from '#shared/artifacts/descriptors.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import { atLeast } from '#kernel/access/index.ts';
 import { defineFeature, enableSetting, type FeatureContext, type FeatureDef } from '#kernel/feature.ts';
+import { ERROR_CODES, WS_EVENTS } from './protocol.ts';
 import { Fail, failOf, featureOff, unknownMachine } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
 import type { Ctx, Env } from '#kernel/http/env.ts';
@@ -45,6 +47,8 @@ export interface VSCodeOptions {
   };
   /** Subscribe to dependency override / manifest updates to invalidate stale versions. */
   onDepsChange?: (fn: () => void) => () => void;
+  /** Shared managed-dependency resolver (features/deps). */
+  deps?: DepsResolver;
   /** Download templates (--code-server-url, --extension-url). */
   tarballURL?: string;
   extensionURL?: string;
@@ -103,13 +107,16 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
 
   const vscode = defineFeature({
     id: ID,
+    operation: 'vscode',
     defaultOff: true,
     settings,
+    wsEvents: WS_EVENTS,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const artifacts = new Artifacts({
         logger: ctx.logger,
         version: o.version,
-        resolvePin: o.resolvePin,
+        resolvePin: o.resolvePin ?? (o.deps ? () => o.deps!.resolve('code-server').pin : undefined),
         tarballURL: o.tarballURL,
         extensionURL: o.extensionURL,
         seedDirs: o.seedDirs,
@@ -253,9 +260,10 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
         if (atLeast(p.level, 'operate') && (!p.caller || p.caller.pluginLevel('vscode') !== undefined)) bridge.setTheme(m.kind);
       });
       ctx.agentStream(Op.Bridge, (m, conn) => void bridge.serve(m.id, conn));
-      if (o.onDepsChange) {
+      const onDepsChange = o.onDepsChange ?? (o.deps ? (fn: () => void) => o.deps!.onChange(fn) : undefined);
+      if (onDepsChange) {
         ctx.service('depsSync', async (signal) => {
-          const unsub = o.onDepsChange!(() => {
+          const unsub = onDepsChange(() => {
             for (const id of cs.invalidateOnVersionChange()) armIdle(id);
           });
           await new Promise<void>((resolve) => {
@@ -312,7 +320,7 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
         );
       };
 
-      const api = ctx.route('/api/m/:id');
+      const api = ctx.route('/api/m/:id', { pluginTag: 'vscode' });
       api.get('/code/status', (c) => {
         c.header('Cache-Control', 'no-store');
         return c.json(cs.status(c.var.machine));
@@ -379,7 +387,7 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
         }
       });
 
-      const code = ctx.route('/m');
+      const code = ctx.route('/m', { kind: 'proxy', pluginTag: 'vscode' });
       code.all('/:id/code', (c) => {
         const u = new URL(c.req.url);
         return c.redirect(`${u.pathname}/${u.search}`, 302);
@@ -485,11 +493,12 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
 
   const stop = defineFeature({
     id: 'codestop',
+    operation: 'vscode',
     toggle: false,
     setup(ctx) {
       // Stops a machine's code-server, which frees its memory there, also
       // for a viewer and while VS Code is off.
-      ctx.route('/api/m/:id').post('/code/stop', audited(ctx, 'code_server.stop'), async (c) => {
+      ctx.route('/api/m/:id', { pluginTag: 'vscode' }).post('/code/stop', audited(ctx, 'code_server.stop'), async (c) => {
         if (!shared) throw new Fail('unavailable', 503);
         const m = c.var.machine;
         shared.disarmIdle(m.id);

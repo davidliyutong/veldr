@@ -130,7 +130,7 @@ export const goneEvent = (id: number): string => JSON.stringify({ ev: 'gone', id
 export const marshalCommand = (c: GUICommand): string => JSON.stringify(c);
 
 /** What a browser window sends: a command and its input fields. */
-const viewerCommand = z.object({
+export const viewerCommand = z.object({
   cmd: z.string().optional(),
   id: u32.optional(),
   seq: u32.optional(),
@@ -181,6 +181,41 @@ export function parseCodecs(q: string): string[] {
   }
   return out;
 }
+
+/** The viewer input commands forwarded to the agent only from the controlling hub and non-viewer callers. */
+export const VIEWER_INPUT_COMMANDS = [
+  'focus',
+  'close',
+  'pointer',
+  'button',
+  'wheel',
+  'key',
+  'release',
+  'clipboard',
+  'clipboard_request',
+  'text',
+] as const;
+
+/** Viewer control/stream commands handled directly by the GUI router. */
+export const VIEWER_CONTROL_COMMANDS = ['ack', 'control', 'keyframe', 'pause', 'pictures', 'refresh', 'resume'] as const;
+
+/** Every public viewer command accepted on `/m/:id/gui/:win/ws`. */
+export const VIEWER_COMMANDS = [...VIEWER_INPUT_COMMANDS, ...VIEWER_CONTROL_COMMANDS] as const;
+
+/** Every public outbound event (`ev`) emitted on `/m/:id/gui/:win/ws`. */
+export const OUTBOUND_EVENTS = [
+  'caps',
+  'child',
+  'clipboard',
+  'cursor',
+  'gone',
+  'layer',
+  'layer_gone',
+  'role',
+  'stats',
+  'video',
+  'window',
+] as const;
 
 /** The order video streams are offered to agents: H.264 (encoded on the
  * GPU) before VP8 (on the CPU); others after, by name. */

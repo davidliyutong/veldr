@@ -1,14 +1,16 @@
 // Machine-readable backend API contract snapshot generator and checker
 // (PLAN.md §6.4, spec/hub-api/snapshot.json):
 //
-// Covers every `backend`-owned HTTP route, WebSocket endpoint, code-server
-// proxy subtree, `/ws` backend event, `/api/v1/term` protocol, `/api/p/chat/ws`
-// protocol, `/m/:id/gui/:win/ws` protocol, hublink `forward` stream, advertised
+// Evaluates the live composed hub, feature `protocol.ts` declarations, and
+// protocol modules directly (zero source-text regex scraping). Covers every
+// `backend`-owned HTTP route, WebSocket endpoint, code-server proxy subtree,
+// `/ws` backend event, `/api/v1/term` protocol, `/api/p/chat/ws` protocol,
+// `/m/:id/gui/:win/ws` protocol, hublink `forward` stream, advertised
 // capabilities, and HTTP/protocol error codes. `ui`-owned routes are excluded.
 //
 //   bun scripts/hub-api.ts --write      write spec/hub-api/snapshot.json
 //   bun scripts/hub-api.ts --check      verify snapshot sync & breaking-change API bump
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { discard } from '#shared/lib/log.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
@@ -19,18 +21,37 @@ import { noAudit } from '#kernel/audit.ts';
 import { Keybindings } from '#kernel/config/keybindings/index.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
+import { KERNEL_ERROR_CODES } from '#kernel/error-codes.ts';
 import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
 import { FORWARD_CAPABILITY, HUBLINK_SERVER_CAPS } from '#kernel/hublink/index.ts';
 import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
-import { ROUTE_OWNERSHIP, routesByOwner, wsEventsByOwner, type EndpointKind } from '#kernel/ownership.ts';
-import { COMMAND_OPS, HubCode as ChatHubCode, T as ChatOutboundT, chatState, clientMessage } from '#features/chat/wire.ts';
-import { CODEC_PREFERENCE, guiStatus } from '#features/gui/wire.ts';
+import { ROUTE_OWNERSHIP, type EndpointKind } from '#kernel/ownership.ts';
+import {
+  COMMAND_OPS,
+  HubCode as ChatHubCode,
+  INBOUND_OPS as CHAT_INBOUND_OPS,
+  T as ChatOutboundT,
+  chatState,
+  clientMessage,
+} from '#features/chat/wire.ts';
+import {
+  CODEC_PREFERENCE,
+  guiStatus,
+  OUTBOUND_EVENTS as GUI_OUTBOUND_EVENTS,
+  VIEWER_COMMANDS as GUI_VIEWER_COMMANDS,
+  viewerCommand,
+} from '#features/gui/wire.ts';
 import { READ_METHODS, WRITE_METHODS } from '#features/terminals/allowlist.ts';
-import { Code as TermCode, FrameKind as TermFrameKind } from '#features/terminals/messages.ts';
+import {
+  FrameKind as TermFrameKind,
+  INBOUND_FIELDS as TERM_INBOUND_FIELDS,
+  INBOUND_TYPES as TERM_INBOUND_TYPES,
+  OUTBOUND_TYPES as TERM_OUTBOUND_TYPES,
+  TERM_ERROR_CODES,
+} from '#features/terminals/messages.ts';
 import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
-import { stripComments } from './ownership.ts';
 
 export const SNAPSHOT_REL_PATH = 'spec/hub-api/snapshot.json';
 
@@ -98,179 +119,9 @@ export interface HubApiDiff {
 
 const sortUnique = (items: Iterable<string>): string[] => [...new Set(items)].sort();
 
-function collectBackendTsFiles(absPath: string): string[] {
-  let st;
-  try {
-    st = statSync(absPath);
-  } catch {
-    return [];
-  }
-  if (st.isFile()) return absPath.endsWith('.ts') && !absPath.endsWith('.test.ts') ? [absPath] : [];
-  const out: string[] = [];
-  for (const name of readdirSync(absPath)) {
-    if (name === 'node_modules' || name === 'testdata' || name === 'machine') continue;
-    const child = join(absPath, name);
-    const cst = statSync(child);
-    if (cst.isDirectory()) out.push(...collectBackendTsFiles(child));
-    else if (name.endsWith('.ts') && !name.endsWith('.test.ts') && name !== 'testing.ts' && name !== 'machine.ts') out.push(child);
-  }
-  return out.sort();
-}
-
-function scanTermInboundTypes(root: string): string[] {
-  const src = stripComments(readFileSync(join(root, 'backend/features/terminals/client.ts'), 'utf8'));
-  const m = /private\s+dispatch\([\s\S]*?switch\s*\(m\.t\)\s*\{([\s\S]*?)\n  \}/.exec(src);
-  if (!m) throw new Error('hub-api: failed to locate terminal client dispatch switch');
-  const out = new Set<string>();
-  for (const c of m[1]!.matchAll(/\bcase\s+'([a-z0-9._-]+)'\s*:/g)) out.add(c[1]!);
-  return [...out].sort();
-}
-
-function scanTermOutboundTypes(root: string): string[] {
-  const out = new Set<string>();
-  for (const rel of ['backend/features/terminals/client.ts', 'backend/features/terminals/backend.ts']) {
-    const src = stripComments(readFileSync(join(root, rel), 'utf8'));
-    for (const m of src.matchAll(/\bt:\s*'([a-z0-9._-]+)'/g)) out.add(m[1]!);
-  }
-  return [...out].sort();
-}
-
-function scanTermInboundFields(root: string): string[] {
-  const src = stripComments(readFileSync(join(root, 'backend/features/terminals/messages.ts'), 'utf8'));
-  const m = /export\s+interface\s+Inbound\s*\{([\s\S]*?)\n\}/.exec(src);
-  if (!m) throw new Error('hub-api: failed to locate terminal Inbound interface');
-  const out = new Set<string>();
-  for (const f of m[1]!.matchAll(/^\s*([a-zA-Z0-9_]+)\s*\??:/gm)) out.add(f[1]!);
-  return [...out].sort();
-}
-
-function scanTermErrorCodes(root: string): string[] {
-  const out = new Set<string>(Object.values(TermCode));
-  const src = stripComments(readFileSync(join(root, 'backend/features/terminals/client.ts'), 'utf8'));
-  for (const m of src.matchAll(/\bthis\.fail\([^,]+,\s*'([a-z0-9_]+)'/g)) out.add(m[1]!);
-  return [...out].sort();
-}
-
-function scanChatInboundOps(root: string): string[] {
-  const src = stripComments(readFileSync(join(root, 'backend/features/chat/page.ts'), 'utf8'));
-  const m = /switch\s*\(m\.op\)\s*\{([\s\S]*?)\n    \}/.exec(src);
-  if (!m) throw new Error('hub-api: failed to locate chat page op switch');
-  const out = new Set<string>();
-  for (const c of m[1]!.matchAll(/\bcase\s+'([a-z0-9._-]+)'\s*:/g)) out.add(c[1]!);
-  return [...out].sort();
-}
-
-function scanGuiProtocol(root: string): { viewerCommands: string[]; viewerCommandFields: string[]; outboundEvents: string[] } {
-  const routerSrc = stripComments(readFileSync(join(root, 'backend/features/gui/router.ts'), 'utf8'));
-  const wireSrc = stripComments(readFileSync(join(root, 'backend/features/gui/wire.ts'), 'utf8'));
-
-  const viewerCommands = new Set<string>();
-  const inputSet = /const\s+INPUT\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)/.exec(routerSrc);
-  if (inputSet) {
-    for (const m of inputSet[1]!.matchAll(/'([a-z0-9_]+)'/g)) viewerCommands.add(m[1]!);
-  }
-  const cmdSwitch = /switch\s*\(c\.cmd\)\s*\{([\s\S]*?)\n    \}/.exec(routerSrc);
-  if (cmdSwitch) {
-    for (const m of cmdSwitch[1]!.matchAll(/\bcase\s+'([a-z0-9_]+)'\s*:/g)) viewerCommands.add(m[1]!);
-  }
-
-  const outboundEvents = new Set<string>(['child']);
-  const evSwitch = /switch\s*\(ev\.ev\)\s*\{([\s\S]*?)\n    \}/.exec(routerSrc);
-  if (evSwitch) {
-    for (const m of evSwitch[1]!.matchAll(/\bcase\s+'([a-z0-9_]+)'\s*:/g)) outboundEvents.add(m[1]!);
-  }
-
-  const viewerCommandFields = new Set<string>();
-  const vcSchema = /const\s+viewerCommand\s*=\s*z\.object\(\{([\s\S]*?)\}\);/.exec(wireSrc);
-  if (vcSchema) {
-    for (const m of vcSchema[1]!.matchAll(/^\s*([a-zA-Z0-9_]+)\s*:/gm)) viewerCommandFields.add(m[1]!);
-  }
-
-  return {
-    viewerCommands: [...viewerCommands].sort(),
-    viewerCommandFields: [...viewerCommandFields].sort(),
-    outboundEvents: [...outboundEvents].sort(),
-  };
-}
-
-/** Every .ts source under absPath but tests and their data, the machine
- * side's included. */
-function collectAllTsFiles(absPath: string): string[] {
-  const out: string[] = [];
-  for (const name of readdirSync(absPath)) {
-    if (name === 'node_modules' || name === 'testdata') continue;
-    const child = join(absPath, name);
-    if (statSync(child).isDirectory()) out.push(...collectAllTsFiles(child));
-    else if (name.endsWith('.ts') && !name.endsWith('.test.ts') && name !== 'testing.ts') out.push(child);
-  }
-  return out;
-}
-
-/** The literal values of the members of exported constant objects
- * (`export const Code = { Offline: 'offline' }`), by object and member
- * name; objects of one name in several modules give each value. */
-function codeConstants(sources: readonly string[]): Map<string, Set<string>> {
-  const out = new Map<string, Set<string>>();
-  for (const src of sources) {
-    for (const obj of src.matchAll(/\bexport\s+const\s+(\w+)\s*=\s*\{([\s\S]*?)\n\}/g)) {
-      for (const m of obj[2]!.matchAll(/\b(\w+):\s*'([a-z][a-z0-9_]*)'/g)) {
-        const k = `${obj[1]}.${m[1]}`;
-        out.set(k, (out.get(k) ?? new Set()).add(m[2]!));
-      }
-    }
-  }
-  return out;
-}
-
-/** The codes the hub's failures carry: what its routes and protocols
- * answer with, and what a machine's agent refuses with, which the hub
- * relays (kernel/agent.ts agentFail). A machine-side module counts its
- * Fails only; the hub's its answers' error and code fields too. The web
- * UI has a text for each (web/src/__tests__/api.test.ts). */
-function scanBackendErrorCodes(root: string): string[] {
-  const out = new Set<string>([
-    'proto_mismatch',
-    'api_mismatch',
-    'device_unknown',
-    'device_revoked',
-    'bad_hello',
-    'handshake_failed',
-    'host_not_allowed',
-    'origin_not_allowed',
-    'device_class_denied',
-    'hub_not_running',
-  ]);
-  // Fail and its subclasses (ProviderFail, EngineFail, ConfigFail…).
-  const fails = [/\bnew\s+\w*Fail\(\s*'([a-z][a-z0-9_]*)'/g];
-  const answers = [
-    /\bnew\s+VaultError\(\s*'([a-z][a-z0-9_]*)'/g,
-    /\bnew\s+OpenError\(\s*'([a-z][a-z0-9_]*)'/g,
-    /\berror:\s*'([a-z][a-z0-9_]*)'/g,
-    /\bcode:\s*'([a-z][a-z0-9_]*)'/g,
-  ];
-  const files = ['backend/kernel', 'backend/features', 'backend/machine', 'backend/shared', 'backend/hosts']
-    .flatMap((rel) => collectAllTsFiles(join(root, rel)))
-    .sort()
-    .map((abs) => ({ norm: abs.replaceAll('\\', '/'), src: stripComments(readFileSync(abs, 'utf8')) }))
-    // UI-side-only modules: UI routes are outside the backend API contract.
-    .filter(({ norm }) => !norm.includes('/kernel/ui/') && !norm.includes('/kernel/webapps/') && !norm.includes('/kernel/config/ui/'));
-  const constants = codeConstants(files.map((f) => f.src));
-  for (const { norm, src } of files) {
-    const hubSide = (norm.includes('/backend/kernel/') || norm.includes('/backend/features/')) && !/\/machine(\/|\.ts$)/.test(norm);
-    for (const re of hubSide ? [...fails, ...answers] : fails) {
-      for (const m of src.matchAll(re)) out.add(m[1]!);
-    }
-    // A Fail whose code is a constant's member (Code.Offline, chat.Code.SdkUnavailable).
-    for (const m of src.matchAll(/\bnew\s+\w*Fail\(\s*(?:\w+\.)?(\w+\.\w+)\b/g)) {
-      for (const v of constants.get(m[1]!) ?? []) out.add(v);
-    }
-  }
-  return [...out].sort();
-}
-
 /** Builds the deterministic machine-readable backend API contract snapshot
- * directly from the live composed hub and protocol definitions. */
-export function buildHubApiSnapshot(root = REPO_ROOT): HubApiSnapshot {
+ * directly from the live composed hub and declarative protocol definitions. */
+export function buildHubApiSnapshot(_root = REPO_ROOT): HubApiSnapshot {
   const features = describedFeatures();
   const modules = hubModules(features);
   const settings = new Settings('', { modules });
@@ -291,37 +142,37 @@ export function buildHubApiSnapshot(root = REPO_ROOT): HubApiSnapshot {
   const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: true });
   stop();
 
-  const liveSet = new Set<string>();
-  for (const r of hub.http.app.routes) {
-    if (r.method === 'ALL' && r.path === '/*') continue;
-    liveSet.add(`${r.method} ${r.path}`);
-  }
+  const liveRoutes = hub.http.declaredRoutes();
+  const liveMap = new Map(liveRoutes.map((r) => [`${r.method} ${r.path}`, r]));
+  const ownershipMap = new Map(ROUTE_OWNERSHIP.map((r) => [`${r.method} ${r.path}`, r]));
 
-  const backendRules = routesByOwner('backend');
-  for (const rule of backendRules) {
-    const k = `${rule.method} ${rule.path}`;
-    if (!liveSet.has(k)) {
-      throw new Error(`hub-api: backend route '${k}' in ROUTE_OWNERSHIP is not registered on the composed hub`);
+  for (const [k, rule] of ownershipMap) {
+    if (!liveMap.has(k)) {
+      throw new Error(`hub-api: route '${k}' in ROUTE_OWNERSHIP is not registered on the composed hub (run \`make tokens\`)`);
+    }
+    const live = liveMap.get(k)!;
+    if (live.owner !== rule.owner || live.kind !== rule.kind) {
+      throw new Error(`hub-api: route '${k}' in ROUTE_OWNERSHIP disagrees with live declaration (run \`make tokens\`)`);
     }
   }
-  const declaredKeys = new Set(ROUTE_OWNERSHIP.map((r) => `${r.method} ${r.path}`));
-  for (const k of liveSet) {
-    if (!declaredKeys.has(k)) {
-      throw new Error(`hub-api: live route '${k}' is missing from ROUTE_OWNERSHIP`);
+  for (const k of liveMap.keys()) {
+    if (!ownershipMap.has(k)) {
+      throw new Error(`hub-api: live route '${k}' is missing from ROUTE_OWNERSHIP (run \`make tokens\`)`);
     }
   }
 
-  const routes: RouteContract[] = backendRules
+  const routes: RouteContract[] = liveRoutes
+    .filter((r) => r.owner === 'backend')
     .map(({ method, path, kind }) => ({ method, path, kind }))
     .sort((a, b) => (a.path !== b.path ? (a.path < b.path ? -1 : 1) : a.method < b.method ? -1 : a.method > b.method ? 1 : 0));
 
   const proxies = routes.filter((r) => r.kind === 'proxy');
 
-  const backendWsEvents = wsEventsByOwner('backend').filter((e) => e.channel === '/ws');
+  const backendWsEvents = hub.pages.declaredEvents('/ws').filter((e) => e.owner === 'backend');
   const wsIn = sortUnique(backendWsEvents.filter((e) => e.direction === 'in').map((e) => e.type));
   const wsOut = sortUnique(backendWsEvents.filter((e) => e.direction === 'out').map((e) => e.type));
 
-  const gui = scanGuiProtocol(root);
+  const errorCodes = sortUnique([...KERNEL_ERROR_CODES, ...features.flatMap((f) => f.errorCodes ?? [])]);
 
   return {
     schemaVersion: 1,
@@ -334,17 +185,17 @@ export function buildHubApiSnapshot(root = REPO_ROOT): HubApiSnapshot {
     protocols: {
       term: {
         path: '/api/v1/term',
-        inboundTypes: scanTermInboundTypes(root),
-        outboundTypes: scanTermOutboundTypes(root),
-        inboundFields: scanTermInboundFields(root),
+        inboundTypes: sortUnique(TERM_INBOUND_TYPES),
+        outboundTypes: sortUnique(TERM_OUTBOUND_TYPES),
+        inboundFields: sortUnique(TERM_INBOUND_FIELDS),
         readMethods: [...READ_METHODS].sort(),
         writeMethods: [...WRITE_METHODS].sort(),
         binaryFrameKinds: Object.fromEntries(Object.entries(TermFrameKind).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
-        errorCodes: scanTermErrorCodes(root),
+        errorCodes: sortUnique(TERM_ERROR_CODES),
       },
       chat: {
         path: '/api/p/chat/ws',
-        inboundOps: scanChatInboundOps(root),
+        inboundOps: sortUnique(CHAT_INBOUND_OPS),
         commandOps: [...COMMAND_OPS].sort(),
         inboundFields: Object.keys(clientMessage.shape).sort(),
         outboundTypes: sortUnique(Object.values(ChatOutboundT)),
@@ -353,9 +204,9 @@ export function buildHubApiSnapshot(root = REPO_ROOT): HubApiSnapshot {
       },
       gui: {
         path: '/m/:id/gui/:win/ws',
-        viewerCommands: gui.viewerCommands,
-        viewerCommandFields: gui.viewerCommandFields,
-        outboundEvents: gui.outboundEvents,
+        viewerCommands: sortUnique(GUI_VIEWER_COMMANDS),
+        viewerCommandFields: Object.keys(viewerCommand.shape).sort(),
+        outboundEvents: sortUnique(GUI_OUTBOUND_EVENTS),
         statusFields: Object.keys(guiStatus.shape).sort(),
         codecs: [...CODEC_PREFERENCE],
       },
@@ -365,7 +216,7 @@ export function buildHubApiSnapshot(root = REPO_ROOT): HubApiSnapshot {
         openFields: ['m', 'port'],
       },
     },
-    errorCodes: scanBackendErrorCodes(root),
+    errorCodes,
   };
 }
 
@@ -491,7 +342,7 @@ export function checkHubApiSnapshot(root = REPO_ROOT): string[] {
   try {
     baseline = JSON.parse(readFileSync(path, 'utf8')) as HubApiSnapshot;
   } catch (e) {
-    return [`${SNAPSHOT_REL_PATH}: missing or unreadable (${(e as Error).message}); run \`cd backend && bun scripts/hub-api.ts --write\``];
+    return [`${SNAPSHOT_REL_PATH}: missing or unreadable (${(e as Error).message}); run \`make tokens\``];
   }
   const current = buildHubApiSnapshot(root);
   const diff = diffHubApiSnapshots(baseline, current);
@@ -508,11 +359,11 @@ export function checkHubApiSnapshot(root = REPO_ROOT): string[] {
   if (!diff.inSync) {
     if (diff.additive.length > 0) {
       errors.push(
-        `hub-api: ${SNAPSHOT_REL_PATH} is out of date with additive changes (register a capability if adding a feature, then run \`cd backend && bun scripts/hub-api.ts --write\`):`,
+        `hub-api: ${SNAPSHOT_REL_PATH} is out of date with additive changes (register a capability if adding a feature, then run \`make tokens\`):`,
       );
       for (const a of diff.additive) errors.push(`  + ${a}`);
     } else if (!diff.requiresApiBump && !diff.apiDecreased) {
-      errors.push(`hub-api: ${SNAPSHOT_REL_PATH} is out of sync; run \`cd backend && bun scripts/hub-api.ts --write\``);
+      errors.push(`hub-api: ${SNAPSHOT_REL_PATH} is out of sync; run \`make tokens\``);
     }
   }
   return errors;

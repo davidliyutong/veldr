@@ -257,3 +257,40 @@ export const filesProtocol = defineProtocol('files', {
 /** The actions that change paths and take their parameters as JSON. */
 export const CHANGES = ['mkdir', 'mkdirs', 'create', 'rename', 'move', 'copy', 'trash', 'untrash', 'remove'] as const;
 export type Change = (typeof CHANGES)[number];
+
+/** Public /ws events handled or emitted by the file transfer and explorer features. */
+export const TRANSFERS_WS_EVENTS = [
+  { type: 'download.watch', direction: 'in', owner: 'backend' },
+  { type: 'download.cancel', direction: 'in', owner: 'backend' },
+  { type: 'download', direction: 'out', owner: 'backend' },
+] as const;
+
+export const WS_EVENTS = [{ type: 'files.watch', direction: 'in', owner: 'backend' }] as const;
+
+/** Public HTTP/protocol error codes emitted by the files and transfers features. */
+export const ERROR_CODES = [
+  'bad_params',
+  'bad_regex',
+  'bad_request',
+  'busy',
+  'cancelled',
+  'conflict',
+  'denied',
+  'exists',
+  'failed',
+  'invalid_result',
+  'is_dir',
+  'no_space',
+  'not_dir',
+  'not_found',
+  'offline',
+  'offset_mismatch',
+  'outdated',
+  'partial_write',
+  'reveal_failed',
+  'reveal_unavailable',
+  'stat',
+  'too_large',
+  'transport',
+  'trash_unavailable',
+] as const;

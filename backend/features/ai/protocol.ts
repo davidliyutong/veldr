@@ -354,3 +354,35 @@ export const eventsSchema = z.object({
     .max(MAX_EVENTS),
 });
 export type AiClientEvent = z.output<typeof eventsSchema>['events'][number];
+
+/** Public HTTP/protocol error codes emitted by the AI assistant feature. */
+export const ERROR_CODES = [
+  'already_downloading',
+  'bad_request',
+  'busy',
+  'cancelled',
+  'conflict',
+  'engine_unavailable',
+  'internal',
+  'io',
+  'isolation_unverified',
+  'model_not_installed',
+  'model_unavailable',
+  'not_configured',
+  'not_found',
+  'nothing_staged',
+  'offline',
+  'opt_in_required',
+  'provider_disabled',
+  'provider_error',
+  'provider_missing',
+  'provider_unavailable',
+  'read_only',
+  'service_unavailable',
+  'timeout',
+  'too_large',
+  'unsupported',
+  'upgrade_required',
+  'version_unsupported',
+  'warming',
+] as const;

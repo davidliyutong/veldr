@@ -18,6 +18,7 @@
 // conflict for them (docs/features/51-whiteboard.md).
 import type { z } from 'zod';
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
+import { ERROR_CODES } from './protocol.ts';
 import { Fail } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
 import { whiteboardHubDBFile } from './store.ts';
@@ -77,6 +78,8 @@ function requireBoardId(raw: string | undefined): string {
 export function whiteboardFeature(o: WhiteboardOptions = {}): FeatureDef {
   return defineFeature({
     id: 'whiteboard',
+    operation: 'whiteboard',
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const store: WhiteboardPersistence = o.store ?? new WorkerWhiteboardStore(whiteboardHubDBFile(ctx.settings.path), ctx.logger);
       const maxPayloadBytes = o.maxPayloadBytes ?? WHITEBOARD_MAX_PAYLOAD_BYTES;

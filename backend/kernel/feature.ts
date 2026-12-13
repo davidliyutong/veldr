@@ -8,21 +8,35 @@ import type { Logger } from '#shared/lib/log.ts';
 import type { Header } from '#shared/proto/agentproto/index.ts';
 import type { Protocol } from '#shared/proto/protocol.ts';
 import type { Caller } from './access/caller.ts';
-import type { DeviceClass } from './access/types.ts';
+import type { DeviceClass, Operation } from './access/types.ts';
 import type { Audit } from './audit.ts';
 import type { CallOptions } from './agent.ts';
 import type { Module as SettingsModule, Settings } from './config/settings/index.ts';
+import { routeMeta, type RouteMeta } from './http/app.ts';
 import type { Client, Ctx, Env } from './http/env.ts';
 import type { Machine } from './machines/machine.ts';
 import type { Machines } from './machines/manager.ts';
 import type { AgentStream } from './machines/transport/session.ts';
+import type { Owner } from './ownership.ts';
 import type { PresenceArbitrator } from './devices/presence.ts';
 import type { Pages } from './pages.ts';
 import type { ParamsOf, ResultOf } from '#shared/proto/protocol.ts';
 
+export { routeMeta, type RouteMeta };
+
+export interface FeatureWsEvent {
+  readonly type: string;
+  readonly direction: 'in' | 'out';
+  readonly owner?: Owner;
+}
+
 export interface FeatureDef {
   /** Lower-case letters and digits, as in routes, settings and the UI. */
   id: string;
+  /** Default owner for this feature's routes and /ws events (default: 'backend'). */
+  owner?: Owner;
+  /** Default backend operation category for this feature's routes and /ws plugin events. */
+  operation?: Operation;
   /** Whether the user can switch the feature off, and with which setting:
    * plugins.<id>.enabled by default; false for a feature that is always on
    * (terminals, files). */
@@ -33,6 +47,10 @@ export interface FeatureDef {
   settings?: SettingsModule;
   /** The prefix of its audit events (the id by default). */
   audit?: string;
+  /** Public /ws event tags handled or emitted by this feature (exported `as const` in protocol.ts). */
+  wsEvents?: readonly FeatureWsEvent[];
+  /** Public HTTP/protocol error codes emitted by this feature (exported `as const` in protocol.ts). */
+  errorCodes?: readonly string[];
   setup(ctx: FeatureContext): void;
 }
 
@@ -70,8 +88,11 @@ export interface FeatureContext {
   /** Routes below /api/m/:id/p/<id>; c.var.machine is the machine. */
   readonly machineApi: Hono<Env>;
   /** Routes below another prefix (VS Code's /m/:id/code); ":id" in it
-   * resolves the machine. */
-  route(prefix: string): Hono<Env>;
+   * resolves the machine. Optional `meta` sets defaults for routes under prefix. */
+  route(prefix: string, meta?: RouteMeta): Hono<Env>;
+  /** Attaches declarative route metadata in-place on an individual route
+   * (`{ owner, kind, operation, subOp, isBootstrapRead, ... }`). */
+  meta(meta: RouteMeta): MiddlewareHandler<Env>;
   /** Resolves the machine of the path's :id (c.var.machine); fails
    * unknown (404). */
   readonly machine: MiddlewareHandler<Env>;

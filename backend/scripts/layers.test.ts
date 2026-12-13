@@ -194,11 +194,11 @@ describe('checkLayers', () => {
     ]);
   });
 
-  it('passes on the live backend, every KNOWN entry still found', () => {
+  it('passes on the live backend with zero allowlisted layer violations', () => {
     const report = checkLayers(BACKEND);
     expect(report.violations).toEqual([]);
     expect(report.stale).toEqual([]);
-    expect(KNOWN.length).toBeGreaterThan(0);
+    expect(KNOWN).toEqual([]);
     expect(report.files).toBeGreaterThan(500);
   });
 });

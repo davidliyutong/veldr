@@ -33,7 +33,7 @@ import {
 import { defineFeature } from '#kernel/feature.ts';
 import { Fail, offline } from '#kernel/fail.ts';
 import type { Ctx } from '#kernel/http/env.ts';
-import { CAPTURE_MS, CLEAR_MS, LIST_MS, READ_MS, historyProtocol, type Entry } from './protocol.ts';
+import { CAPTURE_MS, CLEAR_MS, ERROR_CODES, LIST_MS, READ_MS, historyProtocol, type Entry } from './protocol.ts';
 import { Scheduler, type Timing } from './scheduler.ts';
 import { settings } from './settings.ts';
 
@@ -80,7 +80,9 @@ const entryOut = (e: Entry) => ({
 export const historyFeature = (o: HistoryOptions = {}) =>
   defineFeature({
     id: 'history',
+    operation: 'history',
     settings,
+    errorCodes: ERROR_CODES,
     setup(ctx) {
       const routeMs = { list: LIST_MS, read: READ_MS, clear: CLEAR_MS, ...o.routeMs };
       const machine = (id: string) => {

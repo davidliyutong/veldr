@@ -9,7 +9,17 @@ import { MongoDriver, buildMongoUri, type MongoClientLike } from './drivers/mong
 import { MysqlDriver, type MysqlConnLike, type MysqlPoolLike } from './drivers/mysql.ts';
 import { PostgresDriver, type PgClientLike, type PgPoolLike } from './drivers/postgres.ts';
 import { mapSqliteError, SqliteDriver } from './drivers/sqlite.ts';
-import { ConflictFail, SQLITE_ROWID_COL, sanitizeDbError } from './types.ts';
+import {
+  cellDigest,
+  ConflictFail,
+  isTruncatedCell,
+  MAX_CELL_PREVIEW_BYTES,
+  MAX_ROWS_RESPONSE_BYTES,
+  normalizeRowsBounded,
+  normalizeValue,
+  SQLITE_ROWID_COL,
+  sanitizeDbError,
+} from './types.ts';
 
 const dirs: string[] = [];
 function tempSqlite(setupSql: string): string {
@@ -948,5 +958,240 @@ describe('system error classification (ENOSPC / SQLITE_FULL / PG 53100 / MySQL 1
       code: 'no_space',
       status: 507,
     });
+  });
+});
+
+describe('cell & response byte caps and safe truncated row editing', () => {
+  test('normalizeValue caps text and binary cells at 64 KiB and normalizeRowsBounded enforces total response cap', () => {
+    const bigText = 'A'.repeat(200 * 1024);
+    const truncText = normalizeValue(bigText);
+    expect(isTruncatedCell(truncText)).toBe(true);
+    if (isTruncatedCell(truncText)) {
+      expect(truncText.byteLength).toBe(200 * 1024);
+      expect(truncText.sha256).toBe(cellDigest(bigText).sha256);
+      expect(truncText.preview.length).toBeLessThanOrEqual(1024);
+      expect(truncText.preview.startsWith('AAAA')).toBe(true);
+    }
+
+    const bigBin = Buffer.alloc(100 * 1024, 0xab);
+    const truncBin = normalizeValue(bigBin);
+    expect(isTruncatedCell(truncBin)).toBe(true);
+    if (isTruncatedCell(truncBin)) {
+      expect(truncBin.byteLength).toBe(100 * 1024);
+      expect(truncBin.sha256).toBe(cellDigest(bigBin).sha256);
+      expect(truncBin.preview.startsWith('abab')).toBe(true);
+    }
+
+    // Small values <= MAX_CELL_PREVIEW_BYTES stay un-truncated.
+    expect(normalizeValue('x'.repeat(MAX_CELL_PREVIEW_BYTES))).toBe('x'.repeat(MAX_CELL_PREVIEW_BYTES));
+
+    // Total response cap downgrades remaining large cells so total payload stays <= cap.
+    expect(MAX_ROWS_RESPONSE_BYTES).toBe(16 * 1024 * 1024);
+    const manyRows = Array.from({ length: 20 }, (_, i) => ({ id: i, payload: 'z'.repeat(10 * 1024) }));
+    const bounded = normalizeRowsBounded(manyRows, { maxResponseBytes: 32 * 1024, primaryKeys: ['id'] });
+    expect(bounded).toHaveLength(20);
+    expect(Buffer.byteLength(JSON.stringify(bounded), 'utf8')).toBeLessThanOrEqual(32 * 1024);
+    expect(isTruncatedCell(bounded[19]!.payload)).toBe(true);
+    // Primary key stays intact.
+    expect(bounded[19]!.id).toBe(19);
+
+    // Uncompressibly oversized response fails with 413 too_large.
+    expect(() => normalizeRowsBounded(manyRows, { maxResponseBytes: 64 })).toThrow(/exceeds 64 byte limit/);
+  });
+
+  test('SQLite: 200 KB TEXT column row editing other columns & delete succeed, and out-of-band large-field edit causes conflict rollback', async () => {
+    const path = tempSqlite(`CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL);`);
+    const bigBody = 'hello-world-'.repeat(17_500); // ~210 KB
+    expect(Buffer.byteLength(bigBody, 'utf8')).toBeGreaterThan(200 * 1024);
+
+    const seed = new DatabaseSync(path);
+    seed.prepare('INSERT INTO docs (id, title, body) VALUES (?, ?, ?)').run(1, 'Initial', bigBody);
+    seed.prepare('INSERT INTO docs (id, title, body) VALUES (?, ?, ?)').run(2, 'Second', bigBody);
+    seed.close();
+
+    const drv = new SqliteDriver(path, { readOnly: false });
+    try {
+      const page = await drv.queryRows({ table: 'docs' });
+      const row1 = page.rows[0]!;
+      expect(row1.title).toBe('Initial');
+      expect(isTruncatedCell(row1.body)).toBe(true);
+      const bodyStub = row1.body as { truncated: true; byteLength: number; sha256: string; preview: string };
+      expect(bodyStub.byteLength).toBe(Buffer.byteLength(bigBody, 'utf8'));
+
+      // 1. Editing another column (`title`) with truncated digest ref in `original` succeeds and preserves full 200 KB `body`.
+      const upd = await drv.updateRow({
+        table: 'docs',
+        key: { id: 1 },
+        original: { id: 1, title: 'Initial', body: { truncated: true, sha256: bodyStub.sha256, byteLength: bodyStub.byteLength } },
+        changes: { title: 'Renamed' },
+      });
+      expect(upd.updated).toBe(1);
+      expect(upd.row?.title).toBe('Renamed');
+      expect(isTruncatedCell(upd.row?.body)).toBe(true);
+
+      // Verify full body is still intact on demand via fetchCell.
+      const cell = await drv.fetchCell({ table: 'docs', key: { id: 1 }, column: 'body' });
+      expect(cell.value).toBe(bigBody);
+      expect(cell.sha256).toBe(bodyStub.sha256);
+      expect(cell.byteLength).toBe(bodyStub.byteLength);
+      expect(cell.kind).toBe('text');
+
+      // fetchCell enforces its own maxBytes cap.
+      await expect(drv.fetchCell({ table: 'docs', key: { id: 1 }, column: 'body', maxBytes: 1024 })).rejects.toMatchObject({
+        code: 'too_large',
+        status: 413,
+      });
+
+      // 2. Out-of-band modification of the 200 KB field causes UPDATE to roll back with 409 ConflictFail.
+      const ext = new DatabaseSync(path);
+      ext.prepare('UPDATE docs SET body = ? WHERE id = 1').run(bigBody + '!');
+      ext.close();
+
+      let conflictErr: unknown;
+      try {
+        await drv.updateRow({
+          table: 'docs',
+          key: { id: 1 },
+          original: { id: 1, title: 'Renamed', body: { truncated: true, sha256: bodyStub.sha256, byteLength: bodyStub.byteLength } },
+          changes: { title: 'ShouldNotApply' },
+        });
+      } catch (e) {
+        conflictErr = e;
+      }
+      expect(conflictErr).toBeInstanceOf(ConflictFail);
+      expect((conflictErr as ConflictFail).status).toBe(409);
+      expect((conflictErr as ConflictFail).current?.title).toBe('Renamed');
+      expect(isTruncatedCell((conflictErr as ConflictFail).current?.body)).toBe(true);
+
+      // Confirm rollback left title untouched.
+      const afterConflict = await drv.queryRows({ table: 'docs', filters: [{ column: 'id', op: 'eq', value: 1 }] });
+      expect(afterConflict.rows[0]!.title).toBe('Renamed');
+
+      // 3. Out-of-band modification also blocks deleteRow with 409 ConflictFail.
+      await expect(
+        drv.deleteRow({
+          table: 'docs',
+          key: { id: 1 },
+          original: { id: 1, title: 'Renamed', body: { truncated: true, sha256: bodyStub.sha256, byteLength: bodyStub.byteLength } },
+        }),
+      ).rejects.toBeInstanceOf(ConflictFail);
+
+      // 4. Deleting row 2 with matching truncated digest ref succeeds.
+      const row2 = page.rows[1]!;
+      const stub2 = row2.body as { truncated: true; byteLength: number; sha256: string };
+      const del = await drv.deleteRow({
+        table: 'docs',
+        key: { id: 2 },
+        original: { id: 2, title: 'Second', body: { truncated: true, sha256: stub2.sha256, byteLength: stub2.byteLength } },
+      });
+      expect(del.deleted).toBe(1);
+
+      // 5. Rejects writing a truncated stub into changes and rejects truncated primary keys.
+      await expect(
+        drv.updateRow({
+          table: 'docs',
+          key: { id: 1 },
+          original: { id: 1, title: 'Renamed' },
+          changes: { body: { truncated: true, sha256: bodyStub.sha256, byteLength: bodyStub.byteLength } },
+        }),
+      ).rejects.toMatchObject({ code: 'bad_request', status: 400 });
+    } finally {
+      await drv.close();
+    }
+  });
+
+  test('SQLite: rejects edit/delete when primary key column itself is truncated', async () => {
+    const path = tempSqlite(`CREATE TABLE kv (k TEXT PRIMARY KEY NOT NULL, v TEXT);`);
+    const hugeKey = 'K'.repeat(80 * 1024);
+    const seed = new DatabaseSync(path);
+    seed.prepare('INSERT INTO kv (k, v) VALUES (?, ?)').run(hugeKey, 'val');
+    seed.close();
+
+    const drv = new SqliteDriver(path, { readOnly: false });
+    try {
+      const page = await drv.queryRows({ table: 'kv' });
+      const row = page.rows[0]!;
+      expect(isTruncatedCell(row.k)).toBe(true);
+      await expect(
+        drv.updateRow({
+          table: 'kv',
+          key: { k: row.k },
+          original: row,
+          changes: { v: 'next' },
+        }),
+      ).rejects.toMatchObject({ code: 'bad_request', status: 400 });
+      await expect(
+        drv.deleteRow({
+          table: 'kv',
+          key: { k: row.k },
+          original: row,
+        }),
+      ).rejects.toMatchObject({ code: 'bad_request', status: 400 });
+    } finally {
+      await drv.close();
+    }
+  });
+
+  test('PostgresDriver and MysqlDriver verify truncated columns via FOR UPDATE inside transaction and roll back on digest mismatch', async () => {
+    const big = 'P'.repeat(100 * 1024);
+    const digest = cellDigest(big);
+    let currentBody = big;
+    const pgSqls: string[] = [];
+
+    const pgQuery = async (sql: string) => {
+      pgSqls.push(sql);
+      if (sql.includes('FROM information_schema.tables')) {
+        return { rows: [{ table_schema: 'public', table_name: 'notes', table_type: 'BASE TABLE' }], rowCount: 1 };
+      }
+      if (sql.includes('FROM information_schema.columns')) {
+        return {
+          rows: [
+            { column_name: 'id', data_type: 'integer', is_nullable: 'NO', column_default: null, is_pk: true, pk_pos: 1 },
+            { column_name: 'title', data_type: 'text', is_nullable: 'NO', column_default: null, is_pk: false, pk_pos: 0 },
+            { column_name: 'body', data_type: 'text', is_nullable: 'NO', column_default: null, is_pk: false, pk_pos: 0 },
+          ],
+          rowCount: 3,
+        };
+      }
+      if (sql.includes('FOR UPDATE')) {
+        return { rows: [{ id: 1, title: 'Old', body: currentBody }], rowCount: 1 };
+      }
+      if (sql.startsWith('UPDATE')) {
+        return { rows: [{ id: 1, title: 'New', body: currentBody }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    };
+    const pgClient: PgClientLike = { query: pgQuery, release: () => {} };
+    const pg = new PostgresDriver(
+      { query: pgQuery, connect: async () => pgClient, end: async () => {} },
+      { database: 'app', readOnly: false },
+    );
+
+    const res = await pg.updateRow({
+      table: 'notes',
+      key: { id: 1 },
+      original: { id: 1, title: 'Old', body: { truncated: true, sha256: digest.sha256, byteLength: digest.byteLength } },
+      changes: { title: 'New' },
+    });
+    expect(res.updated).toBe(1);
+    expect(pgSqls.some((s) => s.includes('FOR UPDATE'))).toBe(true);
+    // Truncated column must NOT appear in UPDATE WHERE clause.
+    const updSql = pgSqls.find((s) => s.startsWith('UPDATE'))!;
+    expect(updSql).not.toContain('"body" =');
+
+    // Out-of-band change triggers 409 ConflictFail + ROLLBACK without running UPDATE.
+    currentBody = big + 'X';
+    pgSqls.length = 0;
+    await expect(
+      pg.updateRow({
+        table: 'notes',
+        key: { id: 1 },
+        original: { id: 1, title: 'Old', body: { truncated: true, sha256: digest.sha256, byteLength: digest.byteLength } },
+        changes: { title: 'New' },
+      }),
+    ).rejects.toBeInstanceOf(ConflictFail);
+    expect(pgSqls).toContain('ROLLBACK');
+    expect(pgSqls.some((s) => s.startsWith('UPDATE'))).toBe(false);
+    await pg.close();
   });
 });

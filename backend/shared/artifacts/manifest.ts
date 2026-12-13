@@ -176,7 +176,7 @@ const semverSchema = z.string().refine(isValidSemver, 'must be a valid semver st
 const versionTagSchema = z.string().refine(isValidVersionTag, 'invalid version tag');
 const safeKeySchema = z.string().regex(SAFE_KEY_RE, 'invalid key');
 
-const npmTarballPinSchema = z.object({
+export const npmTarballPinSchema = z.object({
   name: z.string().regex(NPM_PKG_RE, 'invalid package name').optional(),
   version: semverSchema,
   file: safeFilenameSchema,
@@ -186,28 +186,30 @@ const npmTarballPinSchema = z.object({
   files: z.array(safeFilenameSchema).min(1).max(32).optional(),
 });
 
-const subscriptionGatePinSchema = z.object({
+export const subscriptionGatePinSchema = z.object({
   minVersion: semverSchema.optional(),
   verified: z.boolean().optional(),
 });
 
-const codeServerPinSchema = z.object({
+export const subscriptionGatesPinSchema = z.record(safeKeySchema, subscriptionGatePinSchema);
+
+export const codeServerPinSchema = z.object({
   version: semverSchema,
   sha256: z.record(safeFilenameSchema, sha256Schema).optional(),
 });
 
-const aiRuntimeArtifactPinSchema = z.object({
+export const aiRuntimeArtifactPinSchema = z.object({
   name: safeFilenameSchema,
   sha256: sha256Schema,
   sizeBytes: z.number().int().positive().max(MAX_MANIFEST_ARTIFACT_BYTES),
 });
 
-const aiRuntimePinSchema = z.object({
+export const aiRuntimePinSchema = z.object({
   version: semverSchema,
   artifacts: z.record(safeKeySchema, aiRuntimeArtifactPinSchema),
 });
 
-const modelCatalogPinSchema = z.object({
+export const modelCatalogPinSchema = z.object({
   version: versionTagSchema,
   sha256: sha256Schema,
   models: catalogModelsSchema.optional(),
@@ -221,7 +223,7 @@ const manifestV1Schema = z.object({
   expiresAt: z.string().refine(isValidIsoTimestamp, 'expiresAt must be an ISO-8601 timestamp').optional(),
   artifacts: z.object({
     'claude-agent-sdk': npmTarballPinSchema.optional(),
-    'subscription-gates': z.record(safeKeySchema, subscriptionGatePinSchema).optional(),
+    'subscription-gates': subscriptionGatesPinSchema.optional(),
     'code-server': codeServerPinSchema.optional(),
     'ai-runtime': aiRuntimePinSchema.optional(),
     'model-catalog': modelCatalogPinSchema.optional(),

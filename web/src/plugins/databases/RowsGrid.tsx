@@ -37,13 +37,14 @@ import {
   formatCellValue,
   isBytesValue,
   isObjectIdValue,
+  isTruncatedCell,
   SortDir,
   type DbColumn,
   type DbEngine,
   type QueryRowsResult,
   type RowSort,
 } from './api';
-import { cellKind, isNumericType, pageCount, rowRange } from './model';
+import { cellKind, hasTruncatedKey, isNumericType, pageCount, rowRange } from './model';
 import { KeyIcon, ToolLabel } from './parts';
 import {
   bandRows,
@@ -69,6 +70,7 @@ import { revealTop } from '../../lib/windowed';
 /** Serializes a single cell value for clipboard copy. */
 export function formatCellCopy(v: unknown): string {
   if (v === null || v === undefined) return t('databases.rows.null');
+  if (isTruncatedCell(v)) return v.preview;
   if (isObjectIdValue(v)) return v.$oid;
   if (isBytesValue(v)) return v.base64;
   if (typeof v === 'object') return JSON.stringify(v);
@@ -111,6 +113,7 @@ export function formatRowsJson(rows: readonly Record<string, unknown>[], columns
  * data as base64, NULL as nothing. */
 function plainValue(v: unknown): string {
   if (v === null || v === undefined) return '';
+  if (isTruncatedCell(v)) return v.preview;
   if (isObjectIdValue(v)) return v.$oid;
   if (isBytesValue(v)) return v.base64;
   if (typeof v === 'object') return JSON.stringify(v);
@@ -154,7 +157,7 @@ export function formatRowsInsert(
     if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';
     if (typeof v === 'boolean') return engine === Engine.Postgres ? String(v).toUpperCase() : v ? '1' : '0';
     if (isBytesValue(v)) return engine === Engine.Postgres ? `'\\x${hexOf(v.base64)}'` : `X'${hexOf(v.base64)}'`;
-    const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    const s = isTruncatedCell(v) ? v.preview : typeof v === 'object' ? JSON.stringify(v) : String(v);
     // MySQL reads a backslash in a string as an escape.
     return `'${(mysql ? s.replace(/\\/g, '\\\\') : s).replace(/'/g, "''")}'`;
   };
@@ -171,6 +174,7 @@ export function rowsMenu(opts: {
   target: { table: string; schema?: string; engine: DbEngine };
   canMutate: boolean;
   mutating: boolean;
+  rowsKeyTruncated?: boolean;
   onDelete(rows: Record<string, unknown>[]): void;
 }): MenuEntry[] {
   const n = opts.rows.length;
@@ -199,7 +203,7 @@ export function rowsMenu(opts: {
       label: t('databases.rows.deleteN', { n }),
       icon: <Trash2 />,
       danger: true,
-      disabled: opts.mutating,
+      disabled: opts.mutating || opts.rowsKeyTruncated,
       run: () => opts.onDelete([...opts.rows]),
     });
   return items;
@@ -211,6 +215,7 @@ export function formatRowCsv(row: Record<string, unknown>, columns: readonly DbC
     .map((col) => {
       const v = row[col.name];
       if (v === null || v === undefined) return '';
+      if (isTruncatedCell(v)) return escapeCsvCell(v.preview);
       if (isObjectIdValue(v)) return escapeCsvCell(v.$oid);
       if (isBytesValue(v)) return escapeCsvCell(v.base64);
       if (typeof v === 'object') return escapeCsvCell(JSON.stringify(v));
@@ -257,6 +262,7 @@ export function rowCellMenu(opts: {
   cellValue?: unknown;
   canMutate: boolean;
   mutating: boolean;
+  rowKeyTruncated?: boolean;
   onEdit(row: Record<string, unknown>): void;
   onDelete(row: Record<string, unknown>): void;
   /** The rows whose cell of this column holds this one's value (or, with
@@ -282,13 +288,14 @@ export function rowCellMenu(opts: {
       {
         label: t('databases.rows.edit'),
         icon: <Pencil />,
+        disabled: opts.rowKeyTruncated,
         run: () => opts.onEdit(opts.row),
       },
       {
         label: t('databases.rows.delete'),
         icon: <Trash2 />,
         danger: true,
-        disabled: opts.mutating,
+        disabled: opts.mutating || opts.rowKeyTruncated,
         run: () => opts.onDelete(opts.row),
       },
     );
@@ -356,10 +363,21 @@ export function RowsGrid({
   // dragged down the numbers sweeps over rows. A new page (another table,
   // page, filter or sort, or the same read again) starts with none.
   const rows = result?.rows ?? NO_ROWS;
+  const primaryKeys = result?.primaryKeys ?? [];
   const ids = useMemo(() => rows.map((_, i) => String(i)), [rows]);
   const rowsOf = (picked: readonly string[]) => picked.map((id) => rows[Number(id)]).filter((r): r is Record<string, unknown> => !!r);
   const deleteRows = canMutate && onDeleteRows ? onDeleteRows : undefined;
-  const sel = useSelection({ ids, selectOnClick: true, onDelete: deleteRows && ((picked) => deleteRows(rowsOf(picked))) });
+  const sel = useSelection({
+    ids,
+    selectOnClick: true,
+    onDelete:
+      deleteRows &&
+      ((picked) => {
+        const rs = rowsOf(picked);
+        if (rs.some((row) => hasTruncatedKey(row, primaryKeys))) return;
+        deleteRows(rs);
+      }),
+  });
   const { set: setSelection } = sel;
   useEffect(() => setSelection({ selection: [] }), [result, setSelection]);
   const wrap = sel.listProps.ref;
@@ -401,6 +419,7 @@ export function RowsGrid({
         cellValue: cell?.value,
         canMutate,
         mutating,
+        rowKeyTruncated: hasTruncatedKey(row, primaryKeys),
         onEdit,
         onDelete,
         onFilter: filter,
@@ -408,9 +427,18 @@ export function RowsGrid({
     // The cell's own items (Copy Cell, filters) stay above what acts on all.
     const own = cell ? cellItems(cell.value, filter) : [];
     if (own.length && own.at(-1) !== 'sep') own.push('sep');
+    const selectedRows = rowsOf(picked);
     return [
       ...own,
-      ...rowsMenu({ rows: rowsOf(picked), columns, target, canMutate: !!deleteRows, mutating, onDelete: (rs) => deleteRows?.(rs) }),
+      ...rowsMenu({
+        rows: selectedRows,
+        columns,
+        target,
+        canMutate: !!deleteRows,
+        mutating,
+        rowsKeyTruncated: selectedRows.some((item) => hasTruncatedKey(item, primaryKeys)),
+        onDelete: (rs) => deleteRows?.(rs),
+      }),
     ];
   };
   /** A press on a row's number: selects; with ⌘/Ctrl or Shift, several. */
@@ -447,7 +475,8 @@ export function RowsGrid({
       menu: () => rowsMenu({ rows: pickedRows(), columns, target, canMutate: false, mutating, onDelete: () => {} }),
     },
   ];
-  if (deleteRows)
+  if (deleteRows) {
+    const pickedKeyTruncated = pickedRows().some((row) => hasTruncatedKey(row, primaryKeys));
     selectionActions.push({
       id: 'databases.rows.delete',
       kind: 'text',
@@ -455,9 +484,10 @@ export function RowsGrid({
       icon: Trash2,
       danger: true,
       priority: 20,
-      disabledReason: mutating ? 'running' : undefined,
+      disabledReason: pickedKeyTruncated ? { text: t('databases.rows.truncatedKeyReadOnly') } : mutating ? 'running' : undefined,
       onPress: () => deleteRows(pickedRows()),
     });
+  }
   return (
     <>
       {count > 1 && <SelectionBar count={count} onClear={sel.clear} className="db-selection" actions={selectionActions} />}
@@ -538,54 +568,64 @@ export function RowsGrid({
               </tr>
             </thead>
             <tbody>
-              {result.rows.map((row, r) => (
-                <tr
-                  key={r}
-                  data-sel-id={String(r)}
-                  aria-selected={sel.isSelected(String(r))}
-                  className={sel.isSelected(String(r)) ? 'picked' : undefined}
-                  onDoubleClick={canMutate ? () => onEdit(row) : undefined}
-                  // Shift on a row selects rows, not the text between.
-                  onMouseDown={(e) => e.shiftKey && e.preventDefault()}
-                  onClick={(e) => {
-                    const el = e.target as HTMLElement;
-                    // A number selects; a cell does with ⌘/Ctrl or Shift, else ends the selection.
-                    if (el.closest('td.db-gutter') || clickSelection(e) !== 'only') pickRow(e, r);
-                    else if (sel.count) sel.clear();
-                  }}
-                >
-                  <td className="db-gutter" tabIndex={-1} onContextMenu={(e) => openMenu(e, menuOf(r))}>
-                    <span>{n(first + r)}</span>
-                    {canMutate && (
-                      <span className="db-row-actions">
-                        <IconButton icon={Pencil} label={t('databases.rows.edit')} onPress={() => onEdit(row)} />
-                        <IconButton
-                          icon={Trash2}
-                          danger
-                          label={t('databases.rows.delete')}
-                          disabledReason={mutating ? 'running' : undefined}
-                          onPress={() => onDelete(row)}
-                        />
-                      </span>
-                    )}
-                  </td>
-                  {columns.map((col, i) => {
-                    const v = row[col.name];
-                    const kind = cellKind(v);
-                    const text = formatCellValue(v).text;
-                    return (
-                      <td
-                        key={col.name}
-                        className={`db-td ${kind}${numeric[i]}`}
-                        onContextMenu={(e) => openMenu(e, menuOf(r, { value: v, col }))}
-                      >
-                        <div className="db-cell">{text}</div>
-                      </td>
-                    );
-                  })}
-                  <td className="db-fill" onContextMenu={(e) => openMenu(e, menuOf(r))} />
-                </tr>
-              ))}
+              {result.rows.map((row, r) => {
+                const keyTruncated = hasTruncatedKey(row, primaryKeys);
+                return (
+                  <tr
+                    key={r}
+                    data-sel-id={String(r)}
+                    aria-selected={sel.isSelected(String(r))}
+                    className={sel.isSelected(String(r)) ? 'picked' : undefined}
+                    onDoubleClick={canMutate && !keyTruncated ? () => onEdit(row) : undefined}
+                    // Shift on a row selects rows, not the text between.
+                    onMouseDown={(e) => e.shiftKey && e.preventDefault()}
+                    onClick={(e) => {
+                      const el = e.target as HTMLElement;
+                      // A number selects; a cell does with ⌘/Ctrl or Shift, else ends the selection.
+                      if (el.closest('td.db-gutter') || clickSelection(e) !== 'only') pickRow(e, r);
+                      else if (sel.count) sel.clear();
+                    }}
+                  >
+                    <td className="db-gutter" tabIndex={-1} onContextMenu={(e) => openMenu(e, menuOf(r))}>
+                      <span>{n(first + r)}</span>
+                      {canMutate && (
+                        <span className="db-row-actions">
+                          <IconButton
+                            icon={Pencil}
+                            label={t('databases.rows.edit')}
+                            disabledReason={keyTruncated ? { text: t('databases.rows.truncatedKeyReadOnly') } : undefined}
+                            onPress={() => onEdit(row)}
+                          />
+                          <IconButton
+                            icon={Trash2}
+                            danger
+                            label={t('databases.rows.delete')}
+                            disabledReason={
+                              keyTruncated ? { text: t('databases.rows.truncatedKeyReadOnly') } : mutating ? 'running' : undefined
+                            }
+                            onPress={() => onDelete(row)}
+                          />
+                        </span>
+                      )}
+                    </td>
+                    {columns.map((col, i) => {
+                      const v = row[col.name];
+                      const kind = cellKind(v);
+                      const text = formatCellValue(v).text;
+                      return (
+                        <td
+                          key={col.name}
+                          className={`db-td ${kind}${numeric[i]}`}
+                          onContextMenu={(e) => openMenu(e, menuOf(r, { value: v, col }))}
+                        >
+                          <div className="db-cell">{text}</div>
+                        </td>
+                      );
+                    })}
+                    <td className="db-fill" onContextMenu={(e) => openMenu(e, menuOf(r))} />
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </IconButtonSize.Provider>

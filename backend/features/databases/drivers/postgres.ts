@@ -11,6 +11,7 @@ import {
   buildDeleteQuery,
   buildInsertQuery,
   buildSelectByKeyQuery,
+  buildSelectCellByKeyQuery,
   buildSelectQuery,
   buildUpdateQuery,
 } from '../query.ts';
@@ -18,9 +19,15 @@ import {
   ambiguousRowFail,
   ConflictFail,
   engineFail,
+  extractTruncatedRefs,
+  materializeFullCell,
+  MAX_CELL_EXPORT_BYTES,
+  MAX_CELL_FULL_BYTES,
   normalizeRow,
+  normalizeRowsBounded,
   QueryFailCode,
   sanitizeDbError,
+  verifyTruncatedColumns,
   type DbColumn,
   type DbConnectionSummary,
   type DbCredentials,
@@ -30,6 +37,8 @@ import {
   type DeleteRowInput,
   type DeleteRowResult,
   type DeleteRowsInput,
+  type FetchCellInput,
+  type FetchCellResult,
   type InsertRowInput,
   type InsertRowResult,
   type QueryRowsInput,
@@ -266,7 +275,7 @@ export class PostgresDriver implements DbDriver {
       const countRes = await this.#pool.query(built.countSql, built.countParams);
       const total = Number(countRes.rows[0]?.cnt ?? 0);
       const dataRes = await this.#pool.query(built.sql, built.params);
-      const rows = dataRes.rows.map(normalizeRow);
+      const rows = normalizeRowsBounded(dataRes.rows, { primaryKeys: meta.primaryKeys });
       return {
         columns: meta.columns,
         rows,
@@ -277,6 +286,28 @@ export class PostgresDriver implements DbDriver {
         primaryKeys: meta.primaryKeys,
         readOnly: this.readOnly || meta.kind === 'view',
       };
+    } catch (e) {
+      throw mapPgError(e);
+    }
+  }
+
+  async fetchCell(input: FetchCellInput): Promise<FetchCellResult> {
+    this.#assertOpen();
+    try {
+      const meta = await this.#introspectTable(input.schema, input.table);
+      const built = buildSelectCellByKeyQuery('postgres', {
+        schema: meta.schema,
+        table: meta.name,
+        knownColumns: meta.knownColumns,
+        primaryKeys: meta.primaryKeys,
+        key: input.key,
+        column: input.column,
+      });
+      const res = await this.#pool.query(built.sql, built.params);
+      if (res.rows.length === 0) throw new Fail('not_found', 404, 'row not found');
+      if (res.rows.length > 1) throw ambiguousRowFail(res.rows.length);
+      const cap = Math.min(Math.max(1, input.maxBytes ?? MAX_CELL_FULL_BYTES), MAX_CELL_EXPORT_BYTES);
+      return materializeFullCell(res.rows[0]![input.column], cap);
     } catch (e) {
       throw mapPgError(e);
     }
@@ -322,14 +353,38 @@ export class PostgresDriver implements DbDriver {
         changes: input.changes,
         returning: true,
       });
+      const truncatedRefs = extractTruncatedRefs(input.original);
       const byKey = buildSelectByKeyQuery('postgres', {
         schema: meta.schema,
         table: meta.name,
         knownColumns: meta.knownColumns,
         key: input.key,
       });
+      const verifyByKey =
+        truncatedRefs.length > 0
+          ? buildSelectByKeyQuery('postgres', {
+              schema: meta.schema,
+              table: meta.name,
+              knownColumns: meta.knownColumns,
+              key: input.key,
+              limit: 2,
+              forUpdate: true,
+            })
+          : undefined;
       client = await this.#pool.connect();
       await client.query('BEGIN');
+      if (verifyByKey) {
+        const cur = await client.query(verifyByKey.sql, verifyByKey.params);
+        if (cur.rows.length === 0) {
+          await client.query('ROLLBACK');
+          throw new ConflictFail(null);
+        }
+        if (cur.rows.length > 1) throw ambiguousRowFail(cur.rows.length);
+        if (!verifyTruncatedColumns(cur.rows[0]!, truncatedRefs)) {
+          await client.query('ROLLBACK');
+          throw new ConflictFail(normalizeRow(cur.rows[0]!));
+        }
+      }
       const res = await client.query(built.sql, built.params);
       const updated = res.rowCount ?? res.rows.length;
       if (updated === 0) {
@@ -367,26 +422,53 @@ export class PostgresDriver implements DbDriver {
       const meta = await this.#introspectTable(input.schema, input.table);
       if (meta.kind === 'view') throw new Fail('read_only', 403, 'cannot delete from a view');
       // Every row's statements first: a bad key refuses them all before any runs.
-      const queries = input.rows.map((row) => ({
-        del: buildDeleteQuery('postgres', {
-          schema: meta.schema,
-          table: meta.name,
-          knownColumns: meta.knownColumns,
-          primaryKeys: meta.primaryKeys,
-          key: row.key,
-          original: row.original,
-        }),
-        byKey: buildSelectByKeyQuery('postgres', {
-          schema: meta.schema,
-          table: meta.name,
-          knownColumns: meta.knownColumns,
-          key: row.key,
-        }),
-      }));
+      const queries = input.rows.map((row) => {
+        const truncatedRefs = extractTruncatedRefs(row.original);
+        return {
+          truncatedRefs,
+          del: buildDeleteQuery('postgres', {
+            schema: meta.schema,
+            table: meta.name,
+            knownColumns: meta.knownColumns,
+            primaryKeys: meta.primaryKeys,
+            key: row.key,
+            original: row.original,
+          }),
+          byKey: buildSelectByKeyQuery('postgres', {
+            schema: meta.schema,
+            table: meta.name,
+            knownColumns: meta.knownColumns,
+            key: row.key,
+          }),
+          verifyByKey:
+            truncatedRefs.length > 0
+              ? buildSelectByKeyQuery('postgres', {
+                  schema: meta.schema,
+                  table: meta.name,
+                  knownColumns: meta.knownColumns,
+                  key: row.key,
+                  limit: 2,
+                  forUpdate: true,
+                })
+              : undefined,
+        };
+      });
       client = await this.#pool.connect();
       await client.query('BEGIN');
       let deleted = 0;
-      for (const { del, byKey } of queries) {
+      for (const { del, byKey, verifyByKey, truncatedRefs } of queries) {
+        if (verifyByKey) {
+          const cur = await client.query(verifyByKey.sql, verifyByKey.params);
+          if (cur.rows.length === 0) {
+            await client.query('ROLLBACK');
+            throw new ConflictFail(null);
+          }
+          if (cur.rows.length > 1) throw ambiguousRowFail(cur.rows.length);
+          if (!verifyTruncatedColumns(cur.rows[0]!, truncatedRefs)) {
+            await client.query('ROLLBACK');
+            throw new ConflictFail(normalizeRow(cur.rows[0]!));
+          }
+        }
         const res = await client.query(del.sql, del.params);
         const n = res.rowCount ?? 0;
         if (n === 0) {

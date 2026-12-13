@@ -1,5 +1,6 @@
 // Shared types, limits, Zod schemas, error classes and JSON-safe value
 // normalization for the Database Viewer feature (PLAN.md §11.2).
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { Fail } from '#kernel/fail.ts';
 import { defaultRedactor } from '#shared/lib/redact.ts';
@@ -41,11 +42,23 @@ export const MAX_SORTS = 5;
 export const MAX_ROW_FIELDS = 256;
 /** Request JSON body cap (1 MiB). */
 export const MAX_BODY = 1 << 20;
+/** Single-row insert/update JSON body cap (8 MiB, accommodating loaded large cells). */
+export const MAX_ROW_BODY = 8 << 20;
 /** The most rows one delete of several removes: a page's. */
 export const MAX_DELETE_ROWS = MAX_PAGE_SIZE;
 /** A delete of several rows carries each row's snapshot: up to a page of
  * them (8 MiB). */
 export const MAX_DELETE_BODY = 8 << 20;
+/** Maximum raw/UTF-8 byte length of a single cell returned inline in queryRows (64 KiB). */
+export const MAX_CELL_PREVIEW_BYTES = 64 * 1024;
+/** Preview prefix byte length included in a TruncatedCell stub. */
+export const CELL_PREVIEW_SNIPPET_BYTES = 1024;
+/** Maximum total serialized JSON byte length of a queryRows response (16 MiB). */
+export const MAX_ROWS_RESPONSE_BYTES = 16 * 1024 * 1024;
+/** Maximum raw byte length for on-demand single-cell full JSON fetch (4 MiB). */
+export const MAX_CELL_FULL_BYTES = 4 * 1024 * 1024;
+/** Maximum raw byte length for on-demand single-cell streaming export (16 MiB). */
+export const MAX_CELL_EXPORT_BYTES = 16 * 1024 * 1024;
 /** Synthetic rowid column name for SQLite tables without an explicit primary key. */
 export const SQLITE_ROWID_COL = '__rowid__';
 
@@ -171,6 +184,23 @@ export interface DeleteRowsInput {
   rows: { key: Record<string, unknown>; original: Record<string, unknown> }[];
 }
 
+export interface FetchCellInput {
+  schema?: string;
+  table: string;
+  key: Record<string, unknown>;
+  column: string;
+  maxBytes?: number;
+}
+
+export type CellValueKind = 'text' | 'bytes' | 'json' | 'null' | 'primitive';
+
+export interface FetchCellResult {
+  value: unknown;
+  byteLength: number;
+  sha256: string;
+  kind: CellValueKind;
+}
+
 /** Uniform adapter interface implemented by Postgres, MySQL, MongoDB and SQLite drivers. */
 export interface DbDriver {
   readonly engine: DbEngine;
@@ -178,6 +208,8 @@ export interface DbDriver {
   ping(signal?: AbortSignal): Promise<void>;
   schema(signal?: AbortSignal): Promise<DbSchemaResult>;
   queryRows(input: QueryRowsInput, signal?: AbortSignal): Promise<QueryRowsResult>;
+  /** Reads a single cell's full value by unique key on demand (bounded by maxBytes). */
+  fetchCell(input: FetchCellInput, signal?: AbortSignal): Promise<FetchCellResult>;
   insertRow(input: InsertRowInput, signal?: AbortSignal): Promise<InsertRowResult>;
   updateRow(input: UpdateRowInput, signal?: AbortSignal): Promise<UpdateRowResult>;
   deleteRow(input: DeleteRowInput, signal?: AbortSignal): Promise<DeleteRowResult>;
@@ -321,6 +353,14 @@ export const deleteRowsBodySchema = z.object({
   rows: deleteRowsSchema,
 });
 
+export const fetchCellBodySchema = z.object({
+  schema: cleanString(MAX_IDENT_LEN).optional(),
+  table: cleanString(MAX_IDENT_LEN).min(1),
+  key: rowRecordSchema,
+  column: cleanString(MAX_IDENT_LEN).min(1),
+  download: z.boolean().optional(),
+});
+
 export const sqlitePathSchema = z
   .string()
   .min(1, 'path is required')
@@ -358,6 +398,14 @@ export const sqliteDeleteRowsBodySchema = z.object({
   allowWrite: z.boolean().default(false),
 });
 
+export const sqliteFetchCellBodySchema = z.object({
+  path: sqlitePathSchema,
+  table: cleanString(MAX_IDENT_LEN).min(1),
+  key: rowRecordSchema,
+  column: cleanString(MAX_IDENT_LEN).min(1),
+  download: z.boolean().optional(),
+});
+
 /** Tagged wire encoding for binary blobs so byte columns survive JSON round-trips. */
 export interface BytesTag {
   $type: 'bytes';
@@ -389,8 +437,67 @@ export function isOidTag(v: unknown): v is OidTag {
   );
 }
 
-/** Converts a driver cell value into a JSON-safe representation. */
-export function normalizeValue(v: unknown): unknown {
+/** Wire stub returned when a cell exceeds MAX_CELL_PREVIEW_BYTES (or the page
+ * response byte budget). Carrying sha256 + byteLength lets UPDATE/DELETE verify
+ * the cell inside the transaction without shipping the full value. */
+export interface TruncatedCell {
+  truncated: true;
+  byteLength: number;
+  sha256: string;
+  preview: string;
+}
+
+/** Digest reference sent in `original` for a truncated column during UPDATE/DELETE. */
+export interface TruncatedRef {
+  truncated: true;
+  byteLength: number;
+  sha256: string;
+  preview?: string;
+}
+
+const HEX64_RE = /^[0-9a-f]{64}$/;
+
+export function isTruncatedRef(v: unknown): v is TruncatedRef {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  if (o.truncated !== true) return false;
+  if (typeof o.byteLength !== 'number' || !Number.isSafeInteger(o.byteLength) || o.byteLength < 0) return false;
+  if (typeof o.sha256 !== 'string' || !HEX64_RE.test(o.sha256)) return false;
+  if (o.preview !== undefined && typeof o.preview !== 'string') return false;
+  for (const k of Object.keys(o)) {
+    if (k !== 'truncated' && k !== 'byteLength' && k !== 'sha256' && k !== 'preview') return false;
+  }
+  return true;
+}
+
+export function isTruncatedCell(v: unknown): v is TruncatedCell {
+  return isTruncatedRef(v) && typeof v.preview === 'string';
+}
+
+function sha256Hex(buf: Uint8Array): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+/** Slices a UTF-8 string to at most `maxBytes` bytes without splitting a surrogate pair. */
+function sliceUtf8Prefix(s: string, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s;
+  let bytes = 0;
+  let end = 0;
+  while (end < s.length) {
+    const cp = s.codePointAt(end)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + charBytes > maxBytes) break;
+    bytes += charBytes;
+    end += step;
+  }
+  return s.slice(0, end);
+}
+
+/** Converts any driver value into its uncapped JSON-safe form (used inside
+ * nested objects and for on-demand full single-cell fetch after size checking). */
+function normalizeUncapped(v: unknown): unknown {
   if (v === null || v === undefined) return null;
   if (typeof v === 'bigint') {
     const n = Number(v);
@@ -398,7 +505,7 @@ export function normalizeValue(v: unknown): unknown {
   }
   if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v.toISOString();
   if (v instanceof Uint8Array || Buffer.isBuffer(v)) {
-    return { $type: 'bytes', base64: Buffer.from(v).toString('base64') } satisfies BytesTag;
+    return { $type: 'bytes', base64: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('base64') } satisfies BytesTag;
   }
   if (typeof v === 'object') {
     // MongoDB BSON ObjectId / Binary / Decimal128 / Long duck-typing (avoids importing mongodb in shared types).
@@ -407,23 +514,249 @@ export function normalizeValue(v: unknown): unknown {
       return { $oid: bs.toHexString() } satisfies OidTag;
     }
     if (bs._bsontype === 'Binary' && bs.buffer instanceof Uint8Array) {
-      return { $type: 'bytes', base64: Buffer.from(bs.buffer).toString('base64') } satisfies BytesTag;
+      return {
+        $type: 'bytes',
+        base64: Buffer.from(bs.buffer.buffer, bs.buffer.byteOffset, bs.buffer.byteLength).toString('base64'),
+      } satisfies BytesTag;
     }
     if ((bs._bsontype === 'Decimal128' || bs._bsontype === 'Long') && typeof bs.toString === 'function') {
       return bs.toString();
     }
-    if (Array.isArray(v)) return v.map(normalizeValue);
+    if (Array.isArray(v)) return v.map(normalizeUncapped);
     const out: Record<string, unknown> = {};
-    for (const [k, val] of Object.entries(v as Record<string, unknown>)) out[k] = normalizeValue(val);
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) out[k] = normalizeUncapped(val);
     return out;
   }
   return v;
 }
 
-export function normalizeRow(row: Record<string, unknown>): Record<string, unknown> {
+/** Extracts raw binary buffer if `v` is a Uint8Array, Buffer, or BSON Binary. */
+function rawBinaryOf(v: unknown): Buffer | undefined {
+  if (v instanceof Uint8Array || Buffer.isBuffer(v)) {
+    return Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+  }
+  if (typeof v === 'object' && v !== null) {
+    const bs = v as { _bsontype?: string; buffer?: Uint8Array };
+    if (bs._bsontype === 'Binary' && bs.buffer instanceof Uint8Array) {
+      return Buffer.from(bs.buffer.buffer, bs.buffer.byteOffset, bs.buffer.byteLength);
+    }
+  }
+  return undefined;
+}
+
+/** Computes the canonical byte length and SHA-256 digest of a raw driver cell
+ * value, matching the exact digest emitted when normalizeValue truncates it. */
+export function cellDigest(v: unknown): { byteLength: number; sha256: string } {
+  if (typeof v === 'string') {
+    const buf = Buffer.from(v, 'utf8');
+    return { byteLength: buf.byteLength, sha256: sha256Hex(buf) };
+  }
+  const bin = rawBinaryOf(v);
+  if (bin) {
+    return { byteLength: bin.byteLength, sha256: sha256Hex(bin) };
+  }
+  const norm = normalizeUncapped(v);
+  const buf = Buffer.from(JSON.stringify(norm), 'utf8');
+  return { byteLength: buf.byteLength, sha256: sha256Hex(buf) };
+}
+
+export interface NormalizeValueOptions {
+  /** Maximum byte length before returning a TruncatedCell stub (default MAX_CELL_PREVIEW_BYTES; Infinity disables truncation). */
+  maxCellBytes?: number;
+  /** Preview snippet byte budget inside a TruncatedCell stub (default CELL_PREVIEW_SNIPPET_BYTES). */
+  previewBytes?: number;
+}
+
+/** Converts a driver cell value into a JSON-safe representation, capping large
+ * text, binary, and JSON/document cells at MAX_CELL_PREVIEW_BYTES (64 KiB) so
+ * large blobs are never base64-encoded or materialized in full during page loads. */
+export function normalizeValue(v: unknown, opts: NormalizeValueOptions = {}): unknown {
+  const maxCellBytes = opts.maxCellBytes ?? MAX_CELL_PREVIEW_BYTES;
+  const previewBytes = opts.previewBytes ?? CELL_PREVIEW_SNIPPET_BYTES;
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'string') {
+    if (maxCellBytes !== Infinity) {
+      const byteLength = Buffer.byteLength(v, 'utf8');
+      if (byteLength > maxCellBytes) {
+        return {
+          truncated: true,
+          byteLength,
+          sha256: sha256Hex(Buffer.from(v, 'utf8')),
+          preview: sliceUtf8Prefix(v, previewBytes),
+        } satisfies TruncatedCell;
+      }
+    }
+    return v;
+  }
+  const bin = rawBinaryOf(v);
+  if (bin) {
+    if (maxCellBytes !== Infinity && bin.byteLength > maxCellBytes) {
+      return {
+        truncated: true,
+        byteLength: bin.byteLength,
+        sha256: sha256Hex(bin),
+        preview: bin.subarray(0, Math.min(bin.byteLength, Math.max(1, Math.floor(previewBytes / 2)))).toString('hex'),
+      } satisfies TruncatedCell;
+    }
+    return { $type: 'bytes', base64: bin.toString('base64') } satisfies BytesTag;
+  }
+  if (typeof v === 'bigint' || v instanceof Date || typeof v !== 'object') {
+    return normalizeUncapped(v);
+  }
+  // MongoDB ObjectId / Decimal128 / Long stay small primitives/tags.
+  const bs = v as { _bsontype?: string; toHexString?: () => string; toString?: () => string };
+  if (
+    (bs._bsontype === 'ObjectId' && typeof bs.toHexString === 'function') ||
+    ((bs._bsontype === 'Decimal128' || bs._bsontype === 'Long') && typeof bs.toString === 'function')
+  ) {
+    return normalizeUncapped(v);
+  }
+  const norm = normalizeUncapped(v);
+  if (maxCellBytes !== Infinity) {
+    const serialized = JSON.stringify(norm);
+    const byteLength = Buffer.byteLength(serialized, 'utf8');
+    if (byteLength > maxCellBytes) {
+      return {
+        truncated: true,
+        byteLength,
+        sha256: sha256Hex(Buffer.from(serialized, 'utf8')),
+        preview: sliceUtf8Prefix(serialized, previewBytes),
+      } satisfies TruncatedCell;
+    }
+  }
+  return norm;
+}
+
+export function normalizeRow(row: Record<string, unknown>, opts: NormalizeValueOptions = {}): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(row)) out[k] = normalizeValue(v);
+  for (const [k, v] of Object.entries(row)) out[k] = normalizeValue(v, opts);
   return out;
+}
+
+/** Normalizes a page of rows while enforcing both the per-cell preview limit
+ * (MAX_CELL_PREVIEW_BYTES) and the total response byte cap (MAX_ROWS_RESPONSE_BYTES).
+ * When the page budget grows tight, remaining large non-key cells are downgraded
+ * to TruncatedCell stubs (preserving valid sha256/byteLength); if even fully
+ * stubbed rows exceed maxResponseBytes, fails with 413 too_large. */
+export function normalizeRowsBounded(
+  rawRows: readonly Record<string, unknown>[],
+  opts: { maxCellBytes?: number; maxResponseBytes?: number; primaryKeys?: readonly string[] } = {},
+): Record<string, unknown>[] {
+  const maxCellBytes = opts.maxCellBytes ?? MAX_CELL_PREVIEW_BYTES;
+  const maxResponseBytes = opts.maxResponseBytes ?? MAX_ROWS_RESPONSE_BYTES;
+  const pkSet = new Set(opts.primaryKeys ?? []);
+  const out: Record<string, unknown>[] = [];
+  let totalBytes = 2; // "[]"
+
+  for (let i = 0; i < rawRows.length; i++) {
+    const raw = rawRows[i]!;
+    const remainingRows = rawRows.length - 1 - i;
+    // Reserve headroom for remaining rows so early large rows do not starve later rows on the page.
+    const reserveBytes = remainingRows * 320;
+    let row = normalizeRow(raw, { maxCellBytes });
+    let rowBytes = Buffer.byteLength(JSON.stringify(row), 'utf8') + (out.length > 0 ? 1 : 0);
+    if (totalBytes + rowBytes + reserveBytes > maxResponseBytes) {
+      // First compress non-key large cells to compact truncated stubs so row keys stay intact.
+      const compact: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(raw)) {
+        compact[k] = pkSet.has(k) ? normalizeValue(v, { maxCellBytes }) : normalizeValue(v, { maxCellBytes: 256, previewBytes: 128 });
+      }
+      row = compact;
+      rowBytes = Buffer.byteLength(JSON.stringify(row), 'utf8') + (out.length > 0 ? 1 : 0);
+      if (totalBytes + rowBytes > maxResponseBytes) {
+        // Compress key cells too if still over budget.
+        row = normalizeRow(raw, { maxCellBytes: 256, previewBytes: 128 });
+        rowBytes = Buffer.byteLength(JSON.stringify(row), 'utf8') + (out.length > 0 ? 1 : 0);
+      }
+      if (totalBytes + rowBytes > maxResponseBytes) {
+        throw new Fail('too_large', 413, `query response exceeds ${maxResponseBytes} byte limit; reduce page size`);
+      }
+    }
+    totalBytes += rowBytes;
+    out.push(row);
+  }
+  return out;
+}
+
+/** Returns all `[column, TruncatedRef]` entries present in an `original` row snapshot. */
+export function extractTruncatedRefs(original: Record<string, unknown>): Array<[string, TruncatedRef]> {
+  const out: Array<[string, TruncatedRef]> = [];
+  for (const [k, v] of Object.entries(original)) {
+    if (isTruncatedRef(v)) out.push([k, v]);
+  }
+  return out;
+}
+
+/** Rejects mutations where any primary key column is truncated (row cannot be
+ * uniquely addressed) or where a caller attempts to write a truncated stub as a value. */
+export function assertNoTruncatedKeyOrChanges(
+  key: Record<string, unknown>,
+  primaryKeys: readonly string[],
+  original: Record<string, unknown>,
+  changes?: Record<string, unknown>,
+): void {
+  for (const pk of primaryKeys) {
+    if (isTruncatedRef(key[pk]) || isTruncatedRef(original[pk])) {
+      throw new Fail('bad_request', 400, `cannot edit or delete row because primary key column "${pk}" is truncated`);
+    }
+  }
+  if (changes) {
+    for (const [col, val] of Object.entries(changes)) {
+      if (isTruncatedRef(val)) {
+        throw new Fail('bad_request', 400, `cannot write truncated stub for column "${col}"; load the full value first`);
+      }
+    }
+  }
+}
+
+/** Verifies every truncated column's canonical sha256 and byteLength against the
+ * live row read inside the transaction. */
+export function verifyTruncatedColumns(cur: Record<string, unknown>, refs: readonly (readonly [string, TruncatedRef])[]): boolean {
+  for (const [col, ref] of refs) {
+    const got = cellDigest(cur[col]);
+    if (got.byteLength !== ref.byteLength || got.sha256 !== ref.sha256) return false;
+  }
+  return true;
+}
+
+/** Enforces `maxBytes` before materializing a full single-cell value on demand. */
+export function materializeFullCell(rawVal: unknown, maxBytes: number): FetchCellResult {
+  if (rawVal === null || rawVal === undefined) {
+    const d = cellDigest(null);
+    return { value: null, byteLength: d.byteLength, sha256: d.sha256, kind: 'null' };
+  }
+  if (typeof rawVal === 'string') {
+    const buf = Buffer.from(rawVal, 'utf8');
+    if (buf.byteLength > maxBytes) {
+      throw new Fail('too_large', 413, `cell value (${buf.byteLength} bytes) exceeds ${maxBytes} byte limit`);
+    }
+    return { value: rawVal, byteLength: buf.byteLength, sha256: sha256Hex(buf), kind: 'text' };
+  }
+  const bin = rawBinaryOf(rawVal);
+  if (bin) {
+    if (bin.byteLength > maxBytes) {
+      throw new Fail('too_large', 413, `cell value (${bin.byteLength} bytes) exceeds ${maxBytes} byte limit`);
+    }
+    return {
+      value: { $type: 'bytes', base64: bin.toString('base64') } satisfies BytesTag,
+      byteLength: bin.byteLength,
+      sha256: sha256Hex(bin),
+      kind: 'bytes',
+    };
+  }
+  const norm = normalizeUncapped(rawVal);
+  const serialized = JSON.stringify(norm);
+  const buf = Buffer.from(serialized, 'utf8');
+  if (buf.byteLength > maxBytes) {
+    throw new Fail('too_large', 413, `cell value (${buf.byteLength} bytes) exceeds ${maxBytes} byte limit`);
+  }
+  const isComplex = typeof norm === 'object' && norm !== null && !isOidTag(norm);
+  return {
+    value: norm,
+    byteLength: buf.byteLength,
+    sha256: sha256Hex(buf),
+    kind: isComplex ? 'json' : 'primitive',
+  };
 }
 
 /** Decodes JSON wire values for SQL parameters (turning BytesTag back into Buffer). */
