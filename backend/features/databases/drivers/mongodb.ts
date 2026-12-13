@@ -297,7 +297,7 @@ export class MongoDriver implements DbDriver {
       const doc = await col.findOne({ _id: { $eq: coerceMongoValue('_id', input.key._id) } });
       if (!doc) throw new Fail('not_found', 404, 'document not found');
       const cap = Math.min(Math.max(1, input.maxBytes ?? MAX_CELL_FULL_BYTES), MAX_CELL_EXPORT_BYTES);
-      return materializeFullCell(doc[field], cap);
+      return materializeFullCell(Object.hasOwn(doc, field) ? doc[field] : undefined, cap);
     } catch (e) {
       throw mapMongoError(e);
     }
@@ -338,7 +338,7 @@ export class MongoDriver implements DbDriver {
         const cur = await col.findOne({ _id: { $eq: coerceMongoValue('_id', input.key._id) } });
         if (!cur) throw new ConflictFail(null);
         if (!verifyTruncatedColumns(cur, truncatedRefs)) throw new ConflictFail(normalizeRow(cur));
-        const extra = truncatedRefs.map(([k]) => ({ [k]: { $eq: cur[k] } }));
+        const extra = truncatedRefs.map(([k]) => (Object.hasOwn(cur, k) ? { [k]: { $eq: cur[k] } } : { [k]: { $exists: false } }));
         match = { $and: [match, ...extra] };
       }
       const res = await col.updateOne(match, { $set: setDoc });
@@ -368,7 +368,7 @@ export class MongoDriver implements DbDriver {
         const cur = await col.findOne({ _id: { $eq: coerceMongoValue('_id', input.key._id) } });
         if (!cur) throw new ConflictFail(null);
         if (!verifyTruncatedColumns(cur, truncatedRefs)) throw new ConflictFail(normalizeRow(cur));
-        const extra = truncatedRefs.map(([k]) => ({ [k]: { $eq: cur[k] } }));
+        const extra = truncatedRefs.map(([k]) => (Object.hasOwn(cur, k) ? { [k]: { $eq: cur[k] } } : { [k]: { $exists: false } }));
         match = { $and: [match, ...extra] };
       }
       const res = await col.deleteOne(match);
@@ -401,7 +401,7 @@ export class MongoDriver implements DbDriver {
           const cur = await col.findOne({ _id: { $eq: coerceMongoValue('_id', r.key._id) } });
           if (!cur) throw new ConflictFail(null);
           if (!verifyTruncatedColumns(cur, truncatedRefs)) throw new ConflictFail(normalizeRow(cur));
-          const extra = truncatedRefs.map(([k]) => ({ [k]: { $eq: cur[k] } }));
+          const extra = truncatedRefs.map(([k]) => (Object.hasOwn(cur, k) ? { [k]: { $eq: cur[k] } } : { [k]: { $exists: false } }));
           match = { $and: [match, ...extra] };
         }
         matches.push(match);

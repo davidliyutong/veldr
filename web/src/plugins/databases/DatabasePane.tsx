@@ -563,8 +563,12 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
         for (const c of activeColumns) {
           const f = rowEditor.fields[c.name];
           if (!f || f.truncated) continue;
-          const nextVal = parseCellInput(f.text, c.type, f.isNull, activeEngine);
           const origVal = f.loaded ? (f.loadedValue ?? null) : (original[c.name] ?? null);
+          if (f.loaded) {
+            const baseNull = origVal === null;
+            if (f.isNull === baseNull && (f.isNull || f.text === valueToInput(origVal))) continue;
+          }
+          const nextVal = parseCellInput(f.text, c.type, f.isNull, activeEngine);
           if (JSON.stringify(nextVal) !== JSON.stringify(origVal)) {
             changes[c.name] = nextVal;
           }

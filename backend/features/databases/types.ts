@@ -713,7 +713,8 @@ export function assertNoTruncatedKeyOrChanges(
  * live row read inside the transaction. */
 export function verifyTruncatedColumns(cur: Record<string, unknown>, refs: readonly (readonly [string, TruncatedRef])[]): boolean {
   for (const [col, ref] of refs) {
-    const got = cellDigest(cur[col]);
+    const val = Object.hasOwn(cur, col) ? cur[col] : undefined;
+    const got = cellDigest(val);
     if (got.byteLength !== ref.byteLength || got.sha256 !== ref.sha256) return false;
   }
   return true;

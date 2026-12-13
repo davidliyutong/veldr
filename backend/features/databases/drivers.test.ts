@@ -19,6 +19,7 @@ import {
   normalizeValue,
   SQLITE_ROWID_COL,
   sanitizeDbError,
+  verifyTruncatedColumns,
 } from './types.ts';
 
 const dirs: string[] = [];
@@ -1193,5 +1194,59 @@ describe('cell & response byte caps and safe truncated row editing', () => {
     expect(pgSqls).toContain('ROLLBACK');
     expect(pgSqls.some((s) => s.startsWith('UPDATE'))).toBe(false);
     await pg.close();
+  });
+
+  test('MongoDriver.fetchCell and verifyTruncatedColumns ignore Object.prototype properties like toString', async () => {
+    const oid = new ObjectId();
+    const docs: Record<string, unknown>[] = [{ _id: oid, title: 'Doc' }];
+    const client: MongoClientLike = {
+      db: () => ({
+        command: async () => ({ ok: 1 }),
+        listCollections: () => ({ toArray: async () => [{ name: 'widgets' }] }),
+        collection: () => ({
+          find: () => ({
+            sort() {
+              return this;
+            },
+            skip() {
+              return this;
+            },
+            limit() {
+              return this;
+            },
+            toArray: async () => docs,
+          }),
+          findOne: async () => docs[0] ?? null,
+          countDocuments: async () => docs.length,
+          insertOne: async () => ({ insertedId: oid }),
+          updateOne: async () => ({ matchedCount: 1, modifiedCount: 1 }),
+          deleteOne: async () => ({ deletedCount: 1 }),
+          deleteMany: async () => ({ deletedCount: 0 }),
+        }),
+      }),
+      close: async () => {},
+    };
+
+    const drv = new MongoDriver(client, { database: 'mydb', readOnly: false });
+    try {
+      const cell = await drv.fetchCell({
+        table: 'widgets',
+        key: { _id: { $oid: oid.toHexString() } },
+        column: 'toString',
+      });
+      expect(cell).toMatchObject({ kind: 'null', value: null });
+
+      const nullDigest = cellDigest(null);
+      expect(
+        verifyTruncatedColumns({ title: 'Doc' }, [
+          ['toString', { truncated: true, byteLength: nullDigest.byteLength, sha256: nullDigest.sha256 }],
+        ]),
+      ).toBe(true);
+      expect(verifyTruncatedColumns({ title: 'Doc' }, [['valueOf', { truncated: true, byteLength: 99, sha256: 'a'.repeat(64) }]])).toBe(
+        false,
+      );
+    } finally {
+      await drv.close();
+    }
   });
 });

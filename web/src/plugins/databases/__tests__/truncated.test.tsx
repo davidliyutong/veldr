@@ -318,4 +318,133 @@ describe('databases truncated cells UI', () => {
     await flush();
     expect(document.querySelector('.db-row-editor')).toBeNull();
   });
+
+  it('omits untouched loaded binary cells from changes and round-trips edited binary cells as BytesTag objects', async () => {
+    const sha = 'd'.repeat(64);
+    const stub: TruncatedCellValue = {
+      truncated: true,
+      byteLength: 100000,
+      sha256: sha,
+      preview: '[100000 bytes]',
+    };
+    const loadedBytes = { $type: 'bytes', base64: 'AQID' };
+    const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        calls.push({ url, method, body });
+
+        if (url.includes('/sqlite/schema') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              engine: 'sqlite',
+              database: '/data/bin.sqlite3',
+              readOnly: true,
+              objects: [
+                {
+                  name: 'blobs',
+                  kind: 'table',
+                  columns: [
+                    { name: 'id', type: 'INTEGER', nullable: false, primaryKey: true },
+                    { name: 'title', type: 'TEXT', nullable: false, primaryKey: false },
+                    { name: 'payload', type: 'BLOB', nullable: true, primaryKey: false },
+                  ],
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/sqlite/rows') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              columns: [
+                { name: 'id', type: 'INTEGER', nullable: false, primaryKey: true },
+                { name: 'title', type: 'TEXT', nullable: false, primaryKey: false },
+                { name: 'payload', type: 'BLOB', nullable: true, primaryKey: false },
+              ],
+              rows: [{ id: 1, title: 'Orig', payload: stub }],
+              page: 1,
+              pageSize: 50,
+              total: 1,
+              hasMore: false,
+              primaryKeys: ['id'],
+              readOnly: true,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/sqlite/cell') && method === 'POST') {
+          return new Response(JSON.stringify({ value: loadedBytes, byteLength: 3, sha256: sha, kind: 'bytes' }), { status: 200 });
+        }
+        if (url.includes('/sqlite/rows') && method === 'PATCH') {
+          return new Response(JSON.stringify({ updated: 1 }), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+
+    await act(async () => {
+      root.render(
+        createElement(DatabasePane, {
+          m: 'm1',
+          pane: 'view:sq-bin',
+          view: { id: 'sq-bin', plugin: 'databases', kind: 'explorer', source: 'sqlite', path: '/data/bin.sqlite3' },
+          focused: true,
+        }),
+      );
+    });
+    await flush();
+
+    const enableBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes(t('databases.sqlite.enableEdit')),
+    )!;
+    await act(async () => enableBtn.click());
+    await flush();
+
+    // Open editor, load the truncated BLOB cell, leave it untouched, edit only `title`, and save.
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.edit')}"]`)!.click());
+    await flush();
+    await act(async () => document.querySelector<HTMLButtonElement>('.db-load-full')!.click());
+    await flush();
+
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    const titleInput = document.querySelector<HTMLInputElement>('#db-field-title')!;
+    await act(async () => {
+      setter.call(titleInput, 'Renamed');
+      titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      document.querySelector<HTMLFormElement>('.db-row-editor')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    const patch1 = calls.find((c) => c.method === 'PATCH' && c.url.includes('/sqlite/rows'));
+    expect(patch1?.body?.changes).toEqual({ title: 'Renamed' });
+    expect(patch1?.body?.changes).not.toHaveProperty('payload');
+
+    // Re-open, load full BLOB, intentionally edit it, and verify a BytesTag object is sent (not a JSON string).
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.edit')}"]`)!.click());
+    await flush();
+    await act(async () => document.querySelector<HTMLButtonElement>('.db-load-full')!.click());
+    await flush();
+
+    const payloadInput = document.querySelector<HTMLInputElement>('#db-field-payload')!;
+    await act(async () => {
+      setter.call(payloadInput, JSON.stringify({ $type: 'bytes', base64: 'BAUG' }));
+      payloadInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      document.querySelector<HTMLFormElement>('.db-row-editor')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    const patches = calls.filter((c) => c.method === 'PATCH' && c.url.includes('/sqlite/rows'));
+    expect(patches).toHaveLength(2);
+    expect(patches[1]?.body?.changes).toEqual({ payload: { $type: 'bytes', base64: 'BAUG' } });
+  });
 });

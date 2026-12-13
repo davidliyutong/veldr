@@ -446,5 +446,14 @@ export function parseCellInput(raw: string, columnType: string, isNull: boolean,
       return raw;
     }
   }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isBytesValue(parsed) && Object.keys(parsed).length === 2) return parsed;
+    } catch {
+      // keep raw string
+    }
+  }
   return raw;
 }
