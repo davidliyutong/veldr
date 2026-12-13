@@ -69,9 +69,10 @@ describe('collaborating chats', () => {
     expect(deleted).toEqual([`gpu/${id}`]);
   });
 
-  test('fork and switch with omitted workspace inherit effectiveWs from source collab session and invoke supersede', async () => {
+  test('fork and switch with omitted workspace inherit effectiveWs for collab, supersede, workspaceEnv, and collabEnv', async () => {
     const started: Array<Parameters<CollabChats['started']>[1]> = [];
     const superseded: Array<{ machine: string; workspace: string; fromId: string; toId: string }> = [];
+    const envLookups: Array<{ kind: 'vault' | 'collab'; machine: string; ws: string }> = [];
     const workspaces = new Map<string, string>();
     const collabChats: CollabChats = {
       enabled: (machine, ws) => machine === 'gpu' && ws === 'w_on',
@@ -86,18 +87,47 @@ describe('collaborating chats', () => {
         return { redirectedMessages: 0, reparentedChildren: [], activeWorkers: [] };
       },
     };
-    const r = await start({ collabChats });
+    const r = await start({
+      collabChats,
+      workspaceEnv: async (machine, ws) => {
+        envLookups.push({ kind: 'vault', machine, ws });
+        return {
+          presets: ['p1'],
+          env: { VAULT_KEY: `vault-${ws}` },
+          names: ['VAULT_KEY'],
+          missing: [],
+          locked: false,
+        };
+      },
+      collabEnv: async (machine, ws) => {
+        envLookups.push({ kind: 'collab', machine, ws });
+        return { COLLAB_CFG: `cfg-${ws}` };
+      },
+    });
     const [, created] = await r.call('POST', m('new'), JSON.stringify({ kind: 'claude', cwd: '/work/proj', workspace: 'w_on' }));
     const srcId = (created.chat as { id: string }).id;
+    envLookups.length = 0;
 
-    // Fork with workspace omitted -> falls back to effectiveWs ('w_on'), sets collab: true, registers successor.
+    // Fork with workspace omitted -> falls back to effectiveWs ('w_on'), resolves workspaceEnv & collabEnv, sets collab: true, registers successor.
     const [fkStatus, forked] = await r.call('POST', m('fork'), JSON.stringify({ chat: srcId }));
     expect(fkStatus).toBe(200);
     const forkId = (forked.chat as { id: string }).id;
-    expect(r.host.requests.at(-1)).toMatchObject({ op: chat.Op.Fork, chat: srcId, collab: true, workspaceId: 'w_on' });
+    expect(r.host.requests.at(-1)).toMatchObject({
+      op: chat.Op.Fork,
+      chat: srcId,
+      collab: true,
+      workspaceId: 'w_on',
+      env: { VAULT_KEY: 'vault-w_on', COLLAB_CFG: 'cfg-w_on' },
+    });
+    expect(forked.vault).toEqual({ injected: 1 });
     expect(started.at(-1)).toMatchObject({ machine: 'gpu', workspace: 'w_on', id: forkId });
+    expect(envLookups).toEqual([
+      { kind: 'vault', machine: 'gpu', ws: 'w_on' },
+      { kind: 'collab', machine: 'gpu', ws: 'w_on' },
+    ]);
+    envLookups.length = 0;
 
-    // Switch with handover: true and workspace omitted -> sets collab: true, registers successor, calls supersede with effectiveWs.
+    // Switch with handover: true and workspace omitted -> resolves workspaceEnv & collabEnv, sets collab: true, registers successor, calls supersede with effectiveWs.
     const [swStatus, switched] = await r.call('POST', m('switch'), JSON.stringify({ chat: srcId, targetKind: 'codex', handover: true }));
     expect(swStatus).toBe(200);
     const switchId = (switched.chat as { id: string }).id;
@@ -106,9 +136,15 @@ describe('collaborating chats', () => {
       chat: srcId,
       collab: true,
       workspaceId: 'w_on',
+      env: { VAULT_KEY: 'vault-w_on', COLLAB_CFG: 'cfg-w_on' },
     });
+    expect(switched.vault).toEqual({ injected: 1 });
     expect(started.at(-1)).toMatchObject({ machine: 'gpu', workspace: 'w_on', id: switchId });
     expect(superseded).toEqual([{ machine: 'gpu', workspace: 'w_on', fromId: srcId, toId: switchId }]);
+    expect(envLookups).toEqual([
+      { kind: 'vault', machine: 'gpu', ws: 'w_on' },
+      { kind: 'collab', machine: 'gpu', ws: 'w_on' },
+    ]);
   });
 
   test('a chat whose session could not be registered is made all the same', async () => {

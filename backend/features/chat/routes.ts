@@ -611,7 +611,8 @@ export function routes(
     const maxBytes = b.maxBytes ?? undefined;
     const title = b.title ? b.title.trim() : '';
     if (title && Buffer.byteLength(title) > 512) throw badRequest('title: too long');
-    const { env, vault } = await resolveWorkspaceEnv(c, b.workspace);
+    const effectiveWs = b.workspace || board.workspaceOf(c.var.machine.id, id) || collabChats?.workspaceOf?.(c.var.machine.id, id) || '';
+    const { env, vault } = await resolveWorkspaceEnv(c, effectiveWs);
     c.var.audit.chat = id;
     const side = b.side === true;
     if (upToSeq && !side) c.var.audit.upToSeq = upToSeq;
@@ -636,7 +637,6 @@ export function routes(
         throw failOf(e);
       }
     }
-    const effectiveWs = b.workspace || board.workspaceOf(c.var.machine.id, id) || collabChats?.workspaceOf?.(c.var.machine.id, id) || '';
     const collab = collaborates(c, effectiveWs);
     const managed = board.managedFor(c.var.machine.id, effectiveWs);
     const res = await ask(
@@ -684,7 +684,9 @@ export function routes(
       }
       collabChats?.checkSupersede?.(c, c.var.machine.id, b.chat);
     }
-    const { env, vault } = await resolveWorkspaceEnv(c, b.workspace);
+    const effectiveWs =
+      b.workspace || board.workspaceOf(c.var.machine.id, b.chat) || collabChats?.workspaceOf?.(c.var.machine.id, b.chat) || '';
+    const { env, vault } = await resolveWorkspaceEnv(c, effectiveWs);
     c.var.audit.chat = b.chat;
     c.var.audit.targetKind = b.targetKind;
     if (b.handover) c.var.audit.handover = true;
@@ -704,8 +706,6 @@ export function routes(
     } catch (e) {
       throw failOf(e);
     }
-    const effectiveWs =
-      b.workspace || board.workspaceOf(c.var.machine.id, b.chat) || collabChats?.workspaceOf?.(c.var.machine.id, b.chat) || '';
     const collab = collaborates(c, effectiveWs);
     const managed = board.managedFor(c.var.machine.id, effectiveWs);
     const res = await ask(

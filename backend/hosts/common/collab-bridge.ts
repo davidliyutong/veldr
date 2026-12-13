@@ -206,7 +206,7 @@ export function buildCollabDesktopBrowserBridge(
         ? paired.filter((a) => a.owner?.deviceId !== undefined && devicePrincipal(a.owner.deviceId) === origin)
         : [];
       if (exactDevice.length > 0) return exactDevice[exactDevice.length - 1];
-      const byUser = paired.filter((a) => !a.owner?.user || a.owner.user === ownerUser);
+      const byUser = paired.filter((a) => (a.owner?.user || OWNER_USER) === ownerUser);
       if (byUser.length === 0) return undefined;
       return byUser[byUser.length - 1];
     }
@@ -293,7 +293,9 @@ export function buildCollabDesktopBrowserBridge(
         entry.cleanupSignal?.();
         entry.resolve(res);
       }),
-      channel.onEvent((ev) => handleEvent(ev, channel.transportKind === 'stdio' ? OWNER_USER : owner?.user || undefined)),
+      channel.onEvent((ev) =>
+        handleEvent(ev, channel.transportKind === 'stdio' ? OWNER_USER : owner ? owner.user || OWNER_USER : undefined),
+      ),
       channel.onDisconnect(() => detachOne(a)),
     );
     return () => detachOne(a);

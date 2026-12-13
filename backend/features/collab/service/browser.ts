@@ -147,8 +147,10 @@ export class BrowserAutomationRuntime {
   /** Handles takeover/reauthorize/close events pushed from Desktop over stdio or hublink. */
   handleTakeoverEvent(ev: BrowserTakeoverEvent, eventOwnerUser?: string): void {
     if (!ev || typeof ev.viewId !== 'string' || !ev.viewId) return;
+    const existingOwner = this.viewOwner(ev.viewId);
+    if (eventOwnerUser && existingOwner && existingOwner !== eventOwnerUser) return;
     const machine = viewMachineId(ev.viewId) ?? '';
-    const ownerUser = eventOwnerUser || this.viewOwner(ev.viewId);
+    const ownerUser = existingOwner ?? eventOwnerUser;
     if (ev.kind === 'user_takeover') {
       const reason = ev.reason === 'user_input' || ev.reason === 'explicit' || ev.reason === 'devtools' ? ev.reason : 'user_input';
       const at = ev.at || this.ctx.now();
@@ -159,23 +161,19 @@ export class BrowserAutomationRuntime {
       return;
     }
     if (ev.kind === 'takeover_cleared') {
-      const prevOwner = this.takenOverViews.get(ev.viewId)?.ownerUser ?? ownerUser;
-      if (eventOwnerUser && prevOwner && prevOwner !== eventOwnerUser) return;
       this.takenOverViews.delete(ev.viewId);
       this.ctx.emit(
         { kind: 'browser_takeover', viewId: ev.viewId, takenOver: false, reason: 'reauthorized', at: this.ctx.now() },
         machine,
-        prevOwner,
+        ownerUser,
       );
       return;
     }
     if (ev.kind === 'view_closed') {
-      const prevOwner = this.takenOverViews.get(ev.viewId)?.ownerUser ?? ownerUser;
-      if (eventOwnerUser && prevOwner && prevOwner !== eventOwnerUser) return;
       this.takenOverViews.delete(ev.viewId);
       this.ctx.approvals.cancelObject(ev.viewId, 'browser_act:');
       this.abortOps(ev.viewId, new Fail('not_found', 404, 'browser view was closed'), eventOwnerUser);
-      this.ctx.emit({ kind: 'browser_view_closed', viewId: ev.viewId, at: ev.at || this.ctx.now() }, machine, prevOwner);
+      this.ctx.emit({ kind: 'browser_view_closed', viewId: ev.viewId, at: ev.at || this.ctx.now() }, machine, ownerUser);
     }
   }
 

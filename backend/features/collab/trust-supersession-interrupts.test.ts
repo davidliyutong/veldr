@@ -47,6 +47,7 @@ import {
   type ApprovalReason,
   type BrowserCdpBridge,
   type BrowserExtractorBridge,
+  type BrowserTakeoverEvent,
   type ChatBridge,
   type TerminalBridge,
   type TerminalInfo,
@@ -1733,5 +1734,98 @@ describe('Plan 02: Security & concurrency regressions', () => {
       workspaceId: 'ws1',
     });
     expect(h.service.store.getSession(forkId)).toMatchObject({ nodeId: 'gpu', workspaceId: 'ws1' });
+  });
+
+  test('#85-3: spoofed desktop takeover/cleared/closed events from Bob for Alice’s view leave takenOverViews, pending approvals, ownership, and /ws events untouched', async () => {
+    const takeoverListeners = new Set<(ev: BrowserTakeoverEvent, ownerUser?: string) => void>();
+    const emitDesktop = (ev: BrowserTakeoverEvent, ownerUser: string) => {
+      for (const fn of [...takeoverListeners]) fn(ev, ownerUser);
+    };
+    const browserCdp: BrowserCdpBridge = {
+      act: async (o) => ({ status: 'ok', viewId: o.viewId, action: o.action }),
+      takeOver: async (viewId) => ({ status: 'ok', viewId, takenOver: true, reason: 'explicit', takenOverAt: Date.now() }),
+      reauthorize: async (viewId) => ({ status: 'ok', viewId, takenOver: false }),
+      takeoverStatus: async (viewId) => ({ status: 'ok', viewId, takenOver: false }),
+      onTakeoverEvent: (fn) => {
+        takeoverListeners.add(fn);
+        return () => takeoverListeners.delete(fn);
+      },
+      decider: (origin, ownerUser) => {
+        if (ownerUser === 'alice' || origin === devicePrincipal('dev_alice')) return { kind: 'user', user: 'alice' };
+        return undefined;
+      },
+    };
+    const h = makeMultiUserHub({
+      grants: [
+        { subject: 'alice', tag: 'machine:m1', level: 'operate' },
+        { subject: 'bob', tag: 'machine:m1', level: 'operate' },
+      ],
+      machines: ['m1'],
+      browserCdp,
+    });
+    const wsAlice = await h.connectWs(ALICE);
+    const wsBob = await h.connectWs(BOB);
+    cleanups.push(() => {
+      wsAlice.close();
+      wsBob.close();
+    });
+
+    expect((await h.req('PUT', '/api/p/collab/workspaces/m1/ws_alice', ALICE, { mcpEnabled: true })).status).toBe(200);
+    expect(
+      (
+        await h.req('POST', '/api/p/collab/sessions', ALICE, {
+          sessionId: 's_alice_spoof',
+          nodeId: 'm1',
+          workspaceId: 'ws_alice',
+          agentKind: 'claude',
+          cwd: '/alice',
+        })
+      ).status,
+    ).toBe(200);
+    const opened = await h.mcp(ALICE, 's_alice_spoof', 'open_browser', { url: 'https://example.com/private' });
+    expect(opened.isError).toBe(false);
+    const aliceView = String(opened.body.viewId);
+
+    // Start a pending browser_act approval for Alice's view (NOT yet taken over).
+    const pendingAct = h.mcp(ALICE, 's_alice_spoof', 'browser_act', { viewId: aliceView, action: 'click', selector: '#ok' });
+    await waitFor('alice browser_act pending', () => h.service.approvals.list({ pendingOnly: true }).length === 1);
+    const apprId = h.service.approvals.list({ pendingOnly: true })[0]!.id;
+    const aliceWsBefore = wsAlice.events.length;
+    const bobWsBefore = wsBob.events.length;
+
+    // 1. Before takeover: Bob pushes user_takeover, takeover_cleared, and view_closed for Alice's view -> ALL ignored!
+    emitDesktop({ kind: 'user_takeover', viewId: aliceView, reason: 'user_input', at: 100 }, 'bob');
+    emitDesktop({ kind: 'takeover_cleared', viewId: aliceView, reason: 'reauthorized', at: 101 }, 'bob');
+    emitDesktop({ kind: 'view_closed', viewId: aliceView, reason: 'destroyed', at: 102 }, 'bob');
+
+    expect(h.service.snapshot().takeovers).toEqual([]);
+    expect(h.service.browserViewOwner(aliceView)).toBe('alice');
+    expect(h.service.approvals.list({ pendingOnly: true }).map((a) => a.id)).toEqual([apprId]);
+    expect(wsAlice.events.slice(aliceWsBefore)).toEqual([]);
+    expect(wsBob.events.slice(bobWsBefore)).toEqual([]);
+
+    // 2. Alice's own desktop pushes user_takeover -> locks view as alice, cancels approval, resolves pendingAct as user_takeover!
+    emitDesktop({ kind: 'user_takeover', viewId: aliceView, reason: 'user_input', at: 200 }, 'alice');
+    expect((await pendingAct).body).toMatchObject({ status: 'user_takeover', code: 'user_takeover' });
+    expect(h.service.snapshot().takeovers).toMatchObject([{ viewId: aliceView, ownerUser: 'alice' }]);
+
+    await waitFor('alice takeover ws event', () => wsAlice.events.some((e) => e.data?.kind === 'browser_takeover'));
+    const aliceWsAfterTakeover = wsAlice.events.length;
+    const bobWsAfterTakeover = wsBob.events.length;
+
+    // 3. After takeover: Bob pushing user_takeover, takeover_cleared, or view_closed STILL does nothing!
+    emitDesktop({ kind: 'user_takeover', viewId: aliceView, reason: 'explicit', at: 300 }, 'bob');
+    emitDesktop({ kind: 'takeover_cleared', viewId: aliceView, reason: 'reauthorized', at: 301 }, 'bob');
+    emitDesktop({ kind: 'view_closed', viewId: aliceView, reason: 'destroyed', at: 302 }, 'bob');
+
+    expect(h.service.snapshot().takeovers).toMatchObject([{ viewId: aliceView, ownerUser: 'alice', reason: 'user_input' }]);
+    expect(h.service.browserViewOwner(aliceView)).toBe('alice');
+    expect(wsAlice.events.slice(aliceWsAfterTakeover)).toEqual([]);
+    expect(wsBob.events.slice(bobWsAfterTakeover)).toEqual([]);
+
+    // Alice can still reauthorize her own view cleanly.
+    const reauth = await h.req('POST', `/api/p/collab/browser/${encodeURIComponent(aliceView)}/reauthorize`, ALICE);
+    expect(reauth.status).toBe(200);
+    expect(await reauth.json()).toMatchObject({ status: 'ok', viewId: aliceView, takenOver: false });
   });
 });

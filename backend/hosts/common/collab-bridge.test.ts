@@ -8,7 +8,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Access } from '#kernel/access/index.ts';
+import { Access, OWNER_USER } from '#kernel/access/index.ts';
 import { noAudit } from '#kernel/audit.ts';
 import { channelPair, type Channel, type ChannelOpen } from '#kernel/channel.ts';
 import { hubModules } from '#kernel/config/registry.ts';
@@ -298,5 +298,31 @@ describe('a paired desktop browser control channel', () => {
       status: 'ok',
       text: 'alice-only',
     });
+  });
+
+  test("unattributed paired desktop (user: '') belongs to OWNER_USER: non-owner gets unavailable, OWNER_USER reaches it, events attribute to OWNER_USER", async () => {
+    const { hub, bridge } = testHub();
+    const ownerApp = desktopApp('owner-legacy');
+    const seenOwners: Array<string | undefined> = [];
+    bridge.onTakeoverEvent?.((_ev, ownerUser) => void seenOwners.push(ownerUser));
+    expect(await attach(hub, ownerApp, { desktop: false, remote: '127.0.0.1', deviceId: 'dev_legacy', deviceClass: 'desktop' })).toBe(200);
+
+    // Non-owner bob cannot route RPCs to the unattributed owner desktop.
+    expect(await bridge.readView('m1|bv1', { client: 'desktop', origin: devicePrincipal('dev_bob'), ownerUser: 'bob' })).toMatchObject({
+      status: 'unavailable',
+      code: 'unavailable',
+    });
+    expect(ownerApp.calls).toEqual([]);
+
+    // OWNER_USER reaches it and takeover events attribute to OWNER_USER.
+    expect(
+      await bridge.readView('m1|bv1', { client: 'desktop', origin: devicePrincipal('dev_other'), ownerUser: OWNER_USER }),
+    ).toMatchObject({
+      status: 'ok',
+      text: 'owner-legacy',
+    });
+    ownerApp.takeover('m1|bv1');
+    await waitFor('owner takeover event', () => seenOwners.length === 1);
+    expect(seenOwners).toEqual([OWNER_USER]);
   });
 });
