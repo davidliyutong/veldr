@@ -178,14 +178,28 @@ describe('TerminalView P1 render isolation & imperative scrollbar', () => {
     expect(termHost.dataset.renderer).toBe('webgl');
     expect(renderCount).toBe(rendersBefore);
 
-    // Link hover title uses the kit ControlledTooltip (never native host.title).
+    // Link hover title uses the kit ControlledTooltip (never native host.title),
+    // repositions when moving across adjacent links, and retains its anchor box during exit.
     await act(async () => {
-      pane.o.setTitle('https://example.com');
+      pane.o.setTitle('https://example.com', [{ y: 2, from: 4, to: 12 }]);
     });
     expect(termHost.hasAttribute('title')).toBe(false);
-    expect(document.querySelector('[role="tooltip"]')?.textContent).toBe('https://example.com');
+    const firstTip = document.querySelector('[role="tooltip"]');
+    expect(firstTip?.textContent).toBe('https://example.com');
+    const anchor = termHost.querySelector('.term-link-anchor') as HTMLSpanElement;
+    expect(anchor?.style.top).toBe('32px');
+
+    await act(async () => {
+      pane.o.setTitle('https://example.com', [{ y: 6, from: 4, to: 12 }]);
+    });
+    const secondTip = document.querySelector('[role="tooltip"]');
+    expect(secondTip).not.toBe(firstTip);
+    expect(secondTip?.textContent).toBe('https://example.com');
+    expect((termHost.querySelector('.term-link-anchor') as HTMLSpanElement)?.style.top).toBe('96px');
+
     await act(async () => {
       pane.o.setTitle('');
     });
+    expect((termHost.querySelector('.term-link-anchor') as HTMLSpanElement)?.style.top).toBe('96px');
   });
 });

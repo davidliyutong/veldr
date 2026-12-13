@@ -66,8 +66,37 @@ function closedText(reason: string): string {
 
 type LinkTipSetter = (title: string, cells?: readonly Cells[]) => void;
 
+interface LinkAnchorBox {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+function linkBoxOf(cells: readonly Cells[] | undefined, cw: number, ch: number): LinkAnchorBox | null {
+  if (!cells?.length) return null;
+  const minFrom = Math.min(...cells.map((c) => c.from));
+  const maxTo = Math.max(...cells.map((c) => c.to));
+  const minY = Math.min(...cells.map((c) => c.y));
+  const maxY = Math.max(...cells.map((c) => c.y));
+  return {
+    left: minFrom * cw,
+    top: minY * ch,
+    width: Math.max(cw, (maxTo - minFrom) * cw),
+    height: (maxY - minY + 1) * ch,
+  };
+}
+
+function sameLinkBox(a: LinkAnchorBox | null, b: LinkAnchorBox | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
+}
+
 /** Isolated link-hover tooltip so hovering terminal links never re-renders
- * TerminalView itself. */
+ * TerminalView itself. Retains the last anchor box geometry while fading out
+ * so the bubble never jumps to `.term-host` on exit, and keys the bubble by
+ * anchor rect so sliding directly across adjacent links repositions it. */
 const TerminalLinkTooltip = memo(function TerminalLinkTooltip({
   hostRef,
   cellRef,
@@ -78,45 +107,41 @@ const TerminalLinkTooltip = memo(function TerminalLinkTooltip({
   setterRef: MutableRefObject<LinkTipSetter | undefined>;
 }) {
   const linkAnchorRef = useRef<HTMLSpanElement>(null);
-  const [hoverLink, setHoverLink] = useState<{ title: string; cells?: readonly Cells[] }>();
+  const [hoverLink, setHoverLink] = useState<{ title: string; box: LinkAnchorBox | null }>({ title: '', box: null });
   useLayoutEffect(() => {
     setterRef.current = (nextTitle, cells) => {
+      const { cw, ch } = cellRef.current;
+      const nextBox = nextTitle ? linkBoxOf(cells, cw, ch) : null;
       setHoverLink((prev) => {
-        if (!nextTitle) return prev ? undefined : prev;
-        if (prev && prev.title === nextTitle && prev.cells === cells) return prev;
-        return { title: nextTitle, cells };
+        if (!nextTitle) return prev.title ? { title: '', box: prev.box } : prev;
+        if (prev.title === nextTitle && sameLinkBox(prev.box, nextBox)) return prev;
+        return { title: nextTitle, box: nextBox };
       });
     };
     return () => {
       setterRef.current = undefined;
     };
-  }, [setterRef]);
-  const { cw, ch } = cellRef.current;
+  }, [cellRef, setterRef]);
+  const { box } = hoverLink;
+  const anchorKey = box ? `${box.left},${box.top},${box.width},${box.height}` : 'host';
   return (
     <>
-      {hoverLink && (
+      {box && (
         <span
           ref={linkAnchorRef}
           className="term-link-anchor"
           aria-hidden="true"
-          style={
-            hoverLink.cells?.length
-              ? {
-                  position: 'absolute',
-                  pointerEvents: 'none',
-                  left: Math.min(...hoverLink.cells.map((c) => c.from)) * cw,
-                  top: Math.min(...hoverLink.cells.map((c) => c.y)) * ch,
-                  width: Math.max(
-                    cw,
-                    (Math.max(...hoverLink.cells.map((c) => c.to)) - Math.min(...hoverLink.cells.map((c) => c.from))) * cw,
-                  ),
-                  height: (Math.max(...hoverLink.cells.map((c) => c.y)) - Math.min(...hoverLink.cells.map((c) => c.y)) + 1) * ch,
-                }
-              : { position: 'absolute', pointerEvents: 'none', inset: 0 }
-          }
+          style={{
+            position: 'absolute',
+            pointerEvents: 'none',
+            left: box.left,
+            top: box.top,
+            width: box.width,
+            height: box.height,
+          }}
         />
       )}
-      <ControlledTooltip content={hoverLink?.title} anchorRef={hoverLink?.cells?.length ? linkAnchorRef : hostRef} placement="top" />
+      <ControlledTooltip content={hoverLink.title} anchorRef={box ? linkAnchorRef : hostRef} anchorKey={anchorKey} placement="top" />
     </>
   );
 });
