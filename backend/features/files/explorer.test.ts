@@ -387,6 +387,23 @@ describe('through the machine', () => {
     });
     expect(lastAudit()).toMatchObject({ event: 'files.upload', path: '/in/f.bin', replace: true, size: 10, status: 200 });
 
+    // mode=overwrite (via query or X-Upload-Mode header) also logs audit.replace = true; non-overwrite modes do not.
+    res = await post('upload', 'mode bytes', '?path=/in/mode-q.bin&mode=overwrite');
+    expect(res.status).toBe(200);
+    expect(lastAudit()).toMatchObject({ event: 'files.upload', path: '/in/mode-q.bin', replace: true, size: 10, status: 200 });
+
+    res = await fetch(`${fc.url}/api/m/local/p/files/upload?path=/in/mode-h.bin`, {
+      method: 'POST',
+      headers: { 'X-Upload-Mode': 'overwrite' },
+      body: 'hdr bytes',
+    });
+    expect(res.status).toBe(200);
+    expect(lastAudit()).toMatchObject({ event: 'files.upload', path: '/in/mode-h.bin', replace: true, size: 9, status: 200 });
+
+    res = await post('upload', 'safe', '?path=/in/mode-rename.bin&mode=rename');
+    expect(res.status).toBe(200);
+    expect(lastAudit().replace).toBeUndefined();
+
     // Pre-reply upload errors (offset_mismatch, no_space) map to 409/507 instead of agentFail's 400.
     const offRes = await post('upload', 'tail', '?path=/in/offset-err&uploadId=explorer-lease-1&offset=99');
     expect([offRes.status, ((await offRes.json()) as { error: string }).error]).toEqual([409, 'offset_mismatch']);

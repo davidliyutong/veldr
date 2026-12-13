@@ -19,7 +19,7 @@ import { parentOf } from '../../lib/paths';
 import { loadPref, savePref, useStore } from '../../state/store';
 import { readPersistent, writePersistent } from '../../lib/persistentState';
 import { terms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import type { PaneViewProps } from '../api';
 import { FileWatchService, useService } from '../platform';
 import {

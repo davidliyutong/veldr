@@ -234,7 +234,7 @@ async function serveFsWrite(conn: Conn, h: Header, path: string, pending?: strin
     return writeLine(st, { ok: true });
   }
 
-  const mode = h.upload_mode ?? (h.unique ? 'rename' : 'overwrite');
+  const mode = h.unique ? (h.upload_mode && h.upload_mode !== 'overwrite' ? h.upload_mode : 'rename') : (h.upload_mode ?? 'overwrite');
   const fileMode = h.args?.[0] === 'exec' ? 0o755 : 0o644;
   let replied = false;
   try {

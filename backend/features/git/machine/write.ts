@@ -25,6 +25,7 @@ import { realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { posix } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
+import { failFromSystemError } from '#shared/lib/syserr.ts';
 import { closeQuietly, openNoLinks } from '#machine/sys/fs.ts';
 import type { Params, Write, WriteIndexResult, WorktreeSync } from '../protocol.ts';
 import { FULL_HASH, MAX_PATHS, badParams, cleanPath, cleanPaths, literal, pathArgs, plainName } from './check.ts';
@@ -382,7 +383,12 @@ export async function writeIndex(r: Repo, p: Params, changeMs: number, hooks?: W
   const rawIndexPath = text(idxPathRes.out).trim();
   if (!rawIndexPath) throw new Fail('git_failed', 500, 'could not locate git index');
   const unresolvedIndex = posix.isAbsolute(rawIndexPath) ? rawIndexPath : posix.resolve(r.root, rawIndexPath);
-  const indexDirReal = await realpath(posix.dirname(unresolvedIndex));
+  let indexDirReal: string;
+  try {
+    indexDirReal = await realpath(posix.dirname(unresolvedIndex));
+  } catch (e) {
+    throw failFromSystemError(e, 'failed');
+  }
   const realIndexPath = posix.join(indexDirReal, posix.basename(unresolvedIndex));
   const lockPath = `${realIndexPath}.lock`;
 
@@ -501,6 +507,8 @@ export async function writeIndex(r: Repo, p: Params, changeMs: number, hooks?: W
     lockFd = undefined;
     renameSync(lockPath, realIndexPath);
     lockCommitted = true;
+  } catch (e) {
+    throw failFromSystemError(e, 'failed');
   } finally {
     if (lockFd !== undefined) closeQuietly(lockFd);
     if (lockAcquired && !lockCommitted) {

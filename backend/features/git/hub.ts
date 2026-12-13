@@ -48,6 +48,16 @@ export const MAX_BODY = 5 << 20;
 /** Bounds writeIndex's JSON body (above MAX_BLOB = 8 MiB to allow JSON overhead). */
 export const MAX_WRITE_INDEX_BODY = 10 << 20;
 
+const WRITE_INDEX_STATUS_BY_CODE: Readonly<Record<string, number>> = {
+  index_conflict: 409,
+  index_busy: 409,
+  conflicts: 409,
+  too_large: 413,
+  no_space: 507,
+  read_only_fs: 403,
+  denied: 403,
+};
+
 /** Short hub-side TTLs per git read action, in ms. Coalesces concurrent
  * multi-tab / focus / tree-expand bursts and avoids hammering the machine's
  * MAX_RUNS semaphore; invalidated immediately on any write to that machine. */
@@ -393,12 +403,9 @@ export const gitFeature = (o: GitOptions = {}): GitFeature => {
             return answer(c, r);
           } catch (e) {
             cache.invalidatePrefix(`${m.id}\0`);
+            const remappedStatus = action === 'writeIndex' && e instanceof Fail ? WRITE_INDEX_STATUS_BY_CODE[e.code] : undefined;
             const err =
-              action === 'writeIndex' &&
-              e instanceof Fail &&
-              (e.code === 'index_conflict' || e.code === 'index_busy' || e.code === 'conflicts')
-                ? new Fail(e.code, 409, e.message, { detail: e.detail })
-                : e;
+              remappedStatus !== undefined && e instanceof Fail ? new Fail(e.code, remappedStatus, e.message, { detail: e.detail }) : e;
             done(false, codeOf(err));
             throw err;
           }

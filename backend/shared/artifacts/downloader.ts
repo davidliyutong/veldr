@@ -222,14 +222,18 @@ export async function readBoundedResponse(
 
 // ---- Safe tarball extraction (node-tar traversal & symlink refusal) ----
 
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
+
 /** Why an entry of a tarball refuses the archive, "" when it may be unpacked.
  * `name` is its path in the archive, whose first `strip` components (default 1)
  * are stripped. */
 export function refusal(name: string, type: string, linkpath = '', strip = 1): string {
-  if (name.startsWith('/') || name.includes('\0')) return `${name}: an absolute path`;
+  if (name.startsWith('/') || name.includes('\0') || WINDOWS_DRIVE_RE.test(name)) return `${name}: an absolute path`;
+  if (name.includes('\\')) return `${name}: a path with "\\"`;
   const parts = name.split('/');
   if (parts.includes('..')) return `${name}: a path with ".."`;
   const rel = parts.slice(strip).join('/');
+  if (WINDOWS_DRIVE_RE.test(rel)) return `${name}: an absolute path`;
   switch (type) {
     case 'Directory':
     case 'File':
@@ -237,13 +241,25 @@ export function refusal(name: string, type: string, linkpath = '', strip = 1): s
     case 'ContiguousFile':
       return '';
     case 'SymbolicLink': {
-      if (linkpath.startsWith('/') || linkpath.includes('\0')) return `${name}: a link to an absolute path`;
+      if (linkpath.startsWith('/') || linkpath.includes('\0') || WINDOWS_DRIVE_RE.test(linkpath)) {
+        return `${name}: a link to an absolute path`;
+      }
+      if (linkpath.includes('\\')) return `${name}: a link with "\\"`;
       const target = posix.normalize(posix.join(posix.dirname(rel), linkpath));
-      if (target === '..' || target.startsWith('../')) return `${name}: a link leaving the release`;
+      if (target === '..' || target.startsWith('../') || WINDOWS_DRIVE_RE.test(target)) {
+        return `${name}: a link leaving the release`;
+      }
       return '';
     }
     case 'Link':
-      if (linkpath.startsWith('/') || linkpath.includes('\0') || linkpath.split('/').includes('..'))
+      if (
+        linkpath.startsWith('/') ||
+        linkpath.includes('\0') ||
+        linkpath.includes('\\') ||
+        WINDOWS_DRIVE_RE.test(linkpath) ||
+        linkpath.split('/').includes('..') ||
+        WINDOWS_DRIVE_RE.test(linkpath.split('/').slice(strip).join('/'))
+      )
         return `${name}: a link leaving the release`;
       return '';
   }
@@ -470,13 +486,19 @@ async function savePartMeta(metaPath: string, meta: PartMeta): Promise<void> {
   }
   const tmp = `${metaPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
   const fh = await open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
+  let committed = false;
   try {
-    await writeAllAsync(fh, Buffer.from(JSON.stringify(meta) + '\n', 'utf8'));
+    try {
+      await writeAllAsync(fh, Buffer.from(JSON.stringify(meta) + '\n', 'utf8'));
+    } finally {
+      await fh.close().catch(() => {});
+    }
+    if (process.platform !== 'win32') await chmod(tmp, 0o600).catch(() => {});
+    await rename(tmp, metaPath);
+    committed = true;
   } finally {
-    await fh.close().catch(() => {});
+    if (!committed) await rm(tmp, { force: true }).catch(() => {});
   }
-  if (process.platform !== 'win32') await chmod(tmp, 0o600).catch(() => {});
-  await rename(tmp, metaPath);
 }
 
 /** Streams an HTTP/HTTPS artifact to disk with automatic `Range` + `If-Range`
@@ -512,6 +534,8 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
     await rm(metaPath, { force: true }).catch(() => {});
   };
 
+  const abortError = (): unknown => opts.signal?.reason ?? new Fail('cancelled', 499, 'download cancelled');
+
   const partDir = dirname(partPath);
   const destDir = dirname(opts.dest);
   if (!existsSync(partDir)) await mkdir(partDir, { recursive: true, mode: dirMode });
@@ -520,8 +544,31 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
   const timeoutSignal = opts.timeoutMs !== undefined ? AbortSignal.timeout(opts.timeoutMs) : undefined;
   const signal = opts.signal && timeoutSignal ? AbortSignal.any([opts.signal, timeoutSignal]) : (opts.signal ?? timeoutSignal);
 
-  const runOnce = async (allowResume: boolean): Promise<{ result?: DownloadArtifactResult; retryFresh?: boolean }> => {
+  const checkAborted = async (): Promise<void> => {
+    if (opts.signal?.aborted) {
+      if (opts.removePartOnAbort) await removePart();
+      throw abortError();
+    }
     signal?.throwIfAborted();
+  };
+
+  const hashPart = async (): Promise<{ sha256?: string; sha512Sri?: string }> => {
+    try {
+      await checkAborted();
+      const hashes = await hashFileAsync(partPath, wantSha256, wantSha512, signal);
+      await checkAborted();
+      return hashes;
+    } catch (e) {
+      if (opts.signal?.aborted) {
+        if (opts.removePartOnAbort) await removePart();
+        throw abortError();
+      }
+      throw e;
+    }
+  };
+
+  const runOnce = async (allowResume: boolean): Promise<{ result?: DownloadArtifactResult; retryFresh?: boolean }> => {
+    await checkAborted();
     const existing =
       allowResume && existsSync(partPath)
         ? await readPartState(partPath, metaPath, opts.url, opts.maxBytes)
@@ -566,7 +613,7 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
       if (cr?.total === resumeOffset) {
         opts.onProgress?.(resumeOffset, resumeOffset);
         opts.onVerifying?.(resumeOffset, resumeOffset);
-        const hashes = await hashFileAsync(partPath, wantSha256, wantSha512, signal);
+        const hashes = await hashPart();
         const mismatch256 = opts.expectedSha256 && hashes.sha256 !== opts.expectedSha256;
         const mismatch512 = opts.expectedSha512Sri && hashes.sha512Sri !== opts.expectedSha512Sri;
         if (mismatch256 || mismatch512) {
@@ -575,6 +622,7 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
           if (mismatch256) throw new ArtifactChecksumError(`SHA-256 mismatch for ${opts.dest}`, hashes.sha256 ?? '', opts.expectedSha256!);
           throw new ArtifactChecksumError(`SHA-512 integrity mismatch for ${opts.dest}`, hashes.sha512Sri ?? '', opts.expectedSha512Sri!);
         }
+        await checkAborted();
         if (process.platform !== 'win32') await chmod(partPath, fileMode).catch(() => {});
         await rename(partPath, opts.dest);
         await rm(metaPath, { force: true }).catch(() => {});
@@ -639,13 +687,18 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
 
     const etag = res.headers.get('etag') ?? (appending ? existing.meta?.etag : undefined) ?? undefined;
     const lastModified = res.headers.get('last-modified') ?? (appending ? existing.meta?.lastModified : undefined) ?? undefined;
-    await savePartMeta(metaPath, {
-      url: opts.url,
-      ...(etag ? { etag } : {}),
-      ...(lastModified ? { lastModified } : {}),
-      ...(totalBytes >= 0 ? { totalBytes } : {}),
-      updatedAt: Date.now(),
-    });
+    try {
+      await savePartMeta(metaPath, {
+        url: opts.url,
+        ...(etag ? { etag } : {}),
+        ...(lastModified ? { lastModified } : {}),
+        ...(totalBytes >= 0 ? { totalBytes } : {}),
+        updatedAt: Date.now(),
+      });
+    } catch (e) {
+      await res.body.cancel().catch(() => {});
+      throw e;
+    }
 
     const reader = res.body.getReader();
     const h256: Hash | undefined = !appending && wantSha256 ? createHash('sha256') : undefined;
@@ -708,11 +761,12 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
       throw new ArtifactNetworkError(`GET ${shownURL(opts.url)}: response had ${responseBytes} of ${expectedResponseLen} bytes`);
     }
 
-    signal?.throwIfAborted();
+    await checkAborted();
     opts.onVerifying?.(received, totalBytes >= 0 ? totalBytes : received);
+    await checkAborted();
 
     const hashes = appending
-      ? await hashFileAsync(partPath, wantSha256, wantSha512, signal)
+      ? await hashPart()
       : {
           ...(h256 ? { sha256: h256.digest('hex') } : {}),
           ...(h512 ? { sha512Sri: `sha512-${h512.digest('base64')}` } : {}),
@@ -737,7 +791,7 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
       );
     }
 
-    signal?.throwIfAborted();
+    await checkAborted();
     if (process.platform !== 'win32') await chmod(partPath, fileMode).catch(() => {});
     await rename(partPath, opts.dest);
     await rm(metaPath, { force: true }).catch(() => {});

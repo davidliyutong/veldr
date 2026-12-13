@@ -323,18 +323,23 @@ export class HubSignalingDO {
   }
 
   async disconnectAll(reason = 'account_disabled'): Promise<number> {
-    const sockets = this.ctx.getWebSockets();
-    let count = 0;
-    for (const ws of sockets) {
-      sendSignalJson(ws, { type: 'revoked', reason });
-      try {
-        ws.close(4003, reason);
-      } catch {
-        // ignore
+    return this.runSerializedPresence(async () => {
+      const sockets = this.ctx.getWebSockets();
+      let count = 0;
+      let fallbackHub: { hubId: string; generation: number } | null = null;
+      for (const ws of sockets) {
+        const sink = toSink(ws);
+        if (sink?.attachment.role === 'hub' && sink.attachment.hubId) {
+          fallbackHub = { hubId: sink.attachment.hubId, generation: sink.attachment.generation ?? 0 };
+        }
+        sendSignalJson(ws, { type: 'revoked', reason });
+        try {
+          ws.close(4003, reason);
+        } catch {
+          // ignore
+        }
+        count++;
       }
-      count++;
-    }
-    await this.runSerializedPresence(async () => {
       const now = this.now();
       const stored = await this.ctx.storage.get<PersistedHubPresence>(STORAGE_KEY_PRESENCE);
       if (stored?.online) {
@@ -343,10 +348,18 @@ export class HubSignalingDO {
           ...stored,
           online: false,
         });
+      } else if (!stored && fallbackHub) {
+        // Pre-upgrade hub socket accepted before STORAGE_KEY_PRESENCE existed (generation 0).
+        await setHubOfflineIfGeneration(this.db, fallbackHub.hubId, fallbackHub.generation, now);
+        await this.ctx.storage.put<PersistedHubPresence>(STORAGE_KEY_PRESENCE, {
+          hubId: fallbackHub.hubId,
+          generation: fallbackHub.generation,
+          online: false,
+        });
       }
       await this.ctx.storage.deleteAlarm();
+      return count;
     });
-    return count;
   }
 
   disconnectDevice(deviceId: string): number {

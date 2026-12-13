@@ -432,6 +432,10 @@ test('writeIndex body limit, 409 conflict/busy mapping, and audit redaction', as
     if (p.path === 'conflict.txt') return { ok: false, code: 'index_conflict', error: 'staged changed', detail: 'a'.repeat(40) };
     if (p.path === 'busy.txt') return { ok: false, code: 'index_busy', error: 'index locked' };
     if (p.path === 'unmerged.txt') return { ok: false, code: 'conflicts', error: 'unmerged path' };
+    if (p.path === 'too-large.txt') return { ok: false, code: 'too_large', error: 'text exceeds 8388608 bytes' };
+    if (p.path === 'no-space.txt') return { ok: false, code: 'no_space', error: 'ENOSPC: no space left on device' };
+    if (p.path === 'rofs.txt') return { ok: false, code: 'read_only_fs', error: 'EROFS: read-only file system' };
+    if (p.path === 'denied.txt') return { ok: false, code: 'denied', error: 'EACCES: permission denied' };
     return {
       ok: true,
       plugin: {
@@ -460,16 +464,20 @@ test('writeIndex body limit, 409 conflict/busy mapping, and audit redaction', as
   });
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'bad_request']);
 
-  // Maps index_conflict, index_busy and conflicts to HTTP 409.
-  for (const [path, code] of [
-    ['conflict.txt', 'index_conflict'],
-    ['busy.txt', 'index_busy'],
-    ['unmerged.txt', 'conflicts'],
+  // Maps writeIndex conflict/storage/size error codes to proper HTTP statuses.
+  for (const [path, status, code] of [
+    ['conflict.txt', 409, 'index_conflict'],
+    ['busy.txt', 409, 'index_busy'],
+    ['unmerged.txt', 409, 'conflicts'],
+    ['too-large.txt', 413, 'too_large'],
+    ['no-space.txt', 507, 'no_space'],
+    ['rofs.txt', 403, 'read_only_fs'],
+    ['denied.txt', 403, 'denied'],
   ] as const) {
     res = await tc.request('POST', '/api/m/x/p/git/writeIndex', {
       body: JSON.stringify({ repo: '/r', path, text: 'hi', expectedOid: 'c'.repeat(40) }),
     });
-    expect([path, res.status, ((await res.json()) as { error: string }).error]).toEqual([path, 409, code]);
+    expect([path, res.status, ((await res.json()) as { error: string }).error]).toEqual([path, status, code]);
   }
 });
 

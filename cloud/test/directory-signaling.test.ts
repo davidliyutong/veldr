@@ -551,6 +551,83 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
     expect(clientConn.client.popJson()).toMatchObject({ type: 'presence', hubId: hub.hubId, online: false });
   });
 
+  test('HubSignalingDO.disconnectAll serializes socket closure with in-flight /connect and handles pre-upgrade gen-0 sockets', async () => {
+    harness = await createTestHarness();
+    const { auth, hub } = await setupUserHubDevice(harness);
+    await setHubPublished(harness.ctx, { accountId: auth.account.id, hubId: hub.hubId, published: true });
+
+    const doHarness = createMockSignalingDOHarness(harness.clock.now, createD1Shim(harness.db));
+
+    // 1. Race test: pause an in-flight hub /connect inside runSerializedPresence before socket acceptance,
+    //    then invoke disconnectAll concurrently. disconnectAll must wait until /connect finishes, then close
+    //    the newly accepted hub socket, mark D1 offline, and clear the alarm.
+    let reachedConnectStorageGet!: () => void;
+    const connectPaused = new Promise<void>((resolve) => {
+      reachedConnectStorageGet = resolve;
+    });
+    let releaseConnect!: () => void;
+    const connectGate = new Promise<void>((resolve) => {
+      releaseConnect = resolve;
+    });
+
+    const origGet = doHarness.state.storage.get.bind(doHarness.state.storage);
+    let pauseFirst = true;
+    doHarness.state.storage.get = async <T = unknown>(key: string): Promise<T | undefined> => {
+      if (pauseFirst) {
+        pauseFirst = false;
+        reachedConnectStorageGet();
+        await connectGate;
+      }
+      return origGet<T>(key);
+    };
+
+    const connectPromise = doHarness.connect({
+      [DO_HEADER_HUB_ID]: hub.hubId,
+      [DO_HEADER_ROLE]: 'hub',
+      [DO_HEADER_PEER_ID]: `hub:${hub.hubId}`,
+    });
+    await connectPaused;
+
+    const disconnectPromise = doHarness.doInstance.disconnectAll('account_disabled');
+    // Release /connect after disconnectAll has already queued behind runSerializedPresence.
+    releaseConnect();
+
+    const [conn, revokedCount] = await Promise.all([connectPromise, disconnectPromise]);
+    expect(conn.response.status).toBe(101);
+    expect(revokedCount).toBe(1);
+    expect(conn.server.closed).toBe(true);
+    expect(conn.server.closeCode).toBe(4003);
+    expect(conn.client.drainJson()).toContainEqual({ type: 'revoked', reason: 'account_disabled' });
+    expect(doHarness.state.getWebSockets()).toHaveLength(0);
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(false);
+    expect(await doHarness.state.storage.getAlarm()).toBeNull();
+
+    // 2. Pre-upgrade gen-0 fallback: hub socket accepted without STORAGE_KEY_PRESENCE or attachment.generation.
+    const preUpgradeHarness = createMockSignalingDOHarness(harness.clock.now, createD1Shim(harness.db));
+    await harness.db.run('UPDATE hub_directory SET online = 1, generation = 0 WHERE hub_id = ?', [hub.hubId]);
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
+
+    const [legacyClient, legacyServer] = preUpgradeHarness.createPair();
+    preUpgradeHarness.state.acceptWebSocket(legacyServer as unknown as WebSocket, ['role:hub', `peer:hub:${hub.hubId}`]);
+    legacyServer.serializeAttachment({
+      hubId: hub.hubId,
+      role: 'hub',
+      peerId: `hub:${hub.hubId}`,
+      deviceId: null,
+      deviceClass: null,
+      leaseId: null,
+      connectedAt: harness.clock.now(),
+    });
+
+    const preUpgradeRevoked = await preUpgradeHarness.doInstance.disconnectAll('hub_revoked');
+    expect(preUpgradeRevoked).toBe(1);
+    expect(legacyServer.closed).toBe(true);
+    expect(legacyServer.closeCode).toBe(4003);
+    expect(legacyClient.popJson()).toEqual({ type: 'revoked', reason: 'hub_revoked' });
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(false);
+    expect(await preUpgradeHarness.state.storage.getAlarm()).toBeNull();
+  });
+
   test('applyLocalMigrations upgrades existing 0001_init databases and is idempotent across restarts', async () => {
     const db = new BunSqliteAdapter(':memory:');
     try {

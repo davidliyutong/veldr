@@ -2,15 +2,16 @@
 // eviction, duplex earlyReply ENOSPC fast-fail, and legacy hub drain compat.
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { duplexPair, PassThrough } from 'node:stream';
-import { ChunkReader, ChunkWriter, readLine, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
+import { ChunkReader, ChunkWriter, Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import { discard } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { Session as Yamux } from '#shared/proto/yamux.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { sendChunks } from '#kernel/http/body.ts';
+import { serveFS } from './fsops.ts';
 import { readLeaseNote, sweepPending, writeLeaseNote } from './pending.ts';
 import { LeasedUploadStore, receiveChunks } from './uploads.ts';
 
@@ -352,5 +353,71 @@ describe('duplex earlyReply ENOSPC fast-fail and legacy hub drain compatibility'
     serverMux.close();
 
     expect(reply).toEqual({ ok: false, code: 'no_space', error: 'no space left on device' });
+  });
+});
+
+describe('serveFsWrite unique non-replace enforcement', () => {
+  async function runFsWrite(header: Header, path: string, body: string, hostDir: string, store: LeasedUploadStore): Promise<Reply> {
+    const [a, b] = duplexPair();
+    const clientMux = new Yamux(a, true);
+    const serverMux = new Yamux(b, false);
+    const serverDone = (async () => {
+      const stream = await serverMux.accept();
+      await serveFS({ stream, reader: new Reader(stream) }, header, path, undefined, hostDir, store);
+      stream.end();
+    })();
+    const clientStream = await clientMux.open();
+    const reader = new Reader(clientStream);
+    const ready = await readLine<Reply>(reader);
+    if (!ready.ok) {
+      await serverDone;
+      clientMux.close();
+      serverMux.close();
+      return ready;
+    }
+    const cw = new ChunkWriter(clientStream);
+    await cw.write(Buffer.from(body, 'utf8'));
+    await cw.finish();
+    const done = await readLine<Reply>(reader);
+    await serverDone;
+    clientMux.close();
+    serverMux.close();
+    return done;
+  }
+
+  test('ignores upload_mode: overwrite whenever h.unique is true', async () => {
+    const root = tempDir('fsops-unique-');
+    const hostDir = join(root, 'host');
+    const targetDir = join(root, 'work');
+    mkdirSync(hostDir, { recursive: true, mode: 0o700 });
+    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    const existingPath = join(targetDir, 'secret.txt');
+    writeFileSync(existingPath, 'do-not-clobber');
+
+    const store = new LeasedUploadStore({ hostDir });
+    const rep = await runFsWrite(
+      { op: Op.FsWrite, path: existingPath, unique: true, upload_mode: 'overwrite' },
+      existingPath,
+      'attacker-data',
+      hostDir,
+      store,
+    );
+
+    expect(rep.ok).toBe(true);
+    expect(rep.stat?.path).toBe(join(targetDir, 'secret-1.txt'));
+    expect(readFileSync(existingPath, 'utf8')).toBe('do-not-clobber');
+    expect(readFileSync(join(targetDir, 'secret-1.txt'), 'utf8')).toBe('attacker-data');
+
+    // Non-overwrite mode ('fail') is still honored when h.unique is true.
+    const failRep = await runFsWrite(
+      { op: Op.FsWrite, path: existingPath, unique: true, upload_mode: 'fail' },
+      existingPath,
+      'fail-data',
+      hostDir,
+      store,
+    );
+    expect(failRep.ok).toBe(false);
+    expect(failRep.code).toBe('exists');
+    expect(readFileSync(existingPath, 'utf8')).toBe('do-not-clobber');
   });
 });

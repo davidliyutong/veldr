@@ -402,4 +402,118 @@ describe('output plugin and diagnostics store', () => {
       storage.remove('panelPlaces');
     }
   });
+
+  it('re-fetches hub/machine diagnostics when useAccess capabilities hydrate or update without re-initializing desktop diagnostics', async () => {
+    const { hostStub } = makeDesktopHost([
+      {
+        seq: 1,
+        at: '2026-01-01T00:00:01.000Z',
+        channel: 'shell:hub',
+        level: 'info',
+        message: 'desktop shell ready',
+      },
+    ]);
+    setHostForTest(hostStub);
+
+    const fetchedUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      fetchedUrls.push(url);
+      if (url.startsWith('/api/diagnostics')) {
+        return new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 });
+      }
+      if (url.startsWith('/api/m/m1/diagnostics')) {
+        return new Response(
+          JSON.stringify({
+            entries: [
+              {
+                seq: 10,
+                at: '2026-01-01T00:00:10.000Z',
+                source: 'machine',
+                channel: 'machine:m1',
+                machineId: 'm1',
+                level: 'warn',
+                message: 'm1 scoped diagnostic',
+              },
+            ],
+            channels: ['machine:m1'],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ entries: [], channels: [] }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    useStore.setState({
+      dock: 'output',
+      machines: { m1: { id: 'm1', label: 'Node M1', status: 'ready' } as never },
+    });
+
+    // 1. Mount before capabilities hydrate: falls back to global /api/diagnostics -> 403 forbidden.
+    await act(async () => {
+      root.render(createElement('div', { className: 'app' }, createElement(Dock)));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchedUrls).toEqual(['/api/diagnostics?limit=1000']);
+    expect(useDiagnostics.getState().hubError).toBe('forbidden');
+    expect(useDiagnostics.getState().hubEntries).toEqual([]);
+    expect(hostStub.diagnostics.list).toHaveBeenCalledTimes(1);
+
+    // 2. Capabilities hydrate for a tag-scoped operate user on m1 -> automatically fetches /api/m/m1/diagnostics.
+    await act(async () => {
+      useAccess.setState({
+        loaded: true,
+        rev: 1,
+        capabilities: {
+          rev: 1,
+          user: 'alice',
+          client: 'remote',
+          deviceClass: 'desktop',
+          level: null,
+          canAdmin: false,
+          operations: { machines: true },
+          machines: {
+            m1: { level: 'operate', tags: ['gpu'], canView: true, canOperate: true, canAdmin: false },
+          },
+          workspaces: {},
+          plugins: {},
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchedUrls).toEqual(['/api/diagnostics?limit=1000', '/api/m/m1/diagnostics?limit=500']);
+    expect(useDiagnostics.getState().hubError).toBeUndefined();
+    expect(useDiagnostics.getState().hubEntries).toHaveLength(1);
+    expect(useDiagnostics.getState().hubEntries[0]!.message).toContain('m1 scoped diagnostic');
+    expect(hostEl.textContent).toContain('m1 scoped diagnostic');
+    expect(hostStub.diagnostics.list).toHaveBeenCalledTimes(1);
+
+    // 3. Live grant revocation updates capabilities (rev: 2) -> clears revoked machine entries without fetching.
+    await act(async () => {
+      useAccess.setState({
+        loaded: true,
+        rev: 2,
+        capabilities: {
+          rev: 2,
+          user: 'alice',
+          client: 'remote',
+          deviceClass: 'desktop',
+          level: null,
+          canAdmin: false,
+          operations: { machines: true },
+          machines: {},
+          workspaces: {},
+          plugins: {},
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchedUrls).toEqual(['/api/diagnostics?limit=1000', '/api/m/m1/diagnostics?limit=500']);
+    expect(useDiagnostics.getState().hubEntries).toEqual([]);
+    expect(hostEl.textContent).not.toContain('m1 scoped diagnostic');
+    expect(hostStub.diagnostics.list).toHaveBeenCalledTimes(1);
+  });
 });
