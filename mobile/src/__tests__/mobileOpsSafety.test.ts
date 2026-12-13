@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   BoundedQueue,
   BoundedQueueFullError,
+  HubOpError,
+  HubOpsLink,
   MOBILE_OP_SET_VERSION,
   MOBILE_V1_ALLOWED_OPS,
   MobileActionUncertainError,
@@ -10,6 +12,7 @@ import {
   assertAllowedMobileOp,
   isAllowedMobileOp,
 } from '../ops/index.ts';
+import type { MobileHublinkSession } from '../transport/index.ts';
 import { createFakeLink } from './fakeLink.ts';
 
 describe('Versioned Mobile v1 Operation Set Allowlist', () => {
@@ -486,5 +489,47 @@ describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
     const nextHub = createFakeLink();
     client.attachLink(nextHub.link);
     expect(nextHub.sent).toEqual([]);
+  });
+
+  it('validates chat command parameters synchronously before opening /api/p/chat/ws or quarantining uncertain actions', async () => {
+    const openStream = vi.fn(() => {
+      throw new Error('must not open stream for invalid params');
+    });
+    const session = {
+      mux: { openStream },
+      onClose: () => {},
+      close: () => {},
+    } as unknown as MobileHublinkSession;
+
+    const link = new HubOpsLink(session, { hubId: 'hub_validate' });
+    await expect(link.execute('chat.send', { machineId: 'm1', chatId: 'c1', text: '' })).rejects.toThrow(HubOpError);
+    await expect(link.execute('chat.send', { machineId: 'm1', chatId: 'c1', text: 'hi', delivery: 'invalid' })).rejects.toMatchObject({
+      code: 'usage',
+    });
+    await expect(link.execute('chat.approve', { machineId: 'm1', chatId: 'c1', approvalId: '' })).rejects.toMatchObject({
+      code: 'usage',
+    });
+    await expect(link.execute('chat.answer', { machineId: 'm1', chatId: 'c1', questionId: 'q1' })).rejects.toMatchObject({
+      code: 'usage',
+    });
+    await expect(link.execute('chat.steer', { machineId: 'm1', chatId: 'c1', message: 'msg1', delivery: 'queue' })).rejects.toMatchObject({
+      code: 'usage',
+    });
+    await expect(link.execute('chat.configure', { machineId: 'm1', chatId: 'c1', config: 'model', value: '' })).rejects.toMatchObject({
+      code: 'usage',
+    });
+    expect(openStream).not.toHaveBeenCalled();
+
+    // Through MobileOpsClient, invalid mutating ops fail immediately with `usage` and are never quarantined as uncertain.
+    const client = new MobileOpsClient();
+    client.attachLink(link);
+    const badSend = await client.invoke('chat.send', { machineId: 'm1', chatId: 'c1', text: '', delivery: 'invalid' } as never).promise;
+    const badAnswer = await client.invoke('chat.answer', { machineId: 'm1', chatId: 'c1', questionId: 'q1' } as never).promise;
+    expect(badSend.ok).toBe(false);
+    expect(badSend.error).toBe('usage');
+    expect(badAnswer.ok).toBe(false);
+    expect(badAnswer.error).toBe('usage');
+    expect(openStream).not.toHaveBeenCalled();
+    expect(client.getUncertainActions()).toEqual([]);
   });
 });

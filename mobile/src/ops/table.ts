@@ -263,8 +263,10 @@ function httpOp(
   };
 }
 
+type ChatCommandFactory = (id: string, ch: ChatChannelDispatch, m: string, chat: string) => Record<string, unknown>;
+
 function chatCommandOp(
-  build: (p: Params, id: string, ch: ChatChannelDispatch, m: string, chat: string) => Record<string, unknown>,
+  prepare: (p: Params) => Record<string, unknown> | ChatCommandFactory,
   opts?: {
     readonly mutating?: MobileMutatingCategory;
     readonly targetKey?: string;
@@ -278,8 +280,9 @@ function chatCommandOp(
     dispatch: (ctx, p) => {
       const m = str(p, 'machineId');
       const chat = str(p, 'chatId');
+      const prepared = prepare(p);
       const ch = ctx.chat();
-      return ch.command(m, chat, (id) => build(p, id, ch, m, chat));
+      return ch.command(m, chat, (id) => (typeof prepared === 'function' ? prepared(id, ch, m, chat) : prepared));
     },
   };
 }
@@ -304,11 +307,11 @@ function passiveTermCallOp(method: string, params: (p: Params) => Record<string,
 
 function permissionOp(allow: boolean): MobileOpSpec {
   return chatCommandOp(
-    (p, _id, ch, m, chat) => {
+    (p) => {
       const request = str(p, 'approvalId');
       const explicitOptionId = optStr(p, 'optionId');
       const cancelled = !allow && p.cancelled === true;
-      return ch.permissionAnswer(m, chat, request, allow, explicitOptionId, cancelled);
+      return (_id, ch, m, chat) => ch.permissionAnswer(m, chat, request, allow, explicitOptionId, cancelled);
     },
     { mutating: 'approval', targetKey: 'approvalId', summary: emptySummary },
   );
@@ -372,17 +375,17 @@ const _MOBILE_OP_TABLE = {
     },
   },
   'chat.send': chatCommandOp(
-    (p, id) => {
+    (p) => {
       const text = str(p, 'text');
       const clientId = optStr(p, 'clientId');
       const delivery = optStr(p, 'delivery');
       if (delivery !== undefined && !DELIVERIES.has(delivery)) throw new HubOpError('usage', 'delivery: queue, steer or interrupt');
-      return {
+      return (id) => ({
         op: 'prompt',
         content: [{ type: 'text', text }],
         clientId: clientId ?? id,
         ...(delivery ? { delivery } : {}),
-      };
+      });
     },
     {
       mutating: 'chat',
@@ -431,11 +434,13 @@ const _MOBILE_OP_TABLE = {
 
   // ---- Terminal watch, layout, stream & lifecycle ----
   'terminal.watch': {
-    dispatch: (ctx, p) =>
-      ctx
+    dispatch: (ctx, p) => {
+      const m = str(p, 'machineId');
+      return ctx
         .term()
-        .ready(str(p, 'machineId'), true)
-        .then(() => ({ watching: true })),
+        .ready(m, true)
+        .then(() => ({ watching: true }));
+    },
   },
   'terminal.unwatch': {
     dispatch: (ctx, p) => {
@@ -449,15 +454,22 @@ const _MOBILE_OP_TABLE = {
     targetKey: 'terminal',
     dispatch: (ctx, p) => {
       // 0 × 0: a view that leaves the terminal's size as it is.
+      const m = str(p, 'machineId');
+      const term = str(p, 'terminal');
       const cols = optInt(p, 'cols', 0, 1000) ?? 80;
       const rows = optInt(p, 'rows', 0, 1000) ?? 24;
+      const history = optInt(p, 'history', 0, 5000) ?? 0;
       if ((cols === 0) !== (rows === 0)) throw new HubOpError('usage', 'cols and rows: both 0, or both a size');
-      return ctx.term().attach(str(p, 'machineId'), str(p, 'terminal'), cols, rows, optInt(p, 'history', 0, 5000) ?? 0);
+      return ctx.term().attach(m, term, cols, rows, history);
     },
   },
   'terminal.unsubscribe': {
     targetKey: 'terminal',
-    dispatch: (ctx, p) => ctx.term().detach(str(p, 'machineId'), str(p, 'terminal')),
+    dispatch: (ctx, p) => {
+      const m = str(p, 'machineId');
+      const term = str(p, 'terminal');
+      return ctx.term().detach(m, term);
+    },
   },
   'terminal.input': {
     queue: 'terminal',
@@ -465,7 +477,12 @@ const _MOBILE_OP_TABLE = {
     targetKey: 'terminal',
     summary: (p) =>
       typeof p.data === 'string' ? inputSummary({ data: p.data }) : typeof p.bytes === 'string' ? inputSummary({ bytes: p.bytes }) : '',
-    dispatch: (ctx, p) => ctx.term().input(str(p, 'machineId'), str(p, 'terminal'), inputBytes(p)),
+    dispatch: (ctx, p) => {
+      const m = str(p, 'machineId');
+      const term = str(p, 'terminal');
+      const data = inputBytes(p);
+      return ctx.term().input(m, term, data);
+    },
   },
   'terminal.answer': {
     queue: 'terminal',
@@ -497,15 +514,21 @@ const _MOBILE_OP_TABLE = {
     queue: 'terminal',
     targetKey: 'terminal',
     dispatch: (ctx, p) => {
+      const m = str(p, 'machineId');
+      const term = str(p, 'terminal');
       const cols = optInt(p, 'cols', 1, 1000);
       const rows = optInt(p, 'rows', 1, 1000);
       if (cols === undefined || rows === undefined) throw new HubOpError('usage', 'cols and rows');
-      return ctx.term().resize(str(p, 'machineId'), str(p, 'terminal'), cols, rows);
+      return ctx.term().resize(m, term, cols, rows);
     },
   },
   'terminal.focus': {
     targetKey: 'terminal',
-    dispatch: (ctx, p) => ctx.term().focus(str(p, 'machineId'), str(p, 'terminal'), p.focused !== false),
+    dispatch: (ctx, p) => {
+      const m = str(p, 'machineId');
+      const term = str(p, 'terminal');
+      return ctx.term().focus(m, term, p.focused !== false);
+    },
   },
   'terminal.kill': passiveTermCallOp('terminal.kill', (p) => ({ terminal: str(p, 'terminal') }), 'terminal'),
 

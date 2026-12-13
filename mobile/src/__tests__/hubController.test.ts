@@ -11,7 +11,8 @@ import { FOREGROUND_REFRESH_MS, MobileHubController, STALE_LAYOUT_MS } from '../
 import { LAST_CHOSEN_HUB_KEY, STABLE_SESSION_MS } from '../app/helpers.ts';
 import { HOME_STACK } from '../app/nav.ts';
 import { navigate } from '../app/navigation.ts';
-import type { MobileCloudClient, ConnectWss } from '../auth/index.ts';
+import { UI_STATE_WRITE_MS } from '../app/uiState.ts';
+import type { CloudDirectoryHub, CloudUser, ConnectWss, MobileCloudClient } from '../auth/index.ts';
 import { t } from '../i18n/index.ts';
 import { MobileActionUncertainError, type MobileOpEventName } from '../ops/index.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
@@ -493,5 +494,106 @@ describe('MobileHubController (React-free pure-state machine)', () => {
     controller.start();
     await until(() => controller!.getSnapshot().bootHydrated);
     expect(controller.getSnapshot().cloudAuthState).toBe('unreachable');
+  });
+
+  it('survives React StrictMode start() -> dispose() -> start() restart with full hydration, keepUiState, directory sync, and auto-connect', async () => {
+    const lab = hubRig(cleanups);
+    const phone = await pairedPhone([['lab', lab]]);
+    const hubId = lab.identity.hubId;
+    await phone.store.saveSession({
+      accountId: LOCAL_ACCOUNT_ID,
+      hubId,
+      leaseId: null,
+      leaseToken: null,
+      leaseExpiresAt: null,
+      lastTransportKind: 'wss',
+      lastConnectedAt: 500,
+      uncertainActions: [
+        {
+          id: 'u_strict',
+          kind: 'chat',
+          targetId: 'c1',
+          summary: 'StrictMode Draft',
+          sentAt: 500,
+          disconnectedAt: 510,
+          payload: { machineId: 'm1', chatId: 'c1', text: 'strict' },
+        },
+      ],
+    });
+    await phone.store.saveUiState({
+      accountId: LOCAL_ACCOUNT_ID,
+      hubId,
+      selectedChatMachineId: 'm1',
+      selectedChatId: 'c1',
+      selectedTerminalMachineId: null,
+      selectedTerminalId: null,
+      activeTab: 'chat',
+      updatedAt: 500,
+    });
+
+    const user: CloudUser = {
+      id: 'acc_strict',
+      username: 'dev',
+      email: 'dev@example.com',
+      display_name: 'Dev',
+      role: 'admin',
+      status: 'active',
+      totp_enabled: false,
+      has_password: true,
+      oidc_linked: false,
+    };
+    const directory: CloudDirectoryHub[] = [
+      {
+        hubId: 'hub_dir_1',
+        name: 'Published Lab',
+        hubPubkey: lab.offer().key,
+        published: true,
+        endpoints: [],
+        version: '1.0.0',
+        online: true,
+        lastSeenAt: 500,
+      },
+    ];
+    const cloud = {
+      baseUrl: 'https://cloud.example.test',
+      getInfo: vi.fn().mockResolvedValue({ name: 'Cloud', version: '1', setup_required: false }),
+      getMe: vi.fn().mockResolvedValue({ user, mfa_pending: false }),
+      listDirectoryHubs: vi.fn().mockResolvedValue(directory),
+    } as unknown as MobileCloudClient;
+
+    // Pre-populate store so 1st start() exercises syncNamespace, syncDirectoryHubs, and maybeAutoConnect before dispose().
+    useMobileStore.setState({ account: user, pairings: phone.pairings, activeHubId: hubId });
+
+    controller = new MobileHubController({
+      injectedCloud: cloud,
+      injectedStore: phone.store,
+      injectedConnectWss: phone.connectWss,
+      autoConnect: true,
+    });
+
+    // React <StrictMode> mounts -> unmounts mid-flight -> remounts the same memoized controller.
+    controller.start();
+    await Promise.resolve();
+    controller.dispose();
+    controller.start();
+
+    // Auto-connect, directory sync, and namespace session/UI hydration all succeed after restart.
+    await until(() => controller!.getSnapshot().bootHydrated && useMobileStore.getState().connectionStatus === 'connected');
+    await until(() =>
+      controller!.ops
+        .getUncertainActions()
+        .map((u) => u.id)
+        .includes('u_strict'),
+    );
+    expect(controller.ops.getUncertainActions().map((u) => u.id)).toEqual(['u_strict']);
+    expect(useMobileStore.getState().uncertainActions.map((u) => u.id)).toEqual(['u_strict']);
+    expect(useMobileStore.getState().nav.at(-1)).toEqual({ page: 'chat', machineId: 'm1', chatId: 'c1' });
+    expect(controller.getSnapshot().directoryHubs).toEqual(directory);
+
+    // keepUiState is running after restart: navigating persists updated UI state to storage.
+    navigate({ page: 'terminal', machineId: 'm1', terminal: 't9' });
+    await vi.advanceTimersByTimeAsync(UI_STATE_WRITE_MS + 50);
+    await until(async () => (await phone.store.getUiState(LOCAL_ACCOUNT_ID, hubId))?.selectedTerminalId === 't9');
+    expect((await phone.store.getUiState(LOCAL_ACCOUNT_ID, hubId))?.selectedTerminalId).toBe('t9');
   });
 });
