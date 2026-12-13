@@ -30,7 +30,7 @@ import { useStore } from '../../state/store';
 import { resolveMachineTarget, useMachineDirectory } from '../../state/panelScope';
 import { useTerms } from '../../state/terms';
 import { copyWithFeedback, ErrorState, IconButton, List, ListRow, LoadingState, Tooltip, undoToast } from '../../ui';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { CHAT_PROVIDERS, ChatFailure, chatApi, isChatProviderEnabled, reasonText } from './api';
 import { chatAgents, chatSessions, importSession, MAX_SESSIONS, type PastSession } from './imports';
 import { chatGone, useChats } from './state';

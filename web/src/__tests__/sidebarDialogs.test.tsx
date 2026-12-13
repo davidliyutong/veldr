@@ -27,7 +27,7 @@ import { t } from '../i18n';
 import type { MachineState } from '../lib/machine';
 import { FakeHub, settle } from './fakeTerms';
 // The menus' items are the commands', which the app defines at its start.
-import '../commands';
+import '../commands/commands';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

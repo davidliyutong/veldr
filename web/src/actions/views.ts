@@ -1,6 +1,6 @@
 // File preview, plugin view, and unified path opening actions.
 
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { CodeEditorService, FileOpenerService, resolveService, serviceRegistry } from '../plugins/platform';
 import type { OpenFile } from '../term/protocol';
 import { terms } from '../state/terms';

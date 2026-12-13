@@ -10,13 +10,13 @@ import { terms, useTerms } from '../../state/terms';
 import { registerPane } from '../../state/panes';
 import { host } from '../../host';
 import { nudgeNativeViews } from '../../lib/nativeViews';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { t } from '../../i18n';
 import { actions } from '../../actions';
-import { detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '../../detachedWindow';
+import { detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '../../workbench/detachedWindow';
 import { EmptyState, IconButton, usePaneHeader, type ActionBarItem } from '../../ui';
 import type { TerminalHeaderProps } from '../api';
-import { commandLabel } from '../../keymap';
+import { commandLabel } from '../../commands/keymap';
 import { isPluginOn } from '../registry';
 import { openCode, openDiff, openGitGraph, reloadCode } from './actions';
 import {

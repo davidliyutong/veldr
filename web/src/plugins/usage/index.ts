@@ -3,27 +3,28 @@
 // session of the agent in the focused pane), its settings page (the
 // providers' settings on pages of their own), and the hub's snapshots
 // (/ws plugin messages). The hub's side is backend/features/usage.
-import { Gauge } from 'lucide-react';
 import type { PluginDef } from '../api';
-import { UsagePanel } from './UsagePanel';
-import { UsageStatusItem } from './StatusItem';
+import { manifestBase, manifestSettings } from '../lazy';
+import { usageManifest } from './manifest';
+import type { UsageSnapshot } from './model';
+import { PricesEditor } from './PricesEditor';
 import { UsageSessionItem } from './SessionItem';
 import { UsageSettings } from './SettingsPage';
-import { PricesEditor } from './PricesEditor';
-import './usage.css';
 import { applySnapshot } from './state';
-import type { UsageSnapshot } from './model';
+import { UsageStatusItem } from './StatusItem';
+import { UsagePanel } from './UsagePanel';
+import './usage.css';
 
 export const usagePlugin: PluginDef = {
-  id: 'usage',
-  title: 'usage.title',
-  description: 'usage.description',
-  icon: Gauge,
-  settings: { section: 'usage', layout: UsageSettings, controls: { 'usage.prices': PricesEditor } },
-  panels: [{ id: 'usage', title: 'usage.title', icon: Gauge, component: UsagePanel, command: 'view.panel.usage' }],
+  ...manifestBase(usageManifest),
+  settings: manifestSettings(usageManifest.settings, {
+    layout: UsageSettings,
+    controls: { 'usage.prices': PricesEditor },
+  }),
+  panels: [{ ...usageManifest.panels[0], component: UsagePanel }],
   statusItems: [
-    { id: 'usage.session', title: 'usage.session.title', component: UsageSessionItem, priority: 25 },
-    { id: 'usage', title: 'usage.title', component: UsageStatusItem, priority: 30 },
+    { ...usageManifest.statusWidgets[0], component: UsageSessionItem },
+    { ...usageManifest.statusWidgets[1], component: UsageStatusItem },
   ],
   onMessage(_m, data) {
     if (data && typeof data === 'object') applySnapshot(data as UsageSnapshot);

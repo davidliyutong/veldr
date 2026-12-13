@@ -11,8 +11,8 @@
 // out when it is read.
 
 import { create } from 'zustand';
-import { detachedRecordForTab, useDetachedTabs } from '../detachedWindow';
-import * as L from '../term/layout';
+import { detachedRecordForTab, useDetachedTabs } from '../workbench/detachedWindow';
+import * as L from '../workbench/layout';
 import { readPersistent } from '../lib/persistentState';
 import { terms } from './terms';
 import { useStore } from './store';

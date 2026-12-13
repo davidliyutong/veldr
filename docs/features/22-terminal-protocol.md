@@ -54,7 +54,7 @@ A file `veldr open` names in a terminal ([49](49-terminal-command.md)) goes to t
 
 ### The layout document
 
-Clients arrange a machine's terminals in the core's document `layout` (`web/src/term/layout.ts`), written with `doc.set` against the version last read, so it is the same in every client of the machine. The hub never writes it; it reads it only to know where sessions are, for collab's tools ([47](47-agent-collab.md)) and the phones' notifications ([53](53-mobile-pwa.md#notifications)).
+Clients arrange a machine's terminals in the core's document `layout` (`web/src/workbench/layout.ts`), written with `doc.set` against the version last read, so it is the same in every client of the machine. The hub never writes it; it reads it only to know where sessions are, for collab's tools ([47](47-agent-collab.md)) and the phones' notifications ([53](53-mobile-pwa.md#notifications)).
 
 ## Invariants
 

@@ -5,12 +5,12 @@
 // the tabs gone through are neither shown nor kept in the history of places.
 import { tabCaptionParts, tabName } from '../actions';
 import { t } from '../i18n';
-import { isMac } from '../keys';
+import { isMac } from '../commands/keys';
 import { useViewsOf } from '../plugins/registry';
 import { tabId } from '../state/multiSelect';
 import { useTerms } from '../state/terms';
-import { SETTINGS_TAB_ID, useSwipe } from '../swipe';
-import type * as L from '../term/layout';
+import { SETTINGS_TAB_ID, useSwipe } from '../commands/swipe';
+import type * as L from '../workbench/layout';
 
 export function TabSwitcher({ m, ws }: { m: string; ws: L.Workspace }) {
   const { target, ids, index } = useSwipe();

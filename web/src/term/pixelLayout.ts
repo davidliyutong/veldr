@@ -14,7 +14,7 @@
 // - Every pixel in `[0, width) x [0, height)` is accounted for deterministically
 //   (`x2 = x1 + w1 + dividerPx`, `w2 = totalW - w1 - dividerPx`).
 
-import * as L from './layout';
+import * as L from '../workbench/layout';
 
 /** Default interior divider thickness in integer CSS pixels. */
 export const DEFAULT_DIVIDER_PX = 1;

@@ -24,7 +24,7 @@ import { useMixedLineEndings } from '../../eol';
 import { isMarkdownPath } from '../../markdown/links';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import type { PaneViewProps } from '../api';
 import type { EditorViewState } from '../monaco';
 import { monacoFindKey, useMonacoFind } from '../monacoFind';

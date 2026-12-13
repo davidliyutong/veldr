@@ -15,6 +15,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { match, matchScore } from '../lib/match';
 import { Dropdown, listWidth, pick, pickMany } from '../ui/Dropdown';
+import { TOOLTIP_TIMING } from '../ui/Tooltip';
 import { dropdownRows, selectionSummary, type DropdownItem } from '../ui/options';
 import { FontPicker } from '../components/settings/FontPicker';
 import { t } from '../i18n';
@@ -321,8 +322,23 @@ describe('pick()', () => {
     expect(desc.classList.contains('clip-start')).toBe(true);
     expect(desc.querySelector('bdi[dir="ltr"]')!.textContent).toBe('.worktrees/speedup');
     expect(plain.querySelector('.picker-description')!.classList.contains('clip-start')).toBe(false);
-    path.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-    expect(path.title).toBe('/w/.worktrees/speedup');
+    expect(path.hasAttribute('title')).toBe(false);
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        path.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+      });
+      act(() => {
+        vi.advanceTimersByTime(TOOLTIP_TIMING.delay);
+      });
+      expect(document.body.querySelector('[role="tooltip"]')?.textContent).toBe('/w/.worktrees/speedup');
+      act(() => {
+        path.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: document.body, pointerType: 'mouse' }));
+        vi.advanceTimersByTime(TOOLTIP_TIMING.cooldown + 500);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
     // The search matches the description, marked inside the cut text too.
     await type('speedup');
     expect(shownRows()).toEqual(['speedup.worktrees/speedup']);

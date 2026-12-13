@@ -14,7 +14,7 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { KeyHints } from '../components/KeyHints';
-import { useKeys, type Binding } from '../keybindings';
+import { useKeys, type Binding } from '../commands/keybindings';
 import {
   collectHints,
   HINT_ALPHABET,
@@ -29,7 +29,7 @@ import {
   modifierUsed,
   resetModifierUse,
   useKeyHints,
-} from '../keyHints';
+} from '../commands/keyHints';
 import { HoverCard } from '../ui/HoverCard';
 import { setVtHost, vtHost } from '../vt/host';
 import { PaneHoverMathController, type PaneHoverMathHost } from '../vt/pane/hoverMath';

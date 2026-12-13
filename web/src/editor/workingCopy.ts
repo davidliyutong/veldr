@@ -14,7 +14,7 @@ import { within } from '../lib/paths';
 import { getUnsaved, setUnsaved } from '../state/panes';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 
 export type WorkingCopyKind = 'file' | 'git-index' | 'whiteboard';
 

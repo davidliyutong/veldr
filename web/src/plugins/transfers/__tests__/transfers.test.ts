@@ -27,7 +27,7 @@ import {
   uploadFiles,
   uploadPasted,
   useTransfers,
-} from '../../../transfers';
+} from '../../../transfers/transfers';
 import { setLocale, t } from '../../../i18n';
 import { detail } from '../Transfers';
 import { RECENT_MS, TRANSFERS_STATUS, TransfersStatusItem, watchShowRequests } from '../Status';

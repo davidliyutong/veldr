@@ -17,7 +17,7 @@ import { t } from '../../i18n';
 import { agentOf } from '../../lib/machine';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
-import type { TerminalLeaf } from '../../term/layout';
+import type { TerminalLeaf } from '../../workbench/layout';
 import { isLive, type TerminalRecord } from '../../term/protocol';
 import { IconButton, Spinner } from '../../ui';
 import type { HeaderActionsComponent } from '../api';

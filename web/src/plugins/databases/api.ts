@@ -14,7 +14,7 @@ import { t } from '../../i18n';
 import { answer, ApiError, failureCode, jsonInit, makeErrorText, request, type AnswerBody } from '../../lib/api';
 import { hasSqliteExtension, hasSqliteHeader, sniffSqliteFile } from '../../lib/sqliteSniff';
 import { terms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { DatabasesService, serviceRegistry, type DatabasesApi } from '../platform';
 import { connectionViewFields, sqlitePathOf, sqliteViewFields } from './view';
 

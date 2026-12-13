@@ -31,7 +31,7 @@ import type { MenuEntry } from '../../contextMenu';
 import { setSetting, useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { runBatch } from '../../ui/runBatch';
 import { zip } from '../../lib/zip';
 import { copyWithFeedback, showToast, undoToast } from '../../ui/toast';

@@ -4,7 +4,7 @@
 import { createElement } from 'react';
 import codium from '../../assets/vscodium/codium.svg?raw';
 import { useStore } from '../../state/store';
-import { folderName, type PluginView } from '../../term/layout';
+import { folderName, type PluginView } from '../../workbench/layout';
 import './vscode.css';
 
 export const VSCODE_PLUGIN = 'vscode';

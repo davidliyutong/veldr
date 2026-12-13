@@ -4,18 +4,19 @@
 // SettingsExtra components so conversation/ and highlight/ stay off the
 // startup critical path.
 import type { ComponentType } from 'react';
-import { BotMessageSquare, MessagesSquare } from 'lucide-react';
 import { actions } from '../../actions';
 import { openMenu } from '../../contextMenu';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
 import type { PaneViewProps, PluginDef, PluginSettingsLayoutProps, PluginSettingsProps } from '../api';
+import { manifestBase, manifestSettings } from '../lazy';
 import { ChatImportService } from '../platform';
 import { ChatHeader } from './ChatHeader';
-import { chatImportApi } from './imports';
-import { agentName, brandKindIcon, chatMenu, kindIcon, kindsMenu, machineLabel, newChat, newTabTitle, startRename } from './ops';
-import { chatViewStatus } from './status';
 import { chatHandTargets } from './handTargets';
+import { watchHosts } from './hostReminder';
+import { chatImportApi } from './imports';
+import { chatManifest } from './manifest';
+import { agentName, brandKindIcon, chatMenu, kindIcon, kindsMenu, machineLabel, newChat, newTabTitle, startRename } from './ops';
 import {
   agentsKnown,
   applyMessage,
@@ -29,8 +30,8 @@ import {
   probeAgents,
   useChats,
 } from './state';
-import { watchHosts } from './hostReminder';
-import { CHAT_PLUGIN, CHAT_VIEW, chatRef, keptTitle } from './view';
+import { chatViewStatus } from './status';
+import { CHAT_VIEW, chatRef, keptTitle } from './view';
 
 export interface ChatPluginComponents {
   ChatPane: ComponentType<PaneViewProps>;
@@ -64,24 +65,18 @@ function newChatCommand() {
 
 export function makeChatPlugin(ui: ChatPluginComponents): PluginDef {
   return {
-    id: CHAT_PLUGIN,
-    title: 'chat.title',
-    description: 'chat.description',
-    icon: BotMessageSquare,
-    activationEvents: ['onStartupFinished', 'onService:chat.import'],
+    ...manifestBase(chatManifest),
     activate(ctx) {
       ctx.services.provide(ChatImportService, chatImportApi);
     },
-    settings: {
-      section: 'chat',
+    settings: manifestSettings(chatManifest.settings, {
       ...(ui.ChatSettingsLayout ? { layout: ui.ChatSettingsLayout } : {}),
       extra: ui.ChatSettingsExtra,
-      extraInMachineScope: true,
-    },
-    panels: [{ id: CHAT_PLUGIN, title: 'chat.panel.chats', icon: MessagesSquare, component: ui.ChatsPanel }],
+    }),
+    panels: [{ ...chatManifest.panels[0], component: ui.ChatsPanel }],
     paneViews: {
       [CHAT_VIEW]: {
-        icon: BotMessageSquare,
+        ...chatManifest.paneViews[CHAT_VIEW],
         iconFor(m, v) {
           const ref = chatRef(v);
           const kind = ref.agent ?? (ref.chat ? useChats.getState().states[m]?.[ref.chat]?.kind : undefined);
@@ -115,17 +110,16 @@ export function makeChatPlugin(ui: ChatPluginComponents): PluginDef {
           if (chat && !chatGone(useChats.getState(), m, chat)) startRename(m, v.id);
         },
         menu: chatMenu,
-        showIconOnNamedTab: true,
         component: ui.ChatPane,
       },
     },
     commands: {
       'chat.new': {
-        enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext(),
+        ...chatManifest.commands['chat.new'],
         run: newChatCommand,
       },
     },
-    statusItems: [{ id: 'chat.usage', title: 'chat.usage.title', component: ui.ChatUsageItem, priority: 25 }],
+    statusItems: [{ ...chatManifest.statusWidgets[0], component: ui.ChatUsageItem }],
     newTabItems(m) {
       follow();
       void loadAgents(m);

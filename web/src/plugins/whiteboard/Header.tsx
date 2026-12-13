@@ -10,7 +10,7 @@ import { create } from 'zustand';
 import { canOperateResource, useAccess } from '../../access';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
-import type { PluginView } from '../../term/layout';
+import type { PluginView } from '../../workbench/layout';
 import { InlineRename, renameClick, Tooltip } from '../../ui';
 import type { PaneHeaderViewProps } from '../api';
 import { normalizeTitle, WHITEBOARD_MAX_TITLE_CHARS, whiteboardApi, whiteboardErrorText } from './api';

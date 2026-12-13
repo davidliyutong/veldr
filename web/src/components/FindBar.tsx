@@ -4,7 +4,7 @@
 // preview's match highlights are styled here too (findBar.css).
 
 import { t } from '../i18n';
-import { isCommandKey } from '../keymap';
+import { isCommandKey } from '../commands/keymap';
 import { paneHandle } from '../state/panes';
 import { FindBar as KitFindBar, findCount, type FindBarProps, type FindKeyCommand } from '../ui/FindBar';
 import { closeFind, findStep, setFindQuery, useFind } from '../vt/find';

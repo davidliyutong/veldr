@@ -11,7 +11,7 @@ import { useDialog } from '../../../dialog';
 import { allUnsaved, anyUnsaved, unsavedPanes } from '../../../state/panes';
 import { useStore } from '../../../state/store';
 import type { MachineState } from '../../../lib/machine';
-import * as L from '../../../term/layout';
+import * as L from '../../../workbench/layout';
 import { dropGoneScratches, followScratches, keepScratch, saveScratch, saveScratchTo, scratchName, scratchText } from '../scratch';
 import { FakeHub, settle } from '../../../__tests__/fakeTerms';
 

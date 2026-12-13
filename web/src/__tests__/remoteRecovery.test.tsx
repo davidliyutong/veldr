@@ -98,7 +98,7 @@ import { MediaView } from '../components/MediaView';
 import { PreviewPane } from '../components/PreviewPane';
 import { dropSources, holdSource } from '../plugins/chat/source';
 import { liveKey, resetChats, useChats } from '../plugins/chat/state';
-import { dropEdit } from '../unsaved';
+import { dropEdit } from '../workbench/unsaved';
 import { FakeHub, settle } from './fakeTerms';
 import { FakeChatHub } from './chatFake';
 import { teardown } from './teardown';

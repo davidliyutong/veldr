@@ -15,7 +15,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { DOCK_HEIGHT, PANEL_WIDTH, panelPlace, useStore } from '../state/store';
 import { RightBar } from '../components/RightBar';
-import { railDropAt, RAIL_BOTTOM_ZONE } from '../panelPanes';
+import { railDropAt, RAIL_BOTTOM_ZONE } from '../workbench/panelPanes';
 import { isItem, useMenu, type MenuItem } from '../contextMenu';
 import { configureTooltips, TOOLTIP_TIMING } from '../ui/Tooltip';
 import { storage } from '../brand';

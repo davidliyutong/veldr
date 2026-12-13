@@ -3,7 +3,7 @@
 // generation's bytes, and their removal. What the machine answers is
 // checked before use: entries with a terminal's address and numbers, bytes
 // within the size of one generation.
-import { isAddress } from '../../term/layout';
+import { isAddress } from '../../workbench/layout';
 import { answer, ApiError, ClientCode, failureOf, jsonBody, makeErrorText } from '../../lib/api';
 
 /** A failure with the hub's or the machine's code (bad_request, busy,

@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import { SIDEBAR_WIDTH, useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { conn } from '../lib/conn';
 import { actions, attentionList, workspaceStatus, workspaceTitle } from '../actions';
 import {
@@ -37,7 +37,7 @@ import { useSidebarSections, useViewsOf, useViewStatusOf, useWorkspaceIndicators
 import { PluginBoundary } from './PluginBoundary';
 import { StatusDot } from './StatusDot';
 import { t } from '../i18n';
-import { commandLabel, runCommand } from '../keymap';
+import { commandLabel, runCommand } from '../commands/keymap';
 import { APP_NAME } from '../brand';
 import { readPersistent, usePersistentState, writePersistent } from '../lib/persistentState';
 import {
@@ -57,10 +57,10 @@ import {
 import { IconButtonSize } from '../ui/IconButton';
 import { DeployProgress, deployTaskId } from './DeployProgress';
 import { HubSwitcher } from './hubs/HubSwitcher';
-import { startMachineDrag, startWorkspaceDrag } from '../reorderDrag';
+import { startMachineDrag, startWorkspaceDrag } from '../workbench/reorderDrag';
 import { openMenu, type MenuEntry } from '../contextMenu';
-import { machineMenu, machinesMenu, sidebarHeadMenu, sidebarMenu, workspaceMenu, workspacesMenu } from '../menus';
-import { carriesFiles, dropFolders, folderDropTarget } from '../drop';
+import { machineMenu, machinesMenu, sidebarHeadMenu, sidebarMenu, workspaceMenu, workspacesMenu } from '../commands/menus';
+import { carriesFiles, dropFolders, folderDropTarget } from '../workbench/drop';
 import {
   clearMulti,
   clickRow,
@@ -78,9 +78,9 @@ import {
 } from '../state/multiSelect';
 import { navigationKey, TypeAhead, type NavRow } from './tree';
 import { ensureTabStop, isDeleteKey, isMenuKey, isToggleKey, keepFocus, openRowMenu, rove, ROW, selectPress } from '../rowKeys';
-import { agentOfKey, useSwipe, workspaceKey } from '../swipe';
-import { isMac } from '../keys';
-import { DragClass } from '../drag';
+import { agentOfKey, useSwipe, workspaceKey } from '../commands/swipe';
+import { isMac } from '../commands/keys';
+import { DragClass } from '../workbench/drag';
 import { Inbox, useSidebarPick } from './SidebarInbox';
 
 const MACHINES: MultiScope = { kind: 'machine' };

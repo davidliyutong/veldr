@@ -18,7 +18,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { History, X } from 'lucide-react';
 import { useStore } from '../state/store';
 import { t } from '../i18n';
-import { notePaletteRun, paletteItems, paletteTargets, targetedItems, type PaletteEntry, type PaletteMode } from '../paletteItems';
+import { notePaletteRun, paletteItems, paletteTargets, targetedItems, type PaletteEntry, type PaletteMode } from '../commands/paletteItems';
 import { useSize } from '../lib/sizes';
 import { escapeTop, useOverlay } from '../ui/overlay';
 import { Presence } from '../ui/presence';
@@ -29,7 +29,7 @@ import { IconButton } from '../ui/IconButton';
 // The matcher is the kit's lists' (lib/match.ts); the agents' starts are
 // listed by paletteItems.ts.
 export { matchScore } from '../lib/match';
-export { agentStartItems } from '../paletteItems';
+export { agentStartItems } from '../commands/paletteItems';
 
 export function Palette() {
   const mode = useStore((s) => s.palette);

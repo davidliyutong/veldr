@@ -9,12 +9,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { useDialog, type UnsavedAnswer } from '../dialog';
-import { followDesktopClose } from '../quitGuard';
-import { setLeaving, warnOnUnload } from '../unsaved';
+import { followDesktopClose } from '../workbench/quitGuard';
+import { setLeaving, warnOnUnload } from '../workbench/unsaved';
 import { setUnsaved } from '../state/panes';
 import { useStore } from '../state/store';
 import { terms } from '../state/terms';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { actions } from '../actions';
 import { createDesktopHost } from '../host';
 import type { CloseReason, DesktopShell } from '../host/contract';

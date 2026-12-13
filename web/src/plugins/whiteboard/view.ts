@@ -1,6 +1,6 @@
 // Layout leaf contract for the whiteboard plugin: the layout document stores
 // `boardId` ONLY (never board content, title, or workspace bindings).
-import type { PluginView } from '../../term/layout';
+import type { PluginView } from '../../workbench/layout';
 
 export const WHITEBOARD_PLUGIN = 'whiteboard';
 export const WHITEBOARD_VIEW = 'board';

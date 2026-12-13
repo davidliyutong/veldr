@@ -28,9 +28,9 @@
 // module: the page's bar reads the form here before the preview's chunk loads.
 import { useSyncExternalStore } from 'react';
 import registry from '../../../spec/generated/registry.json';
-import { useCurtainForm, pickCurtainForm, type CurtainForm } from '../../../web/src/components/terminalPreview/form.ts';
-import { setTerminalPreviewHost } from '../../../web/src/components/terminalPreview/host.ts';
-import { CurtainMode, useTerminalPreviewState } from '../../../web/src/components/terminalPreview/state.ts';
+import { useCurtainForm, pickCurtainForm, type CurtainForm } from '../../../web/src/terminalPreview/form.ts';
+import { setTerminalPreviewHost } from '../../../web/src/terminalPreview/host.ts';
+import { CurtainMode, useTerminalPreviewState } from '../../../web/src/terminalPreview/state.ts';
 import type { TerminalRecord } from '../../../web/src/term/protocol.ts';
 import { terminalDirectory, type HubTerminalRecord } from '../model/workspaces.ts';
 import { observesOnly, useMobileStore } from '../state/mobileStore.ts';

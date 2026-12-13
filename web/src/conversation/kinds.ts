@@ -9,7 +9,7 @@
 // Only a session id that is a lower-case UUID is ever put into a command
 // line.
 import registry from '../../../spec/generated/registry.json';
-import { isSessionId } from '../term/layout';
+import { isSessionId } from '../workbench/layout';
 
 /** Whether s is a session id as the agents write them: a lower-case UUID
  * (agentkinds.ValidSessionID), the only kind of value of a layout leaf's

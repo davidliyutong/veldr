@@ -14,7 +14,7 @@ vi.mock('../lib/conn', () => ({ conn: connMock }));
 import { useStore } from '../state/store';
 import { FakeHub, settle } from './fakeTerms';
 import type { MachineState } from '../lib/machine';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { Sidebar } from '../components/Sidebar';
 import { tooltipText } from './tooltipText';
 import { deployTask, deployTaskId } from '../components/DeployProgress';

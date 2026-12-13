@@ -7,7 +7,7 @@ import { Files } from 'lucide-react';
 import { createElement } from 'react';
 import type { AgentStatus } from '../lib/machine';
 import type { PluginDef, UnopenedAgent, ViewSeenOptions } from '../plugins/api';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 
 export const DUMMY = 'dummy';
 

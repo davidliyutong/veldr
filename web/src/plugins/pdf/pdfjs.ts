@@ -77,7 +77,7 @@ export const pdfL10n = {
       if (s === undefined) continue;
       if (id === 'pdfjs-page-landmark') el.setAttribute('aria-label', s);
       else if (id === 'pdfjs-text-annotation-type') el.setAttribute('alt', s);
-      else if (id === 'pdfjs-show-comment-button') el.setAttribute('title', s);
+      else if (id === 'pdfjs-show-comment-button') el.setAttribute('aria-label', s);
       else el.textContent = s;
     }
   },

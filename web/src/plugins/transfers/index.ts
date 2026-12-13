@@ -4,9 +4,9 @@
 // the window (tasks.ts), and a list asked to show (a toast's Show) opens
 // the popover.
 import { ArrowDownUp } from 'lucide-react';
-import { useDownloads } from '../../download';
-import { useTransfers } from '../../transfers';
-import type { ListState } from '../../transferList';
+import { useDownloads } from '../../transfers/download';
+import { useTransfers } from '../../transfers/transfers';
+import type { ListState } from '../../transfers/transferList';
 import type { StoreApi, UseBoundStore } from 'zustand';
 import type { PluginDef } from '../api';
 import { revealTransfers, TRANSFERS_STATUS, TransfersStatusItem, watchShowRequests } from './Status';

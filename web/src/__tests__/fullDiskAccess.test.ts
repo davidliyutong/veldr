@@ -20,9 +20,9 @@ import { SettingsPage } from '../components/SettingsPage';
 import { builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
 import { useStore } from '../state/store';
 import { useDialog } from '../dialog';
-import { useKeys } from '../keybindings';
-import { commandEnabled, commandShown, runCommand } from '../keymap';
-import '../commands';
+import { useKeys } from '../commands/keybindings';
+import { commandEnabled, commandShown, runCommand } from '../commands/keymap';
+import '../commands/commands';
 import type { MachineState } from '../lib/machine';
 import type { PrivacyState } from '../fullDiskAccess';
 

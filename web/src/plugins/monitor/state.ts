@@ -5,11 +5,11 @@
 import { create } from 'zustand';
 import { actions, current } from '../../actions';
 import { startVisiblePolling } from '../../lib/scheduler';
-import { showPanel } from '../../panelPanes';
+import { showPanel } from '../../workbench/panelPanes';
 import { PANEL_VIEW } from '../registry';
 import { panelScopeKey, SIDEBAR } from '../../state/panelScope';
 import { panelPlace, panelShown, useStore } from '../../state/store';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import {
   errorText,
   monitorApi,

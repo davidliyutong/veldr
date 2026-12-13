@@ -17,7 +17,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 import { t } from '../../../i18n';
-import * as L from '../../../term/layout';
+import * as L from '../../../workbench/layout';
 import { useDialog } from '../../../dialog';
 import { closeMenu, isItem, useMenu } from '../../../contextMenu';
 import {

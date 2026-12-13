@@ -17,17 +17,17 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: () => {} } })
 vi.mock('../components/TerminalView', () => ({ TerminalView: () => null }));
 vi.mock('../components/PaneHeader', () => ({ PaneHeader: () => null }));
 
-import '../commands';
-import { resetClosed } from '../closedPanes';
+import '../commands/commands';
+import { resetClosed } from '../workbench/closedPanes';
 import { closeMenu, isItem, useMenu, type MenuEntry, type MenuItem } from '../contextMenu';
-import { useDetachedTabs } from '../detachedWindow';
+import { useDetachedTabs } from '../workbench/detachedWindow';
 import { t } from '../i18n';
 import { clearMulti, useMulti } from '../state/multiSelect';
 import { useStore } from '../state/store';
 import { useSettings } from '../settings';
 import type { MachineState } from '../lib/machine';
 import { Workspace } from '../components/Workspace';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { FakeHub, settle } from './fakeTerms';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

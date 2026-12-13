@@ -13,16 +13,16 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: () => {}, sto
 import { FakeHub, settle } from './fakeTerms';
 import { answerConfirm } from './answerDialog';
 import { actions, closeCount, confirmBulkClose, dismissAllAttentionItems, holdFor, lostText, type AttentionItem } from '../actions';
-import { rememberClosed, resetClosed } from '../closedPanes';
+import { rememberClosed, resetClosed } from '../workbench/closedPanes';
 import { useDialog } from '../dialog';
-import { isAttentionDismissed, resetDismissed } from '../dismissedAttention';
+import { isAttentionDismissed, resetDismissed } from '../attention/dismissedAttention';
 import type { MachineState } from '../lib/machine';
-import { machineMenu, otherTerminals, paneMenu } from '../menus';
+import { machineMenu, otherTerminals, paneMenu } from '../commands/menus';
 import { isItem, type MenuEntry } from '../contextMenu';
 import { TOAST_PAUSE_MAX, pauseToasts, resumeToasts, useStore } from '../state/store';
 import { useSettings } from '../settings';
 import { t } from '../i18n';
-import type * as L from '../term/layout';
+import type * as L from '../workbench/layout';
 
 const tab = (terminal: string, name: string): L.Tab => ({ root: { terminal }, focused: terminal, name });
 const layout = (): L.Layout => ({

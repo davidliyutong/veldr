@@ -20,8 +20,8 @@
 // the shell). The session goes to a chat only once the machine reports the
 // agent gone; each step that fails says which and why.
 import { actions } from '../../actions';
-import { screenShowsMenu } from '../../components/terminalPreview/screenMenu';
-import { CurtainMode, useTerminalPreviewState } from '../../components/terminalPreview/state';
+import { screenShowsMenu } from '../../terminalPreview/screenMenu';
+import { CurtainMode, useTerminalPreviewState } from '../../terminalPreview/state';
 import { agentKind, chatAdapter, isSessionIdFor } from '../../conversation/kinds';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';

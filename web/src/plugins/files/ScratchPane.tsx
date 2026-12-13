@@ -10,11 +10,11 @@ import type { PaneViewProps } from '../api';
 import { APP_SLUG } from '../../brand';
 import { folderProblemText, PathInput, problemOf, resolveFolder, typedFolder, useFolderCheck } from '../../components/PathInput';
 import { t } from '../../i18n';
-import { keyLabel } from '../../keys';
+import { keyLabel } from '../../commands/keys';
 import { join, tildePath } from '../../lib/paths';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import {
   Dropdown,
   InlineFormPopover,

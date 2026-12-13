@@ -13,7 +13,7 @@ import { t } from '../../i18n';
 import type { MenuEntry } from '../../contextMenu';
 import { formatSize } from '../../lib/files';
 import { shortPath } from '../../lib/machine';
-import { isMac } from '../../keys';
+import { isMac } from '../../commands/keys';
 import { FileOpenerService, serviceRegistry } from '../platform';
 import { copyWithFeedback, IconButton } from '../../ui';
 import {
@@ -29,7 +29,7 @@ import {
   revealDownload,
   useSavedDownloads,
   type Download,
-} from '../../download';
+} from '../../transfers/download';
 import { duration } from '../../ui/time';
 import { confirmCancel, hideTransfers, TransferRow, type TransferSection } from './rows';
 import { downloadTaskId } from './tasks';

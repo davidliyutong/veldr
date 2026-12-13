@@ -26,7 +26,7 @@ import { useProviders } from '../../../ai/providers';
 import { containSelections } from '../../../selectionScope';
 import { useSettings } from '../../../settings';
 import { locale, t } from '../../../i18n';
-import { isMac } from '../../../keys';
+import { isMac } from '../../../commands/keys';
 import { actions } from '../../../actions';
 import { useStore } from '../../../state/store';
 import { dropGonePinned, keepPinned, MAX_PINNED, pinnedResult, RESULT_VIEW } from '../pinned';

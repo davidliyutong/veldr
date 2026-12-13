@@ -11,7 +11,7 @@
 // the class select-scoped and the container data-select-active, which
 // styles/base.css makes the only text that can be selected).
 
-import { isMac } from './keys';
+import { isMac } from './commands/keys';
 
 /** The attribute that makes an element a selection scope. */
 export const SELECT_SCOPE = 'data-select-scope';

@@ -22,7 +22,7 @@ import { agentOf } from './lib/machine';
 import { withView } from './state/panes';
 import { useStore } from './state/store';
 import { terms, useTerms } from './state/terms';
-import * as L from './term/layout';
+import * as L from './workbench/layout';
 import { isLive, type TerminalRecord } from './term/protocol';
 
 /** The argv that resumes a session of an agent kind by its id (the

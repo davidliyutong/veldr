@@ -9,7 +9,7 @@ import { vi } from 'vitest';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
 import type { MachineState } from '../lib/machine';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { definePlugins } from '../plugins/registry';
 import { browserPlugin } from '../plugins/browser';
 import { PaneHeader } from '../components/PaneHeader';

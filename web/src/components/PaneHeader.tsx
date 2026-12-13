@@ -2,15 +2,15 @@ import { memo, useEffect, useMemo, useRef } from 'react';
 import { Eye } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { agentOf, agentStatus, paneName, shortPath, terminalTitle } from '../lib/machine';
 import { actions, dirname, paneTitle } from '../actions';
 import { StatusDot } from './StatusDot';
 import { AgentIcon } from './AgentIcon';
 import { InlineRename } from '../ui/InlineRename';
-import { startPaneDrag } from '../paneDrag';
+import { startPaneDrag } from '../workbench/paneDrag';
 import { openMenu } from '../contextMenu';
-import { openPaneMenu, paneMenu } from '../menus';
+import { openPaneMenu, paneMenu } from '../commands/menus';
 import { pathMenu } from '../pathMenu';
 import { isMenuKey, isRenameKey } from '../rowKeys';
 import { PaneActions, paneOwnActions } from './PaneActions';
@@ -20,7 +20,7 @@ import { FileTitle, LeafIcon, paneHeaderKey, pluginName, ViewTitle } from './Plu
 import { isHeaderActionEntry, type PluginDef, type TerminalHeaderProps } from '../plugins/api';
 import { PanelPanePlace } from '../plugins/panelHeader';
 import { leafView, paneView, useActivePlugins, useDescribeView, useViewsOf, useViewStatus } from '../plugins/registry';
-import { moveToSidebar, panelOfView } from '../panelPanes';
+import { moveToSidebar, panelOfView } from '../workbench/panelPanes';
 import { copyWithFeedback, PaneHeaderStatus, PINNED, Tooltip, usePaneHeaderContent, usePaneHeaderStore, type ActionBarItem } from '../ui';
 
 interface Props {

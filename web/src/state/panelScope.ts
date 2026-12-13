@@ -12,10 +12,10 @@
 // locked to a background machine still track that machine's active workspace
 // directory without subscribing to unrelated store updates).
 import { useContext, useEffect, useState } from 'react';
-import { getDetachedCurrent, isDetachedWindow, shownTabs } from '../detachedWindow';
-import { recentSpots } from '../paneHistory';
+import { getDetachedCurrent, isDetachedWindow, shownTabs } from '../workbench/detachedWindow';
+import { recentSpots } from '../workbench/paneHistory';
 import { describeView, leafView, useViewsOf } from '../plugins/registry';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { PanelInstance, SIDEBAR, panelScopeKey } from './panelInstance';
 import { useStore, type PanelScopePin } from './store';
 import { terms, useTerms, type MachineTerms } from './terms';

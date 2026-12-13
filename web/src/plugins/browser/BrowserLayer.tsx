@@ -5,17 +5,17 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { terms, useTerms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { CONTRACT_LIMITS, host, hostCaps, type BrowserFoundInPageEvent } from '../../host';
 import { actions, focusPaneInLayout } from '../../actions';
 import { PaneFindBar } from '../../components/FindBar';
-import { PREVIEW_CYCLE_COMMAND } from '../../components/terminalPreview/cycle';
-import { detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '../../detachedWindow';
+import { PREVIEW_CYCLE_COMMAND } from '../../terminalPreview/cycle';
+import { detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '../../workbench/detachedWindow';
 import { paneFindKey, setNativeFindTarget, useFindTarget, withPreferredFindTarget } from '../../findTarget';
 import { t } from '../../i18n';
-import { useKeys, type Binding } from '../../keybindings';
-import { applies, handleForwardedShortcut } from '../../keymap';
-import { gestureOf } from '../../keys';
+import { useKeys, type Binding } from '../../commands/keybindings';
+import { applies, handleForwardedShortcut } from '../../commands/keymap';
+import { gestureOf } from '../../commands/keys';
 import { nativeViewsFor, nudgeNativeViews } from '../../lib/nativeViews';
 import { startVisiblePolling } from '../../lib/scheduler';
 import { isPluginOn } from '../registry';

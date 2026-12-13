@@ -4,7 +4,7 @@
 // result).
 import { Languages, Sparkles } from 'lucide-react';
 import { t } from '../../i18n';
-import type { PluginView } from '../../term/layout';
+import type { PluginView } from '../../workbench/layout';
 import { languageLabel } from './languages';
 
 /** The plugin's id (index.ts), which its panes' leaves name. */

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { useDialog } from '../dialog';
-import { confirmUnsaved } from '../unsaved';
+import { confirmUnsaved } from '../workbench/unsaved';
 import { anyUnsaved, setUnsaved } from '../state/panes';
 
 /** Answers the dialog shown next. */

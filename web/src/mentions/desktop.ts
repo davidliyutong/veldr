@@ -11,7 +11,7 @@ import { paneTitle, tabCaption, workspaceTitle } from '../actions/context';
 import { paneHandle } from '../state/panes';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { MAX_PER_KIND, rankByName, registerMentions, type Mention, type MentionContext } from './model';
 
 /** The most characters of a screen a mention holds (its end kept). */

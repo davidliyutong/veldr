@@ -12,7 +12,7 @@ import { APP_SLUG } from '../../../brand';
 
 import { useStore } from '../../../state/store';
 import type { MachineState } from '../../../lib/machine';
-import * as L from '../../../term/layout';
+import * as L from '../../../workbench/layout';
 import { browserPlugin } from '..';
 import { forwardGranted, grantForward, openBrowserTab, openNativePopup, resetGrants, revokeForward, useForwards } from '../api';
 import { definePlugins } from '../../../plugins/registry';

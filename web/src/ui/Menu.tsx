@@ -47,6 +47,7 @@ import { HOLD_MS } from './HoldButton';
 import { IconButton, type IconButtonProps } from './IconButton';
 import { escapeTop, useOverlay } from './overlay';
 import { Presence } from './presence';
+import { TooltipTargets } from './Tooltip';
 
 /** The window's menu: the one open, and the one closed last while its
  * exit plays (mounted once per window: the app, a detached tab's). */
@@ -87,14 +88,6 @@ export function MenuButton({ icon = Ellipsis, entries, empty, ...rest }: MenuBut
       onPress={() => ref.current && openMenuAt(ref.current, entries(), empty)}
     />
   );
-}
-
-/** Shows an element's whole text as its tooltip while it is cut with an
- * ellipsis (a long workspace or machine name). */
-function titleIfCut(e: React.MouseEvent<HTMLElement>) {
-  const el = e.currentTarget.querySelector<HTMLElement>('.ellipsis') ?? e.currentTarget;
-  if (el.scrollWidth > el.clientWidth) e.currentTarget.title = el.textContent ?? '';
-  else e.currentTarget.removeAttribute('title');
 }
 
 /** Rows a page key moves. */
@@ -395,8 +388,7 @@ function MenuList({
                 onPointerUp={() => stopHold(true)}
                 onPointerLeave={() => stopHold(true)}
                 onPointerCancel={() => stopHold(false)}
-                onMouseEnter={(ev) => {
-                  titleIfCut(ev);
+                onMouseEnter={() => {
                   setActive(reachable(e, true) ? i : -1);
                   if (e.submenu) openSub(i);
                   else setSub(undefined);
@@ -446,6 +438,16 @@ function MenuList({
           {query && !shown.length && <div className="context-empty muted">{t('menu.noMatch')}</div>}
         </div>
       </div>
+      <TooltipTargets
+        container={ref}
+        selector=".context-item"
+        placement="right"
+        longPress={false}
+        content={(el) => {
+          const text = el.querySelector<HTMLElement>('.ellipsis') ?? el;
+          return text.scrollWidth > text.clientWidth ? (text.textContent ?? '') : undefined;
+        }}
+      />
       {sub && isItem(subEntry) && subEntry.submenu && (
         <MenuList
           key={`${query}\n${sub.index}`}

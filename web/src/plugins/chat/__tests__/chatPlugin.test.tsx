@@ -56,7 +56,7 @@ import { useDialog, type DialogRequest } from '../../../dialog';
 import { isItem, useMenu, closeMenu, type MenuItem } from '../../../contextMenu';
 import { setLocale, t } from '../../../i18n';
 import type { MachineState } from '../../../lib/machine';
-import * as L from '../../../term/layout';
+import * as L from '../../../workbench/layout';
 import { FakeHub, settle } from '../../../__tests__/fakeTerms';
 import { FakeChatHub } from '../../../__tests__/chatFake';
 import { stubPlugin, withPlugins } from '../../../__tests__/fixtures';

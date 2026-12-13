@@ -234,9 +234,11 @@ export {
 export { ago, since } from './time';
 export {
   configureTooltips,
+  ControlledTooltip,
   Tooltip,
   TOOLTIP_TIMING,
   TooltipTargets,
+  type ControlledTooltipProps,
   type TooltipPlacement,
   type TooltipProps,
   type TooltipTargetsProps,

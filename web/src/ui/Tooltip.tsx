@@ -404,6 +404,51 @@ export function TooltipTargets({ container, selector, content, placement = 'top'
   );
 }
 
+export interface ControlledTooltipProps {
+  /** Shown while non-empty; hides when empty/undefined. */
+  content?: ReactNode;
+  /** Element the tooltip anchors to. */
+  anchorRef: RefObject<HTMLElement | null>;
+  /** Changes when the anchor moves to a new target/rect while open so the
+   * bubble remounts and re-measures its position (retained during exit fade). */
+  anchorKey?: string | number;
+  placement?: TooltipPlacement;
+}
+
+/** A tooltip driven by external state (e.g. a hovered terminal link) rather
+ * than pointer listeners on a single trigger element. */
+export function ControlledTooltip({ content, anchorRef, anchorKey, placement = 'top' }: ControlledTooltipProps) {
+  const [view, setView] = useState<View>({ phase: 'hidden', instant: false });
+  const [tip] = useState(() => new Tip(setView));
+  const [shown, setShown] = useState<{ content: ReactNode; key: string | number | undefined }>();
+  const id = useId();
+  useEffect(() => () => tip.dispose(), [tip]);
+  const active = hasContent(content);
+  useEffect(() => {
+    if (active) {
+      setShown({ content, key: anchorKey });
+      tip.open(true);
+    } else {
+      tip.close();
+    }
+  }, [active, content, anchorKey, tip]);
+  if (view.phase === 'hidden' || !shown || !hasContent(shown.content)) return null;
+  return (
+    <Bubble
+      key={shown.key}
+      tip={tip}
+      view={view}
+      id={id}
+      triggerRef={anchorRef}
+      placement={placement}
+      content={shown.content}
+      shortcut={undefined}
+      command={undefined}
+      disabledReason={undefined}
+    />
+  );
+}
+
 /** Whether an element has the keyboard's focus (not a click's): the
  * browser's own :focus-visible, as the kit's focus ring. */
 function focusVisible(el: Element): boolean {

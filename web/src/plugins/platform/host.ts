@@ -1,7 +1,7 @@
 // Tier-1 Plugin Host, capability-scoped PluginContext (VeldrPluginAPI),
 // lifecycle state machine, and sliding-window Error Circuit Breaker.
 import { useCallback, useSyncExternalStore } from 'react';
-import { recordUiDiagnostic } from '../../diagnostics';
+import { recordUiDiagnostic } from '../../diagnosticsStore';
 import { DisposableStore, toDisposable, type Disposable } from './disposable';
 import {
   createPluginManifest,

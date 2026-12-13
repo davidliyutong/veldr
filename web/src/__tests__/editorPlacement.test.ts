@@ -11,7 +11,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { FakeHub, settle } from './fakeTerms';
 import { openEditor, openToSide } from '../plugins/files/ops';
 import { openDiff } from '../plugins/git/ops';

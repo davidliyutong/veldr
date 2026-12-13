@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import registry from '../../../../../spec/generated/registry.json';
-import { PREVIEW_CYCLE_COMMAND } from '../../../components/terminalPreview/cycle';
+import { PREVIEW_CYCLE_COMMAND } from '../../../terminalPreview/cycle';
 import { withPlugins } from '../../../__tests__/fixtures';
 import { agentsPlugin } from '..';
 import { enableSetting, newTabGroups, pluginOn } from '../../registry';

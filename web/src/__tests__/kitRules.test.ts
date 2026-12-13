@@ -14,6 +14,7 @@ const fs = (await import(/* @vite-ignore */ fsModule)) as { realpathSync(p: stri
 const rules = (await import(/* @vite-ignore */ fs.realpathSync('scripts/kitRules.mjs'))) as {
   ariaImports(text: string, file: string): Array<{ line: number; spec: string }>;
   nativeTitles(text: string, file: string): Array<{ line: number; tag: string }>;
+  domTitleAssignments(text: string, file: string): Array<{ line: number; kind: string }>;
   reconcileTitles(titles: Map<string, number>, entries: Array<{ key: string }>): string[];
   iconButtons(text: string, file: string): Array<{ line: number }>;
   reconcileIconButtons(buttons: Map<string, number>, entries: Array<{ key: string }>): string[];
@@ -98,6 +99,35 @@ describe('no native title', () => {
     ]);
     expect(rules.reconcileTitles(new Map([['web/src/a.tsx', 3]]), [{ key: 'web/src/a.tsx#2' }])).toEqual([
       'web/src/a.tsx: 3 native title attributes, 2 allowed: use the kit Tooltip (web/src/ui/Tooltip.tsx)',
+    ]);
+  });
+
+  it('rejects imperative DOM .title = and setAttribute("title", ...) while allowing document.title and plain data objects', () => {
+    const text = [
+      'function f(el: HTMLElement, ev: MouseEvent) {',
+      '  const hostRef = useRef<HTMLDivElement>(null);',
+      "  const dataRef = useRef<{ title: string }>({ title: '' });",
+      '  const host = hostRef.current!;',
+      "  host.title = 'hover link';",
+      "  hostRef.current!.title = 'direct ref';",
+      "  ev.currentTarget.title = 'event target';",
+      "  el.title = 'typed param';",
+      "  document.createElement('div').title = 'created';",
+      "  el.setAttribute('title', 'attr');",
+      "  document.title = 'Window Title';",
+      "  window.document.title = 'Also Window';",
+      "  dataRef.current.title = 'data ref ok';",
+      '  const out: { title?: string } = {};',
+      "  out.title = 'plain object ok';",
+      '}',
+    ].join('\n');
+    expect(rules.domTitleAssignments(text, 'web/src/components/A.tsx')).toEqual([
+      { line: 5, kind: 'property' },
+      { line: 6, kind: 'property' },
+      { line: 7, kind: 'property' },
+      { line: 8, kind: 'property' },
+      { line: 9, kind: 'property' },
+      { line: 10, kind: 'setAttribute' },
     ]);
   });
 });

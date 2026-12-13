@@ -1,7 +1,6 @@
 // The agents plugin's English messages: the source of its message keys
-// (web/src/i18n/en.ts gathers every plugin's). What its button Continue in
-// Chat does is the chat plugin's (plugins/chat/imports.ts), with its
-// messages.
+// (web/src/i18n/en.ts gathers every plugin's). Shared cross-client terminal
+// preview curtain messages live in web/src/terminalPreview/i18n/.
 
 export const en = {
   'agents.title': 'Coding Agents',
@@ -24,60 +23,5 @@ export const en = {
   'agents.switchToChat.menu':
     '{agent} shows a list or dialog in the terminal, and Enter would pick its selected option. Answer or close it there, then try again.',
   'agents.switchToChat.showTerminal': 'Show Terminal',
-  'agents.preview.open': 'Open {agent} transcript preview',
-  'agents.preview.close': 'Close {agent} transcript preview',
-  'agents.preview.pullHint': 'Click or pull down to preview {agent} transcript',
-  'agents.preview.region': '{agent} transcript preview',
-  'agents.preview.badge': 'Preview',
-  'agents.preview.modes': 'Preview layout mode',
-  'agents.preview.mode.cli': 'CLI',
-  'agents.preview.mode.split': 'Split',
-  'agents.preview.mode.fullscreen': 'Full',
-  'agents.preview.dragHandle': 'Drag to resize transcript preview curtain',
-  'agents.preview.blockedHidden': '{agent} needs confirmation in the terminal — preview folded.',
-  'agents.session.pickTitle': 'Which {agent} session is this?',
-  'agents.session.pickBody':
-    'Several {agent} sessions could be this terminal’s, and nothing on the machine says which. Choose it to preview its transcript: the choice holds until {agent} exits or starts another session.',
-  'agents.session.changeBody':
-    'Choose the session this terminal’s {agent} runs. The choice holds until {agent} exits or starts another session.',
-  'agents.session.declinedTitle': 'No session chosen',
-  'agents.session.declinedBody':
-    'None of the offered sessions is this terminal’s. The preview stays off until {agent} starts another session.',
-  'agents.session.choose': 'Choose Session',
-  'agents.session.chooseTitle': 'Choose which {agent} session this terminal runs',
-  'agents.session.change': 'Change',
-  'agents.session.matched': 'Matched by time',
-  'agents.session.matchedTitle': '{agent}’s session was matched by when it started or last wrote; it may be another one. Click to choose.',
-  'agents.session.chosen': 'Chosen by you',
-  'agents.session.chosenTitle': 'You chose this session. Click to choose another.',
-  'agents.session.none': 'None of These',
-  'agents.session.cancel': 'Cancel',
-  'agents.session.loading': 'Looking for sessions…',
-  'agents.session.empty': 'No {agent} sessions of this folder were found.',
-  'agents.session.untitled': 'Session {id}',
-  'agents.session.current': 'Current',
-  'agents.session.reason.open': 'Open in this process',
-  'agents.session.reason.start': 'Started with this process',
-  'agents.session.reason.active': 'Active since it started',
-  'agents.session.reason.recent': 'Earlier',
-  'agents.session.viewOnly': 'Read-only: sessions cannot be chosen here.',
-  'agents.session.code.unknown_terminal': 'The machine no longer follows the agent in this terminal.',
-  'agents.session.code.gone': 'The agent in this terminal has exited.',
-  'agents.session.code.not_found': 'That session’s transcript was not found.',
-  'agents.session.code.compressed': 'That session’s transcript is compressed.',
-  'agents.preview.waitingTitle': 'Waiting for {agent} session…',
-  'agents.preview.waitingBody': 'The preview appears once the agent writes its first session record.',
-  'agents.preview.errorTitle': 'Transcript unavailable',
-  'agents.preview.errorCompressed': 'This session transcript is compressed and cannot be tailed live.',
-  'agents.preview.errorGeneric': 'Could not read the session transcript right now.',
-  'agents.preview.sendLabel': 'Send to terminal',
-  'agents.preview.sendPlaceholder': 'Send message to {agent} in terminal…',
-  'agents.preview.sendBlocked': 'Agent is waiting for confirmation in the terminal — switch to CLI to respond.',
-  'agents.preview.sendMenu':
-    '{agent} shows a list or dialog in the terminal (such as whether to switch models): Enter would pick its selected option, so nothing was sent. Answer it in the terminal first.',
-  'agents.preview.showTerminal': 'Show Terminal',
-  'agents.preview.sendViewOnly': 'Cannot send input in read-only mode.',
-  'agents.preview.sendNotLive': 'Terminal is no longer running.',
-  'agents.preview.sendFailed': 'Could not send input to the terminal.',
   'command.agents.preview.cycle': 'Switch Agent Preview Layout',
 } as const;

@@ -3,19 +3,16 @@
 // new shell of a terminal whose program was replaced when its terminal
 // core started again (follow.ts), with its settings page (section
 // "history") and what it ends with (SettingsExtra.tsx).
-import { History } from 'lucide-react';
 import type { PluginDef } from '../api';
+import { manifestBase, manifestSettings } from '../lazy';
 import { HistoryFollower } from './follow';
+import { historyManifest } from './manifest';
 import { HistorySettingsExtra } from './SettingsExtra';
 
 export const historyPlugin: PluginDef = {
-  id: 'history',
-  title: 'history.title',
-  description: 'history.description',
-  icon: History,
-  activationEvents: ['onStartupFinished'],
+  ...manifestBase(historyManifest),
   // In a machine's scope too: the snapshots it shows are that machine's.
-  settings: { section: 'history', extra: HistorySettingsExtra, extraInMachineScope: true },
+  settings: manifestSettings(historyManifest.settings, { extra: HistorySettingsExtra }),
   // Draws nothing: it follows the snapshots while the plugin is on.
-  overlays: [{ id: 'history.follower', component: HistoryFollower }],
+  overlays: [{ ...historyManifest.overlays[0], component: HistoryFollower }],
 };

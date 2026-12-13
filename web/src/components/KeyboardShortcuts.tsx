@@ -19,7 +19,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { AlertTriangle, Keyboard, Plus, RotateCcw, X } from 'lucide-react';
 import { hasMessage, t } from '../i18n';
-import { bindingLabel, commandLabel, commandShown, recordKeys } from '../keymap';
+import { bindingLabel, commandLabel, commandShown, recordKeys } from '../commands/keymap';
 import {
   altOnly,
   GESTURE_DOUBLE_MS,
@@ -32,8 +32,8 @@ import {
   KeyError,
   normalizeKeys,
   type Modifier,
-} from '../keys';
-import { keysOf, resetRules, rulesFor, saveUserRules, useKeys, type Conflict } from '../keybindings';
+} from '../commands/keys';
+import { keysOf, resetRules, rulesFor, saveUserRules, useKeys, type Conflict } from '../commands/keybindings';
 import type { MenuEntry } from '../contextMenu';
 import { confirmDialog } from '../dialog';
 import { useSize } from '../lib/sizes';

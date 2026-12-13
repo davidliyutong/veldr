@@ -152,7 +152,7 @@ describe('TerminalView P1 render isolation & imperative scrollbar', () => {
     expect(pane.setAppearance).toHaveBeenCalledTimes(2);
   });
 
-  it('updates scrollbar, tooltip title, and renderer attribute imperatively with zero React re-renders', () => {
+  it('updates scrollbar and renderer attribute imperatively with zero React re-renders, and renders link titles via kit Tooltip', async () => {
     const pane = panes[0];
     const rendersBefore = renderCount;
     const termHost = host.querySelector('.term-host') as HTMLDivElement;
@@ -173,11 +173,33 @@ describe('TerminalView P1 render isolation & imperative scrollbar', () => {
     pane.o.onScroll({ total: 25, offset: 0, len: 25 });
     expect(track.style.display).toBe('none');
 
-    // Title & renderer attribute updates also cause zero React re-renders.
-    pane.o.setTitle('https://example.com');
+    // Renderer attribute updates also cause zero React re-renders.
     pane.o.onRenderer('webgl');
-    expect(termHost.title).toBe('https://example.com');
     expect(termHost.dataset.renderer).toBe('webgl');
     expect(renderCount).toBe(rendersBefore);
+
+    // Link hover title uses the kit ControlledTooltip (never native host.title),
+    // repositions when moving across adjacent links, and retains its anchor box during exit.
+    await act(async () => {
+      pane.o.setTitle('https://example.com', [{ y: 2, from: 4, to: 12 }]);
+    });
+    expect(termHost.hasAttribute('title')).toBe(false);
+    const firstTip = document.querySelector('[role="tooltip"]');
+    expect(firstTip?.textContent).toBe('https://example.com');
+    const anchor = termHost.querySelector('.term-link-anchor') as HTMLSpanElement;
+    expect(anchor?.style.top).toBe('32px');
+
+    await act(async () => {
+      pane.o.setTitle('https://example.com', [{ y: 6, from: 4, to: 12 }]);
+    });
+    const secondTip = document.querySelector('[role="tooltip"]');
+    expect(secondTip).not.toBe(firstTip);
+    expect(secondTip?.textContent).toBe('https://example.com');
+    expect((termHost.querySelector('.term-link-anchor') as HTMLSpanElement)?.style.top).toBe('96px');
+
+    await act(async () => {
+      pane.o.setTitle('');
+    });
+    expect((termHost.querySelector('.term-link-anchor') as HTMLSpanElement)?.style.top).toBe('96px');
   });
 });

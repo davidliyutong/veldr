@@ -191,7 +191,7 @@ vi.mock('@excalidraw/excalidraw', async () => {
 import { useSystemDark } from '../../../appearance';
 import { PluginBoundary } from '../../../components/PluginBoundary';
 import { setLocale } from '../../../i18n';
-import { isMac } from '../../../keys';
+import { isMac } from '../../../commands/keys';
 import { usePrefs } from '../../../prefs';
 import { useStore } from '../../../state/store';
 import { useTerms } from '../../../state/terms';

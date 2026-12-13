@@ -12,12 +12,12 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 import { t } from '../i18n';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
 import type { MachineState } from '../lib/machine';
 import registry from '../../../spec/generated/registry.json';
-import { useKeys, type Binding } from '../keybindings';
+import { useKeys, type Binding } from '../commands/keybindings';
 import { collectBrowserShortcuts } from '../plugins/browser/BrowserLayer';
 import { besideFloat, flushNativeViews, resetNativeViews } from '../lib/nativeViews';
 import { Notifications } from '../components/Notifications';

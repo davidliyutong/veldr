@@ -21,7 +21,7 @@ import { useStore } from '../state/store';
 import { terminalTitle, type MachineState } from '../lib/machine';
 import { PaneHeader } from '../components/PaneHeader';
 import * as rowKeys from '../rowKeys';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { isItem, useMenu } from '../contextMenu';
 import { FakeHub, settle } from './fakeTerms';
 import { vscodePlugin } from '../plugins/vscode';

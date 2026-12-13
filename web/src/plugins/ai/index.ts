@@ -1,39 +1,32 @@
 // Hub AI Assistant built-in plugin definition (default off).
-import { Sparkles } from 'lucide-react';
 import { t } from '../../i18n';
-import { keyHint } from '../../keymap';
+import { keyHint } from '../../commands/keymap';
 import type { PaletteItem, PluginDef } from '../api';
+import { manifestBase, manifestSettings } from '../lazy';
 import { dictationAvailable } from './available';
 import { useDictation } from './dictation';
 import { AiHostBridge } from './HostBridge';
 import { DefaultLanguageControl } from './LanguagePicker';
+import { aiManifest, PUSH_TO_TALK } from './manifest';
 import { RESULT_VIEW } from './pinned';
-import { PUSH_TO_TALK } from './pushToTalk';
-import { resultPaneView } from './ResultPane';
+import { ResultPane } from './ResultPane';
 import { AiSettingsPage } from './SettingsPage';
 import { TerminalSpeechButton } from './SpeechButton';
 import { useAi } from './state';
 import { TranslateLanguageItem } from './TranslateLanguageItem';
 
 export const aiPlugin: PluginDef = {
-  id: 'ai',
-  title: 'ai.title',
-  description: 'ai.description',
-  icon: Sparkles,
-  activationEvents: ['onStartupFinished'],
-  settings: {
-    section: 'ai',
+  ...manifestBase(aiManifest),
+  settings: manifestSettings(aiManifest.settings, {
     layout: AiSettingsPage,
     controls: { 'ai.translate.defaultLanguage': DefaultLanguageControl, 'ai.commit.language': DefaultLanguageControl },
-  },
-  overlays: [{ id: 'ai.host', component: AiHostBridge }],
+  }),
+  overlays: [{ ...aiManifest.overlays[0], component: AiHostBridge }],
   // A result of Explain or Translate pinned beside the work (the result
   // card's Pin as Pane).
-  paneViews: { [RESULT_VIEW]: resultPaneView },
-  statusItems: [{ id: 'ai.translate', title: 'ai.translate.statusWidget', component: TranslateLanguageItem, priority: 15 }],
-  // Dictation, which the user turned on to speak to the terminal often,
-  // stays after Continue in Chat and VS Code's (plugins/api.ts).
-  headerActions: [{ id: 'ai.dictation', component: TerminalSpeechButton, priority: 35 }],
+  paneViews: { [RESULT_VIEW]: { ...aiManifest.paneViews[RESULT_VIEW], component: ResultPane } },
+  statusItems: [{ ...aiManifest.statusWidgets[0], component: TranslateLanguageItem }],
+  headerActions: [{ ...aiManifest.headerActions[0], component: TerminalSpeechButton }],
   commands: {
     // Its keys are held or tapped (pushToTalk.ts); a chord of several
     // strokes (from terminals, editors and fields alike) and a key a browser
@@ -42,7 +35,7 @@ export const aiPlugin: PluginDef = {
     // Held down (gestures), it is no item of the palette, whose own items
     // below do that by name.
     [PUSH_TO_TALK]: {
-      enabled: dictationAvailable,
+      ...aiManifest.commands[PUSH_TO_TALK],
       run() {
         if (dictationAvailable()) void useDictation.getState().toggle();
       },

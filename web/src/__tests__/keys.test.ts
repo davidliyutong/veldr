@@ -8,7 +8,7 @@ import eventVectors from '../../../spec/vectors/keys/events.json';
 import sequenceVectors from '../../../spec/vectors/keys/sequences.json';
 import defaultVectors from '../../../spec/vectors/keys/defaults.json';
 import registry from '../../../spec/generated/registry.json';
-import { altOnly, gestureOf, KeyError, keyLabel, normalizeKeys, strokeOf } from '../keys';
+import { altOnly, gestureOf, KeyError, keyLabel, normalizeKeys, strokeOf } from '../commands/keys';
 import {
   bindingLabel,
   commandEnabled,
@@ -20,14 +20,14 @@ import {
   REPEATING_COMMANDS,
   withKey,
   type KeyContext,
-} from '../keymap';
-import { commands } from '../commands';
+} from '../commands/keymap';
+import { commands } from '../commands/commands';
 import { actions } from '../actions';
 import { registerFindTarget, resetFindTargets } from '../findTarget';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
-import type { Layout } from '../term/layout';
-import { keysOf, platform, resetRules, rulesFor, useKeys, type Binding, type Platform } from '../keybindings';
+import type { Layout } from '../workbench/layout';
+import { keysOf, platform, resetRules, rulesFor, useKeys, type Binding, type Platform } from '../commands/keybindings';
 import { conflictsOf } from '../components/KeyboardShortcuts';
 
 // The vectors of spec/vectors/keys; backend/kernel/config/keybindings runs parse.json

@@ -8,7 +8,7 @@
 import { useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { t } from '../i18n';
-import { hideKeyHints, HINTS_ATTR, installKeyHints, useKeyHints } from '../keyHints';
+import { hideKeyHints, HINTS_ATTR, installKeyHints, useKeyHints } from '../commands/keyHints';
 import { useOverlay } from '../ui/overlay';
 
 /** Follows the hints' keys on this window and draws them while they show. */

@@ -7,16 +7,16 @@ import { create as createStore } from 'zustand';
 import { actions, current } from '../../actions';
 import { originOf, whenLoaded } from '../../actions/context';
 import type { MenuEntry } from '../../contextMenu';
-import { canDownload, startDownload } from '../../download';
+import { canDownload, startDownload } from '../../transfers/download';
 import { t } from '../../i18n';
-import { isMac, keyLabel } from '../../keys';
+import { isMac, keyLabel } from '../../commands/keys';
 import { parentOf, relativePath } from '../../lib/paths';
 import { hasSqliteExtension } from '../../lib/sqliteSniff';
-import { showPanel } from '../../panelPanes';
+import { showPanel } from '../../workbench/panelPanes';
 import { unsavedPanes, withView } from '../../state/panes';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { copyWithFeedback } from '../../ui/toast';
 import {
   DatabasesService,

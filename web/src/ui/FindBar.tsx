@@ -25,7 +25,7 @@
 import { useEffect, useLayoutEffect, useRef, type ReactElement } from 'react';
 import { CaseSensitive, ChevronDown, ChevronRight, ChevronUp, Regex, Replace, ReplaceAll, WholeWord, X } from 'lucide-react';
 import { t } from '../i18n/kit';
-import { isMac, keyLabel } from '../keys';
+import { isMac, keyLabel } from '../commands/keys';
 import type { DisabledReason } from './disabled';
 import { IconButton, IconButtonSize } from './IconButton';
 import { Presence, type PresenceState } from './presence';

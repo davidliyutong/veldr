@@ -97,10 +97,10 @@ function loadResetters(): Promise<SingletonResetters> {
     import('../plugins/platform/host'),
     import('../plugins/registry'),
     import('../lib/mediaCache'),
-    import('../keptPanes'),
+    import('../workbench/keptPanes'),
     import('../findTarget'),
     import('../access'),
-    import('../dismissedAttention'),
+    import('../attention/dismissedAttention'),
   ]).then(([doc, host, reg, media, kept, find, access, dismissed]) => ({
     resetDocViewState: doc.resetDocViewState,
     resetPluginHost: host.resetPluginHost,

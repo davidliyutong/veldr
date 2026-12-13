@@ -3,10 +3,10 @@
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import { useSettings } from '../../settings';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { directoryOf, isLive, type TerminalRecord } from '../../term/protocol';
 import { agentOf, agentStatus, UNAMBIGUOUS_SESSION_SOURCES, type AgentStatus } from '../../lib/machine';
-import { rememberedSession } from '../../restore';
+import { rememberedSession } from '../../workbench/restore';
 import { AGENT_KINDS, chatAdapter, isSessionId, usageProvider } from '../../conversation/kinds';
 import { useUsage } from './state';
 import { targetKey } from './session';

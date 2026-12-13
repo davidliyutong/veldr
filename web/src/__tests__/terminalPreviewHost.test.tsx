@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // The terminal preview on a client other than the desktop app
-// (components/terminalPreview/host.ts): without the client's answers no
+// (terminalPreview/host.ts): without the client's answers no
 // curtain is drawn; with them, the curtain reads the client's records and
 // routes, starts in the client's default form among the forms it offers,
 // and a curtain that goes back folds only while its agent waits in the
@@ -10,9 +10,9 @@
 import { act, createElement, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { setTerminalPreviewHost } from '../components/terminalPreview/host';
-import { CurtainMode, previewKey, useTerminalPreviewState } from '../components/terminalPreview/state';
-import { TerminalPreviewCurtain } from '../components/terminalPreview/TerminalPreviewCurtain';
+import { setTerminalPreviewHost } from '../terminalPreview/host';
+import { CurtainMode, previewKey, useTerminalPreviewState } from '../terminalPreview/state';
+import { TerminalPreviewCurtain } from '../terminalPreview/TerminalPreviewCurtain';
 import { registerPane } from '../state/panes';
 import type { TerminalRecord } from '../term/protocol';
 

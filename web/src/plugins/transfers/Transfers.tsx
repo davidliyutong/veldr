@@ -25,7 +25,7 @@ import {
   restoreUploadHistory,
   resumeUpload,
   type Transfer,
-} from '../../transfers';
+} from '../../transfers/transfers';
 import { duration } from '../../ui/time';
 import { confirmCancel, hideTransfers, TransferRow, type TransferSection } from './rows';
 import { uploadTaskId } from './tasks';

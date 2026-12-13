@@ -14,7 +14,7 @@ import { sourceLabel } from './api';
 import { pinnedResult } from './pinned';
 import { RESULT_ICON, resultIconFor, resultTitle } from './resultView';
 
-function ResultPane({ m, view }: PaneViewProps) {
+export function ResultPane({ m, view }: PaneViewProps) {
   const pinned = useMemo(() => pinnedResult(m, view.id), [m, view.id]);
   const text = pinned?.result ?? '';
   usePaneHeader({

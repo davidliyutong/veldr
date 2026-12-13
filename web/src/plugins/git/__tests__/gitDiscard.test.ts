@@ -13,7 +13,7 @@ vi.mock('../../monaco', () => ({ createEditor: vi.fn(), createDiffEditor: vi.fn(
 import { useStore } from '../../../state/store';
 import { setUnsaved } from '../../../state/panes';
 import type { MachineState } from '../../../lib/machine';
-import * as L from '../../../term/layout';
+import * as L from '../../../workbench/layout';
 import { useDialog } from '../../../dialog';
 import { discard, panesOfFiles } from '../ops';
 import { useGit } from '../state';

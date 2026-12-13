@@ -25,7 +25,7 @@
 // the desktop UI's main.tsx); without it the wheel steps. On touch screens
 // nothing changes: a tap opens the options.
 import { useEffect, useRef } from 'react';
-import { STREAM_GAP_MS, SwipeSteps, type Step } from '../swipeSteps';
+import { STREAM_GAP_MS, SwipeSteps, type Step } from '../commands/swipeSteps';
 
 let enabled: () => boolean = () => true;
 

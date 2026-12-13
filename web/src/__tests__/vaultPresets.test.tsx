@@ -15,7 +15,7 @@ import { tooltipText } from './tooltipText';
 import { Dialogs } from '../components/Dialogs';
 import { Sidebar } from '../components/Sidebar';
 import { t } from '../i18n';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { TermConnection } from '../term/connection';
 import { inPanel } from './inPanel';
 import { withPlugins } from './fixtures';

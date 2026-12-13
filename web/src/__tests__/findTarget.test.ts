@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-import { commands } from '../commands';
+import { commands } from '../commands/commands';
 import {
   SETTINGS_FIND_KEY,
   activeFindTarget,
@@ -19,8 +19,8 @@ import {
 } from '../findTarget';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
-import * as L from '../term/layout';
-import type { Layout } from '../term/layout';
+import * as L from '../workbench/layout';
+import type { Layout } from '../workbench/layout';
 import { Navigator } from '../plugins/databases/Navigator';
 import { TaskManagerPanel } from '../plugins/monitor/TaskManagerPanel';
 

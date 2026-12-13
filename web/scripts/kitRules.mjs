@@ -9,13 +9,16 @@
 //    keys Ghostty encodes. Tests may import it.
 // 2. No native `title` attribute on a DOM element (an intrinsic, lowercase
 //    JSX element) in the .tsx files of web/src, mobile/src and cloud/web/src
-//    (the Cloud Portal draws with the kit too): a hint is the
-//    kit's Tooltip. A component's own `title` prop (an uppercase element)
-//    and an SVG's <title> element are not one. The files that had some when
-//    the rule came are listed with their count in
+//    (the Cloud Portal draws with the kit too), and no imperative DOM
+//    `.title = ...` / `.setAttribute('title', ...)` assignment in any .ts/.tsx
+//    source of those roots (`document.title` aside): a hint is the kit's
+//    Tooltip (web/src/ui/Tooltip.tsx). A component's own `title` prop (an
+//    uppercase element) and an SVG's <title> element are not one. The files
+//    that had JSX titles when the rule came are listed with their count in
 //    spec/allowlists/native-title.json as `<path>#<count>`: a file may not
 //    gain one, and an entry must be lowered (or removed) as its titles go,
-//    so the list only shrinks (`--shrink` lowers it).
+//    so the list only shrinks (`--shrink` lowers it). Imperative DOM title
+//    assignments are rejected unconditionally.
 // 3. No hand-written icon button in the same files: a <button> whose class
 //    list has the class `icon` (`"icon"`, `"icon sm"`, `"ghost sm icon"`, a
 //    template or a condition that yields it) is the kit's IconButton, which
@@ -233,6 +236,199 @@ export function nativeTitles(text, file) {
   return titlesIn(parse(text, file), lines(text));
 }
 
+const DOM_TYPE_RE = /^(?:Element|Node|HTMLElement|HTML[A-Z]\w*Element|SVGElement|SVG[A-Z]\w*Element|MathMLElement|EventTarget)$/;
+const DOM_MEMBER_PROPS = new Set([
+  'currentTarget',
+  'target',
+  'parentElement',
+  'firstElementChild',
+  'lastElementChild',
+  'nextElementSibling',
+  'previousElementSibling',
+  'activeElement',
+  'documentElement',
+  'body',
+]);
+const DOM_QUERY_METHODS = new Set(['querySelector', 'querySelectorAll', 'closest', 'getElementById', 'createElement', 'createElementNS']);
+const DOM_EVIDENCE_MEMBERS = new Set([
+  'removeAttribute',
+  'setAttribute',
+  'getAttribute',
+  'hasAttribute',
+  'classList',
+  'dataset',
+  'getBoundingClientRect',
+  'querySelector',
+  'querySelectorAll',
+  'closest',
+  'scrollIntoView',
+  'scrollWidth',
+  'clientWidth',
+  'scrollHeight',
+  'clientHeight',
+  'offsetWidth',
+  'offsetHeight',
+  'appendChild',
+  'insertBefore',
+  'innerHTML',
+  'outerHTML',
+  'textContent',
+  'style',
+  'addEventListener',
+  'removeEventListener',
+]);
+
+function unwrapExpr(node) {
+  let n = node;
+  while (
+    n &&
+    (n.type === 'ParenthesizedExpression' ||
+      n.type === 'TSAsExpression' ||
+      n.type === 'TSSatisfiesExpression' ||
+      n.type === 'TSNonNullExpression' ||
+      n.type === 'ChainExpression')
+  ) {
+    n = n.expression;
+  }
+  return n;
+}
+
+function propName(member) {
+  if (!member || member.type !== 'MemberExpression') return undefined;
+  if (!member.computed && member.property?.type === 'Identifier') return member.property.name;
+  if (member.computed) return literal(member.property);
+  return undefined;
+}
+
+function isDocumentExpr(node) {
+  const n = unwrapExpr(node);
+  if (!n) return false;
+  if (n.type === 'Identifier' && n.name === 'document') return true;
+  if (n.type === 'MemberExpression' && propName(n) === 'document') {
+    const obj = unwrapExpr(n.object);
+    return obj?.type === 'Identifier' && (obj.name === 'window' || obj.name === 'globalThis' || obj.name === 'self');
+  }
+  return false;
+}
+
+function typeContainsDom(typeNode) {
+  let found = false;
+  walk(typeNode, (n) => {
+    if (found) return;
+    if (n.type === 'TSTypeReference') {
+      const name = n.typeName?.type === 'Identifier' ? n.typeName.name : n.typeName?.right?.name;
+      if (name && DOM_TYPE_RE.test(name)) found = true;
+    }
+  });
+  return found;
+}
+
+function domTitlesIn(ast, line) {
+  // Track refs explicitly typed with a non-DOM type (`useRef<{ title: string }>`)
+  // so `.current.title = ...` on data refs is not flagged.
+  const nonDomRefs = new Set();
+  const domVars = new Set();
+
+  walk(ast, (n) => {
+    if (n.type === 'VariableDeclarator' && n.id?.type === 'Identifier') {
+      const name = n.id.name;
+      if (n.id.typeAnnotation && typeContainsDom(n.id.typeAnnotation)) domVars.add(name);
+      const init = unwrapExpr(n.init);
+      if (init?.type === 'CallExpression') {
+        const callee = unwrapExpr(init.callee);
+        const fn = callee?.type === 'Identifier' ? callee.name : propName(callee);
+        if (fn === 'useRef' || fn === 'createRef') {
+          const typeParams = init.typeArguments ?? init.typeParameters;
+          if (typeParams && !typeContainsDom(typeParams)) nonDomRefs.add(name);
+        }
+      }
+    }
+    if ((n.type === 'Identifier' || n.type === 'AssignmentPattern') && n.typeAnnotation && typeContainsDom(n.typeAnnotation)) {
+      const id = n.type === 'Identifier' ? n : n.left;
+      if (id?.type === 'Identifier') domVars.add(id.name);
+    }
+    // Any identifier accessed with DOM-element-only members/methods is a DOM element.
+    if (n.type === 'MemberExpression') {
+      const prop = propName(n);
+      const obj = unwrapExpr(n.object);
+      if (prop && DOM_EVIDENCE_MEMBERS.has(prop) && obj?.type === 'Identifier' && obj.name !== 'document' && obj.name !== 'window') {
+        domVars.add(obj.name);
+      }
+    }
+  });
+
+  const isDomExpr = (node) => {
+    const n = unwrapExpr(node);
+    if (!n || isDocumentExpr(n)) return false;
+    if (n.type === 'Identifier') return domVars.has(n.name);
+    if (n.type === 'TSAsExpression' && typeContainsDom(n.typeAnnotation)) return true;
+    if (n.type === 'MemberExpression') {
+      const prop = propName(n);
+      if (prop && DOM_MEMBER_PROPS.has(prop)) return true;
+      if (prop === 'current') {
+        const refObj = unwrapExpr(n.object);
+        return !(refObj?.type === 'Identifier' && nonDomRefs.has(refObj.name));
+      }
+      return false;
+    }
+    if (n.type === 'CallExpression') {
+      const callee = unwrapExpr(n.callee);
+      const method = callee?.type === 'MemberExpression' ? propName(callee) : undefined;
+      if (method && DOM_QUERY_METHODS.has(method)) return true;
+    }
+    if (n.type === 'LogicalExpression') return isDomExpr(n.left) || isDomExpr(n.right);
+    if (n.type === 'ConditionalExpression') return isDomExpr(n.consequent) || isDomExpr(n.alternate);
+    return false;
+  };
+
+  // Propagate DOM variable initializers/assignments to a fixed point.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    walk(ast, (n) => {
+      if (n.type === 'VariableDeclarator' && n.id?.type === 'Identifier' && !domVars.has(n.id.name)) {
+        const init = n.init;
+        if ((init?.type === 'TSAsExpression' && typeContainsDom(init.typeAnnotation)) || isDomExpr(init)) {
+          domVars.add(n.id.name);
+          changed = true;
+        }
+      } else if (n.type === 'AssignmentExpression' && n.left?.type === 'Identifier' && !domVars.has(n.left.name)) {
+        if (isDomExpr(n.right)) {
+          domVars.add(n.left.name);
+          changed = true;
+        }
+      }
+    });
+  }
+
+  const out = [];
+  walk(ast, (n) => {
+    if (n.type === 'AssignmentExpression') {
+      const left = unwrapExpr(n.left);
+      if (left?.type === 'MemberExpression' && propName(left) === 'title') {
+        if (!isDocumentExpr(left.object) && isDomExpr(left.object)) {
+          out.push({ line: line(n.start), kind: 'property' });
+        }
+      }
+    } else if (n.type === 'CallExpression') {
+      const callee = unwrapExpr(n.callee);
+      if (callee?.type === 'MemberExpression' && propName(callee) === 'setAttribute') {
+        const attr = literal(n.arguments?.[0]);
+        if (typeof attr === 'string' && attr.toLowerCase() === 'title') {
+          out.push({ line: line(n.start), kind: 'setAttribute' });
+        }
+      }
+    }
+  });
+  return out;
+}
+
+/** Imperative DOM `.title = ...` and `.setAttribute('title', ...)` assignments
+ * in a module (excluding `document.title` and plain data objects). */
+export function domTitleAssignments(text, file) {
+  return domTitlesIn(parse(text, file), lines(text));
+}
+
 /** The class lists a className's value may yield, as runs of static text:
  * each with whether an interpolation touches its start or its end (a word
  * there is only part of a class). A condition's, a fallback's and a
@@ -385,6 +581,7 @@ export function flexWraps(text, file) {
  * rows of each file that has some. */
 export function scan(root = ROOT) {
   const aria = [];
+  const domTitles = [];
   const titles = new Map();
   const buttons = new Map();
   const menus = new Map();
@@ -392,12 +589,16 @@ export function scan(root = ROOT) {
   for (const file of [...files].sort()) {
     if (isTest(file)) continue;
     const inAria = ARIA_ROOTS.some((d) => file.startsWith(`${d}/`)) && !file.startsWith(KIT);
-    const inCounted = file.endsWith('.tsx') && TITLE_ROOTS.some((d) => file.startsWith(`${d}/`));
-    if (!inAria && !inCounted) continue;
+    const inTitleRoot = TITLE_ROOTS.some((d) => file.startsWith(`${d}/`));
+    const inCounted = file.endsWith('.tsx') && inTitleRoot;
+    if (!inAria && !inTitleRoot) continue;
     const text = readFileSync(join(root, file), 'utf8');
     const ast = parse(text, file);
     const line = lines(text);
     if (inAria) for (const s of specifiers(ast)) if (ARIA.test(s.spec)) aria.push({ file, line: line(s.start), spec: s.spec });
+    if (inTitleRoot) {
+      for (const hit of domTitlesIn(ast, line)) domTitles.push({ file, line: hit.line, kind: hit.kind });
+    }
     if (inCounted) {
       const n = titlesIn(ast, line).length;
       if (n) titles.set(file, n);
@@ -414,7 +615,7 @@ export function scan(root = ROOT) {
       if (n) wraps.set(file, n);
     }
   }
-  return { aria, titles, iconButtons: buttons, wraps, menus };
+  return { aria, domTitles, titles, iconButtons: buttons, wraps, menus };
 }
 
 /** An allowlist's counts by file, from its `<path>#<count>` keys. */
@@ -481,9 +682,15 @@ export function readAllowlist(root = ROOT, name = TITLE_ALLOWLIST) {
 
 /** Every problem of the repository under the five rules. */
 export function check(root = ROOT) {
-  const { aria, titles, iconButtons: buttons, wraps, menus } = scan(root);
+  const { aria, domTitles, titles, iconButtons: buttons, wraps, menus } = scan(root);
   const problems = aria.map(
     (a) => `${a.file}:${a.line}: imports '${a.spec}': React Aria is the kit's alone (web/src/ui); draw with its components`,
+  );
+  problems.push(
+    ...domTitles.map(
+      (d) =>
+        `${d.file}:${d.line}: imperative DOM ${d.kind === 'setAttribute' ? "setAttribute('title', ...)" : '.title = ...'}: use the kit Tooltip (web/src/ui/Tooltip.tsx)`,
+    ),
   );
   problems.push(...reconcileTitles(titles, readAllowlist(root, TITLE_ALLOWLIST).entries));
   problems.push(...reconcileIconButtons(buttons, readAllowlist(root, ICON_BUTTON_ALLOWLIST).entries));

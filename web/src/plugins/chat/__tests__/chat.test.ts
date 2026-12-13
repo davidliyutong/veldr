@@ -19,7 +19,7 @@ import * as P from '../protocol';
 import { chatRef } from '../view';
 import { enableSetting, newTabGroups, pluginOn } from '../../registry';
 import { useSettings } from '../../../settings';
-import type { PluginView } from '../../../term/layout';
+import type { PluginView } from '../../../workbench/layout';
 import { withPlugins } from '../../../__tests__/fixtures';
 
 withPlugins([chatPlugin]);

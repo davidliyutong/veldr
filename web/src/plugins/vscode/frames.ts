@@ -7,7 +7,7 @@
 // bridge window matching works across isolated renderer processes.
 
 import { create } from 'zustand';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { terms } from '../../state/terms';
 import { withView } from '../../state/panes';
 import { host } from '../../host';

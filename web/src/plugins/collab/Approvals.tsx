@@ -10,7 +10,7 @@ import { AgentIcon } from '../../components/AgentIcon';
 import { hasMessage, t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { IconButton, RequestCard, RequestStack, Truncate, undoToast, type RequestTone } from '../../ui';
 import {
   answerApproval,

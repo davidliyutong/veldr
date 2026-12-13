@@ -315,4 +315,9 @@ export const en = {
   'settings.usage.kimiRefresh': 'Renew Kimi Code’s sign-in',
   'settings.usage.kimiRefresh.desc':
     'Kimi Code’s sign-in lasts about 15 minutes and Kimi Code renews it only while it runs. When it has ended, renew it on that machine as Kimi Code does, under Kimi Code’s lock, writing the new tokens back to its credential file. Off: Kimi Code’s numbers come only from machines where it ran lately.',
+  'usage.ai.panelTitle': 'AI Assistant (last 30 days)',
+  'usage.ai.openSettings': 'AI Assistant Settings',
+  'usage.ai.requests': 'Requests',
+  'usage.ai.tokens': 'Tokens',
+  'usage.ai.cost': 'Est. API Cost',
 } as const;

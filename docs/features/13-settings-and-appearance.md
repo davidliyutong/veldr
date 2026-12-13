@@ -60,7 +60,7 @@ Several windows and clients show a hub's machines: the desktop app's windows, it
 - `make tokens` regenerates `spec/generated/registry.json` and the tables of [reference](../reference.md#settings); `make check` fails when they are stale.
 - Every setting names its half, a UI setting has the app's scope, and the backend never reads a UI setting (`define.ts`; `backend/scripts/ownership.ts`, run by `make check`).
 - The hub refuses a growing setting drawn as segments when it reads the definitions, and `backend/hosts/bun/registry.test.ts` names the settings that must grow.
-- The hub (`backend/kernel/config/keybindings/keys.ts`) and the web UI (`web/src/keys.ts`) parse keys alike, tested with `spec/vectors/keys`; no binding may take a key that types text, and no platform's defaults conflict.
+- The hub (`backend/kernel/config/keybindings/keys.ts`) and the web UI (`web/src/commands/keys.ts`) parse keys alike, tested with `spec/vectors/keys`; no binding may take a key that types text, and no platform's defaults conflict.
 
 ## Security
 

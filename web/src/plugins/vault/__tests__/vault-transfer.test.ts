@@ -422,7 +422,7 @@ describe('vault files and choices', () => {
   });
 
   it("ends the vault's settings page with Import and Export, which a locked vault takes too", async () => {
-    expect(vaultPlugin.settings).toEqual({ section: 'vault', extra: VaultSettingsExtra });
+    expect(vaultPlugin.settings).toMatchObject({ section: 'vault', extra: VaultSettingsExtra });
     vaultStatus = { mode: 'passphrase', locked: true };
     await act(async () =>
       root.render(createElement('div', null, createElement(VaultSettingsExtra, { viewOnly: false }), createElement(VaultDialogs))),

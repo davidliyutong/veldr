@@ -17,9 +17,9 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 import { KeyboardShortcuts } from '../components/KeyboardShortcuts';
 import { useMenu, type MenuItem } from '../contextMenu';
 import { t } from '../i18n';
-import { useKeys } from '../keybindings';
-import { bindingLabel, commandLabel } from '../keymap';
-import { GESTURE_HOLD_MS, keyLabel } from '../keys';
+import { useKeys } from '../commands/keybindings';
+import { bindingLabel, commandLabel } from '../commands/keymap';
+import { GESTURE_HOLD_MS, keyLabel } from '../commands/keys';
 import { installPushToTalk } from '../plugins/ai/pushToTalk';
 import { hoverText } from './hoverText';
 

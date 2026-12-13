@@ -18,10 +18,10 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn(), stop
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import { FakeHub, settle } from './fakeTerms';
-import { commandItem, commandsFor } from '../commandItem';
-import { commandDisabledReason, commandEnabled, runCommand, takesTargets, commandDef } from '../keymap';
-import { commands } from '../commands';
-import { useKeys } from '../keybindings';
+import { commandItem, commandsFor } from '../commands/commandItem';
+import { commandDisabledReason, commandEnabled, runCommand, takesTargets, commandDef } from '../commands/keymap';
+import { commands } from '../commands/commands';
+import { useKeys } from '../commands/keybindings';
 import { openMenu, useMenu, type MenuItem } from '../contextMenu';
 import { ContextMenu } from '../ui/Menu';
 import { definePlugins, pluginMenuEntries } from '../plugins/registry';

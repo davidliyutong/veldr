@@ -74,14 +74,14 @@ import {
 import { hasMessage, locale, t, type MessageKey } from '../../i18n';
 import { choiceDialog, confirmDialog } from '../../dialog';
 import { openMenu, openMenuAt, type MenuEntry, type MenuItem } from '../../contextMenu';
-import { commandItem, commandsFor } from '../../commandItem';
+import { commandItem, commandsFor } from '../../commands/commandItem';
 import { useCanAdmin } from '../../access';
 import { actions, workspaceTitle } from '../../actions';
 import type { ObjectRef } from '../../objects';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import type { MachineState } from '../../lib/machine';
-import type { Layout } from '../../term/layout';
+import type { Layout } from '../../workbench/layout';
 import { AgentIcon } from '../../components/AgentIcon';
 import { agentKind } from '../../conversation/kinds';
 import { useFollowFile } from '../../components/PluginPane';
@@ -2159,8 +2159,8 @@ function FolderActions({ node, path, viewOnly }: { node: string; path: string; v
     openerSvc?.loadRevealable(node);
   }, [openerSvc, node]);
   const reachable = machine?.kind !== 'local' || admin;
-  const system = t(machine?.info?.os === 'darwin' ? 'files.revealInFinder' : 'files.revealInFileManager');
-  const inApp = t('files.revealInExplorer');
+  const system = t(machine?.info?.os === 'darwin' ? 'collab.revealInFinder' : 'collab.revealInFileManager');
+  const inApp = t('collab.revealInExplorer');
   return (
     <span className="collab-folder-actions">
       {revealable && reachable && !viewOnly && openerSvc && (

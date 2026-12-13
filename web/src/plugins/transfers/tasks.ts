@@ -7,8 +7,8 @@
 // them up and its popover draws each with TaskProgress (Status.tsx). They
 // have no Move to Background: the status bar is where they are shown.
 import { t } from '../../i18n';
-import { cancelUpload, cancellable, useTransfers, type Transfer } from '../../transfers';
-import { cancelDownload, useDownloads, type Download } from '../../download';
+import { cancelUpload, cancellable, useTransfers, type Transfer } from '../../transfers/transfers';
+import { cancelDownload, useDownloads, type Download } from '../../transfers/download';
 import { registerTask, type Task, type TaskHandle, type TaskInit } from '../../ui';
 
 export const uploadTaskId = (id: string) => `upload:${id}`;

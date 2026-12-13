@@ -45,8 +45,8 @@ vi.mock('../host/desktop/bridge', () => ({
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let store: typeof import('../state/store');
-let menus: typeof import('../menus');
-let download: typeof import('../download');
+let menus: typeof import('../commands/menus');
+let download: typeof import('../transfers/download');
 let dialog: typeof import('../dialog');
 let Dialogs: typeof import('../components/Dialogs').Dialogs;
 
@@ -82,8 +82,8 @@ beforeAll(async () => {
     return Promise.resolve(new Response(null, missing ? { status: 404, headers: { 'X-Error-Code': 'not_found' } } : { status: 200 }));
   });
   store = await import('../state/store');
-  menus = await import('../menus');
-  download = await import('../download');
+  menus = await import('../commands/menus');
+  download = await import('../transfers/download');
   dialog = await import('../dialog');
   Dialogs = (await import('../components/Dialogs')).Dialogs;
 });

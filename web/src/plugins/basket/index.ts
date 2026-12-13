@@ -10,7 +10,7 @@
 // (PluginDef.agentTargets, agentContext).
 import { ShoppingBasket } from 'lucide-react';
 import type { MenuContext, PluginDef } from '../api';
-import { commandItem } from '../../commandItem';
+import { commandItem } from '../../commands/commandItem';
 import type { MenuEntry } from '../../contextMenu';
 import { t } from '../../i18n';
 import type { ObjectRef } from '../../objects';

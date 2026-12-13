@@ -13,8 +13,8 @@
 import { useEffect, useReducer, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { t } from '../i18n';
-import { keyLabel } from '../keys';
-import { cancelChord, chordNext, commandEnabled, commandLabel, onChordChange, pendingChord, waitForChord } from '../keymap';
+import { keyLabel } from '../commands/keys';
+import { cancelChord, chordNext, commandEnabled, commandLabel, onChordChange, pendingChord, waitForChord } from '../commands/keymap';
 import { useOverlay } from '../ui/overlay';
 
 /** How long a chord's first strokes wait before the strip shows. */

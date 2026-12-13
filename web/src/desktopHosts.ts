@@ -1,7 +1,7 @@
 // The desktop app's answers to what the conversation view, rendered
 // Markdown, terminals and the terminal preview ask of the client they run in
 // (conversation/host.ts, markdown/host.ts, vt/host.ts,
-// components/terminalPreview/host.ts): the transcript's menu, Cmd+F, a file
+// terminalPreview/host.ts): the transcript's menu, Cmd+F, a file
 // link's Open in VS Code, web links through the browser plugin, machines'
 // images through the media cache, a terminal's context menu and links,
 // programs' clipboard writes by the setting, told in toasts, and the
@@ -12,16 +12,16 @@
 import { actions } from './actions';
 import { PaneFindBar } from './components/FindBar';
 import { MachineImage } from './components/MachineImage';
-import { PREVIEW_CYCLE_COMMAND } from './components/terminalPreview/cycle';
-import { setTerminalPreviewHost } from './components/terminalPreview/host';
+import { PREVIEW_CYCLE_COMMAND } from './terminalPreview/cycle';
+import { setTerminalPreviewHost } from './terminalPreview/host';
 import { openMenu } from './contextMenu';
 import { setConversationHost } from './conversation/host';
 import { minimapEnabled } from './conversation/settings';
 import { transcriptContextMenu } from './conversation/transcriptMenu';
 import { useFindTarget } from './findTarget';
-import { isCommandKey } from './keymap';
+import { isCommandKey } from './commands/keymap';
 import { setMarkdownHost } from './markdown/host';
-import { surfaceMenu } from './menus';
+import { surfaceMenu } from './commands/menus';
 import { pluginMenuEntries, usePluginOn } from './plugins/registry';
 import { getPrefs } from './prefs';
 import { pointAnchor } from './selectionActions';
@@ -30,7 +30,7 @@ import { useStore } from './state/store';
 import { terms, useTerms } from './state/terms';
 import { openLink, openWebLink } from './terminal/openLink';
 import { setVtHost } from './vt/host';
-import { modifierUsed } from './keyHints';
+import { modifierUsed } from './commands/keyHints';
 
 setConversationHost({
   transcriptMenu: transcriptContextMenu,

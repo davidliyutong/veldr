@@ -15,7 +15,7 @@ import { chatAdapter } from '../../conversation/kinds';
 import { t, type MessageKey } from '../../i18n';
 import { shortPath, type AgentStatus } from '../../lib/machine';
 import { useStore } from '../../state/store';
-import type { PluginView } from '../../term/layout';
+import type { PluginView } from '../../workbench/layout';
 import type { PaneHeaderViewProps } from '../api';
 import { CollabLinkService, useService } from '../platform';
 import { pathMenu } from '../../pathMenu';

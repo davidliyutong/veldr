@@ -19,7 +19,7 @@ import { isItem, useMenu } from '../contextMenu';
 import { activeFindTarget, panelFindKey, resetFindTargets } from '../findTarget';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { FakeHub, settle } from './fakeTerms';
 import { withPlugins } from './fixtures';
 import { FileExplorerService, serviceRegistry } from '../plugins/platform';

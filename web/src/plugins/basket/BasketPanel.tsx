@@ -11,7 +11,7 @@
 // drop target).
 import { useState } from 'react';
 import { MessageSquareShare, ShoppingBasket, Trash2, X } from 'lucide-react';
-import { commandItem, commandsFor } from '../../commandItem';
+import { commandItem, commandsFor } from '../../commands/commandItem';
 import { openMenuAt, type MenuEntry } from '../../contextMenu';
 import { actions } from '../../actions';
 import { t } from '../../i18n';

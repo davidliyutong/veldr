@@ -15,7 +15,7 @@
 import { useMemo, useState } from 'react';
 import { Download } from 'lucide-react';
 import type { MenuEntry } from '../../contextMenu';
-import { canDownload, startDownload } from '../../download';
+import { canDownload, startDownload } from '../../transfers/download';
 import { t } from '../../i18n';
 import { formatSize } from '../../lib/files';
 import { mediaLimits, mediaType } from '../../lib/mediaCache';

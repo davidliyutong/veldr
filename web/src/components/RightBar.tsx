@@ -20,15 +20,15 @@ import { memo, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardE
 import { ArrowDown, ArrowUp, Check, PanelBottom, PanelRight } from 'lucide-react';
 import { moveRailId, orderRailItems, PANEL_WIDTH, panelPlace, useStore, type PanelPlace, type UIState } from '../state/store';
 import { panelPlugin, usePanels } from '../plugins/registry';
-import { keyContext } from '../keymap';
+import { keyContext } from '../commands/keymap';
 import { t } from '../i18n';
 import type { PanelDef } from '../plugins/api';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { PluginBoundary } from './PluginBoundary';
-import { openPanelInPane, startPanelDrag } from '../panelPanes';
+import { openPanelInPane, startPanelDrag } from '../workbench/panelPanes';
 import { panelActionItems } from '../plugins/panelHeader';
-import { useSwipe } from '../swipe';
-import { DragClass } from '../drag';
+import { useSwipe } from '../commands/swipe';
+import { DragClass } from '../workbench/drag';
 import { PanelActionsSlot } from '../ui/PanelActions';
 import {
   createPanelHeaderStore,

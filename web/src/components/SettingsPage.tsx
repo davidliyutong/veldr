@@ -24,7 +24,7 @@ import type { MenuEntry } from '../contextMenu';
 import { confirmDialog } from '../dialog';
 import { SETTINGS_FIND_KEY, useFindTarget } from '../findTarget';
 import { t } from '../i18n';
-import { useKeys } from '../keybindings';
+import { useKeys } from '../commands/keybindings';
 import { FileOpenerService, serviceRegistry } from '../plugins/platform';
 import { enableSetting, ensurePluginLoaded, pluginOn, PluginSettingsBoundary, usePluginList } from '../plugins/registry';
 import { removeUnknownSettings, useSettings } from '../settings';

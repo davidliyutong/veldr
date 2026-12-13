@@ -23,7 +23,7 @@ import {
   type RowText,
 } from '../terminal/links';
 import { openLink } from '../terminal/openLink';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import { useSettings } from '../settings';
@@ -31,7 +31,7 @@ import { definePlugins } from '../plugins/registry';
 import { filesPlugin } from '../plugins/files';
 import { useTree } from '../plugins/files/tree';
 import { vscodePlugin } from '../plugins/vscode';
-import { surfaceMenu } from '../menus';
+import { surfaceMenu } from '../commands/menus';
 import { isItem } from '../contextMenu';
 import { FakeHub, settle } from './fakeTerms';
 import { vscodeOn } from './fakeSettings';

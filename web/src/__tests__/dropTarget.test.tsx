@@ -14,7 +14,7 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import '../i18n';
 import { t } from '../i18n';
-import { isMac } from '../keys';
+import { isMac } from '../commands/keys';
 import { OBJECTS_MIME, pathRef, type ObjectRef } from '../objects';
 import { List, RowContent, setToastSink } from '../ui';
 import { hideDropHint, pastedObjects, useDropTarget, type DropTargetOptions, type ObjectDrop } from '../ui/DropTarget';

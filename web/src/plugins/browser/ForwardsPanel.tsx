@@ -38,12 +38,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { Check, ExternalLink, Globe, Lock, Network, Pencil, Play, Plus, RefreshCw, Square, X } from 'lucide-react';
 import type { MenuEntry } from '../../contextMenu';
-import { commandItem, commandsFor } from '../../commandItem';
+import { commandItem, commandsFor } from '../../commands/commandItem';
 import { MachineScope } from '../../components/MachineScope';
 import { confirmDialog } from '../../dialog';
 import { host, hostCaps } from '../../host';
 import { hasMessage, t, type MessageKey } from '../../i18n';
-import { isMac } from '../../keys';
+import { isMac } from '../../commands/keys';
 import { apiErrorText } from '../../lib/api';
 import type { MachineState } from '../../lib/machine';
 import { isPageVisible, onVisibilityChange, startVisiblePolling, useMinuteClock } from '../../lib/scheduler';

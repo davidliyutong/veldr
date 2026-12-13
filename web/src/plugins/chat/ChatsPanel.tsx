@@ -39,7 +39,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { openMenu, openMenuAt, type MenuEntry } from '../../contextMenu';
-import { commandItem, commandsFor } from '../../commandItem';
+import { commandItem, commandsFor } from '../../commands/commandItem';
 import { confirmDialog } from '../../dialog';
 import { relativeTime } from '../../conversation/format';
 import { locale, t } from '../../i18n';

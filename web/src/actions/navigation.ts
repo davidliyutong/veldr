@@ -1,10 +1,10 @@
 // Navigation, focus, workspace/tab switching, history traversal, and window chrome actions.
 
-import * as L from '../term/layout';
-import { detachedRecordForPane, focusDetachedRecord, isDetachedWindow, shownTabs } from '../detachedWindow';
+import * as L from '../workbench/layout';
+import { detachedRecordForPane, focusDetachedRecord, isDetachedWindow, shownTabs } from '../workbench/detachedWindow';
 import { terms } from '../state/terms';
 import { useStore } from '../state/store';
-import { go, isSettingsSpot, isWorkspaceSpot } from '../paneHistory';
+import { go, isSettingsSpot, isWorkspaceSpot } from '../workbench/paneHistory';
 import { current, focusDom, focusPaneInLayout, moveTo, paneDirectory, placeOpen, showLayoutTab, tabName, whenLoaded } from './context';
 
 export interface NavigationActionDeps {

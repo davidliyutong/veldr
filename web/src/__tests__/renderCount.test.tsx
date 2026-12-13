@@ -64,7 +64,7 @@ import { useStore } from '../state/store';
 import { useSettings } from '../settings';
 import { definePlugins } from '../plugins/registry';
 import type { MachineState } from '../lib/machine';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import * as actionsMod from '../actions';
 import { FakeHub, settle } from './fakeTerms';
 

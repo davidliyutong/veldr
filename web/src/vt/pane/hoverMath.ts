@@ -115,7 +115,7 @@ export class PaneHoverMathController {
     if (next) vtHost.linkShown?.();
     this.hover = next;
     this.h.host.style.cursor = next ? 'pointer' : '';
-    this.h.o.setTitle(next ? linkTitle(next.link) : '');
+    this.h.o.setTitle(next ? linkTitle(next.link) : '', next?.cells);
     this.h.setHoverOverlay(next?.cells);
   }
 

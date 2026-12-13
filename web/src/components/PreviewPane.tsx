@@ -8,15 +8,15 @@ import { ArrowLeft, ArrowRight, Code as CodeIcon, Copy, Download, Eye, FileQuest
 import { useStore } from '../state/store';
 import { terms } from '../state/terms';
 import { registerPane } from '../state/panes';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { errorText, plainFailure, request } from '../lib/api';
 import { FileCode, fileUrl, formatSize, listDir, type RemoteStat } from '../lib/files';
 import { mediaExt } from '../terminal/links';
 import { openMenu, type MenuEntry } from '../contextMenu';
-import { canDownload, startDownload } from '../download';
+import { canDownload, startDownload } from '../transfers/download';
 import { paneFindKey, useFindTarget } from '../findTarget';
 import { t } from '../i18n';
-import { keyHint } from '../keymap';
+import { keyHint } from '../commands/keymap';
 import { selectionWithin, singleLineSeedWithin } from '../selectionActions';
 import { selectScope } from '../selectionScope';
 import { CodeEditorService, useService } from '../plugins/platform';

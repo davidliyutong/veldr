@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mutedAgents, soundFor, type SoundContext } from '../sound';
+import { mutedAgents, soundFor, type SoundContext } from '../attention/sound';
 import { builtinDefaults } from '../settings';
 import type { AgentStatusEvent } from '../lib/machine';
 

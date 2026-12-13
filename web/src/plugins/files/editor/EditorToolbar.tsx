@@ -10,13 +10,13 @@
 import { useEffect } from 'react';
 import { Download, FileDiff, FolderTree, Pin, RotateCcw, Save, WrapText } from 'lucide-react';
 import { MediaView } from '../../../components/MediaView';
-import { canDownload, startDownload } from '../../../download';
+import { canDownload, startDownload } from '../../../transfers/download';
 import type { MixedLineEndings } from '../../../eol';
 import { t } from '../../../i18n';
-import { isMac, keyLabel } from '../../../keys';
+import { isMac, keyLabel } from '../../../commands/keys';
 import { useStore } from '../../../state/store';
 import { terms } from '../../../state/terms';
-import * as L from '../../../term/layout';
+import * as L from '../../../workbench/layout';
 import type { PaneViewProps } from '../../api';
 import { keepEditor, loadRevealable, openFileMenu, reveal } from '../ops';
 import { quickDiff } from '../quickDiff';

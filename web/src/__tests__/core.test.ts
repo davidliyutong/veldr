@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { findLinks, linksAround, mediaExt, resolvePath, selectedLink, type RowText } from '../terminal/links';
 import { paneRects } from '../actions';
-import type { Node } from '../term/layout';
+import type { Node } from '../workbench/layout';
 
 describe('resolvePath', () => {
   const ctx = { m: 'x', cwd: '/home/u/proj', home: '/home/u' };

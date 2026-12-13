@@ -2,7 +2,7 @@
 // that ended with the core are started again in their place, and a
 // terminal that lost its agent asks for it back, once.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import {
   AGENT_FORGET_MS,
   endedWithCore,
@@ -11,7 +11,7 @@ import {
   rememberAgents,
   replaceTerminal,
   takeResume,
-} from '../restore';
+} from '../workbench/restore';
 import { FakeHub, settle } from './fakeTerms';
 import { useStore } from '../state/store';
 

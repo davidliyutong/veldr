@@ -12,8 +12,9 @@
 // its forms (components/terminalPreview/cycle.ts).
 import { Bot } from 'lucide-react';
 import { actions } from '../../actions';
-import { cyclePreview, hasCurtain, PREVIEW_CYCLE_COMMAND } from '../../components/terminalPreview/cycle';
-import { setTerminalPreviewHost } from '../../components/terminalPreview/host';
+import { cyclePreview, hasCurtain, PREVIEW_CYCLE_COMMAND } from '../../terminalPreview/cycle';
+import { setTerminalPreviewHost } from '../../terminalPreview/host';
+import { TerminalPreviewCurtain } from '../../terminalPreview/TerminalPreviewCurtain';
 import { t } from '../../i18n';
 import { terms } from '../../state/terms';
 import type { PluginDef } from '../api';
@@ -42,6 +43,7 @@ export const agentsPlugin: PluginDef = {
     { id: 'agents.preview', component: PreviewToggle, priority: 45 },
     { id: 'agents.continue', component: ContinueInChat, priority: 25 },
   ],
+  terminalOverlays: [{ id: 'agents.preview', component: TerminalPreviewCurtain }],
   // The preview curtain's Switch to Chat, with the chat plugin on.
   activate(ctx) {
     setTerminalPreviewHost({
@@ -57,6 +59,7 @@ export const agentsPlugin: PluginDef = {
   },
   commands: {
     [PREVIEW_CYCLE_COMMAND]: {
+      detached: true,
       enabled: () => !!previewTarget(),
       run() {
         const p = previewTarget();

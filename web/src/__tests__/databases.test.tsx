@@ -11,7 +11,7 @@ import { t } from '../i18n';
 import { builtinDefaults, useSettings } from '../settings';
 import { useStore } from '../state/store';
 import { terms } from '../state/terms';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { fileMenuEntries } from '../plugins/files/ops';
 import { useMenu, isItem } from '../contextMenu';
 import {
@@ -22,7 +22,7 @@ import {
   formatRowsJson,
   formatRowsTsv,
 } from '../plugins/databases/RowsGrid';
-import { isMac } from '../keys';
+import { isMac } from '../commands/keys';
 import { DatabasePane } from '../plugins/databases/DatabasePane';
 import { chipsShown, FilterBar } from '../plugins/databases/FilterBar';
 import { TOOLTIP_TIMING } from '../ui';

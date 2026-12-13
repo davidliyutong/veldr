@@ -10,13 +10,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 const played = vi.fn();
-vi.mock('../sound', async (orig) => ({ ...(await orig<typeof import('../sound')>()), playSound: (k: string) => played(k) }));
+vi.mock('../attention/sound', async (orig) => ({
+  ...(await orig<typeof import('../attention/sound')>()),
+  playSound: (k: string) => played(k),
+}));
 
-import { notifiedPane, notifyAgent, resetNotifyForTests, updateBadge } from '../notify';
+import { notifiedPane, notifyAgent, resetNotifyForTests, updateBadge } from '../attention/notify';
 import { useSettings } from '../settings';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { FakeHub, settle } from './fakeTerms';
 import { withPlugins } from './fixtures';
 import { dummyPlugin, resetViewStatuses, setViewStatus, thing } from './viewStatusPlugin';

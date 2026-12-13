@@ -26,7 +26,7 @@
 import type { MenuItemConstructorOptions } from 'electron';
 import { decodeEndpointParams } from '../../web/src/host/contract';
 import type { ShellKey } from '../../web/src/i18n/shell';
-import { acceleratorKey, gestureOf, parseKeys, shiftedChar, type Stroke } from '../../web/src/keys';
+import { acceleratorKey, gestureOf, parseKeys, shiftedChar, type Stroke } from '../../web/src/commands/keys';
 import type { Platform } from './platform';
 
 export interface Binding {

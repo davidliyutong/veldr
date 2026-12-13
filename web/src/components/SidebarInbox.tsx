@@ -8,7 +8,7 @@ import { memo, useMemo, useState, type ReactNode } from 'react';
 import { BellOff, Check, CheckCheck, Ellipsis, ExternalLink, X } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import {
   actions,
   attentionList,
@@ -21,12 +21,12 @@ import {
   terminalPlace,
   type AttentionItem,
 } from '../actions';
-import { useDismissedVersion } from '../dismissedAttention';
+import { useDismissedVersion } from '../attention/dismissedAttention';
 import { shortPath } from '../lib/machine';
 import { useViewsOf, useViewStatusOf } from '../plugins/registry';
 import type { MenuEntry } from '../contextMenu';
 import { t } from '../i18n';
-import { agentKey, useSwipe } from '../swipe';
+import { agentKey, useSwipe } from '../commands/swipe';
 import { usePersistentState } from '../lib/persistentState';
 import { clickSelection, targetsOf, type Selection } from '../ui/selection';
 import { EmptyState, IconButton, List, openMenu, openMenuAt, SelectToggle, Tooltip, useContextMenuTrigger, useSelectionMode } from '../ui';

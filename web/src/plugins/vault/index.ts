@@ -3,35 +3,30 @@
 // machines read through an MCP server. Its panel in the right sidebar, and
 // the approval prompts and the file dialogs (export, import) on every page:
 // openVaultExport() and openVaultImport() open them from anywhere.
-import { KeyRound } from 'lucide-react';
 import type { PluginDef } from '../api';
+import { manifestBase, manifestSettings } from '../lazy';
 import { WorkspaceEnvService } from '../platform';
-import { VaultPanel } from './VaultPanel';
 import { VaultApprovals } from './Approvals';
-import { VaultDialogs } from './Transfer';
+import { vaultManifest } from './manifest';
 import { VaultSettingsExtra } from './SettingsExtra';
-import { VaultWorkspaceSection } from './WorkspaceSection';
+import { VaultDialogs } from './Transfer';
+import { VaultPanel } from './VaultPanel';
 import { vaultWorkspaceIndicator, workspaceEnvApi } from './workspaceEnv';
-import { vaultMessage } from './api';
+import { VaultWorkspaceSection } from './WorkspaceSection';
 
 export { openVaultExport, openVaultImport } from './dialogs';
 
 export const vaultPlugin: PluginDef = {
-  id: 'vault',
-  title: 'plugins.vault.title',
-  description: 'plugins.vault.description',
-  icon: KeyRound,
-  activationEvents: ['onStartupFinished', 'onService:vault.workspaceEnv'],
+  ...manifestBase(vaultManifest),
   activate(ctx) {
     ctx.services.provide(WorkspaceEnvService, workspaceEnvApi);
   },
-  panels: [{ id: 'vault', title: 'plugins.vault.title', icon: KeyRound, component: VaultPanel, command: 'view.panel.vault' }],
+  panels: [{ ...vaultManifest.panels[0], component: VaultPanel }],
   overlays: [
-    { id: 'vault.approvals', component: VaultApprovals },
-    { id: 'vault.dialogs', component: VaultDialogs },
+    { ...vaultManifest.overlays[0], component: VaultApprovals },
+    { ...vaultManifest.overlays[1], component: VaultDialogs },
   ],
-  workspaceDialogSections: [{ id: 'vault.presets', component: VaultWorkspaceSection }],
+  workspaceDialogSections: [{ ...vaultManifest.workspaceDialogSections[0], component: VaultWorkspaceSection }],
   workspaceIndicator: vaultWorkspaceIndicator,
-  settings: { section: 'vault', extra: VaultSettingsExtra },
-  onMessage: vaultMessage,
+  settings: manifestSettings(vaultManifest.settings, { extra: VaultSettingsExtra }),
 };

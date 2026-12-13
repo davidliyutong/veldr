@@ -6,8 +6,8 @@
 // when it is a kind the chat host runs, the title as text.
 import { chatAdapter } from '../../conversation/kinds';
 import { useTerms } from '../../state/terms';
-import * as L from '../../term/layout';
-import type { PluginView } from '../../term/layout';
+import * as L from '../../workbench/layout';
+import type { PluginView } from '../../workbench/layout';
 import { isChatId } from './protocol';
 
 /** The plugin's id, and the kind of its pane. */

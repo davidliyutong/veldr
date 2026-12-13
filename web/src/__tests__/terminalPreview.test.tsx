@@ -21,22 +21,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import '../desktopHosts';
 import { actions } from '../actions';
 import { APP_SLUG, storage } from '../brand';
-import { FRACTION_VAR, TerminalPreviewCurtain } from '../components/terminalPreview/TerminalPreviewCurtain';
-import { DragClass } from '../drag';
-import { cyclePreview, PREVIEW_CYCLE_COMMAND } from '../components/terminalPreview/cycle';
+import { FRACTION_VAR, TerminalPreviewCurtain } from '../terminalPreview/TerminalPreviewCurtain';
+import { DragClass } from '../workbench/drag';
+import { cyclePreview, PREVIEW_CYCLE_COMMAND } from '../terminalPreview/cycle';
 import { agentsPlugin } from '../plugins/agents';
 import { collectBrowserShortcuts } from '../plugins/browser/BrowserLayer';
 import { definePlugins } from '../plugins/registry';
-import { useKeys } from '../keybindings';
-import { commandEnabled, runCommand } from '../keymap';
+import { useKeys } from '../commands/keybindings';
+import { commandEnabled, runCommand } from '../commands/keymap';
 import {
   BRACKETED_PASTE_END,
   BRACKETED_PASTE_START,
   ENTER_DELAY_MS,
   sanitizeForBracketedPaste,
   sendToTerminal,
-} from '../components/terminalPreview/sendToTerminal';
-import { animateSpring, prefersReducedMotion, resolveSnapTarget } from '../components/terminalPreview/spring';
+} from '../terminalPreview/sendToTerminal';
+import { animateSpring, prefersReducedMotion, resolveSnapTarget } from '../terminalPreview/spring';
 import {
   CurtainMode,
   TERMINAL_PREVIEW_STORAGE_KEY,
@@ -44,14 +44,14 @@ import {
   previewKey,
   reloadTerminalPreviewState,
   useTerminalPreviewState,
-} from '../components/terminalPreview/state';
-import { createTranscriptSource } from '../components/terminalPreview/transcript';
+} from '../terminalPreview/state';
+import { createTranscriptSource } from '../terminalPreview/transcript';
 import { clearDrafts } from '../conversation/Composer';
 import { useConversationAiHooks } from '../conversation/aiHooks';
 import type { MachineState } from '../lib/machine';
 import { clearInputHistory, inputHistory, recordInput } from '../conversation/inputHistory';
 import { forgetClientScope, setClientScope } from '../lib/clientScope';
-import { terminalComposerId } from '../components/terminalPreview/terminalComposer';
+import { terminalComposerId } from '../terminalPreview/terminalComposer';
 import { t } from '../i18n';
 import { useSettings } from '../settings';
 import { registerPane, type PaneHandle } from '../state/panes';
@@ -942,7 +942,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
       await act(async () => void sendButton(host).click());
       await wait(30);
       expect(sentChunks).toHaveLength(2);
-      expect(sendError(host)?.textContent).toContain(t('agents.preview.sendFailed'));
+      expect(sendError(host)?.textContent).toContain(t('terminalPreview.sendFailed'));
       expect(sendInput(host).value).toBe('one more');
 
       // A write that throws is said the same way, the draft kept.
@@ -959,7 +959,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
       });
       await act(async () => void sendButton(host).click());
       await wait(30);
-      expect(sendError(host)?.textContent).toContain(t('agents.preview.sendFailed'));
+      expect(sendError(host)?.textContent).toContain(t('terminalPreview.sendFailed'));
       expect(sendInput(host).value).toBe('one more');
     } finally {
       vi.useRealTimers();
@@ -1870,7 +1870,7 @@ function ruleBody(file: string, selector: string): string | undefined {
 describe("the curtain and its pull pill in the page's stacking order", () => {
   it("stay in the terminal host's stacking context, under the app's overlays and other panes' menus", () => {
     // The layer goes over the terminal's own layers by a z-index…
-    expect(ruleBody('src/components/terminalPreview/terminalPreview.css', '.tp-layer')).toMatch(/z-index:\s*\d+/);
+    expect(ruleBody('src/terminalPreview/terminalPreview.css', '.tp-layer')).toMatch(/z-index:\s*\d+/);
     // …which a pane does not keep its own: it has style containment only,
     // no stacking context (Monaco's fixed widgets go by the window)…
     expect(ruleBody('src/styles/workspace.css', '.pane')).toMatch(/contain:\s*style;/);

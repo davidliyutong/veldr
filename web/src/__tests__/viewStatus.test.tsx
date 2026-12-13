@@ -23,11 +23,11 @@ import { FakeHub, settle } from './fakeTerms';
 import { withPlugins } from './fixtures';
 import { Sidebar } from '../components/Sidebar';
 import { Workspace } from '../components/Workspace';
-import { followViewsSeen, paneFocused, paneOnScreen } from '../seen';
-import { setDetachedCurrentGetter, useDetachedTabs } from '../detachedWindow';
+import { followViewsSeen, paneFocused, paneOnScreen } from '../attention/seen';
+import { setDetachedCurrentGetter, useDetachedTabs } from '../workbench/detachedWindow';
 import { parseGuiPath } from '../plugins/gui/route';
 import { registerStandaloneRoute } from '../windowMode';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { DUMMY, dummyPlugin, resetViewStatuses, seenCalls, setViewStatus, subscriptions, thing } from './viewStatusPlugin';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

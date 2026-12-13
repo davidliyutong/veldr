@@ -22,9 +22,9 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ArrowDownUp, CircleAlert, CircleCheck, Eraser, X } from 'lucide-react';
 import type { StoreApi, UseBoundStore } from 'zustand';
 import { t } from '../../i18n';
-import { refreshSaved, useDownloads, type Download } from '../../download';
-import { useTransfers, type Transfer } from '../../transfers';
-import type { ListState } from '../../transferList';
+import { refreshSaved, useDownloads, type Download } from '../../transfers/download';
+import { useTransfers, type Transfer } from '../../transfers/transfers';
+import type { ListState } from '../../transfers/transferList';
 import { confirmDialog } from '../../dialog';
 import { useStore } from '../../state/store';
 import {

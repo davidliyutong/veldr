@@ -8,7 +8,7 @@
 
 import { useStore } from '../../state/store';
 import { t } from '../../i18n';
-import { terminalOnScreen } from '../../seen';
+import { terminalOnScreen } from '../../attention/seen';
 import { onCollapsed } from './collapsed';
 import { guiKey, openGuiWindow, useGui } from './state';
 

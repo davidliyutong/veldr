@@ -23,15 +23,10 @@ import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore } from '.
 import { pairingErrorText } from '../ui/pairingText.ts';
 import { navigate } from '../app/navigation.ts';
 import type { NavStack } from '../app/nav.ts';
-import { pickCurtainForm } from '../../../web/src/components/terminalPreview/form.ts';
+import { pickCurtainForm } from '../../../web/src/terminalPreview/form.ts';
 import { storage } from '../../../web/src/brand.ts';
-import {
-  CurtainMode,
-  previewKey,
-  TERMINAL_PREVIEW_STORAGE_KEY,
-  useTerminalPreviewState,
-} from '../../../web/src/components/terminalPreview/state.ts';
-import { terminalComposerId } from '../../../web/src/components/terminalPreview/terminalComposer.ts';
+import { CurtainMode, previewKey, TERMINAL_PREVIEW_STORAGE_KEY, useTerminalPreviewState } from '../../../web/src/terminalPreview/state.ts';
+import { terminalComposerId } from '../../../web/src/terminalPreview/terminalComposer.ts';
 import { draftOf, keepDraft } from '../../../web/src/conversation/composer/drafts.ts';
 import { inputHistory, recordInput } from '../../../web/src/conversation/inputHistory.ts';
 import type { ChatSource } from '../../../web/src/conversation/source.ts';

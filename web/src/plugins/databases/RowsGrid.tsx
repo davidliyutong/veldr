@@ -30,7 +30,7 @@ import {
 import { useEffect, useMemo, useRef } from 'react';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { locale, t } from '../../i18n';
-import { isMac } from '../../keys';
+import { isMac } from '../../commands/keys';
 import { useStore } from '../../state/store';
 import {
   Engine,

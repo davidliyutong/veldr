@@ -15,6 +15,7 @@ import { locale, setLocale, t } from '../i18n';
 import {
   configureTooltips,
   ContentHints,
+  ControlledTooltip,
   Dialog,
   disabledTriggerProps,
   ListRow,
@@ -552,6 +553,67 @@ describe("the kit's hints", () => {
     expect(tip().textContent).toBe('The first');
     move(q('[data-value=a]'), q('[data-open]'));
     expect(tip().textContent).toBe('Open the row');
+  });
+});
+
+describe('ControlledTooltip', () => {
+  function Demo({ content, anchorKey }: { content?: string; anchorKey?: string | number }) {
+    const anchor = useRef<HTMLDivElement>(null);
+    return h('div', { ref: anchor, 'data-anchor': '' }, h(ControlledTooltip, { content, anchorRef: anchor, anchorKey }));
+  }
+
+  it('shows immediately when content is non-empty and hides when cleared without setting title', () => {
+    render(h(Demo, { content: undefined }));
+    expect(tip()).toBeUndefined();
+    expect(q('[data-anchor]').hasAttribute('title')).toBe(false);
+
+    render(h(Demo, { content: 'https://example.com' }));
+    expect(tip()?.textContent).toBe('https://example.com');
+    expect(q('[data-anchor]').hasAttribute('title')).toBe(false);
+
+    render(h(Demo, { content: 'https://example.org' }));
+    expect(tip()?.textContent).toBe('https://example.org');
+
+    render(h(Demo, { content: '' }));
+    wait(EXIT);
+    expect(tip()).toBeUndefined();
+  });
+
+  it('repositions when anchorKey changes while open (even with identical content) and stays anchored during exit fade', () => {
+    const rectA = { x: 40, y: 120, left: 40, top: 120, right: 120, bottom: 136, width: 80, height: 16, toJSON: () => ({}) } as DOMRect;
+    const rectB = { x: 180, y: 260, left: 180, top: 260, right: 260, bottom: 276, width: 80, height: 16, toJSON: () => ({}) } as DOMRect;
+    let currentRect = rectA;
+
+    render(h(Demo, { content: undefined, anchorKey: undefined }));
+    const anchorEl = q('[data-anchor]');
+    const rectSpy = vi.spyOn(anchorEl, 'getBoundingClientRect').mockImplementation(() => currentRect);
+
+    const posOf = (el: HTMLElement) => ({ left: el.style.left, top: el.style.top, bottom: el.style.bottom });
+    render(h(Demo, { content: 'https://example.com', anchorKey: '40,120,80,16' }));
+    const firstTip = tip();
+    expect(firstTip?.textContent).toBe('https://example.com');
+    const firstPos = posOf(firstTip);
+    const callsAfterFirst = rectSpy.mock.calls.length;
+    expect(callsAfterFirst).toBeGreaterThan(0);
+
+    // Direct slide to an adjacent link with identical content and a new anchorKey.
+    currentRect = rectB;
+    render(h(Demo, { content: 'https://example.com', anchorKey: '180,260,80,16' }));
+    const secondTip = tip();
+    expect(secondTip).not.toBe(firstTip);
+    expect(secondTip?.textContent).toBe('https://example.com');
+    expect(rectSpy.mock.calls.length).toBeGreaterThan(callsAfterFirst);
+    const secondPos = posOf(secondTip);
+    expect(secondPos).not.toEqual(firstPos);
+
+    // Leaving the link clears content and anchorKey; bubble fades in place without remounting or jumping.
+    render(h(Demo, { content: '', anchorKey: undefined }));
+    expect(tip()).toBe(secondTip);
+    expect(tip().hasAttribute('data-exiting')).toBe(true);
+    expect(posOf(tip())).toEqual(secondPos);
+
+    wait(EXIT);
+    expect(tip()).toBeUndefined();
   });
 });
 

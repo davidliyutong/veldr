@@ -13,9 +13,9 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { ChordHints, WHICH_KEY_DELAY_MS, WHICH_KEY_WAIT_MS } from '../components/ChordHints';
-import { useKeys, type Binding } from '../keybindings';
-import { CHORD_MS, cancelChord, chordNext, defineCommands, handleKey, pendingChord } from '../keymap';
-import { keyLabel } from '../keys';
+import { useKeys, type Binding } from '../commands/keybindings';
+import { CHORD_MS, cancelChord, chordNext, defineCommands, handleKey, pendingChord } from '../commands/keymap';
+import { keyLabel } from '../commands/keys';
 import { resetOverlays } from '../ui/overlay';
 
 const ran: string[] = [];

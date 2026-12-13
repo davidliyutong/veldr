@@ -6,12 +6,12 @@
 // Reveal…), which a file deleted from it has none of.
 import { createElement } from 'react';
 import { Undo2 } from 'lucide-react';
-import { commandItem } from '../../commandItem';
+import { commandItem } from '../../commands/commandItem';
 import type { MenuEntry } from '../../contextMenu';
 import { t } from '../../i18n';
 import type { GitChangeRef } from '../../objects';
 import { useStore } from '../../state/store';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import type { StatusFile } from './api';
 import { fileEntries } from './fileMenu';
 import { dirtyDiffs, discard, join } from './ops';

@@ -36,7 +36,7 @@ import {
 import type { AnchorRect } from '../components/anchoredFloat';
 import { openMenu, type MenuEntry, type MenuItem } from '../contextMenu';
 import { t, type MessageKey } from '../i18n';
-import { isMac, keyLabel } from '../keys';
+import { isMac, keyLabel } from '../commands/keys';
 import { selectionMenuItems, type SelectionAnchor, type SelectionContext } from '../selectionActions';
 
 type Monaco = typeof MonacoNs;

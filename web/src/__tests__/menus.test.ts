@@ -7,19 +7,19 @@ const connMock = vi.hoisted(() => ({ setTheme: () => {}, retry: vi.fn(), stop: v
 vi.mock('../lib/conn', () => ({ conn: connMock }));
 
 import { useStore } from '../state/store';
-import { insertSlot, near } from '../reorderDrag';
-import { dragBegins, edgeScroll, trackDrag } from '../drag';
+import { insertSlot, near } from '../workbench/reorderDrag';
+import { dragBegins, edgeScroll, trackDrag } from '../workbench/drag';
 import type { MachineState } from '../lib/machine';
 import { FakeHub, settle } from './fakeTerms';
 import { closeMenu, isItem, openMenu, stepIndex, tidy, useMenu, type MenuEntry, type MenuItem } from '../contextMenu';
-import { machineMenu, paneMenu, sidebarMenu, surfaceMenu, tabMenu, tabsMenu, workspaceMenu } from '../menus';
-import type * as L from '../term/layout';
+import { machineMenu, paneMenu, sidebarMenu, surfaceMenu, tabMenu, tabsMenu, workspaceMenu } from '../commands/menus';
+import type * as L from '../workbench/layout';
 import { rememberWorkspaceMachine } from '../state/recentDirs';
 import { actions } from '../actions';
 import { restartArgv } from '../agentTerminal';
-import { useKeys } from '../keybindings';
-import { commandEnabled, keyHint, runCommand } from '../keymap';
-import '../commands';
+import { useKeys } from '../commands/keybindings';
+import { commandEnabled, keyHint, runCommand } from '../commands/keymap';
+import '../commands/commands';
 import { useDialog } from '../dialog';
 import { ContextMenu } from '../ui/Menu';
 import { vscodePlugin } from '../plugins/vscode';

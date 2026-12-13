@@ -24,12 +24,12 @@ import { useSettings } from '../settings';
 import { FakeHub, settle } from './fakeTerms';
 import type { MachineState } from '../lib/machine';
 import { setLocale } from '../i18n';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { resumeArgv, resumeInTerminal, sessionTerminal } from '../agentTerminal';
 import { canContinueInTerminal, continueInTerminal, HANDOFF_SETTLE_MS } from '../plugins/chat/handoff';
 import { actions } from '../actions';
 import { chatTarget } from '../plugins/agents/ContinueInChat';
-import { replaceTerminal, resumeSession } from '../restore';
+import { replaceTerminal, resumeSession } from '../workbench/restore';
 import { applyStates, useChats } from '../plugins/chat/state';
 import type { ChatState } from '../plugins/chat/protocol';
 

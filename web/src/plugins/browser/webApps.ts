@@ -15,7 +15,7 @@ import { safeWebUrl } from '../../lib/webUrl';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import { undoToast } from '../../ui/toast';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { followAppIcons, resetAppIcons, useAppIcons } from './appIcons';
 import { frameKey, useFrames } from './frames';
 import { BROWSER_PLUGIN, BROWSER_VIEW, isBrowserView } from './view';

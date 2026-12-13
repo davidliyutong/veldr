@@ -24,7 +24,7 @@ import { useMobileStore } from '../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
 import { sessionKey } from '../state/mobileStore.ts';
 import { setFitted } from '../terminal/view.ts';
-import { CurtainMode, useTerminalPreviewState } from '../../../web/src/components/terminalPreview/state.ts';
+import { CurtainMode, useTerminalPreviewState } from '../../../web/src/terminalPreview/state.ts';
 import { agentPromptBytes, shellBytes, tuiBytes } from './terminalBytes.ts';
 
 const params = new URLSearchParams(location.search);

@@ -14,7 +14,7 @@ import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { panelShown, useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import { IconButton, showToast, Spinner, StatusBadge, Tooltip, useAsyncAction } from '../../ui';
 import type { CollabChatIndicatorProps } from '../platform';
 import { usePluginOn } from '../registry';

@@ -8,7 +8,7 @@
 import { storage } from '../../brand';
 import { useStore } from '../../state/store';
 import { useTerms, type MachineTerms } from '../../state/terms';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import type { OverlayState } from './state';
 
 export { AI_PLUGIN, RESULT_VIEW } from './resultView';

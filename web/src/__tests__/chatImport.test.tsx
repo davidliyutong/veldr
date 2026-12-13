@@ -28,7 +28,7 @@ import { FakeHub, settle } from './fakeTerms';
 import type { MachineState } from '../lib/machine';
 import { setLocale, t } from '../i18n';
 import { isItem, useMenu } from '../contextMenu';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { PaneHeader } from '../components/PaneHeader';
 import { agentsPlugin } from '../plugins/agents';
 import { isHeaderActionEntry } from '../plugins/api';

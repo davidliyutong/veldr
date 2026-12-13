@@ -488,13 +488,9 @@ describe('string-level plugin boundaries (P3 #9)', () => {
     expect(ids.violations).toEqual([]);
     expect(ids.stale).toEqual([]);
 
-    // Regression checks for the 3 fixed leaks:
+    // Regression checks: zero plugin-core-css and zero plugin-core-i18n leaks.
     expect(css.findings).toEqual([]);
+    expect(i18n.findings).toEqual([]);
     expect(ids.findings.some((f) => f.file === 'web/src/components/Workspace.tsx')).toBe(false);
-    expect(
-      i18n.findings.some(
-        (f) => f.file === 'web/src/components/terminalPreview/TerminalPreviewCurtain.tsx' && f.value.startsWith('agents.switchToChat.'),
-      ),
-    ).toBe(false);
   });
 });

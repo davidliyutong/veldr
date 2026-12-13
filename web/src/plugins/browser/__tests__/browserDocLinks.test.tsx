@@ -18,7 +18,7 @@ import '../../../desktopHosts';
 
 import { useStore } from '../../../state/store';
 import type { MachineState } from '../../../lib/machine';
-import * as L from '../../../term/layout';
+import * as L from '../../../workbench/layout';
 import { useSettings } from '../../../settings';
 import { browserPlugin } from '..';
 import { forwardGranted, resetGrants, useForwards } from '../api';

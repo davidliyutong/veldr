@@ -261,13 +261,13 @@ import '../desktopHosts';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import type { MachineState } from '../lib/machine';
-import * as L from '../term/layout';
-import type { Layout } from '../term/layout';
+import * as L from '../workbench/layout';
+import type { Layout } from '../workbench/layout';
 import { stubPlugin, withPlugins } from './fixtures';
 import { DATABASES_PLUGIN, DATABASES_VIEW, SQLITE_SOURCE } from '../plugins/databases/view';
-import { isMac } from '../keys';
+import { isMac } from '../commands/keys';
 import { t } from '../i18n';
-import { keyLabel } from '../keys';
+import { keyLabel } from '../commands/keys';
 import {
   CHECK_MS,
   EditorPane,
@@ -283,11 +283,11 @@ import {
 } from '../plugins/files/EditorPane';
 import { docViewState } from '../lib/docViewState';
 import { codeDocView, markdownDocView } from '../plugins/files/editor/viewState';
-import { dropEdit } from '../unsaved';
+import { dropEdit } from '../workbench/unsaved';
 import { unsavedPanes } from '../state/panes';
 import { workingCopies } from '../editor/workingCopy';
 import { noteMoved, resetMoves } from '../plugins/files/moved';
-import { useDownloads } from '../download';
+import { useDownloads } from '../transfers/download';
 import { registerQuickDiff } from '../plugins/files/quickDiff';
 import '../plugins/databases/api';
 import { useGoneFiles, watchMessage } from '../plugins/files/gone';

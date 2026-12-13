@@ -15,7 +15,7 @@ vi.mock('../lib/conn', () => ({ conn: connMock }));
 import { resetAccessForTests } from '../access';
 import type { AccessAdminSnapshot, AccessUser, PendingPairRequest } from '../accessApi';
 import { useDialog } from '../dialog';
-import { isMac } from '../keys';
+import { isMac } from '../commands/keys';
 import { PairingTab } from '../components/remote/PairingTab';
 import type { PairCodesSnapshot, PairCodeView } from '../components/remote/remoteApi';
 import type { PairedDevicesSnapshot } from '../components/hubs/devicesApi';

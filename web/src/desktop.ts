@@ -3,8 +3,8 @@
 // the page matches every key it sees itself (keymap.ts) with the desktop
 // app's bindings, and cancels those it runs.
 
-import { applies, commandEnabled, keyContext, runCommand, type KeyContext } from './keymap';
-import { useKeys } from './keybindings';
+import { applies, commandEnabled, keyContext, runCommand, type KeyContext } from './commands/keymap';
+import { useKeys } from './commands/keybindings';
 import { host, type DesktopTitlebar, type HostPorts } from './host';
 import { useStore } from './state/store';
 import { useTerms } from './state/terms';

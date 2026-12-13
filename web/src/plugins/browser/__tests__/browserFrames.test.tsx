@@ -7,14 +7,14 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
-import * as L from '../../../term/layout';
+import * as L from '../../../workbench/layout';
 import { flushNativeViews, nativeViewsFor, resetNativeViews } from '../../../lib/nativeViews';
 import { resetFindTargets } from '../../../findTarget';
-import { useKeys, type Binding } from '../../../keybindings';
+import { useKeys, type Binding } from '../../../commands/keybindings';
 import { KEEPALIVE_MS, collectBrowserShortcuts } from '../BrowserLayer';
 import { frameKey, nextFrames, showPage, useFrames, type Frame, type ShownView } from '../frames';
 import registry from '../../../../../spec/generated/registry.json';
-import '../../../commands';
+import '../../../commands/commands';
 import {
   createFakeDesktopHost,
   fakeBrowserApi,

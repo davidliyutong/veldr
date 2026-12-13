@@ -32,7 +32,7 @@ import {
 import { definePlugins } from '../../registry';
 import { useStore } from '../../../state/store';
 import { useTerms } from '../../../state/terms';
-import type { Layout } from '../../../term/layout';
+import type { Layout } from '../../../workbench/layout';
 import { stubPlugin, withPlugins, withService } from '../../../__tests__/fixtures';
 import { inPanel } from '../../../__tests__/inPanel';
 import { tooltipText } from '../../../__tests__/tooltipText';
@@ -561,7 +561,7 @@ describe('a workspace’s collaboration setup', () => {
       t('collab.agents.show'),
       t('collab.agents.showWorkspace'),
       t('menu.copyPath'),
-      t('files.revealInExplorer'),
+      t('collab.revealInExplorer'),
       t('menu.terminalHere'),
       t('collab.copyId'),
       t('collab.agents.stop'),

@@ -11,10 +11,10 @@ import { TermConnection, type Socket } from '../term/connection';
 import { TermModel, useTerms } from '../state/terms';
 import { useStore } from '../state/store';
 import { actions, attentionList } from '../actions';
-import { dismissAttentionItem, isAttentionDismissed, resetDismissed } from '../dismissedAttention';
-import { terminalOnScreen } from '../seen';
+import { dismissAttentionItem, isAttentionDismissed, resetDismissed } from '../attention/dismissedAttention';
+import { terminalOnScreen } from '../attention/seen';
 import type { MachineState } from '../lib/machine';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 
 const tab = (...terminals: string[]): L.Tab => ({
   root:

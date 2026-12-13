@@ -16,7 +16,7 @@
 //
 // Each list has its own selection, kept here or in the caller's store.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { isMac } from '../keys';
+import { isMac } from '../commands/keys';
 import {
   clearKeepCursor,
   clickAdds,

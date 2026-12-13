@@ -22,9 +22,9 @@ import { Workspace } from '../components/Workspace';
 import { Palette } from '../components/Palette';
 import { Sidebar } from '../components/Sidebar';
 import { tabCaption, tabLabel, terminalPlace } from '../actions';
-import { allTabsMenu } from '../menus';
+import { allTabsMenu } from '../commands/menus';
 import { isItem } from '../contextMenu';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

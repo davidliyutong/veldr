@@ -45,7 +45,7 @@ import { useStore } from '../../../state/store';
 import { unsavedPanes } from '../../../state/panes';
 import { whiteboardCopyUri, workingCopies } from '../../../editor/workingCopy';
 import { terms, useTerms } from '../../../state/terms';
-import * as L from '../../../term/layout';
+import * as L from '../../../workbench/layout';
 import { EXCALIDRAW_ASSET_PATH, ensureExcalidrawAssetPath } from '../excalidrawAssets';
 import { fingerprintStoredScene, sceneWatcher, serializeScene } from '../scene';
 import { whiteboardPlugin } from '..';

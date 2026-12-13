@@ -94,7 +94,7 @@ import { useSettings } from '../../../settings';
 import { DIFF_FOLD, DIFF_INLINE, DIFF_WORD_WRAP, resetDiffPrefs } from '../diffPrefs';
 import { MAX_MEDIA_FILE_BYTES, resetMediaCache } from '../../../lib/mediaCache';
 import { useDialog } from '../../../dialog';
-import { keptEdit } from '../../../unsaved';
+import { keptEdit } from '../../../workbench/unsaved';
 import { dirtyDiffs } from '../ops';
 import { settle } from '../../../__tests__/fakeTerms';
 

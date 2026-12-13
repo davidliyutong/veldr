@@ -9,13 +9,23 @@ import { FakeHub } from './fakeTerms';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import { actions, followShown } from '../actions';
-import { commandEnabled, runCommand } from '../keymap';
-import '../commands';
-import { MAX_REOPEN, resetClosed, takeClosed } from '../closedPanes';
+import { commandEnabled, runCommand } from '../commands/keymap';
+import '../commands/commands';
+import { MAX_REOPEN, resetClosed, takeClosed } from '../workbench/closedPanes';
 import { readPersistent } from '../lib/persistentState';
 import { useDialog } from '../dialog';
-import { canGo, go, isSettingsSpot, isWorkspaceSpot, noteFocus, recentPanes, recentSpots, resetHistory, type Place } from '../paneHistory';
-import * as L from '../term/layout';
+import {
+  canGo,
+  go,
+  isSettingsSpot,
+  isWorkspaceSpot,
+  noteFocus,
+  recentPanes,
+  recentSpots,
+  resetHistory,
+  type Place,
+} from '../workbench/paneHistory';
+import * as L from '../workbench/layout';
 
 const t = (terminal: string, extra = {}) => ({ terminal, ...extra });
 const split = (axis: L.Axis, ratio: number, a: L.Node, b: L.Node): L.Split => ({ split: axis, ratio, children: [a, b] });

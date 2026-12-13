@@ -21,9 +21,9 @@
 // them alone, takes and starts nothing, and lets a held key go.
 import { create } from 'zustand';
 import { host } from '../../host';
-import { useKeys, type Binding } from '../../keybindings';
-import { applies, keyContext, keysRecording, pendingChord, type KeyContext } from '../../keymap';
-import { GESTURE_DOUBLE_MS, GESTURE_HOLD_MS, GESTURE_TAP_MS, modifierOfKey, parseKeys, strokeOf, type Modifier } from '../../keys';
+import { useKeys, type Binding } from '../../commands/keybindings';
+import { applies, keyContext, keysRecording, pendingChord, type KeyContext } from '../../commands/keymap';
+import { GESTURE_DOUBLE_MS, GESTURE_HOLD_MS, GESTURE_TAP_MS, modifierOfKey, parseKeys, strokeOf, type Modifier } from '../../commands/keys';
 
 /** The command whose keys push-to-talk follows. */
 export const PUSH_TO_TALK = 'ai.pushToTalk';

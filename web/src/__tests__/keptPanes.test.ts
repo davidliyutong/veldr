@@ -15,8 +15,8 @@ import {
   type KeptChatPane,
   type KeptFilePane,
   type KeptPane,
-} from '../keptPanes';
-import type * as L from '../term/layout';
+} from '../workbench/keptPanes';
+import type * as L from '../workbench/layout';
 import { avExt, mediaExt, staticMediaExt } from '../terminal/links';
 import { definePlugins } from '../plugins/registry';
 import { stubPlugin, withPlugins } from './fixtures';

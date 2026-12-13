@@ -25,7 +25,7 @@ import { openMenu, type MenuEntry } from '../../contextMenu';
 import { paneFindKey, useFindTarget } from '../../findTarget';
 import { PaneFindBar } from '../../components/FindBar';
 import { t } from '../../i18n';
-import * as L from '../../term/layout';
+import * as L from '../../workbench/layout';
 import type { PaneViewProps } from '../api';
 import type { Commit, Ref, Stash, StatusFile } from './api';
 import { layoutGraph, type GraphCommit } from './graph';
@@ -38,8 +38,8 @@ import { pushTag, pushTo, remoteOf } from './pickers';
 import { Detail } from './GraphDetail';
 import { commitEntries, rebaseOnto } from './commitMenu';
 import { requestJump, useGraphJump } from './graphJump';
-import { showPanel } from '../../panelPanes';
-import { isMac } from '../../keys';
+import { showPanel } from '../../workbench/panelPanes';
+import { isMac } from '../../commands/keys';
 import { RefBadge } from './RefBadge';
 import {
   Dropdown,

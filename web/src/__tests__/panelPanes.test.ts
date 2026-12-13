@@ -14,18 +14,18 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
-import * as L from '../term/layout';
+import * as L from '../workbench/layout';
 import { FakeHub, settle } from './fakeTerms';
 import { definePlugins, describeView, PANEL_VIEW } from '../plugins/registry';
 import { PluginPane } from '../components/PluginPane';
-import { droppedPanel, moveToSidebar, openPanelInPane, panelOfView, showPanel } from '../panelPanes';
-import { openPaneMenu, paneMenu } from '../menus';
+import { droppedPanel, moveToSidebar, openPanelInPane, panelOfView, showPanel } from '../workbench/panelPanes';
+import { openPaneMenu, paneMenu } from '../commands/menus';
 import { PaneHeader } from '../components/PaneHeader';
 import { closeMenu, isItem, useMenu } from '../contextMenu';
-import { noteFocus, resetHistory } from '../paneHistory';
+import { noteFocus, resetHistory } from '../workbench/paneHistory';
 import { recentDirectory } from '../state/panelScope';
 import type { PanelDef, PluginDef } from '../plugins/api';
-import type { DropTarget } from '../paneDrag';
+import type { DropTarget } from '../workbench/paneDrag';
 import { t } from '../i18n';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

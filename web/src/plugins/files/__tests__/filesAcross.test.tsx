@@ -17,7 +17,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { useStore } from '../../../state/store';
 import type { MachineState } from '../../../lib/machine';
 import { pathRef, type ObjectRef } from '../../../objects';
-import { useTransfers } from '../../../transfers';
+import { useTransfers } from '../../../transfers/transfers';
 import { endObjectDrag, startObjectDrag, type DragOffer } from '../../../ui/objectTransfer';
 import { hideDropHint } from '../../../ui/DropTarget';
 import { copyAcross, explorerDropVerdict, paste } from '../ops';

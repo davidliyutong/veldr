@@ -409,4 +409,7 @@ export const en = {
   'collab.error.workspace_unreachable': 'The target workspace is outside your collaboration pool.',
   'collab.error.workspace_disabled': 'Collaboration MCP is disabled for the target workspace.',
   'collab.error.already_superseded': 'This session was already handed over to another agent.',
+  'collab.revealInExplorer': 'Reveal in Explorer',
+  'collab.revealInFinder': 'Reveal in Finder',
+  'collab.revealInFileManager': 'Reveal in File Manager',
 } as const;
