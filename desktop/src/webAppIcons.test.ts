@@ -18,6 +18,7 @@ import {
   iconUrlAllowed,
   isLocalWebHost,
   largestIconSize,
+  MAX_ICON_DOWNLOAD_BYTES,
   MAX_WEB_APP_ICON_REDIRECTS,
   MAX_WEB_APP_ICON_TRIES,
   parseIconLinks,
@@ -159,6 +160,42 @@ test('detectWebAppIcon fetches the page, its manifest and the best icons in turn
     'https://app.example.com/m192.png',
     'https://app.example.com/favicon-32.png',
   ]);
+});
+
+test('a large PNG is resized before caching, with bounds on download, dimensions and output', async () => {
+  const large = Buffer.alloc(61823);
+  large.set(PNG);
+  large.write('IHDR', 12);
+  large.writeUInt32BE(512, 16);
+  large.writeUInt32BE(512, 20);
+  const cache = new FaviconCache({ iconsOnly: true });
+  const calls: number[] = [];
+  async function detect(input: Uint8Array, output = PNG) {
+    const { fetcher } = serve({
+      '/': () => new Response('<link rel="icon" sizes="512x512" href="/icon.png">', { headers: { 'content-type': 'text/html' } }),
+      '/icon.png': () => new Response(new Uint8Array(input)),
+    });
+    return detectWebAppIcon(
+      'https://app.example.com/',
+      fetcher,
+      APP_ORIGIN,
+      (bytes, type) => cache.put('k', type, bytes),
+      (_bytes, size) => {
+        calls.push(size);
+        return output;
+      },
+    );
+  }
+  assert.equal(await detect(large), pngUrl());
+  assert.equal(cache.get('k'), pngUrl());
+  assert.equal(await detect(large, new Uint8Array(MAX_WEB_APP_ICON_BYTES + 1)), '');
+  assert.equal(await detect(Buffer.concat([large], MAX_ICON_DOWNLOAD_BYTES + 1)), '');
+  large.writeUInt32BE(65535, 20);
+  assert.equal(await detect(large), '');
+  large.writeUInt32BE(512, 20);
+  large.write('<svg>', 0);
+  assert.equal(await detect(large), '');
+  assert.deepEqual(calls, [128, 128]);
 });
 
 test('detectWebAppIcon falls back to /favicon.ico, reads only the head of a long page, and never fetches the app or a non-web address', async () => {

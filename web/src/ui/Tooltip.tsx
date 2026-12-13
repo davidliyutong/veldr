@@ -32,6 +32,7 @@ import {
   cloneElement,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -44,6 +45,7 @@ import {
 import { createPortal } from 'react-dom';
 import { mergeProps, mergeRefs, useOverlayPosition, useTooltip, useTooltipTrigger } from 'react-aria';
 import type { TooltipTriggerState } from 'react-stately';
+import { positionNativeHint } from '../lib/nativeHints';
 import { disabledReasonText, type DisabledReason } from './disabled';
 import { useOverlay } from './overlay';
 import { exitDuration } from './presence';
@@ -492,6 +494,14 @@ function Bubble({
     isOpen: true,
     onClose: () => tip.close(),
   });
+  // React Aria owns normal placement. Recheck it after a reposition and
+  // whenever a native view moves, including while the hint fades out.
+  useLayoutEffect(() => {
+    const el = overlayRef.current;
+    const trigger = triggerRef.current;
+    if (!el || !trigger) return;
+    return positionNativeHint(el, trigger);
+  });
   const { tooltipProps } = useTooltip({ id });
   // In the stack, so that it is drawn above the overlay its trigger is in
   // (a button of a dialog): the tooltip layer alone lies under dialogs. It
@@ -533,7 +543,7 @@ function Bubble({
       {...mergeProps(tooltipProps, overlayProps)}
       ref={bubbleRef}
       className="ui-tooltip"
-      data-float=""
+      data-float="hint"
       data-placement={side ?? placement}
       data-instant={view.instant || undefined}
       data-exiting={view.phase === 'exiting' || undefined}

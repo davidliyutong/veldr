@@ -31,7 +31,8 @@ A browser pane shows any web page, not the app: whatever the app grants a page i
 
 ### Views on screen
 
-- **A view gives way to a toast instead of hiding** (`besideFloat`, `web/src/lib/nativeViews.ts`): a native view is drawn over the page, so it hides under any other float, but a toast shows for seconds unasked (Undo Close, a failure), and hiding blanked the page each time and kept a view not yet created from loading until the toast left.
+- **A separate backdrop root for browser pages under macOS vibrancy.** A guest using backdrop blur can leave the previous tab’s title and selection visible through the surrounding window during repaints. A separate backdrop root contains ordinary page filters. The browser draws popovers and modal dialogs in the top layer outside that root, so the shell suppresses backdrop filters there while vibrancy is on. An opaque guest background alone still left ghosts, and an opaque window hid the material.
+- **A view gives way to a toast instead of hiding** (`besideFloat`, `web/src/lib/nativeViews.ts`): a native view is drawn over the page, so it hides under interactive overlays, but a toast shows for seconds unasked (Undo Close, a failure), and hiding blanked the page each time and kept a view not yet created from loading until the toast left.
 - **Hidden views freeze and then unload in tiers**, except views playing audio, with DevTools open or downloading; the bounds are in [deployment](../deployment.md#remote-resources).
 
 ### A pane's profile
@@ -50,6 +51,7 @@ A browser pane shows any web page, not the app: whatever the app grants a page i
 
 ### Icons
 
+- **A site may offer only a high-resolution PNG.** The shell checks its dimensions before decoding it and caches only a small rendition so the storage and IPC limits stay the same.
 - **An `auto` icon is fetched through the app's own profile session**, the profile's cookies sent only to the app's own site, the local machine and network reached only for an app that is itself there, every fetch bounded (`desktop/src/webAppIcons.ts`).
 - **Only raster images typed by their bytes** (PNG, JPEG, ICO, WebP of at most 32 KiB) become icons or are stored in `web-apps.json`; never SVG, which may carry script.
 

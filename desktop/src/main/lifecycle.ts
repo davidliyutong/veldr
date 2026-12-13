@@ -4,6 +4,7 @@ import {
   app,
   dialog,
   MessageChannelMain,
+  nativeImage,
   nativeTheme,
   net,
   powerMonitor,
@@ -482,6 +483,12 @@ export async function bootApp(
   state.webAppIcons = new WebAppIcons({
     origin,
     cache: new FaviconCache({ dir: join(userDataDir, 'web-app-icons'), iconsOnly: true }),
+    resize: (bytes, size) => {
+      const image = nativeImage.createFromBuffer(bytes);
+      if (image.isEmpty()) return;
+      const { width, height } = image.getSize();
+      return image.resize(width >= height ? { width: size } : { height: size }).toPNG();
+    },
     // Through the session of the app's own profile, once it is whitelisted.
     fetcherFor: (profile) => {
       const part = profiles.resolve(profile);
@@ -512,6 +519,7 @@ export async function bootApp(
     createView: (opts) => {
       const raw = new WebContentsView(buildBrowserViewOptions(opts) as WebContentsViewConstructorOptions);
       raw.setBackgroundColor(viewBackground());
+      if (platform === 'darwin') adapters.browserVibrancy.track(raw.webContents);
       return adapters.adaptBrowserView(raw);
     },
   });

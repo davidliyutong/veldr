@@ -13,7 +13,7 @@
 // detected.
 import { Readable } from 'node:stream';
 import type { ClientRequest, ClientRequestConstructorOptions } from 'electron';
-import { MAX_WEB_APP_ICON_BYTES } from '../../backend/kernel/webapps/icons';
+import { MAX_WEB_APP_ICON_BYTES, sniffWebAppIconMime } from '../../backend/kernel/webapps/icons';
 import { isNonPublicHost } from '../../backend/shared/lib/ip';
 import type { WebAppIconUpdate } from '../../web/src/host/contract';
 import { safeWebUrl } from './policy';
@@ -365,6 +365,25 @@ export function electronIconFetcher(request: (options: ClientRequestConstructorO
     });
 }
 
+/** Large PNGs may be downloaded for resizing, never stored as-is. */
+export const MAX_ICON_DOWNLOAD_BYTES = 512 * 1024;
+const MAX_PNG_SIDE = 2048;
+
+type ResizePng = (bytes: Buffer, size: number) => Uint8Array | undefined;
+
+function fitIcon(bytes: Uint8Array, resize?: ResizePng): Uint8Array | undefined {
+  if (bytes.length <= MAX_WEB_APP_ICON_BYTES) return bytes;
+  // Bound decoded memory before handing an untrusted PNG to the main process.
+  if (!resize || bytes.length < 33 || sniffWebAppIconMime(bytes) !== 'image/png') return;
+  const png = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (png.readUInt32BE(8) !== 13 || png.toString('latin1', 12, 16) !== 'IHDR') return;
+  const width = png.readUInt32BE(16);
+  const height = png.readUInt32BE(20);
+  if (!width || !height || Math.max(width, height) > MAX_PNG_SIDE) return;
+  const result = resize(png, PREFERRED_ICON_SIZE);
+  return result && result.length <= MAX_WEB_APP_ICON_BYTES ? result : undefined;
+}
+
 /** Detects an app's icon: reads its start page's head (and manifest), then
  * fetches its best icons in turn until one is a raster image of at most
  * 32 KiB, which `store` keeps; '' when none is. */
@@ -373,6 +392,7 @@ export async function detectWebAppIcon(
   fetcher: IconFetcher,
   origin: string,
   store: (bytes: Uint8Array, contentType: string | null) => string | undefined,
+  resize?: ResizePng,
 ): Promise<string> {
   let pageUrl = appUrl;
   let found: IconCandidate[] = [];
@@ -407,7 +427,8 @@ export async function detectWebAppIcon(
     try {
       const icon = await fetchSafe(c.url, fetcher, appUrl, origin, 'image/*');
       if (!icon) continue;
-      const bytes = await readBoundedBytes(icon.res, MAX_WEB_APP_ICON_BYTES);
+      const raw = await readBoundedBytes(icon.res, resize ? MAX_ICON_DOWNLOAD_BYTES : MAX_WEB_APP_ICON_BYTES);
+      const bytes = raw && fitIcon(raw, resize);
       const dataUrl = bytes ? store(bytes, icon.res.headers.get('content-type')) : undefined;
       if (dataUrl) return dataUrl;
     } catch {
@@ -428,6 +449,7 @@ export interface WebAppIconsOptions {
   fetcherFor(profile: string | undefined): IconFetcher | undefined;
   /** An app's icon changed ('' when it has none). */
   onIcon(update: WebAppIconUpdate): void;
+  resize?: ResizePng;
   now?: () => number;
 }
 
@@ -510,9 +532,13 @@ export class WebAppIcons {
       const fetcher = this.o.fetcherFor(app.profile);
       if (!fetcher) continue;
       const key = cacheKey(app);
-      const icon = await detectWebAppIcon(app.url, fetcher, this.o.origin, (bytes, type) => this.o.cache.put(key, type, bytes)).catch(
-        () => '',
-      );
+      const icon = await detectWebAppIcon(
+        app.url,
+        fetcher,
+        this.o.origin,
+        (bytes, type) => this.o.cache.put(key, type, bytes),
+        this.o.resize,
+      ).catch(() => '');
       // The app may have changed while its icon was fetched.
       if (this.apps.get(id) !== app) continue;
       if (!icon) {

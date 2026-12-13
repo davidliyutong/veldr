@@ -263,6 +263,57 @@ test('browser pane: blank tab focuses address bar, Ports lazily probes and opens
   await expect(panel.locator('[data-group-head="detected"] .ui-scope')).toBeVisible();
 });
 
+test('macOS glass keeps ordinary page blur but suppresses top-layer blur in a browser pane', async ({}, info) => {
+  info.skip(process.platform !== 'darwin', 'macOS vibrancy');
+  const why = desktopUnavailable();
+  info.skip(!!why, why);
+  const site = await startMultiIdentitySite();
+  let desktop: Desktop | undefined;
+  try {
+    const d = (desktop = await Desktop.launch({ settings: { 'window.material': 'glass' } }));
+    await d.localReady();
+    await d.win.locator('[data-new-tab-kinds]').click();
+    await d.win.getByRole('menuitem', { name: 'Browser' }).click();
+    const address = d.win.locator('.browser-address');
+    await address.fill(site.baseUrl);
+    await address.press('Enter');
+    const guest = await waitFor(async () => (await guestViews(d, site.port)).find((v) => v.user === 'anonymous'), {
+      what: 'local browser page',
+    });
+    await evalInWebContents(
+      d,
+      guest.id,
+      `(() => {
+      document.body.insertAdjacentHTML('beforeend', '<div id="normal"></div><div id="hint" popover="hint"><span></span></div>');
+      const style = document.createElement('style');
+      style.textContent = '#normal, #hint, #hint span, #hint::before, #hint::backdrop { backdrop-filter: blur(16px) !important; }';
+      document.head.append(style);
+      document.querySelector('#hint').showPopover();
+    })()`,
+    );
+    const filters = () =>
+      evalInWebContents(
+        d,
+        guest.id,
+        `(() => {
+      const hint = document.querySelector('#hint');
+      return [getComputedStyle(document.querySelector('#normal')).backdropFilter, getComputedStyle(hint).backdropFilter,
+        getComputedStyle(hint.firstChild).backdropFilter, getComputedStyle(hint, '::before').backdropFilter,
+        getComputedStyle(hint, '::backdrop').backdropFilter];
+    })()`,
+      );
+    const glass = ['blur(16px)', 'none', 'none', 'none', 'none'];
+    await expect.poll(filters).toEqual(glass);
+    await d.setUiSetting('window.material', 'opaque');
+    await expect.poll(filters).toEqual(Array(5).fill('blur(16px)'));
+    await d.setUiSetting('window.material', 'glass');
+    await expect.poll(filters).toEqual(glass);
+  } finally {
+    await desktop?.close();
+    await site.close();
+  }
+});
+
 test('desktop multi-identity 4-point acceptance (popup login, daily action, restart persistence, 2-profile isolation) and unknown ID placeholders', async ({}, info) => {
   test.setTimeout(240_000);
   const why = desktopUnavailable();

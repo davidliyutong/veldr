@@ -11,6 +11,8 @@
 // - Uniform session policy & User-Agent rules across default and named profile partitions.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { EventEmitter } from 'node:events';
+import { BrowserVibrancy } from './browser/vibrancy';
 import type { WebPreferences, WindowOpenHandlerResponse } from 'electron';
 import { NAME, SLUG } from '../../backend/shared/lib/brand';
 import {
@@ -1141,4 +1143,37 @@ test('browser view focus and keyboard/mouse input report onUserActivity only whi
   view.webContents.emit('before-input-event', {}, { type: 'keyDown', key: 'b' });
   view.webContents.emit('input-event', {}, { type: 'mouseDown' });
   assert.deepEqual(f.activities, []);
+});
+
+test('browser vibrancy isolates each guest document only while glass is enabled', async () => {
+  const glass = new BrowserVibrancy();
+  const inserted: string[] = [];
+  const removed: string[] = [];
+  const page = Object.assign(new EventEmitter(), {
+    isDestroyed: () => false,
+    insertCSS: async (css: string, options: { cssOrigin: 'user' }) => {
+      inserted.push(options.cssOrigin + ' ' + css);
+      return String(inserted.length);
+    },
+    removeInsertedCSS: async (key: string) => {
+      removed.push(key);
+    },
+  });
+  glass.track(page);
+  page.emit('dom-ready');
+  assert.equal(inserted.length, 0);
+  glass.setEnabled(true);
+  glass.setEnabled(true);
+  assert.equal(inserted.length, 1);
+  assert.match(inserted[0]!, /^user\s+:root.*will-change: opacity/);
+  assert.match(inserted[0]!, /\[popover\]/);
+  assert.match(inserted[0]!, /::backdrop.*backdrop-filter: none !important/);
+  page.emit('dom-ready');
+  assert.equal(inserted.length, 2);
+  glass.setEnabled(false);
+  await Promise.resolve();
+  assert.deepEqual(removed, ['2']);
+  page.emit('destroyed');
+  glass.setEnabled(true);
+  assert.equal(inserted.length, 2);
 });

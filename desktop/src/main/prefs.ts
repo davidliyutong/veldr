@@ -134,6 +134,7 @@ export function applySettings(state: MainState, s: ShellSettings, rebuildMenu: (
   const nextMaterial = state.screenshotMode.disableMaterial ? DEFAULT_MATERIAL : s.material;
   if (nextMaterial !== state.material) {
     state.material = nextMaterial;
+    if (state.platform === 'darwin') state.adapters.browserVibrancy.setEnabled(!!drawnMaterial(state)?.vibrancy);
     if (state.mainWindow) applyMaterial(state, state.mainWindow);
     for (const entry of state.detachedWindows.values()) applyMaterial(state, entry.win);
   }

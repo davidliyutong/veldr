@@ -24,7 +24,7 @@
 //   overlay it was opened from (a list in a dialog above the dialog): the
 //   stack writes its z-index from the layer's variable.
 // - Each is marked data-float, so native views (the browser's, VS Code's)
-//   leave a hole for it (lib/nativeViews.ts).
+//   can account for it. Passive hints yield to the views (lib/nativeViews.ts).
 //
 // A module, not a React context: imperative overlays mount roots of their
 // own (Picker's pick()), and each window (the detached tab's) has its own.

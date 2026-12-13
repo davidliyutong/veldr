@@ -3,9 +3,11 @@
 import type { BrowserWindow, ContextMenuParams, Session, WebContents, WebContentsView } from 'electron';
 import type { BrowserHostWindowLike, BrowserSessionLike, BrowserWebContentsLike, BrowserWebContentsViewLike } from '../browserHost';
 import type { VscodeHostWindowLike, VscodeSessionLike, VscodeWebContentsLike, VscodeWebContentsViewLike } from '../vscodeHost';
+import { BrowserVibrancy } from '../browser/vibrancy';
 import { MAIN_WINDOW_ID, type MainState } from './state';
 
 export class ElectronAdapters {
+  readonly browserVibrancy = new BrowserVibrancy();
   private readonly managedBrowserSessions = new WeakSet<Session>();
   private readonly managedVscodeSessions = new WeakSet<Session>();
   private readonly rawViews = new WeakMap<object, WebContentsView>();

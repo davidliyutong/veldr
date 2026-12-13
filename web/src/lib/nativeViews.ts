@@ -2,12 +2,13 @@
 // Electron WebContentsView surfaces (Browser tabs and isolated-origin VS Code
 // panes). Builds on SlotTracker's frame-sync model so every native view calls
 // `place(viewId, rect | null)` at most once per animation frame and hides
-// whenever any visible floating layer (`[data-float]`) intersects its slot.
+// whenever a blocking floating layer (`[data-float]`) intersects its slot.
 // A float at the window's edge that only tells something and goes by itself
 // (`data-float="edge"`: a toast) does not hide a view: the view gives way to
 // it, keeping the larger part of its slot beside the float, and so stays
 // loaded and on screen for as long as the float shows.
 
+import { publishNativeRects } from './nativeHints';
 import type { ViewRect } from '../host';
 import { measureElementRect, slotTrackerFor, type SlotHandle, type SlotRect } from '../vt/slotTracker';
 
@@ -77,7 +78,7 @@ export function visibleFloatRects(doc: Document): FloatBounds[] {
   const nodes = doc.querySelectorAll<HTMLElement>('[data-float]');
   for (let i = 0; i < nodes.length; i++) {
     const el = nodes[i]!;
-    if (!isFloatVisible(el)) continue;
+    if (el.dataset.float === 'hint' || !isFloatVisible(el)) continue;
     const r = el.getBoundingClientRect();
     if (r.width > 0 && r.height > 0) {
       const edge = el.getAttribute('data-float') === EDGE_FLOAT;
@@ -414,10 +415,16 @@ export class NativeViewCoordinator {
       entry.hasPlaced = true;
       entry.place(null);
     }
+    const changed = shows.length || hides.length || this.pendingHides.size;
     if (this.pendingHides.size > 0) {
       const toHide = [...this.pendingHides.values()];
       this.pendingHides.clear();
       for (const { place } of toHide) place(null);
+    }
+    if (changed) {
+      const views: ViewRect[] = [];
+      for (const { lastPlaced } of this.slots.values()) if (lastPlaced) views.push(lastPlaced);
+      publishNativeRects(this.doc, views);
     }
   }
 
@@ -439,6 +446,7 @@ export class NativeViewCoordinator {
       entry.slotHandle.dispose();
     }
     this.slots.clear();
+    publishNativeRects(this.doc, []);
   }
 }
 
