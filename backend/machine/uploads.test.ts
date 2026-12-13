@@ -110,6 +110,10 @@ describe('LeasedUploadStore & pending leases', () => {
       limit: total + 1024,
       uploadId,
       offset: lease!.offset,
+      prefixCheckCancelled: () => false,
+      onReady: async (ready) => {
+        expect(ready?.prefixSha256).toBe(sha256(payload.subarray(0, cutoff)));
+      },
       totalBytes: total,
       sourceFingerprint: fp,
     });
@@ -245,6 +249,68 @@ describe('LeasedUploadStore & pending leases', () => {
 
     // Original partial file is untouched at 1024 bytes.
     expect((await store.query('lease-check-00001'))?.offset).toBe(1024);
+  });
+
+  test('post-interrupt and incomplete-upload quota sweeps run after clearing active status', async () => {
+    const root = tempDir('uploads-post-sweep-');
+    const hostDir = join(root, 'host');
+    const baseDir = join(root, 'data');
+    const targetDir = join(root, 'work');
+    mkdirSync(hostDir, { recursive: true, mode: 0o700 });
+    mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+
+    let clock = 3_000_000_000_000;
+    // Tight 500-byte quota: a single 600-byte interrupted upload must itself be
+    // eligible for eviction once its active token is cleared (not skipped as active).
+    const store = new LeasedUploadStore({ hostDir, baseDir, maxStagedBytes: 500, now: () => clock });
+    const data = Buffer.alloc(1024, 0x33);
+
+    await expect(
+      store.receiveAndCommit({
+        path: join(targetDir, 'over-quota-cut.bin'),
+        chunks: chunkReaderOf(data.subarray(0, 600), { cut: true }),
+        limit: 4096,
+        uploadId: 'lease-over-cut001',
+        totalBytes: 1024,
+        offset: 0,
+      }),
+    ).rejects.toThrow();
+    // Because sweep ran after active.delete(), the 600-byte staged file was evicted under the 500-byte cap.
+    expect(await readLeaseNote(hostDir, 'lease-over-cut001')).toBeNull();
+    expect(readdirSync(targetDir)).toEqual([]);
+
+    // Same for the `incomplete` (clean EOF with size < totalBytes) branch:
+    // keep a 400-byte partial first, then another 400-byte incomplete upload
+    // (total 800 > 500) must trigger quota sweep and evict the older lease.
+    await expect(
+      store.receiveAndCommit({
+        path: join(targetDir, 'inc-old.bin'),
+        chunks: chunkReaderOf(data.subarray(0, 400), { cut: false }),
+        limit: 4096,
+        uploadId: 'lease-inc-old0001',
+        totalBytes: 1024,
+        offset: 0,
+      }),
+    ).rejects.toMatchObject({ code: 'incomplete', status: 409 });
+    const oldIncNote = await readLeaseNote(hostDir, 'lease-inc-old0001');
+    expect(oldIncNote).not.toBeNull();
+
+    clock += 5_000;
+    await expect(
+      store.receiveAndCommit({
+        path: join(targetDir, 'inc-new.bin'),
+        chunks: chunkReaderOf(data.subarray(0, 400), { cut: false }),
+        limit: 4096,
+        uploadId: 'lease-inc-new0002',
+        totalBytes: 1024,
+        offset: 0,
+      }),
+    ).rejects.toMatchObject({ code: 'incomplete', status: 409 });
+
+    expect(await readLeaseNote(hostDir, 'lease-inc-old0001')).toBeNull();
+    expect(existsSync(oldIncNote!.path)).toBe(false);
+    expect(await readLeaseNote(hostDir, 'lease-inc-new0002')).not.toBeNull();
   });
 });
 

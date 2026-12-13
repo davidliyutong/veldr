@@ -102,9 +102,11 @@ export class Rates {
     if (!anchor) return null;
     const dtMs = now - anchor.at;
     if (dtMs < 0 || dtMs >= MAX_RATE_WINDOW_MS) {
-      this.cpuAnchor = { at: now, ticks: cur };
+      // A concurrent poll must also wait for a fresh pair instead of
+      // computing a rate over the few ticks since expiry.
+      this.cpuAnchor = null;
       this.cpuCached = null;
-      return dtMs >= MAX_RATE_WINDOW_MS && cur.total.total > anchor.ticks.total.total ? cpuRateBetween(anchor.ticks, cur) : null;
+      return null;
     }
     if (dtMs < this.minWindowMs) {
       if (this.cpuCached !== null) return this.cpuCached;

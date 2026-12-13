@@ -20,7 +20,7 @@ export interface SwitchboardDeps {
   machines: Machines;
   logger: Logger;
   audit: Audit;
-  presence?: Pick<PresenceArbitrator, 'touchImplicitDesktopInput'>;
+  presence?: Pick<PresenceArbitrator, 'touchImplicitDesktopInput'> & Partial<Pick<PresenceArbitrator, 'removeDesktopSession'>>;
   hc?: HCSource;
   embeddedHC?: (os: string, arch: string) => Promise<string | null>;
   paneEnv: (m: Machine, o?: { gpu?: string }) => Record<string, string> | undefined;

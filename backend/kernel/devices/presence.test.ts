@@ -541,4 +541,73 @@ describe('PresenceArbitrator & HubPushNotifier', () => {
     mobile.close();
     presence.close();
   });
+
+  test('8. implicit desktop input is scoped per device/connection: last desktop disconnect clears suppression and cross-device lock preserves other device activity', async () => {
+    const r = await createRig();
+    try {
+      const phone = r.phones.get('owner')!;
+      const inactiveUsers: string[] = [];
+      r.presence.onDesktopInactive((u) => inactiveUsers.push(u));
+
+      // (a) Single desktop open + implicit terminal/chat input on same computer ->
+      // disconnecting that last desktop immediately ends mobile suppression (does NOT linger 90s).
+      r.presence.reportDesktop({
+        sessionId: 'desk-1',
+        client: 'desktop',
+        deviceClass: 'desktop',
+        idleMs: 0,
+        focused: true,
+      });
+      r.presence.touchImplicitDesktopInput({
+        client: 'desktop',
+        deviceClass: 'desktop',
+        sessionId: 'term-desk-1',
+      });
+      expect(r.presence.decideMobilePush(phone)).toBe('hold_desktop_active');
+
+      r.presence.removeDesktopSession('desk-1');
+      expect(r.presence.decideMobilePush(phone)).toBe('deliver_now');
+      expect(inactiveUsers).toContain('owner');
+
+      // (b) Cross-device screen lock: Linux has implicit input (deviceId: dev_linux) while Mac (deviceId: dev_mac) locks.
+      // Locking Mac MUST NOT wipe Linux's implicit input; only locking/disconnecting Linux ends suppression.
+      r.presence.reportDesktop({
+        sessionId: 'mac-win',
+        client: 'remote',
+        user: 'owner',
+        deviceClass: 'desktop',
+        deviceId: 'dev_mac',
+        idleMs: 0,
+        focused: false,
+      });
+      r.presence.touchImplicitDesktopInput({
+        client: 'remote',
+        user: 'owner',
+        deviceClass: 'desktop',
+        deviceId: 'dev_linux',
+        sessionId: 'term-linux-1',
+      });
+      expect(r.presence.decideMobilePush(phone)).toBe('hold_desktop_active');
+
+      // Mac locks its screen -> Linux's implicit input remains active!
+      r.presence.reportDesktop({
+        sessionId: 'mac-win',
+        client: 'remote',
+        user: 'owner',
+        deviceClass: 'desktop',
+        deviceId: 'dev_mac',
+        idleMs: 0,
+        focused: false,
+        screenLocked: true,
+      });
+      expect(r.presence.decideMobilePush(phone)).toBe('hold_desktop_active');
+
+      // Closing the standalone Linux terminal connection immediately releases suppression.
+      r.presence.removeDesktopSession('term-linux-1');
+      expect(r.presence.decideMobilePush(phone)).toBe('deliver_now');
+    } finally {
+      r.notifier.close();
+      r.presence.close();
+    }
+  });
 });

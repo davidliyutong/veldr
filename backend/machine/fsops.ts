@@ -19,7 +19,7 @@ import { write } from '#shared/lib/streamio.ts';
 import { ChunkReader, ChunkWriter, MAX_INLINE, writeLine, type Header, type Reply, type Stat } from '#shared/proto/agentproto/index.ts';
 import type { Conn } from './stream.ts';
 import { folders, type DirEntry } from './sys/dirnames.ts';
-import { LeasedUploadStore, uploadErrorOf } from './uploads.ts';
+import { LeasedUploadStore, prefixSha256, uploadErrorOf } from './uploads.ts';
 
 const { basename, extname, join } = posix;
 
@@ -182,7 +182,8 @@ export async function serveFS(
         if (offset < 0 || offset > fi.size) return await writeLine(st, fail('offset out of range'));
         let length = h.length ?? 0;
         if (length <= 0 || offset + length > fi.size) length = fi.size - offset;
-        await writeLine(st, { ok: true, stat: statOf(path, fi, false) });
+        const digest = h.verify_prefix && offset > 0 ? await prefixSha256(fh.fd, offset, () => st.destroyed) : undefined;
+        await writeLine(st, { ok: true, stat: statOf(path, fi, false), prefix_sha256: digest });
         if (length === 0) return;
         owned = false;
         await copyOut(fh.createReadStream({ start: offset, end: offset + length - 1, highWaterMark: 256 << 10 }), st);
@@ -250,12 +251,14 @@ async function serveFsWrite(conn: Conn, h: Header, path: string, pending?: strin
       offset: h.offset,
       totalBytes: h.total_bytes,
       sourceFingerprint: h.source_fingerprint,
+      prefixCheckCancelled: h.verify_prefix ? () => st.destroyed : undefined,
       earlyReply: h.early_reply,
       pending,
       onReady: async (lease) => {
         st.growWindow?.(BULK_STREAM_WINDOW);
         await writeLine(st, {
           ok: true,
+          prefix_sha256: lease?.prefixSha256,
           ...(lease
             ? {
                 upload: {

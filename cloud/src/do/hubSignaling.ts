@@ -118,19 +118,43 @@ export class HubSignalingDO {
     return next;
   }
 
-  private getHubSink(): SignalSocketSink | null {
-    const hubs = this.ctx.getWebSockets('role:hub');
-    for (let i = hubs.length - 1; i >= 0; i--) {
-      const sink = toSink(hubs[i]!);
-      if (sink) return sink;
+  private isOpen(ws: WebSocket): boolean {
+    return !this.closedSockets.has(ws) && (typeof ws.readyState !== 'number' || ws.readyState === 1);
+  }
+
+  private openSocket(ws: WebSocket): SignalSocketSink | null {
+    return this.isOpen(ws) ? toSink(ws) : null;
+  }
+
+  private currentHub(sink: SignalSocketSink, stored: PersistedHubPresence | undefined): boolean {
+    const a = sink.attachment;
+    return a.role === 'hub' && (!stored || (stored.online && a.hubId === stored.hubId && (a.generation ?? 0) === stored.generation));
+  }
+
+  private getActiveHubSinks(stored: PersistedHubPresence | undefined, exclude?: WebSocket): SignalSocketSink[] {
+    const out: SignalSocketSink[] = [];
+    for (const ws of this.ctx.getWebSockets('role:hub')) {
+      if (ws === exclude) continue;
+      const sink = this.openSocket(ws);
+      if (sink && this.currentHub(sink, stored)) out.push(sink);
     }
-    return null;
+    return out;
+  }
+
+  private getHubSink(stored: PersistedHubPresence | undefined): SignalSocketSink | null {
+    let best: SignalSocketSink | null = null;
+    for (const sink of this.getActiveHubSinks(stored)) {
+      if (!best || (sink.attachment.generation ?? 0) >= (best.attachment.generation ?? 0)) {
+        best = sink;
+      }
+    }
+    return best;
   }
 
   private getClientSink(peerId: string): SignalSocketSink | null {
     const matches = this.ctx.getWebSockets(`peer:${peerId}`);
     for (const ws of matches) {
-      const sink = toSink(ws);
+      const sink = this.openSocket(ws);
       if (sink && sink.attachment.role === 'client') return sink;
     }
     return null;
@@ -139,7 +163,7 @@ export class HubSignalingDO {
   private getAllClientSinks(): SignalSocketSink[] {
     const out: SignalSocketSink[] = [];
     for (const ws of this.ctx.getWebSockets('role:client')) {
-      const sink = toSink(ws);
+      const sink = this.openSocket(ws);
       if (sink) out.push(sink);
     }
     return out;
@@ -149,7 +173,8 @@ export class HubSignalingDO {
     const url = new URL(request.url);
 
     if (request.method === 'GET' && url.pathname === '/status') {
-      const hubOnline = this.getHubSink() !== null;
+      const stored = await this.ctx.storage.get<PersistedHubPresence>(STORAGE_KEY_PRESENCE);
+      const hubOnline = this.getHubSink(stored) !== null;
       const clients = this.getAllClientSinks().map((s) => ({
         peerId: s.attachment.peerId,
         deviceId: s.attachment.deviceId,
@@ -168,7 +193,7 @@ export class HubSignalingDO {
       if (!body.deviceId) {
         return new Response(JSON.stringify({ error: 'missing_device_id' }), { status: 400 });
       }
-      const revokedCount = this.disconnectDevice(body.deviceId);
+      const revokedCount = await this.disconnectDevice(body.deviceId);
       return new Response(JSON.stringify({ ok: true, revokedSockets: revokedCount }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
@@ -224,7 +249,10 @@ export class HubSignalingDO {
           await this.ctx.storage.setAlarm(connectNow + this.presenceCheckIntervalMs);
 
           // Supersede any stale hub connection cleanly before registering the new one.
+          // Record it in closedSockets immediately so a lingering CLOSING socket can
+          // never keep the hub ghost-online or intercept routed messages.
           for (const existing of this.ctx.getWebSockets('role:hub')) {
+            this.closedSockets.add(existing);
             try {
               existing.close(4001, 'superseded');
             } catch {
@@ -292,7 +320,8 @@ export class HubSignalingDO {
       this.ctx.acceptWebSocket(server, tags);
       (server as HibernatableWebSocket).serializeAttachment(attachment);
 
-      const hubSink = this.getHubSink();
+      const stored = await this.ctx.storage.get<PersistedHubPresence>(STORAGE_KEY_PRESENCE);
+      const hubSink = this.getHubSink(stored);
       sendSignalJson(server, {
         type: 'welcome',
         hubId,
@@ -332,6 +361,7 @@ export class HubSignalingDO {
         if (sink?.attachment.role === 'hub' && sink.attachment.hubId) {
           fallbackHub = { hubId: sink.attachment.hubId, generation: sink.attachment.generation ?? 0 };
         }
+        this.closedSockets.add(ws);
         sendSignalJson(ws, { type: 'revoked', reason });
         try {
           ws.close(4003, reason);
@@ -362,14 +392,16 @@ export class HubSignalingDO {
     });
   }
 
-  disconnectDevice(deviceId: string): number {
+  async disconnectDevice(deviceId: string): Promise<number> {
+    const stored = await this.ctx.storage.get<PersistedHubPresence>(STORAGE_KEY_PRESENCE);
     const now = this.now();
     const targets = this.ctx.getWebSockets(`device:${deviceId}`);
-    const hubSink = this.getHubSink();
+    const hubSink = this.getHubSink(stored);
     let count = 0;
 
     for (const ws of targets) {
       const sink = toSink(ws);
+      this.closedSockets.add(ws);
       sendSignalJson(ws, { type: 'revoked', reason: 'device_revoked' });
       try {
         ws.close(4003, 'device_revoked');
@@ -396,23 +428,30 @@ export class HubSignalingDO {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    const sender = toSink(ws);
-    if (!sender) {
-      sendSignalJson(ws, { type: 'error', code: 'uninitialized_peer', message: 'Peer metadata missing' });
-      try {
-        ws.close(4002, 'uninitialized_peer');
-      } catch {
-        // ignore
+    // A queued message can outlive its connection and even the DO instance.
+    // Check the persisted generation in the same order as reconnects and closes.
+    await this.runSerializedPresence(async () => {
+      const stored = await this.ctx.storage.get<PersistedHubPresence>(STORAGE_KEY_PRESENCE);
+      if (!this.isOpen(ws)) return;
+      const sender = toSink(ws);
+      if (!sender) {
+        sendSignalJson(ws, { type: 'error', code: 'uninitialized_peer', message: 'Peer metadata missing' });
+        try {
+          ws.close(4002, 'uninitialized_peer');
+        } catch {
+          // ignore
+        }
+        return;
       }
-      return;
-    }
 
-    routeSignalMessage({
-      sender,
-      raw: message,
-      getHubSocket: () => this.getHubSink(),
-      getClientSocket: (peerId) => this.getClientSink(peerId),
-      now: this.now(),
+      if (sender.attachment.role === 'hub' && !this.currentHub(sender, stored)) return;
+      routeSignalMessage({
+        sender,
+        raw: message,
+        getHubSocket: () => this.getHubSink(stored),
+        getClientSocket: (peerId) => this.getClientSink(peerId),
+        now: this.now(),
+      });
     });
   }
 
@@ -427,7 +466,8 @@ export class HubSignalingDO {
   async alarm(): Promise<void> {
     await this.runSerializedPresence(async () => {
       const now = this.now();
-      const activeHubs = this.ctx.getWebSockets('role:hub');
+      const stored = await this.ctx.storage.get<PersistedHubPresence>(STORAGE_KEY_PRESENCE);
+      const activeHubs = this.getActiveHubSinks(stored);
       if (activeHubs.length > 0) {
         // Hub signaling socket is still live (even after >1h without heartbeats):
         // keep it online and reschedule the next periodic fallback check.
@@ -435,7 +475,6 @@ export class HubSignalingDO {
         return;
       }
 
-      const stored = await this.ctx.storage.get<PersistedHubPresence>(STORAGE_KEY_PRESENCE);
       if (!stored || !stored.online) return;
 
       await setHubOfflineIfGeneration(this.db, stored.hubId, stored.generation, now);
@@ -465,12 +504,13 @@ export class HubSignalingDO {
     if (sink.attachment.role === 'hub') {
       await this.runSerializedPresence(async () => {
         const now = this.now();
-        // Only go offline if no newer hub socket is still active.
-        const remainingHubs = this.ctx.getWebSockets('role:hub').filter((other) => other !== ws);
-        if (remainingHubs.length > 0) return;
-
         const stored = await this.ctx.storage.get<PersistedHubPresence>(STORAGE_KEY_PRESENCE);
         const generation = sink.attachment.generation ?? 0;
+
+        // Only stay online if another live hub socket of at least the current
+        // generation is still active (never count lingering superseded sockets).
+        const remainingHubs = this.getActiveHubSinks(stored, ws);
+        if (remainingHubs.length > 0) return;
 
         // If a newer connection generation was already issued (e.g. immediate reconnect),
         // do not clobber its online state or cancel its alarm.
@@ -499,7 +539,8 @@ export class HubSignalingDO {
     }
 
     const now = this.now();
-    const hubSink = this.getHubSink();
+    const stored = await this.ctx.storage.get<PersistedHubPresence>(STORAGE_KEY_PRESENCE);
+    const hubSink = this.getHubSink(stored);
     if (hubSink) {
       sendSignalJson(hubSink, {
         type: 'peer_left',

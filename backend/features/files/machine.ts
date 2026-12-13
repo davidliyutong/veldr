@@ -483,6 +483,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
               offset: p.offset,
               totalBytes: p.totalBytes,
               sourceFingerprint: p.sourceFingerprint,
+              prefixCheckCancelled: p.verifyPrefix ? () => s.stream.destroyed : undefined,
               earlyReply: p.earlyReply,
               onReady: async (lease) => {
                 s.stream.growWindow?.(BULK_STREAM_WINDOW);

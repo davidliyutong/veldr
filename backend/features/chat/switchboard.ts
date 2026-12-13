@@ -58,7 +58,7 @@ export interface SwitchboardOptions {
   /** Whether a chat was explicitly handed over to a successor and is read-only. */
   isReadOnly?: (m: string, chatId: string) => boolean;
   /** Implicit desktop input renewal when non-mobile pages send chat commands. */
-  presence?: Pick<PresenceArbitrator, 'touchImplicitDesktopInput'>;
+  presence?: Pick<PresenceArbitrator, 'touchImplicitDesktopInput'> & Partial<Pick<PresenceArbitrator, 'removeDesktopSession'>>;
 }
 
 /** The id of the one command of a handoff's connection. */

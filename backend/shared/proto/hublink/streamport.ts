@@ -23,6 +23,21 @@ const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
 
 const OVERSIZE_JSON = utf8Encoder.encode(JSON.stringify({ t: 'oversize' } satisfies ChannelControl));
+const MAX_BYPASS_CONTROL_BYTES = 256;
+
+/** Allows small opposite-direction HTTP bridge control frames (`credit` for
+ * the reverse body pump and `abort` for prompt cancellation, including older
+ * peers that emit `{t:'abort'}` + FIN without L1 CANCEL) to bypass receive-side
+ * pause while keeping `chunk`, `end` and `error` strictly ordered and bounded. */
+function isBypassBridgeControl(payload: Uint8Array, aux: number): boolean {
+  if (aux !== AUX_JSON || payload.byteLength === 0 || payload.byteLength > MAX_BYPASS_CONTROL_BYTES) return false;
+  try {
+    const parsed = JSON.parse(utf8Decoder.decode(payload)) as { t?: unknown } | null;
+    return typeof parsed === 'object' && parsed !== null && (parsed.t === 'credit' || parsed.t === 'abort');
+  } catch {
+    return false;
+  }
+}
 
 /** Adapts a hublink MuxStream to the bridge's Port interface. */
 export class HublinkStreamPort implements Port {
@@ -60,7 +75,7 @@ export class HublinkStreamPort implements Port {
   }
 
   pause(): void {
-    if (!this.localClosed && !this.remoteClosed) this.stream.pause();
+    if (!this.localClosed && !this.remoteClosed) this.stream.pause(isBypassBridgeControl);
   }
 
   resume(): void {

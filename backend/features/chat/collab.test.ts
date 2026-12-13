@@ -69,6 +69,72 @@ describe('collaborating chats', () => {
     expect(deleted).toEqual([`gpu/${id}`]);
   });
 
+  for (const failure of ['registration', 'supersede', 'missing']) {
+    test(`a failed ${failure} leaves handover retryable and removes the uncommitted successor`, async () => {
+      const id = chat.newChatID();
+      let fail = true;
+      const ended: string[] = [];
+      const r = await start({
+        host: (h) => {
+          h.chats.set(id, testChat({ id, kind: 'claude' }));
+        },
+        collabChats: {
+          enabled: () => true,
+          workspaceOf: () => 'w_on',
+          started: () => {
+            if (fail && failure === 'registration') throw new Error('registration failed');
+          },
+          deleted: (_m, chatId) => {
+            ended.push(chatId);
+          },
+          supersede: () => {
+            if (fail && failure === 'supersede') throw new Error('transaction failed');
+            if (fail && failure === 'missing') return undefined;
+            return { redirectedMessages: 1, reparentedChildren: [], activeWorkers: [] };
+          },
+        },
+      });
+      const send = () => r.call('POST', m('switch'), JSON.stringify({ chat: id, workspace: 'w_on', targetKind: 'codex', handover: true }));
+      expect((await send())[0]).toBeGreaterThanOrEqual(400);
+      const deleted = r.host.requests.find((req) => req.op === chat.Op.Delete);
+      expect(deleted?.chat).toBeTruthy();
+      expect(deleted?.chat).not.toBe(id);
+      expect(ended).toContain(deleted?.chat as string);
+      fail = false;
+      const [status, body] = await send();
+      expect(status).toBe(200);
+      expect(body.handover).toMatchObject({ redirectedMessages: 1 });
+    });
+  }
+
+  test('a notification error after commit never deletes the authoritative successor', async () => {
+    const id = chat.newChatID();
+    let successor: string | undefined;
+    const r = await start({
+      host: (h) => {
+        h.chats.set(id, testChat({ id, kind: 'claude' }));
+      },
+      collabChats: {
+        enabled: () => true,
+        workspaceOf: () => 'w_on',
+        started: () => {},
+        deleted: () => {},
+        supersededBy: () => successor,
+        supersede: (_m, _ws, _id, made) => {
+          successor = made.id;
+          throw new Error('notification failed');
+        },
+      },
+    });
+    const send = () => r.call('POST', m('switch'), JSON.stringify({ chat: id, workspace: 'w_on', targetKind: 'codex', handover: true }));
+    const [status, body] = await send();
+    expect(status).toBe(200);
+    expect(successor).toBeTruthy();
+    expect(body.handover).toMatchObject({ toSessionId: successor });
+    expect(r.host.requests.some((req) => req.op === chat.Op.Delete)).toBe(false);
+    expect((await send())[0]).toBe(409);
+  });
+
   test('fork and switch with omitted workspace inherit effectiveWs for collab, supersede, workspaceEnv, and collabEnv', async () => {
     const started: Array<Parameters<CollabChats['started']>[1]> = [];
     const superseded: Array<{ machine: string; workspace: string; fromId: string; toId: string }> = [];

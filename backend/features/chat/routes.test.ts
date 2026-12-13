@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { join } from 'node:path';
 import * as agentkinds from '#shared/agents/kinds.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { checkGuarded, type TestHub } from '#kernel/testing.ts';
+import { SavedHandoverStore } from './handover.ts';
 import { hostSettings } from './settings.ts';
 import { rig, testChat, type Rig, type RigOptions } from './testing.ts';
 
@@ -784,5 +787,87 @@ describe('routes', () => {
     [code, out] = await r.call('POST', m('new'), JSON.stringify({ kind: 'agy', cwd: '/w', options: { mode: 'auto' } }));
     expect(code).toBe(200);
     expect(r.host.requests.at(-1)).toMatchObject({ op: chat.Op.New, kind: 'agy', options: { mode: 'auto' } });
+  });
+
+  test('handover serializes concurrent requests, fails & rolls back when Op.Close fails, and persists read-only state across restart without collab', async () => {
+    const dir = tempDir('chat-handover-db-');
+    const dbFile = join(dir, 'hub.db');
+
+    // 1. Concurrent POST /switch { handover: true } requests on the same chat:
+    // only one succeeds with 200 and runs Op.Switch; the second is rejected with 409 busy.
+    const srcId = chat.newChatID();
+    let releaseSwitch!: () => void;
+    const switchGate = new Promise<void>((resolve) => {
+      releaseSwitch = resolve;
+    });
+    const store1 = new SavedHandoverStore(dbFile, () => {});
+    let switchStarted!: () => void;
+    const onSwitchStarted = new Promise<void>((resolve) => {
+      switchStarted = resolve;
+    });
+    const r1 = await start({
+      handovers: store1,
+      host: (h) => {
+        h.chats.set(srcId, testChat({ id: srcId, kind: 'claude' }));
+        h.beforeRequest = async (req) => {
+          if (req.op === chat.Op.Switch) {
+            switchStarted();
+            await switchGate;
+          }
+        };
+      },
+    });
+    const p1 = r1.call('POST', m('switch'), JSON.stringify({ chat: srcId, targetKind: 'codex', handover: true }));
+    await onSwitchStarted;
+    // Second request arrives while first is in-flight -> must fail synchronously with 409 busy.
+    const [s2, b2] = await r1.call('POST', m('switch'), JSON.stringify({ chat: srcId, targetKind: 'codex', handover: true }));
+    expect([s2, b2.error]).toEqual([409, 'busy']);
+    releaseSwitch();
+    const [s1, b1] = await p1;
+    expect(s1).toBe(200);
+    const successorId = (b1.chat as chat.Chat).id;
+    expect(r1.host.requests.filter((req) => req.op === chat.Op.Switch)).toHaveLength(1);
+    expect(b1.handover).toMatchObject({ fromSessionId: srcId, toSessionId: successorId });
+
+    // 2. Restart hub (fresh SavedHandoverStore on same SQLite DB, no collabChats):
+    // source chat remains read-only (POST /handoff -> 409 handed_over, second handover -> 409 already_superseded).
+    const store2 = new SavedHandoverStore(dbFile, () => {});
+    const r2 = await start({
+      handovers: store2,
+      host: (h) => {
+        h.chats.set(srcId, testChat({ id: srcId, kind: 'claude' }));
+      },
+    });
+    const [hoStatus, hoBody] = await r2.call('POST', m(`handoff?chat=${srcId}`));
+    expect([hoStatus, hoBody.error]).toEqual([409, 'handed_over']);
+    const [dupStatus, dupBody] = await r2.call('POST', m('switch'), JSON.stringify({ chat: srcId, targetKind: 'codex', handover: true }));
+    expect([dupStatus, dupBody.error]).toEqual([409, 'already_superseded']);
+
+    // 3. Real Op.Close failure during handover must NOT report 200 or mark source handed over,
+    // rolls back the newly created successor chat, and allows clean retry once Op.Close recovers.
+    const srcCloseFail = chat.newChatID();
+    const r3 = await start({
+      host: (h) => {
+        h.chats.set(srcCloseFail, testChat({ id: srcCloseFail, kind: 'claude' }));
+        h.reqErr.set(chat.Op.Close, { code: chat.Code.Failed, message: 'agent stuck' });
+      },
+    });
+    const [failStatus, failBody] = await r3.call(
+      'POST',
+      m('switch'),
+      JSON.stringify({ chat: srcCloseFail, targetKind: 'codex', handover: true }),
+    );
+    expect([failStatus, failBody.error]).toEqual([502, 'failed']);
+    // Best-effort Op.Delete cleaned up the uncommitted successor chat.
+    expect(r3.host.requests.some((req) => req.op === chat.Op.Delete)).toBe(true);
+    // Source chat was NOT marked handed over; once Op.Close recovers, handover succeeds cleanly.
+    r3.host.reqErr.delete(chat.Op.Close);
+    const [okStatus, okBody] = await r3.call(
+      'POST',
+      m('switch'),
+      JSON.stringify({ chat: srcCloseFail, targetKind: 'codex', handover: true }),
+    );
+    expect(okStatus).toBe(200);
+    expect(okBody.handover).toMatchObject({ fromSessionId: srcCloseFail });
   });
 });

@@ -20,7 +20,7 @@
 //     can abort upstream HTTP reads within milliseconds; when absent (older
 //     hub), remaining chunks are drained before returning the error so the
 //     yamux stream never deadlocks.
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   close,
   constants,
@@ -89,6 +89,7 @@ export interface UploadSessionSpec {
 }
 
 export interface UploadLeaseState {
+  readonly prefixSha256?: string;
   readonly uploadId: string;
   readonly offset: number;
   readonly totalBytes: number;
@@ -135,6 +136,8 @@ export interface ReceiveUploadOptions {
   readonly totalBytes?: number;
   /** Client-computed source fingerprint validated across resume attempts. */
   readonly sourceFingerprint?: string;
+  /** Request a digest of the open staging descriptor, cancellable on disconnect. */
+  readonly prefixCheckCancelled?: () => boolean;
   /** When true (hub supports concurrent reply reading), stop reading chunks immediately on error. */
   readonly earlyReply?: boolean;
   /** Agent data dir used as fallback staging when replacing inside a read-only parent directory. */
@@ -202,6 +205,20 @@ function removeOwn(p: string, fd: number): void {
   } catch {
     // gone
   }
+}
+
+/** Positional reads leave the descriptor ready for the actual transfer. */
+export async function prefixSha256(fd: number, length: number, cancelled: () => boolean): Promise<string> {
+  const hash = createHash('sha256');
+  const buf = Buffer.allocUnsafe(256 << 10);
+  for (let pos = 0; pos < length;) {
+    if (cancelled()) throw new Fail('cancelled', 499, 'prefix verification cancelled');
+    const { bytesRead } = await readAsync(fd, buf, 0, Math.min(buf.length, length - pos), pos);
+    if (!bytesRead) throw new Fail('upload_mismatch', 409, 'file shortened during prefix verification');
+    hash.update(buf.subarray(0, bytesRead));
+    pos += bytesRead;
+  }
+  return hash.digest('hex');
 }
 
 function fileSource(fd: number, size: number): UploadSource {
@@ -588,6 +605,7 @@ export class LeasedUploadStore {
 
       const leaseState: UploadLeaseState | undefined = leaseNote
         ? {
+            ...(opts.prefixCheckCancelled && size > 0 ? { prefixSha256: await prefixSha256(fd, size, opts.prefixCheckCancelled) } : {}),
             uploadId: leaseNote.uploadId,
             offset: size,
             totalBytes: leaseNote.totalBytes ?? 0,
@@ -628,8 +646,6 @@ export class LeasedUploadStore {
           leaseNote.leaseUntil = this.now() + this.leaseMs;
           await writeLeaseNote(hostDir, leaseNote).catch(() => {});
           keepForResume = true;
-          // Enforce quota after persisting a partial upload so staged bytes stay bounded.
-          void this.sweep(hostDir).catch(() => {});
         }
         throw e;
       }
@@ -689,6 +705,11 @@ export class LeasedUploadStore {
       }
       if (opts.uploadId && this.active.get(opts.uploadId) === activeToken) {
         this.active.delete(opts.uploadId);
+      }
+      if (keepForResume && hostDir) {
+        // Enforce quota after closing fd and releasing active status so both
+        // interrupted and incomplete staged uploads participate in LRU eviction.
+        await this.sweep(hostDir).catch(() => {});
       }
     }
   }

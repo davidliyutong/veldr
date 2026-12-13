@@ -188,9 +188,9 @@ export function queueUploads(m: string, files: readonly UploadSource[], dir?: st
 }
 
 function syncFingerprintOf(file: UploadSource): string {
-  return !isRemoteFile(file)
-    ? `v1:${file.size}:${typeof file.lastModified === 'number' ? file.lastModified : 0}`
-    : `remote:${file.machine ?? ''}:${file.path ?? ''}:${file.size}`;
+  if (!isRemoteFile(file)) return `v1:${file.size}:${typeof file.lastModified === 'number' ? file.lastModified : 0}`;
+  const mtimePart = typeof file.mtime === 'number' && Number.isFinite(file.mtime) ? `:${file.mtime}` : '';
+  return `remote:${file.machine ?? ''}:${file.path ?? ''}:${file.size}${mtimePart}`;
 }
 
 /** Uploads a queued file and returns its path on the machine: into its
@@ -303,6 +303,7 @@ export async function runUpload(
   let needResolveOffset = Boolean(resumeState);
   let offset = 0;
   let autoAttempt = 0;
+  let mismatchRetried = false;
   for (;;) {
     try {
       if (needResolveOffset) {
@@ -316,6 +317,17 @@ export async function runUpload(
       if (e instanceof UploadCancelled) {
         end(id, { status: 'cancelled' });
         return undefined;
+      }
+      if (offset > 0 && !mismatchRetried && e instanceof ApiError && e.code === 'upload_mismatch') {
+        // Server detected the source version changed (e.g. remote file edited
+        // in place with the same size): discard stale partial lease and restart cleanly from 0.
+        mismatchRetried = true;
+        void abortUploadLease(leaseBase, currentUploadId);
+        currentUploadId = newUploadId();
+        l.uploadId = currentUploadId;
+        offset = 0;
+        lastProgress = 0;
+        continue;
       }
       const retryable = isRetryableUploadError(e);
       // Automatically resume with exponential backoff when bytes were already transmitted.
@@ -483,18 +495,33 @@ async function runPlaced(
         }
         fileSent = offset;
       }
-      last = await it.send(k, {
-        signal: l.ctl.signal,
-        uploadId: fileUploadId,
-        offset,
-        totalBytes: f.size,
-        sourceFingerprint: fileServerFp,
-        onProgress: (n) => {
-          fileSent = n;
-          progress(id, base + n);
-        },
-        onSent: () => (k === it.files.length - 1 ? patch(id, { status: 'finishing', sent: x.size }) : progress(id, base + f.size)),
-      });
+      const sendCurrent = (off: number) =>
+        it.send(k, {
+          signal: l.ctl.signal,
+          uploadId: fileUploadId,
+          offset: off,
+          totalBytes: f.size,
+          sourceFingerprint: fileServerFp,
+          onProgress: (n) => {
+            fileSent = n;
+            progress(id, base + n);
+          },
+          onSent: () => (k === it.files.length - 1 ? patch(id, { status: 'finishing', sent: x.size }) : progress(id, base + f.size)),
+        });
+      try {
+        last = await sendCurrent(offset);
+      } catch (sendErr) {
+        if (offset > 0 && sendErr instanceof ApiError && sendErr.code === 'upload_mismatch') {
+          void abortUploadLease(leaseBase, fileUploadId);
+          fileUploadId = newUploadId();
+          l.uploadId = fileUploadId;
+          offset = 0;
+          fileSent = 0;
+          last = await sendCurrent(0);
+        } else {
+          throw sendErr;
+        }
+      }
     } catch (e) {
       if (e instanceof UploadCancelled) {
         end(id, { status: 'cancelled' });

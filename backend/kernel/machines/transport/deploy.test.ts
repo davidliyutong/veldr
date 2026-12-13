@@ -54,6 +54,7 @@ import {
   DownloadFailures,
   INSTALL_EXIT_LOCK_BUSY,
   INSTALL_EXIT_NO_SPACE,
+  LOCK_HELPERS,
   PROBE_SCRIPT,
   checkRuntimeRuns,
   counted,
@@ -1091,3 +1092,70 @@ test('installScript emits content-addressed .partial.<sha256>, atomic lock, @off
   expect(dlSh).not.toContain('-c -O "$p"');
   expect(dlSh).toContain('[ "$dr" = 22 ]');
 });
+
+extended.skipIf(!supported)(
+  'LOCK_HELPERS never evicts a live PID over 30 min old and serializes concurrent stale-lock reclaimers',
+  async () => {
+    const dir = realpathSync(mkdtempSync('/tmp/hdp-lock-'));
+    try {
+      // 1. Live PID holding a lock whose mtime is 2 hours old MUST NOT be evicted.
+      const partialLive = join(dir, '.partial.live');
+      const liveLock = `${partialLive}.lock`;
+
+      mkdirSync(liveLock, { recursive: true });
+      writeFileSync(join(liveLock, 'pid'), `${process.pid}\n`);
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60_000);
+      utimesSync(liveLock, twoHoursAgo, twoHoursAgo);
+
+      const res = spawnSync('/bin/sh', ['-c', `${LOCK_HELPERS}\nacquire_lock ${JSON.stringify(partialLive)}\necho ACQUIRED`], {
+        encoding: 'utf8',
+      });
+      expect(res.status).toBe(INSTALL_EXIT_LOCK_BUSY);
+      expect(res.stdout).not.toContain('ACQUIRED');
+      expect(readFileSync(join(liveLock, 'pid'), 'utf8').trim()).toBe(String(process.pid));
+
+      // 2. Concurrent reclaimers racing on the same stale lock (dead PID):
+      // exactly one acquires and retains its lock; all losers exit 6 without deleting the winner's lock.
+      {
+        const partialRace = join(dir, '.partial.race');
+        const raceLock = `${partialRace}.lock`;
+        mkdirSync(raceLock, { recursive: true });
+        writeFileSync(join(raceLock, 'pid'), '999999999\n');
+
+        const script = [
+          LOCK_HELPERS,
+
+          `acquire_lock ${JSON.stringify(partialRace)}`,
+          `echo "WIN:$$"`,
+          // Transfer the lease to the test process before exiting so even a
+          // late contender must see a live holder.
+          `echo ${process.pid} > "$lk/next" && mv "$lk/next" "$lk/pid"`,
+          `if [ ! -d "$lk" ] || [ "$(cat "$lk/pid" 2>/dev/null)" != "${process.pid}" ]; then echo "CLOBBERED:$$"; exit 99; fi`,
+        ].join('\n');
+
+        const procs = Array.from({ length: 4 }, () => spawn('/bin/sh', ['-c', script], { stdio: ['ignore', 'pipe', 'pipe'] }));
+        const results = await Promise.all(
+          procs.map(
+            (p) =>
+              new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
+                let out = '';
+                let err = '';
+                p.stdout!.on('data', (d) => (out += d.toString()));
+                p.stderr!.on('data', (d) => (err += d.toString()));
+                p.once('close', (code) => resolve({ code, out, err }));
+              }),
+          ),
+        );
+        const winners = results.filter((r) => r.code === 0);
+        const busy = results.filter((r) => r.code === INSTALL_EXIT_LOCK_BUSY);
+        expect(winners).toHaveLength(1);
+        expect(busy).toHaveLength(3);
+        expect(results.some((r) => r.out.includes('CLOBBERED'))).toBe(false);
+        expect(readFileSync(join(raceLock, 'pid'), 'utf8').trim()).toBe(String(process.pid));
+        expect(existsSync(`${raceLock}.reclaim`)).toBe(false);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);

@@ -9,6 +9,8 @@ import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { CancelCode } from '#shared/proto/hublink/frame.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION, HublinkHandshakeError, type Hello } from '#shared/proto/hublink/hello.ts';
 import { createMemoryTransportPair } from '#shared/proto/hublink/memory.ts';
+import { Multiplexer } from '#shared/proto/hublink/mux.ts';
+import { HublinkStreamPort } from '#shared/proto/hublink/streamport.ts';
 import {
   PAIRING_CODE_CAPABILITY,
   PairingErrorCode,
@@ -39,11 +41,13 @@ import {
   HublinkCloseReason,
   HublinkServer,
   MAX_BODY_CHUNK,
+  bridgeRequest,
   callSocketOwner,
   clientSocketPathForBase,
   openHublinkChannel,
   openHublinkForward,
   sendHublinkRequest,
+  serveHublinkRequest,
   submitHublinkPairRequest,
   type ForwardDialer,
   type HublinkServerOptions,
@@ -1314,5 +1318,174 @@ describe('Remote port forwarding over bulk-lane forward stream', () => {
       );
     });
     expect(echoedLen).toBe(String(bigText.length));
+  });
+
+  test('partial req.body read that triggers Inbound pause does not deadlock >512 KiB response credit', async () => {
+    const { client, server } = createMemoryTransportPair({ singlePipe: true });
+    let serverStreamRecvBytesWhilePaused = 0;
+    const serverMux = new Multiplexer(server, {
+      role: 'responder',
+      onStream(stream) {
+        const open = JSON.parse(new TextDecoder().decode(stream.openPayload)) as {
+          head: { method: string; url: string; headers: [string, string][]; body: boolean };
+        };
+        const port = new HublinkStreamPort('server', stream);
+        void serveHublinkRequest(port, open.head, async (req) => {
+          const reader = req.body!.getReader();
+          const first = await reader.read();
+          expect(first.done).toBe(false);
+          // Let client fill server Inbound past hwm=32 so port.pause() activates while req.bodyUsed === true.
+          await waitFor('server stream buffered while paused', () => stream.recvBufferedBytes > 0, 2000);
+          serverStreamRecvBytesWhilePaused = stream.recvBufferedBytes;
+          // Return >512 KiB (> WINDOW=8 chunks) response without cancelling req.body.
+          const resStream = new ReadableStream<Uint8Array>({
+            start(c) {
+              for (let i = 0; i < 16; i++) c.enqueue(new Uint8Array(64 * 1024).fill(i & 0xff));
+              c.close();
+            },
+          });
+          return new Response(resStream, { status: 200 });
+        });
+      },
+    });
+    const clientMux = new Multiplexer(client, { role: 'initiator' });
+    cleanups.push(() => {
+      clientMux.close();
+      serverMux.close();
+    });
+
+    const head = { method: 'POST', url: 'https://app.localhost/m/local/code/echo', headers: [] as [string, string][], body: true };
+    const stream = clientMux.openStream({
+      kind: 'upload',
+      payload: new TextEncoder().encode(JSON.stringify({ t: 'request', head })),
+    });
+    const port = new HublinkStreamPort('client', stream);
+    const reqBody = new ReadableStream<Uint8Array>({
+      start(c) {
+        for (let i = 0; i < 48; i++) c.enqueue(new Uint8Array(64 * 1024).fill(1));
+        c.close();
+      },
+    });
+
+    const res = await bridgeRequest(port, head, reqBody);
+    const body = new Uint8Array(await res.arrayBuffer());
+    expect(res.status).toBe(200);
+    expect(body.byteLength).toBe(16 * 64 * 1024);
+    expect(body[0]).toBe(0);
+    expect(body[body.byteLength - 1]).toBe(15);
+    expect(serverStreamRecvBytesWhilePaused).toBeGreaterThan(0);
+  });
+
+  test('full-duplex 3 MiB streaming echo preserves byte order and bounded backpressure without deadlock', async () => {
+    const { client, server } = createMemoryTransportPair({ singlePipe: true });
+    const serverMux = new Multiplexer(server, {
+      role: 'responder',
+      onStream(stream) {
+        const open = JSON.parse(new TextDecoder().decode(stream.openPayload)) as {
+          head: { method: string; url: string; headers: [string, string][]; body: boolean };
+        };
+        const port = new HublinkStreamPort('server', stream);
+        void serveHublinkRequest(port, open.head, async (req) => {
+          // Stream transformed req.body directly back as res.body (true full-duplex).
+          const reader = req.body!.getReader();
+          const echoed = new ReadableStream<Uint8Array>({
+            async pull(c) {
+              const { done, value } = await reader.read();
+              if (done) {
+                c.close();
+                return;
+              }
+              c.enqueue(value);
+            },
+            cancel() {
+              return reader.cancel();
+            },
+          });
+          return new Response(echoed, { status: 200 });
+        });
+      },
+    });
+    const clientMux = new Multiplexer(client, { role: 'initiator' });
+    cleanups.push(() => {
+      clientMux.close();
+      serverMux.close();
+    });
+
+    const chunkCount = 48;
+    const chunkSize = 64 * 1024;
+    const expected = new Uint8Array(chunkCount * chunkSize);
+    for (let i = 0; i < chunkCount; i++) expected.fill((i * 7 + 3) & 0xff, i * chunkSize, (i + 1) * chunkSize);
+
+    const head = { method: 'POST', url: 'https://app.localhost/m/local/code/echo', headers: [] as [string, string][], body: true };
+    const stream = clientMux.openStream({
+      kind: 'upload',
+      payload: new TextEncoder().encode(JSON.stringify({ t: 'request', head })),
+    });
+    const port = new HublinkStreamPort('client', stream);
+    let sentChunks = 0;
+    const reqBody = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (sentChunks >= chunkCount) {
+          c.close();
+          return;
+        }
+        const i = sentChunks++;
+        c.enqueue(expected.subarray(i * chunkSize, (i + 1) * chunkSize));
+      },
+    });
+
+    const res = await bridgeRequest(port, head, reqBody);
+    await waitFor('client response buffered while paused', () => stream.recvBufferedBytes > 0);
+    const received = new Uint8Array(await res.arrayBuffer());
+    expect(received.byteLength).toBe(expected.byteLength);
+    expect(Buffer.compare(received, expected)).toBe(0);
+  });
+
+  test('legacy client abort ({t:"abort"} + FIN without L1 CANCEL) aborts req.signal even while server Inbound is paused', async () => {
+    const { client, server } = createMemoryTransportPair({ singlePipe: true });
+    let serverAborted = false;
+    let buffered = () => 0;
+    let releaseHandler!: () => void;
+    const handlerWait = new Promise<void>((r) => (releaseHandler = r));
+    const serverMux = new Multiplexer(server, {
+      role: 'responder',
+      onStream(stream) {
+        buffered = () => stream.recvBufferedBytes;
+        const open = JSON.parse(new TextDecoder().decode(stream.openPayload)) as {
+          head: { method: string; url: string; headers: [string, string][]; body: boolean };
+        };
+        const port = new HublinkStreamPort('server', stream);
+        void serveHublinkRequest(port, open.head, async (req) => {
+          req.signal.addEventListener('abort', () => {
+            serverAborted = true;
+            releaseHandler();
+          });
+          await handlerWait;
+          return new Response('aborted', { status: 499 });
+        });
+      },
+    });
+    const clientMux = new Multiplexer(client, { role: 'initiator' });
+    cleanups.push(() => {
+      releaseHandler?.();
+      clientMux.close();
+      serverMux.close();
+    });
+
+    const head = { method: 'POST', url: 'https://app.localhost/api/m/local/upload', headers: [] as [string, string][], body: true };
+    const stream = clientMux.openStream({
+      kind: 'upload',
+      payload: new TextEncoder().encode(JSON.stringify({ t: 'request', head })),
+    });
+    const port = new HublinkStreamPort('client', stream);
+    // Push > hwm (32) chunks so server Inbound pauses MuxStream before handler reads req.body.
+    for (let i = 0; i < 36; i++) port.post({ t: 'chunk', data: new Uint8Array(1024).fill(i) });
+    await waitFor('server upload buffered while paused', () => buffered() > 0);
+    // Pre-Plan-04 client abort(): sends { t: 'abort' } + FIN (port.close()), never L1 CANCEL.
+    port.post({ t: 'abort' });
+    port.close();
+
+    await waitFor('legacy abort reaches server req.signal', () => serverAborted, 1000);
+    expect(serverAborted).toBe(true);
   });
 });

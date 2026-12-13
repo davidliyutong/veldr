@@ -216,7 +216,7 @@ describe('housekeeping follows no link', () => {
     expect(existsSync(join(v, '.upload.456'))).toBe(true); // recent: an upload running
   });
 
-  test('content-addressed .partial.<sha256> goes after 24h and stale .partial.*.lock goes once holder exits or past 30m', async () => {
+  test('content-addressed .partial.<sha256> goes after 24h and a live holder protects its lock and partial regardless of age', async () => {
     const agents = join(h.home, 'p', 'agent');
     const v = join(agents, 'v2');
     mkdirSync(v, { recursive: true });
@@ -239,6 +239,8 @@ describe('housekeeping follows no link', () => {
 
     mkdirSync(join(v, `.partial.${shaAgedLock}.lock`));
     writeFileSync(join(v, `.partial.${shaAgedLock}.lock`, 'pid'), `${process.pid}\n`);
+    writeFileSync(join(v, `.partial.${shaAgedLock}`), 'in use');
+    age(join(v, `.partial.${shaAgedLock}`), 25 * 60 * 60_000);
     age(join(v, `.partial.${shaAgedLock}.lock`), 45 * 60_000);
 
     const now = Date.now();
@@ -251,7 +253,8 @@ describe('housekeeping follows no link', () => {
     expect(existsSync(join(v, `.partial.${shaFresh}`))).toBe(true);
     expect(existsSync(join(v, `.partial.${shaDeadLock}.lock`))).toBe(false);
     expect(existsSync(join(v, `.partial.${shaLiveLock}.lock`))).toBe(true);
-    expect(existsSync(join(v, `.partial.${shaAgedLock}.lock`))).toBe(false);
+    expect(existsSync(join(v, `.partial.${shaAgedLock}.lock`))).toBe(true);
+    expect(existsSync(join(v, `.partial.${shaAgedLock}`))).toBe(true);
   });
 });
 

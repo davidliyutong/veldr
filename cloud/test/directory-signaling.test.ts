@@ -807,4 +807,122 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
       'stun:stun2.example.test:3478',
     ]);
   });
+
+  test('lingering superseded hub socket never causes ghost online across close, hibernation, or alarm; legacy /heartbeat never bypasses DO online state', async () => {
+    harness = await createTestHarness();
+    const { auth, hub } = await setupUserHubDevice(harness);
+    await setHubPublished(harness.ctx, { accountId: auth.account.id, hubId: hub.hubId, published: true });
+
+    const doHarness = createMockSignalingDOHarness(harness.clock.now, createD1Shim(harness.db), {
+      presenceCheckIntervalMs: 60_000,
+    });
+
+    // 1. Connect hub ws1 (generation 1), then prevent its close() from immediately
+    // removing it from getWebSockets('role:hub') — simulating a real CLOSING socket
+    // waiting on a dead peer's close handshake when superseded.
+    const ws1 = await doHarness.connect({
+      [DO_HEADER_HUB_ID]: hub.hubId,
+      [DO_HEADER_ROLE]: 'hub',
+      [DO_HEADER_PEER_ID]: 'hub_peer_1',
+    });
+    const lingeringServer1 = ws1.server;
+    const origClose1 = lingeringServer1.close.bind(lingeringServer1);
+    lingeringServer1.close = (code?: number, reason?: string) => {
+      // Simulate CLOSING state: close frame sent to peer, but socket stays registered in DO getWebSockets().
+      lingeringServer1.closeCode = code ?? null;
+      lingeringServer1.closeReason = reason ?? null;
+      (lingeringServer1 as unknown as { readyState?: number }).readyState = 2;
+    };
+
+    const client = await doHarness.connect({
+      [DO_HEADER_HUB_ID]: hub.hubId,
+      [DO_HEADER_ROLE]: 'client',
+      [DO_HEADER_PEER_ID]: 'client_peer_1',
+      [DO_HEADER_DEVICE_ID]: 'dev_c1',
+      [DO_HEADER_DEVICE_CLASS]: 'mobile',
+    });
+    client.client.drainJson();
+
+    // 2. Connect hub ws2 (generation 2): supersedes ws1 (ws1 lingers in getWebSockets('role:hub')).
+    const ws2 = await doHarness.connect({
+      [DO_HEADER_HUB_ID]: hub.hubId,
+      [DO_HEADER_ROLE]: 'hub',
+      [DO_HEADER_PEER_ID]: 'hub_peer_2',
+    });
+    expect(lingeringServer1.closeCode).toBe(4001);
+    expect(doHarness.state.getWebSockets('role:hub')).toHaveLength(2);
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
+    client.client.drainJson();
+
+    // Simulate DO hibernation so in-memory closedSockets is wiped!
+    const woken = doHarness.simulateHibernation();
+
+    // Queued frames from the superseded connection must not reach a client.
+    const answer = JSON.stringify({
+      type: 'answer',
+      targetPeerId: 'client_peer_1',
+      sessionId: 'sess-1',
+      sdp: 'v=0\r\no=hub 3 4 IN IP4 127.0.0.1\r\n',
+    });
+    await woken.webSocketMessage(lingeringServer1 as unknown as WebSocket, answer);
+    expect(client.client.drainJson()).toHaveLength(0);
+    // Even if the transport still reports OPEN, its generation is stale.
+    (lingeringServer1 as unknown as { readyState: number }).readyState = 1;
+    await woken.webSocketMessage(lingeringServer1 as unknown as WebSocket, answer);
+    expect(client.client.drainJson()).toHaveLength(0);
+    await woken.webSocketMessage(ws2.server as unknown as WebSocket, answer);
+    expect(client.client.popJson()).toMatchObject({ type: 'answer', fromPeerId: 'hub_peer_2' });
+
+    // 3. Close ws2 while ws1 (generation 1) STILL lingers in getWebSockets('role:hub'):
+    // Hub MUST transition offline immediately (generation 1 < stored generation 2).
+    ws2.server.close(1000, 'shutdown');
+    await woken.webSocketClose(ws2.server as unknown as WebSocket, 1000, 'shutdown', true);
+
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(false);
+    expect(client.client.popJson()).toMatchObject({ type: 'presence', hubId: hub.hubId, online: false });
+    const statusRes = await woken.fetch(new Request('https://hub-signaling.internal/status'));
+    expect(await statusRes.json()).toMatchObject({ hubOnline: false });
+
+    // 4. Same guarantee for alarm() fallback: reconnect ws3 (generation 3), silently drop ws3
+    // while ws1 still lingers, wake from hibernation, fire alarm -> marks offline!
+    const ws3 = await doHarness.connect({
+      [DO_HEADER_HUB_ID]: hub.hubId,
+      [DO_HEADER_ROLE]: 'hub',
+      [DO_HEADER_PEER_ID]: 'hub_peer_3',
+    });
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
+    client.client.drainJson();
+
+    doHarness.dropSocketSilently(ws3.server);
+    const woken2 = doHarness.simulateHibernation();
+    harness.clock.advance(60_000);
+    await woken2.alarm();
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(false);
+    expect(client.client.popJson()).toMatchObject({ type: 'presence', hubId: hub.hubId, online: false });
+    origClose1(4001, 'cleanup');
+
+    // 5. Legacy POST /v1/hubs/:hubId/heartbeat updates endpoints/version/last_seen_at
+    // compatibly without bypassing HubSignalingDO to flip hub_directory.online.
+    const { env } = createMockWorkerEnv({ sqlite: harness.db, now: harness.clock.now });
+    harness.clock.advance(5_000);
+    const hbRes = await handleWorkerFetch(
+      new Request(`https://api.example.test/v1/hubs/${hub.hubId}/heartbeat`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${auth.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          online: true,
+          version: '1.2.3-compat',
+          endpoints: [{ kind: 'wss', url: 'wss://hub-compat.example.invalid:8443/hublink', priority: 10 }],
+        }),
+      }),
+      env,
+      { now: harness.clock.now },
+    );
+    expect(hbRes.status).toBe(200);
+    const hbBody = (await hbRes.json()) as { hub: { online: boolean; version: string | null; endpoints: unknown[] } };
+    expect(hbBody.hub.online).toBe(false);
+    expect(hbBody.hub.version).toBe('1.2.3-compat');
+    expect(hbBody.hub.endpoints).toHaveLength(1);
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(false);
+  });
 });

@@ -98,6 +98,7 @@ export class FakeChatHost {
    * error; holdAcks keeps every ack until released. */
   readonly reqErr = new Map<string, chat.ChatError>();
   readonly ackErr = new Map<string, chat.ChatError>();
+  beforeRequest?: (req: chat.Request) => Promise<void> | void;
   holdAcks = false;
   readonly held: Array<() => void> = [];
   readonly watchers = new Set<HostSide>();
@@ -164,6 +165,7 @@ export class FakeChatHost {
     }
     const refused = this.reqErr.get(req.op);
     if (refused) return void (await c.write({ error: refused }));
+    await this.beforeRequest?.(req);
     switch (req.op) {
       case chat.Op.Agents: {
         const agents = (req.kinds ?? []).map((k) => ({ kind: k, available: this.agents.get(k) ?? false }));
@@ -552,6 +554,8 @@ export interface RigOptions {
   managedConfig?: import('./hub.ts').ChatOptions['managedConfig'];
   /** Whether chats collaborate (feature 47). */
   collabChats?: import('./hub.ts').ChatOptions['collabChats'];
+  /** Optional handover read-only store (handover.ts). */
+  handovers?: import('./hub.ts').ChatOptions['handovers'];
 }
 
 export interface Rig {
@@ -615,6 +619,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
     collabEnv: o.collabEnv,
     managedConfig: o.managedConfig,
     collabChats: o.collabChats,
+    handovers: o.handovers,
   });
   const store = new Settings('', { modules: [chatSettings, toggles([feature])] });
   const audit = memoryAudit();

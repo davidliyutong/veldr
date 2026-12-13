@@ -18,6 +18,7 @@
 // a browser tab opened on the URL displays; a listing and an upload fail
 // as every route does, with the agent's code and its text, which the UI
 // shows and matches (web/src/lib/paths.ts folderProblem).
+import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import { createMiddleware } from 'hono/factory';
 import { z } from 'zod';
@@ -510,6 +511,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
             throw forbidden();
           }
           const opened = await openSourceFile(ctx, c, from, fromPath, maxUpload, offset);
+          const effectiveFp = uploadId ? copySourceFingerprint(opened.src.id, fromPath, opened.stat, sourceFingerprint) : sourceFingerprint;
           ctx.audit.log(c.var.who, 'file.copy_from', {
             from: opened.src.id,
             fromPath,
@@ -526,16 +528,12 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
                 ...target,
                 early_reply: true,
                 ...(uploadId ? { upload_id: uploadId, offset, total_bytes: opened.stat.size } : {}),
-                ...(sourceFingerprint ? { source_fingerprint: sourceFingerprint } : {}),
+                ...(effectiveFp ? { source_fingerprint: effectiveFp } : {}),
+                ...(offset > 0 ? { verify_prefix: true } : {}),
               },
-              { signal: c.req.raw.signal },
+              copyOptions(c, offset),
             );
-            if (offset > 0 && !init.upload) {
-              conn.reader.release();
-              conn.stream.destroy();
-              throw new Fail('outdated', 409, "the machine's node does not support resumable uploads");
-            }
-            dstConn = conn;
+            dstConn = verifiedDestination(conn, offset, init.upload?.offset, opened.prefix, init.prefix_sha256);
           } catch (e) {
             opened.conn.reader.release();
             opened.conn.stream.destroy();
@@ -582,6 +580,36 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
 /** How often a direct hub-side copy emits NDJSON progress lines (ms). */
 const COPY_PROGRESS_MS = 150;
 
+/** Bind the lease to the opened source identity. The prefix digest separately
+ * detects modifications that preserve this metadata. */
+function copySourceFingerprint(from: string, fromPath: string, st: Stat, clientFingerprint?: string): string {
+  const ino = typeof st.ino === 'number' && Number.isFinite(st.ino) && st.ino >= 0 ? Math.trunc(st.ino) : '';
+  const base = `copy:${from}:${st.path ?? fromPath}:${st.size}:${st.mtime}:${ino}`;
+  const raw = clientFingerprint ? `${base}:${clientFingerprint}` : base;
+  return raw.length <= 256 ? raw : `copy:${createHash('sha256').update(raw).digest('hex')}`;
+}
+
+// Hashing a large prefix can take longer than a normal stream handshake.
+// Allow one minute plus one second per 16 MiB, always bounded by request cancellation.
+function copyOptions(c: Ctx, offset: number) {
+  return { signal: c.req.raw.signal, ...(offset > 0 ? { timeoutMs: 60_000 + Math.ceil(offset / (16 << 20)) * 1000 } : {}) };
+}
+
+/** Both copy routes must prove that the staged bytes are exactly the prefix
+ * of the currently open source. Older nodes omit the digest, forcing a fresh copy. */
+function verifiedDestination(
+  conn: AgentStream,
+  offset: number,
+  actualOffset: number | undefined,
+  source?: string,
+  staged?: string,
+): AgentStream {
+  if (offset === 0 || (actualOffset === offset && source && /^[0-9a-f]{64}$/.test(source) && source === staged)) return conn;
+  conn.reader.release();
+  conn.stream.destroy();
+  throw new Fail('upload_mismatch', 409, 'cannot verify staged file prefix');
+}
+
 /** Authorizes reading `fromPath` on source machine `from` and opens its
  * `Op.FsRead` stream before the hub commits to a 200 streaming response. */
 async function openSourceFile(
@@ -591,7 +619,7 @@ async function openSourceFile(
   fromPath: string,
   maxSize: number,
   offset = 0,
-): Promise<{ src: Machine; conn: AgentStream; stat: Stat }> {
+): Promise<{ src: Machine; conn: AgentStream; stat: Stat; prefix?: string }> {
   const src = ctx.machines.get(from);
   if (!src) throw new Fail('not_found', 404, 'unknown machine');
   const srcLevel = ctx.caller(c).machineLevel(src.id, 'files');
@@ -612,8 +640,15 @@ async function openSourceFile(
   let conn: AgentStream;
   try {
     ({ reply, conn } = await src.open(
-      { op: Op.FsRead, path: fromPath, offset, length: Math.max(0, maxSize + 1 - offset), max_size: maxSize },
-      { signal: c.req.raw.signal },
+      {
+        op: Op.FsRead,
+        path: fromPath,
+        offset,
+        ...(offset > 0 ? { verify_prefix: true } : {}),
+        length: Math.max(0, maxSize + 1 - offset),
+        max_size: maxSize,
+      },
+      copyOptions(c, offset),
     ));
   } catch (e) {
     if (e instanceof Fail) throw e;
@@ -645,8 +680,13 @@ async function openSourceFile(
     conn.stream.destroy();
     throw new Fail('offset_mismatch', 409, 'offset past source end');
   }
+  if (offset > 0 && !reply.prefix_sha256) {
+    conn.reader.release();
+    conn.stream.destroy();
+    throw new Fail('upload_mismatch', 409, 'source node cannot verify the prefix');
+  }
   conn.stream.growWindow?.(BULK_STREAM_WINDOW);
-  return { src, conn, stat: st };
+  return { src, conn, stat: st, prefix: reply.prefix_sha256 };
 }
 
 /** Streams a hub-direct copy between `srcConn` and `dstConn` as NDJSON
@@ -1238,23 +1278,20 @@ export const filesFeature = (o: FilesOptions = {}): FilesFeature => {
             settingsPath: ctx.settings.path,
           });
           const opened = await openSourceFile(ctx, c, from, fromPath, maxUpload, offset);
+          const effectiveFp = uploadId ? copySourceFingerprint(opened.src.id, fromPath, opened.stat, sourceFingerprint) : sourceFingerprint;
           c.var.audit.size = opened.stat.size;
           const params = {
             path,
             ...(replace ? { replace: true } : {}),
             earlyReply: true,
             ...(uploadId ? { uploadId, offset, totalBytes: opened.stat.size } : {}),
-            ...(sourceFingerprint ? { sourceFingerprint } : {}),
+            ...(effectiveFp ? { sourceFingerprint: effectiveFp } : {}),
+            ...(offset > 0 ? { verifyPrefix: true } : {}),
           };
           let dstConn: AgentStream;
           try {
-            const { result: init, conn } = await open(c.var.machine, filesProtocol, 'upload', params, { signal: c.req.raw.signal });
-            if (offset > 0 && !init.upload) {
-              conn.reader.release();
-              conn.stream.destroy();
-              throw new Fail('outdated', 409, "the machine's node does not support resumable uploads");
-            }
-            dstConn = conn;
+            const { result: init, conn } = await open(c.var.machine, filesProtocol, 'upload', params, copyOptions(c, offset));
+            dstConn = verifiedDestination(conn, offset, init.upload?.offset, opened.prefix, init.upload?.prefixSha256);
           } catch (e) {
             opened.conn.reader.release();
             opened.conn.stream.destroy();

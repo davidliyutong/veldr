@@ -1324,4 +1324,39 @@ describe('monitor state abort and loading-flag races', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('ignores a stale fetchMetrics failure after a newer full metrics snapshot has already succeeded', async () => {
+    const metricsGets: Array<{ url: string; resolve: (r: Response) => void; reject: (e: Error) => void }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        return new Promise<Response>((resolve, reject) => {
+          metricsGets.push({ url, resolve, reject });
+        });
+      }),
+    );
+
+    try {
+      // 1. Summary poll starts first (seq 1).
+      const staleSummary = fetchMetrics('mstale', undefined, { summary: true });
+      // 2. Full metrics poll starts while summary is still in flight (seq 2).
+      const freshFull = fetchMetrics('mstale');
+      expect(metricsGets).toHaveLength(2);
+
+      // 3. Newer full snapshot resolves first -> populates metrics and clears metricsError.
+      metricsGets[1]!.resolve(new Response(JSON.stringify(sampleMetrics), { status: 200 }));
+      await freshFull;
+      expect(useMonitor.getState().machines.mstale?.metrics?.cpu.usagePct).toBe(sampleMetrics.cpu.usagePct);
+      expect(useMonitor.getState().machines.mstale?.metricsError).toBeUndefined();
+
+      // 4. Stale summary request fails late -> MUST NOT overwrite metricsError on top of fresh data.
+      metricsGets[0]!.reject(new Error('stale summary timeout'));
+      await staleSummary;
+      expect(useMonitor.getState().machines.mstale?.metricsError).toBeUndefined();
+      expect(useMonitor.getState().machines.mstale?.metricsLoading).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

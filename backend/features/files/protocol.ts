@@ -142,6 +142,7 @@ export const uploadLease = z.object({
   offset: z.number().int().min(0),
   totalBytes: z.number().int().min(0),
   leaseExpiresAt: z.number(),
+  prefixSha256: z.string().optional(),
 });
 export type UploadLease = z.infer<typeof uploadLease>;
 
@@ -222,6 +223,7 @@ export const filesProtocol = defineProtocol('files', {
       offset: z.number().int().min(0).optional(),
       totalBytes: z.number().int().min(0).optional(),
       sourceFingerprint: z.string().optional(),
+      verifyPrefix: z.boolean().optional(),
       mtimeMs: z.number().optional(),
       earlyReply: z.boolean().optional(),
     }),

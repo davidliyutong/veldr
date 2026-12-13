@@ -175,11 +175,13 @@ async function sha256HexBytes(data: Uint8Array): Promise<string> {
 }
 
 /** Computes a lightweight fingerprint of an upload source (`size + lastModified +
- * hash(head64KB + tail64KB)` for File/Blob, or `machine:path:size` for RemoteFile)
- * so resumed uploads detect local source edits before slicing. */
+ * hash(head64KB + tail64KB)` for File/Blob, or `machine:path:size[:mtime]` for
+ * RemoteFile; cross-machine `/copy-from` leases are additionally version-bound
+ * by the hub to the opened source file's stat). */
 export async function fingerprintUploadBody(body: UploadBody): Promise<string> {
   if (isRemoteFile(body)) {
-    return `remote:${body.machine ?? ''}:${body.path ?? body.name}:${body.size}`;
+    const mtimePart = typeof body.mtime === 'number' && Number.isFinite(body.mtime) ? `:${body.mtime}` : '';
+    return `remote:${body.machine ?? ''}:${body.path ?? body.name}:${body.size}${mtimePart}`;
   }
   const lastMod = typeof (body as File).lastModified === 'number' ? (body as File).lastModified : 0;
   if (body.size === 0 || typeof body.slice !== 'function') {
@@ -267,6 +269,8 @@ export interface RemoteFile {
   /** The source machine and path for direct hub-side copies. */
   readonly machine?: string;
   readonly path?: string;
+  /** Optional source mtime (ms) when known from listing/stat. */
+  readonly mtime?: number;
   /** Its machine's answer when falling back to page-relayed streaming. */
   open(signal?: AbortSignal): Promise<Pick<Blob, 'stream'>>;
 }
@@ -277,13 +281,20 @@ export type UploadBody = Blob | RemoteFile;
 export const isRemoteFile = (b: UploadBody): b is RemoteFile => typeof (b as RemoteFile).open === 'function';
 
 /** Path's file of machine m as an upload's body (size: as listed). */
-export function remoteFile(m: string, path: string, size: number, name = path.slice(path.lastIndexOf('/') + 1)): RemoteFile {
+export function remoteFile(
+  m: string,
+  path: string,
+  size: number,
+  name = path.slice(path.lastIndexOf('/') + 1),
+  mtime?: number,
+): RemoteFile {
   return {
     name,
     size,
     type: '',
     machine: m,
     path,
+    ...(typeof mtime === 'number' && Number.isFinite(mtime) ? { mtime } : {}),
     async open(signal) {
       const r = await request(fileUrl(m, path), { cache: 'no-store', signal });
       if (!r.ok || !r.body) {

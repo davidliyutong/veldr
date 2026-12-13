@@ -372,6 +372,7 @@ export interface UploadFileOptions {
   totalBytes?: number;
   /** Client source fingerprint for resume integrity validation. */
   sourceFingerprint?: string;
+  prefixCheckCancelled?: () => boolean;
   /** True when the hub listens concurrently for early errors. */
   earlyReply?: boolean;
   /** Called right after staging/resume is ready and before reading chunks. */
@@ -411,6 +412,7 @@ export async function uploadFile(opts: UploadFileOptions): Promise<Entry> {
     offset: opts.offset,
     totalBytes: opts.totalBytes,
     sourceFingerprint: opts.sourceFingerprint,
+    prefixCheckCancelled: opts.prefixCheckCancelled,
     earlyReply: opts.earlyReply,
     base: opts.base,
     pending: opts.pending,

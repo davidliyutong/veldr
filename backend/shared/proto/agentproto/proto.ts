@@ -190,6 +190,8 @@ export interface Header {
   // fs
   path?: string;
   offset?: number;
+  /** fs.read / fs.write: hash the open file's first offset bytes before replying. */
+  verify_prefix?: boolean;
   length?: number;
   /** fs.read: refuse with code 'too_large' when the file exceeds this many bytes. */
   max_size?: number;
@@ -235,6 +237,7 @@ export interface Header {
 
 /** The first line written back by the acceptor. */
 export interface Reply {
+  prefix_sha256?: string;
   ok: boolean;
   error?: string;
   code?: string;

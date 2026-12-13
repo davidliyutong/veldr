@@ -66,6 +66,7 @@ import { badRequest, failOf, protocolError } from './errors.ts';
 import type { ChatSwitchboard } from './switchboard.ts';
 import type { HiddenSessions } from './hidden.ts';
 import { invalidateOverviews, overviews } from './overview.ts';
+import { NOT_RUNNING } from './protocol.ts';
 import type { Timing } from './timing.ts';
 import { HubCode } from './wire.ts';
 
@@ -217,6 +218,7 @@ export interface CollabChats {
 export interface HandoverState {
   supersededBy(machine: string, chatId: string): string | undefined;
   markHandedOver(machine: string, fromId: string, toId: string): void;
+  removeChat?(machine: string, chatId: string): void;
 }
 
 const OK = {};
@@ -238,6 +240,8 @@ export function routes(
   handoverState?: HandoverState,
 ): void {
   const api = ctx.machineApi;
+  /** Serializes concurrent POST /switch { handover: true } per (machine, chat). */
+  const handoverInFlight = new Set<string>();
   /** Whose hidden sessions a request reads: the paired device's user, ""
    * for the desktop app's own windows. */
   const hiddenKey = (c: Ctx, kind: string) => ({ user: c.var.who?.user ?? '', machine: c.var.machine.id, kind });
@@ -250,10 +254,9 @@ export function routes(
     collabChats !== undefined &&
     collabChats.enabled(c.var.machine.id, workspace) &&
     atLeast(ctx.caller(c).machineLevel(c.var.machine.id, 'collab', 'collab'), 'operate');
-  /** Registers the collaborating chat a route made, audited; the chat is
-   * made either way, and its agent's calls are refused while its session is
-   * not registered. */
-  const registerCollab = (c: Ctx, workspace: string, made: Record<string, unknown>) => {
+  /** Ordinary chats can run without collaboration. A handover must register
+   * its successor before closing the source. */
+  const registerCollab = (c: Ctx, workspace: string, made: Record<string, unknown>, required = false) => {
     const id = typeof made.id === 'string' ? made.id : '';
     try {
       collabChats!.started(c, {
@@ -266,6 +269,7 @@ export function routes(
       c.var.audit.collab = true;
     } catch (e) {
       c.var.audit.collab = false;
+      if (required) throw e;
       ctx.logger(`chat ${id}: no collaboration session: ${(e as Error).message}`);
     }
   };
@@ -488,7 +492,8 @@ export function routes(
   api.delete('/chat', ctx.mutating('delete'), async (c) => {
     const id = chatParam(c);
     await ask(c, { op: chat.Op.Delete, chat: id }, { start: true });
-    // A deleted chat's agent session ends with it.
+    // A deleted chat's agent session and handover mark end with it.
+    handoverState?.removeChat?.(c.var.machine.id, id);
     collabChats?.deleted(c.var.machine.id, id);
     return c.json(OK);
   });
@@ -676,6 +681,7 @@ export function routes(
     if (!chatKinds().includes(b.targetKind)) throw badRequest('targetKind: an agent kind with a chat');
     const o = b.options;
     if (o && !validStartOptions(o)) throw badRequest('options: model, effort, a mode and models');
+    const handoverKey = `${c.var.machine.id}\0${b.chat}`;
     const existingSuccessor =
       handoverState?.supersededBy(c.var.machine.id, b.chat) ?? collabChats?.supersededBy?.(c.var.machine.id, b.chat);
     if (b.handover) {
@@ -683,81 +689,133 @@ export function routes(
         throw new Fail('already_superseded', 409, `chat ${b.chat} was already handed over to ${existingSuccessor}`);
       }
       collabChats?.checkSupersede?.(c, c.var.machine.id, b.chat);
+      if (handoverInFlight.has(handoverKey)) {
+        throw new Fail(chat.Code.Busy, 409, `handover for chat ${b.chat} is already in progress`);
+      }
+      handoverInFlight.add(handoverKey);
     }
-    const effectiveWs =
-      b.workspace || board.workspaceOf(c.var.machine.id, b.chat) || collabChats?.workspaceOf?.(c.var.machine.id, b.chat) || '';
-    const { env, vault } = await resolveWorkspaceEnv(c, effectiveWs);
-    c.var.audit.chat = b.chat;
-    c.var.audit.targetKind = b.targetKind;
-    if (b.handover) c.var.audit.handover = true;
-    if (b.upToSeq) c.var.audit.upToSeq = b.upToSeq;
-    if (o?.mode) c.var.audit.mode = o.mode;
-    const options = o && {
-      ...(o.model ? { model: o.model } : {}),
-      ...(o.effort ? { effort: o.effort } : {}),
-      ...(o.mode ? { mode: o.mode } : {}),
-      ...(o.models?.length ? { models: o.models } : {}),
-    };
     try {
-      await board.ensureSdk(c.var.machine.id, b.targetKind, bounded(c, timing.sdkMs), {
-        retry: true,
-        audit: (event, fields) => ctx.audit.log(c.var.who, event, fields),
-      });
-    } catch (e) {
-      throw failOf(e);
-    }
-    const collab = collaborates(c, effectiveWs);
-    const managed = board.managedFor(c.var.machine.id, effectiveWs);
-    const res = await ask(
-      c,
-      {
-        op: chat.Op.Switch,
-        chat: b.chat,
-        targetKind: b.targetKind,
-        ...(b.upToSeq ? { upToSeq: b.upToSeq } : {}),
-        ...(b.maxBytes != null ? { maxBytes: b.maxBytes } : {}),
-        ...(options ? { options } : {}),
-        ...(env ? { env } : {}),
-        ...(collab ? { collab: true } : {}),
-        ...(effectiveWs ? { workspaceId: effectiveWs } : {}),
-        managed,
-      },
-      { ms: timing.sessionsMs, start: true, agent: true },
-    );
-    const newId = res.chat?.id;
-    if (typeof newId !== 'string' || !chat.validChatID(newId)) throw failOf(protocolError("the chat host's answer has no chat"));
-    c.var.audit.switched_chat = newId;
-    if (collab) registerCollab(c, effectiveWs, res.chat!);
-    let handover:
-      | {
-          fromSessionId: string;
-          toSessionId: string;
-          redirectedMessages: number;
-          reparentedChildren: string[];
-          activeWorkers: readonly unknown[];
-        }
-      | undefined;
-    if (b.handover) {
-      // Stop the source chat's agent process and mark the source chat read-only.
-      await ask(c, { op: chat.Op.Close, chat: b.chat }, { start: false }).catch((e) => {
-        ctx.logger(`chat ${b.chat}: close after handover failed: ${(e as Error).message}`);
-      });
-      handoverState?.markHandedOver(c.var.machine.id, b.chat, newId);
-      const made = res.chat!;
-      const sup = collabChats?.supersede?.(c.var.machine.id, effectiveWs, b.chat, {
-        id: newId,
-        kind: typeof made.kind === 'string' ? made.kind : b.targetKind,
-        cwd: typeof made.cwd === 'string' ? made.cwd : '',
-      });
-      handover = {
-        fromSessionId: b.chat,
-        toSessionId: newId,
-        redirectedMessages: sup?.redirectedMessages ?? 0,
-        reparentedChildren: sup?.reparentedChildren ?? [],
-        activeWorkers: sup?.activeWorkers ?? [],
+      const effectiveWs =
+        b.workspace || board.workspaceOf(c.var.machine.id, b.chat) || collabChats?.workspaceOf?.(c.var.machine.id, b.chat) || '';
+      const { env, vault } = await resolveWorkspaceEnv(c, effectiveWs);
+      c.var.audit.chat = b.chat;
+      c.var.audit.targetKind = b.targetKind;
+      if (b.handover) c.var.audit.handover = true;
+      if (b.upToSeq) c.var.audit.upToSeq = b.upToSeq;
+      if (o?.mode) c.var.audit.mode = o.mode;
+      const options = o && {
+        ...(o.model ? { model: o.model } : {}),
+        ...(o.effort ? { effort: o.effort } : {}),
+        ...(o.mode ? { mode: o.mode } : {}),
+        ...(o.models?.length ? { models: o.models } : {}),
       };
+      try {
+        await board.ensureSdk(c.var.machine.id, b.targetKind, bounded(c, timing.sdkMs), {
+          retry: true,
+          audit: (event, fields) => ctx.audit.log(c.var.who, event, fields),
+        });
+      } catch (e) {
+        throw failOf(e);
+      }
+      const collab = collaborates(c, effectiveWs);
+      const machine = c.var.machine.id;
+      const transferSession =
+        b.handover &&
+        (collabChats?.workspaceOf ? collabChats.workspaceOf(machine, b.chat) !== undefined : collab && !!collabChats?.supersede);
+      if (transferSession && (!collab || !collabChats?.supersede)) {
+        throw new Fail('workspace_unreachable', 409, 'cannot transfer a collaboration session to this workspace');
+      }
+      const managed = board.managedFor(c.var.machine.id, effectiveWs);
+      const res = await ask(
+        c,
+        {
+          op: chat.Op.Switch,
+          chat: b.chat,
+          targetKind: b.targetKind,
+          ...(b.upToSeq ? { upToSeq: b.upToSeq } : {}),
+          ...(b.maxBytes != null ? { maxBytes: b.maxBytes } : {}),
+          ...(options ? { options } : {}),
+          ...(env ? { env } : {}),
+          ...(collab ? { collab: true } : {}),
+          ...(effectiveWs ? { workspaceId: effectiveWs } : {}),
+          managed,
+        },
+        { ms: timing.sessionsMs, start: true, agent: true },
+      );
+      const newId = res.chat?.id;
+      if (typeof newId !== 'string' || !chat.validChatID(newId)) throw failOf(protocolError("the chat host's answer has no chat"));
+      c.var.audit.switched_chat = newId;
+      let handover:
+        | {
+            fromSessionId: string;
+            toSessionId: string;
+            redirectedMessages: number;
+            reparentedChildren: string[];
+            activeWorkers: readonly unknown[];
+          }
+        | undefined;
+      if (b.handover) {
+        // One durable authority per source: collaboration commits the link
+        // with its child/message updates. Only standalone chats need a local row.
+        let sup: ReturnType<NonNullable<CollabChats['supersede']>>;
+        try {
+          if (collab) registerCollab(c, effectiveWs, res.chat!, true);
+          try {
+            await ask(c, { op: chat.Op.Close, chat: b.chat }, { start: false });
+          } catch (e) {
+            const code = e instanceof Fail ? e.code : '';
+            if (code !== NOT_RUNNING && code !== chat.Code.UnknownChat && code !== chat.Code.NotFound) throw e;
+          }
+          if (transferSession) {
+            const made = res.chat!;
+            sup = collabChats!.supersede!(machine, effectiveWs, b.chat, {
+              id: newId,
+              kind: typeof made.kind === 'string' ? made.kind : b.targetKind,
+              cwd: typeof made.cwd === 'string' ? made.cwd : '',
+            });
+            if (!sup) throw new Fail('session_not_found', 409, 'collaboration handover did not commit');
+          } else {
+            handoverState?.markHandedOver(machine, b.chat, newId);
+          }
+        } catch (e) {
+          // A notification may fail after the collaboration transaction committed.
+          // Never delete a successor that already owns the source's children.
+          if (transferSession && collabChats?.supersededBy?.(machine, b.chat) === newId) {
+            ctx.logger(`chat ${b.chat}: post-handover notification failed: ${(e as Error).message}`);
+          } else {
+            if (collab) {
+              try {
+                collabChats!.deleted(machine, newId);
+              } catch (cleanup) {
+                ctx.logger(`chat ${newId}: failed to end uncommitted collaboration: ${(cleanup as Error).message}`);
+              }
+            }
+            try {
+              await board.request(
+                machine,
+                { op: chat.Op.Delete, chat: newId },
+                { start: false, agent: false, signal: AbortSignal.timeout(timing.shortMs) },
+              );
+            } catch (cleanup) {
+              ctx.logger(`chat ${newId}: failed to delete uncommitted successor: ${(cleanup as Error).message}`);
+            }
+            throw e;
+          }
+        }
+        handover = {
+          fromSessionId: b.chat,
+          toSessionId: newId,
+          redirectedMessages: sup?.redirectedMessages ?? 0,
+          reparentedChildren: sup?.reparentedChildren ?? [],
+          activeWorkers: sup?.activeWorkers ?? [],
+        };
+      } else if (collab) {
+        registerCollab(c, effectiveWs, res.chat!);
+      }
+      return c.json({ chat: res.chat, ...(vault ? { vault } : {}), ...(handover ? { handover } : {}) });
+    } finally {
+      if (b.handover) handoverInFlight.delete(handoverKey);
     }
-    return c.json({ chat: res.chat, ...(vault ? { vault } : {}), ...(handover ? { handover } : {}) });
   });
 
   /** Lets a chat made while its workspace's Collaboration MCP was off

@@ -209,7 +209,9 @@ export async function setHubPublished(
 }
 
 /**
- * Updates Hub presence timestamp and optional endpoints/version.
+ * Legacy compatibility endpoint: updates Hub metadata (`endpoints`, `version`,
+ * `last_seen_at`) without mutating `hub_directory.online`, which is owned
+ * exclusively by `HubSignalingDO` via monotonic connection generations.
  */
 export async function heartbeatHub(
   ctx: CloudServiceContext,
@@ -231,13 +233,12 @@ export async function heartbeatHub(
   }
   const endpointsJson = input.endpoints !== undefined ? JSON.stringify(validateEndpoints(input.endpoints)) : existing.endpoints_json;
   const version = input.version !== undefined ? (input.version ? input.version.trim().slice(0, 64) : null) : existing.version;
-  const online = input.online !== undefined ? (input.online ? 1 : 0) : 1;
 
   await ctx.db.run(
     `UPDATE hub_directory
-     SET online = ?, endpoints_json = ?, version = ?, last_seen_at = ?, updated_at = ?
+     SET endpoints_json = ?, version = ?, last_seen_at = ?, updated_at = ?
      WHERE hub_id = ?`,
-    [online, endpointsJson, version, now, now, input.hubId],
+    [endpointsJson, version, now, now, input.hubId],
   );
   const updated = await ctx.db.first<HubRow>('SELECT * FROM hub_directory WHERE hub_id = ?', [input.hubId]);
   return mapHubRow(updated!);

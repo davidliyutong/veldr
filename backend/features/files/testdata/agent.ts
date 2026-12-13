@@ -3,7 +3,7 @@
 // marker came) and fs.archive, whose "archive" is each file's name and
 // bytes in a line (the hub passes the chunks on unread). The files
 // plugin's actions go to a handler the test gives.
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { lstat, mkdir, open, readdir, rename, rm, stat } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import { basename, dirname, join, posix, sep } from 'node:path';
@@ -87,6 +87,12 @@ export interface FsRootMap {
   local: string;
 }
 
+async function prefixDigest(f: Awaited<ReturnType<typeof open>>, size: number) {
+  const hash = createHash('sha256');
+  if (size > 0) for await (const chunk of f.createReadStream({ start: 0, end: size - 1, autoClose: false })) hash.update(chunk);
+  return hash.digest('hex');
+}
+
 /** Serves the streams of the hub (the fake agent's serve). */
 export function fsAgent(plugin?: PluginHandler, root?: FsRootMap) {
   const leases = new Map<string, { tmp: string; target: string; totalBytes: number; fingerprint?: string; leaseExpiresAt: number }>();
@@ -150,7 +156,7 @@ export function fsAgent(plugin?: PluginHandler, root?: FsRootMap) {
             }
             const offset = h.offset ?? 0;
             let left = h.length && h.length > 0 && offset + h.length <= fi.size ? h.length : fi.size - offset;
-            await reply({ ok: true, stat: statOf(p, fi) });
+            await reply({ ok: true, stat: statOf(p, fi), prefix_sha256: h.verify_prefix ? await prefixDigest(f, offset) : undefined });
             const buf = Buffer.alloc(256 << 10);
             for (let at = offset; left > 0;) {
               const { bytesRead } = await f.read(buf, 0, Math.min(buf.length, left), at);
@@ -252,7 +258,7 @@ export function fsAgent(plugin?: PluginHandler, root?: FsRootMap) {
                 },
               }
             : {};
-          await reply({ ok: true, ...leaseReply });
+          await reply({ ok: true, ...leaseReply, prefix_sha256: h.verify_prefix ? await prefixDigest(f, startOffset) : undefined });
           let pos = startOffset;
           try {
             const cr = new ChunkReader(conn.reader);

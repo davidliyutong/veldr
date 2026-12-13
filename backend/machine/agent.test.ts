@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join, posix } from 'node:path';
@@ -62,7 +63,8 @@ describe('file operations', () => {
     expect(rep.stat?.size).toBe(payload.length);
     closeStream(conn.stream);
 
-    const read = await r.session.open({ op: Op.FsRead, path: join(r.home, 'up', 'data.bin'), offset: 7, length: 12 });
+    const read = await r.session.open({ op: Op.FsRead, path: join(r.home, 'up', 'data.bin'), offset: 7, length: 12, verify_prefix: true });
+    expect(read.reply.prefix_sha256).toBe(createHash('sha256').update(payload.subarray(0, 7)).digest('hex'));
     const parts: Buffer[] = [];
     for (let b = await read.conn.reader.chunk(); b; b = await read.conn.reader.chunk()) parts.push(b);
     expect(Buffer.concat(parts).toString()).toBe('789012345678');

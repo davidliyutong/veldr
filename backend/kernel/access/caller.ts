@@ -21,17 +21,19 @@ export class Caller {
   readonly who: Who;
   readonly client: Client;
   readonly deviceClass: DeviceClass;
+  readonly deviceId?: string;
   private readonly access: Access;
   /** Levels by operation, plugin and machine (null: none) at the grants'
    * revision rev. */
   private readonly cache = new Map<string, Level | null>();
   private rev = -1;
 
-  constructor(access: Access, who: Who, client: Client, deviceClass: DeviceClass) {
+  constructor(access: Access, who: Who, client: Client, deviceClass: DeviceClass, deviceId?: string) {
     this.access = access;
     this.who = who;
     this.client = client;
     this.deviceClass = deviceClass;
+    this.deviceId = deviceId;
   }
 
   /** The caller's level on machine for operation now, as a request to one of

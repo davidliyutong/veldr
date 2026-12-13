@@ -17,12 +17,14 @@ import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { SLUG } from '#shared/lib/brand.ts';
+import { write } from '#shared/lib/streamio.ts';
 import { Op, writeLine } from '#shared/proto/agentproto/index.ts';
 import { AgentError, closeStream } from '#kernel/machines/transport/session.ts';
 import { agentDialer, localSpec, running, sshSpec, TEST_INFO, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import { ERROR_CODE_HEADER, offline } from '#kernel/fail.ts';
-import { fileTransfersFeature, statStatus } from './hub.ts';
+import { filesFeature, fileTransfersFeature, statStatus } from './hub.ts';
 import { serveFile, TransferFail } from './serve.ts';
+import { fsAgent } from './testdata/agent.ts';
 import { filesHub, testPage, type FilesHub } from './testdata/hub.ts';
 
 // Machines speak POSIX paths even when the hub runs on Windows; fsAgent maps
@@ -479,12 +481,28 @@ describe('downloads panel', () => {
     page.send({ t: 'download.cancel', id: 'cancel-01' });
     expect((await page.next('cancel-01')).state).toBe('cancelled');
 
-    // Cancelled in the browser.
+    // Client disconnect mid-stream on a regular file (without download.cancel)
+    // transitions to interrupted so Electron's DownloadItem.resume() can resume
+    // in place on the same dl id, while disconnecting an archive cancels it.
     await follow('browser-1');
     res = await get('browser-1', [at('big.bin')]);
+    const bigEtag = res.headers.get('ETag')!;
     some = await readSome(res);
     await some.reader.cancel();
-    expect((await page.ending('browser-1')).at(-1)!.state).toBe('cancelled');
+    expect((await page.ending('browser-1')).at(-1)).toMatchObject({ state: 'interrupted', error: 'interrupted', total: 64 << 20 });
+    const resumed = await get('browser-1', [at('big.bin')], {
+      headers: { Range: `bytes=${(64 << 20) - 4}-`, 'If-Range': bigEtag },
+    });
+    expect(resumed.status).toBe(206);
+    expect((await resumed.arrayBuffer()).byteLength).toBe(4);
+    expect((await page.ending('browser-1')).at(-1)).toMatchObject({ state: 'done', sent: 64 << 20, total: 64 << 20 });
+
+    // Client disconnect mid-stream on a zip archive (unknown total, non-resumable): cancelled.
+    await follow('browser-zip-1');
+    res = await get('browser-zip-1', [at('bigdir')]);
+    some = await readSome(res);
+    await some.reader.cancel();
+    expect((await page.ending('browser-zip-1')).at(-1)!.state).toBe('cancelled');
 
     // Without an id, with a malformed one, or a HEAD check: no events.
     const before = page.sent.length;
@@ -873,6 +891,224 @@ describe('downloads panel', () => {
       expect([offRes.status, ((await offRes.json()) as { error: string }).error]).toEqual([409, 'offline']);
     } finally {
       await stopHub();
+    }
+  });
+
+  test('copy-from binds resumable lease to opened source file version and rejects same-path same-size edits', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'files-copy-ver-'));
+    try {
+      mkdirSync(join(tmp, 'src'), { recursive: true });
+      mkdirSync(join(tmp, 'dst'), { recursive: true });
+      mkdirSync(join(tmp, 'uploads'), { recursive: true });
+      const srcFile = join(tmp, 'src', 'same-size.bin');
+      writeFileSync(srcFile, 'AAAAABBBBB');
+      const t0 = new Date(1_700_000_000_000);
+      utimesSync(srcFile, t0, t0);
+
+      let cutNextReadAt = -1;
+      let legacyRead = false;
+      const seenPluginFps: string[] = [];
+      const baseServe = fsAgent(
+        async (action, params, conn) => {
+          if (action === 'upload') {
+            if (typeof params.sourceFingerprint === 'string') seenPluginFps.push(params.sourceFingerprint);
+            if (seenPluginFps.length >= 2 && seenPluginFps[0] !== seenPluginFps[1]) {
+              await writeLine(conn.stream, { ok: false, code: 'upload_mismatch', error: 'upload source file changed' });
+              conn.reader.release();
+              closeStream(conn.stream);
+              return;
+            }
+            await writeLine(conn.stream, { ok: true, plugin: { upload: { uploadId: params.uploadId, offset: 0 } } });
+            conn.reader.release();
+            conn.stream.destroy();
+          }
+        },
+        { posix: REMOTE, local: tmp },
+      );
+
+      const dial = agentDialer({
+        info: { ...TEST_INFO, upload_dir: `${REMOTE}/uploads` },
+        serve: async (h, conn) => {
+          if (h.op === Op.FsRead && cutNextReadAt >= 0) {
+            const cut = cutNextReadAt;
+            cutNextReadAt = -1;
+            const buf = readFileSync(srcFile);
+            const fi = (await import('node:fs')).statSync(srcFile);
+            await writeLine(conn.stream, {
+              ok: true,
+              stat: {
+                name: 'same-size.bin',
+                path: `${REMOTE}/src/same-size.bin`,
+                size: buf.length,
+                mode: fi.mode & 0o777,
+                mtime: Math.floor(fi.mtimeMs),
+                ino: fi.ino,
+                is_dir: false,
+              },
+            });
+            await write(conn.stream, buf.subarray(0, cut));
+            await waitFor('dst staged cut bytes', () =>
+              readdirSync(join(tmp, 'dst')).some(
+                (n) => n.startsWith(`.${SLUG}-upload-`) && readFileSync(join(tmp, 'dst', n)).length >= cut,
+              ),
+            );
+            conn.reader.release();
+            closeStream(conn.stream);
+            return;
+          }
+          if (legacyRead && h.op === Op.FsRead) return baseServe({ ...h, verify_prefix: undefined }, conn);
+          return baseServe(h, conn);
+        },
+      });
+      const machines = testMachines([localSpec(), sshSpec('far', 'far', 'far')], { dial });
+      const tc = testHub({
+        features: [fileTransfersFeature(), filesFeature({ platform: 'linux' })],
+        machines,
+        settings: { 'plugins.files.enabled': true },
+      });
+      const stopHub = running(tc.hub);
+      try {
+        await waitFor('machines ready', () => Boolean(machines.get('local')?.ready && machines.get('far')?.ready));
+        const postJson = (path: string, body: Record<string, unknown>) =>
+          tc.request('POST', path, { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+        // 1. Transfer /copy-from interrupted after 5 bytes creates a version-bound lease.
+        const uid = 'copy-ver-test-001';
+        const clientFp = `remote:local:${REMOTE}/src/same-size.bin:10`;
+        cutNextReadAt = 5;
+        const first = await postJson('/api/m/far/copy-from', {
+          from: 'local',
+          path: `${REMOTE}/src/same-size.bin`,
+          name: 'out.bin',
+          dir: `${REMOTE}/dst`,
+          uploadId: uid,
+          offset: 0,
+          sourceFingerprint: clientFp,
+        });
+        expect(first.status).toBe(200);
+        const firstLines = (await first.text())
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as Record<string, unknown>);
+        expect(firstLines.at(-1)?.t).toBe('error');
+
+        const q = await tc.request('GET', `/api/m/far/uploads/${uid}`);
+        expect(q.status).toBe(200);
+        expect(((await q.json()) as { offset: number }).offset).toBe(5);
+
+        // Restoring timestamps after an in-place rewrite preserves all stat fields.
+        writeFileSync(srcFile, 'ZZZZZZZZZZ');
+        utimesSync(srcFile, t0, t0);
+        const preserved = await postJson('/api/m/far/copy-from', {
+          from: 'local',
+          path: `${REMOTE}/src/same-size.bin`,
+          name: 'out.bin',
+          dir: `${REMOTE}/dst`,
+          uploadId: uid,
+          offset: 5,
+          sourceFingerprint: clientFp,
+        });
+        expect(preserved.status).toBe(409);
+        expect(await preserved.json()).toMatchObject({ error: 'upload_mismatch' });
+        expect(existsSync(join(tmp, 'dst', 'out.bin'))).toBe(false);
+
+        // 2. Edit source file IN PLACE with the EXACT same path and same size (10 bytes), updating mtime.
+        writeFileSync(srcFile, 'ZZZZZZZZZZ');
+        const t1 = new Date(1_700_000_060_000);
+        utimesSync(srcFile, t1, t1);
+
+        // Resuming with identical client sourceFingerprint MUST fail with 409 upload_mismatch (never splice AAAAAZZZZZ).
+        const resumed = await postJson('/api/m/far/copy-from', {
+          from: 'local',
+          path: `${REMOTE}/src/same-size.bin`,
+          name: 'out.bin',
+          dir: `${REMOTE}/dst`,
+          uploadId: uid,
+          offset: 5,
+          sourceFingerprint: clientFp,
+        });
+        expect(resumed.status).toBe(409);
+        expect(((await resumed.json()) as { error: string }).error).toBe('upload_mismatch');
+        expect(existsSync(join(tmp, 'dst', 'out.bin'))).toBe(false);
+
+        // 3. Same version binding applies to /p/files/copy-from too.
+        writeFileSync(srcFile, 'AAAAABBBBB');
+        utimesSync(srcFile, t0, t0);
+        const pUid = 'copy-ver-plug-001';
+        await postJson('/api/m/far/p/files/copy-from', {
+          from: 'local',
+          fromPath: `${REMOTE}/src/same-size.bin`,
+          path: `${REMOTE}/dst/p.bin`,
+          uploadId: pUid,
+          offset: 0,
+          sourceFingerprint: clientFp,
+        });
+        writeFileSync(srcFile, 'ZZZZZZZZZZ');
+        utimesSync(srcFile, t1, t1);
+        const pResumed = await postJson('/api/m/far/p/files/copy-from', {
+          from: 'local',
+          fromPath: `${REMOTE}/src/same-size.bin`,
+          path: `${REMOTE}/dst/p.bin`,
+          uploadId: pUid,
+          offset: 5,
+          sourceFingerprint: clientFp,
+        });
+        expect(pResumed.status).toBe(409);
+        expect(((await pResumed.json()) as { error: string }).error).toBe('upload_mismatch');
+        expect(seenPluginFps).toHaveLength(2);
+        expect(seenPluginFps[0]).not.toBe(seenPluginFps[1]);
+
+        // 4. Unmodified source file resumes cleanly to exact bytes.
+        const okUid = 'copy-ver-ok-00001';
+        writeFileSync(srcFile, 'AAAAABBBBB');
+        utimesSync(srcFile, t0, t0);
+        cutNextReadAt = 5;
+        const okFirst = await postJson('/api/m/far/copy-from', {
+          from: 'local',
+          path: `${REMOTE}/src/same-size.bin`,
+          name: 'clean.bin',
+          dir: `${REMOTE}/dst`,
+          uploadId: okUid,
+          offset: 0,
+          sourceFingerprint: clientFp,
+        });
+        await okFirst.text();
+        legacyRead = true;
+        const unverified = await postJson('/api/m/far/copy-from', {
+          from: 'local',
+          path: `${REMOTE}/src/same-size.bin`,
+          name: 'clean.bin',
+          dir: `${REMOTE}/dst`,
+          uploadId: okUid,
+          offset: 5,
+          sourceFingerprint: clientFp,
+        });
+        expect(unverified.status).toBe(409);
+        expect(await unverified.json()).toMatchObject({ error: 'upload_mismatch' });
+        expect(existsSync(join(tmp, 'dst', 'clean.bin'))).toBe(false);
+        legacyRead = false;
+        const okSecond = await postJson('/api/m/far/copy-from', {
+          from: 'local',
+          path: `${REMOTE}/src/same-size.bin`,
+          name: 'clean.bin',
+          dir: `${REMOTE}/dst`,
+          uploadId: okUid,
+          offset: 5,
+          sourceFingerprint: clientFp,
+        });
+        expect(okSecond.status).toBe(200);
+        const okDone = (await okSecond.text())
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as Record<string, unknown>)
+          .at(-1);
+        expect(okDone?.t).toBe('done');
+        expect(readFileSync(join(tmp, 'dst', 'clean.bin'), 'utf8')).toBe('AAAAABBBBB');
+      } finally {
+        await stopHub();
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

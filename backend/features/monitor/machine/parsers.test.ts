@@ -423,5 +423,16 @@ describe('rates', () => {
     expect(r.sampleCpu(t0 + 1012, cpuTicks(201, 1000))).toEqual({ usagePct: 50, perCore: [50] });
     // 1000 ms after anchor: computes fresh 25% (+50 busy / +200 total).
     expect(r.sampleCpu(t0 + 2000, cpuTicks(250, 1150))).toEqual({ usagePct: 25, perCore: [25] });
+
+    // Expired anchor (>= 60s gap): resets anchor and returns null so callers run a
+    // live cpuGapMs re-sample instead of returning a stale multi-minute average.
+    expect(r.sampleCpu(t0 + 122_000, cpuTicks(50_000, 100_000))).toBeNull();
+    expect(r.sampleCpu(t0 + 122_005, cpuTicks(50_001, 100_000))).toBeNull();
+    // Subsequent live pair sample records cached rate cleanly.
+    expect(r.recordCpuPair(t0 + 122_120, cpuTicks(50_000, 100_000), cpuTicks(50_060, 100_040))).toEqual({
+      usagePct: 60,
+      perCore: [60],
+    });
+    expect(r.sampleCpu(t0 + 122_125, cpuTicks(50_060, 100_040))).toEqual({ usagePct: 60, perCore: [60] });
   });
 });

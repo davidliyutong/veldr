@@ -104,8 +104,11 @@ export interface MuxStream {
   cancel(code?: CancelCodeValue, reason?: string): void;
   /** Registers the message receiver and delivers any buffered messages. */
   onMessage(fn: (msg: Uint8Array, aux: number) => void): void;
-  /** Pauses message delivery (messages buffer up to maxStreamRecvBytes and credit pauses). */
-  pause(): void;
+  /** Pauses message delivery (messages buffer up to maxStreamRecvBytes and credit pauses).
+   * An optional `bypass` predicate lets tiny single-frame control messages (e.g.
+   * opposite-direction bridge credit/abort frames) deliver immediately without
+   * releasing backpressure on buffered body chunks. */
+  pause(bypass?: (msg: Uint8Array, aux: number) => boolean): void;
   /** Resumes message delivery and drains buffered messages. */
   resume(): void;
   /** Called once when the remote send direction ends cleanly (FIN) and all queued messages are delivered. */
@@ -173,6 +176,7 @@ class MuxStreamImpl implements MuxStream {
   private remoteEnded = false;
   private cancelled = false;
   private paused = false;
+  private pauseBypass?: (msg: Uint8Array, aux: number) => boolean;
   private endDelivered = false;
   private cancelDelivered = false;
   private inReadyQueue = false;
@@ -291,13 +295,15 @@ class MuxStreamImpl implements MuxStream {
     if (!this.paused) this.drainRecvQueue();
   }
 
-  pause(): void {
+  pause(bypass?: (msg: Uint8Array, aux: number) => boolean): void {
     this.paused = true;
+    this.pauseBypass = bypass;
   }
 
   resume(): void {
     if (!this.paused) return;
     this.paused = false;
+    this.pauseBypass = undefined;
     this.drainRecvQueue();
   }
 
@@ -454,7 +460,16 @@ class MuxStreamImpl implements MuxStream {
     // Multi-frame reassembled messages are bounded by the stream/reassembly caps
     // even when delivered directly to an active unpaused consumer; any buffered
     // message is also bounded by maxStreamRecvBytes and maxSessionRecvBytes.
-    const willBuffer = this.paused || !this.messageHandler || this.recvQueue.length > 0;
+    // Single-frame control messages approved by pauseBypass (e.g. reverse-direction
+    // bridge credit or abort) deliver immediately while paused without lifting
+    // backpressure on buffered payload chunks or reordering trailing body frames.
+    const bypass =
+      this.paused &&
+      this.reassemblyChunks.length === 0 &&
+      this.messageHandler !== undefined &&
+      this.pauseBypass !== undefined &&
+      this.pauseBypass(payload, frame.aux);
+    const willBuffer = !bypass && (this.paused || !this.messageHandler || this.recvQueue.length > 0);
     if (
       (this.reassemblyChunks.length > 0 &&
         (nextMsgBytes > this.mux.maxStreamRecvBytes ||
@@ -540,6 +555,7 @@ class MuxStreamImpl implements MuxStream {
   _terminate(code: CancelCodeValue, reason: string): void {
     if (this.cancelled) return;
     this.cancelled = true;
+    this.pauseBypass = undefined;
     this.cancelInfo = { code, reason };
 
     if (this.reassemblyBytes > 0) {

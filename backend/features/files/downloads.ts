@@ -144,8 +144,6 @@ export class Download implements Transfer {
     const gone = how === 'gone' || this.request.aborted;
     if (this.byUser) {
       state = 'cancelled';
-    } else if (how !== 'complete' && !this.code && gone) {
-      state = 'cancelled';
     } else if (this.code) {
       state = 'failed';
     } else if (how === 'complete') {
@@ -155,9 +153,15 @@ export class Download implements Transfer {
         state = 'interrupted';
       }
     } else if (this.total >= 0) {
-      // Single regular file broken mid-stream: resumable via Range + If-Range.
+      // Single regular file broken or disconnected mid-stream without an
+      // explicit download.cancel: leave interrupted and resumable via
+      // Range + If-Range so Electron's DownloadItem.resume() works in place.
       state = 'interrupted';
       this.code = DownloadCode.Interrupted;
+    } else if (gone) {
+      // Client disconnected before headers/size were known, or mid-archive
+      // (unknown total, not resumable via Range).
+      state = 'cancelled';
     } else {
       // Streaming archive (unknown total): cannot resume via Range.
       state = 'failed';

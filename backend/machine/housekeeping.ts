@@ -35,7 +35,7 @@ export const STAGING_RETENTION_MS = 60 * 60_000;
 /** Content-addressed resumable build partials (.partial.<sha256>) survive
  * transient disconnects and are cleaned up after 24 hours. */
 export const PARTIAL_RETENTION_MS = DAY;
-/** A .partial.<sha256>.lock whose holder is gone or idle past this limit is
+/** A .partial.<sha256>.lock with no identifiable holder past this limit is
  * considered stale and removed. */
 export const STALE_LOCK_MS = 30 * 60_000;
 /** How often a running agent applies its rules: a node runs for weeks. */
@@ -197,6 +197,16 @@ export async function pruneOlder(dir: string, cutoff: number, logger: Logger): P
   }
 }
 
+async function claimDirectory(path: string): Promise<boolean> {
+  try {
+    await fsp.mkdir(path, { mode: 0o700 });
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw e;
+  }
+}
+
 function pidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -209,7 +219,7 @@ function pidAlive(pid: number): boolean {
 /** Removes what interrupted installs left in the builds' and runtimes'
  * directories (dirs: their parents): scratch .upload.* past cutoff (1h),
  * resumable .partial.<sha256> past partialCutoff (24h), and stale
- * .partial.<sha256>.lock directories whose holder exited or aged past
+ * .partial.<sha256>.lock directories whose holder exited or whose PID is missing past
  * lockCutoff (30m). Never follows symlinks. */
 export async function pruneStaged(
   dirs: string[],
@@ -244,7 +254,16 @@ export async function pruneStaged(
           try {
             const st = await fsp.lstat(p);
             if ((!st.isFile() && !st.isSymbolicLink()) || st.mtimeMs > partialCutoff) continue;
-            await fsp.rm(p, { force: true });
+            // Claim the installer lock before removing an old partial. A live
+            // installer may have resumed the file since the directory scan.
+            const lock = p + '.lock';
+            if (!(await claimDirectory(lock))) continue;
+            try {
+              const current = await fsp.lstat(p);
+              if (current.mtimeMs <= partialCutoff) await fsp.rm(p, { force: true });
+            } finally {
+              await fsp.rmdir(lock);
+            }
           } catch (e) {
             logger(`prune ${name}: ${(e as Error).message}`);
           }
@@ -258,17 +277,20 @@ export async function pruneStaged(
               continue;
             }
             if (!st.isDirectory()) continue;
-            let stale = st.mtimeMs <= lockCutoff;
-            if (!stale) {
+            // Serialize stale-lock removal with SSH installers and recheck
+            // the directory after winning the reclaim race.
+            const guard = p + '.reclaim';
+            if (!(await claimDirectory(guard))) continue;
+            try {
+              const current = await fsp.lstat(p);
+              if (!current.isDirectory() || current.ino !== st.ino) continue;
               const pidText = await fsp.readFile(posix.join(p, 'pid'), 'utf8').catch(() => '');
-              const pid = Number.parseInt(pidText.trim(), 10);
-              if (Number.isInteger(pid) && pid > 0) {
-                stale = !pidAlive(pid);
-              } else if (nowMs - st.mtimeMs > 60_000) {
-                stale = true;
-              }
+              const pid = Number(pidText.trim());
+              const stale = Number.isInteger(pid) && pid > 0 ? !pidAlive(pid) : current.mtimeMs <= lockCutoff;
+              if (stale) await fsp.rm(p, { recursive: true, force: true });
+            } finally {
+              await fsp.rmdir(guard);
             }
-            if (stale) await fsp.rm(p, { recursive: true, force: true });
           } catch (e) {
             logger(`prune ${name}: ${(e as Error).message}`);
           }

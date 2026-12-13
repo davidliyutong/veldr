@@ -465,7 +465,7 @@ Authorization ([08](features/08-web-access-and-security.md)) and remote publishi
 | `GET /api/m/{id}/download` | A file (resumable with `Range` + `If-Range`), or several paths as a zip. |
 | `POST /api/m/{id}/upload` | Writes the body to a file (optional resumable `uploadId`, `offset`, `totalBytes`, `sourceFingerprint` query params or `X-Upload-*` headers). |
 | `GET /api/m/{id}/uploads/{uploadId}`, `DELETE /api/m/{id}/uploads/{uploadId}` | Queries the committed byte offset of a leased upload or aborts it and deletes its staged file. |
-| `POST /api/m/{id}/copy-from` | Copies a file directly from another machine on the hub (optionally resumable), streaming NDJSON progress. |
+| `POST /api/m/{id}/copy-from` | Copies a file directly from another machine on the hub, streaming NDJSON progress. On `409 upload_mismatch`, retry from zero with a new upload ID. |
 
 ### VS Code and program windows
 
@@ -493,7 +493,7 @@ A plugin's routes are below `/api/p/<plugin>/` and `/api/m/{id}/p/<plugin>/` ([2
 | `POST /api/m/{id}/p/files/write` | Saves a file unless it changed since it was read. |
 | `POST /api/m/{id}/p/files/upload` | Uploads a file (optional resumable `uploadId`, `offset`, `totalBytes`, `sourceFingerprint` query params or `X-Upload-*` headers). |
 | `GET /api/m/{id}/p/files/uploads/{uploadId}`, `DELETE /api/m/{id}/p/files/uploads/{uploadId}` | Queries the committed byte offset of a leased explorer upload or aborts it and deletes its staged file. |
-| `POST /api/m/{id}/p/files/copy-from` | Copies a file directly from another machine into a path (optionally replacing or resuming it), streaming NDJSON progress. |
+| `POST /api/m/{id}/p/files/copy-from` | Copies a file directly from another machine into a path (optionally replacing it), streaming NDJSON progress. Resume uses the same prefix checks as `/copy-from`. |
 | `GET /api/m/{id}/p/files/reveal`, `POST /api/m/{id}/p/files/reveal` | Whether Reveal in Finder is offered; shows a path in the hub host's file manager. |
 | `POST /api/m/{id}/p/search/search` | Searches the contents of the files below a directory ([41](features/41-project-search.md)). |
 | `GET /api/m/{id}/p/git/{read}` | Git reads ([31](features/31-git.md)): `repo`, `status`, `log`, `show`, `blob`, `branches`, `tags`, `stashes`, `diffStat`, `watch`, `repos`. |

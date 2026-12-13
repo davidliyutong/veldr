@@ -291,7 +291,7 @@ On the hub's host:
 
 On machines (the node's housekeeping runs at its start and daily):
 
-- **Machine builds** (`~/.veldr/agent/<build>/`): put in place only with the expected SHA-256; removed unused for 14 days (a running node touches its own); scratch `.upload.*` files after an hour; content-addressed resumable build partials (`.partial.<sha256>`) after 24 hours, and stale `.partial.<sha256>.lock` directories once their holder exits or after 30 minutes.
+- **Machine builds** (`~/.veldr/agent/<build>/`): put in place only with the expected SHA-256; removed unused for 14 days (a running node touches its own); scratch `.upload.*` files after an hour; content-addressed resumable build partials (`.partial.<sha256>`) after 24 hours when unlocked. Housekeeping removes installation locks when their holder exits or after 30 minutes without an identifiable holder. A live installer retains its lock regardless of age.
 - **A host's directory** (`<data>/hosts/<host>/`): touched by each node; another host's loses all but its executables after 30 days unused and goes whole after 180. Its executables (`pty-holder`, the QUIC helper, `hc/herdr-core`) are replaced by the next build's; running programs keep the file they started from.
 - **The terminal core's database** (`<data>/termcore-<host id>.db`): finished terminals' records go a day after they finished; another host's database after 180 days unused, since its `pty-holder`s may run on without a node. herdr-core's state (`~/.local/state/herdr-core/`) stays until the user removes it.
 - **code-server** (`~/.veldr/code-server/`): versions unused for 14 days; logs after 7 days; an interrupted install after a day.

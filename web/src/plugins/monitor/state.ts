@@ -197,6 +197,11 @@ export function fetchMetrics(m: string, signal?: AbortSignal, opts?: MetricsPoll
         clearIfIdle();
         return;
       }
+      const prevSeq = latestMetricsSeq.get(m) ?? 0;
+      if (seq < prevSeq) {
+        clearIfIdle();
+        return;
+      }
       const stillLoading = Boolean(inflightMetrics.get(m) && inflightMetrics.get(m) !== flight);
       patchMachine(m, (cur) => ({ ...cur, metricsLoading: stillLoading, metricsError: errorText(err) }));
     })

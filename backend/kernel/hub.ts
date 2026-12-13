@@ -266,7 +266,7 @@ export function createHub(o: HubOptions): Hub {
       admin: (event) =>
         http.mutating((c) => [prefix, c.var.event ?? event].filter(Boolean).join('.'), f.toggle === false ? {} : { plugin: f.id }, 'admin'),
       writable: http.writable,
-      caller: (c) => new Caller(o.access, c.var.who, c.var.client, c.var.deviceClass),
+      caller: (c) => new Caller(o.access, c.var.who, c.var.client, c.var.deviceClass, c.env.deviceId),
       callerForUser: (user, client = 'remote', deviceClass = 'desktop') => new Caller(o.access, user ? { user } : {}, client, deviceClass),
       forget: (machine) => forget(machine),
       // Each page whose caller may read what the message is of: the
@@ -346,7 +346,7 @@ export function createHub(o: HubOptions): Hub {
   // The pages' event channel (pages.ts).
   http.app.get('/ws', routeMeta({ owner: 'backend', kind: 'ws', operation: 'hub', isBootstrapRead: true }), (c) => {
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
-    const caller = new Caller(o.access, c.var.who, c.var.client, c.var.deviceClass);
+    const caller = new Caller(o.access, c.var.who, c.var.client, c.var.deviceClass, c.env.deviceId);
     return c.env.upgrade(
       (ch) =>
         pages.connect(ch, {

@@ -453,4 +453,117 @@ describe('shared/artifacts/downloader', () => {
     expect(existsSync(`${dest200Keep}.part`)).toBe(true);
     expect(existsSync(`${dest200Keep}.part.json`)).toBe(true);
   });
+
+  test('416 cannot promote a partial without proof of completeness', async () => {
+    const dir = tempDir('dl-416-');
+    const url = 'https://artifacts.example.test/file.bin';
+    for (const totalBytes of [9, 3, undefined]) {
+      const dest = join(dir, String(totalBytes));
+      writeFileSync(`${dest}.part`, 'abc');
+      writeFileSync(`${dest}.part.json`, JSON.stringify({ url, totalBytes }));
+      const ranges: (string | null)[] = [];
+      await downloadArtifactResumable({
+        url,
+        dest,
+        maxBytes: 1024,
+        fetch: async (_u, init) => {
+          const range = new Headers(init?.headers).get('range');
+          ranges.push(range);
+          return range ? new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */3' } }) : new Response('new bytes');
+        },
+      });
+      expect(ranges).toEqual(['bytes=3-', null]);
+      expect(readFileSync(dest, 'utf8')).toBe('new bytes');
+    }
+  });
+
+  test('without a pinned digest, a changed validator forces a fresh download even for a complete range', async () => {
+    const dest = join(tempDir('dl-206-validator-'), 'asset');
+    const url = 'https://artifacts.example.test/file.bin';
+    writeFileSync(`${dest}.part`, 'old');
+    writeFileSync(`${dest}.part.json`, JSON.stringify({ url, etag: '"v1"', totalBytes: 6 }));
+    await downloadArtifactResumable({
+      url,
+      dest,
+      maxBytes: 1024,
+      fetch: async (_u, init) =>
+        new Headers(init?.headers).has('range')
+          ? new Response('123', { status: 206, headers: { ETag: '"v2"', 'Content-Range': 'bytes 3-5/6' } })
+          : new Response('new123'),
+    });
+    expect(readFileSync(dest, 'utf8')).toBe('new123');
+  });
+
+  test('rejects 206 sub-range (bytes 3-5/9) and truncated 206 bodies even without expected checksums', async () => {
+    const dir = tempDir('dl-206-subrange-');
+    const full = Buffer.from('012345678'); // 9 bytes
+    const url = 'https://artifacts.example.test/file.bin';
+
+    // Case 1: Server replies 206 bytes 3-5/9 with Content-Length: 3 on Range: bytes=3-,
+    // then replies 200 OK with full 9 bytes when retried fresh without Range.
+    // Must NEVER commit the 6-byte partial file even with no expectedSha256/expectedSha512Sri.
+    const dest1 = join(dir, 'subrange-fallback.bin');
+    writeFileSync(`${dest1}.part`, full.subarray(0, 3), { mode: 0o600 });
+    writeFileSync(`${dest1}.part.json`, JSON.stringify({ url, etag: '"v1"', totalBytes: 9, updatedAt: Date.now() }), { mode: 0o600 });
+    let seen1: Array<string | null> = [];
+    const res1 = await downloadArtifactResumable({
+      url,
+      dest: dest1,
+      maxBytes: 1024,
+      fetch: async (_u, init) => {
+        const range = new Headers(init?.headers).get('range');
+        seen1.push(range);
+        if (range) {
+          return new Response(full.subarray(3, 6), {
+            status: 206,
+            headers: { ETag: '"v1"', 'Content-Range': 'bytes 3-5/9', 'Content-Length': '3' },
+          });
+        }
+        return new Response(full, {
+          status: 200,
+          headers: { ETag: '"v1"', 'Content-Length': '9' },
+        });
+      },
+    });
+    expect(seen1).toEqual(['bytes=3-', null]);
+    expect(res1.bytes).toBe(9);
+    expect(res1.resumedFrom).toBe(0);
+    expect(readFileSync(dest1).toString('utf8')).toBe('012345678');
+
+    // Case 2: Server stubbornly replies 206 bytes 3-5/9 even on retry without Range -> fails, never commits 6 bytes.
+    const dest2 = join(dir, 'subrange-stubborn.bin');
+    writeFileSync(`${dest2}.part`, full.subarray(0, 3), { mode: 0o600 });
+    writeFileSync(`${dest2}.part.json`, JSON.stringify({ url, etag: '"v1"', totalBytes: 9, updatedAt: Date.now() }), { mode: 0o600 });
+    await expect(
+      downloadArtifactResumable({
+        url,
+        dest: dest2,
+        maxBytes: 1024,
+        fetch: async () =>
+          new Response(full.subarray(3, 6), {
+            status: 206,
+            headers: { ETag: '"v1"', 'Content-Range': 'bytes 3-5/9', 'Content-Length': '3' },
+          }),
+      }),
+    ).rejects.toThrow();
+    expect(existsSync(dest2)).toBe(false);
+
+    // Case 3: Server claims 206 bytes 3-8/9 (omitting Content-Length) but stream ends after only 3 bytes -> fails, never commits.
+    const dest3 = join(dir, 'short-206-body.bin');
+    writeFileSync(`${dest3}.part`, full.subarray(0, 3), { mode: 0o600 });
+    writeFileSync(`${dest3}.part.json`, JSON.stringify({ url, etag: '"v1"', totalBytes: 9, updatedAt: Date.now() }), { mode: 0o600 });
+    await expect(
+      downloadArtifactResumable({
+        url,
+        dest: dest3,
+        maxBytes: 1024,
+        fetch: async () =>
+          new Response(full.subarray(3, 6), {
+            status: 206,
+            headers: { ETag: '"v1"', 'Content-Range': 'bytes 3-8/9' },
+          }),
+      }),
+    ).rejects.toThrow();
+    expect(existsSync(dest3)).toBe(false);
+  });
 });

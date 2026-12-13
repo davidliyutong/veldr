@@ -567,6 +567,59 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
     }
   };
 
+  // Every successful response passes the same length, integrity and cancellation
+  // checks before the single atomic publication of the staged file.
+  const finish = async (
+    startOffset: number,
+    received: number,
+    totalBytes: number,
+    streamedHashes?: Awaited<ReturnType<typeof hashPart>>,
+  ): Promise<{ result?: DownloadArtifactResult; retryFresh?: boolean }> => {
+    // A 206 has already proved that the range ends at totalBytes - 1.
+    if (totalBytes >= 0 && received !== totalBytes) {
+      if (!keepPartOnError) await removePart();
+      throw new ArtifactNetworkError(`GET ${shownURL(opts.url)}: received ${received} of ${totalBytes} bytes`);
+    }
+
+    await checkAborted();
+    opts.onVerifying?.(received, totalBytes >= 0 ? totalBytes : received);
+    await checkAborted();
+
+    const hashes = streamedHashes ?? (await hashPart());
+
+    const mismatch256 = opts.expectedSha256 && hashes.sha256 !== opts.expectedSha256;
+    const mismatch512 = opts.expectedSha512Sri && hashes.sha512Sri !== opts.expectedSha512Sri;
+    if (mismatch256 || mismatch512) {
+      await removePart();
+      if (startOffset > 0 && selfHeal) return { retryFresh: true };
+      if (mismatch256) {
+        throw new ArtifactChecksumError(
+          `SHA-256 mismatch: got ${hashes.sha256 ?? ''}, expected ${opts.expectedSha256}`,
+          hashes.sha256 ?? '',
+          opts.expectedSha256!,
+        );
+      }
+      throw new ArtifactChecksumError(
+        `SHA-512 integrity mismatch: got ${hashes.sha512Sri ?? ''}, expected ${opts.expectedSha512Sri}`,
+        hashes.sha512Sri ?? '',
+        opts.expectedSha512Sri!,
+      );
+    }
+
+    await checkAborted();
+    if (process.platform !== 'win32') await chmod(partPath, fileMode).catch(() => {});
+    await rename(partPath, opts.dest);
+    await rm(metaPath, { force: true }).catch(() => {});
+    return {
+      result: {
+        path: opts.dest,
+        bytes: received,
+        resumedFrom: startOffset,
+        ...hashes,
+      },
+    };
+  };
+
   const runOnce = async (allowResume: boolean): Promise<{ result?: DownloadArtifactResult; retryFresh?: boolean }> => {
     await checkAborted();
     const existing =
@@ -605,30 +658,16 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
       throw new Fail('redirect_refused', 502, `redirects are refused for ${shownURL(opts.url)}`);
     }
 
-    // 416 Range Not Satisfiable: either the existing partial is already full
-    // (`bytes */<offset>`) or the remote file shrank (restart cleanly from 0).
+    const pinned = Boolean(opts.expectedSha256 || opts.expectedSha512Sri);
+    // A 416 describes today's remote length. It cannot authenticate an old
+    // prefix, even if its length matches. Require a pinned digest for reuse.
     if (res.status === 416 && resumeOffset > 0) {
       await res.body?.cancel().catch(() => {});
       const cr = parseContentRange(res.headers.get('content-range'));
-      if (cr?.total === resumeOffset) {
+      const knownTotal = existing.meta?.totalBytes;
+      if (cr?.start === undefined && cr?.total === resumeOffset && (knownTotal === undefined || knownTotal === resumeOffset) && pinned) {
         opts.onProgress?.(resumeOffset, resumeOffset);
-        opts.onVerifying?.(resumeOffset, resumeOffset);
-        const hashes = await hashPart();
-        const mismatch256 = opts.expectedSha256 && hashes.sha256 !== opts.expectedSha256;
-        const mismatch512 = opts.expectedSha512Sri && hashes.sha512Sri !== opts.expectedSha512Sri;
-        if (mismatch256 || mismatch512) {
-          await removePart();
-          if (selfHeal) return { retryFresh: true };
-          if (mismatch256) throw new ArtifactChecksumError(`SHA-256 mismatch for ${opts.dest}`, hashes.sha256 ?? '', opts.expectedSha256!);
-          throw new ArtifactChecksumError(`SHA-512 integrity mismatch for ${opts.dest}`, hashes.sha512Sri ?? '', opts.expectedSha512Sri!);
-        }
-        await checkAborted();
-        if (process.platform !== 'win32') await chmod(partPath, fileMode).catch(() => {});
-        await rename(partPath, opts.dest);
-        await rm(metaPath, { force: true }).catch(() => {});
-        return {
-          result: { path: opts.dest, bytes: resumeOffset, resumedFrom: resumeOffset, ...hashes },
-        };
+        return finish(resumeOffset, resumeOffset, cr.total);
       }
       await removePart();
       return { retryFresh: true };
@@ -644,14 +683,26 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
 
     if (res.status === 206 && resumeOffset > 0 && res.body) {
       const cr = parseContentRange(res.headers.get('content-range'));
-      if (!cr || cr.start !== resumeOffset) {
+      const rangeLen = cr && cr.start !== undefined && cr.end !== undefined ? cr.end - cr.start + 1 : -1;
+      const originalTag = strongEtagOf(existing.meta?.etag);
+      const validCompleteTail =
+        (pinned || (originalTag !== undefined && originalTag === strongEtagOf(res.headers.get('etag') ?? undefined))) &&
+        cr !== null &&
+        cr.start === resumeOffset &&
+        cr.end !== undefined &&
+        cr.total !== undefined &&
+        cr.end === cr.total - 1 &&
+        (existing.meta?.totalBytes === undefined || cr.total === existing.meta.totalBytes) &&
+        (expectedResponseLen < 0 || expectedResponseLen === rangeLen);
+      if (!validCompleteTail) {
         await res.body.cancel().catch(() => {});
         await removePart();
         return { retryFresh: true };
       }
       appending = true;
       startOffset = resumeOffset;
-      totalBytes = cr.total !== undefined ? cr.total : expectedResponseLen >= 0 ? startOffset + expectedResponseLen : -1;
+      totalBytes = cr.total!;
+      if (expectedResponseLen < 0) expectedResponseLen = rangeLen;
     } else if (res.status === 200 && res.body) {
       appending = false;
       startOffset = 0;
@@ -704,7 +755,6 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
     const h256: Hash | undefined = !appending && wantSha256 ? createHash('sha256') : undefined;
     const h512: Hash | undefined = !appending && wantSha512 ? createHash('sha512') : undefined;
     let fh: FileHandle | undefined;
-    let responseBytes = 0;
     let received = startOffset;
 
     if (appending && startOffset > 0) {
@@ -727,8 +777,7 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
         if (next.done) break;
         const value = next.value;
         if (!value || value.byteLength === 0) continue;
-        responseBytes += value.byteLength;
-        received = startOffset + responseBytes;
+        received += value.byteLength;
         if (received > opts.maxBytes) {
           await fh.close().catch(() => {});
           fh = undefined;
@@ -755,54 +804,17 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
       reader.releaseLock();
     }
 
-    // Response ended shorter than declared Content-Length: keep .part for resume.
-    if (expectedResponseLen >= 0 && responseBytes !== expectedResponseLen) {
-      if (!keepPartOnError) await removePart();
-      throw new ArtifactNetworkError(`GET ${shownURL(opts.url)}: response had ${responseBytes} of ${expectedResponseLen} bytes`);
-    }
-
-    await checkAborted();
-    opts.onVerifying?.(received, totalBytes >= 0 ? totalBytes : received);
-    await checkAborted();
-
-    const hashes = appending
-      ? await hashPart()
-      : {
-          ...(h256 ? { sha256: h256.digest('hex') } : {}),
-          ...(h512 ? { sha512Sri: `sha512-${h512.digest('base64')}` } : {}),
-        };
-
-    const mismatch256 = opts.expectedSha256 && hashes.sha256 !== opts.expectedSha256;
-    const mismatch512 = opts.expectedSha512Sri && hashes.sha512Sri !== opts.expectedSha512Sri;
-    if (mismatch256 || mismatch512) {
-      await removePart();
-      if (appending && selfHeal) return { retryFresh: true };
-      if (mismatch256) {
-        throw new ArtifactChecksumError(
-          `SHA-256 mismatch: got ${hashes.sha256 ?? ''}, expected ${opts.expectedSha256}`,
-          hashes.sha256 ?? '',
-          opts.expectedSha256!,
-        );
-      }
-      throw new ArtifactChecksumError(
-        `SHA-512 integrity mismatch: got ${hashes.sha512Sri ?? ''}, expected ${opts.expectedSha512Sri}`,
-        hashes.sha512Sri ?? '',
-        opts.expectedSha512Sri!,
-      );
-    }
-
-    await checkAborted();
-    if (process.platform !== 'win32') await chmod(partPath, fileMode).catch(() => {});
-    await rename(partPath, opts.dest);
-    await rm(metaPath, { force: true }).catch(() => {});
-    return {
-      result: {
-        path: opts.dest,
-        bytes: received,
-        resumedFrom: startOffset,
-        ...hashes,
-      },
-    };
+    return finish(
+      startOffset,
+      received,
+      totalBytes,
+      appending
+        ? undefined
+        : {
+            ...(h256 ? { sha256: h256.digest('hex') } : {}),
+            ...(h512 ? { sha512Sri: `sha512-${h512.digest('base64')}` } : {}),
+          },
+    );
   };
 
   const first = await runOnce(true);

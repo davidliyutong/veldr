@@ -32,6 +32,7 @@ import { SdkProvision, type CachedSdkStatus, type SdkProvisionOptions } from './
 import { chatProtocol } from './protocol.ts';
 import { invalidateOverviews } from './overview.ts';
 import { routes, type CollabChats } from './routes.ts';
+import { MemoryHandoverStore, SavedHandoverStore, type HandoverStore } from './handover.ts';
 import { MemoryHiddenSessions, SavedHiddenSessions, type HiddenSessions } from './hidden.ts';
 import { hubDBBeside } from '#shared/store/index.ts';
 import { settings } from './settings.ts';
@@ -83,6 +84,8 @@ export interface ChatOptions {
   collabChats?: CollabChats;
   /** Where each user's hidden sessions are kept (hidden.ts). */
   hidden?: HiddenSessions;
+  /** Where handed-over read-only chat state is kept (handover.ts). */
+  handovers?: HandoverStore;
 }
 
 export interface ChatFeature extends FeatureDef {
@@ -109,11 +112,13 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
     setup(ctx) {
       const timing: Timing = { ...DEFAULT_TIMING, ...o.timing };
       // Tracks chats explicitly handed over via POST /switch (handover: true)
-      // in addition to collab_sessions.superseded_by, so read-only enforcement
-      // applies even when Collaboration MCP is disabled.
-      const handedOver = new Map<string, string>();
+      // in addition to collab_sessions.superseded_by, persisted in the hub's
+      // database so read-only enforcement survives restarts even without Collaboration MCP.
+      const handovers =
+        o.handovers ??
+        (ctx.settings.path ? new SavedHandoverStore(hubDBBeside(ctx.settings.path, 'settings'), ctx.logger) : new MemoryHandoverStore());
       const supersededBy = (m: string, id: string): string | undefined =>
-        o.collabChats?.supersededBy?.(m, id) ?? handedOver.get(`${m}\0${id}`);
+        o.collabChats?.supersededBy?.(m, id) ?? handovers.supersededBy(m, id);
       const h = new ChatSwitchboard({
         machines: ctx.machines,
         settings: ctx.settings,
@@ -159,7 +164,8 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
         (ctx.settings.path ? new SavedHiddenSessions(hubDBBeside(ctx.settings.path, 'settings'), ctx.logger) : new MemoryHiddenSessions());
       routes(ctx, h, timing, o.workspaceEnv, o.collabEnv, o.collabChats, hidden, {
         supersededBy,
-        markHandedOver: (m, fromId, toId) => handedOver.set(`${m}\0${fromId}`, toId),
+        markHandedOver: (m, fromId, toId) => handovers.markHandedOver(m, fromId, toId, (o.now ?? Date.now)()),
+        removeChat: (m, id) => handovers.removeChat(m, id),
       });
       const on = () => ctx.enabledFor('desktop') || ctx.enabledFor('remote');
       const kinds = new Set(agentkinds.chatKinds().map((k) => k.id));
@@ -195,6 +201,7 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
       ctx.service('watch', (signal) => h.run(signal));
       ctx.onForget((m) => {
         hidden.removeMachine(m);
+        handovers.removeMachine(m);
         h.forget(m);
         h.o.sdk.forget(m);
         invalidateOverviews(h);

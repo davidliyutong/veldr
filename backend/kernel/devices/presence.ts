@@ -71,6 +71,15 @@ interface DesktopSession {
   policySeq: number;
 }
 
+interface ImplicitActivity {
+  readonly key: string;
+  readonly user: string;
+  readonly deviceKey: string;
+  readonly sessionId?: string;
+  readonly anonymous: boolean;
+  at: number;
+}
+
 interface UserTimer {
   deadline: number;
   cancel: () => void;
@@ -115,6 +124,28 @@ function deviceKeyFor(client: string, sessionId: string, deviceId?: string): str
   return `sess:${sessionId}`;
 }
 
+function implicitKeyFor(
+  user: string,
+  client: string,
+  deviceId?: string,
+  sessionId?: string,
+): { key: string; deviceKey: string; anonymous: boolean } {
+  if (deviceId) {
+    const deviceKey = `dev:${deviceId}`;
+    return { key: sessionId ? `sess:${sessionId}` : `dev:${user}\0${deviceKey}`, deviceKey, anonymous: false };
+  }
+  if (client === 'desktop' || client === 'local') {
+    const deviceKey = `local:${client}`;
+    return { key: sessionId ? `sess:${sessionId}` : `dev:${user}\0${deviceKey}`, deviceKey, anonymous: false };
+  }
+  if (sessionId) {
+    const deviceKey = `sess:${sessionId}`;
+    return { key: `sess:${sessionId}`, deviceKey, anonymous: false };
+  }
+  const deviceKey = `anon:${user}:${client}`;
+  return { key: `dev:${user}\0${deviceKey}`, deviceKey, anonymous: true };
+}
+
 export class PresenceArbitrator {
   private readonly activeLeaseMs: number;
   private readonly maxIdleMs: number;
@@ -122,8 +153,9 @@ export class PresenceArbitrator {
   private readonly setTimer: PresenceTimer;
 
   private readonly desktopSessions = new Map<string, DesktopSession>();
-  /** Latest implicit desktop input timestamp (ms) per normalized user. */
-  private readonly implicitInputAt = new Map<string, number>();
+  /** Latest implicit desktop input per device/connection so disconnecting or
+   * locking one computer clears only that computer's implicit activity. */
+  private readonly implicitInputs = new Map<string, ImplicitActivity>();
   /** Paired mobile devices currently showing their app in the foreground. */
   private readonly mobileForeground = new Set<string>();
   /** Users currently held under desktop-active suppression (tracked to emit
@@ -205,42 +237,88 @@ export class PresenceArbitrator {
     this.desktopSessions.set(report.sessionId, session);
 
     if (screenLocked) {
-      // Lock/suspend applies to every session belonging to the same computer
-      // (built-in desktop or same paired desktop device) so a frozen renderer
-      // cannot keep a stale active lease alive.
+      // Lock/suspend applies to every session and implicit input channel
+      // belonging to the same computer (built-in desktop or same paired desktop
+      // device) so a frozen renderer cannot keep a stale active lease alive,
+      // while other unlocked computers of the same user stay unaffected.
       for (const s of this.desktopSessions.values()) {
-        if (s.deviceKey === deviceKey) {
+        if (s.deviceKey === deviceKey && s.user === user) {
           s.screenLocked = true;
           s.focused = false;
         }
       }
       if (user) {
-        const implicit = this.implicitInputAt.get(user);
-        if (implicit !== undefined && implicit <= now) this.implicitInputAt.delete(user);
+        const allLocked = this.desktopSessionsOf(user).every((s) => s.screenLocked);
+        for (const [k, entry] of [...this.implicitInputs.entries()]) {
+          if (entry.user !== user || entry.at > now) continue;
+          if (entry.deviceKey === deviceKey || (entry.anonymous && allLocked)) {
+            this.implicitInputs.delete(k);
+          }
+        }
       }
     }
 
     if (user) this.reconcileUser(user, now);
   }
 
-  /** Removes a closed desktop session and triggers inactivity if it was the
-   * user's last active desktop session. */
+  /** Removes a closed desktop session (or implicit input connection) and
+   * clears any implicit activity tied to that session or to a computer whose
+   * last desktop session just disconnected. */
   removeDesktopSession(sessionId: string): void {
+    const affectedUsers = new Set<string>();
     const existing = this.desktopSessions.get(sessionId);
-    if (!existing) return;
-    this.desktopSessions.delete(sessionId);
-    if (this.closed || !existing.user) return;
-    this.reconcileUser(existing.user, this.now());
+    if (existing) {
+      this.desktopSessions.delete(sessionId);
+      if (existing.user) {
+        affectedUsers.add(existing.user);
+        const remainingForUser = this.desktopSessionsOf(existing.user);
+        const remainingForDevice = remainingForUser.some((s) => s.deviceKey === existing.deviceKey);
+        const noDesktopsLeft = remainingForUser.length === 0;
+        for (const [k, entry] of [...this.implicitInputs.entries()]) {
+          if (entry.user !== existing.user) continue;
+          if (
+            entry.sessionId === sessionId ||
+            (!remainingForDevice && entry.deviceKey === existing.deviceKey) ||
+            (noDesktopsLeft && entry.anonymous)
+          ) {
+            this.implicitInputs.delete(k);
+          }
+        }
+      }
+    }
+    const directImplicit = this.implicitInputs.get(`sess:${sessionId}`);
+    if (directImplicit) {
+      this.implicitInputs.delete(`sess:${sessionId}`);
+      affectedUsers.add(directImplicit.user);
+    }
+    if (this.closed || affectedUsers.size === 0) return;
+    const now = this.now();
+    for (const user of affectedUsers) this.reconcileUser(user, now);
   }
 
-  /** Implicitly renews a user's desktop activity lease when non-mobile terminal
-   * input (excluding automatic input) or chat commands arrive at the hub. */
-  touchImplicitDesktopInput(who: { readonly client: string; readonly user?: string; readonly deviceClass?: DeviceClass }): void {
+  /** Implicitly renews a desktop device/connection's activity lease when
+   * non-mobile terminal input (excluding automatic input) or chat commands
+   * arrive at the hub. */
+  touchImplicitDesktopInput(who: {
+    readonly client: string;
+    readonly user?: string;
+    readonly deviceClass?: DeviceClass;
+    readonly deviceId?: string;
+    readonly sessionId?: string;
+  }): void {
     if (this.closed || who.deviceClass === 'mobile') return;
     const user = normalizeDesktopUser(who.client, who.user);
     if (!user) return;
     const now = this.now();
-    this.implicitInputAt.set(user, now);
+    const { key, deviceKey, anonymous } = implicitKeyFor(user, who.client, who.deviceId, who.sessionId);
+    this.implicitInputs.set(key, {
+      key,
+      user,
+      deviceKey,
+      ...(who.sessionId ? { sessionId: who.sessionId } : {}),
+      anonymous,
+      at: now,
+    });
     this.reconcileUser(user, now);
   }
 
@@ -289,8 +367,7 @@ export class PresenceArbitrator {
 
     const openSessions = this.desktopSessionsOf(user);
     const hasOpenDesktop = openSessions.length > 0;
-    const implicitAt = this.implicitInputAt.get(user);
-    const hasImplicitActive = implicitAt !== undefined && now - implicitAt < this.activeLeaseMs;
+    const hasImplicitActive = this.hasActiveImplicitInput(user, now);
     if (!hasOpenDesktop && !hasImplicitActive) return 'deliver_now';
 
     const policy = this.effectivePolicy(openSessions);
@@ -363,16 +440,25 @@ export class PresenceArbitrator {
       const exp = s.lastActiveAt + this.activeLeaseMs;
       if (exp > now && (maxExpiry === undefined || exp > maxExpiry)) maxExpiry = exp;
     }
-    const implicitAt = this.implicitInputAt.get(user);
-    if (implicitAt !== undefined) {
-      const exp = implicitAt + this.activeLeaseMs;
+    for (const [k, entry] of [...this.implicitInputs.entries()]) {
+      if (entry.user !== user) continue;
+      const exp = entry.at + this.activeLeaseMs;
       if (exp > now) {
         if (maxExpiry === undefined || exp > maxExpiry) maxExpiry = exp;
       } else {
-        this.implicitInputAt.delete(user);
+        this.implicitInputs.delete(k);
       }
     }
     return maxExpiry;
+  }
+
+  private hasActiveImplicitInput(user: string, now: number): boolean {
+    for (const [k, entry] of [...this.implicitInputs.entries()]) {
+      if (entry.user !== user) continue;
+      if (now - entry.at < this.activeLeaseMs) return true;
+      this.implicitInputs.delete(k);
+    }
+    return false;
   }
 
   /** Updates a user's active-holding state and expiry timer, emitting

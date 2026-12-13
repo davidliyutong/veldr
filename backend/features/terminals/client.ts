@@ -64,7 +64,7 @@ export interface ClientDeps {
   backend(id: string): Backend;
   audit: Audit;
   logger: Logger;
-  presence?: Pick<PresenceArbitrator, 'touchImplicitDesktopInput'>;
+  presence?: Pick<PresenceArbitrator, 'touchImplicitDesktopInput'> & Partial<Pick<PresenceArbitrator, 'removeDesktopSession'>>;
   /** The variables of the machine's virtual display for new terminals
    * (feature 14); they replace the client's. */
   paneEnv(m: Machine, o?: { gpu?: string }): Record<string, string> | undefined;
@@ -129,8 +129,11 @@ interface Subscription {
   passive: boolean;
 }
 
+let nextTermPresenceSeq = 0;
+
 export class TermClient implements Subscriber {
   private readonly ch: Channel;
+  private readonly presenceSessionId = `term:${++nextTermPresenceSeq}`;
   /** Who the client is, which kind of client (vault presets reach its
    * terminals only where the vault is enabled for it), and its level on a
    * machine now (kernel/access): below view it gets nothing of the
@@ -262,6 +265,7 @@ export class TermClient implements Subscriber {
   end(): void {
     if (this.closed) return;
     this.closed = true;
+    this.d.presence?.removeDesktopSession?.(this.presenceSessionId);
     this.offAccess();
     this.life.abort();
     const streams = [...this.attached.values()];
@@ -297,6 +301,8 @@ export class TermClient implements Subscriber {
           client: this.caller.client,
           user: this.caller.who.user,
           deviceClass: this.caller.deviceClass,
+          deviceId: this.caller.deviceId,
+          sessionId: this.presenceSessionId,
         });
       }
     }

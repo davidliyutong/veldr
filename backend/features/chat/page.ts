@@ -68,7 +68,7 @@ export interface PageDeps {
   /** Whether chatId on machine m was handed over to a successor and is read-only. */
   isReadOnly?: (m: string, chatId: string) => boolean;
   /** Implicit desktop input renewal for non-mobile chat commands. */
-  presence?: Pick<PresenceArbitrator, 'touchImplicitDesktopInput'>;
+  presence?: Pick<PresenceArbitrator, 'touchImplicitDesktopInput'> & Partial<Pick<PresenceArbitrator, 'removeDesktopSession'>>;
   now: () => number;
   timing: Timing;
   limits: Limits;
@@ -82,8 +82,11 @@ interface Out {
   sub?: Sub;
 }
 
+let nextChatPresenceSeq = 0;
+
 export class ChatPage {
   readonly d: PageDeps;
+  private readonly presenceSessionId = `chat:${++nextChatPresenceSeq}`;
   /** The subscriptions, by the page's id. */
   readonly subs = new Map<string, Sub>();
   private readonly ch: Channel;
@@ -154,6 +157,7 @@ export class ChatPage {
   /** Ends the page: nothing more is sent, every subscription ends. */
   private shut(): void {
     this.closed = true;
+    this.d.presence?.removeDesktopSession?.(this.presenceSessionId);
     this.offAccess();
     this.out = [];
     this.head = this.ctrlN = this.ctrlBytes = 0;
@@ -168,6 +172,7 @@ export class ChatPage {
   private abort(code: number, why: string): void {
     if (this.closed) return;
     this.closed = true;
+    this.d.presence?.removeDesktopSession?.(this.presenceSessionId);
     this.out = [];
     this.head = this.ctrlN = this.ctrlBytes = 0;
     this.unblocked();
@@ -365,6 +370,8 @@ export class ChatPage {
         client: this.d.caller.client,
         user: this.d.caller.who.user,
         deviceClass: this.d.caller.deviceClass,
+        deviceId: this.d.caller.deviceId,
+        sessionId: this.presenceSessionId,
       });
     }
   }

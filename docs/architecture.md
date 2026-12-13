@@ -70,6 +70,8 @@ A session carries the hub's HTTP routes and WebSockets through the same router a
 
 Each machine connection is one multiplexed session (yamux over the ssh session's stdio, or over the local node's unix socket), on which the hub and the node open `agentproto` streams: a JSON header line, a JSON reply line, then the op's bytes. The hub's ops reach the node's machinery (files, the terminal core, code-server, program windows) and each feature's machine side (the `plugin` op); the node opens streams towards its hubs for what programs on the machine ask (the vault, `veldr open`, the VS Code bridge, agent collaboration). yamux streams cannot be half-closed, so uploads that expect a reply use `ChunkWriter` framing.
 
+A resumed machine-to-machine copy uses an optional prefix digest in the opening replies for both streams. The hub compares the SHA-256 digests before bridging any data. A missing digest from an earlier node requires a fresh copy. Each node hashes locally on the descriptor it will keep using, so verification costs disk reads without retransmitting the prefix.
+
 Growing a yamux stream's window gives its peer more credit (used on bulk file transfers), and yamux keepalive treats any inbound frame as proof of liveness so bulk traffic queued ahead of a ping does not drop a slow SSH link. Writes are split at the frame limit shared by both peers so earlier releases can read them.
 
 An SSH machine's session may move to QUIC over UDP once the machine is ready (`machines.transport`), for streams that do not block each other: the node opens a one-time listener that only the hub's pinned key and token can use, and the session moves without dropping a stream. Any failure leaves the machine on yamux, silently ([02](features/02-multi-machine-transport.md)). Both the QUIC helper and the WebRTC helper use per-stream / per-lane byte credit across their shared stdio pipes so one stalled transfer never blocks sibling streams, datagrams, or cancellations.
@@ -92,6 +94,8 @@ Clients that draw terminals themselves use the WebSocket `/api/v1/term` ([22](fe
 ## Chats
 
 A machine's chat host (`veldr chat-host`) runs coding agents headless and keeps their conversations ([37](features/37-agent-chats.md)). It is a hidden terminal of the terminal core, so it lives as the user's terminals do while nodes, ssh sessions and hubs come and go; nothing on the machine listens for the hub. A page has one WebSocket to its hub (`/api/p/chat/ws`); the hub opens a `plugin` stream per connection to the host's `chat.sock` and speaks `chatproto` to it; the host drives each agent through its adapter: Claude Code through Anthropic's Agent SDK, which machines fetch on use and no executable carries, Codex's app-server, and ACP agents.
+
+The hub decides whether a chat has been handed over from a single durable link. For a collaboration session the link belongs to the transaction that moves pending messages and worker ownership. Standalone chats use the hub's chat handover store. A failure to notify a worker after commit cannot undo that transfer ([47](features/47-agent-collab.md#session-supersession-and-handover)).
 
 ## Compatibility across releases
 
