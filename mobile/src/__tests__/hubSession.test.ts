@@ -30,7 +30,7 @@ describe('the phone on a real Hub (same hublink session layer as the desktop)', 
     ops.attachLink(new HubOpsLink(session, { hubId: rig.identity.hubId, readyTimeoutMs: 10_000 }));
 
     // Attention inbox: the chats' states of every machine.
-    const inbox = await ops.listInbox().promise;
+    const inbox = await ops.call('inbox.list').promise;
     expect(inbox.ok).toBe(true);
     expect(inbox.result).toBeTypeOf('object');
 
@@ -43,20 +43,20 @@ describe('the phone on a real Hub (same hublink session layer as the desktop)', 
     expect(chats).toMatchObject({ ok: false });
     expect(chats.error).not.toBe('device_class_denied');
     // A chat id as the chat host makes them ('c' + 16 hex digits).
-    const send = await ops.sendChatMessage('c0123456789abcdef', 'hello from the phone', 'm1').promise;
+    const send = await ops.call('chat.send', { machineId: 'm1', chatId: 'c0123456789abcdef', text: 'hello from the phone' }).promise;
     expect(send).toMatchObject({ ok: false, error: 'offline' });
     // Side chat (`/btw`): reaches the Hub's chat fork route (`side: true`) and validates params.
-    const side = await ops.sideChat('m1', 'c0123456789abcdef', 'Quick question').promise;
+    const side = await ops.call('chat.side', { machineId: 'm1', chatId: 'c0123456789abcdef', title: 'Quick question' }).promise;
     expect(side).toMatchObject({ ok: false, error: 'offline' });
     expect(side.error).not.toBe('device_class_denied');
-    const sideNoTitle = await ops.sideChat('m1', 'c0123456789abcdef').promise;
+    const sideNoTitle = await ops.call('chat.side', { machineId: 'm1', chatId: 'c0123456789abcdef' }).promise;
     expect(sideNoTitle).toMatchObject({ ok: false, error: 'offline' });
     await expect(ops.invoke('chat.side', { machineId: 'm1', chatId: '' }).promise).resolves.toMatchObject({ ok: false, error: 'usage' });
     await expect(ops.invoke('chat.side', { machineId: 'm1', chatId: 'c0123456789abcdef', title: 123 }).promise).resolves.toMatchObject({
       ok: false,
       error: 'usage',
     });
-    const terms = await ops.listTerminals('m1').promise;
+    const terms = await ops.call('terminal.list', { machineId: 'm1' }).promise;
     expect(terms).toMatchObject({ ok: false, error: 'machine_offline' });
 
     // The session is alive throughout, and nothing is in doubt.
@@ -80,18 +80,24 @@ describe('the phone on a real Hub (same hublink session layer as the desktop)', 
     // The routes are the phone's (no device_class_denied): the machine,
     // offline here, answers through the agents feature.
     for (const call of [
-      ops.tailTranscript('m1', `claude~${S}~0~b`, 0),
-      ops.tailTranscript('m1', `claude~${S}~3`, 2_000),
-      ops.resolveSession('m1', 'claude', S, '/home/dev'),
-      ops.sessionCandidates('m1', 't1'),
+      ops.call('agents.tail', { machineId: 'm1', s: `claude~${S}~0~b` }),
+      ops.call('agents.tail', { machineId: 'm1', s: `claude~${S}~3`, wait: 2_000 }),
+      ops.call('agents.resolve', { machineId: 'm1', kind: 'claude', session: S, cwd: '/home/dev' }),
+      ops.call('agents.candidates', { machineId: 'm1', terminal: 't1' }),
     ]) {
       const reply = await call.promise;
       expect(reply).toMatchObject({ ok: false, error: 'offline' });
     }
     // A choice is operate level, audited: refused for the offline machine, not the device class.
-    await expect(ops.chooseSession('m1', 't1', S).promise).resolves.toMatchObject({ ok: false, error: 'offline' });
+    await expect(ops.call('agents.choose', { machineId: 'm1', terminal: 't1', session: S }).promise).resolves.toMatchObject({
+      ok: false,
+      error: 'offline',
+    });
     // A ref the route would not take is refused on the phone (usage).
-    await expect(ops.tailTranscript('m1', 'claude~../../x~0', 0).promise).resolves.toMatchObject({ ok: false, error: 'usage' });
+    await expect(ops.call('agents.tail', { machineId: 'm1', s: 'claude~../../x~0' }).promise).resolves.toMatchObject({
+      ok: false,
+      error: 'usage',
+    });
     expect(ops.getUncertainActions()).toEqual([]);
     expect(session.closed).toBe(false);
   });
@@ -143,7 +149,7 @@ describe('the phone on a real Hub (same hublink session layer as the desktop)', 
     ops.attachLink(new HubOpsLink(session, { hubId: rig.identity.hubId }));
     // In pairing mode the Hub refuses every stream; the phone does not keep
     // a session it cannot use (App.tsx closes it).
-    const res = await ops.listInbox().promise.catch((e: Error) => e);
+    const res = await ops.call('inbox.list').promise.catch((e: Error) => e);
     expect(res).toBeInstanceOf(Error);
   });
 });

@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   BoundedQueue,
   BoundedQueueFullError,
+  HubOpError,
+  HubOpsLink,
   MOBILE_OP_SET_VERSION,
   MOBILE_V1_ALLOWED_OPS,
   MobileActionUncertainError,
@@ -10,6 +12,7 @@ import {
   assertAllowedMobileOp,
   isAllowedMobileOp,
 } from '../ops/index.ts';
+import type { MobileHublinkSession } from '../transport/index.ts';
 import { createFakeLink } from './fakeLink.ts';
 
 describe('Versioned Mobile v1 Operation Set Allowlist', () => {
@@ -140,17 +143,17 @@ describe('Bounded Control & Terminal Queues', () => {
     });
 
     // Offline (no link attached): items accumulate in their respective bounded queues.
-    client.listInbox();
-    client.listInbox();
-    expect(() => client.listInbox()).toThrow(BoundedQueueFullError);
+    client.call('inbox.list');
+    client.call('inbox.list');
+    expect(() => client.call('inbox.list')).toThrow(BoundedQueueFullError);
     expect(client.controlQueueStats.size).toBe(2);
     expect(client.controlQueueStats.rejectedCount).toBe(1);
 
     // Terminal queue is independent of full control queue!
-    client.sendTerminalInput('m1', '%1', 'ls\r');
-    client.sendTerminalInput('m1', '%1', 'pwd\r');
-    client.sendTerminalInput('m1', '%1', 'git status\r');
-    expect(() => client.sendTerminalInput('m1', '%1', 'extra\r')).toThrow(BoundedQueueFullError);
+    client.call('terminal.input', { machineId: 'm1', terminal: '%1', data: 'ls\r' });
+    client.call('terminal.input', { machineId: 'm1', terminal: '%1', data: 'pwd\r' });
+    client.call('terminal.input', { machineId: 'm1', terminal: '%1', data: 'git status\r' });
+    expect(() => client.call('terminal.input', { machineId: 'm1', terminal: '%1', data: 'extra\r' })).toThrow(BoundedQueueFullError);
     expect(client.terminalQueueStats.size).toBe(3);
     expect(client.terminalQueueStats.rejectedCount).toBe(1);
   });
@@ -160,11 +163,11 @@ describe('Bounded Control & Terminal Queues', () => {
     const f = createFakeLink();
     client.attachLink(f.link);
 
-    const a = client.listInbox();
-    client.listInbox();
-    client.sendTerminalInput('m1', '%1', 'a');
-    client.sendTerminalInput('m1', '%1', 'b');
-    client.sendTerminalInput('m1', '%1', 'c');
+    const a = client.call('inbox.list');
+    client.call('inbox.list');
+    client.call('terminal.input', { machineId: 'm1', terminal: '%1', data: 'a' });
+    client.call('terminal.input', { machineId: 'm1', terminal: '%1', data: 'b' });
+    client.call('terminal.input', { machineId: 'm1', terminal: '%1', data: 'c' });
     expect(f.sent.map((s) => s.op)).toEqual(['inbox.list', 'terminal.input', 'terminal.input']);
     expect(client.controlQueueStats.size).toBe(1);
     expect(client.terminalQueueStats.size).toBe(1);
@@ -190,11 +193,15 @@ describe('a coding agent transcript’s pages (agents.tail)', () => {
     const client = new MobileOpsClient({ controlMaxInFlight: 1 });
     const f = createFakeLink();
     client.attachLink(f.link);
-    const long = client.tailTranscript('m1', `claude~${S}~4`, 10_000, new AbortController().signal);
-    const back = client.tailTranscript('m1', `claude~${S}~4~b`, 0);
-    const third = client.tailTranscript('m1', `claude~${S}~0~b`, 0);
+    const long = client.call(
+      'agents.tail',
+      { machineId: 'm1', s: `claude~${S}~4`, wait: 10_000 },
+      { signal: new AbortController().signal },
+    );
+    const back = client.call('agents.tail', { machineId: 'm1', s: `claude~${S}~4~b` });
+    const third = client.call('agents.tail', { machineId: 'm1', s: `claude~${S}~0~b` });
     // The control queue's one place is still free for a command.
-    client.listInbox();
+    client.call('inbox.list');
     expect(f.sent.map((s) => [s.op, s.params.s ?? null, s.params.wait ?? null])).toEqual([
       ['agents.tail', `claude~${S}~4`, 10_000],
       ['agents.tail', `claude~${S}~4~b`, null],
@@ -216,8 +223,8 @@ describe('a coding agent transcript’s pages (agents.tail)', () => {
     client.attachLink(f.link);
     const first = new AbortController();
     const second = new AbortController();
-    const a = client.tailTranscript('m1', `claude~${S}~4`, 10_000, first.signal);
-    const b = client.tailTranscript('m1', `claude~${S}~4`, 10_000, second.signal);
+    const a = client.call('agents.tail', { machineId: 'm1', s: `claude~${S}~4`, wait: 10_000 }, { signal: first.signal });
+    const b = client.call('agents.tail', { machineId: 'm1', s: `claude~${S}~4`, wait: 10_000 }, { signal: second.signal });
     expect(f.sent).toHaveLength(1);
     expect(f.sent[0]!.signal).toBe(first.signal);
     // The waiting one leaves its queue without reaching the link.
@@ -229,7 +236,7 @@ describe('a coding agent transcript’s pages (agents.tail)', () => {
     await expect(a.promise).rejects.toMatchObject({ code: 'aborted' });
     expect(f.sent[0]!.signal!.aborted).toBe(true);
     expect(client.inFlightOf('poll')).toBe(0);
-    const c = client.tailTranscript('m1', `claude~${S}~4`, 10_000);
+    const c = client.call('agents.tail', { machineId: 'm1', s: `claude~${S}~4`, wait: 10_000 });
     expect(f.sent).toHaveLength(2);
     // An answer that comes after the abort changes nothing.
     f.sent[0]!.resolve({ tails: [] });
@@ -238,7 +245,9 @@ describe('a coding agent transcript’s pages (agents.tail)', () => {
     // Aborted before it was asked: never sent.
     const gone = new AbortController();
     gone.abort();
-    await expect(client.tailTranscript('m1', `claude~${S}~4`, 10_000, gone.signal).promise).rejects.toMatchObject({ code: 'aborted' });
+    await expect(
+      client.call('agents.tail', { machineId: 'm1', s: `claude~${S}~4`, wait: 10_000 }, { signal: gone.signal }).promise,
+    ).rejects.toMatchObject({ code: 'aborted' });
     expect(f.sent).toHaveLength(2);
   });
 
@@ -246,12 +255,12 @@ describe('a coding agent transcript’s pages (agents.tail)', () => {
     const client = new MobileOpsClient();
     const f = createFakeLink();
     client.attachLink(f.link);
-    const a = client.tailTranscript('m1', `claude~${S}~4`, 10_000);
+    const a = client.call('agents.tail', { machineId: 'm1', s: `claude~${S}~4`, wait: 10_000 });
     f.disconnect('wifi_drop');
     await expect(a.promise).rejects.toBeInstanceOf(Error);
     expect(client.getUncertainActions()).toEqual([]);
     // Asked while disconnected: it waits for the next session.
-    const b = client.tailTranscript('m1', `claude~${S}~4`, 10_000);
+    const b = client.call('agents.tail', { machineId: 'm1', s: `claude~${S}~4`, wait: 10_000 });
     const next = createFakeLink();
     client.attachLink(next.link);
     expect(next.sent.map((s) => s.params.s)).toEqual([`claude~${S}~4`]);
@@ -265,7 +274,7 @@ describe('a session’s choice (agents.choose)', () => {
     const client = new MobileOpsClient();
     const f = createFakeLink();
     client.attachLink(f.link);
-    const choice = client.chooseSession('m1', 't1', '22222222-2222-4222-8222-222222222222');
+    const choice = client.call('agents.choose', { machineId: 'm1', terminal: 't1', session: '22222222-2222-4222-8222-222222222222' });
     expect(f.sent[0]).toMatchObject({
       op: 'agents.choose',
       params: { machineId: 'm1', terminal: 't1', session: '22222222-2222-4222-8222-222222222222' },
@@ -291,15 +300,13 @@ describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
     client.attachLink(t1.link);
 
     // 1. Send an approval, a chat submission, and a terminal input over link 1.
-    const approval = client.submitApproval({
-      machineId: 'm1',
-      chatId: 'c1',
-      approvalId: 'ap_deploy_prod',
-      decision: 'approve',
-      summary: 'Approve production deploy',
-    });
-    const chatSubmit = client.sendChatMessage('c1', 'Go ahead and merge PR #42', 'm1');
-    const termInput = client.sendTerminalInput('m1', '%1', 'rm -rf ./tmp-build\r');
+    const approval = client.call(
+      'chat.approve',
+      { machineId: 'm1', chatId: 'c1', approvalId: 'ap_deploy_prod' },
+      { summary: 'Approve production deploy' },
+    );
+    const chatSubmit = client.call('chat.send', { machineId: 'm1', chatId: 'c1', text: 'Go ahead and merge PR #42' });
+    const termInput = client.call('terminal.input', { machineId: 'm1', terminal: '%1', data: 'rm -rf ./tmp-build\r' });
 
     // All 3 went to the Hub and are currently in-flight with UNKNOWN outcome on Hub!
     expect(t1.sent.length).toBe(3);
@@ -352,8 +359,8 @@ describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
     const client = new MobileOpsClient();
     const f = createFakeLink();
     client.attachLink(f.link);
-    const send = client.sendChatMessage('c1', 'deploy now', 'm1');
-    const list = client.listInbox();
+    const send = client.call('chat.send', { machineId: 'm1', chatId: 'c1', text: 'deploy now' });
+    const list = client.call('inbox.list');
     // The link stays up, but these two answers were lost (the chat
     // subscription ended before the Hub's ack).
     f.sent[0]!.lose('lost');
@@ -372,13 +379,8 @@ describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
     client.attachLink(t1.link);
 
     // The first goes in flight; the second sits queued locally.
-    const first = client.sendChatMessage('c1', 'first msg', 'm1');
-    const second = client.submitApproval({
-      machineId: 'm1',
-      chatId: 'c1',
-      approvalId: 'ap_queued',
-      decision: 'deny',
-    });
+    const first = client.call('chat.send', { machineId: 'm1', chatId: 'c1', text: 'first msg' });
+    const second = client.call('chat.deny', { machineId: 'm1', chatId: 'c1', approvalId: 'ap_queued' });
 
     expect(t1.sent.length).toBe(1);
     expect(client.controlQueueStats.size).toBe(1);
@@ -444,7 +446,7 @@ describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
     // Clearing via replaceUncertainActions([]) on namespace switch prevents old actions from leaking.
     const tA = createFakeLink();
     client.attachLink(tA.link);
-    const inFlightA = client.sendTerminalInput('m1', '%1', 'echo A\r');
+    const inFlightA = client.call('terminal.input', { machineId: 'm1', terminal: '%1', data: 'echo A\r' });
     tA.disconnect('switch');
     await expect(inFlightA.promise).rejects.toThrow(MobileActionUncertainError);
     expect(client.getUncertainActions().length).toBe(1);
@@ -453,7 +455,7 @@ describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
     client.replaceUncertainActions([]);
     const tB = createFakeLink();
     client.attachLink(tB.link);
-    const inFlightB = client.sendChatMessage('cB', 'msg B', 'mB');
+    const inFlightB = client.call('chat.send', { machineId: 'mB', chatId: 'cB', text: 'msg B' });
     tB.disconnect('drop');
     await expect(inFlightB.promise).rejects.toThrow(MobileActionUncertainError);
     expect(client.getUncertainActions().map((u) => u.summary)).toEqual(['msg B']);
@@ -461,9 +463,9 @@ describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
 
   it('dropQueued drains queued ops across all queues as failed without quarantining or leaking onto the next Hub', async () => {
     const client = new MobileOpsClient();
-    const ctrl = client.listMachines();
-    const term = client.sendTerminalInput('m1', 't1', 'echo hi\r');
-    const poll = client.tailTranscript('m1', 'claude~11111111-1111-4111-8111-111111111111~0', 5_000);
+    const ctrl = client.call('machines.list');
+    const term = client.call('terminal.input', { machineId: 'm1', terminal: 't1', data: 'echo hi\r' });
+    const poll = client.call('agents.tail', { machineId: 'm1', s: 'claude~11111111-1111-4111-8111-111111111111~0', wait: 5_000 });
 
     expect(client.controlQueueStats.size).toBe(1);
     expect(client.terminalQueueStats.size).toBe(1);
@@ -487,5 +489,47 @@ describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
     const nextHub = createFakeLink();
     client.attachLink(nextHub.link);
     expect(nextHub.sent).toEqual([]);
+  });
+
+  it('validates chat command parameters synchronously before opening /api/p/chat/ws or quarantining uncertain actions', async () => {
+    const openStream = vi.fn(() => {
+      throw new Error('must not open stream for invalid params');
+    });
+    const session = {
+      mux: { openStream },
+      onClose: () => {},
+      close: () => {},
+    } as unknown as MobileHublinkSession;
+
+    const link = new HubOpsLink(session, { hubId: 'hub_validate' });
+    await expect(link.execute('chat.send', { machineId: 'm1', chatId: 'c1', text: '' })).rejects.toThrow(HubOpError);
+    await expect(link.execute('chat.send', { machineId: 'm1', chatId: 'c1', text: 'hi', delivery: 'invalid' })).rejects.toMatchObject({
+      code: 'usage',
+    });
+    await expect(link.execute('chat.approve', { machineId: 'm1', chatId: 'c1', approvalId: '' })).rejects.toMatchObject({
+      code: 'usage',
+    });
+    await expect(link.execute('chat.answer', { machineId: 'm1', chatId: 'c1', questionId: 'q1' })).rejects.toMatchObject({
+      code: 'usage',
+    });
+    await expect(link.execute('chat.steer', { machineId: 'm1', chatId: 'c1', message: 'msg1', delivery: 'queue' })).rejects.toMatchObject({
+      code: 'usage',
+    });
+    await expect(link.execute('chat.configure', { machineId: 'm1', chatId: 'c1', config: 'model', value: '' })).rejects.toMatchObject({
+      code: 'usage',
+    });
+    expect(openStream).not.toHaveBeenCalled();
+
+    // Through MobileOpsClient, invalid mutating ops fail immediately with `usage` and are never quarantined as uncertain.
+    const client = new MobileOpsClient();
+    client.attachLink(link);
+    const badSend = await client.invoke('chat.send', { machineId: 'm1', chatId: 'c1', text: '', delivery: 'invalid' } as never).promise;
+    const badAnswer = await client.invoke('chat.answer', { machineId: 'm1', chatId: 'c1', questionId: 'q1' } as never).promise;
+    expect(badSend.ok).toBe(false);
+    expect(badSend.error).toBe('usage');
+    expect(badAnswer.ok).toBe(false);
+    expect(badAnswer.error).toBe('usage');
+    expect(openStream).not.toHaveBeenCalled();
+    expect(client.getUncertainActions()).toEqual([]);
   });
 });

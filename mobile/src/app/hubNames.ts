@@ -24,7 +24,7 @@ export function showPairing(updated: HubPairingRecord): void {
  * when it changed (nothing when the Hub tells none or the read fails), and
  * the user's levels there (useMobileStore's levels). */
 export async function learnHubName(storage: MobileNamespaceStore, ops: MobileOpsClient, pairing: HubPairingRecord): Promise<void> {
-  const reply = await ops.hubInfo().promise.catch(() => null);
+  const reply = await ops.call('hub.info').promise.catch(() => null);
   if (reply?.ok && useMobileStore.getState().activeHubId === pairing.hubId)
     useMobileStore.getState().setLevels(levelsOfConfig(reply.result));
   const name = reply?.ok ? hubNameOfConfig(reply.result) : undefined;
@@ -32,7 +32,7 @@ export async function learnHubName(storage: MobileNamespaceStore, ops: MobileOps
     // A Hub of an earlier release, still nameless: its host's name, kept
     // apart from its own, which replaces it once the Hub tells one.
     if (!reply?.ok || ownHubName(pairing)) return;
-    const machines = await ops.listMachines().promise.catch(() => null);
+    const machines = await ops.call('machines.list').promise.catch(() => null);
     const hostName = machines?.ok ? hostNameOfMachines(machines.result) : undefined;
     if (!hostName || hostName === pairing.hostName) return;
     const named = await storage.renamePairing(pairing.accountId, pairing.hubId, { hostName }).catch(() => undefined);

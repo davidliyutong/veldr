@@ -4,7 +4,10 @@
 // Wire format: UTF-8 JSON inside the Noise IK handshake payload (or plaintext
 // control handshake for stdio sessions).
 
-export const HUBLINK_PROLOGUE = Buffer.from('hublink/1', 'ascii');
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder('utf-8', { ignoreBOM: true });
+
+export const HUBLINK_PROLOGUE = UTF8_ENCODER.encode('hublink/1');
 export const HUBLINK_PROTO_VERSION = 1;
 export const HUBLINK_API_VERSION = 1;
 
@@ -190,11 +193,11 @@ export function encodeHello(hello: Hello): Uint8Array {
     build: valid.build,
   };
   if (valid.verifyKey !== undefined) obj.verifyKey = valid.verifyKey;
-  const bytes = Buffer.from(JSON.stringify(obj), 'utf8');
+  const bytes = UTF8_ENCODER.encode(JSON.stringify(obj));
   if (bytes.byteLength > MAX_HELLO_BYTES) {
     throw new HublinkHandshakeError('bad_hello', `Hello payload ${bytes.byteLength} exceeds ${MAX_HELLO_BYTES}`);
   }
-  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return bytes;
 }
 
 /** Parses and validates a Hello payload from UTF-8 JSON bytes. */
@@ -204,7 +207,7 @@ export function decodeHello(bytes: Uint8Array): Hello {
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8'));
+    parsed = JSON.parse(UTF8_DECODER.decode(bytes));
   } catch {
     throw new HublinkHandshakeError('bad_hello', 'Hello payload is not valid JSON');
   }
@@ -239,11 +242,11 @@ export function encodeHelloReply(reply: HelloReply): Uint8Array {
     if (valid.api) obj.api = { min: valid.api.min, max: valid.api.max };
     if (valid.build !== undefined) obj.build = valid.build;
   }
-  const bytes = Buffer.from(JSON.stringify(obj), 'utf8');
+  const bytes = UTF8_ENCODER.encode(JSON.stringify(obj));
   if (bytes.byteLength > MAX_HELLO_BYTES) {
     throw new HublinkHandshakeError('bad_hello', `HelloReply payload ${bytes.byteLength} exceeds ${MAX_HELLO_BYTES}`);
   }
-  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return bytes;
 }
 
 /** Parses and validates a HelloReply payload from UTF-8 JSON bytes. */
@@ -253,7 +256,7 @@ export function decodeHelloReply(bytes: Uint8Array): HelloReply {
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8'));
+    parsed = JSON.parse(UTF8_DECODER.decode(bytes));
   } catch {
     throw new HublinkHandshakeError('bad_hello', 'HelloReply payload is not valid JSON');
   }

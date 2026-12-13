@@ -153,7 +153,7 @@ test('a phone pairs by a one-time code over the WSS endpoint once its administra
   const ops = new MobileOpsClient();
   ops.attachLink(new HubOpsLink(session, { hubId: instance.hubId, slug: paths.slug }));
   try {
-    expect((await ops.listInbox().promise).ok).toBe(true);
+    expect((await ops.call('inbox.list').promise).ok).toBe(true);
   } finally {
     ops.detachLink('test done');
   }

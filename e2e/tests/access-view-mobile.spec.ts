@@ -505,8 +505,8 @@ test('paired view-level Mobile PWA in Chromium enforces read-only UI, dims theme
     const ops = new MobileOpsClient();
     ops.attachLink(new HubOpsLink(session, { hubId: instance.hubId, slug: paths.slug }));
     try {
-      expect((await ops.listTerminals('local').promise).ok).toBe(true);
-      const writeRes = await ops.sendTerminalInput('local', shellAddr, 'echo forbidden\r').promise;
+      expect((await ops.call('terminal.list', { machineId: 'local' }).promise).ok).toBe(true);
+      const writeRes = await ops.call('terminal.input', { machineId: 'local', terminal: shellAddr, data: 'echo forbidden\r' }).promise;
       expect(writeRes.ok).toBe(false);
     } finally {
       ops.detachLink('test done');

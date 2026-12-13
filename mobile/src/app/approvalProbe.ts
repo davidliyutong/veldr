@@ -32,7 +32,7 @@ export class PendingApprovalProbe {
     this.asked.set(key, seq);
     let promise;
     try {
-      promise = ops.readChat(machineId, chatId, { before: Number.MAX_SAFE_INTEGER, limit: PROBE_EVENTS }).promise;
+      promise = ops.call('chat.read', { machineId, chatId, before: Number.MAX_SAFE_INTEGER, limit: PROBE_EVENTS }).promise;
     } catch {
       this.asked.delete(key);
       return;

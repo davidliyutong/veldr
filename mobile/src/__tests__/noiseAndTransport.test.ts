@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
-import { generateX25519KeyPair } from '../../../backend/shared/proto/hublink/crypto.ts';
+import { generateX25519KeyPair, x25519PublicFromPrivate } from '../../../backend/shared/proto/hublink/crypto.ts';
 import { FrameFlag, FrameType, decodeFrame, encodeFrame } from '../../../backend/shared/proto/hublink/frame.ts';
+import { encodeHello, type Hello } from '../../../backend/shared/proto/hublink/hello.ts';
 import { createMemoryTransportPair } from '../../../backend/shared/proto/hublink/memory.ts';
+import { NoiseIKInitiatorAsync, derivePerLaneCiphersCore } from '../../../backend/shared/proto/hublink/noiseCore.ts';
 import { acceptServerSession } from '../../../backend/shared/proto/hublink/session.ts';
+import { LANE_ID, type LaneClass } from '../../../backend/shared/proto/hublink/transport.ts';
 import { base64UrlEncode, hexEncode, utf8Decode, utf8Encode } from '../../../backend/shared/push/hpke.ts';
+import noiseVectors from '../../../spec/vectors/hublink/noise-ik.json';
 import { MobileCloudClient } from '../auth/cloudClient.ts';
 import { generateMobileDeviceKeyBundle } from '../storage/index.ts';
 import {
@@ -14,6 +18,7 @@ import {
   connectBrowserWebRtcTransport,
   connectBrowserWssTransport,
   openMobileNoiseSession,
+  webCryptoProvider,
   type BrowserDataChannelLike,
   type BrowserPeerConnectionLike,
   type BrowserWebSocketLike,
@@ -442,6 +447,44 @@ describe('Browser Noise IK Client & Hub Static Public Key Pinning', () => {
     await serverPromise;
     expect(caught).toBeInstanceOf(MobileNoiseError);
     expect((caught as MobileNoiseError).code).toBe('device_revoked');
+  });
+
+  it('matches spec/vectors/hublink/noise-ik.json byte-for-byte via WebCrypto CryptoProvider + shared hublink kernel', async () => {
+    const hex = (s: string) => new Uint8Array(Buffer.from(s, 'hex'));
+    const s = noiseVectors.hublinkSession;
+    const cs = hex(s.clientStaticPriv);
+    const ce = hex(s.clientEphemeralPriv);
+
+    const init = new NoiseIKInitiatorAsync({
+      crypto: webCryptoProvider,
+      staticKeyPair: { privateKey: cs, publicKey: hex(s.clientStaticPub) },
+      ephemeralKeyPair: { privateKey: ce, publicKey: x25519PublicFromPrivate(ce) },
+      remoteStaticPubKey: hex(s.serverStaticPub),
+      prologue: hex(s.prologueHex),
+    });
+
+    const msg1 = await init.writeMessage1(encodeHello(s.clientHello as Hello));
+    expect(hexEncode(msg1)).toBe(s.msg1Hex);
+
+    const r2 = await init.readMessage2(hex(s.msg2Hex));
+    expect(hexEncode(r2.result.handshakeHash)).toBe(s.handshakeHashHex);
+
+    const ciphers = derivePerLaneCiphersCore(r2.result.kInitiatorToResponder, r2.result.kResponderToInitiator, 'initiator');
+    for (const sample of s.perLaneFrames) {
+      const lane = sample.lane as LaneClass;
+      const ad = Uint8Array.of(LANE_ID[lane]);
+      if (sample.dir === 'i2r') {
+        const ct = ciphers.send[lane].encryptWithAd(ad, hex(sample.plaintextHex));
+        const wire = new Uint8Array(1 + ct.byteLength);
+        wire[0] = LANE_ID[lane];
+        wire.set(ct, 1);
+        expect(hexEncode(wire)).toBe(sample.wireHex);
+      } else {
+        const pt = ciphers.recv[lane].decryptWithAd(ad, hex(sample.wireHex).subarray(1));
+        expect(hexEncode(pt)).toBe(sample.plaintextHex);
+      }
+    }
+    ciphers.destroy();
   });
 });
 

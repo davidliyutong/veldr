@@ -1,5 +1,5 @@
 // Shared types and error classes for the Mobile PWA Hub operation link.
-import type { MOBILE_OP_SET_VERSION, MobileAllowedOp } from './allowlist.ts';
+import type { MOBILE_OP_SET_VERSION, MobileAllowedOp } from './table.ts';
 
 export type MobileOpEventName =
   | 'machines.update'

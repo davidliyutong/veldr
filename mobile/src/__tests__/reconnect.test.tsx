@@ -667,13 +667,16 @@ describe('a terminal agent the Hub says is gone', () => {
         terminalRecords: { m1: { t9: { address: 't9', state: 'live', title: 'refactor', agent: 'claude', agent_status: 'blocked' } } },
       }),
     );
-    const reads = vi.spyOn(ops!, 'getLayout');
+    const invokes = vi.spyOn(ops!, 'invoke');
+    const reads = () =>
+      invokes.mock.calls.filter(([op]) => op === 'terminal.layout').map(([, params]) => (params as { machineId?: string })?.machineId);
+    const clearReads = () => invokes.mockClear();
     const agent = () => state().terminalRecords.m1?.t9?.agent;
-    return { lab, reads, agent };
+    return { lab, reads, clearReads, agent };
   }
 
   it('without agent_left (a Hub of an earlier release, which said so also when it stopped observing) stays, and its machine is read again on coming back', async () => {
-    const { lab, reads, agent } = await phoneWithAgent();
+    const { lab, reads, clearReads, agent } = await phoneWithAgent();
     /** Hides the page and shows it again a second later, m1 ready (this
      * Hub never connects it, and tells so once a read follows it). */
     const away = async () => {
@@ -685,11 +688,11 @@ describe('a terminal agent the Hub says is gone', () => {
     };
     // Back to the front: the machine, never read yet, is read.
     await away();
-    await until(() => reads.mock.calls.some(([m]) => m === 'm1'));
-    reads.mockClear();
+    await until(() => reads().includes('m1'));
+    clearReads();
     // Again moments later: read lately, it is not.
     await away();
-    expect(reads).not.toHaveBeenCalled();
+    expect(reads()).toEqual([]);
     await act(async () => {
       lab.hub.machines.publishAgent({
         m: 'm1',
@@ -698,10 +701,10 @@ describe('a terminal agent the Hub says is gone', () => {
     });
     await elapse(200);
     expect(agent()).toBe('claude');
-    expect(reads).not.toHaveBeenCalled();
+    expect(reads()).toEqual([]);
     // Back to the front moments after the last read: this machine is read again.
     await away();
-    await until(() => reads.mock.calls.some(([m]) => m === 'm1'));
+    await until(() => reads().includes('m1'));
   });
 
   it('with agent_left is gone', async () => {
@@ -727,15 +730,17 @@ describe('attaching again to what the Hub ended', () => {
     let settled = 0;
     await mount(phone.store, phone.connectWss, {
       onOpsClientReady: (c) => {
-        const subscribe = c.subscribeChat.bind(c);
-        c.subscribeChat = (...args) => {
-          subscribes++;
-          const res = subscribe(...args);
-          void res.promise.finally(() => {
-            settled++;
-          });
+        const invoke = c.invoke.bind(c);
+        c.invoke = ((op: string, params?: Record<string, unknown>, opts?: { readonly summary?: string }) => {
+          const res = invoke(op as never, params as never, opts);
+          if (op === 'chat.subscribe') {
+            subscribes++;
+            void res.promise.finally(() => {
+              settled++;
+            });
+          }
           return res;
-        };
+        }) as typeof c.invoke;
       },
     });
     await until(() => state().connectionStatus === 'connected');

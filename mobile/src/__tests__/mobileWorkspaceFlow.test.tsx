@@ -564,7 +564,12 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
     expect(termInputCall?.params).toEqual({ machineId: 'local', terminal: 't1', data: 'y' });
 
     // Disconnect quarantines in-flight chat.answer safely too
-    const ans = opsClient!.answerQuestion({ machineId: 'local', chatId: 'c0123456789abcdef', questionId: 'q_1', answers: { a: ['Yes'] } });
+    const ans = opsClient!.call('chat.answer', {
+      machineId: 'local',
+      chatId: 'c0123456789abcdef',
+      questionId: 'q_1',
+      answers: { a: ['Yes'] },
+    });
     await act(async () => {
       fake.disconnect('wifi_drop');
       await expect(ans.promise).rejects.toThrow(MobileActionUncertainError);

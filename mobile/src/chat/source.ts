@@ -78,7 +78,12 @@ export function phoneSourceHost(ops: MobileOpsClient): ChatSourceHost {
     async events(m, chat, q): Promise<EventsPage> {
       let promise;
       try {
-        promise = ops.readChat(m, chat, q).promise;
+        promise = ops.call('chat.read', {
+          machineId: m,
+          chatId: chat,
+          ...(q.before !== undefined ? { before: q.before } : { after: q.after ?? 0 }),
+          ...(q.limit !== undefined ? { limit: q.limit } : {}),
+        }).promise;
       } catch (e) {
         throw new CommandError('busy', e instanceof Error ? e.message : String(e));
       }

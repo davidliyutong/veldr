@@ -4,7 +4,7 @@
 //
 // Depends ONLY on L0 Transport types (`./transport`), L1 Mux (`./frame`,
 // `./mux`), and L2 Noise/Hello/Verify primitives.
-import { AEAD_TAG_LEN, zeroize, type X25519KeyPair } from './crypto';
+import { zeroize, type X25519KeyPair } from './crypto';
 import { ENCRYPTED_OVERHEAD, MAX_WIRE_FRAME } from './frame';
 import {
   HUBLINK_PROLOGUE,
@@ -20,15 +20,9 @@ import {
   type SessionMode,
 } from './hello';
 import { Multiplexer, type MuxOptions, type MuxStream } from './mux';
-import { NoiseIKInitiator, NoiseIKResponder, derivePerLaneCiphers, type PerLaneCiphers } from './noise';
-import { LANE_ID, isSinglePipe, laneFromId, type Lane, type LaneClass, type Transport } from './transport';
+import { NoiseIKInitiator, NoiseIKResponder, derivePerLaneCiphers, wrapEncryptedTransport } from './noise';
+import { isSinglePipe, type Lane, type Transport } from './transport';
 import { deriveSessionVerifyKey } from './verify';
-
-const LANE_AD: Readonly<Record<LaneClass, Uint8Array>> = {
-  control: Uint8Array.of(LANE_ID.control),
-  events: Uint8Array.of(LANE_ID.events),
-  bulk: Uint8Array.of(LANE_ID.bulk),
-};
 
 export type DeviceLookupResult =
   | { readonly status: 'ok'; readonly deviceId: string; readonly principal?: unknown }
@@ -99,145 +93,6 @@ export interface HublinkSession {
 }
 
 export type { MuxStream };
-
-/** Wraps an L0 Transport with 6 independent per-lane, per-direction Noise CipherStates.
- * Each wire message is `[u8 laneId][ChaChaPoly(key[lane,dir], nonce++, ad=[laneId], plaintext)]`,
- * guaranteeing cross-lane out-of-order decryption on 3-lane transports and lane
- * demultiplexing on single-pipe transports. */
-function wrapEncryptedTransport(
-  l0: Transport,
-  ciphers: PerLaneCiphers,
-): {
-  readonly transport: Transport;
-  readonly onControlWire: (wire: Uint8Array) => void;
-} {
-  const single = isSinglePipe(l0);
-  const maxWire = Math.min(MAX_WIRE_FRAME, l0.maxMessage);
-  const maxPlain = maxWire - ENCRYPTED_OVERHEAD;
-  let closed = false;
-  const closeListeners = new Set<(reason: string) => void>();
-  const receivers: Partial<Record<LaneClass, (msg: Uint8Array) => void>> = {};
-  const preDeliver: Record<LaneClass, Uint8Array[]> = { control: [], events: [], bulk: [] };
-
-  const tearDown = (reason: string) => {
-    if (closed) return;
-    closed = true;
-    ciphers.destroy();
-    preDeliver.control.length = 0;
-    preDeliver.events.length = 0;
-    preDeliver.bulk.length = 0;
-    l0.close(reason);
-    const list = [...closeListeners];
-    closeListeners.clear();
-    for (const fn of list) fn(reason);
-  };
-
-  l0.onClose((reason) => tearDown(reason));
-
-  const deliverPlain = (lane: LaneClass, plain: Uint8Array) => {
-    if (closed) return;
-    const fn = receivers[lane];
-    if (fn) fn(plain);
-    else preDeliver[lane].push(plain);
-  };
-
-  const handleSingleWire = (wire: Uint8Array) => {
-    if (closed) return;
-    if (wire.byteLength < 1 + AEAD_TAG_LEN) {
-      tearDown('encrypted frame truncated');
-      return;
-    }
-    const lane = laneFromId(wire[0]!);
-    if (!lane) {
-      tearDown(`invalid lane tag ${wire[0]}`);
-      return;
-    }
-    let plain: Uint8Array;
-    try {
-      plain = ciphers.recv[lane].decryptWithAd(LANE_AD[lane], wire.subarray(1));
-    } catch {
-      tearDown('AEAD decryption failed');
-      return;
-    }
-    deliverPlain(lane, plain);
-  };
-
-  const handleMultiWire = (lane: LaneClass) => (wire: Uint8Array) => {
-    if (closed) return;
-    if (wire.byteLength < 1 + AEAD_TAG_LEN) {
-      tearDown('encrypted frame truncated');
-      return;
-    }
-    if (wire[0] !== LANE_ID[lane]) {
-      tearDown(`lane tag mismatch on ${lane}: got ${wire[0]}`);
-      return;
-    }
-    let plain: Uint8Array;
-    try {
-      plain = ciphers.recv[lane].decryptWithAd(LANE_AD[lane], wire.subarray(1));
-    } catch {
-      tearDown('AEAD decryption failed');
-      return;
-    }
-    deliverPlain(lane, plain);
-  };
-
-  const onControlWire = single ? handleSingleWire : handleMultiWire('control');
-
-  if (single) {
-    l0.lanes.control.onMessage(onControlWire);
-  } else {
-    l0.lanes.control.onMessage(onControlWire);
-    l0.lanes.events.onMessage(handleMultiWire('events'));
-    l0.lanes.bulk.onMessage(handleMultiWire('bulk'));
-  }
-
-  const makeLane = (lane: LaneClass): Lane => ({
-    send(plaintext: Uint8Array): boolean {
-      if (closed) return false;
-      if (plaintext.byteLength > maxPlain) {
-        throw new RangeError(`plaintext frame ${plaintext.byteLength} exceeds max ${maxPlain}`);
-      }
-      const ct = ciphers.send[lane].encryptWithAd(LANE_AD[lane], plaintext);
-      const wire = new Uint8Array(1 + ct.byteLength);
-      wire[0] = LANE_ID[lane];
-      wire.set(ct, 1);
-      return l0.lanes[lane].send(wire);
-    },
-    onDrain(fn: () => void): void {
-      l0.lanes[lane].onDrain(fn);
-    },
-    onMessage(fn: (msg: Uint8Array) => void): void {
-      receivers[lane] = fn;
-      while (!closed && preDeliver[lane].length > 0 && receivers[lane]) {
-        receivers[lane]!(preDeliver[lane].shift()!);
-      }
-    },
-  });
-
-  return {
-    onControlWire,
-    transport: {
-      kind: l0.kind,
-      maxMessage: maxPlain,
-      lanes: {
-        control: makeLane('control'),
-        events: makeLane('events'),
-        bulk: makeLane('bulk'),
-      },
-      close(reason = 'closed') {
-        tearDown(reason);
-      },
-      onClose(fn: (reason: string) => void) {
-        if (closed) {
-          queueMicrotask(() => fn('closed'));
-          return;
-        }
-        closeListeners.add(fn);
-      },
-    },
-  };
-}
 
 interface ReceivedOnce {
   readonly message: Uint8Array;

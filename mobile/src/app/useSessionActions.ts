@@ -2,7 +2,7 @@
 // permission and marking a chat seen. A chat's own commands are its page's
 // (ChatPage, the chat's source), a terminal's input and size its view's
 // (TerminalScreen).
-import { useRef, type MutableRefObject } from 'react';
+import { useRef } from 'react';
 import { t } from '../i18n/index.ts';
 import { quickOption } from '../model/approvals.ts';
 import { MobileActionUncertainError, type MobileOpsClient } from '../ops/index.ts';
@@ -10,11 +10,11 @@ import { sessionKey, useMobileStore, type AttentionInboxItem } from '../state/mo
 import { errorText } from '../ui/errorText.ts';
 
 export interface UseSessionActionsDeps {
-  readonly opsRef: MutableRefObject<MobileOpsClient | null>;
+  readonly ops: MobileOpsClient;
   readonly setQueueError: (err: string | null) => void;
 }
 
-export function useSessionActions({ opsRef, setQueueError }: UseSessionActionsDeps) {
+export function useSessionActions({ ops, setQueueError }: UseSessionActionsDeps) {
   const setPendingApproval = useMobileStore((s) => s.setPendingApproval);
   const markInboxSeenLocal = useMobileStore((s) => s.markInboxSeenLocal);
   /** The sequence number each chat was told seen up to. */
@@ -38,7 +38,12 @@ export function useSessionActions({ opsRef, setQueueError }: UseSessionActionsDe
       // What the user decided, in words, for the list of actions of unknown outcome.
       const said = option?.name || (decision === 'approve' ? t('chat.approve') : t('chat.deny'));
       const summary = `${said} · ${hint?.title || item.title}`;
-      const { promise } = opsRef.current!.submitApproval({ machineId, chatId, approvalId: item.approvalId, decision, optionId, summary });
+      const op = decision === 'approve' ? 'chat.approve' : 'chat.deny';
+      const { promise } = ops.call(
+        op,
+        { machineId, chatId, approvalId: item.approvalId, ...(optionId !== undefined ? { optionId } : {}) },
+        { summary },
+      );
       const reply = await promise;
       if (reply.ok) setPendingApproval(machineId, chatId, null);
       else setQueueError(errorText(reply.error ?? 'approval_failed'));
@@ -51,10 +56,10 @@ export function useSessionActions({ opsRef, setQueueError }: UseSessionActionsDe
   const handleChatSeen = (machineId: string, chatId: string, seq: number) => {
     const key = sessionKey(machineId, chatId);
     markInboxSeenLocal(`chat:${machineId}:${chatId}`);
-    if (seq <= (seenSentRef.current.get(key) ?? 0) || !opsRef.current?.connected) return;
+    if (seq <= (seenSentRef.current.get(key) ?? 0) || !ops.connected) return;
     seenSentRef.current.set(key, seq);
     try {
-      void opsRef.current.markInboxSeen(machineId, chatId, seq).promise.catch(() => {});
+      void ops.call('inbox.markSeen', { machineId, chatId, seq }).promise.catch(() => {});
     } catch {
       seenSentRef.current.delete(key);
     }

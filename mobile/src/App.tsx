@@ -147,10 +147,8 @@ export function App({
     vapidPublicKey,
     pairingPollIntervalMs,
     navigate,
-    opsRef: hub.opsRef,
-    pairingAbortRef: hub.pairingAbortRef,
-    userDisconnectedRef: hub.userDisconnectedRef,
-    autoConnectKeyRef: hub.autoConnectKeyRef,
+    ops: hub.ops,
+    prepareCloudSignIn: hub.prepareCloudSignIn,
     setMfaPending: hub.setMfaPending,
     setCloudAuthState: hub.setCloudAuthState,
     setDirectoryHubs: hub.setDirectoryHubs,
@@ -161,7 +159,7 @@ export function App({
   });
 
   const session = useSessionActions({
-    opsRef: hub.opsRef,
+    ops: hub.ops,
     setQueueError: hub.setQueueError,
   });
   const services: AppServices = { hub, auth, session };

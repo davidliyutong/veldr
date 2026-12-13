@@ -26,7 +26,7 @@ import {
   type HubChannelHost,
 } from '../ops/hubChannels.ts';
 import { MobileOpsClient, type MobileOpEventName } from '../ops/index.ts';
-import { STALE_LAYOUT_MS } from '../app/useHubSync.ts';
+import { STALE_LAYOUT_MS } from '../app/hubController.ts';
 import { parseHubLayout } from '../model/workspaces.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';

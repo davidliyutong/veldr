@@ -1,5 +1,27 @@
 export {
   MOBILE_OP_SET_VERSION,
+  MOBILE_OP_TABLE,
+  inferUncertainOp,
+  inputSummary,
+  terminalPayload,
+  type EmptyParamOp,
+  type HubOpDispatchContext,
+  type MobileAgentsOp,
+  type MobileAllowedOp,
+  type MobileChatOp,
+  type MobileHubOp,
+  type MobileInboxOp,
+  type MobileMachineOp,
+  type MobileMutatingCategory,
+  type MobileOpParams,
+  type MobileOpSpec,
+  type MobilePushOp,
+  type MobileQueueKind,
+  type MobileTerminalOp,
+  type TerminalDataPayload,
+} from './table.ts';
+
+export {
   MOBILE_V1_ALLOWED_OPS,
   MOBILE_V1_FORBIDDEN_DOMAINS,
   MobileOpForbiddenError,
@@ -7,14 +29,6 @@ export {
   isAllowedMobileOp,
   mutatingCategoryOf,
   queueKindOf,
-  type MobileAgentsOp,
-  type MobileAllowedOp,
-  type MobileChatOp,
-  type MobileInboxOp,
-  type MobileMachineOp,
-  type MobileMutatingCategory,
-  type MobileQueueKind,
-  type MobileTerminalOp,
 } from './allowlist.ts';
 
 export {
@@ -39,6 +53,8 @@ export {
   MobileOpAbortedError,
   MobileOpsClient,
   type ActionOutcomeState,
+  type MobileInvokeMeta,
+  type MobileOpHandle,
   type MobileOpsClientOptions,
   type MobileWireEvent,
   type MobileWireReply,

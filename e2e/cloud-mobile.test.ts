@@ -55,9 +55,8 @@ import { subscribeWebPush, type BrowserPushSubscriptionLike } from '../mobile/sr
 import { resolvePushNotificationDisplay } from '../mobile/src/push/swHandler.ts';
 import { MemoryIndexedDbDriver, MobileNamespaceStore } from '../mobile/src/storage/idb.ts';
 import { hubHost, hublinkRequest } from '../mobile/src/transport/bridge.ts';
-import { openMobileHublinkSession } from '../mobile/src/transport/hublink.ts';
+import { MobileNoiseError, openMobileHublinkSession } from '../mobile/src/transport/hublink.ts';
 import { nativeDevFile } from '../backend/shared/lib/nativefile.ts';
-import { MobileNoiseError } from '../mobile/src/transport/noiseIk.ts';
 import type { Transport as MobileTransport } from '../mobile/src/transport/transport.ts';
 
 const REPO_ROOT = resolve(import.meta.dir, '..');
@@ -1031,7 +1030,7 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
       new HubOpsLink(pushSession, { hubId: pairingRecord.hubId, slug: SLUG, readyTimeoutMs: 5_000, answerTimeoutMs: 5_000 }),
     );
     expect(await reportPushTarget(pushOps, pushPairing)).toBe(true);
-    expect(await pushOps.subscribeInbox().promise).toMatchObject({ ok: true });
+    expect(await pushOps.call('inbox.subscribe').promise).toMatchObject({ ok: true });
     // The Hub's own record of the device (its id is the Hub's, not the Cloud's).
     const hubDevice = composed.devices.findByPubkey(claimed.deviceKeys.noisePublicKeyRaw)!;
     expect(hubDevice).toMatchObject({ deviceClass: 'mobile', user: 'owner' });
@@ -1268,7 +1267,7 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
 
     // --- Allowed mobile operations over real WebRTC + Noise IK ---
     // 1) Attention inbox / chat states (`GET /api/p/chat/states`).
-    const inboxReply = await opsClient.listInbox().promise;
+    const inboxReply = await opsClient.call('inbox.list').promise;
     expect(inboxReply.ok).toBe(true);
 
     // 2) Live inbox subscription (`/ws` WebSocket channel over L1 mux).
@@ -1277,7 +1276,7 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
 
     // 3) Terminal list over `/api/v1/term` WS channel (machine is absent/offline -> Hub returns
     //    `unknown_machine`/`offline` rather than `device_class_denied`, proving mobile access to `/api/v1/term`).
-    const termListReply = await opsClient.listTerminals('m_offline').promise;
+    const termListReply = await opsClient.call('terminal.list', { machineId: 'm_offline' }).promise;
     expect(termListReply.ok).toBe(false);
     expect(termListReply.error).not.toBe('device_class_denied');
 
@@ -1326,7 +1325,7 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     await rtcClient.iceRestart();
     expect(mobileSession.closed).toBe(false);
     expect(rtcClient.rtcTransport.iceRestartCount).toBe(1);
-    const postRestartInbox = await opsClient.listInbox().promise;
+    const postRestartInbox = await opsClient.call('inbox.list').promise;
     expect(postRestartInbox.ok).toBe(true);
 
     // Verify 5-minute session lease renewal works before revocation.

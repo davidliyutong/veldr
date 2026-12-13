@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { createHmac, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   AEAD_TAG_LEN,
   CryptoError,
@@ -13,10 +15,21 @@ import {
   chacha20Poly1305EncryptFallback,
   generateX25519KeyPair,
   hmacBlake2s,
+  nodeCryptoProvider,
   x25519DH,
   x25519PublicFromPrivate,
+  type CryptoProvider,
 } from './crypto';
-import { CipherState, MAX_NONCE, NoiseIKInitiator, NoiseIKResponder, derivePerLaneCiphers } from './noise';
+import {
+  CipherState,
+  MAX_NONCE,
+  NoiseIKInitiator,
+  NoiseIKInitiatorAsync,
+  NoiseIKResponder,
+  NoiseIKResponderAsync,
+  derivePerLaneCiphers,
+} from './noise';
+import { derivePerLaneCiphersCore } from './noiseCore';
 import { deriveSessionVerifyKey } from './verify';
 
 const hex = (s: string) => new Uint8Array(Buffer.from(s, 'hex'));
@@ -235,5 +248,80 @@ describe('Noise_IK_25519_ChaChaPoly_BLAKE2s', () => {
     const resp = new NoiseIKResponder({ staticKeyPair: serverS });
     const m1 = init.writeMessage1(Buffer.from('hi'));
     expect(() => resp.readMessage1(m1)).toThrow(CryptoError);
+  });
+
+  test('async CryptoProvider with pure-JS primitives interoperates wire-for-wire with Node sync responder', async () => {
+    const asyncProvider: CryptoProvider<Uint8Array> = {
+      async generateKeyPair() {
+        await Promise.resolve();
+        return nodeCryptoProvider.generateKeyPair();
+      },
+      async dh(priv, pub) {
+        await Promise.resolve();
+        return nodeCryptoProvider.dh(priv, pub);
+      },
+      randomBytes: (len) => nodeCryptoProvider.randomBytes(len),
+    };
+
+    const clientS = await asyncProvider.generateKeyPair();
+    const serverS = generateX25519KeyPair();
+    const prologue = new TextEncoder().encode('hublink/1');
+
+    const init = new NoiseIKInitiatorAsync({
+      crypto: asyncProvider,
+      staticKeyPair: clientS,
+      remoteStaticPubKey: serverS.publicKey,
+      prologue,
+    });
+    const resp = new NoiseIKResponder({ staticKeyPair: serverS, prologue });
+
+    const m1 = await init.writeMessage1(new TextEncoder().encode('async-hello'));
+    const r1 = resp.readMessage1(m1);
+    expect(new TextDecoder().decode(r1.payload)).toBe('async-hello');
+    expect(toHex(r1.remoteStaticPubKey)).toBe(toHex(clientS.publicKey));
+
+    const r2 = resp.writeMessage2(new TextEncoder().encode('sync-reply'));
+    const i2 = await init.readMessage2(r2.message);
+    expect(new TextDecoder().decode(i2.payload)).toBe('sync-reply');
+    expect(toHex(i2.result.handshakeHash)).toBe(toHex(r2.result.handshakeHash));
+
+    const ic = derivePerLaneCiphersCore(i2.result.kInitiatorToResponder, i2.result.kResponderToInitiator, 'initiator');
+    const rc = derivePerLaneCiphers(r2.result.kInitiatorToResponder, r2.result.kResponderToInitiator, 'responder');
+    const ct = ic.send.control.encryptWithAd(Uint8Array.of(0), new TextEncoder().encode('pure-to-native'));
+    expect(new TextDecoder().decode(rc.recv.control.decryptWithAd(Uint8Array.of(0), ct))).toBe('pure-to-native');
+
+    // Async responder round-trip as well
+    const init2 = new NoiseIKInitiatorAsync({
+      crypto: asyncProvider,
+      staticKeyPair: clientS,
+      remoteStaticPubKey: serverS.publicKey,
+      prologue,
+    });
+    const resp2 = new NoiseIKResponderAsync({
+      crypto: asyncProvider,
+      staticKeyPair: serverS,
+      prologue,
+    });
+    const a1 = await init2.writeMessage1(new TextEncoder().encode('p1'));
+    const b1 = await resp2.readMessage1(a1);
+    expect(new TextDecoder().decode(b1.payload)).toBe('p1');
+    const b2 = await resp2.writeMessage2(new TextEncoder().encode('p2'));
+    const a2 = await init2.readMessage2(b2.message);
+    expect(new TextDecoder().decode(a2.payload)).toBe('p2');
+    expect(toHex(a2.result.handshakeHash)).toBe(toHex(b2.result.handshakeHash));
+
+    expect(asyncProvider.randomBytes(32).byteLength).toBe(32);
+    ic.destroy();
+    rc.destroy();
+  });
+
+  test('pure browser-safe hublink modules contain no node:* imports or Buffer references', () => {
+    for (const file of ['cryptoCore.ts', 'noiseCore.ts', 'hello.ts']) {
+      const src = readFileSync(join(import.meta.dir, file), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/\/\/[^\n]*/g, '');
+      expect(src).not.toMatch(/['"]node:/);
+      expect(src).not.toMatch(/\bBuffer\b/);
+    }
   });
 });

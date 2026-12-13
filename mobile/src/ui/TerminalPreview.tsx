@@ -37,9 +37,14 @@ async function result<T>(call: (ops: MobileOpsClient) => { readonly promise: Pro
 }
 
 setTerminalPreviewHost({
-  tail: (m, s, wait, signal) => result<TailResponse>((ops) => ops.tailTranscript(m, s, wait, signal)),
-  candidates: (m, terminal, signal) => result<CandidatesAnswer>((ops) => ops.sessionCandidates(m, terminal, signal)),
-  choose: (m, terminal, session) => result<{ ok: boolean; code?: string }>((ops) => ops.chooseSession(m, terminal, session)),
+  tail: (m, s, wait, signal) =>
+    result<TailResponse>((ops) =>
+      ops.call('agents.tail', { machineId: m, s, ...(wait > 0 ? { wait } : {}) }, signal ? { signal } : undefined),
+    ),
+  candidates: (m, terminal, signal) =>
+    result<CandidatesAnswer>((ops) => ops.call('agents.candidates', { machineId: m, terminal }, signal ? { signal } : undefined)),
+  choose: (m, terminal, session) =>
+    result<{ ok: boolean; code?: string }>((ops) => ops.call('agents.choose', { machineId: m, terminal, session })),
 });
 
 export interface PreviewCurtainProps {

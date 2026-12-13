@@ -114,7 +114,7 @@ describe('pairing the phone with a Hub by code over WSS, without a cloud account
     expect(session.noise.mode).toBe('normal');
     const ops = new MobileOpsClient();
     ops.attachLink(new HubOpsLink(session, { hubId: record.hubId, readyTimeoutMs: 10_000 }));
-    expect(await ops.listInbox().promise).toMatchObject({ ok: true });
+    expect(await ops.call('inbox.list').promise).toMatchObject({ ok: true });
     expect(MOBILE_V1_CAPS).toContain('pairing.code');
   });
 
