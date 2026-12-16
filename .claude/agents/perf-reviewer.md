@@ -22,4 +22,4 @@ Look at the code paths that run often or long: the terminal streams, file operat
 
 ## Report
 
-Findings ordered by impact, each with: file:line, the problem, the scenario where it hurts (input size, number of machines/clients, failure), evidence (code path, measurement), the suggested fix (prefer a structural fix over a local patch), and its risk. Separate confirmed findings from suspicions. End with what you checked and found sound.
+Findings ordered by impact, each with: file:line, the problem, the scenario where it hurts (input size, number of machines/clients, failure), evidence (code path, measurement), the suggested fix, and its risk. Prefer a structural fix that removes the condition to a local patch, and a mature library or the repository's shared infrastructure to a new hand-written cache, retry loop, pool or queue (`AGENTS.md` principle 5); where several plugins need the same fix, it belongs in shared infrastructure once. Separate confirmed findings from suspicions. End with what you checked and found sound.

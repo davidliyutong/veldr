@@ -18,7 +18,7 @@ Preserve the core's records where possible and add [agent detection](25-agent-de
 
 ### One backend per machine
 
-Share one core connection per machine and hub. Publish the initial snapshot and subsequent events in order so a new subscriber cannot miss or duplicate a change. After the last subscriber and hub observer leave, the connection can close while programs keep running.
+Share one core connection per machine and hub. Publish the initial snapshot and subsequent events in order so a new subscriber cannot miss or duplicate a change. When the core reports missed events, replace the subscriber's terminals with the snapshot it carries rather than patching them: sequence numbers restart with the core, so they cannot be compared across its restarts. After the last subscriber and hub observer leave, the connection can close while programs keep running.
 
 Bind calls, attach capacity and input callbacks to the current connection. A late response cannot use or release a replacement connection's slot. Register each stream before resolving its attach request because output can arrive immediately. Forget pending input and scrollback previews when their client scope ends.
 

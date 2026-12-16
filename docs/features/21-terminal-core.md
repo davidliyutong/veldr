@@ -10,7 +10,7 @@ A machine's terminals must survive SSH loss, hub restarts and [node replacement]
 
 A detached [pty-holder](../../native/pty-holder/README.md) owns the PTY, its process group and a bounded output ring. The node can therefore serve the protocol and keep records in SQLite without making programs depend on its lifetime. A successor attaches to existing holders and replays their output.
 
-Record ownership before spawning. If the database is full, refuse the launch. A live terminal can tolerate failed title or size updates. An unrecorded holder could be mistaken for an orphan on the next adoption.
+Record ownership before spawning. If the database is full, refuse the launch. A live terminal can tolerate failed title or size updates. An unrecorded holder could be mistaken for an orphan on the next adoption. Give every terminal's program the core's socket and its own terminal id in its environment (`TERMINAL_VARS`): the shell integration, the product's command and the chat host find their terminal through them, and nothing fails visibly at spawn when they are missing.
 
 ### Whichever core answers is adopted
 
