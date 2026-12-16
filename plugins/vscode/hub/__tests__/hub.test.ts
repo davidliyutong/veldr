@@ -1,0 +1,293 @@
+// The feature's routes: its switch, guards,
+// work ending with a switch, the install mode, bridge commands and idle
+// code-servers.
+import { afterEach, expect, test } from 'bun:test';
+import { extended } from '../../../../backend/shared/testdata/extended.ts';
+import { Reader } from '../../../../backend/shared/lib/streamio.ts';
+import { Op } from '../../../../backend/shared/proto/agentproto/index.ts';
+import { checkGuarded, sleep, waitFor, type TestHub } from '../../../../backend/kernel/testing.ts';
+import { INSTALL, PATH } from '../settings.ts';
+import { vscodeHub, type VSCodeHub, type VSCodeHubOptions } from '../../tests/fixtures/testdata/hub.ts';
+
+const hubs: VSCodeHub[] = [];
+afterEach(async () => {
+  for (const c of hubs.splice(0)) await c.stop();
+});
+const newHub = async (o: VSCodeHubOptions = {}) => {
+  const vc = await vscodeHub(o);
+  hubs.push(vc);
+  return vc;
+};
+
+const errorOf = async (res: Response) => ((await res.clone().json()) as { error: string }).error;
+
+/** Waits until code-server is ready on the local machine. */
+async function ready(vc: VSCodeHub): Promise<void> {
+  expect((await vc.request('POST', '/api/m/local/code/start')).status).toBe(202);
+  await waitFor('ready', () => vc.agent.headers.some((h) => h.action === 'start'));
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    const s = (await (await vc.request('GET', '/api/m/local/code/status')).json()) as { ready: boolean };
+    if (s.ready) return;
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  throw new Error('not ready');
+}
+
+// VS Code's routes answer plugin_disabled while plugins.vscode.enabled is off;
+// stopping code-server never does.
+test('routes follow the plugins.vscode.enabled switch', async () => {
+  const vc = await newHub({ enabled: false });
+  const paths: Array<[string, string]> = [
+    ['GET', '/api/m/nope/code/status'],
+    ['POST', '/api/m/nope/code/start'],
+    ['POST', '/api/m/nope/bridge'],
+    ['GET', '/m/nope/code/'],
+    ['GET', '/m/nope/code'],
+  ];
+  const check = async (on: boolean) => {
+    for (const [method, path] of paths) {
+      const res = await vc.request(method, path, { body: method === 'POST' ? '{}' : undefined });
+      expect(res.status === 404 && (await errorOf(res)) === 'plugin_disabled', `${method} ${path}`).toBe(!on);
+    }
+  };
+  await check(false);
+  expect(await errorOf(await vc.request('POST', '/api/m/nope/code/stop'))).toBe('unknown');
+  const stop = await vc.request('POST', '/api/m/local/code/stop');
+  expect(stop.status).toBe(200);
+  expect(vc.agent.headers.map((h) => h.action)).toEqual(['stop']);
+  expect(vc.audit.records().filter((r) => r.event === 'code_server.stop')).toHaveLength(1);
+  vc.settings.set('plugins.vscode.enabled', '', true);
+  await check(true);
+  vc.settings.set('plugins.vscode.enabled', '', false);
+  await check(false);
+});
+
+test('guards', async () => {
+  const rw = await newHub();
+  const asTestHub = (vc: VSCodeHub) =>
+    ({
+      hub: vc.hub,
+      request: (method: string, path: string, o: { origin?: string; body?: string } = {}) =>
+        vc.request(method, path, { body: o.body, headers: o.origin ? { Origin: o.origin } : {} }),
+    }) as unknown as TestHub;
+  const { problems, checked } = await checkGuarded(asTestHub(rw), { machine: 'local' });
+  expect(problems).toEqual([]);
+  expect(checked.sort()).toEqual([
+    'ALL /m/:id/code',
+    'ALL /m/:id/code/*',
+    'POST /api/m/:id/bridge',
+    'POST /api/m/:id/code/start',
+    'POST /api/m/:id/code/stop',
+  ]);
+  expect((await rw.request('GET', '/api/m/local/code/status')).status).toBe(200);
+  const stop = await rw.request('POST', '/api/m/local/code/stop');
+  expect([stop.status, await stop.json()]).toEqual([200, { ok: true }]);
+  expect(rw.audit.records().find((r) => r.event === 'code_server.stop')).toMatchObject({ machine: 'local', status: 200 });
+});
+
+// Turning plugins.vscode.enabled off ends open WebSockets and rejects new requests.
+test('turning the switch off ends WebSockets and requests', async () => {
+  const vc = await newHub();
+  await ready(vc);
+  const desktop = await vc.websocket('/m/local/code/stable', { desktop: true });
+  await waitFor('open', () => vc.cs.sockets.size === 1);
+  vc.settings.set('plugins.vscode.enabled', '', false);
+  await waitFor('closed', () => desktop.closed() !== null);
+  expect(desktop.closed()).toEqual({ code: 1001, reason: 'VS Code turned off' });
+  await waitFor('code-server closed', () => vc.cs.sockets.size === 0);
+  expect(await errorOf(await vc.request('GET', '/m/local/code/x', { desktop: true }))).toBe('plugin_disabled');
+  // Turned on again: works again.
+  vc.settings.set('plugins.vscode.enabled', '', true);
+  expect(await (await vc.request('GET', '/m/local/code/x', { desktop: true })).text()).toBe('ok');
+});
+
+// Proxied requests and bridge commands in flight end immediately when the switch turns off.
+test('turning the switch off ends requests and bridge commands in flight', async () => {
+  const vc = await newHub();
+  await ready(vc);
+  const w = await vc.agents[0].open({ op: Op.Bridge });
+  const r = new Reader(w.stream);
+  expect(JSON.parse(await r.line(1 << 20))).toEqual({ ok: true });
+  w.stream.write(JSON.stringify({ type: 'hello', id: 'w1', folders: ['/srv'] }) + '\n');
+  const held = vc.request('GET', '/m/local/code/hold', { desktop: true });
+  const command = vc.request('POST', '/api/m/local/bridge', {
+    desktop: true,
+    body: JSON.stringify({ cmd: 'openFile', path: '/srv/a', folder: '/srv' }),
+  });
+  expect(JSON.parse(await r.line(1 << 20))).toMatchObject({ cmd: 'openFile', type: 'command' }); // never acknowledged
+  await waitFor('held', () => vc.cs.requests.filter((q) => q.path === '/hold').length === 1);
+  const started = Date.now();
+  vc.settings.set('plugins.vscode.enabled', '', false);
+  const [h, c] = await Promise.all([held, command]);
+  expect([h.status, await errorOf(h)]).toEqual([502, 'code_server_unavailable']);
+  expect([c.status, await errorOf(c)]).toEqual([503, 'plugin_disabled']);
+  expect(Date.now() - started).toBeLessThan(5000);
+  w.stream.end();
+});
+
+// Preparing code-server ends when the switch turns off.
+test('preparations end when the switch turns off', async () => {
+  const vc = await newHub();
+  let release!: () => void;
+  vc.agent.hold = new Promise<void>((r) => (release = r));
+  expect((await vc.request('POST', '/api/m/local/code/start', { desktop: true })).status).toBe(202);
+  await waitFor('starting', () => vc.agent.headers.some((h) => h.action === 'start'));
+  vc.settings.set('plugins.vscode.enabled', '', false);
+  vc.settings.set('plugins.vscode.enabled', '', true);
+  let st: { phase: string; error?: string } = { phase: '' };
+  await waitFor('ended', () => {
+    void vc
+      .request('GET', '/api/m/local/code/status', { desktop: true })
+      .then((r) => r.json())
+      .then((j) => (st = j as typeof st));
+    return st.phase === 'error';
+  });
+  expect(st.error).toBe('VS Code turned off');
+  release();
+});
+
+test('the install mode is the machine setting', async () => {
+  const vc = await newHub();
+  vc.agent.existing = true;
+  vc.settings.set(INSTALL, 'local', 'existing');
+  await ready(vc);
+  expect(vc.agent.headers.map((h) => [h.action, h.bin])).toEqual([
+    ['status', 'auto'],
+    ['start', 'auto'],
+  ]);
+  vc.settings.set(PATH, '', '~/bin/code-server');
+  await vc.request('POST', '/api/m/local/code/stop');
+  vc.agent.headers.length = 0;
+  await ready(vc);
+  expect(vc.agent.headers[0]).toMatchObject({ action: 'status', bin: '~/bin/code-server' });
+});
+
+test('bridge commands', async () => {
+  const vc = await newHub({ timing: { bridgeWindowMs: 80, bridgeGraceMs: 20, bridgePollMs: 5 } });
+  // No window: code-server is prepared, then the command fails.
+  const none = await vc.request('POST', '/api/m/local/bridge', { body: JSON.stringify({ cmd: 'gitGraph', repo: '/srv', folder: '/srv' }) });
+  expect([none.status, await errorOf(none)]).toEqual([503, 'no_window']);
+  expect(vc.agent.headers.some((h) => h.action === 'start')).toBe(true);
+  // A window of the folder takes it.
+  const w = await vc.agents[0].open({ op: Op.Bridge });
+  const r = new Reader(w.stream);
+  expect(JSON.parse(await r.line(1 << 20))).toEqual({ ok: true });
+  w.stream.write(JSON.stringify({ type: 'hello', id: 'w1', folders: ['/srv'] }) + '\n');
+  const answer = vc.request('POST', '/api/m/local/bridge', {
+    body: JSON.stringify({ cmd: 'openFile', path: '/srv/a', folder: '/srv', window: '', fresh: false }),
+  });
+  const cmd = JSON.parse(await r.line(1 << 20)) as Record<string, unknown>;
+  expect(cmd).toEqual({ cmd: 'openFile', path: '/srv/a', type: 'command', id: cmd.id });
+  w.stream.write(JSON.stringify({ type: 'ack', id: cmd.id, ok: true }) + '\n');
+  const res = await answer;
+  expect([res.status, await res.json()]).toEqual([200, { ok: true, window: 'w1' }]);
+  const records = vc.audit.records().filter((r) => r.event === 'bridge.command');
+  expect(records.map((r) => [r.cmd, r.folder, r.status, r.error])).toEqual([
+    ['gitGraph', '/srv', 503, 'no_window'],
+    ['openFile', '/srv', 200, undefined],
+  ]);
+  const bad = await vc.request('POST', '/api/m/local/bridge', { body: '[1]' });
+  expect([bad.status, await errorOf(bad)]).toEqual([400, 'bad_request']);
+  w.stream.end();
+});
+
+// A code-server without connections or requests for --code-server-idle
+// is released; an open WebSocket keeps it.
+extended('idle code-servers are released', async () => {
+  const vc = await newHub({ idle: 150 });
+  await ready(vc);
+  const ws = await vc.websocket('/m/local/code/stable');
+  await sleep(400);
+  expect(vc.agent.headers.some((h) => h.action === 'release')).toBe(false);
+  ws.ch!.close(1000, '');
+  await waitFor('released', () => vc.agent.headers.some((h) => h.action === 'release'), 3000);
+  expect(vc.audit.records().find((r) => r.event === 'code_server.idle_stop')).toMatchObject({ machine: 'local' });
+  const s = (await (await vc.request('GET', '/api/m/local/code/status')).json()) as { ready: boolean; phase: string };
+  expect([s.ready, s.phase]).toEqual([false, 'idle']);
+});
+
+// Event-driven per-machine idle timer fires after idleMs (without waiting for
+// the old 60 s idleCheckMs poll) and is cancelled while a connection is open.
+extended('per-machine idle timer arms when refs drop to 0 and cancels on new connection', async () => {
+  const vc = await newHub({ idle: 80 });
+  await ready(vc);
+  const ws = await vc.websocket('/m/local/code/stable');
+  await sleep(140);
+  expect(vc.agent.headers.some((h) => h.action === 'release')).toBe(false);
+  ws.ch!.close(1000, '');
+  await waitFor('released by per-machine timer', () => vc.agent.headers.some((h) => h.action === 'release'), 2000);
+  expect(vc.audit.records().find((r) => r.event === 'code_server.idle_stop')).toMatchObject({ machine: 'local' });
+});
+
+// Changing the pinned code-server version invalidates readiness without
+// orphaning the running old code-server from idle release.
+test('version override invalidation still releases idle code-server instead of orphaning it', async () => {
+  let version = '9.9.9';
+  const listeners = new Set<() => void>();
+  const vc = await newHub({
+    idle: 80,
+    resolvePin: () => ({ version, sha256: {}, source: 'override' }),
+    onDepsChange: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+  });
+  await ready(vc);
+  const ws = await vc.websocket('/m/local/code/stable');
+  // Override version while a WS is still connected, then close the WS.
+  version = '9.10.0';
+  for (const fn of listeners) fn();
+  const st = (await (await vc.request('GET', '/api/m/local/code/status')).json()) as { ready: boolean; phase: string };
+  expect(st).toEqual({ phase: 'idle', ready: false });
+  ws.ch!.close(1000, '');
+  await waitFor('idle release after version override', () => vc.agent.headers.some((h) => h.action === 'release'), 2000);
+  expect(vc.audit.records().find((r) => r.event === 'code_server.idle_stop')).toMatchObject({ machine: 'local' });
+});
+
+// The browsers' WebSocket channel holds code-server back while it is
+// behind: code-server's stream is not read until the channel drains.
+extended('backpressure', async () => {
+  const vc = await newHub();
+  await ready(vc);
+  // Behind until drained once.
+  let behind = true;
+  let buffered = 0;
+  const got: number[] = [];
+  let drain: (() => void) | undefined;
+  const res = await vc.request('GET', '/m/local/code/stable', {
+    headers: {
+      Upgrade: 'websocket',
+      Connection: 'Upgrade',
+      'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+      'Sec-WebSocket-Version': '13',
+    },
+    upgrade: (open) => {
+      const h = open({
+        send: (d) => {
+          got.push(d.length);
+          if (behind) buffered += d.length;
+        },
+        get buffered() {
+          return buffered;
+        },
+        close() {},
+      });
+      drain = () => h.drain?.();
+      queueMicrotask(() => h.message('ready'));
+      return new Response(null);
+    },
+  });
+  expect(res.status).toBe(200);
+  await waitFor('echo', () => got.length === 1);
+  const ws = [...vc.cs.sockets][0];
+  const chunk = Buffer.alloc(256 << 10, 'y');
+  for (let i = 0; i < 64; i++) ws.send(chunk); // 16 MiB
+  await sleep(300);
+  const before = got.length;
+  expect(before).toBeLessThan(24);
+  behind = false;
+  buffered = 0;
+  drain!();
+  await waitFor('the rest', () => got.length === 65, 5000);
+});

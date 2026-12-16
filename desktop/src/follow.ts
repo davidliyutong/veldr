@@ -92,67 +92,90 @@ export interface Follower {
 /** What followHub uses of the hub (hub.ts HubHost; stand-ins in
  * tests). */
 export interface HubLink {
-  fetch(path: string): Promise<{ ok: boolean; json(): Promise<unknown> }>;
+  fetch(path: string, init?: RequestInit): Promise<{ ok: boolean; json(): Promise<unknown> }>;
   channel(path: string, on: { open(): void; message(data: string | Uint8Array): void; close(): void }): { close(): void };
 }
 
 /** Follows the local built-in hub's UI-side settings and keybindings; returns
  * a function that stops it. */
 export function followHub(hub: HubLink, platform: string, on: Follower): () => void {
-  let stopped = false;
-  let channel: { close(): void } | undefined;
   const minDelay = 500;
   let delay = minDelay;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const read = async (path: string, apply: (reply: unknown) => void) => {
-    try {
-      const r = await hub.fetch(path);
-      if (r.ok && !stopped) apply(await r.json());
-    } catch (error) {
-      console.error(error);
-    }
-  };
-  const keys = (reply: unknown) => {
-    const b = bindingsOf(reply, platform);
-    if (b) on.bindings(b);
-  };
-  const values = (reply: unknown) => {
-    const s = settingsOf(reply);
-    if (s) on.settings(s);
-  };
+  let state: { kind: 'channel'; close(): void } | { kind: 'retry'; timer: ReturnType<typeof setTimeout> } | { kind: 'stopped' };
   const connect = () => {
     let openedAt: number | undefined;
-    channel = hub.channel('/api/ui/ws', {
+    // A valid push supersedes only its own initial read, even during JSON decoding.
+    const source = <T>(path: string, parse: (reply: unknown) => T | undefined, apply: (value: T) => void) => {
+      const initial = new AbortController();
+      const { signal } = initial;
+      return {
+        cancel: () => initial.abort(),
+        async read() {
+          try {
+            const r = await hub.fetch(path, { signal });
+            if (!r.ok || signal.aborted) return;
+            const value = parse(await r.json());
+            if (!signal.aborted && value !== undefined) apply(value);
+          } catch (error) {
+            if (!signal.aborted) console.error(error);
+          }
+        },
+        push(reply: unknown) {
+          const value = parse(reply);
+          if (value === undefined) return;
+          initial.abort();
+          apply(value);
+        },
+      };
+    };
+    const settings = source('/api/ui/settings', settingsOf, on.settings);
+    const keys = source('/api/keybindings', (reply) => bindingsOf(reply, platform), on.bindings);
+    const cancel = () => {
+      settings.cancel();
+      keys.cancel();
+    };
+    const active = {
+      kind: 'channel' as const,
+      close: () => {
+        cancel();
+        channel.close();
+      },
+    };
+    state = active;
+    const channel = hub.channel('/api/ui/ws', {
       open() {
+        if (state !== active || openedAt !== undefined) return;
         openedAt = performance.now();
-        void read('/api/ui/settings', values);
-        void read('/api/keybindings', keys);
+        void settings.read();
+        void keys.read();
         on.webApps?.();
       },
       message(data) {
-        if (typeof data !== 'string') return;
+        if (state !== active || typeof data !== 'string') return;
         let m: { t?: unknown };
         try {
           m = JSON.parse(data);
         } catch {
           return;
         }
-        if (m?.t === 'keybindings') keys(m);
-        else if (m?.t === 'ui.settings') values(m);
+        if (m?.t === 'keybindings') keys.push(m);
+        else if (m?.t === 'ui.settings') settings.push(m);
         else if (m?.t === 'webApps') on.webApps?.();
       },
       close() {
-        if (stopped) return;
+        if (state !== active) return;
         if (openedAt !== undefined && performance.now() - openedAt >= 30_000) delay = minDelay;
-        timer = setTimeout(connect, Math.round(delay * (0.8 + Math.random() * 0.4)));
+        state = { kind: 'retry', timer: setTimeout(connect, Math.round(delay * (0.8 + Math.random() * 0.4))) };
         delay = Math.min(delay * 2, 8000);
+        cancel();
       },
     });
   };
   connect();
   return () => {
-    stopped = true;
-    clearTimeout(timer);
-    channel?.close();
+    const prior = state;
+    state = { kind: 'stopped' };
+    if (prior.kind === 'retry') clearTimeout(prior.timer);
+    else if (prior.kind === 'channel') prior.close();
   };
 }

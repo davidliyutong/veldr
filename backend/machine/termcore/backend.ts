@@ -7,7 +7,7 @@
 // keeps one server per instance and host: a node that hands over to a newer
 // one detaches first, and the newer one waits for the lock.
 import { closeSync, constants, openSync } from 'node:fs';
-import { lstat, readdir, rm, stat } from 'node:fs/promises';
+import { lstat, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { env as brandEnv } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
@@ -36,8 +36,6 @@ export interface InternalCoreOptions {
   /** A pty-holder to run instead of the installed one (tests, runs from
    * the sources): <ENV_PREFIX>PTY_HOLDER_BIN. */
   holderBin?: string;
-  /** Whether a terminal core answers on the socket (TerminalCore.hello). */
-  answering?: () => Promise<boolean>;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -123,8 +121,6 @@ export class InternalCore {
     try {
       const bin = await this.binary();
       if (!bin) throw new Fail(HCCode.NotInstalled, 400, 'pty-holder is not installed');
-      // A core that started meanwhile (a herdr-core) is adopted, not replaced.
-      if (await this.o.answering?.()) throw new Fail(HCCode.StartFailed, 409, 'another terminal core answers on its socket');
       await this.pruneExec();
       const server = new InternalCoreServer({
         dirs: this.o.dirs,
@@ -153,12 +149,11 @@ export class InternalCore {
     }
     for (const n of names) {
       const p = join(dir, n);
-      const st = await lstat(p).catch(() => null);
-      if (!st?.isSocket() || Date.now() - st.mtimeMs <= STALE_EXEC_MS) continue;
+      const st = await lstat(p, { bigint: true }).catch(() => null);
+      if (!st?.isSocket() || Date.now() - Number(st.mtimeMs) <= STALE_EXEC_MS) continue;
       // Its holder, if one still runs (the node ended during the exec),
       // ends with its program before the socket goes.
-      await stopHolderAt(p);
-      await rm(p, { force: true });
+      await stopHolderAt(p, undefined, { observed: st });
     }
     // The exits of execs a node did not see to the end.
     await removeExitRecords(dir, STALE_EXEC_MS);

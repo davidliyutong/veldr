@@ -1,4 +1,4 @@
-// Main-process IPC contract enforcement derived from web/src/host/contract.ts.
+// Main-process IPC contract enforcement derived from packages/desktop-contract/src/contract.ts.
 // Every inbound desktopShell IPC message (`call` via ipcMain.handle, `send` via
 // ipcMain.on) is validated in strict order before reaching any handler:
 //   1. Sender check: must be the top-level frame of a tracked app main or
@@ -10,6 +10,7 @@
 //      invoked with the wrong kind, including main->renderer `event` channels)
 //      is denied; unlisted channels cannot be registered on the router.
 import {
+  decodeEndpointParams,
   endpointPermits,
   HOST_ENDPOINT_LIST,
   HOST_ENDPOINTS,
@@ -23,7 +24,7 @@ import {
   type HostWindow,
   type InboundEndpointName,
   type SendEndpointName,
-} from '../../web/src/host/contract';
+} from '@workspace/desktop-contract';
 import { isTrustedTopFrame, type FrameOriginLike } from './policy';
 
 export interface IpcWebContentsLike {
@@ -122,7 +123,7 @@ export function validateIpcCall<TDetached = unknown>(
 
   // 2. Decode and enforce parameter schema & limits.
   if (rawArgs.length > 1) return { ok: false, code: 'invalid_params', reason: 'too_many_args' };
-  const decoded = endpoint.params.decode(rawArgs[0]);
+  const decoded = decodeEndpointParams(endpoint.name, rawArgs[0]);
   if (!decoded.ok) return { ok: false, code: 'invalid_params', reason: decoded.reason };
 
   return { ok: true, endpoint, sender, value: decoded.value };

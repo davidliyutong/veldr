@@ -2,10 +2,11 @@
 // tell: the active Hub's connection in trouble (with what to do), an agent
 // that waits or finished while the user looked elsewhere, and what was just
 // done (with its Undo where the app can put it back), for UNDO_MS.
+import { activeNamespace } from '../state/pairing.ts';
 import { useEffect } from 'react';
 import { X } from 'lucide-react';
-import { StatusDot } from '../../../web/src/ui/Badge.tsx';
-import { IconButton } from '../../../web/src/ui/IconButton.tsx';
+import { StatusDot } from '@workspace/ui/Badge';
+import { IconButton } from '@workspace/ui/IconButton';
 import { useApp } from '../app/context.ts';
 import { navigate } from '../app/navigation.ts';
 import { t } from '../i18n/index.ts';
@@ -35,8 +36,19 @@ export function ConnectionNotice() {
   const { hub } = useApp();
   const status = useMobileStore((s) => s.connectionStatus);
   const message = useMobileStore((s) => s.statusMessage);
-  const pairing = useMobileStore((s) => s.pairings.find((p) => p.hubId === s.activeHubId) ?? null);
-  if (!pairing || status === 'connected') return null;
+  const pairing = useMobileStore(activeNamespace);
+  const pending = useMobileStore((s) => s.inboxPending);
+  const syncing = useMobileStore((s) => s.syncing);
+  if (!pairing) return null;
+  if (status === 'connected')
+    return pending ? (
+      <div className="m-notice" role="status">
+        <span className="m-notice-text">{t('connection.inboxPending')}</span>
+        <button type="button" className="sm" disabled={syncing} onClick={() => void hub.syncAllHubData(true)}>
+          {t('hubs.refresh')}
+        </button>
+      </div>
+    ) : null;
   const text = status === 'revoked' ? t('connection.revoked') : (message ?? t(`connection.${status}`, { hub: hubLabel(pairing) }));
   // A failure connecting again cannot fix: what the user does about it.
   const fix = message ? fixOf(message) : null;
@@ -50,7 +62,11 @@ export function ConnectionNotice() {
         </button>
       )}
       {fix === 'manage' && (
-        <button type="button" className="sm" onClick={() => navigate({ page: 'menu', menu: 'hub', hubId: pairing.hubId })}>
+        <button
+          type="button"
+          className="sm"
+          onClick={() => navigate({ page: 'menu', menu: 'hub', hubId: pairing.hubId, pairingKey: pairing.nsKey })}
+        >
           {t('connection.manage')}
         </button>
       )}
@@ -60,7 +76,11 @@ export function ConnectionNotice() {
         </button>
       )}
       {status === 'revoked' && (
-        <button type="button" className="sm" onClick={() => navigate({ page: 'menu', menu: 'hub', hubId: pairing.hubId })}>
+        <button
+          type="button"
+          className="sm"
+          onClick={() => navigate({ page: 'menu', menu: 'hub', hubId: pairing.hubId, pairingKey: pairing.nsKey })}
+        >
           {t('connection.manage')}
         </button>
       )}

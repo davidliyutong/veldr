@@ -29,7 +29,7 @@ on:
         default: ''
         type: string
       files:
-        description: 'Optional explicit --files spec (e.g. web:web/src/plugins/files/__tests__/filesGone.test.ts)'
+        description: 'Optional explicit --files spec (e.g. web:plugins/files/ui/__tests__/filesGone.test.ts)'
         required: false
         default: ''
         type: string
@@ -83,13 +83,18 @@ jobs:
         run: chmod +x dist/native/* 2>/dev/null || true
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          package_json_file: web/package.json
+          package_json_file: renderer/package.json
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: pnpm
           cache-dependency-path: |
-            web/pnpm-lock.yaml
+            packages/ui/pnpm-lock.yaml
+            packages/session-i18n/pnpm-lock.yaml
+            packages/terminal/pnpm-lock.yaml
+            packages/conversation/pnpm-lock.yaml
+            packages/session-views/pnpm-lock.yaml
+            renderer/pnpm-lock.yaml
             desktop/pnpm-lock.yaml
             backend/pnpm-lock.yaml
             mobile/pnpm-lock.yaml
@@ -101,7 +106,8 @@ jobs:
       - name: Install dependencies
         run: |
           pnpm -C backend install --frozen-lockfile
-          pnpm -C web install --frozen-lockfile
+          bash scripts/install-client-packages.sh
+          pnpm -C renderer install --frozen-lockfile
           pnpm -C desktop install --frozen-lockfile
           if [[ "$RUNNER_OS" == "Linux" ]]; then
             pnpm -C mobile install --frozen-lockfile
@@ -156,9 +162,11 @@ jobs:
               local found=()
               local pat
               for pat in "$@"; do
+                local scan="$root"
+                if [[ "$pat" == plugins/* ]]; then scan=plugins; fi
                 while IFS= read -r hit; do
                   if [[ -n "$hit" ]]; then found+=("$hit"); fi
-                done < <(find "$root" -type f -path "$pat" 2>/dev/null | sort)
+                done < <(find "$scan" -type f -path "$pat" 2>/dev/null | sort)
               done
               if [[ ${#found[@]} -gt 0 ]]; then
                 local IFS=,
@@ -173,8 +181,8 @@ jobs:
                 'backend/shared/proto/hublink/transport.test.ts' \
                 'backend/shared/store/host.test.ts' \
                 'backend/kernel/hublink/cloud.test.ts' \
-                'backend/features/files/explorer.test.ts' \
-                'backend/features/git/watch.test.ts')
+                'plugins/files/hub/__tests__/explorer.test.ts' \
+                'plugins/git/hub/__tests__/watch.test.ts')
               if [[ -n "$be_files" ]]; then
                 suites+=("backend:hub")
                 args+=(--files "backend:hub:${be_files}")
@@ -188,25 +196,25 @@ jobs:
                 'backend/machine/dirwatch.test.ts' \
                 'backend/machine/termcore/termcore.test.ts' \
                 'backend/machine/termcore/holder.test.ts' \
-                'backend/features/browser/machine.test.ts' \
-                'backend/features/files/explorer.test.ts' \
-                'backend/features/files/machine/watch.test.ts' \
-                'backend/features/git/machine.test.ts' \
-                'backend/features/git/watch.test.ts' \
-                'backend/features/chat/hidden.test.ts' \
-                'backend/features/chat/machine/host/units.test.ts')
+                'plugins/browser/machine/__tests__/machine.test.ts' \
+                'plugins/files/hub/__tests__/explorer.test.ts' \
+                'plugins/files/machine/__tests__/watch.test.ts' \
+                'plugins/git/machine/__tests__/machine.test.ts' \
+                'plugins/git/hub/__tests__/watch.test.ts' \
+                'plugins/chat/hub/__tests__/hidden.test.ts' \
+                'plugins/chat/machine/__tests__/host/units.test.ts')
               if [[ -n "$be_files" ]]; then
                 suites+=("backend")
                 args+=(--files "backend:${be_files}")
               fi
             fi
 
-            web_files=$(find_existing web/src \
-              '*/filesGone.test.ts*' \
-              '*/monitor.test.ts*' \
+            plugin_files=$(find_existing plugins '*/ui/__tests__/filesGone.test.ts*' '*/ui/__tests__/monitor.test.ts*')
+            web_files=$(find_existing renderer/src \
               '*/conversationView.test.ts*' \
               '*/terminalPreview.test.ts*' \
               '*/transport.test.ts*')
+            if [[ -n "$plugin_files" ]]; then web_files="${web_files:+$web_files,}$plugin_files"; fi
             if [[ -n "$web_files" ]]; then
               suites+=("web")
               args+=(--files "web:${web_files}")

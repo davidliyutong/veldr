@@ -4,8 +4,7 @@
 //       concrete transports (`stdio.ts`, `socket.ts`, `ssh.ts`, `memory.ts`,
 //       and WebRTC/WSS/candidate transports re-exported from `../hublink-transports/`).
 //   L1: Stream multiplexer (`frame.ts`, `mux.ts`) — depends only on L0 Transport;
-//       the peer's liveness by its PING (`liveness.ts`);
-//       the pairing-only session's pair request and code (`pairing.ts`).
+//       the peer's liveness by its PING (`liveness.ts`).
 //   L2: Noise_IK_25519_ChaChaPoly_BLAKE2s (`crypto.ts`, `noise.ts`),
 //       hello negotiation (`hello.ts`), session verify key (`verify.ts`),
 //       and full session lifecycle (`session.ts`).
@@ -24,7 +23,6 @@ export * from './frame';
 export * from './lanes';
 export * from './mux';
 export * from './liveness';
-export * from './pairing';
 export * from './crypto';
 export * from './noise';
 export * from './hello';

@@ -1,4 +1,5 @@
-// L1 Multiplexer for hublink (PLAN.md §6.2).
+// @state hublink-mux | Transport and stream ID | FIN, cancellation or transport close | Open a new stream | Release queued messages and partial frames before notifying consumers | Hublink session
+// L1 multiplexer for hublink (docs/features/46-remote-mode.md).
 //
 // Depends ONLY on L0 Transport types (`./transport`) and L1 frame codec (`./frame`).
 // Never imports concrete transports, crypto, or backend application modules,
@@ -29,7 +30,7 @@ import {
   type StreamKind,
   type StreamLanes,
 } from './frame';
-import { LANE_CLASSES, isSinglePipe, type LaneClass, type Transport } from './transport';
+import { LANE_CLASSES, MAX_PENDING_MESSAGES, isSinglePipe, type LaneClass, type Transport } from './transport';
 
 export const DEFAULT_INITIAL_STREAM_WINDOW = 1 * 1024 * 1024; // 1 MiB
 export const DEFAULT_BULK_STREAM_WINDOW = 4 * 1024 * 1024; // 4 MiB
@@ -128,7 +129,7 @@ export interface MuxStats {
 }
 
 interface OutboundItem {
-  readonly kind: 'open' | 'data' | 'fin';
+  readonly kind: 'open' | 'data';
   readonly data: Uint8Array;
   readonly aux: number;
   readonly fin: boolean;
@@ -142,12 +143,81 @@ interface QueuedInbound {
   readonly aux: number;
 }
 
-interface PendingOpen {
-  readonly streamId: number;
-  readonly kind: StreamKind;
-  readonly lanes: StreamLanes;
-  readonly chunks: Uint8Array[];
-  bytes: number;
+// Only retained fragments count against the session's reassembly budget.
+// The last payload is consumed synchronously and need not be copied twice.
+class Fragments {
+  private readonly chunks: Uint8Array[] = [];
+  private size = 0;
+  private readonly mux: Multiplexer;
+  readonly aux: number;
+  constructor(mux: Multiplexer, aux: number) {
+    this.mux = mux;
+    this.aux = aux;
+  }
+  get bytes() {
+    return this.size;
+  }
+  append(payload: Uint8Array) {
+    if (!payload.length) return;
+    this.chunks.push(payload.slice());
+    this.size += payload.length;
+    this.mux._addReassemblyBytes(payload.length);
+  }
+  finish(last: Uint8Array) {
+    if (!this.size) return last.slice();
+    if (last.length) this.chunks.push(last);
+    const message = concatChunks(this.chunks, this.size + last.length);
+    this.release();
+    return message;
+  }
+  release() {
+    this.mux._addReassemblyBytes(-this.size);
+    this.chunks.length = 0;
+    this.size = 0;
+  }
+}
+
+type Notice<Args extends unknown[]> =
+  | { kind: 'open'; handler?: (...args: Args) => void }
+  | { kind: 'pending'; args: Args }
+  | { kind: 'queued'; handler: (...args: Args) => void }
+  | { kind: 'done' };
+
+// Existing handlers run inline. A late handler runs once in a microtask,
+// with the last registration before delivery winning in either case.
+class StreamNotice<Args extends unknown[]> {
+  private state: Notice<Args> = { kind: 'open' };
+
+  get settled(): boolean {
+    return this.state.kind !== 'open';
+  }
+
+  on(handler: (...args: Args) => void): void {
+    const state = this.state;
+    if (state.kind === 'done') return;
+    if (state.kind !== 'pending') {
+      state.handler = handler;
+      return;
+    }
+    this.state = { kind: 'queued', handler };
+    queueMicrotask(() => {
+      const queued = this.state;
+      if (queued.kind !== 'queued') return;
+      this.state = { kind: 'done' };
+      queued.handler(...state.args);
+    });
+  }
+
+  emit(...args: Args): void {
+    const state = this.state;
+    if (state.kind !== 'open') return;
+    this.state = state.handler ? { kind: 'done' } : { kind: 'pending', args };
+    state.handler?.(...args);
+  }
+
+  discard(): void {
+    this.state = { kind: 'done' };
+  }
 }
 
 class MuxStreamImpl implements MuxStream {
@@ -161,10 +231,7 @@ class MuxStreamImpl implements MuxStream {
   private readonly recvWindow: number;
   private readonly outbound: OutboundItem[] = [];
   private readonly recvQueue: QueuedInbound[] = [];
-  private readonly reassemblyChunks: Uint8Array[] = [];
-
-  private reassemblyBytes = 0;
-  private reassemblyAux = 0;
+  private partial?: Fragments;
   private recvBuffered = 0;
   private receivedBytes = 0n;
   private consumedBytes = 0n;
@@ -174,17 +241,12 @@ class MuxStreamImpl implements MuxStream {
 
   private localEnded = false;
   private remoteEnded = false;
-  private cancelled = false;
-  private paused = false;
-  private pauseBypass?: (msg: Uint8Array, aux: number) => boolean;
-  private endDelivered = false;
-  private cancelDelivered = false;
-  private inReadyQueue = false;
+  private readonly endNotice = new StreamNotice<[]>();
+  private readonly cancellation = new StreamNotice<[CancelCodeValue, string]>();
+  private paused?: { bypass?: (msg: Uint8Array, aux: number) => boolean };
+  inReadyQueue = false;
 
   private messageHandler?: (msg: Uint8Array, aux: number) => void;
-  private endHandler?: () => void;
-  private cancelHandler?: (code: CancelCodeValue, reason: string) => void;
-  private cancelInfo?: { code: CancelCodeValue; reason: string };
 
   constructor(
     mux: Multiplexer,
@@ -206,7 +268,7 @@ class MuxStreamImpl implements MuxStream {
     this.recvWindow = recvWindow;
     this.advertisedCredit = BigInt(initialWindow);
     this.peerCredit = BigInt(initialWindow);
-    this.remoteEnded = remoteEnded;
+    if (remoteEnded) this.markRemoteEnded();
   }
 
   /** Advertises the expanded bulk receive window immediately once the peer already
@@ -219,70 +281,55 @@ class MuxStreamImpl implements MuxStream {
   }
 
   get closed(): boolean {
-    return this.cancelled || (this.localEnded && this.remoteEnded && this.outbound.length === 0 && this.recvQueue.length === 0);
+    return this.cancelled || this.bothEnded;
+  }
+
+  private get cancelled(): boolean {
+    return this.cancellation.settled;
+  }
+
+  private get bothEnded(): boolean {
+    return this.localEnded && this.remoteEnded && this.outbound.length === 0 && this.recvQueue.length === 0;
   }
 
   get recvBufferedBytes(): number {
-    return this.recvBuffered + this.reassemblyBytes;
+    return this.recvBuffered + (this.partial?.bytes ?? 0);
   }
 
-  get currentReassemblyBytes(): number {
-    return this.reassemblyBytes;
+  private get canSend(): boolean {
+    return !this.cancelled && !this.localEnded && !this.mux.closed;
   }
 
-  get currentRecvQueueBytes(): number {
-    return this.recvBuffered;
-  }
-
-  get isInReadyQueue(): boolean {
-    return this.inReadyQueue;
-  }
-
-  setInReadyQueue(v: boolean): void {
-    this.inReadyQueue = v;
-  }
-
-  /** Enqueues initial OPEN frames for locally initiated streams. */
-  enqueueOpen(aux: number, payload: Uint8Array, fin: boolean): void {
-    if (fin) this.localEnded = true;
-    this.outbound.push({ kind: 'open', data: payload, aux, fin, offset: 0 });
+  private enqueue(item: OutboundItem): void {
+    if (item.fin) this.localEnded = true;
+    this.outbound.push(item);
     this.mux._enqueueReadyStream(this);
   }
 
-  send(msg: Uint8Array, opts: StreamSendOptions = {}): Promise<void> {
-    if (this.cancelled || this.localEnded || this.mux.closed) {
-      return Promise.reject(new Error('stream closed'));
-    }
-    if (msg.byteLength > this.mux.maxMessageBytes) {
+  enqueueOpen(aux: number, data: Uint8Array, fin: boolean): void {
+    this.enqueue({ kind: 'open', data, aux, fin, offset: 0 });
+  }
+
+  send(data: Uint8Array, opts: StreamSendOptions = {}): Promise<void> {
+    if (!this.canSend) return Promise.reject(new Error('stream closed'));
+    if (data.byteLength > this.mux.maxMessageBytes) {
       return Promise.reject(
-        new FrameCodecError('message_too_large', `message length ${msg.byteLength} exceeds ${this.mux.maxMessageBytes}`),
+        new FrameCodecError('message_too_large', `message length ${data.byteLength} exceeds ${this.mux.maxMessageBytes}`),
       );
     }
-    const fin = opts.fin ?? false;
-    const aux = opts.aux ?? 0;
-    if (fin) this.localEnded = true;
     return new Promise<void>((resolve, reject) => {
-      this.outbound.push({ kind: 'data', data: msg, aux, fin, offset: 0, resolve, reject });
-      this.mux._enqueueReadyStream(this);
+      this.enqueue({ kind: 'data', data, aux: opts.aux ?? 0, fin: opts.fin ?? false, offset: 0, resolve, reject });
     });
   }
 
-  trySend(msg: Uint8Array, opts: StreamSendOptions = {}): boolean {
-    if (this.cancelled || this.localEnded || this.mux.closed) return false;
-    if (msg.byteLength > this.mux.maxMessageBytes) return false;
-    const fin = opts.fin ?? false;
-    const aux = opts.aux ?? 0;
-    if (fin) this.localEnded = true;
-    this.outbound.push({ kind: 'data', data: msg, aux, fin, offset: 0 });
-    this.mux._enqueueReadyStream(this);
+  trySend(data: Uint8Array, opts: StreamSendOptions = {}): boolean {
+    if (!this.canSend || data.byteLength > this.mux.maxMessageBytes) return false;
+    this.enqueue({ kind: 'data', data, aux: opts.aux ?? 0, fin: opts.fin ?? false, offset: 0 });
     return true;
   }
 
   end(): void {
-    if (this.cancelled || this.localEnded || this.mux.closed) return;
-    this.localEnded = true;
-    this.outbound.push({ kind: 'fin', data: EMPTY, aux: 0, fin: true, offset: 0 });
-    this.mux._enqueueReadyStream(this);
+    if (this.canSend) this.enqueue({ kind: 'data', data: EMPTY, aux: 0, fin: true, offset: 0 });
   }
 
   cancel(code: CancelCodeValue = CancelCode.CANCELLED, reason = ''): void {
@@ -291,105 +338,55 @@ class MuxStreamImpl implements MuxStream {
   }
 
   onMessage(fn: (msg: Uint8Array, aux: number) => void): void {
+    if (this.cancelled) return;
     this.messageHandler = fn;
     if (!this.paused) this.drainRecvQueue();
   }
 
   pause(bypass?: (msg: Uint8Array, aux: number) => boolean): void {
-    this.paused = true;
-    this.pauseBypass = bypass;
+    if (!this.cancelled) this.paused = { bypass };
   }
 
   resume(): void {
     if (!this.paused) return;
-    this.paused = false;
-    this.pauseBypass = undefined;
+    this.paused = undefined;
     this.drainRecvQueue();
   }
 
   onEnd(fn: () => void): void {
-    this.endHandler = fn;
-    if (this.remoteEnded && this.recvQueue.length === 0 && !this.endDelivered && !this.cancelled) {
-      this.endDelivered = true;
-      queueMicrotask(() => {
-        if (!this.cancelled) this.endHandler?.();
-      });
-    }
+    this.endNotice.on(fn.bind(this));
   }
 
   onCancel(fn: (code: CancelCodeValue, reason: string) => void): void {
-    this.cancelHandler = fn;
-    if (this.cancelled && !this.cancelDelivered && this.cancelInfo) {
-      this.cancelDelivered = true;
-      const info = this.cancelInfo;
-      queueMicrotask(() => this.cancelHandler?.(info.code, info.reason));
-    }
+    this.cancellation.on(fn.bind(this));
   }
 
-  /** Whether this stream currently has an outbound frame permitted by flow credit. */
   hasSendableFrame(): boolean {
-    if (this.cancelled || this.outbound.length === 0) return false;
-    const head = this.outbound[0]!;
-    if (head.kind === 'open' || head.kind === 'fin') return true;
-    if (head.data.byteLength === 0) return true;
-    return this.bytesSent < this.peerCredit;
+    const head = this.outbound[0];
+    return !!head && !this.cancelled && (head.kind === 'open' || !head.data.byteLength || this.bytesSent < this.peerCredit);
   }
 
-  /** Pops one encoded wire frame (up to maxPayload and available flow credit). */
+  /** Only DATA bytes consume credit. OPEN and an empty FIN can always advance. */
   popNextFrame(maxPayload: number): Uint8Array | null {
-    if (this.cancelled || this.outbound.length === 0) return null;
-    const head = this.outbound[0]!;
-
-    if (head.kind === 'fin') {
-      this.outbound.shift();
-      const frame = encodeFrame(FrameType.DATA, FrameFlag.FIN, this.id, 0, EMPTY);
-      head.resolve?.();
-      this.checkBothEnded();
-      return frame;
+    const head = this.outbound[0];
+    if (!head || this.cancelled) return null;
+    const type = head.kind === 'open' ? FrameType.OPEN : FrameType.DATA;
+    const { data, offset } = head;
+    let take = Math.min(maxPayload, data.byteLength - offset);
+    if (type === FrameType.DATA && take > 0) {
+      const credit = this.peerCredit - this.bytesSent;
+      if (credit <= 0n) return null;
+      if (credit < BigInt(take)) take = Number(credit);
+      this.bytesSent += BigInt(take);
     }
-
-    if (head.kind === 'open') {
-      const rem = head.data.byteLength - head.offset;
-      if (rem <= maxPayload) {
-        const slice = head.offset === 0 ? head.data : head.data.subarray(head.offset);
-        this.outbound.shift();
-        const flags = head.fin ? FrameFlag.FIN : 0;
-        const frame = encodeFrame(FrameType.OPEN, flags, this.id, head.aux, slice);
-        head.resolve?.();
-        this.checkBothEnded();
-        return frame;
-      }
-      const slice = head.data.subarray(head.offset, head.offset + maxPayload);
-      head.offset += maxPayload;
-      return encodeFrame(FrameType.OPEN, FrameFlag.MORE, this.id, head.aux, slice);
-    }
-
-    // DATA frame — constrained by both maxPayload and peerCredit
-    if (head.data.byteLength === 0) {
-      this.outbound.shift();
-      const flags = head.fin ? FrameFlag.FIN : 0;
-      const frame = encodeFrame(FrameType.DATA, flags, this.id, head.aux, EMPTY);
-      head.resolve?.();
-      this.checkBothEnded();
-      return frame;
-    }
-
-    const creditLeftBig = this.peerCredit - this.bytesSent;
-    if (creditLeftBig <= 0n) return null;
-    const creditLeft = creditLeftBig > BigInt(maxPayload) ? maxPayload : Number(creditLeftBig);
-    const rem = head.data.byteLength - head.offset;
-    const take = Math.min(rem, maxPayload, creditLeft);
-    const slice = head.data.subarray(head.offset, head.offset + take);
     head.offset += take;
-    this.bytesSent += BigInt(take);
-    const isLast = head.offset === head.data.byteLength;
-    if (isLast) this.outbound.shift();
-    const flags = isLast ? (head.fin ? FrameFlag.FIN : 0) : FrameFlag.MORE;
-    const frame = encodeFrame(FrameType.DATA, flags, this.id, head.aux, slice);
-    if (isLast) {
-      head.resolve?.();
-      this.checkBothEnded();
-    }
+    const payload = take === data.byteLength ? data : data.subarray(offset, head.offset);
+    if (head.offset < data.byteLength) return encodeFrame(type, FrameFlag.MORE, this.id, head.aux, payload);
+
+    this.outbound.shift();
+    const frame = encodeFrame(type, head.fin ? FrameFlag.FIN : 0, this.id, head.aux, payload);
+    head.resolve?.();
+    this.checkBothEnded();
     return frame;
   }
 
@@ -409,12 +406,12 @@ class MuxStreamImpl implements MuxStream {
     const fin = (frame.flags & FrameFlag.FIN) !== 0;
 
     // Pure FIN (0-byte end-of-stream) when not mid-fragment
-    if (!more && fin && len === 0 && this.reassemblyBytes === 0) {
+    if (!more && fin && len === 0 && !this.partial) {
       this.markRemoteEnded();
       return;
     }
 
-    const nextMsgBytes = this.reassemblyBytes + len;
+    const nextMsgBytes = (this.partial?.bytes ?? 0) + len;
     if (nextMsgBytes > this.mux.maxMessageBytes) {
       this.mux._cancelStream(this, CancelCode.MESSAGE_TOO_LARGE, 'message exceeds maxMessageBytes', true);
       return;
@@ -430,12 +427,9 @@ class MuxStreamImpl implements MuxStream {
         this.mux._cancelStream(this, CancelCode.OVERFLOW, 'receive buffer overflow', true);
         return;
       }
-      if (this.reassemblyChunks.length === 0) this.reassemblyAux = frame.aux;
       if (len > 0) {
-        this.reassemblyChunks.push(payload.slice());
-        this.reassemblyBytes += len;
+        (this.partial ??= new Fragments(this.mux, frame.aux)).append(payload);
         this.receivedBytes += BigInt(len);
-        this.mux._addReassemblyBytes(len);
       }
       // If consumer is active & not backpressured, extend credit for a single
       // message larger than initialStreamWindow (up to cap + 1) so legitimate
@@ -448,8 +442,8 @@ class MuxStreamImpl implements MuxStream {
           this.mux.maxSessionRecvBytes,
           this.mux.maxMessageBytes,
         );
-        if (this.reassemblyBytes <= cap) {
-          const desired = this.consumedBytes + BigInt(Math.min(this.reassemblyBytes + this.recvWindow, cap + 1));
+        if (nextMsgBytes <= cap) {
+          const desired = this.consumedBytes + BigInt(Math.min(nextMsgBytes + this.recvWindow, cap + 1));
           this.maybeSendCredit(desired);
         }
       }
@@ -463,41 +457,31 @@ class MuxStreamImpl implements MuxStream {
     // Single-frame control messages approved by pauseBypass (e.g. reverse-direction
     // bridge credit or abort) deliver immediately while paused without lifting
     // backpressure on buffered payload chunks or reordering trailing body frames.
-    const bypass =
-      this.paused &&
-      this.reassemblyChunks.length === 0 &&
-      this.messageHandler !== undefined &&
-      this.pauseBypass !== undefined &&
-      this.pauseBypass(payload, frame.aux);
+    const bypass = !this.partial && this.messageHandler && this.paused?.bypass?.(payload, frame.aux);
     const willBuffer = !bypass && (this.paused || !this.messageHandler || this.recvQueue.length > 0);
     if (
-      (this.reassemblyChunks.length > 0 &&
+      (this.partial &&
         (nextMsgBytes > this.mux.maxStreamRecvBytes ||
           nextMsgBytes > this.mux.maxSessionReassemblyBytes ||
           this.mux._wouldOverflowSessionRecv(len))) ||
-      (willBuffer && (this.recvBuffered + nextMsgBytes > this.mux.maxStreamRecvBytes || this.mux._wouldOverflowSessionRecv(len)))
+      (willBuffer &&
+        (this.recvQueue.length >= MAX_PENDING_MESSAGES ||
+          this.recvBuffered + nextMsgBytes > this.mux.maxStreamRecvBytes ||
+          this.mux._wouldOverflowSessionRecv(len)))
     ) {
       this.mux._cancelStream(this, CancelCode.OVERFLOW, 'receive buffer overflow', true);
       return;
     }
 
-    const aux = this.reassemblyChunks.length > 0 ? this.reassemblyAux : frame.aux;
-    let msg: Uint8Array;
-    if (this.reassemblyChunks.length > 0) {
-      if (len > 0) this.reassemblyChunks.push(payload);
-      msg = concatChunks(this.reassemblyChunks, nextMsgBytes);
-      this.mux._addReassemblyBytes(-this.reassemblyBytes);
-      this.reassemblyChunks.length = 0;
-      this.reassemblyBytes = 0;
-    } else {
-      msg = payload.slice();
-    }
+    const aux = this.partial?.aux ?? frame.aux;
+    const msg = this.partial?.finish(payload) ?? payload.slice();
+    this.partial = undefined;
     this.receivedBytes += BigInt(len);
 
     if (!willBuffer && this.messageHandler) {
       this.consumedBytes += BigInt(msg.byteLength);
       this.maybeSendCredit(this.consumedBytes + BigInt(this.recvWindow));
-      this.messageHandler(msg, aux);
+      this.messageHandler?.(msg, aux);
     } else {
       this.recvQueue.push({ data: msg, aux });
       this.recvBuffered += msg.byteLength;
@@ -514,13 +498,9 @@ class MuxStreamImpl implements MuxStream {
       this.mux._addRecvBytes(-item.data.byteLength);
       this.consumedBytes += BigInt(item.data.byteLength);
       this.maybeSendCredit(this.consumedBytes + BigInt(this.recvWindow));
-      this.messageHandler(item.data, item.aux);
+      this.messageHandler?.(item.data, item.aux);
     }
-    if (this.remoteEnded && this.recvQueue.length === 0 && !this.endDelivered && !this.cancelled) {
-      this.endDelivered = true;
-      this.endHandler?.();
-      this.checkBothEnded();
-    }
+    this.finishRemoteIfDrained();
   }
 
   private maybeSendCredit(desired: bigint): void {
@@ -536,34 +516,29 @@ class MuxStreamImpl implements MuxStream {
   }
 
   private markRemoteEnded(): void {
-    if (this.remoteEnded) return;
     this.remoteEnded = true;
-    if (this.recvQueue.length === 0 && !this.endDelivered && !this.cancelled) {
-      this.endDelivered = true;
-      this.endHandler?.();
-    }
+    this.finishRemoteIfDrained();
+  }
+
+  private finishRemoteIfDrained(): void {
+    if (!this.remoteEnded || this.recvQueue.length || this.endNotice.settled) return;
+    this.endNotice.emit();
     this.checkBothEnded();
   }
 
   private checkBothEnded(): void {
-    if (!this.cancelled && this.localEnded && this.remoteEnded && this.outbound.length === 0 && this.recvQueue.length === 0) {
-      this.mux._retireStream(this.id);
-    }
+    if (!this.cancelled && this.bothEnded) this.mux._retireStream(this.id);
   }
 
   /** Internal teardown on cancel or session close: frees all buffers immediately. */
   _terminate(code: CancelCodeValue, reason: string): void {
     if (this.cancelled) return;
-    this.cancelled = true;
-    this.pauseBypass = undefined;
-    this.cancelInfo = { code, reason };
-
-    if (this.reassemblyBytes > 0) {
-      this.mux._addReassemblyBytes(-this.reassemblyBytes);
-      this.reassemblyChunks.length = 0;
-      this.reassemblyBytes = 0;
-    }
-    if (this.recvBuffered > 0) {
+    this.endNotice.discard();
+    this.messageHandler = undefined;
+    this.paused = undefined;
+    this.partial?.release();
+    this.partial = undefined;
+    if (this.recvQueue.length) {
       this.mux._addRecvBytes(-this.recvBuffered);
       this.recvQueue.length = 0;
       this.recvBuffered = 0;
@@ -572,10 +547,7 @@ class MuxStreamImpl implements MuxStream {
     for (const item of this.outbound.splice(0)) {
       item.reject?.(err);
     }
-    if (this.cancelHandler && !this.cancelDelivered) {
-      this.cancelDelivered = true;
-      this.cancelHandler(code, reason);
-    }
+    this.cancellation.emit(code, reason);
   }
 }
 
@@ -606,11 +578,10 @@ export class Multiplexer {
   private lastAcceptedPeerStreamId = 0;
 
   private readonly streams = new Map<number, MuxStreamImpl>();
-  private readonly openingStreams = new Map<number, PendingOpen>();
+  private readonly openingStreams = new Map<number, Fragments>();
   private readonly preOpenCancels = new Set<number>();
 
-  private sessionMsgChunks: Uint8Array[] = [];
-  private sessionMsgBytes = 0;
+  private sessionMessage?: Fragments;
 
   private sessionReassemblyBytes = 0;
   private sessionRecvBytes = 0;
@@ -621,13 +592,13 @@ export class Multiplexer {
     events: [],
     bulk: [],
   };
-  private readonly lanePaused: Record<LaneClass, boolean> = {
-    control: false,
-    events: false,
-    bulk: false,
+  // Shared pipes use one writer for all lanes. Independent lanes can
+  // keep draining while another writer waits for transport credit.
+  private readonly writers: Record<LaneClass, 'ready' | 'sending' | 'blocked'> = {
+    control: 'ready',
+    events: 'ready',
+    bulk: 'ready',
   };
-  private pipePaused = false;
-  private flushing = false;
   private bulkYieldScheduled = false;
 
   private nextPingId = 1;
@@ -640,7 +611,6 @@ export class Multiplexer {
   private readonly framesRecv: Record<LaneClass, number> = { control: 0, events: 0, bulk: 0 };
 
   private _closed = false;
-  private closeReason = '';
 
   constructor(transport: Transport, opts: MuxOptions) {
     this.transport = transport;
@@ -767,20 +737,16 @@ export class Multiplexer {
   close(reason = 'closed'): void {
     if (this._closed) return;
     this._closed = true;
-    this.closeReason = reason;
 
     const active = [...this.streams.values()];
     this.streams.clear();
     for (const s of active) s._terminate(CancelCode.CANCELLED, reason);
 
-    for (const p of this.openingStreams.values()) this._addReassemblyBytes(-p.bytes);
+    for (const p of this.openingStreams.values()) p.release();
     this.openingStreams.clear();
     this.preOpenCancels.clear();
-    if (this.sessionMsgBytes > 0) {
-      this._addReassemblyBytes(-this.sessionMsgBytes);
-      this.sessionMsgChunks = [];
-      this.sessionMsgBytes = 0;
-    }
+    this.sessionMessage?.release();
+    this.sessionMessage = undefined;
 
     this.controlFrames.length = 0;
     for (const lane of LANE_CLASSES) this.readyStreams[lane].length = 0;
@@ -822,8 +788,8 @@ export class Multiplexer {
 
   _enqueueReadyStream(stream: MuxStreamImpl): void {
     if (this._closed) return;
-    if (!stream.isInReadyQueue && stream.hasSendableFrame()) {
-      stream.setInReadyQueue(true);
+    if (!stream.inReadyQueue && stream.hasSendableFrame()) {
+      stream.inReadyQueue = true;
       this.readyStreams[stream.sendLane].push(stream);
     }
     this.flush(stream.sendLane);
@@ -844,46 +810,26 @@ export class Multiplexer {
   // ---- Transport wiring
 
   private attachTransport(): void {
-    this.transport.onClose((reason) => {
-      if (!this._closed) this.close(reason || this.closeReason || 'transport closed');
-    });
-
-    if (isSinglePipe(this.transport)) {
-      this.transport.lanes.control.onMessage((msg) => this.handleIncomingFrame('control', msg, true));
-      this.transport.lanes.control.onDrain(() => {
-        this.pipePaused = false;
-        this.lanePaused.control = false;
-        this.lanePaused.events = false;
-        this.lanePaused.bulk = false;
-        this.flush('control');
-      });
-      return;
-    }
-
+    this.transport.onClose((reason) => this.close(reason || 'transport closed'));
+    const shared = isSinglePipe(this.transport);
     for (const lane of LANE_CLASSES) {
-      this.transport.lanes[lane].onMessage((msg) => this.handleIncomingFrame(lane, msg, false));
+      if (shared && lane !== 'control') continue;
+      this.transport.lanes[lane].onMessage((msg) => this.handleIncomingFrame(lane, msg, shared));
       this.transport.lanes[lane].onDrain(() => {
-        if (this.singlePipe) {
-          this.pipePaused = false;
-          this.flush('control');
-        } else {
-          this.lanePaused[lane] = false;
-          this.flush(lane);
-        }
+        if (shared && !this.singlePipe) {
+          for (const writer of LANE_CLASSES) this.resumeWriter(writer);
+        } else this.resumeWriter(this.singlePipe ? 'control' : lane);
       });
     }
+  }
+
+  private resumeWriter(lane: LaneClass) {
+    if (this.writers[lane] !== 'blocked') return;
+    this.writers[lane] = 'ready';
+    this.flush(lane);
   }
 
   // ---- Scheduling & flushing
-
-  private flush(hintLane: LaneClass): void {
-    if (this._closed) return;
-    if (this.singlePipe) {
-      this.flushSinglePipe();
-    } else {
-      this.flushMultiLane(hintLane);
-    }
-  }
 
   private popFromLaneQueue(lane: LaneClass): Uint8Array | null {
     const q = this.readyStreams[lane];
@@ -893,7 +839,7 @@ export class Multiplexer {
       const stream = q.shift()!;
       scanned++;
       if (stream.closed || !stream.hasSendableFrame()) {
-        stream.setInReadyQueue(false);
+        stream.inReadyQueue = false;
         continue;
       }
       const frame = stream.popNextFrame(this.maxPayload);
@@ -901,52 +847,46 @@ export class Multiplexer {
         // Round-robin: rotate stream to back of its priority queue.
         q.push(stream);
       } else {
-        stream.setInReadyQueue(false);
+        stream.inReadyQueue = false;
       }
       if (frame) return frame;
     }
     return null;
   }
 
-  private flushSinglePipe(): void {
-    if (this.flushing || this._closed || this.pipePaused) return;
-    this.flushing = true;
+  private flush(hint: LaneClass): void {
+    const writer = this.singlePipe ? 'control' : hint;
+    if (this._closed || this.writers[writer] !== 'ready') return;
+    this.writers[writer] = 'sending';
     let bulkSent = 0;
     try {
-      while (!this._closed && !this.pipePaused) {
-        // Strict priority: control frames > control streams > events streams > bulk streams.
-        let sendLane: LaneClass;
-        let frame: Uint8Array | null = null;
-
-        if (this.controlFrames.length > 0) {
-          sendLane = 'control';
-          frame = this.controlFrames.shift()!;
-        } else if ((frame = this.popFromLaneQueue('control')) !== null) {
-          sendLane = 'control';
-        } else if ((frame = this.popFromLaneQueue('events')) !== null) {
-          sendLane = 'events';
-        } else if (this.readyStreams.bulk.length > 0) {
-          if (bulkSent >= this.singlePipeBulkBurst) {
-            this.scheduleBulkContinuation();
-            break;
+      while (!this._closed) {
+        // Control frames precede streams. A shared pipe additionally
+        // prioritizes control streams and events over bulk traffic.
+        let lane = writer;
+        let frame = (lane === 'control' ? this.controlFrames.shift() : undefined) ?? this.popFromLaneQueue(lane);
+        if (!frame && this.singlePipe) {
+          lane = 'events';
+          frame = this.popFromLaneQueue(lane);
+          if (!frame && this.readyStreams.bulk.length) {
+            if (bulkSent >= this.singlePipeBulkBurst) {
+              this.scheduleBulkContinuation();
+              break;
+            }
+            lane = 'bulk';
+            frame = this.popFromLaneQueue(lane);
+            bulkSent++;
           }
-          frame = this.popFromLaneQueue('bulk');
-          if (frame === null) break;
-          sendLane = 'bulk';
-          bulkSent++;
-        } else {
-          break;
         }
-
-        this.framesSent[sendLane]++;
-        const ok = this.transport.lanes[sendLane].send(frame);
-        if (!ok) {
-          this.pipePaused = true;
+        if (!frame) break;
+        this.framesSent[lane]++;
+        if (!this.transport.lanes[lane].send(frame)) {
+          this.writers[writer] = 'blocked';
           break;
         }
       }
     } finally {
-      this.flushing = false;
+      if (this.writers[writer] === 'sending') this.writers[writer] = 'ready';
     }
   }
 
@@ -955,7 +895,7 @@ export class Multiplexer {
     this.bulkYieldScheduled = true;
     const run = () => {
       this.bulkYieldScheduled = false;
-      if (!this._closed && !this.pipePaused) this.flushSinglePipe();
+      this.flush('bulk');
     };
     // setImmediate where the runtime has it (Node, Bun); the browser (the
     // mobile PWA) has none and continues in a microtask.
@@ -965,25 +905,6 @@ export class Multiplexer {
       (h as { unref?: () => void }).unref?.();
     } else {
       queueMicrotask(run);
-    }
-  }
-
-  private flushMultiLane(lane: LaneClass): void {
-    if (this._closed || this.lanePaused[lane]) return;
-    while (!this._closed && !this.lanePaused[lane]) {
-      let frame: Uint8Array | null = null;
-      if (lane === 'control' && this.controlFrames.length > 0) {
-        frame = this.controlFrames.shift()!;
-      } else {
-        frame = this.popFromLaneQueue(lane);
-      }
-      if (!frame) break;
-      this.framesSent[lane]++;
-      const ok = this.transport.lanes[lane].send(frame);
-      if (!ok) {
-        this.lanePaused[lane] = true;
-        break;
-      }
     }
   }
 
@@ -1094,80 +1015,36 @@ export class Multiplexer {
       return;
     }
 
-    // Continuation of a fragmented OPEN?
     const pending = this.openingStreams.get(id);
-    if (pending) {
-      const addLen = frame.payload.byteLength;
-      if (pending.bytes + addLen > this.maxMessageBytes) {
-        this.openingStreams.delete(id);
-        this._addReassemblyBytes(-pending.bytes);
-        this.markPeerIdSeen(id);
-        this._sendControlFrame(
-          encodeFrame(FrameType.CANCEL, 0, id, CancelCode.MESSAGE_TOO_LARGE, encodeCancelReason('open payload too large')),
-        );
-        return;
-      }
-      if (
-        this._wouldOverflowReassembly(addLen) ||
-        pending.bytes + addLen > this.maxStreamRecvBytes ||
-        this._wouldOverflowSessionRecv(addLen)
-      ) {
-        this.openingStreams.delete(id);
-        this._addReassemblyBytes(-pending.bytes);
-        this.markPeerIdSeen(id);
-        this._sendControlFrame(encodeFrame(FrameType.CANCEL, 0, id, CancelCode.OVERFLOW, encodeCancelReason('open reassembly overflow')));
-        return;
-      }
-      if (addLen > 0) {
-        pending.chunks.push(frame.payload.slice());
-        pending.bytes += addLen;
-        this._addReassemblyBytes(addLen);
-      }
-      if (more) return;
-      this.openingStreams.delete(id);
-      const openPayload = concatChunks(pending.chunks, pending.bytes);
-      this._addReassemblyBytes(-pending.bytes);
-      this.finishAcceptStream(id, pending.kind, pending.lanes, openPayload, fin);
-      return;
-    }
-
-    // Never allow stream ID reuse within a session.
-    if (this.streams.has(id) || this.hasSeenPeerId(id)) {
-      return;
-    }
-
-    if (this.streams.size + this.openingStreams.size >= this.maxConcurrentStreams) {
+    const reject = (code: CancelCodeValue, reason: string) => {
+      this.discardOpen(id);
       this.markPeerIdSeen(id);
-      this._sendControlFrame(encodeFrame(FrameType.CANCEL, 0, id, CancelCode.REFUSED, encodeCancelReason('max streams reached')));
-      return;
+      this._sendControlFrame(encodeFrame(FrameType.CANCEL, 0, id, code, encodeCancelReason(reason)));
+    };
+    if (!pending) {
+      if (this.streams.has(id) || this.hasSeenPeerId(id)) return;
+      if (this.streams.size + this.openingStreams.size >= this.maxConcurrentStreams)
+        return reject(CancelCode.REFUSED, 'max streams reached');
     }
-
+    const len = frame.payload.byteLength;
+    const total = (pending?.bytes ?? 0) + len;
+    if (total > this.maxMessageBytes) return reject(CancelCode.MESSAGE_TOO_LARGE, 'open payload too large');
+    if ((more || pending) && (this._wouldOverflowReassembly(len) || total > this.maxStreamRecvBytes || this._wouldOverflowSessionRecv(len)))
+      return reject(CancelCode.OVERFLOW, 'open reassembly overflow');
     if (more) {
-      const addLen = frame.payload.byteLength;
-      if (addLen > this.maxMessageBytes) {
-        this.markPeerIdSeen(id);
-        this._sendControlFrame(
-          encodeFrame(FrameType.CANCEL, 0, id, CancelCode.MESSAGE_TOO_LARGE, encodeCancelReason('open payload too large')),
-        );
-        return;
-      }
-      if (this._wouldOverflowReassembly(addLen) || addLen > this.maxStreamRecvBytes || this._wouldOverflowSessionRecv(addLen)) {
-        this.markPeerIdSeen(id);
-        this._sendControlFrame(encodeFrame(FrameType.CANCEL, 0, id, CancelCode.OVERFLOW, encodeCancelReason('open reassembly overflow')));
-        return;
-      }
-      this._addReassemblyBytes(addLen);
-      this.openingStreams.set(id, {
-        streamId: id,
-        kind: openMeta.kind,
-        lanes: openMeta.lanes,
-        chunks: addLen > 0 ? [frame.payload.slice()] : [],
-        bytes: addLen,
-      });
+      const parts = pending ?? new Fragments(this, frame.aux);
+      parts.append(frame.payload);
+      this.openingStreams.set(id, parts);
       return;
     }
+    this.openingStreams.delete(id);
+    const meta = pending ? decodeOpenAux(pending.aux)! : openMeta;
+    this.finishAcceptStream(id, meta.kind, meta.lanes, pending?.finish(frame.payload) ?? frame.payload.slice(), fin);
+  }
 
-    this.finishAcceptStream(id, openMeta.kind, openMeta.lanes, frame.payload.slice(), fin);
+  private discardOpen(id: number) {
+    this.openingStreams.get(id)?.release();
+    this.openingStreams.delete(id);
   }
 
   private finishAcceptStream(id: number, kind: StreamKind, lanes: StreamLanes, openPayload: Uint8Array, fin: boolean): void {
@@ -1210,10 +1087,8 @@ export class Multiplexer {
       return;
     }
 
-    const opening = this.openingStreams.get(id);
-    if (opening) {
-      this.openingStreams.delete(id);
-      this._addReassemblyBytes(-opening.bytes);
+    if (this.openingStreams.has(id)) {
+      this.discardOpen(id);
       this.markPeerIdSeen(id);
       return;
     }
@@ -1257,7 +1132,7 @@ export class Multiplexer {
   private handleSessionMsg(frame: DecodedFrame): void {
     const more = (frame.flags & FrameFlag.MORE) !== 0;
     const len = frame.payload.byteLength;
-    const nextTotal = this.sessionMsgBytes + len;
+    const nextTotal = (this.sessionMessage?.bytes ?? 0) + len;
     if (nextTotal > this.maxMessageBytes) {
       this.close('session message exceeds maxMessageBytes');
       return;
@@ -1267,23 +1142,11 @@ export class Multiplexer {
         this.close('session message reassembly overflow');
         return;
       }
-      if (len > 0) {
-        this.sessionMsgChunks.push(frame.payload.slice());
-        this.sessionMsgBytes += len;
-        this._addReassemblyBytes(len);
-      }
+      (this.sessionMessage ??= new Fragments(this, frame.aux)).append(frame.payload);
       return;
     }
-    let msg: Uint8Array;
-    if (this.sessionMsgChunks.length > 0) {
-      if (len > 0) this.sessionMsgChunks.push(frame.payload);
-      msg = concatChunks(this.sessionMsgChunks, nextTotal);
-      this._addReassemblyBytes(-this.sessionMsgBytes);
-      this.sessionMsgChunks = [];
-      this.sessionMsgBytes = 0;
-    } else {
-      msg = frame.payload.slice();
-    }
+    const msg = this.sessionMessage?.finish(frame.payload) ?? frame.payload.slice();
+    this.sessionMessage = undefined;
     this.onSessionMessageCb?.(msg);
   }
 }

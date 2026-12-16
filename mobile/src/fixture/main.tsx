@@ -22,9 +22,8 @@ import { parseHubLayout, type HubTerminalRecord } from '../model/workspaces.ts';
 import type { MobileOpEvent, MobileOpLink } from '../ops/hubTypes.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
-import { sessionKey } from '../state/mobileStore.ts';
-import { setFitted } from '../terminal/view.ts';
-import { CurtainMode, useTerminalPreviewState } from '../../../web/src/terminalPreview/state.ts';
+import { setFitted, terminalViewKey } from '../terminal/view.ts';
+import { CurtainMode, useTerminalPreviewState } from '@workspace/session-views/terminalPreview/state';
 import { agentPromptBytes, shellBytes, tuiBytes } from './terminalBytes.ts';
 
 const params = new URLSearchParams(location.search);
@@ -460,7 +459,7 @@ async function main(): Promise<void> {
   if (scene === 'previewSplit') preview.setMode('local', 't1', CurtainMode.Split);
   setTimeout(() => {
     for (const e of places[scene] ?? []) navigate(e);
-    if (scene === 'terminalFit') setTimeout(() => setFitted(sessionKey('local', 't1'), true), 1200);
+    if (scene === 'terminalFit') setTimeout(() => setFitted(terminalViewKey('local', 't1'), true), 1200);
     // The key bar as asked: a page swiped to, modifiers held.
     setTimeout(() => {
       const page = Number(params.get('page') ?? 0);

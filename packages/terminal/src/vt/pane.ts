@@ -1,0 +1,620 @@
+// One terminal of a machine's terminal core in the page: the hub's stream
+// feeds libghostty-vt (terminal.ts), whose screen a renderer draws
+// (renderer.ts), and the browser's keys, text, pastes, mouse and focus go
+// back as the bytes the program asked for (input.ts). Output is
+// acknowledged to the hub once it was drawn, so a busy program runs at the
+// speed the page draws; the terminal's own answers (device attributes,
+// colors, cursor position) go back as automatic input.
+//
+// Selections, find, links (OSC 8 and URLs or paths in the text), formulas
+// under the pointer and programs' clipboard writes (clipboard.ts) are
+// coordinated through controllers under vt/pane/; plugins/terminals/ui/TerminalView.tsx
+// shows what goes over the canvas.
+
+import type { Appearance } from './appearance';
+import { forgetProgramClipboard } from './clipboard';
+import { textInput } from './input';
+import { loadVt, type Vt } from './module';
+import { PaneFindController } from './pane/findController';
+import { PaneHoverMathController } from './pane/hoverMath';
+import { PaneInputController } from './pane/inputController';
+import { PanePointerController } from './pane/pointerController';
+import { PaneStreamController } from './pane/streamController';
+import {
+  HOLD_MS,
+  MATH_APPROACH_MS,
+  MATH_LEAVE_MS,
+  MATH_SHOW_MS,
+  cellAtClient,
+  rowCols,
+  type PaneLink,
+  type PaneOptions,
+  type PaneUsage,
+  type ShownMath,
+  type TermLink,
+} from './pane/types';
+import { PaneViewportController } from './pane/viewportController';
+import { cssColor, type Cells, type Overlay, type Renderer } from './renderer';
+import { newFrame, type Frame, type KeyInput, type Terminal } from './terminal';
+
+export { MATH_APPROACH_MS, MATH_LEAVE_MS, MATH_SHOW_MS, rowCols, type PaneOptions, type PaneUsage, type ShownMath, type TermLink };
+
+const panes = new Set<TermPane>();
+
+/** The page's terminal panes, shown and kept. */
+export function paneUsage(): PaneUsage[] {
+  return [...panes].map((p) => p.usage);
+}
+
+export class TermPane {
+  private vt?: Vt;
+  term?: Terminal;
+  private frame: Frame = newFrame(1, 1);
+  private raf?: number;
+  private cancelDraw?: () => void;
+  private disposed = false;
+  private blinkOn = true;
+  /** Where the cursor was last drawn (cursorMoved). */
+  private cursorX = -1;
+  private cursorY = -1;
+  private cursorVis = false;
+  private cursorBlink = false;
+  private blinkTimer?: number;
+  private held = false;
+  private heldSince = 0;
+  private holdTimer?: number;
+  /** Kept while its tab is not shown: output is taken, nothing is drawn or measured. */
+  private hidden = false;
+  private overlay: Overlay = { focused: false, blinkOn: true, matches: [] };
+  private lastBarTotal = -1;
+  private lastBarOffset = -1;
+  private lastBarLen = -1;
+  /** The terminal's background the host was given last (paintHostBackground). */
+  private hostBg = -1;
+  /** Ends the pane's event listeners. */
+  private readonly listeners = new AbortController();
+
+  private readonly input: PaneInputController;
+  private readonly hoverMath: PaneHoverMathController;
+  private readonly pointer: PanePointerController;
+  private readonly find: PaneFindController;
+  private readonly viewport: PaneViewportController;
+  private readonly streamCtrl: PaneStreamController;
+
+  constructor(
+    private readonly host: HTMLElement,
+    canvas: HTMLCanvasElement | null,
+    textarea: HTMLTextAreaElement,
+    private readonly o: PaneOptions,
+    appearance: Appearance,
+  ) {
+    this.input = new PaneInputController({
+      host,
+      textarea,
+      o,
+      getTerm: () => this.term,
+      getFrame: () => this.frame,
+      getMetrics: () => this.viewport.metrics,
+      getAppearance: () => this.viewport.appearance,
+      getDpr: () => this.viewport.dpr,
+      getStream: () => this.streamCtrl.stream,
+      send: (bytes, user) => this.send(bytes, user),
+      paste: (text, opts) => this.paste(text, opts),
+      type: (text) => this.type(text),
+      selectAll: () => this.selectAll(),
+      hideMath: () => this.hideMath(),
+      onFocusTransition: (f) => this.onFocusTransition(f),
+      schedule: () => this.schedule(),
+    });
+    this.hoverMath = new PaneHoverMathController({
+      host,
+      o,
+      getFrame: () => this.frame,
+      getTerm: () => this.term,
+      isDisposed: () => this.disposed,
+      cellAt: (x, y) => cellAtClient(this.host, this.viewport.metrics, this.viewport.dpr, x, y),
+      setHoverOverlay: (cells) => {
+        const prev = this.overlay.hover;
+        this.overlay = { ...this.overlay, hover: cells };
+        this.markCellsDirty(prev, cells);
+      },
+      setMathOverlay: (cells) => {
+        const prev = this.overlay.math;
+        this.overlay = { ...this.overlay, math: cells };
+        this.markCellsDirty(prev, cells);
+      },
+    });
+    this.pointer = new PanePointerController({
+      host,
+      o,
+      hoverMath: this.hoverMath,
+      getTerm: () => this.term,
+      getFrame: () => this.frame,
+      getMetrics: () => this.viewport.metrics,
+      getDpr: () => this.viewport.dpr,
+      focus: () => this.focus(),
+      send: (bytes, user) => this.send(bytes, user),
+      paste: (text, opts) => this.paste(text, opts),
+      copySelection: () => this.copySelection(),
+      pasteClipboard: () => this.input.pasteClipboard(),
+      openFind: () => this.openFind(),
+      selectAll: () => this.selectAll(),
+      clearHistory: () => this.clearHistory(),
+      linkAt: (col, row) => this.linkAt(col, row),
+      schedule: () => this.schedule(),
+    });
+    this.find = new PaneFindController({
+      m: o.m,
+      address: o.address,
+      getTerm: () => this.term,
+      isDisposed: () => this.disposed,
+      isHidden: () => this.hidden,
+      onFind: (text) => this.o.onFind(text),
+      setOverlayMatches: (matches, schedule) => {
+        const prev = this.overlay.matches;
+        this.overlay = { ...this.overlay, matches };
+        this.markCellsDirty(prev, matches, schedule);
+      },
+      schedule: () => this.schedule(),
+    });
+    this.viewport = new PaneViewportController(
+      {
+        host,
+        o,
+        getVt: () => this.vt,
+        getTerm: () => this.term,
+        isDisposed: () => this.disposed,
+        isHidden: () => this.hidden,
+        getStream: () => this.streamCtrl.stream,
+        onAttachNeeded: () => this.streamCtrl.retryAttach(),
+        configureTerm: (term) => this.streamCtrl.configure(term),
+        redrawNow: () => this.redrawNow(),
+        cancelScheduledDraw: () => this.cancelScheduledDraw(),
+        schedule: () => this.schedule(),
+      },
+      canvas,
+      appearance,
+    );
+    this.streamCtrl = new PaneStreamController({
+      o,
+      getVt: () => this.vt,
+      getTerm: () => this.term,
+      setTerm: (term) => {
+        this.term = term;
+      },
+      getFrame: () => this.frame,
+      setFrame: (frame) => {
+        this.frame = frame;
+      },
+      getRenderer: () => this.viewport.renderer,
+      getMetrics: () => this.viewport.metrics,
+      getAppearance: () => this.viewport.appearance,
+      getGrid: () => this.viewport.grid,
+      getSentGrid: () => this.viewport.sentGrid,
+      setSentGrid: (grid) => {
+        this.viewport.sentGrid = grid;
+      },
+      sendResize: (s, cols, rows) => this.viewport.sendResize(s, cols, rows),
+      scheduleResizeVerify: () => this.viewport.scheduleResizeVerify(),
+      clearResizeVerify: () => this.viewport.clearResizeVerify(),
+      isDisposed: () => this.disposed,
+      isHidden: () => this.hidden,
+      isFocused: () => this.input.isFocused(),
+      getFocused: () => this.input.focused,
+      onFocusChange: () => this.input.onFocusChange(),
+      resetCursorAndBlink: () => {
+        this.cursorX = -1;
+        this.cursorY = -1;
+        this.cursorVis = false;
+        this.cursorBlink = false;
+        this.startBlink();
+      },
+      resetHold: () => {
+        this.held = false;
+        this.cancelHoldTimer();
+      },
+      onHold: (held) => this.onHold(held),
+      schedule: () => this.schedule(),
+    });
+
+    this.viewport.start();
+    this.streamCtrl.start();
+    this.find.start();
+    panes.add(this);
+    this.input.install(this.listeners.signal);
+    this.pointer.install(this.listeners.signal);
+    void loadVt().then((vt) => {
+      if (this.disposed) return;
+      this.vt = vt;
+      this.setAppearance(this.viewport.appearance);
+    });
+  }
+
+  private get renderer(): Renderer | undefined {
+    return this.viewport.renderer;
+  }
+
+  // ---- appearance, size, and stream ----
+
+  /** Updates scrollback limit without flushing the glyph atlas or redrawing. */
+  setScrollback(lines: number) {
+    this.term?.setScrollback(lines);
+  }
+
+  /** Updates macOS Option-as-Meta key handling without redrawing. */
+  setOptionIsMeta(on: boolean) {
+    this.viewport.setOptionIsMeta(on);
+  }
+
+  setAppearance(a: Appearance, opts?: { forceMetrics?: boolean }) {
+    this.viewport.setAppearance(a, opts);
+  }
+
+  /** Attaches to the terminal once its grid is known and the connection is up. */
+  attach() {
+    this.streamCtrl.attach();
+  }
+
+  /** Measures the grid again: the terminal's own size changed, or whether
+   * the pane sizes it (PaneOptions.sizing). */
+  remeasure() {
+    this.viewport.measureSize(true);
+  }
+
+  /** Attaches again with a new emulator, for a first paint that asks for
+   * PaneOptions.history() lines now; the view stays on the rows it showed
+   * (scrollMemory.ts). Returns whether it attaches again. */
+  reattach(): boolean {
+    return this.streamCtrl.reattach();
+  }
+
+  /** The pid of the terminal's program, as its record says (onProgram). */
+  setProgram(pid: number | undefined, started?: number) {
+    this.streamCtrl.setProgram(pid, started);
+  }
+
+  /** Whether input reaches the terminal's program now. */
+  get attached(): boolean {
+    return this.streamCtrl.stream !== undefined;
+  }
+
+  /** Shows the pane again, or keeps it while its tab is not shown. */
+  setShown(shown: boolean) {
+    if (this.hidden === !shown || this.disposed) return;
+    this.hidden = !shown;
+    this.startBlink();
+    if (shown) {
+      this.viewport.resetForShow();
+      this.setAppearance(this.viewport.appearance);
+      this.find.onShown();
+      return;
+    }
+    this.cancelScheduledDraw();
+    this.find.cancelRaf();
+    this.cancelHoldTimer();
+    this.hideMath();
+    this.streamCtrl.ack();
+    this.viewport.releaseOnHide();
+  }
+
+  /** What the pane holds, for the settings' Performance page. */
+  get usage(): PaneUsage {
+    return { hidden: this.hidden, attached: this.streamCtrl.stream !== undefined, renderer: this.renderer?.kind };
+  }
+
+  // ---- drawing ----
+
+  private onHold(held: boolean) {
+    if (this.held === held) return;
+    this.held = held;
+    this.heldSince = performance.now();
+    if (!held) {
+      this.cancelHoldTimer();
+      this.schedule();
+    }
+  }
+
+  private cancelScheduledDraw() {
+    if (this.raf !== undefined) {
+      cancelAnimationFrame(this.raf);
+      this.raf = undefined;
+    }
+    if (this.cancelDraw) {
+      this.cancelDraw();
+      this.cancelDraw = undefined;
+    }
+  }
+
+  private schedule() {
+    if (this.raf !== undefined || this.cancelDraw || this.disposed) return;
+    if (this.hidden) {
+      this.streamCtrl.ack();
+      return;
+    }
+    if (!this.streamCtrl.painting && this.renderer && this.waitForHold()) return;
+    if (this.renderer?.scheduleFrame) {
+      this.cancelDraw = this.renderer.scheduleFrame(() => {
+        this.cancelDraw = undefined;
+        this.draw();
+      });
+      return;
+    }
+    this.raf = requestAnimationFrame(() => {
+      this.raf = undefined;
+      this.draw();
+    });
+  }
+
+  private cancelHoldTimer() {
+    window.clearTimeout(this.holdTimer);
+    this.holdTimer = undefined;
+  }
+
+  /** A held screen needs one deadline. Output still returns credit. */
+  private waitForHold(): boolean {
+    if (!this.held) return false;
+    const left = HOLD_MS - (performance.now() - this.heldSince);
+    if (left <= 0) return false;
+    this.streamCtrl.ack();
+    this.holdTimer ??= window.setTimeout(() => {
+      this.holdTimer = undefined;
+      this.schedule();
+    }, Math.ceil(left));
+    return true;
+  }
+
+  /** Synchronously redraws the full screen into the current renderer (used on WebGL context restore). */
+  private redrawNow() {
+    if (this.disposed || this.hidden || this.streamCtrl.painting || !this.term || !this.renderer) return;
+    this.renderer.invalidate();
+    this.draw();
+  }
+
+  private draw() {
+    const term = this.term;
+    if (!term) return;
+    // Nothing is drawn, the output is taken: its credit goes back, so a
+    // hidden terminal (which has no renderer) keeps up with its program.
+    if (this.streamCtrl.painting || this.hidden) return this.streamCtrl.ack();
+    const r = this.renderer;
+    if (!r) return;
+    if (this.waitForHold()) return;
+    const changed = term.update(this.frame);
+    this.cursorMoved();
+    if (changed) this.find.onTerminalChanged();
+    this.overlay.focused = this.input.focused;
+    this.overlay.blinkOn = this.blinkOn;
+    r.render(this.frame, this.viewport.look, this.overlay);
+    this.paintHostBackground(this.frame.colors.bg);
+    if ('contextLost' in r && (r as { contextLost: boolean }).contextLost) {
+      this.viewport.fallbackToCanvas();
+    }
+    this.streamCtrl.ack();
+    this.input.placeTextarea();
+    this.reportScroll();
+  }
+
+  /** Gives the host the terminal's own background (--term-bg), which a
+   * program may change: avoids fractional-pixel hairlines around the canvas. */
+  private paintHostBackground(bg: number) {
+    if (bg === this.hostBg) return;
+    this.hostBg = bg;
+    this.host.style.setProperty('--term-bg', cssColor(bg));
+  }
+
+  private reportScroll() {
+    const bar = this.term?.scrollbar();
+    if (!bar) return;
+    if (bar.total === this.lastBarTotal && bar.offset === this.lastBarOffset && bar.len === this.lastBarLen) return;
+    this.lastBarTotal = bar.total;
+    this.lastBarOffset = bar.offset;
+    this.lastBarLen = bar.len;
+    this.o.onScroll?.(bar);
+  }
+
+  /** Marks only rows touched by previous or next overlay cell spans dirty. */
+  private markCellsDirty(prev: Cells[] | undefined, next: Cells[] | undefined, schedule = true) {
+    const rows = this.frame.rows;
+    let marked = false;
+    if (prev) {
+      for (let i = 0; i < prev.length; i++) {
+        const y = prev[i].y;
+        if (y >= 0 && y < rows) {
+          this.frame.dirty.add(y);
+          marked = true;
+        }
+      }
+    }
+    if (next) {
+      for (let i = 0; i < next.length; i++) {
+        const y = next[i].y;
+        if (y >= 0 && y < rows) {
+          this.frame.dirty.add(y);
+          marked = true;
+        }
+      }
+    }
+    if (schedule && marked) this.schedule();
+  }
+
+  /** A blinking cursor stays lit while it moves, as in other terminals. */
+  private cursorMoved() {
+    const c = this.frame.cursor;
+    if (c.x === this.cursorX && c.y === this.cursorY && c.visible === this.cursorVis && c.blinking === this.cursorBlink) return;
+    this.cursorX = c.x;
+    this.cursorY = c.y;
+    this.cursorVis = c.visible;
+    this.cursorBlink = c.blinking;
+    this.startBlink();
+    this.frame.dirty.add(c.y);
+  }
+
+  private startBlink() {
+    window.clearInterval(this.blinkTimer);
+    this.blinkTimer = undefined;
+    this.blinkOn = true;
+    const c = this.frame.cursor;
+    if (!this.input.focused || this.hidden || !c.visible || !c.blinking) return;
+    this.blinkTimer = window.setInterval(() => {
+      this.blinkOn = !this.blinkOn;
+      this.frame.dirty.add(this.frame.cursor.y);
+      this.schedule();
+    }, 600);
+  }
+
+  private onFocusTransition(focused: boolean) {
+    if (this.streamCtrl.stream !== undefined) this.o.connection.focus(this.streamCtrl.stream, focused);
+    if (this.term) this.send(this.term.encodeFocus(focused), false);
+    this.startBlink();
+    this.frame.dirty.add(this.frame.cursor.y);
+    this.schedule();
+  }
+
+  // ---- input, selection, links, and find ----
+
+  focus() {
+    this.input.focus();
+  }
+
+  canSend(): boolean {
+    return this.streamCtrl.canSend();
+  }
+
+  send(bytes: Uint8Array, user = true) {
+    this.streamCtrl.send(bytes, user);
+  }
+
+  /** Whether the program currently has bracketed paste mode (2004) enabled. */
+  get bracketedPaste(): boolean {
+    return this.term?.bracketedPaste ?? false;
+  }
+
+  /** Pastes text as the program asked for pastes (bracketed or not). */
+  paste(text: string, o?: { safeNewlines?: boolean }) {
+    if (this.term && text) this.send(this.term.encodePaste(text, o));
+  }
+
+  /** Types text as an input method commits it. */
+  type(text: string) {
+    if (text) this.send(textInput(text));
+  }
+
+  /** Sends a key as the program's modes ask for it, as a key pressed in the
+   * terminal does (a key of a page's own, a modifier held on screen).
+   * Returns whether it sent anything. */
+  key(k: KeyInput): boolean {
+    const term = this.term;
+    if (!term) return false;
+    const bytes = term.encodeKey(k);
+    if (!bytes.length) return false;
+    this.hideMath();
+    forgetProgramClipboard();
+    if (term.hasSelection) {
+      term.clearSelection();
+      this.schedule();
+    }
+    this.send(bytes);
+    return true;
+  }
+
+  /** Turns the wheel by whole lines (negative: up) at a client position, as
+   * the mouse's wheel does there (a finger dragged on a touch screen). */
+  wheel(lines: number, clientX: number, clientY: number) {
+    this.pointer.wheel(lines, clientX, clientY);
+  }
+
+  /** Selects text from a client position (a touch held, moved, lifted). */
+  select(phase: 'press' | 'drag' | 'release', clientX: number, clientY: number) {
+    this.pointer.select(phase, clientX, clientY);
+  }
+
+  /** Ends the selection. */
+  clearSelection() {
+    this.pointer.clearSelection();
+  }
+
+  /** Selects the screen and the scrollback (the menu's Select All). */
+  selectAll() {
+    const term = this.term;
+    if (!term) return;
+    forgetProgramClipboard();
+    term.selectAll();
+    this.schedule();
+  }
+
+  /** Clears the screen above the cursor and the scrollback of this view
+   * (the menu's Clear, Terminal.clearHistory): nothing is sent to the
+   * program, and the terminal core keeps its history, which comes back
+   * when the pane attaches again. Returns whether it cleared. */
+  clearHistory(): boolean {
+    const term = this.term;
+    if (!term?.clearHistory()) return false;
+    this.hideMath();
+    this.renderer?.invalidate();
+    this.schedule();
+    return true;
+  }
+
+  /** Where the view is in the scrollback: rows above and below, rows shown. */
+  scrollbar(): { total: number; offset: number; len: number } | undefined {
+    return this.term?.scrollbar();
+  }
+
+  /** Copies the selection (the menu's Copy). */
+  copySelection() {
+    this.input.copySelection();
+  }
+
+  selectionText(): string | undefined {
+    return this.term?.selectionText();
+  }
+
+  /** The rows on screen as text, trailing blanks trimmed. */
+  screenText(): string {
+    return this.frame.lines.map((r) => rowCols(r).text.trimEnd()).join('\n');
+  }
+
+  /** Scrolls the view to a row of the scrollback (the scrollbar). */
+  scrollTo(offset: number) {
+    this.pointer.scrollTo(offset);
+  }
+
+  /** Opens find with the selection as the query when it is one short line. */
+  openFind() {
+    this.find.openFind();
+  }
+
+  /** Retries stream attachment after a permanent attach failure. */
+  retryAttach() {
+    this.streamCtrl.retryAttach();
+  }
+
+  /** Typing, clicking and scrolling move on from a formula. */
+  hideMath() {
+    this.hoverMath.hideMath();
+  }
+
+  private linkAt(col: number, row: number): PaneLink | undefined {
+    return this.hoverMath.linkAt(col, row);
+  }
+
+  // ---- teardown ----
+
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    panes.delete(this);
+    this.streamCtrl.dispose();
+    this.find.dispose();
+    this.hoverMath.dispose();
+    this.pointer.dispose();
+    this.cancelScheduledDraw();
+    this.cancelHoldTimer();
+    window.clearInterval(this.blinkTimer);
+    this.input.dispose();
+    this.listeners.abort();
+    this.viewport.dispose();
+    this.term?.dispose();
+    this.term = undefined;
+  }
+}

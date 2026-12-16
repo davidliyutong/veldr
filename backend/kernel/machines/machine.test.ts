@@ -1,8 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
 import { duplexPair, PassThrough } from 'node:stream';
-import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
-import { Reader } from '#shared/lib/streamio.ts';
+import { Op, readLine, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import {
   QuicFrameDecoder,
   QuicFrameType,
@@ -13,8 +12,7 @@ import {
   type QuicHelperProcess,
   type QuicStdioFrame,
 } from '#shared/proto/quicmux.ts';
-import { Session as Yamux } from '#shared/proto/yamux.ts';
-import { localSpec, sshSpec, TEST_INFO, waitFor, type FakeAgent, type FakeAgentOptions } from '../testing.ts';
+import { fakeAgent, localSpec, sshSpec, waitFor, type FakeAgent, type FakeAgentOptions } from '../testing.ts';
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
 import { Machine, type Dialer, type StreamHandler } from './machine.ts';
@@ -114,69 +112,8 @@ async function quicMuxPair(datagrams = true): Promise<{ client: QuicMux; server:
   };
 }
 
-/** A fake agent running over either Yamux or QuicMux, with optional lost hook. */
-function makeAgent(kind: 'yamux' | 'quic', o: FakeAgentOptions & { lost?: () => void; closer?: () => void } = {}): Promise<FakeAgent> {
-  if (kind === 'yamux') {
-    const [a, b] = duplexPair();
-    const session = new Session(a, o.closer, o.lost);
-    const srv = new Yamux(b, false);
-    return Promise.resolve(wireFakeAgent(session, srv, () => b.destroy(), o));
-  }
-  return quicMuxPair(true).then(({ client, server, kill }) => {
-    const session = new Session(client, o.closer, o.lost);
-    return wireFakeAgent(session, server, kill, o);
-  });
-}
-
-function wireFakeAgent(
-  session: Session,
-  srv: { open: () => Promise<import('#shared/proto/mux.ts').MuxStream>; accept: () => Promise<import('#shared/proto/mux.ts').MuxStream> },
-  kill: () => void,
-  o: FakeAgentOptions,
-): FakeAgent {
-  const headers: Header[] = [];
-  const serve = async (st: import('#shared/proto/mux.ts').MuxStream) => {
-    const reader = new Reader(st);
-    let h: Header;
-    try {
-      h = await readLine<Header>(reader);
-    } catch {
-      closeStream(st);
-      return;
-    }
-    headers.push(h);
-    if (h.op === Op.Hello) {
-      await writeLine(st, { ok: true, info: o.info ?? TEST_INFO, ...(o.ssh ? { ssh: o.ssh } : {}) } satisfies Reply).catch(() => {});
-    } else if (o.serve) {
-      try {
-        await o.serve(h, { stream: st, reader });
-      } catch {
-        closeStream(st);
-      }
-      return;
-    } else {
-      await writeLine(st, { ok: false, error: 'unsupported' } satisfies Reply).catch(() => {});
-    }
-    reader.release();
-    closeStream(st);
-  };
-  void (async () => {
-    for (;;) {
-      const st = await srv.accept().catch(() => null);
-      if (!st) return;
-      void serve(st);
-    }
-  })();
-  return {
-    session,
-    headers,
-    async open(h) {
-      const stream = await srv.open();
-      if (h) await writeLine(stream, h);
-      return { stream, reader: new Reader(stream) };
-    },
-    kill,
-  };
+async function makeAgent(kind: 'yamux' | 'quic', o: FakeAgentOptions = {}): Promise<FakeAgent> {
+  return fakeAgent(o, kind === 'quic' ? await quicMuxPair() : undefined);
 }
 
 describe('Session with StreamMux', () => {
@@ -193,7 +130,9 @@ describe('Session with StreamMux', () => {
     expect(ys.transport).toBe('yamux');
     expect(ys.sendDatagram).toBeUndefined();
     expect(ys.onDatagram).toBeUndefined();
+    expect(ys.retired.aborted).toBe(false);
     ys.suppressLost();
+    expect(ys.retired.aborted).toBe(true);
     b.destroy();
     await ys.done();
     expect(yamuxLost).toBe(0);
@@ -351,6 +290,8 @@ describe('Machine transport state & hitless upgradeSession', () => {
 
     // In-flight stream on the superseded Yamux session still finishes cleanly during drainGraceMs!
     expect(yamuxAgents[0]!.session.closed).toBe(false);
+    expect(yamuxAgents[0]!.session.retired.aborted).toBe(true);
+    expect(m.live().retired.aborted).toBe(false);
     releaseInflight();
     expect((await inflight.conn.reader.exactly(13)).toString()).toBe('INFLIGHT-DONE');
     inflight.conn.reader.release();

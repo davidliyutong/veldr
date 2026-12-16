@@ -22,27 +22,19 @@ import {
   uniq,
   type Candidate,
   type Found,
+  type FileSession,
   type Info,
   type Proc,
   type ResolutionResult,
 } from './common.ts';
+import { heldSession, newestHeld, sessionDirs, sessionLock } from './evidence.ts';
 import type { Resolver } from './sessions.ts';
 import type { SQLRow } from './sqlworker.ts';
-
-/** The process whose open presence lock or conversation database
- * identified this result. */
-const fileOwners = new WeakMap<Found, number>();
 
 const SIDE_FILES = ['-wal', '-shm', '-journal'];
 const MAX_SUMMARIES = 512;
 const MAX_TRAJ_META = 64 << 10;
 const MAX_TRAJ_ROWS = 64;
-
-function fromFile(id: string, pid: number, source: string = SessionFrom.FD): Found {
-  const found = { id, source };
-  fileOwners.set(found, pid);
-  return found;
-}
 
 /** The session Antigravity's command line names (--conversation, --resume,
  * -r); only a lower-case UUID counts, and arguments after "--" are not
@@ -106,19 +98,6 @@ async function agyDirsOf(r: Resolver, argv: readonly string[], cwd: string): Pro
     if (resolved && (await r.trustedDir(resolved, r.agyDirs()))) return uniq(resolved, ...r.agyDirs());
   }
   return r.agyDirs();
-}
-
-/** The conversations directories of dirs, as named and resolved through
- * links (for matching /proc/<pid>/fd targets). */
-async function agyConvDirs(r: Resolver, dirs: readonly string[]): Promise<string[]> {
-  const out: string[] = [];
-  for (const d of dirs) {
-    const c = posix.join(d, 'conversations');
-    out.push(c);
-    const real = await r.files.realpath(c);
-    if (real) out.push(posix.normalize(real));
-  }
-  return uniq(...out);
 }
 
 /** The conversation id of a file a process holds open when it lives inside
@@ -299,43 +278,12 @@ async function parentOf(r: Resolver, dirs: readonly string[], id: string, signal
   return '';
 }
 
-/** The conversation resolveAgyStatus finds; the most recently written of
- * several for a guess (which no page shows). */
-export async function resolveAgy(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<Found | null> {
-  const res = await resolveAgyStatus(r, kind, p, signal);
-  if (res.found) return res.found;
-  if (res.status !== 'ambiguous' || res.reason !== 'multiple_sessions' || !res.seen?.length) return null;
-  return { id: res.seen[0]!, source: SessionFrom.Guess };
-}
-
-/** The presence locks' directories of dirs (<agy dir>/presence), as named
- * and resolved through links. */
-async function agyPresenceDirs(r: Resolver, dirs: readonly string[]): Promise<string[]> {
-  const out: string[] = [];
-  for (const d of dirs) {
-    const c = posix.join(d, 'presence');
-    out.push(c);
-    const real = await r.files.realpath(c);
-    if (real) out.push(posix.normalize(real));
-  }
-  return uniq(...out);
-}
-
-/** The conversation of a presence lock a process holds open
- * (<agy dir>/presence/<uuid>.lock); "" for any other file. */
-function openPresence(target: string, presence: readonly string[]): string {
-  const name = posix.basename(target);
-  if (!name.endsWith('.lock')) return '';
-  const id = name.slice(0, -'.lock'.length);
-  return validSessionId(id) && presence.includes(posix.dirname(target)) ? id : '';
-}
-
 /** The files of the conversations a process holds open: its presence
  * locks and conversation databases inside dirs. */
 async function agyHeldFiles(r: Resolver, dirs: readonly string[], pid: number): Promise<string[]> {
-  const convDirs = await agyConvDirs(r, dirs);
-  const presence = await agyPresenceDirs(r, dirs);
-  return ((await r.procs.fds(pid)) ?? []).filter((t) => !!openConv(t, convDirs) || !!openPresence(t, presence));
+  const convDirs = await sessionDirs(r, dirs, 'conversations');
+  const presence = await sessionDirs(r, dirs, 'presence');
+  return ((await r.procs.fds(pid)) ?? []).filter((t) => !!openConv(t, convDirs) || !!sessionLock(t, presence));
 }
 
 /** The conversation of the program pid or of a descendant (the first that
@@ -344,9 +292,9 @@ async function agyHeldFiles(r: Resolver, dirs: readonly string[], pid: number): 
  * /new and a switch), and older ones held conversations/<id>.db; a
  * subagent's conversation stands for its root. One root conversation is
  * the session (fd), several the one locked or written last (recent). */
-async function agyHeld(r: Resolver, dirs: readonly string[], pid: number, signal: AbortSignal): Promise<Found | null> {
-  const convDirs = await agyConvDirs(r, dirs);
-  const presence = await agyPresenceDirs(r, dirs);
+async function agyHeld(r: Resolver, dirs: readonly string[], pid: number, signal: AbortSignal): Promise<FileSession | null> {
+  const convDirs = await sessionDirs(r, dirs, 'conversations');
+  const presence = await sessionDirs(r, dirs, 'presence');
   let parent = '';
   let parentPID = 0;
   // Each id once across .db/-wal/-shm, locks and processes: parentOf opens
@@ -356,7 +304,7 @@ async function agyHeld(r: Resolver, dirs: readonly string[], pid: number, signal
     if (signal.aborted) return null;
     const convs = new Map<string, number>();
     for (const target of (await r.procs.fds(c)) ?? []) {
-      const id = openPresence(target, presence) || openConv(target, convDirs);
+      const id = sessionLock(target, presence) || openConv(target, convDirs);
       if (!id) continue;
       let par = checked.get(id);
       if (par === undefined) {
@@ -373,14 +321,10 @@ async function agyHeld(r: Resolver, dirs: readonly string[], pid: number, signal
       const st = await r.files.lstat(target);
       convs.set(id, Math.max(convs.get(id) ?? 0, st ? mtimeOf(st) : 0));
     }
-    if (convs.size === 0) continue;
-    if (convs.size === 1) return fromFile([...convs.keys()][0]!, c);
-    let best = '';
-    let at = -1;
-    for (const [id, t] of convs) if (t > at || (t === at && id > best)) [best, at] = [id, t];
-    return fromFile(best, c, SessionFrom.Recent);
+    const held = newestHeld(convs, c);
+    if (held) return held;
   }
-  return parent !== '' ? fromFile(parent, parentPID) : null;
+  return parent !== '' ? heldSession(parent, parentPID) : null;
 }
 
 /** A root conversation of a directory, as conversation_summaries.db and
@@ -486,11 +430,11 @@ export async function agyCandidates(r: Resolver, p: Proc, signal: AbortSignal): 
   const since = start === null ? Infinity : start - TIMING.startSlackMs;
   const open = new Set<string>();
   if (r.procs.readsFiles && p.pid > 0) {
-    const convDirs = await agyConvDirs(r, dirs);
-    const presence = await agyPresenceDirs(r, dirs);
+    const convDirs = await sessionDirs(r, dirs, 'conversations');
+    const presence = await sessionDirs(r, dirs, 'presence');
     for (const c of await r.candidates(p.pid))
       for (const f of await agyHeldFiles(r, dirs, c)) {
-        const id = openPresence(f, presence) || openConv(f, convDirs);
+        const id = sessionLock(f, presence) || openConv(f, convDirs);
         if (id) open.add(id);
       }
   }
@@ -503,7 +447,7 @@ export async function agyCandidates(r: Resolver, p: Proc, signal: AbortSignal): 
   return out;
 }
 
-/** Cheap fingerprint of what resolveAgy reads: the presence locks and
+/** Cheap fingerprint of the session files: the presence locks and
  * conversation databases the process holds open (with their mtimes while
  * the answer is the most recently active of several), and unless one of
  * them is the answer, conversation_summaries.db (+ WAL) and the
@@ -512,7 +456,7 @@ export async function agyStamp(r: Resolver, p: Proc, last: Found, out: string[])
   if (last.source === SessionFrom.Argv) return;
   const dirs = await agyDirsOf(r, p.argv, p.cwd);
   if (r.procs.readsFiles) {
-    const held = (await agyHeldFiles(r, dirs, fileOwners.get(last) ?? p.pid)).sort();
+    const held = (await agyHeldFiles(r, dirs, 'ownerPid' in last ? last.ownerPid : p.pid)).sort();
     for (const f of held) {
       out.push(`${f}\n`);
       if (last.source === SessionFrom.Recent) await r.stampFile(out, f);

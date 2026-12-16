@@ -103,9 +103,8 @@ describe('settings', () => {
       { sections: [{ id: 'a', order: 2 }] },
     ];
     for (const m of bad) expect(() => new Settings('', { modules: [MODULE, m] }), JSON.stringify(m)).toThrow();
-    // UI-owned settings must have scope 'app'; machine-overridable settings belong to backend.
+    // @ts-expect-error Machine overrides belong to the backend, even for untyped callers.
     expect(() => bool({ owner: 'ui', default: true, scope: 'machine', section: 'a' })).toThrow(/scope 'app'/);
-    expect(() => bool({ owner: 'ui', default: true, scope: 'remote-machine', section: 'a' })).toThrow(/scope 'app'/);
     expect(() => bool({ owner: 'other' as 'ui', default: true, section: 'a' })).toThrow(/invalid owner/);
     expect(
       () =>
@@ -114,6 +113,7 @@ describe('settings', () => {
             MODULE,
             {
               settings: {
+                // @ts-expect-error An untyped module can bypass the setting helpers.
                 'a.badOwner': { ...MODULE.settings['b.on'], owner: 'ui' },
               },
             },
@@ -547,7 +547,7 @@ describe('settings', () => {
   test('machine entries', () => {
     const { s, path } = newStore(`{"[machine:m1]": 5, "[machine:m2]": null, "[machine:]": {}}`);
     expect(s.state().problems).toEqual([
-      { key: '[machine:]', code: 'unknown' },
+      { key: '[machine:]', code: 'unknown', token: expect.any(String) },
       { key: '[machine:m1]', code: 'invalid', detail: 'must be an object of settings' },
     ]);
     expect(codeOf(() => s.set('b.on', 'm1', false))).toBe('file');

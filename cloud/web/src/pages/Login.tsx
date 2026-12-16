@@ -3,7 +3,7 @@ import { Navigate, useNavigate, useSearchParams } from 'react-router';
 import { LogIn, ShieldCheck } from 'lucide-react';
 import { api, ApiError } from '../api/index.ts';
 import { APP_NAME } from '../brand.ts';
-import { ErrorState } from '../../../../web/src/ui/States.tsx';
+import { ErrorState } from '@workspace/ui/States';
 import { ActionButton, Field, PasswordInput, TextInput } from '../components/fields.tsx';
 import { CenteredLayout } from '../components/Shell.tsx';
 import { HOME } from '../components/nav.ts';

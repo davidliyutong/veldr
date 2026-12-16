@@ -2,13 +2,9 @@
 // browser UI, the desktop app's page and shell): machines, program windows,
 // agents, settings, keybindings, VS Code's bridge, downloads. Terminals
 // have their own channel (/api/v1/term). Messages are JSON objects with a
-// type t; what arrives is dispatched by t to whoever handles it. A message
-// about a machine or a plugin reaches only the pages whose caller may read
-// it as a request would (docs/features/08-web-access-and-security.md): each
-// sender asks the page's caller.
+// type t; what arrives is dispatched by t to whoever handles it.
 import type { Logger } from '#shared/lib/log.ts';
-import type { Access, AccessChangeEvent, DeviceClass, Level } from './access/index.ts';
-import type { Caller } from './access/caller.ts';
+import type { DeviceClass } from './access/index.ts';
 import type { Audit, Who } from './audit.ts';
 import { CloseCode, parseJSON, type Channel, type ChannelHandlers } from './channel.ts';
 import { normalizeMobilePushPolicy, PresenceArbitrator, type MobilePushPolicy } from './devices/presence.ts';
@@ -21,19 +17,9 @@ export type Inbound = { t: string } & Record<string, unknown>;
 export interface Page {
   readonly id: string;
   readonly client: Client;
-  /** The user's level (access/): below operate a page only watches: no
-   * reconnects, no theme changes. */
-  readonly level: Level;
   readonly who: Who;
   readonly deviceClass?: DeviceClass;
   readonly deviceId?: string;
-  /** Its level on each machine now, as a request to the machine's routes
-   * gets it (access/caller.ts): what a message naming a machine may do.
-   * Without it, no such message is served. */
-  readonly caller?: Caller;
-  /** Live untagged hub-level authorization for this page's user/client
-   * (undefined for tag-only or disabled users). */
-  readonly hubLevel?: () => Level | undefined;
   send(msg: object): void;
   close(): void;
 }
@@ -41,12 +27,9 @@ export interface Page {
 /** What a page's request tells of it. */
 export interface PageInfo {
   client: Client;
-  level: Level;
   who: Who;
   deviceClass?: DeviceClass;
   deviceId?: string;
-  caller?: Caller;
-  hubLevel?: () => Level | undefined;
 }
 
 export interface PagesOptions {
@@ -76,12 +59,9 @@ export interface ActiveReportOptions {
 class PageImpl implements Page {
   readonly id: string;
   readonly client: Client;
-  private _level: Level;
   readonly who: Who;
   readonly deviceClass?: DeviceClass;
   readonly deviceId?: string;
-  readonly caller?: Caller;
-  readonly hubLevel?: () => Level | undefined;
   /** When the user last used this page (ms); 0 before it reported. */
   active = 0;
   activeSeq = 0;
@@ -93,21 +73,10 @@ class PageImpl implements Page {
     this.id = id;
     this.ch = ch;
     this.client = info.client;
-    this._level = info.level;
     this.who = info.who;
     this.deviceClass = info.deviceClass;
     this.deviceId = info.deviceId;
-    this.caller = info.caller;
-    this.hubLevel = info.hubLevel;
     this.pages = pages;
-  }
-
-  get level(): Level {
-    return this._level;
-  }
-
-  setLevel(level: Level): void {
-    this._level = level;
   }
 
   send(msg: object): void {
@@ -167,6 +136,7 @@ export class Pages {
         });
       });
       this.declareOutbound('access', 'backend');
+      this.declareOutbound('device.sessions', 'backend');
     }
   }
 
@@ -259,25 +229,12 @@ export class Pages {
     for (const p of this.pages) if (!to || to(p)) p.sendText(text);
   }
 
-  /** Runs fn for every connected page: what differs by its caller's grants
-   * (the machines it may know of). */
   each(fn: (p: Page) => void): void {
     for (const p of [...this.pages]) fn(p);
   }
 
-  /** Re-evaluates live authorization for every connected page immediately
-   * after an access mutation: revoked or disabled users are closed at once,
-   * while remaining pages receive an updated live level and {t: 'access'} push. */
-  reconcileAccess(access: Access, ev: AccessChangeEvent): void {
-    for (const p of [...this.pages]) {
-      if (!access.hasAnyGrant(p.who, p.client)) {
-        p.close(CloseCode.PolicyViolation);
-        continue;
-      }
-      const next = access.levelOf(p.who, p.client, []);
-      p.setLevel(next ?? 'view');
-      p.send({ t: 'access', rev: ev.rev, kind: ev.kind, level: next ?? null });
-    }
+  deviceSessionsChanged(): void {
+    this.broadcast({ t: 'device.sessions' });
   }
 
   /** Records that the user used page p idleMs ago. Pages report durations

@@ -1,5 +1,5 @@
 // The trackpad's haptic feedback on macOS: a tick for each step of a swipe
-// through the sidebar's tools or the tabs (web/src/swipe.ts), which the page
+// through the sidebar's tools or the tabs (renderer/src/swipe.ts), which the page
 // asks for without arguments (DesktopShell.haptic). AppKit's
 // NSHapticFeedbackManager is called in the shell's own process, the app in
 // front, through a Node-API module of a few lines (helper/haptic.m) that

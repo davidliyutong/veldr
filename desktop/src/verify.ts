@@ -1,5 +1,5 @@
 // The proof of the user's presence for the variable vault (the hub's
-// backend/features/vault/desktop.ts): the page hands over a nonce, this shell
+// plugins/vault/hub/desktop.ts): the page hands over a nonce, this shell
 // asks the hub what the nonce is for, shows that in the system's prompt
 // (Touch ID, Windows Hello) and, once the user answered it, signs the nonce
 // with the key of this launch. The text of the prompt comes from the hub's
@@ -15,7 +15,7 @@
 // the entry: the one of its own install id.
 import { createHmac } from 'node:crypto';
 import { SLUG } from '../../backend/shared/lib/brand';
-import type { ShellKey } from '../../web/src/i18n/shell';
+import type { ShellKey } from '@workspace/desktop-contract/shell';
 import { isX963, MAX_BLOB, type Enclave } from './enclave';
 import type { Platform } from './platform';
 import { fromBase64url, relayKey, sealRelay } from './relay';

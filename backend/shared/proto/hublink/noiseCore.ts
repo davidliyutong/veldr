@@ -22,7 +22,7 @@ import {
   type X25519KeyPair,
 } from './cryptoCore';
 import { ENCRYPTED_OVERHEAD, MAX_WIRE_FRAME } from './frame';
-import { LANE_ID, isSinglePipe, laneFromId, type Lane, type LaneClass, type Transport } from './transport';
+import { LANE_CLASSES, LANE_ID, LaneReceiver, isSinglePipe, laneFromId, type Lane, type LaneClass, type Transport } from './transport';
 
 export const NOISE_PROTOCOL_NAME = 'Noise_IK_25519_ChaChaPoly_BLAKE2s';
 
@@ -603,25 +603,20 @@ export function derivePerLaneCiphersCore(
 export function wrapEncryptedTransport<T extends Transport>(
   l0: T,
   ciphers: PerLaneCiphers,
-): {
-  readonly transport: Omit<Transport, 'kind'> & { readonly kind: T['kind'] };
-  readonly onControlWire: (wire: Uint8Array) => void;
-} {
+): Omit<Transport, 'kind'> & { readonly kind: T['kind'] } {
   const single = isSinglePipe(l0);
   const maxWire = Math.min(MAX_WIRE_FRAME, l0.maxMessage);
   const maxPlain = maxWire - ENCRYPTED_OVERHEAD;
   let closed = false;
   const closeListeners = new Set<(reason: string) => void>();
-  const receivers: Partial<Record<LaneClass, (msg: Uint8Array) => void>> = {};
-  const preDeliver: Record<LaneClass, Uint8Array[]> = { control: [], events: [], bulk: [] };
+  const inbox = () => new LaneReceiver(() => tearDown('pre_handler_overflow'));
+  const receivers = { control: inbox(), events: inbox(), bulk: inbox() };
 
   const tearDown = (reason: string) => {
     if (closed) return;
     closed = true;
     ciphers.destroy();
-    preDeliver.control.length = 0;
-    preDeliver.events.length = 0;
-    preDeliver.bulk.length = 0;
+    for (const lane of LANE_CLASSES) receivers[lane].close();
     l0.close(reason);
     const list = [...closeListeners];
     closeListeners.clear();
@@ -630,24 +625,12 @@ export function wrapEncryptedTransport<T extends Transport>(
 
   l0.onClose((reason) => tearDown(reason));
 
-  const deliverPlain = (lane: LaneClass, plain: Uint8Array) => {
+  const handleWire = (expected?: LaneClass) => (wire: Uint8Array) => {
     if (closed) return;
-    const fn = receivers[lane];
-    if (fn) fn(plain);
-    else preDeliver[lane].push(plain);
-  };
-
-  const handleSingleWire = (wire: Uint8Array) => {
-    if (closed) return;
-    if (wire.byteLength < ENCRYPTED_OVERHEAD) {
-      tearDown('encrypted frame truncated');
-      return;
-    }
+    if (wire.byteLength < ENCRYPTED_OVERHEAD) return tearDown('encrypted frame truncated');
     const lane = laneFromId(wire[0]!);
-    if (!lane) {
-      tearDown(`invalid lane tag ${wire[0]}`);
-      return;
-    }
+    if (expected && lane !== expected) return tearDown(`lane tag mismatch on ${expected}: got ${wire[0]}`);
+    if (!lane) return tearDown(`invalid lane tag ${wire[0]}`);
     let plain: Uint8Array;
     try {
       plain = ciphers.recv[lane].decryptWithAd(LANE_AD[lane], wire.subarray(1));
@@ -655,38 +638,11 @@ export function wrapEncryptedTransport<T extends Transport>(
       tearDown('AEAD decryption failed');
       return;
     }
-    deliverPlain(lane, plain);
+    receivers[lane].push(plain);
   };
 
-  const handleMultiWire = (lane: LaneClass) => (wire: Uint8Array) => {
-    if (closed) return;
-    if (wire.byteLength < ENCRYPTED_OVERHEAD) {
-      tearDown('encrypted frame truncated');
-      return;
-    }
-    if (wire[0] !== LANE_ID[lane]) {
-      tearDown(`lane tag mismatch on ${lane}: got ${wire[0]}`);
-      return;
-    }
-    let plain: Uint8Array;
-    try {
-      plain = ciphers.recv[lane].decryptWithAd(LANE_AD[lane], wire.subarray(1));
-    } catch {
-      tearDown('AEAD decryption failed');
-      return;
-    }
-    deliverPlain(lane, plain);
-  };
-
-  const onControlWire = single ? handleSingleWire : handleMultiWire('control');
-
-  if (single) {
-    l0.lanes.control.onMessage(onControlWire);
-  } else {
-    l0.lanes.control.onMessage(onControlWire);
-    l0.lanes.events.onMessage(handleMultiWire('events'));
-    l0.lanes.bulk.onMessage(handleMultiWire('bulk'));
-  }
+  if (single) l0.lanes.control.onMessage(handleWire());
+  else for (const lane of LANE_CLASSES) l0.lanes[lane].onMessage(handleWire(lane));
 
   const makeLane = (lane: LaneClass): Lane => ({
     send(plaintext: Uint8Array): boolean {
@@ -703,34 +659,26 @@ export function wrapEncryptedTransport<T extends Transport>(
     onDrain(fn: () => void): void {
       l0.lanes[lane].onDrain(fn);
     },
-    onMessage(fn: (msg: Uint8Array) => void): void {
-      receivers[lane] = fn;
-      while (!closed && preDeliver[lane].length > 0 && receivers[lane]) {
-        receivers[lane]!(preDeliver[lane].shift()!);
-      }
-    },
+    onMessage: receivers[lane].onMessage,
   });
 
   return {
-    onControlWire,
-    transport: {
-      kind: l0.kind,
-      maxMessage: maxPlain,
-      lanes: {
-        control: makeLane('control'),
-        events: makeLane('events'),
-        bulk: makeLane('bulk'),
-      },
-      close(reason = 'closed') {
-        tearDown(reason);
-      },
-      onClose(fn: (reason: string) => void) {
-        if (closed) {
-          queueMicrotask(() => fn('closed'));
-          return;
-        }
-        closeListeners.add(fn);
-      },
+    kind: l0.kind,
+    maxMessage: maxPlain,
+    lanes: {
+      control: makeLane('control'),
+      events: makeLane('events'),
+      bulk: makeLane('bulk'),
+    },
+    close(reason = 'closed') {
+      tearDown(reason);
+    },
+    onClose(fn: (reason: string) => void) {
+      if (closed) {
+        queueMicrotask(() => fn('closed'));
+        return;
+      }
+      closeListeners.add(fn);
     },
   };
 }

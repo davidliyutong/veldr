@@ -20,7 +20,8 @@
 // machine/agents/sqlworker.ts).
 import { constants } from 'node:fs';
 import { open as openFile } from 'node:fs/promises';
-import { Pending } from '#shared/lib/wait.ts';
+import { openNoLinksAsync } from './fs.ts';
+import { Pending, waitForResult } from '#shared/lib/wait.ts';
 import { E, SysError, darwin, libcPath, linux } from './libc.ts';
 
 /** The worker's script. A read answers up to max names of the folder open
@@ -155,19 +156,54 @@ export interface DirEntry {
   kind: Kind;
 }
 
+interface OpenFolder {
+  close(): void | Promise<void>;
+}
+
 /** A directory a reader opened. */
-export interface Folder {
+export interface Folder extends OpenFolder {
   /** At most max names (max ≥ 1) of the directory, in no order; null at
    * its end. One read at a time. */
   read(max: number): Promise<string[] | null>;
-  close(): void;
 }
 
 /** A directory a reader opened, its names with what they are. */
-export interface TypedFolder {
+export interface TypedFolder extends OpenFolder {
   /** As Folder's read, each name with its kind. */
   entries(max: number): Promise<DirEntry[] | null>;
-  close(): void;
+}
+
+/** Count an asynchronous close against the same walk as its reads. */
+export function closeFolder(folder: OpenFolder, pending: Pending) {
+  try {
+    const closing = folder.close();
+    if (closing) return pending.track(closing);
+  } catch {
+    // Cleanup cannot replace the walk's outcome or prevent reader shutdown.
+  }
+}
+
+/** The caller owns a delivered folder. If cancellation wins the handoff,
+ * the open call itself owns any late close, keeping its slot until it ends. */
+export async function openFolder<T extends OpenFolder>(
+  pending: Pending,
+  call: (start: () => Promise<T>) => Promise<T>,
+  open: () => Promise<T>,
+) {
+  let acquired: T | undefined;
+  let abandoned = false;
+  try {
+    return await call(async () => {
+      const folder = await open();
+      if (abandoned) await folder.close();
+      else acquired = folder;
+      return folder;
+    });
+  } catch (error) {
+    abandoned = true;
+    if (acquired) closeFolder(acquired, pending);
+    throw error;
+  }
 }
 
 /** Reads directories' names in batches in a worker thread of its own, the
@@ -189,10 +225,12 @@ export class DirNames {
   /** Opens path, a directory, not following a link at its last name
    * unless follow (as readdir does). A reader reads one folder at a time:
    * a read of another while one is partly read loses names of that one. */
-  async open(path: string, follow = false): Promise<Folder & TypedFolder> {
+  async open(path: string, follow = false, resolved = false): Promise<Folder & TypedFolder> {
     if (!DirNames.supported) throw new SysError(E('ENOSYS'), 'getdents64', path);
     if (this.done) throw new SysError(E('ECANCELED'), 'open', path);
-    const h = await openFile(path, follow ? FLAGS : FLAGS | constants.O_NOFOLLOW);
+    const h = resolved
+      ? await openNoLinksAsync(path, FLAGS | constants.O_NOFOLLOW)
+      : await openFile(path, follow ? FLAGS : FLAGS | constants.O_NOFOLLOW);
     if (this.done) {
       // Opened after its owner stopped waiting (a slow mount).
       await h.close().catch(() => {});
@@ -200,10 +238,10 @@ export class DirNames {
     }
     const id = this.folders++;
     let end = false;
-    let closed = false;
+    let closing: Promise<void> | undefined;
     let reading: Promise<unknown> = Promise.resolve();
     const read = async (max: number): Promise<{ names: string[]; types: number[] } | null> => {
-      if (end || closed) return null;
+      if (end || closing) return null;
       const p = this.ask({ op: 'read', fd: h.fd, id, max: Math.max(1, Math.floor(max)) });
       reading = p;
       const a = await p;
@@ -217,15 +255,14 @@ export class DirNames {
         const a = await read(max);
         return a ? a.names.map((name, i) => ({ name, kind: KINDS.get(a.types[i]) ?? 'other' })) : null;
       },
-      close: () => {
-        if (closed) return;
-        closed = true;
-        // Not while a call of the worker may still read it.
-        void reading
+      // Even a failed worker start leaves the directory descriptor open.
+      // Wait for the last read, and for an interrupted worker to stop.
+      close: () =>
+        (closing ??= reading
+          .catch(() => {})
           .then(() => (this.done ? this.ended : undefined))
           .then(() => h.close())
-          .catch(() => {});
-      },
+          .catch(() => {})),
     };
   }
 
@@ -251,7 +288,12 @@ export class DirNames {
         this.pending = null;
         resolve(a);
       };
-      w.postMessage(m);
+      try {
+        w.postMessage(m);
+      } catch (error) {
+        this.pending = null;
+        throw error;
+      }
     });
   }
 
@@ -270,19 +312,29 @@ export class DirNames {
       ),
     );
     this.ended = Promise.all([before, closed]).then(() => {});
-    w.onmessage = (ev: MessageEvent<Answer>) => this.pending?.(ev.data);
-    w.onerror = () => this.stop();
+    w.onmessage = (ev: MessageEvent<Answer>) => {
+      if (this.w === w) this.pending?.(ev.data);
+    };
+    w.onerror = () => {
+      if (this.w === w) this.stop();
+    };
     // The node's exit is not held by a worker.
     (w as unknown as { unref?: () => void }).unref?.();
-    w.postMessage({ op: 'setup', linux, libc: libcPath(), nr: GETDENTS64, eintr: E('EINTR'), eio: E('EIO') });
+    try {
+      w.postMessage({ op: 'setup', linux, libc: libcPath(), nr: GETDENTS64, eintr: E('EINTR'), eio: E('EIO') });
+    } catch (error) {
+      w.terminate();
+      throw error;
+    }
     return w;
   }
 
   /** Ends the worker; a read waiting fails. */
   private stop(): void {
-    this.w?.terminate();
+    const w = this.w;
     this.w = null;
     this.pending?.({ ok: false, code: 'ECANCELED', message: 'reader ended' });
+    w?.terminate();
   }
 }
 
@@ -327,6 +379,8 @@ export interface DirPoolOptions {
   /** How long a reader is kept unused. */
   idleMs?: number;
   reader?: () => Reader;
+  /** Deadline for one filesystem operation (controllable in tests). */
+  deadline?: (ms: number) => AbortSignal;
 }
 
 /** Readers the node shares for reads of one folder each (a listing, an
@@ -342,6 +396,7 @@ export class DirPool {
   private readonly waitMs: number;
   private readonly idleMs: number;
   private readonly reader: () => Reader;
+  private readonly deadline: (ms: number) => AbortSignal;
   private readonly free: Array<{ r: Reader; t: ReturnType<typeof setTimeout> }> = [];
   private readonly waiting: Array<() => void> = [];
   /** Readers started and not yet ended. */
@@ -352,6 +407,7 @@ export class DirPool {
     this.waitMs = o.waitMs ?? 10_000;
     this.idleMs = o.idleMs ?? 10_000;
     this.reader = o.reader ?? (() => new DirNames());
+    this.deadline = o.deadline ?? ((ms) => AbortSignal.timeout(ms));
   }
 
   /** The readers started and not yet ended, retired ones included. */
@@ -366,11 +422,11 @@ export class DirPool {
     const r = await this.take(path);
     const pending = new Pending();
     let timer: AbortSignal | undefined;
-    const call = <T>(start: () => Promise<T>) => pending.run(start, (timer = AbortSignal.timeout(this.waitMs)));
+    const call = <T>(start: () => Promise<T>) => pending.run(start, (timer = this.deadline(this.waitMs)));
     let f: TypedFolder | undefined;
     try {
       const out: DirEntry[] = [];
-      f = await call(() => r.open(path, true));
+      f = await openFolder(pending, call, () => r.open(path, true));
       while (out.length < max) {
         const got = await call(() => f!.entries(Math.min(BATCH, max - out.length)));
         if (!got) break;
@@ -381,8 +437,11 @@ export class DirPool {
       if (timer?.aborted) throw new SysError(E('ETIMEDOUT'), 'opendir', path);
       throw e;
     } finally {
-      f?.close();
-      if (timer?.aborted) this.retire(r, pending);
+      const closing = f && closeFolder(f, pending);
+      // Reuse the reader only after close. A timeout retires it immediately
+      // but holds the place through both the last call and the worker's exit.
+      if (closing && !timer?.aborted) await waitForResult(closing, timer).catch(() => {});
+      if (timer?.aborted) void this.end(r, pending.idle());
       else this.give(r);
     }
   }
@@ -398,8 +457,9 @@ export class DirPool {
         return f.r;
       }
       if (this.held < this.size) {
+        const reader = this.reader();
         this.held++;
-        return this.reader();
+        return reader;
       }
       const left = until - performance.now();
       if (left <= 0) throw new SysError(E('EBUSY'), 'opendir', path);
@@ -420,7 +480,7 @@ export class DirPool {
     const t = setTimeout(() => {
       const i = this.free.findIndex((f) => f.r === r);
       if (i >= 0) this.free.splice(i, 1);
-      this.end(r, Promise.resolve());
+      void this.end(r);
     }, this.idleMs);
     t.unref?.();
     this.free.push({ r, t });
@@ -429,15 +489,15 @@ export class DirPool {
 
   /** Ends r; its place is free once its thread ended and its calls
    * returned. */
-  private retire(r: Reader, pending: Pending): void {
-    this.end(r, pending.idle());
-  }
-
-  private end(r: Reader, calls: Promise<void>): void {
-    void Promise.all([r.end(), calls]).then(() => {
-      this.held--;
-      this.waiting.shift()?.();
-    });
+  private async end(r: Reader, calls?: Promise<void>): Promise<void> {
+    try {
+      await r.end();
+    } catch {
+      // A failed shutdown still has to drain outstanding directory calls.
+    }
+    await calls;
+    this.held--;
+    this.waiting.shift()?.();
   }
 }
 

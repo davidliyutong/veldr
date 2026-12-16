@@ -3,7 +3,7 @@ import { createHmac } from 'node:crypto';
 import test from 'node:test';
 import kek from '../../spec/vectors/vault-unlock/kek.json';
 import { SLUG } from '../../backend/shared/lib/brand';
-import { translateShell } from '../../web/src/i18n/shell';
+import { translateShell } from '@workspace/desktop-contract/shell';
 import type { AgreeResult, Enclave } from './enclave';
 import type { Platform } from './platform';
 import { openRelay, relayKey } from './relay';

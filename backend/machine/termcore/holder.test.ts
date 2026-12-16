@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
+import { Socket } from 'node:net';
 import { posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -14,7 +15,9 @@ import {
   removeOrphanExitReservations,
   spawnPtyHolder,
   type PtyExit,
-  type PtyHolderClient,
+  PtyHolderClient,
+  encodeFrame,
+  PtyMsgKind,
 } from './holder.ts';
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
@@ -49,6 +52,60 @@ function isProcessAlive(pid: number): boolean {
     return (e as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
+
+function socketClient(socket: Socket) {
+  return new PtyHolderClient(
+    'unused',
+    socket,
+    { v: 1, pid: 5, pgid: 5, cols: 80, rows: 24, exited: false, exit_code: -1, signal: 0, ring_start_seq: 0n, ring_end_seq: 0n },
+    Buffer.alloc(0),
+  );
+}
+
+test('closing before write callbacks resolves stop and rejects queued replay and status requests', async () => {
+  const socket = new Socket();
+  socket.write = () => true;
+  const client = socketClient(socket);
+  try {
+    const pending = Promise.allSettled([client.replay(), client.status()]);
+    const stopped = client.stop();
+    socket.emit('close');
+    await stopped;
+    for (const result of await pending) expect(result).toMatchObject({ status: 'rejected', reason: expect.any(Error) });
+  } finally {
+    client.disconnect();
+    socket.destroy();
+  }
+});
+
+test('a holder yields between complete frames and preserves the final output before exit', async () => {
+  for (const close of [false, true]) {
+    const socket = new Socket();
+    const client = socketClient(socket);
+    const events: string[] = [];
+    const data = (bytes: number, end: number) => {
+      const payload = Buffer.alloc(bytes + 8);
+      payload.writeBigUInt64BE(BigInt(end));
+      return encodeFrame(PtyMsgKind.Data, payload);
+    };
+    try {
+      client.onData((bytes, seq) => events.push(`${bytes.length}@${seq}`));
+      client.onExit((e) => events.push('exit ' + e.exit_code));
+      client.onClose(() => events.push('close'));
+      const end = encodeFrame(PtyMsgKind.Exited, Buffer.from(JSON.stringify({ exit_code: 9, signal: 0 })));
+      const first = 64 * 1024;
+      socket.emit('data', Buffer.concat([data(first, first), data(3, first + 3), end]));
+      expect(events).toEqual(['65536@65536']);
+      expect(socket.isPaused()).toBe(true);
+      if (close) socket.emit('close');
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(events).toEqual(['65536@65536', '3@65539', 'exit 9', ...(close ? ['close'] : [])]);
+    } finally {
+      client.disconnect();
+      socket.destroy();
+    }
+  }
+});
 
 describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pty-holder', () => {
   let tmpDir = '';

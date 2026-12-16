@@ -117,6 +117,14 @@ test('the machine side: the release recorded, the own executable carried, every 
   const m = await p.machine({ os: 'linux', arch: 'amd64', libc: 'musl' });
   expect(m.url).toBe(`https://releases.example/download/v1.2.3/${HUB_BIN}-linux-amd64-musl.tar.gz`);
   await expect(p.machine({ os: 'linux', arch: 'riscv64' })).rejects.toThrow(/^platform_unsupported/);
+  const disconnected = payloads({ files, offline: true, machineCache: temp() });
+  const local = await disconnected.machine({ os: 'linux', arch: 'amd64', libc: 'glibc' });
+  expect(local.url).toBeUndefined();
+  expect(disconnected.offline).toBe(true);
+  expect((await local.digests()).exe).toBe(sha256(own));
+  const other = await disconnected.machine({ os: 'linux', arch: 'amd64', libc: 'musl' });
+  expect(other.url).toBeUndefined();
+  await expect(other.digests({})).rejects.toThrow(/hub is offline/);
   // A build that records no release has no machine build to give.
   await expect(payloads({ files: mapFiles(new Map()) }).machine({ os: 'linux', arch: 'amd64' })).rejects.toThrow(/^build_unavailable/);
 });

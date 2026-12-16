@@ -9,17 +9,7 @@ import { redeemSignalingTicket } from '../src/core/signaling';
 import { hasActiveAdmin } from '../src/core/users';
 import { applyLocalMigrations, pruneExpiredRecords } from '../src/db/migrations';
 import { BunSqliteAdapter, createD1Shim } from '../src/db/sqlite';
-import {
-  DO_HEADER_DEVICE_CLASS,
-  DO_HEADER_DEVICE_ID,
-  DO_HEADER_HUB_ID,
-  DO_HEADER_LEASE_ID,
-  DO_HEADER_PEER_ID,
-  DO_HEADER_ROLE,
-  HubSignalingDO,
-  type SignalingDOState,
-  type SignalingDOStorage,
-} from '../src/do/hubSignaling';
+import { HubSignalingDO, signalingUpgrade, type SignalingDOState, type SignalingDOStorage } from '../src/do/hubSignaling';
 import { CloudError, type CloudConfig, type CloudServiceContext, type FetchLike, type PushRelayPayload } from '../src/types';
 
 export interface CapturedPushRequest {
@@ -494,15 +484,6 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
           const ticket = url.searchParams.get('ticket') || request.headers.get('x-signaling-ticket') || '';
           const peer = await redeemSignalingTicket(ctx, { hubId, ticket });
 
-          const internalHeaders = new Headers();
-          internalHeaders.set('Upgrade', 'websocket');
-          internalHeaders.set(DO_HEADER_HUB_ID, peer.hubId);
-          internalHeaders.set(DO_HEADER_ROLE, peer.role);
-          internalHeaders.set(DO_HEADER_PEER_ID, peer.peerId);
-          if (peer.deviceId) internalHeaders.set(DO_HEADER_DEVICE_ID, peer.deviceId);
-          if (peer.deviceClass) internalHeaders.set(DO_HEADER_DEVICE_CLASS, peer.deviceClass);
-          if (peer.leaseId) internalHeaders.set(DO_HEADER_LEASE_ID, peer.leaseId);
-
           const entry = getHubDO(peer.hubId);
           const prevLock = entry.connectLock;
           let releaseLock!: () => void;
@@ -517,12 +498,7 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
             serverWs = ws;
           };
           try {
-            doRes = await entry.doInstance.fetch(
-              new Request('https://hub-signaling.internal/connect', {
-                method: 'GET',
-                headers: internalHeaders,
-              }),
-            );
+            doRes = await entry.doInstance.fetch(signalingUpgrade(peer));
           } finally {
             entry.onPairCreated = null;
             releaseLock();

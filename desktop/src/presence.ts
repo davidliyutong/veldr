@@ -3,7 +3,7 @@
 // VscodeHost WebContentsView focus/input (throttled), OS powerMonitor lock/suspend
 // events, and periodic OS-wide idle time polling into unified snapshots pushed to
 // app renderer windows and background RemoteHubManager `/ws` channels.
-import type { DesktopPresenceState } from '../../web/src/host/contract';
+import type { DesktopPresenceState } from '@workspace/desktop-contract';
 
 /** Desktop active lease threshold mirrored from backend PresenceArbitrator (90s). */
 export const DESKTOP_ACTIVE_LEASE_MS = 90_000;

@@ -23,7 +23,7 @@
 // read the answer, CORS or not. The main process therefore checks
 // `initiatorOrigin` (which the page cannot forge) and passes the verified
 // Origin to the hub.
-import type { ChannelHead } from '../../backend/kernel/hublink/bridge';
+import type { ChannelHead } from '../../backend/shared/proto/hublink/bridge';
 import { isShellAsset } from '../../backend/kernel/ownership';
 import { APP_HOST, APP_ORIGIN, parseRemoteHubOrigin } from './origin';
 import type { ShellAssets } from './uiAssets';

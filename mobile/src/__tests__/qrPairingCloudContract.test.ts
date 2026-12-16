@@ -223,10 +223,27 @@ describe('QR Pairing Claim + PoP Flow & Password/MFA Cookie Auth against Cloud C
           hubPubkey: base64UrlEncode(new Uint8Array(32).fill(0xff)),
         },
         deviceName: 'Alice iPhone 16',
+        previous: claimed.previous,
+        devicePublicKey: claimed.deviceKeys.noisePublicKeyB64Url,
         pushPubkey: claimed.pushKey.publicKeyB64Url,
         now,
       }),
     ).rejects.toThrow(QrPairingError);
+
+    // A second session of this same hub is not the scanned offer.
+    await expect(
+      finalizeConfirmedPairing({
+        store,
+        accountId: ALICE_USER.id,
+        qr: parsedFromJson,
+        previous: claimed.previous,
+        confirmedSession: { ...claimed.session, id: 'another', status: 'confirmed', confirmedDeviceId: 'dev_mobile_99' },
+        devicePublicKey: claimed.deviceKeys.noisePublicKeyB64Url,
+        deviceName: 'Phone',
+        pushPubkey: claimed.pushKey.publicKeyB64Url,
+      }),
+    ).rejects.toMatchObject({ code: 'pairing_changed' });
+    expect(await store.getPairing(ALICE_USER.id, 'hub_studio')).toBeUndefined();
 
     // Finalizing with matching Hub pubkey pins it cleanly into isolated (accountId, hubId) namespace.
     const pinned = await finalizeConfirmedPairing({
@@ -240,6 +257,8 @@ describe('QR Pairing Claim + PoP Flow & Password/MFA Cookie Auth against Cloud C
       },
       deviceName: 'Alice iPhone 16',
       hubName: 'Studio Mac',
+      previous: claimed.previous,
+      devicePublicKey: claimed.deviceKeys.noisePublicKeyB64Url,
       pushPubkey: claimed.pushKey.publicKeyB64Url,
       now,
     });

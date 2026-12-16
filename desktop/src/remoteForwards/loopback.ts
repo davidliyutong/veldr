@@ -2,7 +2,7 @@
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { inUse, other } from '../../../backend/shared/host/loopback';
 import { CancelCode, type MuxStream } from '../../../backend/shared/proto/hublink/index';
-import type { RemoteForward, RemoteForwardMode } from '../../../web/src/host/contract';
+import type { RemoteForward, RemoteForwardMode } from '@workspace/desktop-contract';
 
 export const MAX_REMOTE_FORWARD_LABEL_LEN = 64;
 const MAX_CHUNK_BYTES = 32 * 1024;
@@ -95,14 +95,14 @@ export async function listenLocalLoopback(pref: number, opts?: ListenLoopbackOpt
   throw lastErr;
 }
 
-export interface ForwardGrantKey {
+export interface ForwardKey {
   readonly hubId: string;
   readonly deviceId: string;
   readonly m: string;
   readonly port: number;
 }
 
-export function grantKey(k: ForwardGrantKey): string {
+export function forwardKey(k: ForwardKey): string {
   return `${k.hubId}\0${k.deviceId}\0${k.m}\0${k.port}`;
 }
 
@@ -117,18 +117,11 @@ export class RemoteForwardEntry {
   mode: RemoteForwardMode;
   label?: string;
   used: number;
-  suspended: boolean;
-  conns = 0;
+  private phase: 'open' | 'suspended' | 'closed' = 'open';
   readonly sockets = new Set<Socket>();
   readonly streams = new Set<MuxStream>();
-  closed = false;
 
-  constructor(
-    k: ForwardGrantKey,
-    l: LoopbackListening,
-    now: number,
-    o: { mode: RemoteForwardMode; label?: string; created?: string; suspended: boolean },
-  ) {
+  constructor(k: ForwardKey, l: LoopbackListening, now: number, o: { mode: RemoteForwardMode; label?: string; created?: string }) {
     this.hubId = k.hubId;
     this.deviceId = k.deviceId;
     this.m = k.m;
@@ -139,7 +132,6 @@ export class RemoteForwardEntry {
     this.label = o.label;
     this.created = o.created ?? new Date(now).toISOString();
     this.used = now;
-    this.suspended = o.suspended;
   }
 
   public(): RemoteForward {
@@ -151,13 +143,29 @@ export class RemoteForwardEntry {
       mode: this.mode,
       ...(this.label ? { label: this.label } : {}),
       created: this.created,
-      connections: this.conns,
-      ...(this.suspended ? { suspended: true } : {}),
+      connections: this.sockets.size,
+      ...(this.phase === 'suspended' ? { suspended: true } : {}),
     };
   }
 
-  /** Destroys all active piped sockets/streams while keeping the loopback listeners open. */
-  dropActiveConnections(reason = 'hub_disconnected'): void {
+  get active(): boolean {
+    return this.phase === 'open';
+  }
+
+  suspend(): void {
+    if (!this.active) return;
+    this.phase = 'suspended';
+    this.dropActiveConnections('hub_disconnected');
+  }
+
+  resume(now: number): boolean {
+    if (this.phase !== 'suspended') return false;
+    this.phase = 'open';
+    this.used = now;
+    return true;
+  }
+
+  private dropActiveConnections(reason: string): void {
     for (const s of [...this.sockets]) s.destroy();
     for (const st of [...this.streams]) {
       try {
@@ -172,8 +180,8 @@ export class RemoteForwardEntry {
 
   /** Closes the loopback listeners AND destroys all active sockets/streams permanently. */
   end(reason = 'stopped'): void {
-    if (this.closed) return;
-    this.closed = true;
+    if (this.phase === 'closed') return;
+    this.phase = 'closed';
     this.dropActiveConnections(reason);
     for (const srv of this.servers) {
       try {

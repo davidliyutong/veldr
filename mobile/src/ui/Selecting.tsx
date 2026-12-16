@@ -5,10 +5,10 @@
 // rows it applies to and guarded as the kit's guards say
 // (docs/features/52-ui-components.md#guards): run at once, held, or asked
 // first in a dialog that names them.
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Circle, CircleCheck } from 'lucide-react';
-import { Dialog } from '../../../web/src/ui/Dialog.tsx';
-import { HoldButton } from '../../../web/src/ui/HoldButton.tsx';
+import { Dialog } from '@workspace/ui/Dialog';
+import { HoldButton } from '@workspace/ui/HoldButton';
 import { useApp } from '../app/context.ts';
 import { batchTargets, endGuard, nameList, outcomeText, runOnRows, stopGuard, type BatchGuard, type SelectedRow } from '../app/batch.ts';
 import type { ListSelection } from '../app/selectMode.ts';
@@ -157,8 +157,23 @@ export function RowBatchActions({
   const chats = useMobileStore((s) => s.chatStates);
   const connected = useMobileStore((s) => s.connectionStatus === 'connected');
   const targets = useMemo(() => batchTargets(rows, chats, { archive }), [rows, chats, archive]);
-  const say = (text: string, undo?: () => void) => useMobileStore.getState().showUndo({ text, ...(undo ? { undo } : {}) });
-  const ops = () => hub.ops;
+  useEffect(
+    () =>
+      hub.ops.onConnection((up) => {
+        if (!up) onDone();
+      }),
+    [hub.ops, onDone],
+  );
+  const id = hub.ops.connectionId;
+  const current = () => id !== null && id === hub.ops.connectionId;
+  const say = (text: string, undo?: () => void) => {
+    if (!current()) return;
+    const restore = () => {
+      if (current()) undo?.();
+    };
+    useMobileStore.getState().showUndo({ text, ...(undo ? { undo: restore } : {}) });
+  };
+  const ops = () => (current() ? hub.ops : null);
 
   const markSeen = () => {
     for (const c of targets.seen) session.handleChatSeen(c.machineId, c.chatId, c.seq);

@@ -1,10 +1,10 @@
 // A MobileOpLink the tests drive by hand: it records each operation the
 // client executes and settles it when the test says so.
 import { HubOpError, LinkLostError, type MobileOpEvent, type MobileOpLink } from '../ops/hubLink.ts';
-import type { MobileAllowedOp } from '../ops/allowlist.ts';
+import type { MobileOpName } from '../ops/table.ts';
 
 export interface SentOp {
-  readonly op: MobileAllowedOp;
+  readonly op: MobileOpName;
   readonly params: Readonly<Record<string, unknown>>;
   /** The read's AbortSignal, when it was given one. */
   readonly signal?: AbortSignal;

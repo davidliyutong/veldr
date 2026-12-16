@@ -711,10 +711,14 @@ describe('RtcHelperManager & RtcTransport', () => {
     rig.onCredit((entry) => {
       if (entry.sid === s1.sid && entry.lane === RtcLaneId.Bulk) creditSent.resolve(entry);
     });
-    s1.lanes.bulk.onMessage(() => {});
-    s1.media!.onMessage(() => {});
     rig.emitData(s1.sid, RtcLaneId.Bulk, Buffer.alloc(16 * 1024, 0x11));
-    rig.emitData(s1.sid, RtcLaneId.Media, Buffer.alloc(32 * 1024, 0x22));
+    for (const id of [1, 2, 3]) rig.emitData(s1.sid, RtcLaneId.Media, Buffer.alloc(32 * 1024, id));
+    await flush();
+    expect(rig.receivedCredits).toEqual([]);
+    s1.lanes.bulk.onMessage(() => {});
+    const media: number[] = [];
+    s1.media!.onMessage((frame) => media.push(frame[0]!));
+    expect(media).toEqual([2, 3]);
     const granted = await creditSent.promise;
     expect(granted).toEqual({ sid: s1.sid, lane: RtcLaneId.Bulk, grant: 16 * 1024 });
     expect(rig.receivedCredits.some((c) => c.lane === RtcLaneId.Media)).toBe(false);

@@ -57,6 +57,7 @@ export async function openPayloads(o: {
   agentDir: string;
   extDir: string;
   payloadDir?: string;
+  offline: boolean;
   /** False in `<slug> desktop`, whose machine builds come from its Stage 1
    * archives directory (--agent-dir) even after macOS signs the app's hub
    * executable. */
@@ -74,6 +75,7 @@ export async function openPayloads(o: {
   return payloads({
     files,
     agentDir: o.agentDir || undefined,
+    offline: o.offline,
     ...(o.logger ? { logger: o.logger } : {}),
     // The running executable is the machine build of its platform.
     ...(Bun.isStandaloneExecutable && o.ownDigest !== false ? { ownFd: ownExecutable() } : {}),

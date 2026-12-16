@@ -4,9 +4,9 @@
 import { randomBytes } from 'node:crypto';
 import { OWNER_USER } from '#kernel/access/types.ts';
 import { Fail } from '#kernel/fail.ts';
-import type { ChatFeature } from '#features/chat/hub.ts';
-import type { TerminalsFeature } from '#features/terminals/hub.ts';
-import { sanitizeBrowserCdpResult, sanitizeBrowserReadResult, sanitizeBrowserUrl } from '#features/collab/browser.ts';
+import type { ChatFeature } from '../../../plugins/chat/hub/index.ts';
+import type { TerminalsFeature } from '../../../plugins/terminals/hub/index.ts';
+import { sanitizeBrowserCdpResult, sanitizeBrowserReadResult, sanitizeBrowserUrl } from '../../../plugins/collab/hub/browser.ts';
 import {
   BrowserDeciderKind,
   DESKTOP_PRINCIPAL,
@@ -23,7 +23,7 @@ import {
   type ChatBridge,
   type CollabPrincipal,
   type TerminalBridge,
-} from '#features/collab/types.ts';
+} from '../../../plugins/collab/shared/types.ts';
 import type { Channel, ChannelHandlers } from '#kernel/channel.ts';
 import {
   desktopControlOverChannel,

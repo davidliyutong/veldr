@@ -1,46 +1,75 @@
 {
-  "comment": "API prices in USD per million tokens, by provider and model (longest prefix of the model name). tiers are matched in order by the request's prompt length: inputMax is the longest prompt of a tier, null for the last. cacheWrite is the 5-minute cache write (default: input), cacheWrite1h the 1-hour one (default: 2 x input). contextWindow is the model's context window in tokens.",
-  "weekHours": 168,
-  "monthHours": 750,
+  "comment": "API prices in USD per million tokens, by provider and model (exact id, reviewed alias or dated version). tiers are matched in order by the request's prompt length: inputMax is the longest prompt of a tier, null for the last. cacheWrite is the provider's standard cache write (defaults to input), cacheWrite1h the separate 1-hour price when reported (defaults to twice input). contextWindow is the model's context window in tokens.",
   "providers": {
     "grok": {
       "grok-4.5": {
-        "source": "https://docs.x.ai/docs/models",
-        "contextWindow": 256000,
+        "aliases": ["grok-4.5-latest", "grok-build-latest"],
+        "source": "https://docs.grok.com/developers/models/grok-4.5",
+        "contextWindow": 500000,
         "tiers": [
-          { "inputMax": 200000, "input": 2.0, "cached": 0.3, "output": 6.0 },
+          { "inputMax": 199999, "input": 2.0, "cached": 0.3, "output": 6.0 },
           { "inputMax": null, "input": 4.0, "cached": 0.6, "output": 12.0 }
         ]
       },
       "grok-4.3": {
-        "source": "https://docs.x.ai/docs/models",
-        "contextWindow": 256000,
+        "aliases": ["grok-4.3-latest"],
+        "source": "https://docs.grok.com/developers/models/grok-4.3",
+        "contextWindow": 1000000,
+        "tiers": [
+          { "inputMax": 199999, "input": 1.25, "cached": 0.2, "output": 2.5 },
+          { "inputMax": null, "input": 2.5, "cached": 0.4, "output": 5.0 }
+        ]
+      },
+      "grok-4.20": {
+        "aliases": ["grok-4.20-0309-reasoning", "grok-4.20-beta", "grok-4.20-beta-0309", "grok-4.20-beta-0309-reasoning", "grok-4.20-beta-latest", "grok-4.20-beta-latest-reasoning", "grok-4.20-beta-reasoning", "grok-4.20-reasoning", "grok-4.20-reasoning-gv2", "grok-4.20-reasoning-latest"],
+        "source": "https://docs.grok.com/developers/models/grok-4.20",
+        "contextWindow": 1000000,
         "tiers": [
           { "inputMax": 200000, "input": 1.25, "cached": 0.2, "output": 2.5 },
           { "inputMax": null, "input": 2.5, "cached": 0.4, "output": 5.0 }
         ]
       },
-      "grok-4.20": {
-        "source": "https://docs.x.ai/docs/models",
-        "contextWindow": 256000,
+      "grok-4.20-0309-non-reasoning": {
+        "aliases": ["grok-4.20-beta-0309-non-reasoning", "grok-4.20-beta-latest-non-reasoning", "grok-4.20-beta-non-reasoning", "grok-4.20-non-reasoning", "grok-4.20-non-reasoning-gv2", "grok-4.20-non-reasoning-latest"],
+        "source": "https://docs.grok.com/developers/models/grok-4.20-non-reasoning",
+        "contextWindow": 1000000,
+        "tiers": [
+          { "inputMax": 200000, "input": 1.25, "cached": 0.2, "output": 2.5 },
+          { "inputMax": null, "input": 2.5, "cached": 0.4, "output": 5.0 }
+        ]
+      },
+      "grok-4.20-multi-agent-0309": {
+        "aliases": ["grok-4.20-multi-agent", "grok-4.20-multi-agent-beta-0309", "grok-4.20-multi-agent-beta-latest", "grok-4.20-multi-agent-latest"],
+        "source": "https://docs.grok.com/developers/models/grok-4.20-multi-agent",
+        "contextWindow": 1000000,
         "tiers": [
           { "inputMax": 200000, "input": 1.25, "cached": 0.2, "output": 2.5 },
           { "inputMax": null, "input": 2.5, "cached": 0.4, "output": 5.0 }
         ]
       },
       "grok-4.7": {
-        "source": "https://docs.x.ai/docs/models/grok-4.7",
-        "contextWindow": 256000,
+        "aliases": ["grok-4.7-latest"],
+        "source": "https://docs.grok.com/developers/models/grok-4.7",
+        "contextWindow": 500000,
         "tiers": [
-          { "inputMax": 200000, "input": 2.0, "cached": 0.5, "output": 6.0 },
+          { "inputMax": 199999, "input": 2.0, "cached": 0.5, "output": 6.0 },
           { "inputMax": null, "input": 4.0, "cached": 1.0, "output": 12.0 }
         ]
       },
-      "grok-4.6": {
-        "source": "https://docs.x.ai/docs/models",
-        "contextWindow": 256000,
+      "grok-4.7-fast": {
+        "source": "https://docs.grok.com/developers/pricing",
+        "inheritDates": false,
         "tiers": [
-          { "inputMax": 200000, "input": 2.0, "cached": 0.5, "output": 6.0 },
+          { "inputMax": 199999, "input": 4.0, "cached": 1.0, "output": 12.0 },
+          { "inputMax": null, "input": 6.0, "cached": 1.5, "output": 18.0 }
+        ]
+      },
+      "grok-4.6": {
+        "aliases": ["grok-4.6-latest"],
+        "source": "https://docs.grok.com/developers/models/grok-4.6",
+        "contextWindow": 500000,
+        "tiers": [
+          { "inputMax": 199999, "input": 2.0, "cached": 0.5, "output": 6.0 },
           { "inputMax": null, "input": 4.0, "cached": 1.0, "output": 12.0 }
         ]
       }
@@ -201,6 +230,7 @@
         ]
       },
       "claude-opus-4-6": {
+        "aliases": ["claude-opus-4-6-thinking"],
         "source": "https://platform.claude.com/docs/en/about-claude/pricing",
         "contextWindow": 1000000,
         "tiers": [
@@ -229,6 +259,7 @@
         ]
       },
       "claude-opus-4": {
+        "aliases": ["claude-opus-4-1"],
         "source": "https://platform.claude.com/docs/en/about-claude/pricing",
         "contextWindow": 200000,
         "tiers": [
@@ -270,7 +301,15 @@
           }
         ]
       },
+      "claude-sonnet-4-6": {
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "contextWindow": 1000000,
+        "tiers": [
+          { "inputMax": null, "input": 3.0, "cached": 0.3, "output": 15.0, "cacheWrite": 3.75, "cacheWrite1h": 6.0 }
+        ]
+      },
       "claude-sonnet-4": {
+        "aliases": ["claude-sonnet-4-5"],
         "source": "https://platform.claude.com/docs/en/about-claude/pricing",
         "contextWindow": 200000,
         "tiers": [
@@ -286,7 +325,7 @@
       },
       "claude-haiku-5-5": {
         "source": "https://platform.claude.com/docs/en/about-claude/pricing",
-        "contextWindow": 200000,
+        "contextWindow": 1000000,
         "tiers": [
           {
             "inputMax": 100000,
@@ -322,9 +361,17 @@
       }
     },
     "codex": {
+      "gpt-6.3-astra": {
+        "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+        "contextWindow": 1050000,
+        "tiers": [
+          { "inputMax": 272000, "input": 8.0, "cached": 0.4, "output": 40.0, "cacheWrite": 10.0 },
+          { "inputMax": null, "input": 16.0, "cached": 0.8, "output": 60.0, "cacheWrite": 20.0 }
+        ]
+      },
       "gpt-6.2-astra": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "contextWindow": 1000000,
+        "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+        "contextWindow": 1050000,
         "tiers": [
           {
             "inputMax": 272000,
@@ -343,8 +390,8 @@
         ]
       },
       "gpt-6.2-sol": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "contextWindow": 1000000,
+        "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+        "contextWindow": 1050000,
         "tiers": [
           {
             "inputMax": 272000,
@@ -363,23 +410,11 @@
         ]
       },
       "gpt-5.6": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "contextWindow": 1000000,
+        "source": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
+        "contextWindow": 1050000,
         "tiers": [
-          {
-            "inputMax": 272000,
-            "input": 4.0,
-            "cached": 0.4,
-            "output": 20.0,
-            "cacheWrite": 5.0
-          },
-          {
-            "inputMax": null,
-            "input": 8.0,
-            "cached": 0.8,
-            "output": 30.0,
-            "cacheWrite": 10.0
-          }
+          { "inputMax": 272000, "input": 5.0, "cached": 0.5, "output": 30.0, "cacheWrite": 6.25 },
+          { "inputMax": null, "input": 10.0, "cached": 1.0, "output": 45.0, "cacheWrite": 12.5 }
         ]
       },
       "gpt-5.4": {
@@ -438,6 +473,34 @@
           { "inputMax": null, "input": 1.25, "cached": 0.125, "output": 10.0 }
         ]
       },
+      "gpt-5.2-codex": {
+        "source": "https://developers.openai.com/api/docs/models/gpt-5.2-codex",
+        "contextWindow": 400000,
+        "tiers": [
+          { "inputMax": null, "input": 1.75, "cached": 0.175, "output": 14.0 }
+        ]
+      },
+      "gpt-5.1-codex-max": {
+        "source": "https://developers.openai.com/api/docs/models/gpt-5.1-codex-max",
+        "contextWindow": 400000,
+        "tiers": [
+          { "inputMax": null, "input": 1.25, "cached": 0.125, "output": 10.0 }
+        ]
+      },
+      "gpt-5.1-codex": {
+        "source": "https://developers.openai.com/api/docs/models/gpt-5.1-codex",
+        "contextWindow": 400000,
+        "tiers": [
+          { "inputMax": null, "input": 1.25, "cached": 0.125, "output": 10.0 }
+        ]
+      },
+      "gpt-5-codex": {
+        "source": "https://developers.openai.com/api/docs/models/gpt-5-codex",
+        "contextWindow": 400000,
+        "tiers": [
+          { "inputMax": null, "input": 1.25, "cached": 0.125, "output": 10.0 }
+        ]
+      },
       "gpt-5.1-codex-mini": {
         "source": "https://developers.openai.com/api/docs/pricing",
         "contextWindow": 400000,
@@ -474,8 +537,8 @@
         ]
       },
       "gpt-6-astra": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "contextWindow": 1000000,
+        "source": "https://developers.openai.com/api/docs/models/gpt-6-astra",
+        "contextWindow": 1050000,
         "tiers": [
           {
             "inputMax": 272000,
@@ -494,8 +557,8 @@
         ]
       },
       "gpt-6.1-terra": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "contextWindow": 1000000,
+        "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+        "contextWindow": 1050000,
         "tiers": [
           {
             "inputMax": 272000,
@@ -514,17 +577,11 @@
         ]
       },
       "gpt-6-cyber": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "contextWindow": 1000000,
+        "source": "https://developers.openai.com/api/docs/models/gpt-6-cyber",
+        "contextWindow": 1050000,
         "tiers": [
-          {
-            "inputMax": 272000,
-            "input": 20.0,
-            "cached": 2.0,
-            "output": 100.0,
-            "cacheWrite": 25.0
-          },
-          { "inputMax": null, "input": 40.0, "cached": 4.0, "output": 150.0 }
+          { "inputMax": 272000, "input": 20.0, "cached": 2.0, "output": 100.0, "cacheWrite": 25.0 },
+          { "inputMax": null, "input": 40.0, "cached": 4.0, "output": 150.0, "cacheWrite": 50.0 }
         ]
       },
       "gpt-6-rosalind": {
@@ -548,8 +605,8 @@
         ]
       },
       "gpt-6.1-sol": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "contextWindow": 1000000,
+        "source": "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+        "contextWindow": 1050000,
         "tiers": [
           {
             "inputMax": 272000,
@@ -568,8 +625,8 @@
         ]
       },
       "gpt-6-luna": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "contextWindow": 1000000,
+        "source": "https://developers.openai.com/api/docs/models/gpt-6-luna",
+        "contextWindow": 1050000,
         "tiers": [
           {
             "inputMax": 272000,
@@ -588,8 +645,8 @@
         ]
       },
       "gpt-6-sol": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "contextWindow": 1000000,
+        "source": "https://developers.openai.com/api/docs/models/gpt-6-sol",
+        "contextWindow": 1050000,
         "tiers": [
           {
             "inputMax": 272000,
@@ -608,28 +665,16 @@
         ]
       },
       "gpt-5.6-sol": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "contextWindow": 1000000,
+        "source": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
+        "contextWindow": 1050000,
         "tiers": [
-          {
-            "inputMax": 272000,
-            "input": 4.0,
-            "cached": 0.4,
-            "output": 20.0,
-            "cacheWrite": 5.0
-          },
-          {
-            "inputMax": null,
-            "input": 8.0,
-            "cached": 0.8,
-            "output": 30.0,
-            "cacheWrite": 10.0
-          }
+          { "inputMax": 272000, "input": 5.0, "cached": 0.5, "output": 30.0, "cacheWrite": 6.25 },
+          { "inputMax": null, "input": 10.0, "cached": 1.0, "output": 45.0, "cacheWrite": 12.5 }
         ]
       },
       "gpt-5.6-terra": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "contextWindow": 1000000,
+        "source": "https://developers.openai.com/api/docs/models/gpt-5.6-terra",
+        "contextWindow": 1050000,
         "tiers": [
           {
             "inputMax": 272000,
@@ -648,8 +693,8 @@
         ]
       },
       "gpt-5.6-luna": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "contextWindow": 1000000,
+        "source": "https://developers.openai.com/api/docs/models/gpt-5.6-luna",
+        "contextWindow": 1050000,
         "tiers": [
           {
             "inputMax": 272000,
@@ -668,21 +713,24 @@
         ]
       },
       "gpt-5.6-cyber": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "contextWindow": 1000000,
+        "source": "https://developers.openai.com/api/docs/models/gpt-5.6-cyber",
+        "contextWindow": 400000,
         "tiers": [
-          {
-            "inputMax": null,
-            "input": 12.5,
-            "cached": 1.25,
-            "output": 75.0,
-            "cacheWrite": 15.625
-          }
+          { "inputMax": 272000, "input": 12.5, "cached": 1.25, "output": 75.0, "cacheWrite": 15.625 },
+          { "inputMax": null, "input": 25.0, "cached": 2.5, "output": 112.5, "cacheWrite": 31.25 }
+        ]
+      },
+      "gpt-5.5-pro": {
+        "source": "https://developers.openai.com/api/docs/models/gpt-5.5-pro",
+        "contextWindow": 1050000,
+        "tiers": [
+          { "inputMax": 272000, "input": 30.0, "cached": 30.0, "output": 180.0 },
+          { "inputMax": null, "input": 60.0, "cached": 60.0, "output": 270.0 }
         ]
       },
       "gpt-5.5": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "contextWindow": 1000000,
+        "source": "https://developers.openai.com/api/docs/models/gpt-5.5",
+        "contextWindow": 1050000,
         "tiers": [
           { "inputMax": 272000, "input": 5.0, "cached": 0.5, "output": 30.0 },
           { "inputMax": null, "input": 10.0, "cached": 1.0, "output": 45.0 }
@@ -716,6 +764,118 @@
           { "inputMax": null, "input": 0.1, "cached": 0.025, "output": 0.4 }
         ]
       },
+      "gpt-4o": {
+        "source": "https://developers.openai.com/api/docs/models/gpt-4o",
+        "contextWindow": 128000,
+        "tiers": [
+          { "inputMax": null, "input": 2.5, "cached": 1.25, "output": 10.0 }
+        ]
+      },
+      "gpt-4o-2024-05-13": {
+        "source": "https://openai.com/index/introducing-structured-outputs-in-the-api/",
+        "contextWindow": 128000,
+        "tiers": [
+          { "inputMax": null, "input": 5.0, "cached": 5.0, "output": 15.0 }
+        ]
+      },
+      "gpt-4o-mini": {
+        "source": "https://developers.openai.com/api/docs/models/gpt-4o-mini",
+        "contextWindow": 128000,
+        "tiers": [
+          { "inputMax": null, "input": 0.15, "cached": 0.075, "output": 0.6 }
+        ]
+      },
+      "gpt-4": {
+        "source": "https://developers.openai.com/api/docs/models/gpt-4",
+        "contextWindow": 8192,
+        "tiers": [
+          { "inputMax": null, "input": 30.0, "cached": 30.0, "output": 60.0 }
+        ]
+      },
+      "gpt-4-turbo": {
+        "source": "https://developers.openai.com/api/docs/models/gpt-4-turbo",
+        "contextWindow": 128000,
+        "tiers": [
+          { "inputMax": null, "input": 10.0, "cached": 10.0, "output": 30.0 }
+        ]
+      },
+      "gpt-4-1106-preview": {
+        "source": "https://openai.com/index/new-models-and-developer-products-announced-at-devday/",
+        "contextWindow": 128000,
+        "tiers": [
+          { "inputMax": null, "input": 10.0, "cached": 10.0, "output": 30.0 }
+        ]
+      },
+      "gpt-3.5-turbo": {
+        "inheritDates": false,
+        "source": "https://developers.openai.com/api/docs/models/gpt-3.5-turbo",
+        "contextWindow": 16385,
+        "tiers": [
+          { "inputMax": null, "input": 0.5, "cached": 0.5, "output": 1.5 }
+        ]
+      },
+      "gpt-3.5-turbo-0125": {
+        "source": "https://developers.openai.com/api/docs/models/gpt-3.5-turbo",
+        "contextWindow": 16385,
+        "tiers": [
+          { "inputMax": null, "input": 0.5, "cached": 0.5, "output": 1.5 }
+        ]
+      },
+      "gpt-3.5-turbo-0613": {
+        "source": "https://developers.openai.com/api/docs/deprecations",
+        "tiers": [
+          { "inputMax": null, "input": 1.5, "cached": 1.5, "output": 2.0 }
+        ]
+      },
+      "gpt-3.5-turbo-1106": {
+        "source": "https://openai.com/index/new-embedding-models-and-api-updates/",
+        "contextWindow": 16385,
+        "tiers": [
+          { "inputMax": null, "input": 1.0, "cached": 1.0, "output": 2.0 }
+        ]
+      },
+      "gpt-3.5-turbo-16k": {
+        "source": "https://openai.com/index/function-calling-and-other-api-updates/",
+        "contextWindow": 16385,
+        "tiers": [
+          { "inputMax": null, "input": 3.0, "cached": 3.0, "output": 4.0 }
+        ]
+      },
+      "o1": {
+        "source": "https://developers.openai.com/api/docs/models/o1",
+        "contextWindow": 200000,
+        "tiers": [
+          { "inputMax": null, "input": 15.0, "cached": 7.5, "output": 60.0 }
+        ]
+      },
+      "o1-pro": {
+        "source": "https://developers.openai.com/api/docs/models/o1-pro",
+        "contextWindow": 200000,
+        "tiers": [
+          { "inputMax": null, "input": 150.0, "cached": 150.0, "output": 600.0 }
+        ]
+      },
+      "o3": {
+        "source": "https://developers.openai.com/api/docs/models/o3",
+        "contextWindow": 200000,
+        "tiers": [
+          { "inputMax": null, "input": 2.0, "cached": 0.5, "output": 8.0 }
+        ]
+      },
+      "o3-mini": {
+        "source": "https://developers.openai.com/api/docs/models/o3-mini",
+        "contextWindow": 200000,
+        "tiers": [
+          { "inputMax": null, "input": 1.1, "cached": 0.55, "output": 4.4 }
+        ]
+      },
+      "o3-pro": {
+        "source": "https://developers.openai.com/api/docs/models/o3-pro",
+        "contextWindow": 200000,
+        "tiers": [
+          { "inputMax": null, "input": 20.0, "cached": 20.0, "output": 80.0 }
+        ]
+      },
       "o4-mini": {
         "source": "https://developers.openai.com/api/docs/pricing",
         "contextWindow": 200000,
@@ -733,17 +893,17 @@
         ]
       },
       "gemini-4-argon": {
-        "source": "https://ai.google.dev/gemini-api/docs/pricing",
+        "source": "https://aistudio.google.com/docs/pricing",
         "contextWindow": 1048576,
         "tiers": [
-          { "inputMax": null, "input": 2.0, "cached": 0.1, "output": 10.0 }
+          { "inputMax": null, "input": 4.0, "cached": 0.2, "output": 20.0 }
         ]
       },
       "gemini-4-carbon": {
-        "source": "https://ai.google.dev/gemini-api/docs/pricing",
+        "source": "https://aistudio.google.com/docs/pricing",
         "contextWindow": 1048576,
         "tiers": [
-          { "inputMax": null, "input": 2.0, "cached": 0.1, "output": 10.0 }
+          { "inputMax": null, "input": 4.0, "cached": 0.2, "output": 20.0 }
         ]
       },
       "gemini-4-hydrogen": {
@@ -761,6 +921,7 @@
         ]
       },
       "gemini-3.8-flash": {
+        "aliases": ["gemini-3.8-flash-n"],
         "source": "https://ai.google.dev/gemini-api/docs/pricing",
         "contextWindow": 1048576,
         "tiers": [
@@ -796,6 +957,7 @@
         ]
       },
       "gemini-3.1-pro": {
+        "aliases": ["gemini-3.1-pro-preview"],
         "source": "https://ai.google.dev/gemini-api/docs/pricing",
         "contextWindow": 1048576,
         "tiers": [
@@ -816,6 +978,14 @@
         "tiers": [
           { "inputMax": 200000, "input": 2.0, "cached": 0.2, "output": 12.0 },
           { "inputMax": null, "input": 4.0, "cached": 0.4, "output": 18.0 }
+        ]
+      },
+      "gemini-3-flash-preview": {
+        "source": "https://aistudio.google.com/docs/models/gemini-3-flash-preview",
+        "contextWindow": 1048576,
+        "inheritDates": false,
+        "tiers": [
+          { "inputMax": null, "input": 0.5, "cached": 0.05, "output": 3.0 }
         ]
       },
       "gemini-3-flash": {
@@ -855,22 +1025,23 @@
     },
     "kimi": {
       "kimi-k3.1-pro-highspeed": {
-        "source": "https://platform.moonshot.ai/docs/pricing/chat",
-        "contextWindow": 262144,
+        "source": "https://platform.kimi.ai/docs/pricing/chat",
+        "contextWindow": 1048576,
         "tiers": [
           { "inputMax": null, "input": 4.0, "cached": 0.2, "output": 20.0 }
         ]
       },
       "kimi-k3.1-pro": {
-        "source": "https://platform.moonshot.ai/docs/pricing/chat",
-        "contextWindow": 262144,
+        "source": "https://platform.kimi.ai/docs/pricing/chat",
+        "contextWindow": 1048576,
         "tiers": [
           { "inputMax": null, "input": 2.0, "cached": 0.2, "output": 10.0 }
         ]
       },
       "kimi-k3": {
-        "source": "https://platform.moonshot.ai/docs/pricing/chat",
-        "contextWindow": 262144,
+        "aliases": ["kimi-k3-256k"],
+        "source": "https://platform.kimi.ai/docs/pricing/chat",
+        "contextWindow": 1048576,
         "tiers": [
           { "inputMax": null, "input": 3.0, "cached": 0.3, "output": 15.0 }
         ]

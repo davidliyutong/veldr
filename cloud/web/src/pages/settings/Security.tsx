@@ -4,8 +4,8 @@
 // code, and for the password when the account has one.
 import { useState, type FormEvent } from 'react';
 import { ShieldCheck, ShieldOff } from 'lucide-react';
-import { CopyButton } from '../../../../../web/src/ui/CopyButton.tsx';
-import { Section } from '../../../../../web/src/ui/Section.tsx';
+import { CopyButton } from '@workspace/ui/CopyButton';
+import { Section } from '@workspace/ui/Section';
 import { api, type TotpSetupResponse } from '../../api/index.ts';
 import { FormDialog } from '../../components/dialogs.tsx';
 import { ActionButton, Field, PasswordInput, TextInput } from '../../components/fields.tsx';

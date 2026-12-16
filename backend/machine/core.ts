@@ -8,9 +8,10 @@
 // one runs is never stored; the socket and the pty-holders tell. The core
 // and its programs belong to the user's account, not to the node: they keep
 // running when the node exits, until the stop action, which only an
-// instance's own command gives (`node stop --terminal-core`, op hc stop).
+// instance's own command gives, or an explicit offline transition.
 import { connect } from 'node:net';
 import { join } from 'node:path';
+import { LAYOUT_DOCUMENT } from '#shared/lib/layout.ts';
 import { SLUG } from '#shared/lib/brand.ts';
 import { discard, type Logger } from '#shared/lib/log.ts';
 import * as hostid from '#shared/host/hostid.ts';
@@ -19,13 +20,10 @@ import type { CoreChoice, CoreKind, HCStatus } from '#shared/proto/agentproto/in
 import { coreKindOf, probe, type Hello } from '#shared/proto/hc/index.ts';
 import type { Carried } from './exefile.ts';
 import { HerdrCore } from './herdrcore.ts';
+import { inventoryOf } from './coreinventory.ts';
 import { dialHC } from './hidden.ts';
 import { InternalCore } from './termcore/backend.ts';
 import { TermcoreStore, termcoreDbPath } from './termcore/store.ts';
-
-/** The clients' layout of the terminals, a document of the core
- * (web/src/term/layout.ts LAYOUT_DOCUMENT). */
-const LAYOUT_DOCUMENT = 'layout';
 
 export { validDigest } from './exefile.ts';
 
@@ -63,10 +61,6 @@ export class TerminalCore {
   readonly logger: Logger;
   /** Installs, starts and stops run one at a time. */
   private op: Promise<unknown> = Promise.resolve();
-  /** A new herdr-core executable has replaced the running core's and needs
-   * a restart. */
-  pendingRestart = '';
-
   constructor(instance: string, dirs: Dirs, o: TerminalCoreOptions = {}) {
     this.instance = instance;
     this.dirs = dirs;
@@ -80,7 +74,6 @@ export class TerminalCore {
       carry: o.carryPtyHolder,
       holderBin: o.ptyHolderBin,
       env: o.env,
-      answering: async () => (await this.hello()) !== null,
     });
   }
 
@@ -125,25 +118,29 @@ export class TerminalCore {
   }
 
   /** The core to use: the one that runs; the node's own when pty-holders of
-   * the instance are alive (it adopts them); else the one pref asks for,
-   * auto taking the node's own when this build has a pty-holder, else
+   * the instance are alive or this build carries the holder; in development,
+   * auto takes the node's own when it has a pty-holder, else
    * herdr-core, which the hub can upload when the build carries none. */
   async choose(pref: CoreChoice = 'auto', signal?: AbortSignal): Promise<CoreChoiceResult> {
     const now = await this.running(signal);
     if (now) return { kind: now, running: true };
     if (await this.internal.hasHolders()) return { kind: 'internal', running: false };
-    if (pref === 'internal' || pref === 'herdr-core') return { kind: pref, running: false };
+    // Release builds carry the holder. An old hub's stored preference must
+    // not resurrect an external core after an offline transition.
+    if (pref === 'internal' || (await this.internal.embedded())) return { kind: 'internal', running: false };
+    if (pref === 'herdr-core') return { kind: pref, running: false };
     if (await this.internal.available()) return { kind: 'internal', running: false };
     return { kind: 'herdr-core', running: false };
   }
 
   /** Whether a core answers, which, and the executables of both. */
-  async status(signal?: AbortSignal, pref: CoreChoice = 'auto'): Promise<HCStatus> {
+  async status(signal?: AbortSignal, pref: CoreChoice = 'auto', inventory = false): Promise<HCStatus> {
     const h = await this.hello(signal);
     const kind = h ? kindOf(h) : (await this.choose(pref, signal)).kind;
     const herdr = await this.herdr.facts();
     return {
       atomic_ensure: true,
+      ...(inventory ? { inventory: await inventoryOf(this.instance, this.socket, h, LAYOUT_DOCUMENT, signal) } : {}),
       ...(kind === 'herdr-core' ? herdr : {}),
       running: h !== null,
       ...(h ? { version: h.version } : {}),
@@ -172,7 +169,10 @@ export class TerminalCore {
     if (!this.internal.running) {
       const now = await this.running(signal);
       if (now === 'herdr-core') {
+        // This is an explicit stop. A broken layout must not prevent an
+        // administrator from shutting down a running legacy core.
         await this.carryOver(signal).catch((e) => this.logger(`termcore: carry over herdr-core's layout: ${(e as Error).message}`));
+        signal?.throwIfAborted();
         await this.herdr.stop(signal);
         return true;
       }
@@ -192,17 +192,25 @@ export class TerminalCore {
     let layout: unknown = null;
     let addresses: string[] = [];
     try {
-      layout = (await conn.call<{ value?: unknown }>('doc.get', { name: LAYOUT_DOCUMENT }, { signal })).value ?? null;
-      addresses = ((await conn.call<{ terminals?: Array<{ address: string }> }>('terminal.list', {}, { signal })).terminals ?? []).map(
-        (t) => t.address,
-      );
+      const doc = await conn.call<{ version: number; value?: unknown }>('doc.get', { name: LAYOUT_DOCUMENT }, { signal });
+      const list = await conn.call<{ terminals?: Array<{ address: string }> }>('terminal.list', { all: true }, { signal });
+      if (
+        !Number.isSafeInteger(doc.version) ||
+        doc.version < 0 ||
+        (doc.version > 0 && doc.value === null) ||
+        doc.value === undefined ||
+        !Array.isArray(list.terminals) ||
+        list.terminals.some((t) => typeof t?.address !== 'string' || !t.address)
+      )
+        throw new Error('incomplete terminal core snapshot');
+      layout = doc.value;
+      addresses = list.terminals.map((t) => t.address);
     } finally {
       conn.close();
     }
     const store = TermcoreStore.open(termcoreDbPath(this.dirs.base));
     try {
-      for (const a of addresses) store.ensureNextAddressAbove(a);
-      if (layout !== null) store.setDoc(LAYOUT_DOCUMENT, layout);
+      store.importLegacyLayout(layout, addresses, signal);
     } finally {
       store.close();
     }

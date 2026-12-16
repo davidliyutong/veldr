@@ -1,17 +1,10 @@
-// Paired device management HTTP routes (backend-owned; PLAN.md §6.3, §6.5):
-//
-//   GET    /api/devices         list paired devices, the ones online, and the hub identity public key (admin)
-//   DELETE /api/devices/:did    revoke & delete paired device and close active sessions (admin, audited)
-//   PUT    /api/push/target     the calling phone's own push target: its Cloud routing id (mobile, audited when it changes)
-//   DELETE /api/push/target     clears the calling phone's routing id (mobile, audited when it changes)
-//   PUT    /api/push/presence   whether the calling phone shows its app, for the session it came over (mobile, not audited)
-//
 // The push routes act on the device of the hublink session the request came
 // over (Peer.deviceId, from its Noise handshake), never on one a request
 // names (docs/features/53-mobile-pwa.md#notifications); the presence, on that
 // session itself (Peer.presence).
+import type { PairedDevicesSnapshot, RevokeDeviceResult } from '../../../packages/hub-contract/src/remote.ts';
 import { z } from 'zod';
-import { requireAdmin, type Access } from '../access/index.ts';
+import type { Access } from '../access/index.ts';
 import { Fail, forbidden } from '../fail.ts';
 import { jsonBody, routeMeta, type Http } from '../http/app.ts';
 import type { Ctx } from '../http/env.ts';
@@ -24,20 +17,9 @@ import {
   type PairedDevices,
 } from './index.ts';
 
-export const DEVICES_ROUTE_OWNER = 'backend' as const;
-
-export const DEVICES_ROUTES_META = [
-  { method: 'GET', path: '/api/devices', owner: DEVICES_ROUTE_OWNER },
-  { method: 'DELETE', path: '/api/devices/:did', owner: DEVICES_ROUTE_OWNER },
-  { method: 'PUT', path: '/api/push/target', owner: DEVICES_ROUTE_OWNER },
-  { method: 'DELETE', path: '/api/push/target', owner: DEVICES_ROUTE_OWNER },
-  { method: 'PUT', path: '/api/push/presence', owner: DEVICES_ROUTE_OWNER },
-] as const;
-
 export interface DeviceRoutesDeps {
   identity: HubIdentity;
-  devices: PairedDevices;
-  access?: Access;
+  access: Access;
   /** The ids of the paired devices with an open hublink session. */
   online?: () => readonly string[];
 }
@@ -58,7 +40,7 @@ function callingPhone(c: Ctx, devices: PairedDevices): PairedDevice {
   const device = id ? devices.get(id) : undefined;
   if (!device) throw forbidden();
   if (c.var.deviceClass !== 'mobile' || device.deviceClass !== 'mobile') {
-    throw new Fail('device_class_denied', 403, 'push targets are for mobile devices');
+    throw new Fail('push_unavailable', 409, 'push targets are for mobile devices');
   }
   return device;
 }
@@ -66,12 +48,12 @@ function callingPhone(c: Ctx, devices: PairedDevices): PairedDevice {
 /** Registers /api/devices and /api/push/target routes on http. */
 export function deviceRoutes(http: Http, deps: DeviceRoutesDeps): void {
   const { app } = http;
-  const { identity, devices, access, online } = deps;
-  const devicesMeta = routeMeta({ owner: DEVICES_ROUTE_OWNER, operation: 'access' });
-  const pushMeta = routeMeta({ owner: DEVICES_ROUTE_OWNER, operation: 'attention', isBootstrapRead: true });
+  const { identity, access, online } = deps;
+  const { devices } = access;
+  const devicesMeta = routeMeta({ owner: 'backend', operation: 'access' });
+  const pushMeta = routeMeta({ owner: 'backend', operation: 'attention' });
 
   app.get('/api/devices', devicesMeta, (c) => {
-    requireAdmin(c);
     return c.json({
       hubId: identity.hubId,
       pubkey: identity.publicKeyHex,
@@ -80,10 +62,10 @@ export function deviceRoutes(http: Http, deps: DeviceRoutesDeps): void {
       maxDevices: MAX_PAIRED_DEVICES,
       devices: devices.list(),
       online: [...(online?.() ?? [])],
-    });
+    } satisfies PairedDevicesSnapshot);
   });
 
-  app.delete('/api/devices/:did', devicesMeta, http.mutating('device.revoke', {}, 'admin'), (c) => {
+  app.delete('/api/devices/:did', devicesMeta, http.mutating('device.revoke'), (c) => {
     const did = c.req.param('did') ?? '';
     const { device, disconnected } = devices.revoke(did);
     Object.assign(c.var.audit, {
@@ -93,20 +75,18 @@ export function deviceRoutes(http: Http, deps: DeviceRoutesDeps): void {
       disconnected,
       via: 'http',
     });
-    access?.notify('devices');
+    access.notify('devices');
     return c.json({
       rev: devices.rev,
       revoked: device.id,
       disconnected,
-    });
+    } satisfies RevokeDeviceResult);
   });
 
-  // Any paired phone that may read the hub sets its own target: what it is
-  // told of is still only what its user may view (kernel/devices/push.ts).
   app.put(
     '/api/push/target',
     pushMeta,
-    http.mutating('device.push', { state: 'set' }, 'view'),
+    http.mutating('device.push', { state: 'set' }),
     jsonBody(pushTargetSchema, { limit: 4096 }),
     (c) => {
       const device = callingPhone(c, devices);
@@ -126,7 +106,7 @@ export function deviceRoutes(http: Http, deps: DeviceRoutesDeps): void {
     },
   );
 
-  app.delete('/api/push/target', pushMeta, http.mutating('device.push', { state: 'cleared' }, 'view'), (c) => {
+  app.delete('/api/push/target', pushMeta, http.mutating('device.push', { state: 'cleared' }), (c) => {
     const device = callingPhone(c, devices);
     c.var.audit.device = device.id;
     const held = devices.pushOf(device.id);

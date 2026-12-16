@@ -3,7 +3,7 @@
 // asks; its key can be copied to compare with what the device shows.
 import { useCallback, useMemo, useState } from 'react';
 import { Copy, ShieldOff } from 'lucide-react';
-import { copyWithFeedback } from '../../../../../web/src/ui/toast.ts';
+import { copyWithFeedback } from '@workspace/ui/toast';
 import { api, type CloudDevice } from '../../api/index.ts';
 import { ConfirmDialog, type ConfirmRequest } from '../../components/dialogs.tsx';
 import { RefreshAction } from '../../components/fields.tsx';

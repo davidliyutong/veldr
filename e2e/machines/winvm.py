@@ -33,6 +33,7 @@ Commands:
 import argparse
 import atexit
 import base64
+from contextlib import ExitStack
 import importlib.util
 import json
 import os
@@ -659,20 +660,86 @@ def run_windows_tests(ssh_base, suite, dist):
     run_id = secrets.token_hex(4)
     rdir = f'{PREFIX}-test-{run_id}'
     log(f'uploading repository snapshot to Windows ({rdir})')
+    subprocess.run(ssh_base + [f'cmd /c "mkdir %USERPROFILE%\\{rdir}"'], stdin=DEVNULL, check=True)
+    try:
+        return run_windows_snapshot(ssh_base, suite, dist, rdir)
+    finally:
+        log(f'cleaning remote Windows dir {rdir}')
+        subprocess.run(ssh_base + [f'cmd /c "rmdir /s /q %USERPROFILE%\\{rdir}"'], stdout=DEVNULL, stderr=DEVNULL)
+
+
+def windows_test_script(suite, dist):
+    """One snapshot and installation for the selected suites. Only a failed
+    prerequisite blocks a suite. Each child keeps its own errexit semantics."""
+    steps = [r'''#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+declare -A result
+summary=()
+failed=0
+step() {
+  local name=$1 needs=$2 script=$3 dep blocked=
+  for dep in $needs; do
+    if [[ ${result[$dep]} != PASS ]]; then blocked+=" $dep"; fi
+  done
+  echo "==> Windows $name"
+  if [[ -n $blocked ]]; then
+    result[$name]="BLOCKED by$blocked"
+  elif bash -euo pipefail -c "$script"; then
+    result[$name]=PASS
+  else
+    result[$name]="FAIL (exit $?)"
+  fi
+  if [[ ${result[$name]} != PASS ]]; then failed=1; fi
+  summary+=("$name  ${result[$name]}")
+  echo "$name  ${result[$name]}"
+}
+''']
+
+    def step(name, needs, script):
+        steps.append(f'step {name} {shlex.quote(needs)} {shlex.quote(script)}')
+
+    if suite in ('all', 'hub', 'web', 'desktop'):
+        step('backend-deps', '', 'pnpm -C backend install --frozen-lockfile')
+    if suite in ('all', 'web', 'desktop'):
+        step('client-deps', '', 'bash scripts/install-client-packages.sh' + (' desktop' if suite == 'desktop' else ''))
+    if suite in ('all', 'hub'):
+        # Keep the cold Go toolchain download outside the loopback deadline.
+        step('rtc', '', 'rtc_arch=$(bun -p \'process.arch === "x64" ? "amd64" : process.arch\')\n'
+             'bash native/build.sh host rtc "$PWD/dist/native/rtc-windows-$rtc_arch.exe"')
+        step('hub', 'backend-deps rtc', 'EXTENDED_TESTS=1 pnpm -C backend test:hub')
+    if suite in ('all', 'web'):
+        step('vt', 'backend-deps', 'bun backend/scripts/fetch-deps.ts --only vt')
+        step('renderer-deps', 'client-deps', 'pnpm -C renderer install --frozen-lockfile')
+        step('renderer', 'vt renderer-deps', 'EXTENDED_TESTS=1 pnpm -C renderer test')
+    if suite in ('all', 'desktop'):
+        step('desktop-deps', 'client-deps', 'pnpm -C desktop install --frozen-lockfile')
+        step('desktop', 'backend-deps desktop-deps', 'EXTENDED_TESTS=1 pnpm -C desktop test')
+    if suite in ('all', 'app'):
+        # Packaging also supports a standalone build from an empty snapshot.
+        needs = 'backend-deps renderer-deps desktop-deps vt' if suite == 'all' else ''
+        step('app', needs, 'bash scripts/desktop.sh ' + ('dist' if dist else 'app'))
+    steps.extend(['echo "==> Windows summary"', 'printf "%s\\n" "${summary[@]}"', 'exit "$failed"'])
+    return '\n'.join(steps) + '\n'
+
+
+def run_windows_snapshot(ssh_base, suite, dist, rdir):
     # Package tracked + untracked non-ignored files cleanly without node_modules/dist.
     files = subprocess.run(
         ['git', '-C', REPO_ROOT, 'ls-files', '-co', '--exclude-standard', '-z'],
         stdout=subprocess.PIPE, check=True,
     ).stdout.split(b'\0')
-    files = [f.decode('utf-8') for f in files if f]
-    with tempfile.NamedTemporaryFile('w', delete=False) as flist:
-        flist.write('\n'.join(files) + '\n')
+    files = [os.fsdecode(f) for f in files if f and os.path.lexists(os.path.join(REPO_ROOT, os.fsdecode(f)))]
+    # Suites select commands, not source directories. Shared contracts,
+    # spec data and plugin implementations can move independently.
+    with tempfile.NamedTemporaryFile('wb', delete=False) as flist:
+        flist.write(b'\0'.join(os.fsencode(f) for f in files) + b'\0')
         flist_path = flist.name
     try:
-        tar = subprocess.Popen(tar_create_cmd() + ['-C', REPO_ROOT, '-T', flist_path, '-cf', '-'], stdout=subprocess.PIPE, env=ENV)
+        tar = subprocess.Popen(tar_create_cmd() + ['-C', REPO_ROOT, '--null', '-T', flist_path, '-cf', '-'], stdout=subprocess.PIPE, env=ENV)
         try:
             r = subprocess.run(
-                ssh_base + [f'cmd /c "mkdir %USERPROFILE%\\{rdir} && tar -xf - -C %USERPROFILE%\\{rdir}"'],
+                ssh_base + [f'cmd /c "tar -xf - -C %USERPROFILE%\\{rdir}"'],
                 stdin=tar.stdout,
             )
         finally:
@@ -683,22 +750,14 @@ def run_windows_tests(ssh_base, suite, dist):
     finally:
         os.remove(flist_path)
 
-    steps = []
-    if suite in ('all', 'hub'):
-        steps.append('pnpm -C backend install --frozen-lockfile && EXTENDED_TESTS=1 pnpm -C backend test:hub')
-    if suite in ('all', 'web'):
-        steps.append('pnpm -C web install --frozen-lockfile && EXTENDED_TESTS=1 pnpm -C web test')
-    if suite in ('all', 'desktop'):
-        steps.append('pnpm -C desktop install --frozen-lockfile && EXTENDED_TESTS=1 pnpm -C desktop test')
-    if suite in ('all', 'app'):
-        steps.append('scripts/desktop.sh ' + ('dist' if dist else 'app'))
-    script_body = '#!/usr/bin/env bash\nset -euo pipefail\ncd "$(dirname "$0")"\n' + '\n'.join(steps) + '\n'
+    script_body = windows_test_script(suite, dist)
     with tempfile.TemporaryDirectory() as sdir:
+        payload = ['.winvm-run.sh']
         spath = os.path.join(sdir, '.winvm-run.sh')
         with open(spath, 'w', newline='\n') as sf:
             sf.write(script_body)
         os.chmod(spath, 0o755)
-        tar2 = subprocess.Popen(tar_create_cmd() + ['-C', sdir, '-cf', '-', '.winvm-run.sh'], stdout=subprocess.PIPE, env=ENV)
+        tar2 = subprocess.Popen(tar_create_cmd() + ['-C', sdir, '-cf', '-', *payload], stdout=subprocess.PIPE, env=ENV)
         try:
             r_put = subprocess.run(
                 ssh_base + [f'cmd /c "tar -xf - -C %USERPROFILE%\\{rdir}"'],
@@ -710,16 +769,10 @@ def run_windows_tests(ssh_base, suite, dist):
         if tar2.returncode or r_put.returncode:
             raise Fail(f'failed to upload runner script to Windows (tar={tar2.returncode}, ssh={r_put.returncode})')
 
-    rc = 1
-    try:
-        log(f'running Windows suite={suite} (dist={dist})')
-        rc = subprocess.run(
-            ssh_base + [f'cmd /c "cd /d %USERPROFILE%\\{rdir} && "%ProgramFiles%\\Git\\bin\\bash.exe" -l .winvm-run.sh"'],
-        ).returncode
-    finally:
-        log(f'cleaning remote Windows dir {rdir}')
-        subprocess.run(ssh_base + [f'cmd /c "rmdir /s /q %USERPROFILE%\\{rdir}"'], stdout=DEVNULL, stderr=DEVNULL)
-    return rc
+    log(f'running Windows suite={suite} (dist={dist})')
+    return subprocess.run(
+        ssh_base + [f'cmd /c "cd /d %USERPROFILE%\\{rdir} && "%ProgramFiles%\\Git\\bin\\bash.exe" -l .winvm-run.sh"'],
+    ).returncode
 
 
 # ---------------------------------------------------------------- GCE Windows host
@@ -981,7 +1034,7 @@ def gce_update_script():
                f'--metadata-from-file=windows-startup-script-ps1={script}', quiet=True)
 
 
-def gce_start(timeout):
+def gce_start(timeout, cleanup=None):
     """Starts the host with the startup script of the working tree and waits
     until it has prepared itself and answers ssh. True when it was stopped."""
     gce_cfg()
@@ -994,6 +1047,10 @@ def gce_start(timeout):
     since = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime())
     log(f'starting {GCE_INSTANCE}')
     gcloud('compute', 'instances', 'start', GCE_INSTANCE, f'--zone={GCE_ZONE}', quiet=True)
+    # The VM already bills while waiting for provisioning or SSH. Bind
+    # cleanup as soon as this command has started it, even on timeout.
+    if cleanup is not None:
+        cleanup.callback(gce_stop)
     gce_wait_prepared(since, timeout)
     gce_wait_ssh()
     return True
@@ -1176,14 +1233,11 @@ def main():
         if a.host:
             # The GCE host (WINVM_GCE_INSTANCE) is started when stopped, and
             # stopped again after the tests unless --keep.
-            started = a.host == GCE_INSTANCE and gce_start(a.timeout)
-            try:
+            with ExitStack() as cleanup:
                 if a.host == GCE_INSTANCE:
+                    gce_start(a.timeout, None if a.keep else cleanup)
                     gce_check()
                 return run_windows_tests(win_ssh_prefix(host=a.host), a.suite, a.dist)
-            finally:
-                if started and not a.keep:
-                    gce_stop()
         st = None
         if a.dockur:
             st = up_dockur(a.memory, a.cpus, a.rdp, a.version, a.timeout)

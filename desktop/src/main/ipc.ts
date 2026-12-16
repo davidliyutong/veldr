@@ -1,21 +1,28 @@
 // Registration of all allowlisted desktopShell IPC endpoints via createIpcRouter.
-import { app, ipcMain, session, shell, type WebContents } from 'electron';
+import { app, dialog, ipcMain, session, shell, type WebContents } from 'electron';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { isWebAppIcon } from '../../../web/src/host/contract';
+import { isWebAppIcon, type InspectionGrant } from '@workspace/desktop-contract';
+import type { ShellKey } from '@workspace/desktop-contract/shell';
 import { channels } from '../bridge';
+import { clearSiteData } from '../browser/sessionPolicy';
+import { dockNativeViews } from '../nativeDock';
+import { captureWindow } from './capture';
+import { pairedInspection } from '../pairedInspection';
 import { pointInBounds } from '../detached';
 import { hapticPath, hapticsFor, loadHaptic } from '../haptics';
 import { ENV_PREFIX, nodeInstance, userHome } from '../hub';
-import { createIpcRouter } from '../ipcContract';
+import { createIpcRouter, type ResolvedIpcSender } from '../ipcContract';
 import { parseDisabled } from '../menu';
 import { isTrustedTopFrame } from '../policy';
 import { bundleOf, privacyActions, terminalCoreExecutable } from '../privacy';
-import { applyDisabled } from './menu';
+import { translateFor } from './prefs';
+import { syncMenuEnabled } from './menu';
 import {
-  detachedForContents,
+  broadcastDiagnostic,
+  windowForContents,
   hubIdOf,
-  resolveTargetWindowId,
+  MAIN_WINDOW_ID,
   windowIdOf,
   windowModeFor,
   windowOriginFor,
@@ -31,54 +38,223 @@ export function registerMainIpc(state: MainState, windows: WindowController): vo
     origin: state.origin,
     platform: state.platform,
     resolveWindow(sender) {
-      if (state.mainWindow && !state.mainWindow.isDestroyed() && sender === state.mainWindow.webContents) {
-        return { window: 'main', mode: windowModeFor(state.mainHubId) };
-      }
-      const det = detachedForContents(state, sender as WebContents);
-      return det ? { window: 'detached', mode: windowModeFor(det.hubId), detached: det } : undefined;
+      const entry = windowForContents(state, sender as WebContents);
+      if (!entry) return;
+      const mode = windowModeFor(entry.hubId);
+      return entry.kind === 'main' ? { window: 'main', mode } : { window: 'detached', mode, detached: entry };
     },
     allowOrigin(frame, mainFrame, resolved) {
       return isTrustedTopFrame(frame, mainFrame, windowOriginFor(state, hubIdOf(state, resolved)));
     },
   });
 
-  ipc.on('menu.setDisabled', (_ctx, value) => {
+  const owner = (ctx: ResolvedIpcSender<DetachedEntry>) => {
+    const entry = state.windows.get(windowIdOf(ctx));
+    return entry?.win.webContents === ctx.sender ? entry : undefined;
+  };
+  ipc.on('menu.setDisabled', (ctx, value) => {
+    const entry = owner(ctx);
     const next = parseDisabled(value);
-    if (next) applyDisabled(state, next);
+    if (!entry || !next) return;
+    entry.disabledCommands = next;
+    syncMenuEnabled(state);
   });
 
-  ipc.on('closeConfirm.setUnsaved', (ctx, n) => {
-    if (ctx.window === 'main') state.guard?.setUnsaved(n);
-    else ctx.detached?.guard.setUnsaved(n);
-  });
-
-  ipc.on('closeConfirm.answer', (ctx, value) => {
-    if (ctx.window === 'main') state.guard?.answer(value);
-    else ctx.detached?.guard.answer(value);
-  });
+  ipc.on('closeConfirm.setUnsaved', (ctx, n) => owner(ctx)?.guard.setUnsaved(n));
+  ipc.on('closeConfirm.answer', (ctx, value) => owner(ctx)?.guard.answer(value));
 
   ipc.handle('windows.openTab', (ctx, req) => windows.openDetachedTabWindow(req, hubIdOf(state, ctx)));
 
-  ipc.on('windows.focusMain', (ctx) => {
+  ipc.handle('windows.dock', (ctx) => {
     const det = ctx.detached;
-    if (det) {
-      // Detached window is docking back into main: skip its close guard so
-      // window.close() does not steal focus back from mainWindow.
-      det.docking = true;
-      clearTimeout(det.dockTimer);
-      det.dockTimer = setTimeout(() => {
-        det.docking = false;
-        det.dockTimer = undefined;
-      }, 2000);
+    const main = state.mainWindow;
+    if (
+      !state.serving ||
+      !det ||
+      det.hubId !== state.mainHubId ||
+      state.quitting ||
+      state.quitAfterClose ||
+      state.switchingMainWindow ||
+      !main ||
+      main.isDestroyed() ||
+      main.webContents.isDestroyed()
+    )
+      return false;
+    if (!dockNativeViews(windowIdOf(ctx), MAIN_WINDOW_ID, [state.browserHost, state.vscodeHost])) return false;
+    // Only a committed move may bypass the detached window's close prompt.
+    clearTimeout(det.dockTimer);
+    det.dockTimer = setTimeout(() => {
+      det.dockTimer = undefined;
+    }, 2000);
+    try {
       windows.showMain();
-      return;
+    } catch {
+      // Failure to focus cannot reverse the committed transfer.
     }
-    windows.showMain();
+    return true;
   });
 
   ipc.handle('windows.isOverMain', (_ctx, { x, y }) => {
     if (!state.mainWindow || state.mainWindow.isDestroyed() || !state.mainWindow.isVisible()) return false;
     return pointInBounds(x, y, state.mainWindow.getBounds());
+  });
+
+  let bound: WebContents | undefined;
+  ipc.handle('inspection.offer', (ctx) => {
+    const channel = state.layoutScope;
+    if (!channel || channel.paired !== (ctx.mode === 'remote')) return false;
+    const session = channel.session;
+    const win = state.mainWindow;
+    if (!session || !win || win.isDestroyed() || win.webContents !== ctx.sender) return false;
+    const hub = state.mainHubId;
+    const remote = channel.paired && state.remoteHubs ? pairedInspection(hub, state.remoteHubs) : undefined;
+    if (channel.paired && !remote) return false;
+    const contents = win.webContents;
+    const frame = contents.mainFrame;
+    if (
+      !session.offer({
+        current: () =>
+          !state.quitting &&
+          !state.switchingMainWindow &&
+          state.mainWindow === win &&
+          !win.isDestroyed() &&
+          !contents.isDestroyed() &&
+          contents.mainFrame === frame &&
+          state.mainHubId === hub &&
+          (!remote || remote()),
+        capture: channel.capture ? (plan) => captureWindow(win, plan) : undefined,
+        ...(channel.paired
+          ? { kind: 'paired' as const }
+          : {
+              kind: 'local' as const,
+              actionFocused: channel.sidebar || channel.pluginSwitch ? () => win.isFocused() && contents.isFocused() : undefined,
+            }),
+      })
+    )
+      return false;
+    if (!bound) {
+      bound = contents;
+      contents.once('destroyed', session.stop);
+      contents.once('render-process-gone', session.stop);
+      const navigation = (details: { isMainFrame: boolean }) => {
+        if (details.isMainFrame) session.stop();
+      };
+      contents.on('did-start-navigation', navigation);
+      win.once('hide', session.stop);
+      win.once('minimize', session.stop);
+      session.signal.addEventListener(
+        'abort',
+        () => {
+          bound = undefined;
+          if (!contents.isDestroyed()) {
+            contents.off('destroyed', session.stop);
+            contents.off('render-process-gone', session.stop);
+            contents.off('did-start-navigation', navigation);
+          }
+          if (!win.isDestroyed()) {
+            win.off('hide', session.stop);
+            win.off('minimize', session.stop);
+          }
+        },
+        { once: true },
+      );
+    }
+    return bound === contents;
+  });
+  ipc.handle('inspection.allow', (ctx, scope) => {
+    const win = state.mainWindow;
+    const channel = state.layoutScope;
+    if (!channel || !win || win.isDestroyed() || ctx.sender !== bound || channel.paired !== (ctx.mode === 'remote')) return false;
+    const paired = channel.paired;
+    return channel.session.allow(async () => {
+      const target = translateFor(state, paired ? 'inspection.pairedTarget' : 'inspection.localTarget', {
+        hub: state.mainHubId,
+        machine: scope.machine,
+        workspace: scope.workspace,
+      });
+      const confirm = (allow: ShellKey, skip: ShellKey, message: string, detail: string, checkboxLabel?: string) =>
+        dialog.showMessageBox(win, {
+          signal: channel.session.signal,
+          type: 'warning',
+          buttons: [translateFor(state, allow), translateFor(state, skip)],
+          defaultId: 1,
+          cancelId: 1,
+          message,
+          detail,
+          checkboxLabel,
+          checkboxChecked: false,
+        });
+      const { response, checkboxChecked } = await confirm(
+        'inspection.allow',
+        'dialog.cancel',
+        translateFor(state, 'inspection.title'),
+        translateFor(state, 'inspection.detail') + '\n\n' + target,
+        translateFor(state, 'inspection.timing'),
+      );
+      if (response !== 0) return false;
+      const grant: InspectionGrant = { layout: true };
+      if (checkboxChecked) grant.timing = true;
+      const current = () =>
+        state.layoutScope === channel && !channel.session.signal.aborted && state.mainWindow === win && !win.isDestroyed();
+      const ask = async (allow: ShellKey, skip: ShellKey, title: ShellKey, detail: ShellKey, extra = '') => {
+        if (!current()) return false;
+        const decision = await confirm(allow, skip, translateFor(state, title), translateFor(state, detail) + extra);
+        return decision.response === 0;
+      };
+      if (
+        channel.capture &&
+        (await ask(
+          'inspection.captureOnce',
+          'inspection.layoutOnly',
+          'inspection.captureTitle',
+          'inspection.captureDetail',
+          paired ? '\n\n' + target : '',
+        ))
+      )
+        grant.capture = true;
+      if (
+        !paired &&
+        channel.sidebar &&
+        (await ask('inspection.sidebarOnce', 'inspection.noSidebar', 'inspection.sidebarTitle', 'inspection.sidebarDetail'))
+      )
+        grant.sidebar = true;
+      if (
+        !paired &&
+        channel.activity &&
+        (await ask('inspection.activityAllow', 'inspection.activitySkip', 'inspection.activityTitle', 'inspection.activityDetail'))
+      )
+        grant.activity = true;
+      if (
+        channel.plugins &&
+        (await ask('inspection.pluginsAllow', 'inspection.pluginsSkip', 'inspection.pluginsTitle', 'inspection.pluginsDetail'))
+      )
+        grant.plugins = true;
+      const choice = channel.pluginSwitch;
+      if (choice && !paired && current()) {
+        const decision = await confirm(
+          'inspection.switchOnce',
+          'inspection.switchSkip',
+          translateFor(
+            state,
+            choice.enabled === null ? 'inspection.switchInherit' : choice.enabled ? 'inspection.switchOn' : 'inspection.switchOff',
+            { plugin: choice.id },
+          ),
+          choice.scope === 'machine'
+            ? translateFor(state, 'inspection.switchMachineDetail', { machine: scope.machine })
+            : translateFor(state, 'inspection.switchDetail'),
+        );
+        if (decision.response === 0) grant.pluginSwitch = choice;
+      }
+      return current() ? grant : false;
+    });
+  });
+  ipc.handle(
+    'inspection.claimAction',
+    (ctx, id) => ctx.sender === bound && ctx.mode === 'local' && !!state.layoutScope?.session.claimAction(id),
+  );
+  ipc.handle('inspection.next', (ctx, reply) => (ctx.sender === bound ? (state.layoutScope?.session.next(reply) ?? null) : null));
+  ipc.on('inspection.stop', (ctx) => {
+    if (ctx.sender === bound) state.layoutScope?.session.stop();
   });
 
   ipc.on('presence.query', (ctx) => {
@@ -183,10 +359,6 @@ export function registerMainIpc(state: MainState, windows: WindowController): vo
   ipc.on('browser.stop', (ctx, viewId) => state.browserHost?.stop(windowIdOf(ctx), viewId));
   ipc.handle('browser.devtools', (ctx, viewId) => (state.browserHost ? state.browserHost.openDevTools(windowIdOf(ctx), viewId) : false));
   ipc.on('browser.setShortcuts', (ctx, shortcuts) => state.browserHost?.setShortcuts(windowIdOf(ctx), shortcuts));
-  ipc.handle('browser.reparent', (ctx, { viewId, target }) => {
-    const caller = windowIdOf(ctx);
-    return state.browserHost ? state.browserHost.reparent(caller, viewId, resolveTargetWindowId(caller, target)) : false;
-  });
   ipc.on('browser.destroy', (ctx, viewId) => state.browserHost?.destroy(windowIdOf(ctx), viewId));
   ipc.on('browser.closePopup', (ctx, viewId) => state.browserHost?.closePopup(windowIdOf(ctx), viewId));
   ipc.on('browser.focus', (ctx, viewId) => state.browserHost?.focus(windowIdOf(ctx), viewId));
@@ -194,22 +366,16 @@ export function registerMainIpc(state: MainState, windows: WindowController): vo
   ipc.on('browser.stopFindInPage', (ctx, args) => state.browserHost?.stopFindInPage(windowIdOf(ctx), args));
 
   // Browser identity profile partition endpoints (webApps.ts)
-  ipc.handle('profiles.deletePartition', async (_ctx, profileId) =>
-    state.profileWhitelist ? await state.profileWhitelist.deletePartition(profileId) : false,
+  ipc.handle('profiles.deletePartition', async (_ctx, { profileId, removalId }) =>
+    state.profileWhitelist ? await state.profileWhitelist.deletePartition(profileId, removalId) : false,
   );
   // A profile's site data (cookies, storage, cache), of the Default profile
   // or one the hub's Web Apps list names (webApps.ts clearData).
-  ipc.handle('profiles.clearData', async (_ctx, profileId) =>
+  ipc.handle('profiles.clearData', async (_ctx, target) =>
     state.profileWhitelist
-      ? await state.profileWhitelist.clearData(profileId, async (part) => {
-          if (state.browserHost) {
-            await state.browserHost.clearPartitionData(profileId);
-            return;
-          }
-          const ses = session.fromPartition(part);
-          await ses.clearStorageData();
-          await ses.clearCache();
-        })
+      ? await state.profileWhitelist.clearData(target, (part) =>
+          state.browserHost ? state.browserHost.clearPartitionData(target && target.profileId) : clearSiteData(session.fromPartition(part)),
+        )
       : false,
   );
   ipc.handle('profiles.sync', async () => (state.profileWhitelist ? await state.profileWhitelist.sync() : { ok: false, profiles: [] }));
@@ -223,10 +389,6 @@ export function registerMainIpc(state: MainState, windows: WindowController): vo
   ipc.on('vscode.place', (ctx, { viewId, rect }) => state.vscodeHost?.place(windowIdOf(ctx), viewId, rect));
   ipc.on('vscode.destroy', (ctx, viewId) => state.vscodeHost?.destroy(windowIdOf(ctx), viewId));
   ipc.on('vscode.focus', (ctx, viewId) => state.vscodeHost?.focus(windowIdOf(ctx), viewId));
-  ipc.handle('vscode.reparent', (ctx, { viewId, target }) => {
-    const caller = windowIdOf(ctx);
-    return state.vscodeHost ? state.vscodeHost.reparent(caller, viewId, resolveTargetWindowId(caller, target)) : false;
-  });
 
   // Paired remote Hubs management & window switching (hubs.ts)
   ipc.handle('hubs.list', async () =>
@@ -272,7 +434,7 @@ export function registerMainIpc(state: MainState, windows: WindowController): vo
   // Bounded desktop shell diagnostics (diagnostics.ts): available even while the hub is offline.
   ipc.handle('diagnostics.list', () => state.diagnostics.list());
   ipc.handle('diagnostics.clear', () => {
-    state.diagnostics.clear();
+    broadcastDiagnostic(state, state.diagnostics.clear());
     return true;
   });
 

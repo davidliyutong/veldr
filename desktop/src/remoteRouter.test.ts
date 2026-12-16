@@ -1,7 +1,4 @@
-// Tests for desktop/src/remoteRouter.ts unified stream bridge & bulk lane
-// classification (Plan 04 Step 1):
-//   - Unified `classifyHttpStreamKind` (and `chooseRequestStreamKind` alias)
-//     across file uploads, copy-from, downloads, code-server proxy, and control routes.
+// Tests for the desktop's use of the shared Hublink stream bridge.
 //   - Large un-chunked uploads (8 x 3 MiB = 24 MiB) pushed through
 //     `sendHublinkRequest` automatically slice at `MAX_BODY_CHUNK` and complete
 //     without tripping L1's 16 MiB `CancelCode.OVERFLOW`.
@@ -16,7 +13,7 @@ import {
   classifyHttpStreamKind,
   parseRequestHead,
   serveHublinkRequest,
-} from '../../backend/kernel/hublink/bridge';
+} from '../../backend/shared/proto/hublink/bridge';
 import {
   acceptServerSession,
   createMemoryTransportPair,
@@ -29,9 +26,13 @@ import {
   type MuxStream,
 } from '../../backend/shared/proto/hublink/index';
 import { APP_ORIGIN } from './origin';
-import { chooseRequestStreamKind, sendHublinkRequest } from './remoteRouter';
+import { sendHublinkRequest } from './remoteRouter';
 
-async function openSessionPair(onServerStream: (stream: MuxStream) => void): Promise<{ client: HublinkSession; server: HublinkSession }> {
+async function openSessionPair(
+  onServerStream: (stream: MuxStream) => void,
+  serverCaps: string[] = [],
+  clientCaps: string[] = [],
+): Promise<{ client: HublinkSession; server: HublinkSession }> {
   const { client: cT, server: sT } = createMemoryTransportPair();
   const cKeys = generateX25519KeyPair();
   const sKeys = generateX25519KeyPair();
@@ -43,13 +44,13 @@ async function openSessionPair(onServerStream: (stream: MuxStream) => void): Pro
   };
   const [server, client] = await Promise.all([
     acceptServerSession(sT, {
-      hello,
+      hello: { ...hello, caps: serverCaps },
       staticKeyPair: sKeys,
       lookupDevice: () => ({ status: 'ok', deviceId: 'dev-test' }),
       mux: { onStream: onServerStream },
     }),
     openClientSession(cT, {
-      hello,
+      hello: { ...hello, caps: clientCaps },
       staticKeyPair: cKeys,
       serverStaticPubKey: sKeys.publicKey,
     }),
@@ -58,8 +59,6 @@ async function openSessionPair(onServerStream: (stream: MuxStream) => void): Pro
 }
 
 test('classifyHttpStreamKind classifies bulk upload, download, code proxy, and control routes consistently', () => {
-  assert.equal(chooseRequestStreamKind, classifyHttpStreamKind);
-
   const cases: Array<[string, string, 'request' | 'upload' | 'download']> = [
     ['POST', '/api/m/box/upload', 'upload'],
     ['POST', '/api/m/box/upload?name=a.bin&dir=/tmp', 'upload'],
@@ -192,5 +191,42 @@ test('early rejection of unread bulk POST body discards and resumes stream clean
   } finally {
     client.close('done');
     server.close('done');
+  }
+});
+
+test('a paired desktop only sends protected saves over a session that negotiated the preconditions', async () => {
+  const capability = 'save.preconditions';
+  for (const supported of [false, true]) {
+    const received: string[] = [];
+    const { client, server } = await openSessionPair(
+      (stream) => {
+        const head = parseRequestHead(JSON.parse(Buffer.from(stream.openPayload).toString('utf8')).head);
+        assert.ok(head);
+        void serveHublinkRequest(new HublinkStreamPort('server', stream), head, async (req) => {
+          received.push(await req.text());
+          return Response.json({ ok: true });
+        });
+      },
+      supported ? [capability] : [],
+      [capability],
+    );
+    try {
+      const send = (path: string, body: string) =>
+        sendHublinkRequest(client, new Request(APP_ORIGIN + '/api/m/local/p/' + path, { method: 'POST', body }));
+      const staged = JSON.stringify({ expectedMode: '100755', text: 'staged edit' });
+      for (const [path, body] of [
+        ['files/write?size=4&mtime=12&sha256=' + 'a'.repeat(64), 'text edit'],
+        ['git/writeIndex', staged],
+      ] as const) {
+        const response = await send(path, body);
+        assert.equal(response.status, supported ? 200 : 400);
+        assert.deepEqual(await response.json(), supported ? { ok: true } : { error: 'hub_outdated' });
+      }
+      assert.equal((await send('files/write?new=1', 'new file')).status, 200);
+      assert.deepEqual(received, supported ? ['text edit', staged, 'new file'] : ['new file']);
+    } finally {
+      client.close('done');
+      server.close('done');
+    }
   }
 });

@@ -1,7 +1,7 @@
 // The command line: one executable, the hub (`serve`, the default) and
 // the machine side's commands (`node`, `node dial`, `node stop`, `mcp`, the
 // vault's MCP server, which every build serves, also when started by the
-// name of its link in a data directory's bin, #features/vault/machine/link.ts; `open`,
+// name of its link in a data directory's bin, plugins/vault/machine/link.ts; `open`,
 // and any other word as a path to open, in the terminals the product
 // starts, #hosts/machine/open.ts). The
 // executable is the machine build itself, on every platform: its `node`
@@ -19,7 +19,7 @@ import { HUB_BIN, SLUG } from '#shared/lib/brand.ts';
 import { isForeignRuntimeVar } from '#shared/lib/bunenv.ts';
 import { stderrLogger } from '#shared/lib/log.ts';
 
-const USAGE = `usage: ${HUB_BIN} [serve] [flags] | dial|pair|devices [flags] | open [-g] PATH... | PATH... | fetch-assets [flags] DIR | node [dial|stop] [flags] | mcp [flags] | version`;
+const USAGE = `usage: ${HUB_BIN} [serve] [flags] | dial|pair|devices [flags] | open [-g] PATH... | PATH... | fetch-assets [flags] DIR | node [dial|stop|migrate-terminal-core] [flags] | mcp [flags] | version`;
 const MCP_LINK_NAME = `${SLUG}-mcp`;
 
 function isMcpLink(argv0: string): boolean {
@@ -101,7 +101,7 @@ async function main(argv: string[]): Promise<void> {
       process.exit(await askpassCommand(argv));
     }
     case 'fetch-assets': {
-      const { fetchAssets } = await import('#features/vscode/fetchassets.ts');
+      const { fetchAssets } = await import('../../../plugins/vscode/hub/fetchassets.ts');
       process.exit(await fetchAssets(argv, { logger: stderrLogger(`${HUB_BIN}: `) }));
     }
     case 'node': {

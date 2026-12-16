@@ -2,7 +2,7 @@ import { expect } from '@playwright/test';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from '../harness/fixtures';
-import { newTerminalTab } from '../harness/ui';
+import { renameLocalMachine, newTerminalTab } from '../harness/ui';
 import { waitFor } from '../harness/wait';
 import { HEIGHT, imagePath, wants, WIDTH } from './manifest';
 import { restoreEditor, seedWorkspace, showPanel } from './support';
@@ -12,7 +12,7 @@ test.use({ desktopOptions: { settings: { 'appearance.theme': 'dark', 'appearance
 (wants('desktop') ? test : test.skip)('desktop app screenshot', async ({ desktop }) => {
   test.setTimeout(180_000);
   await desktop.localReady();
-  await desktop.api('PUT', '/api/m/local/label', { label: 'workstation' });
+  await renameLocalMachine(desktop, 'workstation');
   await seedWorkspace(desktop.home);
   const dims = await desktop.win.evaluate(() => ({
     width: window.innerWidth,

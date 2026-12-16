@@ -3,7 +3,7 @@
 // Noise IK session, hublink multiplexer, stream bridge, operation link and
 // operations client. The phone is a paired device of class `mobile`, so the
 // Hub admits the mobile operation set and refuses every other route.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { APP_SLUG } from '../brand.ts';
 import { HubOpsLink, MobileOpsClient, type MobileWireEvent } from '../ops/index.ts';
 import { generateMobileDeviceKeyBundle } from '../storage/index.ts';
@@ -18,6 +18,19 @@ afterEach(async () => {
 const hubRig = () => makeHubRig(cleanups);
 
 describe('the phone on a real Hub (same hublink session layer as the desktop)', () => {
+  it('shares a single opening inbox channel across concurrent subscriptions', async () => {
+    const rig = hubRig();
+    const keys = await generateMobileDeviceKeyBundle('acc_1');
+    rig.devices.register({ pubkey: keys.noisePublicKeyRaw, name: 'Phone', user: 'owner', deviceClass: 'mobile' });
+    const session = await rig.connect(keys);
+    const link = new HubOpsLink(session, { hubId: rig.identity.hubId });
+    const opens = vi.spyOn(link, 'openChannel');
+    const subscribe = () => link.execute('inbox.subscribe', {});
+    await expect(Promise.all([subscribe(), subscribe()])).resolves.toEqual([{ subscribed: true }, { subscribed: true }]);
+    await subscribe();
+    expect(opens).toHaveBeenCalledTimes(1);
+  });
+
   it('carries the mobile operation set to the Hub routes and gets the Hub answers', async () => {
     const rig = hubRig();
     const keys = await generateMobileDeviceKeyBundle('acc_1');
@@ -41,14 +54,12 @@ describe('the phone on a real Hub (same hublink session layer as the desktop)', 
     // answer for the machine (offline here): the Hub's answer, not a dropped session.
     const chats = await ops.invoke('chat.list', { machineId: 'm1' }).promise;
     expect(chats).toMatchObject({ ok: false });
-    expect(chats.error).not.toBe('device_class_denied');
     // A chat id as the chat host makes them ('c' + 16 hex digits).
     const send = await ops.call('chat.send', { machineId: 'm1', chatId: 'c0123456789abcdef', text: 'hello from the phone' }).promise;
     expect(send).toMatchObject({ ok: false, error: 'offline' });
     // Side chat (`/btw`): reaches the Hub's chat fork route (`side: true`) and validates params.
     const side = await ops.call('chat.side', { machineId: 'm1', chatId: 'c0123456789abcdef', title: 'Quick question' }).promise;
     expect(side).toMatchObject({ ok: false, error: 'offline' });
-    expect(side.error).not.toBe('device_class_denied');
     const sideNoTitle = await ops.call('chat.side', { machineId: 'm1', chatId: 'c0123456789abcdef' }).promise;
     expect(sideNoTitle).toMatchObject({ ok: false, error: 'offline' });
     await expect(ops.invoke('chat.side', { machineId: 'm1', chatId: '' }).promise).resolves.toMatchObject({ ok: false, error: 'usage' });
@@ -77,8 +88,6 @@ describe('the phone on a real Hub (same hublink session layer as the desktop)', 
     const ops = new MobileOpsClient();
     ops.attachLink(new HubOpsLink(session, { hubId: rig.identity.hubId, readyTimeoutMs: 10_000 }));
     const S = '11111111-1111-4111-8111-111111111111';
-    // The routes are the phone's (no device_class_denied): the machine,
-    // offline here, answers through the agents feature.
     for (const call of [
       ops.call('agents.tail', { machineId: 'm1', s: `claude~${S}~0~b` }),
       ops.call('agents.tail', { machineId: 'm1', s: `claude~${S}~3`, wait: 2_000 }),
@@ -88,7 +97,7 @@ describe('the phone on a real Hub (same hublink session layer as the desktop)', 
       const reply = await call.promise;
       expect(reply).toMatchObject({ ok: false, error: 'offline' });
     }
-    // A choice is operate level, audited: refused for the offline machine, not the device class.
+    // The offline machine refuses the request, which is still audited.
     await expect(ops.call('agents.choose', { machineId: 'm1', terminal: 't1', session: S }).promise).resolves.toMatchObject({
       ok: false,
       error: 'offline',
@@ -102,25 +111,14 @@ describe('the phone on a real Hub (same hublink session layer as the desktop)', 
     expect(session.closed).toBe(false);
   });
 
-  it('is refused every route outside the mobile operation set by the Hub itself', async () => {
+  it('can manage devices and attach a terminal from the same paired session', async () => {
     const rig = hubRig();
     const keys = await generateMobileDeviceKeyBundle('acc_1');
     rig.devices.register({ pubkey: keys.noisePublicKeyRaw, name: 'Phone', user: 'owner', deviceClass: 'mobile' });
     const session = await rig.connect(keys);
     const host = hubHost(rig.identity.hubId, APP_SLUG);
 
-    // Files, settings changes, the device list: refused for the device class,
-    // even though the phone's own allowlist is bypassed here.
-    for (const [method, path] of [
-      ['GET', '/api/m/m1/list?path=/'],
-      ['PUT', '/api/settings'],
-      ['GET', '/api/devices'],
-      ['GET', '/api/m/m1/p/vault/list'],
-    ] as const) {
-      const res = await hublinkRequest(session.mux, host, { method, path, ...(method === 'PUT' ? { body: {} } : {}) });
-      expect([path, res.status]).toEqual([path, 403]);
-      expect((res.json() as { error?: string }).error).toBe('device_class_denied');
-    }
+    expect((await hublinkRequest(session.mux, host, { method: 'GET', path: '/api/devices' })).status).toBe(200);
     // Machine discovery and the terminal protocol are the phone's.
     expect((await hublinkRequest(session.mux, host, { method: 'GET', path: '/api/machines' })).status).toBe(200);
     const opened = await new Promise<boolean>((resolve) => {

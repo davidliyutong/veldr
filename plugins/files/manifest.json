@@ -1,0 +1,28 @@
+{
+  "id": "files",
+  "order": 24,
+  "ui": "startup",
+  "hub": "provided",
+  "operation": "files",
+  "hubOrder": 33,
+  "machine": true,
+  "machineOrder": 115,
+  "shortcuts": [
+    {
+      "id": "view.panel.files",
+      "section": "view",
+      "order": 10,
+      "before": "view.zoomIn",
+      "defaults": [
+        {
+          "key": "cmd+shift+e",
+          "platforms": ["mac"]
+        },
+        {
+          "key": "ctrl+shift+e",
+          "platforms": ["windows", "linux"]
+        }
+      ]
+    }
+  ]
+}

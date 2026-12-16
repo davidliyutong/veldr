@@ -7,7 +7,7 @@
 
 import { Desktop, desktopUnavailable } from '../harness/desktop';
 import { expect, test } from '../harness/fixtures';
-import { newTerminalTab, run, terminalOfPane } from '../harness/ui';
+import { renameLocalMachine, newTerminalTab, run, terminalOfPane } from '../harness/ui';
 import { waitFor } from '../harness/wait';
 
 test('multiple desktop clients paired to one backend Hub sync live, isolate UI settings, and handle selective revocation', async ({
@@ -52,10 +52,11 @@ test('multiple desktop clients paired to one backend Hub sync live, isolate UI s
 
     // 2. Live multi-client backend sync: a machine label update and a terminal
     //    opened from client A propagate immediately to client B.
-    await clientA.api('PUT', '/api/m/local/label', { label: 'shared-workstation' });
+    const before = await renameLocalMachine(clientA, 'shared-workstation');
     await expect(connA.win.locator('.machine-label', { hasText: 'shared-workstation' })).toBeVisible();
     await expect(connB.win.locator('.machine-label', { hasText: 'shared-workstation' })).toBeVisible();
 
+    await expect(clientB.api('PUT', '/api/m/local/label', { before, after: 'stale-name' })).rejects.toThrow('409');
     await newTerminalTab(connA.win);
     const addr = await terminalOfPane(term, 1);
     await expect(connB.win.getByRole('tablist', { name: 'Tabs' }).getByRole('tab')).toHaveCount(1);

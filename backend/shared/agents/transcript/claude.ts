@@ -184,8 +184,14 @@ function jsonString(v: Value | undefined): string | null {
 
 // ---- lines ----
 
+/** Local import metadata, kept separate from transcript events. */
+export interface ClaudeSource {
+  cwd?: string;
+  uuid?: string;
+}
+
 /** Maps one line (its text without the newline) into o. */
-export function parseClaude(line: string, o: LineOut): void {
+export function parseClaude(line: string, o: LineOut, source?: ClaudeSource): void {
   const typ = memberString(line, 'type');
   switch (typ) {
     case 'user':
@@ -206,7 +212,7 @@ export function parseClaude(line: string, o: LineOut): void {
       return;
     }
     case 'attachment':
-      claudeAttachment(line, o);
+      claudeAttachment(line, o, source);
       return;
     case 'queue-operation':
       claudeQueue(line, o);
@@ -222,6 +228,11 @@ export function parseClaude(line: string, o: LineOut): void {
       return;
   }
   const fields = valid(line) ? pick(line, ...LINE_FIELDS) : null;
+  if (source && fields) {
+    const top = new Lenient(fields);
+    source.cwd = top.str('cwd');
+    source.uuid = top.str('uuid');
+  }
   conversation(typ, fields, o);
 }
 
@@ -281,6 +292,8 @@ interface Message {
 
 const LINE_FIELDS = [
   'type',
+  'cwd',
+  'uuid',
   'subtype',
   'timestamp',
   'isSidechain',
@@ -460,9 +473,9 @@ const QUEUED_COMMAND = '"queued_command"';
  * start: the turn it joins is running. A message of a client of the SDK
  * protocol that did not say where it came from has no origin: it is the
  * user's too. */
-function claudeAttachment(line: string, o: LineOut): void {
+function claudeAttachment(line: string, o: LineOut, source?: ClaudeSource): void {
   if (!line.includes(QUEUED_COMMAND)) return;
-  const m = pick(line, 'attachment', 'isSidechain', 'isMeta', 'timestamp');
+  const m = pick(line, 'attachment', 'isSidechain', 'isMeta', 'timestamp', 'uuid');
   const raw = m?.get('attachment');
   if (!raw || !valid(raw)) return;
   const am = obj(raw, 'type', 'commandMode', 'isMeta', 'origin', 'prompt');
@@ -478,6 +491,7 @@ function claudeAttachment(line: string, o: LineOut): void {
     // A subagent's, or a message of the program's own.
     return;
   }
+  if (source) source.uuid = top.str('uuid');
   o.setTime(top.str('timestamp'));
   const c = a.raw('prompt') ?? '';
   const s = jsonString(c);

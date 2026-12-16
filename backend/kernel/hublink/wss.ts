@@ -1,16 +1,6 @@
-// The hub's WSS direct endpoint (PLAN.md §8.1): a TLS WebSocket listener
-// whose connections are hublink L0 transports (`kind: 'wss'`) handed to the
-// HublinkServer, which requires Noise IK on them as on a relayed client.sock
-// connection: a paired device's session, or an unknown device's pairing-only
-// one. Nothing else is served on it (no HTTP routes, no socket-owner).
-//
-// Off unless an administrator publishes it (`remote.wss.listen`, or
-// `--wss-listen`; publisher.ts starts it). The certificate is one the
-// clients trust (`remote.wss.cert`/`remote.wss.key`: a browser, the mobile
-// PWA, needs a system-trusted one) or the hub's own self-signed one, which
-// clients pin by its SPKI SHA-256 (the desktop app, a QR code). The
-// self-signed key is kept beside the hub's identity (0600) and certified
-// again before its certificate expires, so its pin does not change.
+// Publishing WSS exposes only the Noise IK endpoint. Browsers require
+// system-trusted TLS. The desktop app can also pin the self-signed key,
+// kept beside the hub identity and reused across certificate renewals.
 import { createSecureContext } from 'node:tls';
 import { X509Certificate } from 'node:crypto';
 import { readFileSync } from 'node:fs';

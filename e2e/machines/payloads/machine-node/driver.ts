@@ -2,33 +2,36 @@
 // does over ssh: `node dial` of the machine executable (MACHINE_EXE: the
 // platform's compiled executable), a yamux session over its standard
 // input and output, the agent protocol on it. It checks that the node
-// starts and answers, that the terminal core it installs (from its own
-// embedded copy, checked by its digest) and starts runs a terminal, that a
-// file is
-// written and read back, and that links are refused where they must be: by
+// starts its own core even for a hub with a legacy preference, that a
+// terminal runs and a file is written and read back, and that links are
+// refused where they must be: by
 // the system calls the machine side makes (openat2's RESOLVE_NO_SYMLINKS,
 // falling back on old kernels; O_NOFOLLOW; renameat2 without replacing)
 // and by the files feature (a path through a link into the data directory
 // refused, a link removed rather than followed). build.sh bundles it into
 // driver.js; run.sh runs it with the machine executable acting as Bun
 // (BUN_BE_BUN=1), which the node does not get, as over ssh.
-import { spawn } from 'node:child_process';
 import { constants, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ChunkWriter, Op, readLine, type Reply } from '../../../../backend/shared/proto/agentproto/index.ts';
-import { Conn as HCConn } from '../../../../backend/shared/proto/hc/index.ts';
-import { closeStream, pairDuplex } from '../../../../backend/shared/proto/yamux.ts';
-import { Session } from '../../../../backend/kernel/machines/transport/session.ts';
+import { closeStream } from '../../../../backend/shared/proto/yamux.ts';
 import { call } from '../../../../backend/kernel/agent.ts';
-import { filesProtocol } from '../../../../backend/features/files/protocol.ts';
+import { filesProtocol } from '../../../../plugins/files/protocol.ts';
 import { machineOf } from '../../../../backend/machine/testing.ts';
 import { linkGuard, openNoLinks, renameNoReplace } from '../../../../backend/machine/sys/fs.ts';
 import { peerCred, socketFd } from '../../../../backend/machine/sys/proc.ts';
 import { withoutForeignRuntimeVars } from '../../../../backend/shared/lib/bunenv.ts';
 import { dataDir } from '../../../../backend/shared/lib/brand.ts';
+import { dial, freshInstance, installLegacy, openCore, transition, waitForText } from './transition.ts';
+
+if (process.argv[2] === '--transition') {
+  if (process.argv.length !== 4) throw new Error('Expected --transition MACHINE_EXECUTABLE');
+  await transition(process.argv[3]!);
+  process.exit(0);
+}
 
 const home = process.env.HOME!;
-const instance = 'matrix';
+const instance = freshInstance();
 let failed = 0;
 const check = (ok: boolean, what: string) => {
   console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`);
@@ -50,9 +53,7 @@ const machine = (args: string[]) => [exe, ...args];
 // among it.
 const env = withoutForeignRuntimeVars({ ...process.env, HOME: home });
 
-// The node, through node dial, as ssh runs it.
-const dial = spawn(exe, ['node', 'dial', '--instance', instance, '--client', 'matrix-driver'], { stdio: ['pipe', 'pipe', 'inherit'], env });
-const session = new Session(pairDuplex(dial.stdout!, dial.stdin!), () => dial.kill());
+const session = dial(exe, instance, env, 'matrix-driver');
 const m = machineOf(session);
 
 await step('hello', async () => {
@@ -62,31 +63,20 @@ await step('hello', async () => {
 });
 
 await step('a terminal of its terminal core', async () => {
-  const st = await session.request({ op: Op.HC, action: 'status' }, { timeoutMs: 30_000 });
-  const digest = st.hc?.embedded ?? '';
-  check(!!digest, 'the executable embeds herdr-core');
-  // The executable's own herdr-core, as the hub's terminal lifecycle has it installed.
-  const installed = await session.request({ op: Op.HC, action: 'install-embedded', digest }, { timeoutMs: 60_000 });
+  const { digest, holder } = await installLegacy(session);
+  const started = await session.request({ op: Op.HC, action: 'start', core: 'herdr-core', digest }, { timeoutMs: 60_000 });
   check(
-    installed.ok && installed.hc?.digest === digest,
-    `herdr-core installed from its embedded copy, checked by its digest (${installed.error ?? 'ok'})`,
+    started.hc?.running && started.hc.kind === 'internal' && started.hc.pty_holder?.digest === holder,
+    'a legacy preference starts the verified internal holder on a fresh node',
   );
-  const started = await session.request({ op: Op.HC, action: 'start', digest }, { timeoutMs: 60_000 });
-  check(!!started.hc?.running, `the terminal core runs (version ${started.hc?.version})`);
-  const api = await session.open({ op: Op.HCAPI });
-  const { conn: hc } = await HCConn.dial(pairDuplex(api.conn.reader.release(), api.conn.stream));
+  const hc = await openCore(session);
   const t = await hc.call<{ address: string }>('terminal.run', {
     argv: ['/bin/sh', '-c', 'echo "matrix-$((6*7))"; sleep 30'],
     cwd: home,
     size: { cols: 80, rows: 24 },
   });
-  let screen = '';
-  for (let i = 0; i < 100 && !screen.includes('matrix-42'); i++) {
-    // terminal.read without history lines: the screen as text.
-    screen = (await hc.call<{ text?: string }>('terminal.read', { terminal: t.address })).text ?? '';
-    if (!screen.includes('matrix-42')) await new Promise((r) => setTimeout(r, 100));
-  }
-  check(screen.includes('matrix-42'), `a terminal runs a command: ${JSON.stringify(screen.trim().slice(0, 40))}`);
+  await waitForText(hc, t.address, 'matrix-42');
+  console.log('PASS a terminal runs a command');
   hc.close();
 });
 

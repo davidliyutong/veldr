@@ -2,18 +2,16 @@
 // - Strict profile whitelist synced from built-in Hub `/api/web-apps`.
 // - Refuses unknown and deleted profiles; allows default `persist:browser`.
 // - Deleting a profile clears its partition (callback + `<userData>/Partitions/profile-<id>`).
-// - Startup deletes orphaned `profile-*` dirs while preserving active ones, non-profile dirs,
-//   and symlinks; never sweeps when `/api/web-apps` sync fails.
+// - Startup preserves unlisted partitions. Explicit deletion checks identity before and after clearing.
 // - Favicon cache enforces max 64 icons and max 32 KiB per icon with LRU eviction on memory & disk.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { APP_ORIGIN } from './origin';
 import { BROWSER_PARTITION } from './policy';
 import {
-  cleanupOrphanedProfileDirs,
   FaviconCache,
   MAX_FAVICON_BYTES,
   MAX_FAVICON_ICONS,
@@ -47,12 +45,13 @@ test('parseWebAppsProfileIds validates IDs and enforces 64-profile cap', () => {
   );
   assert.equal(parseWebAppsProfileIds({ profiles: [{ id: '../evil', name: 'Bad', color: 'red' }] }), undefined);
   assert.equal(parseWebAppsProfileIds({ profiles: [{ id: '', name: 'Bad', color: 'red' }] }), undefined);
+  assert.equal(parseWebAppsProfileIds({ profiles: [{ id: 'a' }, { id: 'a' }] }), undefined);
   const tooMany = Array.from({ length: 65 }, (_, i) => ({ id: `p${i}`, name: `P${i}`, color: 'blue' }));
   assert.equal(parseWebAppsProfileIds({ profiles: tooMany }), undefined);
 });
 
 test(
-  'ProfileWhitelist syncs from /api/web-apps, refuses unknown/deleted profiles, sweeps orphans on startup, and clears deleted partitions',
+  'ProfileWhitelist syncs from /api/web-apps, refuses unknown/deleted profiles, retains unlisted partitions on startup, and clears deleted partitions',
   withTempDir(async (userData) => {
     const partDir = join(userData, 'Partitions');
     mkdirSync(join(partDir, 'profile-work'), { recursive: true });
@@ -65,6 +64,7 @@ test(
     mkdirSync(outside, { recursive: true });
     symlinkSync(outside, join(partDir, 'profile-symlink'), process.platform === 'win32' ? 'junction' : 'dir');
 
+    let removedProfile: string | undefined;
     let hubOk = false;
     let hubProfiles = ['work', 'personal'];
     const removedCallbacks: string[] = [];
@@ -72,11 +72,17 @@ test(
     const wl = new ProfileWhitelist({
       hub: {
         fetch: async (path) => {
-          assert.equal(path, '/api/web-apps');
+          assert.equal(path, '/api/web-apps?cleanup=explicit');
           if (!hubOk) return { ok: false, json: async () => ({}) };
           return {
             ok: true,
-            json: async () => ({ version: 1, apps: [], profiles: hubProfiles.map((id) => ({ id, name: id, color: 'blue' })) }),
+            json: async () => ({
+              version: 1,
+              removedProfile,
+              removalId: 'a'.repeat(64),
+              apps: [],
+              profiles: hubProfiles.map((id) => ({ id, name: id, color: 'blue' })),
+            }),
           };
         },
       },
@@ -96,7 +102,7 @@ test(
     assert.deepEqual(await wl.sync(), { ok: false, profiles: [] });
     assert.equal(existsSync(join(partDir, 'profile-orphan')), true);
 
-    // Successful startup sync populates whitelist and deletes ONLY orphaned `profile-*` dirs.
+    // Successful startup sync populates whitelist without deleting partitions.
     hubOk = true;
     assert.deepEqual(await wl.sync(), { ok: true, profiles: ['personal', 'work'] });
     assert.deepEqual(wl.resolve('work'), { ok: true, partition: 'persist:profile-work', profile: 'work' });
@@ -105,39 +111,120 @@ test(
     assert.deepEqual(wl.resolve('../escape'), { ok: false, error: 'unknown_profile' });
 
     assert.equal(existsSync(join(partDir, 'profile-work')), true);
-    assert.equal(existsSync(join(partDir, 'profile-orphan')), false, 'orphaned profile dir deleted on startup');
+    assert.equal(existsSync(join(partDir, 'profile-orphan')), true, 'absence alone cannot authorize deletion');
     assert.equal(existsSync(join(partDir, 'browser')), true, 'default browser dir preserved');
     assert.equal(existsSync(join(partDir, 'app')), true, 'app partition preserved');
     assert.equal(existsSync(join(partDir, 'code-local_local')), true, 'code partition preserved');
     assert.equal(existsSync(outside), true, 'symlink target untouched');
 
     // deletePartition refuses while profile is still active in /api/web-apps.
-    assert.equal(await wl.deletePartition('work'), false);
+    assert.equal(await wl.deletePartition('work', 'a'.repeat(64)), false);
     assert.equal(existsSync(join(partDir, 'profile-work')), true);
 
     // After removing `work` from /api/web-apps, deletePartition clears its partition and marks it deleted.
     hubProfiles = ['personal'];
-    assert.equal(await wl.deletePartition('work'), true);
+    await wl.sync();
+    assert.deepEqual(removedCallbacks, []);
+    assert.equal(existsSync(join(partDir, 'profile-work')), true);
+    assert.equal(await wl.deletePartition('work', 'a'.repeat(64)), false);
+    removedProfile = 'work';
+    assert.equal(await wl.deletePartition('work', 'a'.repeat(64)), true);
     assert.deepEqual(wl.resolve('work'), { ok: false, error: 'deleted_profile' });
     assert.equal(existsSync(join(partDir, 'profile-work')), false);
-    assert.ok(removedCallbacks.includes('work'));
+    assert.deepEqual(removedCallbacks, ['work']);
 
     // Invalid profile IDs are rejected by deletePartition.
-    assert.equal(await wl.deletePartition('../browser'), false);
+    assert.equal(await wl.deletePartition('../browser', 'a'.repeat(64)), false);
     assert.equal(existsSync(join(partDir, 'browser')), true);
   }),
 );
 
 test(
-  'cleanupOrphanedProfileDirs handles case-insensitive platforms safely',
-  withTempDir((userData) => {
-    const partDir = join(userData, 'Partitions');
-    mkdirSync(join(partDir, 'profile-Work'), { recursive: true });
-    mkdirSync(join(partDir, 'profile-stale'), { recursive: true });
-    const removed = cleanupOrphanedProfileDirs(userData, new Set(['work']), 'darwin');
-    assert.deepEqual(removed, ['profile-stale']);
-    assert.equal(existsSync(join(partDir, 'profile-Work')), true);
-    assert.equal(existsSync(join(partDir, 'profile-stale')), false);
+  'a completed cleanup cannot be replayed against a new directory with the same profile id',
+  withTempDir(async (userData) => {
+    const dir = join(userData, 'Partitions', 'profile-work');
+    mkdirSync(dir, { recursive: true });
+    let removalId = 'a'.repeat(64);
+    const wl = new ProfileWhitelist({
+      userDataDir: userData,
+      hub: {
+        fetch: async () => ({ ok: true, json: async () => ({ version: 1, apps: [], profiles: [], removedProfile: 'work', removalId }) }),
+      },
+    });
+    assert.equal(await wl.deletePartition('work', removalId), true);
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'sentinel'), 'keep');
+    assert.equal(await wl.deletePartition('work', removalId), false);
+    assert.ok(existsSync(join(dir, 'sentinel')));
+    const old = removalId;
+    removalId = 'b'.repeat(64);
+    assert.equal(await wl.deletePartition('work', old), false);
+    assert.ok(existsSync(join(dir, 'sentinel')));
+    assert.equal(await wl.deletePartition('work', removalId), true);
+    assert.equal(existsSync(dir), false);
+  }),
+);
+
+test(
+  'a case alias or recreated profile blocks partition cleanup',
+  withTempDir(async (userData) => {
+    const dir = join(userData, 'Partitions', 'profile-work');
+    mkdirSync(dir, { recursive: true });
+    let profiles = [{ id: 'Work' }];
+    const wl = new ProfileWhitelist({
+      userDataDir: userData,
+      platform: 'darwin',
+      hub: {
+        fetch: async () => ({
+          ok: true,
+          json: async () => ({ version: 1, apps: [], profiles, removedProfile: 'work', removalId: 'a'.repeat(64) }),
+        }),
+      },
+      onProfileRemoved: () => {
+        profiles = [{ id: 'work' }];
+      },
+    });
+    assert.equal(await wl.deletePartition('work', 'a'.repeat(64)), false);
+    profiles = [];
+    assert.equal(await wl.deletePartition('work', 'a'.repeat(64)), false);
+    assert.equal(existsSync(dir), true);
+  }),
+);
+
+test(
+  'profile deletion refuses a directory swapped while reading the catalog or clearing the session',
+  withTempDir(async (userData) => {
+    for (const phase of ['read', 'clear']) {
+      const part = join(userData, 'Partitions', 'profile-' + phase);
+      mkdirSync(part, { recursive: true });
+      const replace = () => {
+        renameSync(part, join(userData, 'previous-' + phase));
+        mkdirSync(part);
+        writeFileSync(join(part, 'sentinel'), 'retained');
+      };
+      let reads = 0,
+        cleared = 0;
+      const wl = new ProfileWhitelist({
+        userDataDir: userData,
+        hub: {
+          fetch: async () => {
+            if (++reads === 1 && phase === 'read') replace();
+            return {
+              ok: true,
+              json: async () => ({ version: 1, apps: [], profiles: [], removedProfile: phase, removalId: 'a'.repeat(64) }),
+            };
+          },
+        },
+        onProfileRemoved: () => {
+          cleared++;
+          if (phase === 'clear') replace();
+        },
+      });
+      assert.equal(await wl.deletePartition(phase, 'a'.repeat(64)), false);
+      assert.equal(await wl.deletePartition(phase, 'a'.repeat(64)), false);
+      assert.equal(cleared, phase === 'read' ? 0 : 1);
+      assert.ok(existsSync(join(part, 'sentinel')));
+    }
   }),
 );
 
@@ -243,6 +330,7 @@ test('parseWebAppsApps keeps id, address, profile, user agent and whether the ic
 
 test("ProfileWhitelist reports each partition's user agent mode (Default always standard) and the synced apps", async () => {
   let reply: unknown = {
+    version: 1,
     profiles: [
       { id: 'work', name: 'Work', color: 'blue' },
       { id: 'home', name: 'Home', color: 'red' },
@@ -269,6 +357,7 @@ test("ProfileWhitelist reports each partition's user agent mode (Default always 
   // A sync whose apps do not read fails closed and keeps the previous state.
   reply = { profiles: [{ id: 'work', name: 'Work', color: 'blue' }], apps: [{ id: 'chat', url: 'https://chatgpt.com/', userAgent: 'x' }] };
   assert.equal((await wl.sync()).ok, false);
+  assert.equal(wl.resolve('work').ok, false);
   assert.equal(wl.userAgentMode('work'), 'embedded');
   assert.deepEqual(synced, [['chat']]);
 });
@@ -300,21 +389,86 @@ test(
 );
 
 test("clears the site data of the Default profile or a profile the hub's list names, nothing else", async () => {
-  const profiles = ['work'];
+  const catalog = { digest: 'a'.repeat(64), rev: 1 };
+  const target = { profileId: 'work', ...catalog };
   const wl = new ProfileWhitelist({
     hub: {
       fetch: async () => ({
         ok: true,
-        json: async () => ({ version: 1, apps: [], profiles: profiles.map((id) => ({ id, name: id, color: 'blue' })) }),
+        json: async () => ({ version: 1, apps: [], profiles: [{ id: 'work', name: 'Work', color: 'blue' }], ...catalog }),
       }),
     },
     userDataDir: '',
   });
   const cleared: string[] = [];
-  const clear = async (part: string) => void cleared.push(part);
+  const clear = async (part: string) => {
+    cleared.push(part);
+    return true;
+  };
   assert.equal(await wl.clearData('', clear), true);
-  assert.equal(await wl.clearData('work', clear), true);
-  assert.equal(await wl.clearData('home', clear), false, 'a profile the hub does not list');
-  assert.equal(await wl.clearData('../work', clear), false, 'not a profile id');
+  assert.equal(await wl.clearData(target, clear), true);
+  assert.equal(await wl.clearData(target, async () => false), false, 'session cleanup failed');
+  assert.equal(await wl.clearData({ ...target, profileId: 'home' }, clear), false, 'a profile the hub does not list');
+  assert.equal(await wl.clearData({ ...target, profileId: '../work' }, clear), false, 'not a profile id');
+  assert.equal(await wl.clearData({ ...target, digest: 'b'.repeat(64) }, clear), false, 'catalog changed');
+  catalog.rev += 2;
+  assert.equal(await wl.clearData(target, clear), false, 'an identical profile was recreated');
   assert.deepEqual(cleared, ['persist:browser', 'persist:profile-work']);
 });
+
+test('a second sync during a pending profile read rechecks the whitelist', async () => {
+  const { promise: pending, resolve: release } = Promise.withResolvers<void>();
+  let calls = 0;
+  const published: string[][] = [];
+  const wl = new ProfileWhitelist({
+    userDataDir: '',
+    onAppsSynced: () => {
+      published.push(wl.list());
+    },
+    hub: {
+      fetch: async () => {
+        const first = ++calls === 1;
+        if (first) await pending;
+        return {
+          ok: true,
+          json: async () => ({ version: 1, apps: [], profiles: first ? [{ id: 'work', name: 'Work', color: 'blue' }] : [] }),
+        };
+      },
+    },
+  });
+  const first = wl.sync();
+  const latest = wl.sync();
+  release();
+  await Promise.all([first, latest]);
+  assert.equal(calls, 2);
+  assert.deepEqual(published, [[]]);
+  assert.equal(wl.resolve('work').ok, false);
+});
+
+test(
+  'a failed refresh disables live profiles without clearing their storage and recovery permits new views',
+  withTempDir(async (dir) => {
+    let valid = true;
+    const disabled: string[] = [];
+    const cleared: string[] = [];
+    const wl = new ProfileWhitelist({
+      userDataDir: dir,
+      hub: { fetch: async () => ({ ok: true, json: async () => ({ version: valid ? 1 : 2, profiles: [{ id: 'work' }], apps: [] }) }) },
+      onProfileDisabled: (id) => disabled.push(id),
+      onProfileRemoved: (id) => {
+        cleared.push(id);
+      },
+    });
+    await wl.sync();
+    assert.equal(wl.resolve('work').ok, true);
+    valid = false;
+    await wl.sync();
+    await wl.sync();
+    assert.equal(wl.resolve('work').ok, false);
+    assert.deepEqual(disabled, ['work']);
+    assert.deepEqual(cleared, []);
+    valid = true;
+    await wl.sync();
+    assert.equal(wl.resolve('work').ok, true);
+  }),
+);

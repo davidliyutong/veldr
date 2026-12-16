@@ -43,6 +43,19 @@ export class CloudDeviceLogin {
     this.cancel(false);
     this.d.setLastError(undefined);
 
+    const ac = new AbortController();
+    this.loginAbort = ac;
+    try {
+      return await this.begin(url, ac);
+    } catch (error) {
+      if (this.loginAbort !== ac || ac.signal.aborted || this.d.isClosed()) throw new Fail('cancelled', 409, 'Cloud login cancelled');
+      this.loginAbort = undefined;
+      this.d.onStateChange();
+      throw error;
+    }
+  }
+
+  private async begin(url: string, ac: AbortController): Promise<CloudLoginPending> {
     const clientName = sanitizeHubName(this.d.hubName(), this.d.hubId);
     const res = await this.d.http.cloudJson<{
       device_code?: unknown;
@@ -54,7 +67,10 @@ export class CloudDeviceLogin {
     }>(url, '/api/device-code/start', {
       method: 'POST',
       body: { client_name: clientName, device_class: 'desktop' },
+      signal: ac.signal,
     });
+    if (ac.signal.aborted || this.loginAbort !== ac || this.d.isClosed() || this.d.getCloudUrl() !== url)
+      throw new Fail('cancelled', 409, 'Cloud login cancelled');
 
     const deviceCode = typeof res.device_code === 'string' ? res.device_code.trim() : '';
     const userCode = typeof res.user_code === 'string' ? res.user_code.trim() : '';
@@ -82,8 +98,6 @@ export class CloudDeviceLogin {
       expiresAt,
     };
 
-    const ac = new AbortController();
-    this.loginAbort = ac;
     this.pendingLogin = pending;
     this.d.onStateChange();
 
@@ -119,6 +133,7 @@ export class CloudDeviceLogin {
       const ok = await sleepAbortable(Math.min(intervalMs, remaining), signal);
       if (!ok || signal.aborted || this.d.isClosed() || this.d.getCloudUrl() !== url) return;
 
+      if (this.d.now() >= expiresAt) continue;
       try {
         const res = await this.d.http.rawFetchJson(url, '/api/device-code/poll', {
           method: 'POST',
@@ -127,6 +142,7 @@ export class CloudDeviceLogin {
         });
         if (signal.aborted || this.d.isClosed() || this.d.getCloudUrl() !== url) return;
 
+        if (this.d.now() >= expiresAt) continue;
         if (res.ok) {
           const body = isRecord(res.body) ? res.body : {};
           const token = typeof body.token === 'string' ? body.token.trim() : '';
@@ -154,9 +170,16 @@ export class CloudDeviceLogin {
             },
             savedAt: this.d.now(),
           };
-          this.d.saveCredentials(creds);
           this.pendingLogin = undefined;
           this.loginAbort = undefined;
+          try {
+            this.d.saveCredentials(creds);
+          } catch {
+            // A one-time device code has been consumed. Do not poll it again.
+            this.d.setLastError(RemoteErrorCode.CloudCredentialsSave);
+            this.d.onStateChange();
+            return;
+          }
           this.d.setLastError(undefined);
           this.d.audit.log(null, 'remote.publish', {
             endpoint: 'cloud',
@@ -202,7 +225,7 @@ export class CloudDeviceLogin {
         // Transient 5xx: back off and keep polling until expiry.
         intervalMs = Math.min(30_000, Math.max(intervalMs, 2_000) * 2);
       } catch {
-        if (signal.aborted || this.d.isClosed()) return;
+        if (signal.aborted || this.d.isClosed() || this.loginAbort?.signal !== signal) return;
         intervalMs = Math.min(30_000, Math.max(intervalMs, 2_000) * 2);
       }
     }

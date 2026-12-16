@@ -1,13 +1,5 @@
-// One hub of a namespace runs on a host (docs/architecture.md#product-model):
-// its files beside the settings file are its own, so nothing reconciles the
-// writes of several. The hub holds the lock of hub-<host>.lock there
-// (hostFile, as a home several hosts share holds one for each; with it
-// the locks this machine has there under other names, which hubs of
-// earlier releases took after the host's name changed) from its
-// start until it stops: an exclusive SQLite lock on a database of its own,
-// which the operating system drops with the process, also when it crashes,
-// on Linux, macOS and Windows alike. A second hub of the namespace on the
-// host does not start (HubLocked).
+// @state hub-lock | Host identity and hub namespace | startup failure, stop or crash | reacquire current and legacy host locks together | release the whole set on failure or exit | Operating system SQLite locks
+// @state-input host-files | Earlier names for this host must remain mutually exclusive
 import * as fs from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';

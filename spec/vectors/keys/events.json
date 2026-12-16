@@ -1,5 +1,5 @@
 {
-  "description": "Key presses and the stroke each client names them by: a letter, digit or named character the layout gives the key without Shift, else the key at that place on a US layout. key and code are the browser's KeyboardEvent fields. Run by web/src/__tests__/keys.test.ts.",
+  "description": "Key presses and the stroke each client names them by: a letter, digit or named character the layout gives the key without Shift, else the key at that place on a US layout. key and code are the browser's KeyboardEvent fields. Run by renderer/src/__tests__/keys.test.ts.",
   "cases": [
     {
       "description": "a letter with Cmd",

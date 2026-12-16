@@ -1,3 +1,5 @@
+// @state machine-catalog | Hub namespace and machines file | machine edit or external file change | reopen an externally changed catalog on restart | preserve unknown entries when removing a machine | Saved machine configurations
+// @state-input host-file-versions | A hand edit prevents the running hub from overwriting the catalog
 // The hub's list of machines, in the machines file beside its settings:
 // the ssh machines added from the UI and, once it was enabled, disabled or
 // renamed, a record of the local machine. Machines given with --ssh are not
@@ -11,12 +13,13 @@
 // file it does not know, and machines whose target validTarget refuses
 // (they are listed, in error, and never dialed).
 import { z } from 'zod';
-import { read, sameSig, stat, write, type Sig } from '#shared/host/userfile.ts';
+import { changedOnDisk, missing, read, write, type Sig } from '#shared/host/userfile.ts';
 import { Fail } from '../fail.ts';
 import { LOCAL_ID, validTarget, type Spec } from './spec.ts';
 
 /** The version of the machines file this hub writes. */
 const VERSION = 1;
+const machinesChanged = () => new Fail('machines_changed', 409, 'the machines file changed on disk: restart the hub to take it');
 
 type Json = Record<string, unknown>;
 
@@ -51,9 +54,7 @@ export class Registry {
   private version = VERSION;
   private extra: Json = {};
   /** The version of the file last read or written. */
-  private sig: Sig | undefined;
-  /** Why the file read is no machines file ("" when it is one). */
-  private broken = '';
+  private sig: Sig = missing;
 
   private constructor(path: string) {
     this.path = path;
@@ -68,22 +69,10 @@ export class Registry {
    * file that is not a machines file fails, and the hub then keeps its
    * machines in memory only. */
   static open(path: string): Registry {
-    const r = Registry.read(path);
-    if (r.broken) throw new Error(r.broken);
-    return r;
-  }
-
-  /** The machines file at path as it is now, broken when it is no
-   * machines file. */
-  private static read(path: string): Registry {
     const { data, sig } = read(path);
     const r = new Registry(path);
     r.sig = sig;
-    try {
-      r.parseFile(data);
-    } catch (e) {
-      r.broken = (e as Error).message;
-    }
+    r.parseFile(data);
     return r;
   }
 
@@ -109,13 +98,6 @@ export class Registry {
     this.order = (order as string[] | null) ?? [];
     this.extra = extra;
     for (const e of (machines as unknown[] | null) ?? []) this.entries.push(this.parse(e));
-  }
-
-  /** Whether the file changed since it was last read or written. */
-  private changed(): boolean {
-    if (!this.path) return false;
-    const now = stat(this.path);
-    return this.sig ? !sameSig(now, this.sig) : now.exists;
   }
 
   private parse(e: unknown): Entry {
@@ -202,7 +184,7 @@ export class Registry {
    * false skips writing, and one that throws or a failed write leaves the
    * list as it was. */
   private change(fn: () => boolean | void): void {
-    if (this.changed()) throw new Fail('machines_changed', 409, 'the machines file changed on disk: restart the hub to take it');
+    if (changedOnDisk(this.path, this.sig)) throw machinesChanged();
     const entries = [...this.entries];
     const order = [...this.order];
     try {
@@ -224,7 +206,10 @@ export class Registry {
     });
     const top: Json = { version: Math.max(this.version, VERSION), machines };
     if (this.order.length) top.order = this.order;
-    this.sig = write(this.path, JSON.stringify({ ...top, ...sorted(this.extra) }, null, 2) + '\n');
+    this.sig = write(this.path, JSON.stringify({ ...top, ...sorted(this.extra) }, null, 2) + '\n', {
+      expected: this.sig,
+      changed: machinesChanged,
+    });
   }
 }
 

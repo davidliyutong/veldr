@@ -3,9 +3,9 @@
 import { join } from 'node:path';
 import { DATA_DIR_NAME, dataDir } from '#shared/lib/brand.ts';
 import { runDir, userHomeDir } from '#shared/host/hostdirs.ts';
-import type { SubscriptionRunner } from '#features/ai/providers/subscription.ts';
-import { createSubscriptionRunner, type SubscriptionRunnerOptions } from '#features/ai/providers/subscription-runner.ts';
-import { createChatOneshotRuntime, type ChatOneshotRuntimeOptions } from '#features/chat/machine/oneshot-runtime.ts';
+import type { SubscriptionRunner } from '../../../plugins/ai/shared/providers/subscription.ts';
+import { createSubscriptionRunner, type SubscriptionRunnerOptions } from '../../../plugins/ai/hub/providers/subscription-runner.ts';
+import { createChatOneshotRuntime, type ChatOneshotRuntimeOptions } from '../../../plugins/chat/machine/oneshot-runtime.ts';
 
 export interface BunSubscriptionOptions
   extends Omit<SubscriptionRunnerOptions, 'scratchRoot' | 'runtime'>, Omit<ChatOneshotRuntimeOptions, 'baseDir' | 'home'> {

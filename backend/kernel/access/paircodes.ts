@@ -1,42 +1,40 @@
-// One-time pairing codes (docs/features/46-remote-mode.md, SECURITY.md): an
-// administrator issues a code for a user and a device class; a device the
-// hub does not know presents it in the pairing-only mode, which binds the
-// code to the device's Noise static key; the administrator compares the
-// key's fingerprint on both screens and approves (or the claim lapses).
-//
-// Kept in memory only: a restart forgets every code. The hub keeps only the
-// SHA-256 of each code, compares a presented one against every entry in
-// constant time, and counts wrong codes per remote address and for the whole
-// hub; too many burn every unclaimed code. One timer, armed for the next
-// deadline of the live codes (at most MAX_LIVE_PAIR_CODES), expires them when
-// they run out, so the administrators' pages hear of it at once; reading the
-// codes expires them too (prune).
+// Only the hash of an issued code survives between requests. Compare all
+// hashes on each attempt and burn unclaimed codes on repeated failures.
+// One timer drives both expiry before a claim and the decision deadline.
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
+  formatPairingCode,
   keyFingerprint,
   normalizePairingCode,
   pairingCodeFromBytes,
   PAIR_CODE_LENGTH,
   PairingErrorCode,
-} from '#shared/proto/hublink/pairing.ts';
+} from '#shared/proto/pairing/request.ts';
+import { normalizeX25519Pubkey } from '../devices/identity.ts';
 import { Fail } from '../fail.ts';
 import { defaultRedactor } from '#shared/lib/redact.ts';
-import { sanitizeDeviceName, sanitizeRemote } from './tags.ts';
+import { sanitizeDeviceName, sanitizeRemote } from './pairingInput.ts';
 import {
   MAX_LIVE_PAIR_CODES,
+  OWNER_USER,
   MAX_PAIR_CODE_FAILURES_PER_HUB,
   MAX_PAIR_CODE_FAILURES_PER_REMOTE,
   PAIR_CODE_APPROVAL_MS,
   PAIR_CODE_FAILURE_WINDOW_MS,
   PAIR_CODE_TTL_MS,
   type DeviceClass,
-  type PairCodeState,
+  type ApprovedPairDevice,
+  type SubmitPairRequestInput,
+  codeDeadline,
+  type LiveCode,
+  type WaitingCode,
+  type ClaimedCode,
+  type ApprovedCode,
+  type ClosedCode,
   type PairCodeTransport,
   type PairCodeView,
 } from './types.ts';
 
-/** How long a decided code stays listed for the administrators, and how
- * many decided codes are kept at most. */
 export const PAIR_CODE_KEEP_MS = 10 * 60_000;
 export const MAX_KEPT_PAIR_CODES = 16;
 /** Remote addresses whose wrong codes are counted at once; the oldest is
@@ -44,29 +42,18 @@ export const MAX_KEPT_PAIR_CODES = 16;
 export const MAX_COUNTED_REMOTES = 256;
 
 /** How a claim ended, for the session waiting on it. */
-export type PairCodeOutcome = 'approved' | 'rejected' | 'expired';
-
-const LIVE: ReadonlySet<PairCodeState> = new Set<PairCodeState>(['waiting', 'claimed']);
-
-export const isLivePairCode = (v: Pick<PairCodeView, 'state'>): boolean => LIVE.has(v.state);
+export type PairCodeOutcome = ApprovedCode | { state: 'rejected' | 'expired' };
 
 export interface IssuePairCodeInput {
-  user: string;
   deviceClass: DeviceClass;
   /** Who issued it: a new code of the same issuer replaces its unclaimed one. */
   issuer: string;
 }
 
-export interface ClaimPairCodeInput {
+export interface ClaimPairCodeInput extends SubmitPairRequestInput {
   /** The code as typed or scanned (normalizePairingCode reads it). */
   code: string;
-  /** The device's static X25519 public key (hex), from its Noise handshake. */
-  pubkey: string;
-  deviceName: string;
-  deviceClass: DeviceClass;
   transport: PairCodeTransport;
-  /** The remote address shown to the administrators, if any. */
-  remote?: string;
   /** Whose wrong codes are counted together: the WSS peer's IP, `ssh` for
    * connections relayed by dial. */
   limitKey: string;
@@ -88,33 +75,24 @@ export class PairCodeFail extends Fail {
   report: ClaimFailureReport = { audit: true, suppressed: 0, burned: 0 };
 }
 
-interface Entry {
-  view: PairCodeView;
-  /** SHA-256 of the normalized code. */
+interface LiveEntry {
+  view: LiveCode;
   readonly hash: Buffer;
-  /** When it left the live states. */
-  decidedAt?: number;
   readonly waiters: Set<(o: PairCodeOutcome) => void>;
-  disposeSecret?: () => void;
+  readonly disposeSecret: () => void;
 }
+
+type Entry = LiveEntry | { readonly view: ClosedCode; readonly hash: Buffer; readonly decidedAt: number };
 
 const sha256 = (text: string): Buffer => createHash('sha256').update(text, 'utf8').digest();
 
-const copyView = (v: PairCodeView): PairCodeView => ({ ...v, ...(v.claim ? { claim: { ...v.claim } } : {}) });
+function outcomeOf(code: ClosedCode): PairCodeOutcome {
+  if (code.state === 'approved') return structuredClone(code);
+  return { state: code.state === 'expired' ? 'expired' : 'rejected' };
+}
 
-function outcomeOf(state: PairCodeState): PairCodeOutcome | undefined {
-  switch (state) {
-    case 'approved':
-      return 'approved';
-    case 'expired':
-      return 'expired';
-    case 'rejected':
-    case 'cancelled':
-    case 'burned':
-      return 'rejected';
-    default:
-      return undefined;
-  }
+function withdraw(code: LiveCode): ClosedCode {
+  return code.state === 'claimed' ? { ...code, state: 'rejected' } : { ...code, state: 'cancelled' };
 }
 
 /** Wrong codes per remote and for the whole hub within a sliding window,
@@ -180,52 +158,39 @@ class AttemptLimiter {
 export class PairCodes {
   private readonly entries = new Map<string, Entry>();
   private readonly limiter = new AttemptLimiter();
+  private timer?: { at: number; handle: ReturnType<typeof setTimeout> };
+
   private readonly now: () => number;
   private readonly emit: () => void;
   private readonly random: (n: number) => Uint8Array;
-  private timer?: ReturnType<typeof setTimeout>;
-  private timerAt = Infinity;
 
-  /** now: the hub's clock; emit: called after every change of a code's
-   * state; random: the CSPRNG (tests give their own). */
-  constructor(now: () => number, emit: () => void, random: (n: number) => Uint8Array = (n) => randomBytes(n)) {
+  constructor(now: () => number, emit: () => void, random: (n: number) => Uint8Array = randomBytes) {
     this.now = now;
     this.emit = emit;
     this.random = random;
   }
 
-  /** Issues a code for user and deviceClass: its view and the code itself
-   * (10 characters; people read it as `ABCDE-FGHJK`), which is never shown
-   * again. The issuer's unclaimed code is cancelled; at most
-   * MAX_LIVE_PAIR_CODES are live (pairing_codes_full). */
-  issue(i: IssuePairCodeInput): { view: PairCodeView; secret: string } {
+  /** Reissuing replaces the same issuer's unclaimed code. */
+  issue(i: IssuePairCodeInput): { view: WaitingCode; secret: string } {
     const now = this.now();
     this.prune();
-    let changed = false;
-    for (const e of this.entries.values()) {
-      if (e.view.state === 'waiting' && e.view.issuedBy === i.issuer) {
-        this.settle(e, 'cancelled', now);
-        changed = true;
-      }
-    }
+    this.settleWhere(now, (v) => (v.state === 'waiting' && v.issuedBy === i.issuer ? withdraw(v) : undefined));
     if (this.liveCount() >= MAX_LIVE_PAIR_CODES) {
-      if (changed) this.changed();
       throw new Fail(PairingErrorCode.CodesFull, 429, `at most ${MAX_LIVE_PAIR_CODES} pairing codes may be open`);
     }
     const code = pairingCodeFromBytes(this.random(PAIR_CODE_LENGTH));
     const id = Buffer.from(this.random(8)).toString('hex');
-    const view: PairCodeView = {
+    const view: WaitingCode = {
       id,
-      user: i.user,
+      user: OWNER_USER,
       deviceClass: i.deviceClass,
       issuedBy: i.issuer,
       createdAt: now,
       expiresAt: now + PAIR_CODE_TTL_MS,
       state: 'waiting',
     };
-    const formatted = code.length === 10 ? `${code.slice(0, 5)}-${code.slice(5)}` : '';
     const d1 = defaultRedactor.register(code, 'paircode');
-    const d2 = formatted ? defaultRedactor.register(formatted, 'paircode') : () => {};
+    const d2 = defaultRedactor.register(formatPairingCode(code), 'paircode');
     this.entries.set(id, {
       view,
       hash: sha256(code),
@@ -237,20 +202,19 @@ export class PairCodes {
     });
     this.trim();
     this.changed();
-    return { view: copyView(view), secret: code };
+    return { view: structuredClone(view), secret: code };
   }
 
   /** A device presents a code. The first claim binds it to the device's key
-   * and starts the administrator's window (decideBy); the same key
+   * and starts the decision window (decideBy); the same key
    * presenting it again resumes its wait. Throws PairCodeFail. */
-  claim(i: ClaimPairCodeInput): PairCodeView {
+  claim(i: ClaimPairCodeInput): ClaimedCode {
     const now = this.now();
     this.prune();
     // counted: a wrong code, which the attempt limits count.
     const refuse = (f: PairCodeFail, counted: boolean): never => {
       const r = this.limiter.record(i.limitKey, now, counted);
-      let burned = 0;
-      if (r.lock) burned = this.burnWaiting(now);
+      const burned = r.lock ? this.settleWhere(now, (v) => (v.state === 'waiting' ? { ...v, state: 'burned' } : undefined)) : 0;
       if (burned > 0) this.changed();
       f.report = { audit: r.audit, suppressed: r.suppressed, burned };
       throw f;
@@ -267,27 +231,27 @@ export class PairCodes {
     }
     const wrong = () => refuse(new PairCodeFail(PairingErrorCode.CodeInvalid, 403, 'the pairing code is not valid'), true);
     if (!code || !match) return wrong();
-    const { view } = match;
-    const mine = view.claim?.pubkey === i.pubkey;
-    switch (view.state) {
-      case 'burned':
-        return refuse(
-          new PairCodeFail(PairingErrorCode.CodeAttempts, 429, 'the pairing code was withdrawn after too many wrong codes'),
-          false,
-        );
-      case 'expired':
-      case 'cancelled':
-        return refuse(new PairCodeFail(PairingErrorCode.CodeExpired, 410, 'the pairing code has expired'), false);
-      case 'rejected':
-        return mine ? refuse(new PairCodeFail(PairingErrorCode.Rejected, 403, 'the pairing was declined'), false) : wrong();
-      case 'approved':
-        return wrong();
-      case 'claimed':
-        // The device that claimed it resumes its wait; any other key is refused as a wrong code.
-        return mine ? copyView(view) : wrong();
-      case 'waiting':
-        break;
+    const pubkey = normalizeX25519Pubkey(i.pubkey);
+    if (!pubkey) throw new Fail('invalid', 400, 'invalid device public key');
+    if ('decidedAt' in match) {
+      const { view } = match;
+      switch (view.state) {
+        case 'burned':
+          return refuse(
+            new PairCodeFail(PairingErrorCode.CodeAttempts, 429, 'the pairing code was withdrawn after too many wrong codes'),
+            false,
+          );
+        case 'expired':
+        case 'cancelled':
+          return refuse(new PairCodeFail(PairingErrorCode.CodeExpired, 410, 'the pairing code has expired'), false);
+        case 'rejected':
+          if (view.claim.pubkey === pubkey)
+            return refuse(new PairCodeFail(PairingErrorCode.Rejected, 403, 'the pairing was declined'), false);
+      }
+      return wrong();
     }
+    const { view } = match;
+    if (view.state === 'claimed') return view.claim.pubkey === pubkey ? structuredClone(view) : wrong();
     if (view.deviceClass !== i.deviceClass) {
       return refuse(
         new PairCodeFail(PairingErrorCode.DeviceClassMismatch, 403, `the pairing code is for a ${view.deviceClass} device`),
@@ -296,39 +260,33 @@ export class PairCodes {
     }
     const deviceName = sanitizeDeviceName(i.deviceName);
     if (!deviceName) throw new Fail('invalid', 400, 'invalid device name');
-    let pubkeyBytes: Buffer;
-    try {
-      pubkeyBytes = Buffer.from(i.pubkey, 'hex');
-    } catch {
-      pubkeyBytes = Buffer.alloc(0);
-    }
-    if (pubkeyBytes.byteLength !== 32) throw new Fail('invalid', 400, 'invalid device public key');
-    // One claim per key: a key's earlier claim gives way to this one.
-    for (const e of this.entries.values()) {
-      if (e !== match && e.view.state === 'claimed' && e.view.claim?.pubkey === i.pubkey) this.settle(e, 'rejected', now);
-    }
+    // A key may resume a claim or replace it with another one, never hold two.
+    this.rejectClaims(pubkey, now);
     const remote = sanitizeRemote(i.remote);
-    view.state = 'claimed';
-    view.claim = {
-      pubkey: i.pubkey,
-      fingerprint: keyFingerprint(pubkeyBytes),
-      deviceName,
-      transport: i.transport,
-      ...(remote ? { remote } : {}),
-      claimedAt: now,
-      decideBy: now + PAIR_CODE_APPROVAL_MS,
+    const claimed: ClaimedCode = {
+      ...view,
+      state: 'claimed',
+      claim: {
+        pubkey,
+        fingerprint: keyFingerprint(Buffer.from(pubkey, 'hex')),
+        deviceName,
+        transport: i.transport,
+        ...(remote ? { remote } : {}),
+        claimedAt: now,
+        decideBy: now + PAIR_CODE_APPROVAL_MS,
+      },
     };
+    match.view = claimed;
     this.changed();
-    return copyView(view);
+    return structuredClone(claimed);
   }
 
   /** How the claim of code id ends: at once when it has, else when it is
    * approved, rejected or lapses. Aborting signal stops waiting (rejects). */
   outcome(id: string, signal?: AbortSignal): Promise<PairCodeOutcome> {
     const e = this.entries.get(id);
-    if (!e) return Promise.resolve('expired');
-    const done = outcomeOf(e.view.state);
-    if (done) return Promise.resolve(done);
+    if (!e) return Promise.resolve({ state: 'expired' });
+    if ('decidedAt' in e) return Promise.resolve(outcomeOf(e.view));
     return new Promise((resolve, reject) => {
       if (signal?.aborted) return reject(new Error('aborted'));
       const onAbort = () => {
@@ -344,102 +302,81 @@ export class PairCodes {
     });
   }
 
-  /** Milliseconds left for the administrator to decide on code id's claim
-   * (0 when it is not claimed). */
   remainingMs(id: string): number {
-    const claim = this.entries.get(id)?.view.claim;
-    return claim && this.entries.get(id)?.view.state === 'claimed' ? Math.max(0, claim.decideBy - this.now()) : 0;
+    const v = this.entries.get(id)?.view;
+    return v?.state === 'claimed' ? Math.max(0, v.claim.decideBy - this.now()) : 0;
   }
 
-  /** Withdraws code id: an unclaimed one is cancelled, a claimed one
-   * rejected. Throws not_found when it is not live. */
-  cancel(id: string): PairCodeView {
+  cancel(id: string): ClosedCode {
     this.prune();
     const e = this.entries.get(id);
-    if (!e || !isLivePairCode(e.view)) throw new Fail('not_found', 404, `pairing code ${id} is not open`);
-    this.settle(e, e.view.state === 'claimed' ? 'rejected' : 'cancelled', this.now());
+    if (!e || 'decidedAt' in e) throw new Fail('not_found', 404, `pairing code ${id} is not open`);
+    const next = withdraw(e.view);
+    this.settle(e, next, this.now());
     this.changed();
-    return copyView(e.view);
+    return structuredClone(next);
   }
 
-  /** Withdraws every live code (pairing codes turned off); returns how many. */
   cancelLive(): number {
-    const now = this.now();
-    let n = 0;
-    for (const e of this.entries.values()) {
-      if (!isLivePairCode(e.view)) continue;
-      this.settle(e, e.view.state === 'claimed' ? 'rejected' : 'cancelled', now);
-      n++;
-    }
-    if (n > 0) this.changed();
+    const n = this.settleWhere(this.now(), withdraw);
+    if (n) this.changed();
     return n;
   }
 
-  /** Records that code id's claim by pubkey was approved as device
-   * deviceId. Refuses a code no longer claimed by pubkey (withdrawn, lapsed
-   * or given way while the approval ran): pairing_code_expired for a lapsed
-   * one, conflict otherwise; its decided state stays. */
-  markApproved(id: string, deviceId: string, pubkey: string): PairCodeView {
+  /** No await between checking the live claim, registering its key and
+   * settling its waiters. A failed registration leaves the claim open. */
+  approve(id: string, register: (code: ClaimedCode) => ApprovedPairDevice): { approved: ApprovedPairDevice; code: ApprovedCode } {
     this.prune();
     const e = this.entries.get(id);
-    if (!e?.view.claim) throw new Fail('not_found', 404, `pairing code ${id} was not claimed`);
-    if (e.view.state !== 'claimed' || e.view.claim.pubkey !== pubkey) {
+    if (!e) throw new Fail('not_found', 404, `pairing code ${id} not found`);
+    if ('decidedAt' in e) {
       if (e.view.state === 'expired') throw new Fail(PairingErrorCode.CodeExpired, 410, `pairing code ${id} has expired`);
-      throw new Fail('conflict', 409, `pairing code ${id} is no longer claimed by that device`);
+      throw new Fail('conflict', 409, `pairing code ${id} was already decided`);
     }
-    e.view.deviceId = deviceId;
-    this.settle(e, 'approved', this.now());
+    if (e.view.state === 'waiting') throw new Fail(PairingErrorCode.CodeNotClaimed, 409, `no device has claimed pairing code ${id}`);
+    const approved = register(e.view);
+    const code: ApprovedCode = { ...e.view, state: 'approved', deviceId: approved.deviceId, user: approved.userId };
+    this.settle(e, code, this.now());
     this.changed();
-    return copyView(e.view);
+    return { approved, code: structuredClone(code) };
   }
 
-  /** Rejects the claims of pubkey other than code exceptId's; returns how many. */
-  releaseClaimsOf(pubkey: string, exceptId?: string): number {
-    const now = this.now();
-    let n = 0;
-    for (const e of this.entries.values()) {
-      if (e.view.id === exceptId || e.view.state !== 'claimed' || e.view.claim?.pubkey !== pubkey) continue;
-      this.settle(e, 'rejected', now);
-      n++;
-    }
-    if (n > 0) this.changed();
-    return n;
+  releaseClaimsOf(pubkey: string): void {
+    if (this.rejectClaims(pubkey, this.now())) this.changed();
   }
 
-  /** Expires what ran out of time (an unclaimed code past expiresAt, a claim
-   * past decideBy) and forgets decided codes kept long enough. */
+  private rejectClaims(pubkey: string, now: number): number {
+    return this.settleWhere(now, (v) => (v.state === 'claimed' && v.claim.pubkey === pubkey ? withdraw(v) : undefined));
+  }
+
   prune(): void {
     const now = this.now();
-    let changed = false;
-    for (const e of this.entries.values()) {
-      if ((e.view.state === 'waiting' && e.view.expiresAt <= now) || (e.view.state === 'claimed' && (e.view.claim?.decideBy ?? 0) <= now)) {
-        this.settle(e, 'expired', now);
-        changed = true;
-      }
-    }
+    const expired = this.settleWhere(now, (v) => (codeDeadline(v) <= now ? { ...v, state: 'expired' } : undefined));
     for (const [id, e] of this.entries) {
-      if (e.decidedAt !== undefined && e.decidedAt + PAIR_CODE_KEEP_MS <= now) this.entries.delete(id);
+      if ('decidedAt' in e && e.decidedAt + PAIR_CODE_KEEP_MS <= now) this.entries.delete(id);
     }
     this.trim();
-    if (changed) this.changed();
+    if (expired) this.changed();
   }
 
   /** The codes, live and recently decided, oldest first. */
   list(): PairCodeView[] {
     this.prune();
-    return [...this.entries.values()].map((e) => copyView(e.view)).sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
+    return [...this.entries.values()]
+      .map((e) => structuredClone(e.view))
+      .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
   }
 
   get(id: string): PairCodeView | undefined {
     this.prune();
     const e = this.entries.get(id);
-    return e ? copyView(e.view) : undefined;
+    return e ? structuredClone(e.view) : undefined;
   }
 
   /** The codes waiting or claimed. */
   liveCount(): number {
     let n = 0;
-    for (const e of this.entries.values()) if (isLivePairCode(e.view)) n++;
+    for (const e of this.entries.values()) if ('waiters' in e) n++;
     return n;
   }
 
@@ -454,56 +391,48 @@ export class PairCodes {
     this.arm();
   }
 
-  /** Arms the one timer for the earliest deadline of a live code (an
-   * unclaimed code's expiresAt, a claim's decideBy), or clears it. */
   private arm(): void {
     let next = Infinity;
     for (const e of this.entries.values()) {
-      if (e.view.state === 'waiting') next = Math.min(next, e.view.expiresAt);
-      else if (e.view.state === 'claimed' && e.view.claim) next = Math.min(next, e.view.claim.decideBy);
+      if ('waiters' in e) next = Math.min(next, codeDeadline(e.view));
     }
-    if (next === this.timerAt) return;
-    if (this.timer !== undefined) clearTimeout(this.timer);
+    if (next === this.timer?.at) return;
+    if (this.timer) clearTimeout(this.timer.handle);
     this.timer = undefined;
-    this.timerAt = next;
     if (next === Infinity) return;
-    this.timer = setTimeout(
+    const handle = setTimeout(
       () => {
         this.timer = undefined;
-        this.timerAt = Infinity;
         this.prune();
         this.arm();
       },
       Math.max(0, next - this.now()) + 10,
     );
-    (this.timer as { unref?: () => void }).unref?.();
+    handle.unref?.();
+    this.timer = { at: next, handle };
   }
 
-  private settle(e: Entry, state: PairCodeState, now: number): void {
-    e.view.state = state;
-    const o = outcomeOf(state);
-    if (!o) return;
-    e.disposeSecret?.();
-    e.disposeSecret = undefined;
-    e.decidedAt = now;
-    const waiters = [...e.waiters];
-    e.waiters.clear();
-    for (const w of waiters) w(o);
+  private settle(e: LiveEntry, next: ClosedCode, now: number): void {
+    this.entries.set(e.view.id, { hash: e.hash, view: next, decidedAt: now });
+    e.disposeSecret();
+    for (const w of e.waiters) w(outcomeOf(next));
   }
 
-  private burnWaiting(now: number): number {
-    let n = 0;
+  private settleWhere(now: number, transition: (v: LiveCode) => ClosedCode | undefined): number {
+    let count = 0;
     for (const e of this.entries.values()) {
-      if (e.view.state !== 'waiting') continue;
-      this.settle(e, 'burned', now);
-      n++;
+      if ('decidedAt' in e) continue;
+      const next = transition(e.view);
+      if (!next) continue;
+      this.settle(e, next, now);
+      count++;
     }
-    return n;
+    return count;
   }
 
   /** Keeps at most MAX_KEPT_PAIR_CODES decided codes. */
   private trim(): void {
-    const decided = [...this.entries.values()].filter((e) => e.decidedAt !== undefined).sort((a, b) => a.decidedAt! - b.decidedAt!);
+    const decided = [...this.entries.values()].filter((e) => 'decidedAt' in e).sort((a, b) => a.decidedAt - b.decidedAt);
     for (const e of decided.slice(0, Math.max(0, decided.length - MAX_KEPT_PAIR_CODES))) this.entries.delete(e.view.id);
   }
 }

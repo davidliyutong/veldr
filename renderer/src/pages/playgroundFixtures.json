@@ -1,0 +1,55 @@
+{
+  "scenes": [
+    "command",
+    "failed",
+    "header",
+    "actions",
+    "empty",
+    "error",
+    "menu",
+    "chart",
+    "wide",
+    "multiline",
+    "shortcut",
+    "table",
+    "touch"
+  ],
+  "fixtures": [
+    {
+      "id": "narrow",
+      "width": 390,
+      "height": 640,
+      "locale": "zh-CN",
+      "density": "compact",
+      "theme": "dark",
+      "zoom": 1
+    },
+    {
+      "id": "desktop",
+      "width": 1280,
+      "height": 720,
+      "locale": "en",
+      "density": "comfortable",
+      "theme": "light",
+      "zoom": 1
+    },
+    {
+      "id": "zoom125",
+      "width": 940,
+      "height": 600,
+      "locale": "zh-CN",
+      "density": "comfortable",
+      "theme": "light",
+      "zoom": 1.25
+    },
+    {
+      "id": "zoom150",
+      "width": 600,
+      "height": 510,
+      "locale": "en",
+      "density": "compact",
+      "theme": "dark",
+      "zoom": 1.5
+    }
+  ]
+}

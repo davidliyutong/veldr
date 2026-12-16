@@ -2,7 +2,7 @@
 /.worktrees/
 /desktop/dist/
 node_modules/
-web/dist/
+renderer/dist/
 extensions/veldr-bridge/dist/
 extensions/veldr-bridge/*.vsix
 .DS_Store
@@ -10,9 +10,9 @@ extensions/veldr-bridge/*.vsix
 coverage/
 .claude/settings.local.json
 CLAUDE.local.md
-web/.deps/
-/web/src/vt/ghostty-vt.wasm
-/web/src/vt/LICENSE
+renderer/.deps/
+/packages/terminal/src/vt/ghostty-vt.wasm
+/packages/terminal/src/vt/LICENSE
 
 TODO.md
 PLAN.md

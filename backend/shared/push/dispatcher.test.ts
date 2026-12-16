@@ -236,6 +236,8 @@ describe('HubPushDispatcher', () => {
 
     const sentRequests: Array<{ url: string; rawBody: string; parsed: Record<string, unknown>; auth: string | null }> = [];
     const dispatcher = new HubPushDispatcher({
+      // This event and key yield a base64url ID ending in a literal underscore.
+      eventIdKey: eventIdKeyOf(new Uint8Array(32).fill(22)),
       relay: () => ({ url: 'https://api.example.test/v1/push/relay', token: 'hub-session-token' }),
       fetchImpl: async (input, init) => {
         const rawBody = String(init?.body ?? '');
@@ -281,6 +283,7 @@ describe('HubPushDispatcher', () => {
     );
 
     expect(res.dispatched).toBe(true);
+    expect(res.eventId?.endsWith('_')).toBe(true);
     expect(res.deliveries.length).toBe(2);
     expect(sentRequests.length).toBe(2);
 
@@ -292,6 +295,7 @@ describe('HubPushDispatcher', () => {
       const keys = Object.keys(req.parsed).sort();
       expect(keys).toEqual([...ALLOWED_CLOUD_RELAY_KEYS].sort());
       assertOpaqueCloudRelayPayload(req.parsed);
+      expect(res.eventId).toBe(req.parsed.eventId);
 
       expect(req.rawBody).not.toContain(sensitiveTitle);
       expect(req.rawBody).not.toContain(sensitiveDetail);
@@ -342,6 +346,33 @@ describe('HubPushDispatcher', () => {
     );
     expect(dupRes.dispatched).toBe(false);
     expect(sentRequests.length).toBe(2);
+  });
+
+  test('refuses mismatched, oversized and redirected relay replies without disabling the target', async () => {
+    const phone = await generateHpkeKeyPair();
+    for (const res of [
+      Response.json({ accepted: true, eventId: 'another' }, { status: 202 }),
+      new Response(' '.repeat(16385) + '{}', { status: 202 }),
+      new Response(null, { status: 307 }),
+      Response.json({ error: 'unexpected upstream text' }, { status: 503 }),
+    ]) {
+      let calls = 0;
+      const dispatcher = new HubPushDispatcher({
+        relay: () => ({ url: 'https://api.example.test/v1/push/relay', token: 'example' }),
+        fetchImpl: async (_url, init) => {
+          calls++;
+          expect(init?.redirect).toBe('error');
+          return res;
+        },
+      });
+      const delivered = await dispatcher.dispatchAgentEvent(
+        { hubId: 'h', machineId: 'm', source: 'chat', agent: 'claude', chatId: 'c1', status: 'done', seq: 2 },
+        [{ deviceId: 'dev', routingId: 'rt_1', pushPubkey: phone.publicKeyB64Url }],
+      );
+      expect(calls).toBe(1);
+      expect(delivered.deliveries[0]).toMatchObject({ status: 'failed', shouldDisableTarget: false });
+      expect(delivered.deliveries[0].errorCode).not.toContain('unexpected');
+    }
   });
 
   test('marks revoked (403 device_revoked) and expired (410) mobile targets with shouldDisableTarget', async () => {

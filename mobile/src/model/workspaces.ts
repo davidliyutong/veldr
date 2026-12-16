@@ -8,7 +8,8 @@
 //   - GET /api/p/chat/states + /api/m/{m}/p/chat/chats + /ws `plugin: chat` (chat agents)
 
 import { layoutPlacements, parseChatLayoutView, placementOf, type LayoutPlacements } from '../../../backend/shared/push/layout.ts';
-import registry from '../../../spec/generated/registry.json';
+import { isChatId, readListedState, isObject as isObj, type ChatState } from '@workspace/conversation/wire';
+import { agentKind } from '@workspace/client-core/agents';
 import { t } from '../i18n/index.ts';
 import type { AttentionInboxItem } from '../state/mobileStore.ts';
 
@@ -57,23 +58,8 @@ export function terminalAgentChangedAt(rec: HubTerminalRecord): number {
   return at(rec.agent_status_ms) || at(rec.created_ms);
 }
 
-export interface HubChatState {
-  readonly id: string;
-  readonly kind: string;
-  readonly title: string;
-  readonly cwd: string;
-  readonly state: string;
-  readonly status: string;
-  readonly updated: string;
-  readonly seq: number;
-  readonly seen?: number;
-  readonly unread?: boolean;
-  readonly stale?: boolean;
-  readonly sessionId?: string;
-  readonly archived?: boolean;
-  /** The chat is a side chat (`/btw`) of that chat. */
-  readonly sideOf?: string;
-}
+// Snapshots from older hubs can omit the underlying agent session.
+export type HubChatState = Readonly<Omit<ChatState, 'sessionId'> & { sessionId?: string }>;
 
 export interface ParsedLayoutChatRef {
   readonly chatId: string;
@@ -168,6 +154,7 @@ export interface MobileWorkspace {
 /** A permission a chat waits on: its request id, what it asks, and its
  * options (an answer names one). */
 export interface PendingApprovalHint {
+  readonly seq?: number;
   readonly approvalId: string;
   readonly title: string;
   readonly detail: string;
@@ -180,22 +167,15 @@ export interface PermissionOptionHint {
   readonly name?: string;
 }
 
-const CHAT_ID_RE = /^c[0-9a-f]{16}$/;
 const GENERATED_NAMES = new Set(['Workspace', '工作区']);
 const DEFAULT_WORKSPACE_ID = 'default';
 const FALLBACK_WORKSPACE_ID = '__other__';
-
-const AGENT_TITLES: ReadonlyMap<string, string> = new Map(
-  ((registry as { agents?: Array<{ id?: string; title?: string }> }).agents ?? [])
-    .filter((a): a is { id: string; title: string } => typeof a.id === 'string' && typeof a.title === 'string')
-    .map((a) => [a.id.toLowerCase(), a.title]),
-);
 
 /** Human-readable name for a coding agent id (e.g. "claude" -> "Claude Code"). */
 export function displayAgentName(agent: string | undefined | null): string {
   const raw = (agent ?? '').trim();
   if (!raw) return t('agent.generic');
-  return AGENT_TITLES.get(raw.toLowerCase()) ?? raw.charAt(0).toUpperCase() + raw.slice(1);
+  return agentKind(raw.toLowerCase())?.title ?? raw.charAt(0).toUpperCase() + raw.slice(1);
 }
 
 /** Normalizes any Hub agent status string into the 4-value mobile status vocabulary. */
@@ -207,7 +187,6 @@ export function normalizeAgentStatus(status: string | undefined | null, chatStat
   return 'idle';
 }
 
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 
 export function normFolder(folder: string): string {
@@ -284,7 +263,7 @@ function collectNodeLeaves(
   }
   if (isObj(node.view)) {
     const parsed = parseChatLayoutView(node.view);
-    if (parsed && CHAT_ID_RE.test(parsed.chatId)) {
+    if (parsed && isChatId(parsed.chatId)) {
       if (!chatSet.has(parsed.chatId)) {
         chatSet.add(parsed.chatId);
         chats.push({
@@ -391,40 +370,12 @@ export function parseHubLayout(raw: unknown): ParsedLayoutWorkspace[] {
   return [];
 }
 
-/** Parses `GET /api/p/chat/states` snapshot into a map by machineId -> chatId -> ChatState. */
-export function parseChatStatesSnapshot(raw: unknown): Record<string, Record<string, HubChatState>> {
-  const out: Record<string, Record<string, HubChatState>> = {};
-  if (!isObj(raw) || !isObj(raw.machines)) return out;
-  for (const [machineId, entry] of Object.entries(raw.machines)) {
-    if (!isObj(entry) || !Array.isArray(entry.states)) continue;
-    const byId: Record<string, HubChatState> = {};
-    for (const s of entry.states) {
-      const parsed = parseChatState(s);
-      if (parsed && parsed.state !== 'deleted') byId[parsed.id] = parsed;
-    }
-    out[machineId] = byId;
-  }
-  return out;
+export function chatStatus(state?: HubChatState): AgentStatus {
+  return state?.handedOverTo ? 'idle' : normalizeAgentStatus(state?.status, state?.state, state?.unread);
 }
 
 export function parseChatState(raw: unknown): HubChatState | null {
-  if (!isObj(raw) || typeof raw.id !== 'string' || !raw.id) return null;
-  return {
-    id: raw.id,
-    kind: str(raw.kind),
-    title: str(raw.title),
-    cwd: str(raw.cwd),
-    state: str(raw.state),
-    status: str(raw.status),
-    updated: str(raw.updated),
-    seq: typeof raw.seq === 'number' && Number.isFinite(raw.seq) ? raw.seq : 0,
-    ...(typeof raw.seen === 'number' && Number.isFinite(raw.seen) ? { seen: raw.seen } : {}),
-    ...(raw.unread === true ? { unread: true } : {}),
-    ...(raw.stale === true ? { stale: true } : {}),
-    ...(typeof raw.sessionId === 'string' && raw.sessionId ? { sessionId: raw.sessionId } : {}),
-    ...(raw.archived === true || (typeof raw.archived === 'string' && raw.archived !== '') ? { archived: true } : {}),
-    ...(typeof raw.sideOf === 'string' && raw.sideOf ? { sideOf: raw.sideOf } : {}),
-  };
+  return readListedState(raw) ?? null;
 }
 
 /** Applies a `/api/v1/term` message (`snapshot` or `event`) to a machine's terminal map. */
@@ -591,7 +542,7 @@ export function buildWorkspaces(input: {
     ): WorkspaceAgentItem => {
       const inPane = leaf !== undefined;
       const agent = state?.kind || leaf?.agent || 'agent';
-      const status = normalizeAgentStatus(state?.status, state?.state, state?.unread);
+      const status = chatStatus(state);
       const title = state?.title?.trim() || leaf?.title?.trim() || leaf?.tabName?.trim() || displayAgentName(agent);
       const cwd = state?.cwd || bucket.cwd;
       if (!bucket.firstDir && cwd) bucket.firstDir = cwd;
@@ -814,7 +765,7 @@ export function buildAttentionInbox(input: {
           body: pending ? `${pending.title}${pending.detail ? `\n${pending.detail}` : ''}` : '',
           chatId: agent.chatId,
           ...(agent.seq ? { seq: agent.seq } : {}),
-          ...(pending ? { approvalId: pending.approvalId } : {}),
+          ...(kind === 'approval' ? { approval: pending } : {}),
           seen: kind === 'done' && seen.has(id),
           timestamp: agent.updatedAt,
         });

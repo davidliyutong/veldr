@@ -3,11 +3,11 @@
 // forward, reload, the link, the image, editing, Inspect), and in the app's
 // windows where the page left the right-click to the browser (a text field,
 // selected text, an image: editing and Copy). The page's own menus
-// (web/src/contextMenu.ts) cancel the right-click, so they never meet these.
+// (packages/ui/src/contextMenu.ts) cancel the right-click, so they never meet these.
 // Built from Electron's `context-menu` parameters; main/contextMenu.ts shows
-// them. Labels are the shell's messages (web/src/i18n/shell.en.ts).
+// them. Labels are the shell's messages (packages/desktop-contract/src/shell.en.ts).
 
-import type { ShellKey } from '../../web/src/i18n/shell';
+import type { ShellKey } from '@workspace/desktop-contract/shell';
 
 /** The parts of Electron's ContextMenuParams the menus read. */
 export interface ContextParams {

@@ -24,7 +24,7 @@ import {
   serveHublinkRequest,
   type Port,
   type RequestHead,
-} from '#kernel/hublink/bridge.ts';
+} from '#shared/proto/hublink/bridge.ts';
 import type { FromHub, HubStart, ToHub } from './control.ts';
 import { startProblem } from './check.ts';
 import { muxChild, muxParent } from './mux.ts';

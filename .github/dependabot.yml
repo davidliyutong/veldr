@@ -38,9 +38,9 @@ updates:
           - "minor"
           - "patch"
 
-  # Web UI renderer (web/package.json + pnpm-lock.yaml)
+  # Web UI renderer (renderer/package.json + pnpm-lock.yaml)
   - package-ecosystem: "npm"
-    directory: "/web"
+    directory: "/renderer"
     target-branch: "dev"
     schedule:
       interval: "weekly"

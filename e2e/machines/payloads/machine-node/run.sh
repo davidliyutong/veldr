@@ -39,10 +39,10 @@ if [ "$arch" = amd64 ] && [ -r /proc/cpuinfo ] && ! grep -qw sse4_2 /proc/cpuinf
   echo "PASS refused as the hub's probe refuses it: cpu_unsupported (no SSE4.2)"
   exit 0
 fi
-home=$(mktemp -d /tmp/hmx-XXXXXX)
+home=$(mktemp -d /tmp/hmx-XXXXXX) || exit 2
+trap 'rm -rf "$home"' EXIT
 echo "=== $(basename "$own")"
 HOME=$home MACHINE_EXE=$PWD/$own BUN_BE_BUN=1 "./$own" --no-env-file --no-install --config=/dev/null ./driver.js 2>&1
 e=$?
-rm -rf "$home"
 echo "=== exit $e"
 exit $e

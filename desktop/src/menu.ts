@@ -11,7 +11,7 @@
 // Windows) and Help holds About.
 //
 // The page sees a key before the menu and cancels the keys it runs
-// (web/src/keymap.ts), so a key runs once: on macOS the menu gets only keys
+// (renderer/src/keymap.ts), so a key runs once: on macOS the menu gets only keys
 // the page leaves, while a text field, VS Code or another window has the
 // keyboard. macOS offers keys without Cmd to a menu before the page, so the
 // menu only shows those and leaves them to the page. On Windows and Linux
@@ -24,9 +24,9 @@
 // the menu.
 
 import type { MenuItemConstructorOptions } from 'electron';
-import { decodeEndpointParams } from '../../web/src/host/contract';
-import type { ShellKey } from '../../web/src/i18n/shell';
-import { acceleratorKey, gestureOf, parseKeys, shiftedChar, type Stroke } from '../../web/src/commands/keys';
+import { decodeEndpointParams } from '@workspace/desktop-contract';
+import type { ShellKey } from '@workspace/desktop-contract/shell';
+import { acceleratorKey, gestureOf, parseKeys, shiftedChar, type Stroke } from '@workspace/input/keys';
 import type { Platform } from './platform';
 
 export interface Binding {
@@ -126,7 +126,6 @@ export const menus: Menu[] = [
     title: 'view',
     items: [
       { command: 'app.commandPalette' },
-      { command: 'app.keyHints' },
       { command: 'workspace.switch' },
       { command: 'app.agentAttention' },
       '-',
@@ -185,8 +184,7 @@ export function menusFor(p: Platform): Menu[] {
 
 /** The Electron accelerator of a single stroke and whether it holds Cmd
  * ("Super+T", "Super+}" for cmd+shift+bracketright, as macOS menus name a
- * shifted key); undefined for chords, modifier gestures (Show Key Hints'
- * Cmd held alone, which the page follows) and invalid keys. */
+ * shifted key); undefined for chords, modifier gestures and invalid keys. */
 export function accelerator(key: string): { accelerator: string; cmd: boolean } | undefined {
   if (gestureOf(key)) return;
   let seq: Stroke[];

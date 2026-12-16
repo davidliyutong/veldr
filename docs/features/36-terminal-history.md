@@ -14,7 +14,7 @@ Nothing is written unless the user turns `history.capture` on for a machine, sin
 
 ### Snapshots on the machine
 
-The machine keeps the snapshots in its own database ([38](38-sqlite-state.md)), written by one agent of the instance at a time (a lease), within hard bounds the machine enforces whatever the hub asks (`HistoryLimits` in `backend/shared/proto/agentproto/history.ts`): a terminal has a current generation and at most one previous. Rejected: snapshots kept by the hub, which has only the machines connected while it runs and would receive every capture.
+Only the machine can keep one history across hubs that connect at different times. One writer holds the lease on its [database](38-sqlite-state.md). It enforces retention limits even when a hub asks for more. A snapshot can survive one program replacement.
 
 ### A paint, taken unnoticed
 
@@ -36,4 +36,4 @@ A record of every byte, snapshots while no hub is connected, a separate viewer, 
 
 - Nothing types into, resizes or redraws a terminal to capture it.
 - The chat host's hidden terminal is never captured (`hidden`, AGENTS.md).
-- The machine, not the hub, enforces the bounds; what removes snapshots is in [deployment](../deployment.md#remote-resources).
+- Snapshot removal follows [deployment](../deployment.md#remote-resources).

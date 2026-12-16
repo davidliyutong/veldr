@@ -15,6 +15,8 @@
 import { CryptoError, DH_LEN, zeroize, type CryptoProvider, type X25519KeyPair } from '../../../backend/shared/proto/hublink/cryptoCore.ts';
 import { ENCRYPTED_OVERHEAD, MAX_WIRE_FRAME } from '../../../backend/shared/proto/hublink/frame.ts';
 import {
+  HUBLINK_API_VERSION,
+  HUBLINK_PROTO_VERSION,
   HUBLINK_PROLOGUE,
   decodeHelloReply,
   encodeHello,
@@ -27,10 +29,10 @@ import {
   derivePerLaneCiphersCore,
   wrapEncryptedTransport,
 } from '../../../backend/shared/proto/hublink/noiseCore.ts';
-import { PAIRING_CODE_CAPABILITY } from '../../../backend/shared/proto/hublink/pairing.ts';
+import { PAIRING_CODE_CAPABILITY } from '../../../backend/shared/proto/pairing/request.ts';
 import { base64UrlDecode, toBuffer } from '../../../backend/shared/push/hpke.ts';
 import { MOBILE_BUILD_ID } from '../brand.ts';
-import { isSinglePipe, type Transport } from './transport.ts';
+import { firstControl, isSinglePipe, type Transport } from './transport.ts';
 
 const X25519_PKCS8_PREFIX = new Uint8Array([
   0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20,
@@ -201,58 +203,19 @@ function parsePinnedHubPubkey(input: Uint8Array | string): Uint8Array {
   return bytes;
 }
 
-function receiveFirstControlMessage(
-  transport: Transport,
-  timeoutMs: number,
-): Promise<{
-  readonly message: Uint8Array;
-  drainOverflow(handler: (msg: Uint8Array) => void): void;
-}> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const overflow: Uint8Array[] = [];
-
-    const done = (err: Error | null, message?: Uint8Array) => {
-      if (settled) return;
-      settled = true;
-      if (timer !== undefined) clearTimeout(timer);
-      if (err) {
-        overflow.length = 0;
-        reject(err);
-      } else {
-        resolve({
-          message: message!,
-          drainOverflow(handler) {
-            while (overflow.length > 0) handler(overflow.shift()!);
-          },
-        });
-      }
-    };
-
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        transport.close('handshake_timeout');
-        done(new MobileNoiseError('handshake_timeout', `Noise IK handshake timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-    }
-
-    // The Hub closes without a word what it cannot authenticate, also a first
-    // message under another key: a close here is no proof of a key mismatch.
-    transport.onClose((reason) => {
-      done(
-        new MobileNoiseError(
-          'handshake_closed',
-          `Connection closed during the Noise IK handshake (${reason})`,
-          handshakeCloseReason(reason),
-        ),
-      );
-    });
-
-    transport.lanes.control.onMessage((msg) => {
-      if (!settled) done(null, msg);
-      else overflow.push(msg);
-    });
+function receiveFirstControlMessage(transport: Transport, timeoutMs: number) {
+  return firstControl(transport, {
+    timeoutMs,
+    timeoutReason: 'handshake_timeout',
+    // A silent close here is no proof of a key mismatch.
+    error: (reason) =>
+      reason === undefined
+        ? new MobileNoiseError('handshake_timeout', `Noise IK handshake timed out after ${timeoutMs}ms`)
+        : new MobileNoiseError(
+            'handshake_closed',
+            `Connection closed during the Noise IK handshake (${reason})`,
+            handshakeCloseReason(reason),
+          ),
   });
 }
 
@@ -269,8 +232,8 @@ export async function openMobileNoiseSession(l0: Transport, opts: OpenMobileNois
   }
 
   const hello: MobileHello = opts.hello ?? {
-    proto: { min: 1, max: 1 },
-    api: { min: 1, max: 1 },
+    proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
+    api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
     caps: MOBILE_V1_CAPS,
     build: MOBILE_BUILD_ID,
   };
@@ -359,8 +322,8 @@ export async function openMobileNoiseSession(l0: Transport, opts: OpenMobileNois
   const handshakeHash = result.handshakeHash.slice();
   cleanupSplit();
 
-  const wrapped = wrapEncryptedTransport(l0, laneCiphers);
-  received.drainOverflow(wrapped.onControlWire);
+  const wrapped = wrapEncryptedTransport(received.transport, laneCiphers);
+  received.resume();
 
   return {
     transportKind: l0.kind,
@@ -372,9 +335,9 @@ export async function openMobileNoiseSession(l0: Transport, opts: OpenMobileNois
     mode: reply.mode ?? 'normal',
     pinnedHubPubkey: rs,
     handshakeHash,
-    transport: wrapped.transport,
+    transport: wrapped,
     close(reason = 'closed') {
-      wrapped.transport.close(reason);
+      wrapped.close(reason);
     },
   };
 }

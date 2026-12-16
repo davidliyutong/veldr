@@ -1,20 +1,25 @@
 import { afterEach, describe, expect, jest, test } from 'bun:test';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { duplexPair, type Duplex } from 'node:stream';
+import { Session as Yamux } from '#shared/proto/yamux.ts';
+import { discard } from '#shared/lib/log.ts';
+import { waitForResult } from '#shared/lib/wait.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { Fail } from '../fail.ts';
-import { agentDialer, localSpec, running, sshSpec, testMachines, waitFor, TEST_INFO } from '../testing.ts';
+import { agentDialer, fakeAgent, localSpec, running, sshSpec, testMachines, waitFor, TEST_INFO } from '../testing.ts';
+
+import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
+import { DEFAULT_TIMING, Machine, type Dialer, type MachineDeps, type StreamHandler } from './machine.ts';
+import { SSHTimeoutError } from './transport/ssh.ts';
+import { Registry } from './registry.ts';
+import { LOCAL_ID, loadSpecs, sortByOrder, validTarget, type Deploy, type Spec, type State } from './spec.ts';
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
 afterEach(() => {
   jest.useRealTimers();
 });
-import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
-import { DEFAULT_TIMING, Machine, type Dialer, type StreamHandler } from './machine.ts';
-import { SSHTimeoutError } from './transport/ssh.ts';
-import { Registry } from './registry.ts';
-import { LOCAL_ID, loadSpecs, sortByOrder, validTarget, type Deploy, type Spec, type State } from './spec.ts';
 
 const tempFile = () => join(tempDir('machines-'), 'machines.json');
 
@@ -149,10 +154,14 @@ describe('registry', () => {
   // takes.
   test('a file changed on disk refuses changes', () => {
     const path = tempFile();
+    const saved = new Date('2026-01-01');
+    Registry.open(path).put(sshSpec('a'));
+    utimesSync(path, saved, saved);
     const mine = Registry.open(path);
-    mine.put(sshSpec('a'));
     const edited = readFileSync(path, 'utf8').replace('"a"', '"b"');
-    writeFileSync(path, edited);
+    writeFileSync(path + '.next', edited);
+    utimesSync(path + '.next', saved, saved);
+    renameSync(path + '.next', path);
     expect(() => mine.put(sshSpec('c'))).toThrow('the machines file changed on disk');
     expect(() => mine.setOrder(['a'])).toThrow('the machines file changed on disk');
     expect(readFileSync(path, 'utf8')).toBe(edited);
@@ -238,6 +247,16 @@ function failingDialer() {
 }
 
 describe('machines', () => {
+  const stops: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    await Promise.all(stops.splice(0).map((stop) => stop()));
+  });
+  function start(spec: Spec, options: Pick<MachineDeps, 'dial'> & Partial<MachineDeps>) {
+    const m = new Machine(spec, { logger: discard, publish: () => {}, streams: () => undefined, localSupported: true, ...options });
+    stops.push(running(m));
+    return m;
+  }
+
   // A machine whose stored target is refused shows an error with its code
   // and is never dialed: not when the manager runs it, not when it is
   // enabled, retried or renamed. Removing it ends it.
@@ -282,24 +301,12 @@ describe('machines', () => {
   test('a failed dial is retried', async () => {
     expect([DEFAULT_TIMING.backoffMinMs, DEFAULT_TIMING.sessionRetryMs]).toEqual([1000, 1000]);
     const { dial, dials } = failingDialer();
-    const states: State[] = [];
-    const m = new Machine(sshSpec('x'), {
-      dial,
-      logger: () => {},
-      publish: (st) => void states.push(st),
-      streams: () => undefined,
-      localSupported: true,
-      timing: { backoffMinMs: 10_000 },
-    });
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
+    const m = start(sshSpec('x'), { dial, timing: { backoffMinMs: 10_000 } });
     await waitFor('the first dial', () => dials.get('x') === 1);
     await waitFor('the error', () => m.state().status === 'error');
     expect([m.state().error, m.state().retrying, m.state().stopped]).toEqual(['no', true, undefined]);
     m.wake();
     await waitFor('the second dial', () => dials.get('x') === 2);
-    ac.abort();
-    await done;
   });
 
   // stop() interrupts an in-flight dial or automatic retry wait and parks the
@@ -310,7 +317,7 @@ describe('machines', () => {
     let mode: 'hang' | 'fail' | 'ok' = 'hang';
     let dials = 0;
     let dialAborted = false;
-    const m = new Machine(sshSpec('x'), {
+    const m = start(sshSpec('x'), {
       dial: async (spec, signal, progress) => {
         dials++;
         if (mode === 'hang') {
@@ -332,14 +339,8 @@ describe('machines', () => {
         if (mode === 'fail') throw new Error('connection refused');
         return agent(spec, signal, progress);
       },
-      logger: () => {},
-      publish: () => {},
-      streams: () => undefined,
-      localSupported: true,
       timing: { backoffMinMs: 20, backoffMaxMs: 40, sessionRetryMs: 20 },
     });
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
     // (1) Stop interrupts an in-flight dial and parks without auto-retrying.
     await waitFor('first hanging dial', () => dials === 1 && m.state().status === 'connecting');
     m.stop();
@@ -373,8 +374,6 @@ describe('machines', () => {
     m.stop();
     await flush();
     expect(m.ready).toBe(true);
-    ac.abort();
-    await done;
   });
 
   // An SSH timeout keeps slow periodic retries (e.g. while a VPN such as
@@ -383,19 +382,14 @@ describe('machines', () => {
   test('an SSH timeout keeps slow periodic retries until connected or stopped', async () => {
     let dials = 0;
     const logs: string[] = [];
-    const m = new Machine(sshSpec('x'), {
+    const m = start(sshSpec('x'), {
       dial: async () => {
         dials++;
         throw new SSHTimeoutError('ssh: connect to host x port 22: Operation timed out');
       },
       logger: (l) => void logs.push(l),
-      publish: () => {},
-      streams: () => undefined,
-      localSupported: true,
       timing: { backoffMinMs: 10, backoffMaxMs: 20, timeoutRetryMinMs: 50, timeoutRetryMaxMs: 80 },
     });
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
     await waitFor('the initial error', () => dials === 1 && m.state().status === 'error');
     expect(m.state().error).toBe('ssh: connect to host x port 22: Operation timed out');
     expect(m.state().retrying).toBe(true);
@@ -416,19 +410,16 @@ describe('machines', () => {
     jest.useRealTimers();
     await flush();
     expect(dials).toBe(stoppedCount);
-    ac.abort();
-    await done;
   });
 
   // An SSH hello timeout before the machine ever became ready also keeps slow
   // periodic retries and closes the session with SSHTimeoutError so dialSSH's
   // closer stops a dead ControlMaster.
   test('an SSH hello timeout keeps slow periodic retries and closes with SSHTimeoutError', async () => {
-    const { duplexPair } = await import('node:stream');
     const { Session } = await import('./transport/session.ts');
     let dials = 0;
     let lastSession: InstanceType<typeof Session> | undefined;
-    const m = new Machine(sshSpec('x'), {
+    const m = start(sshSpec('x'), {
       dial: async () => {
         dials++;
         const [a, b] = duplexPair();
@@ -438,14 +429,8 @@ describe('machines', () => {
         lastSession = session;
         return { session, platform: 'linux/amd64' };
       },
-      logger: () => {},
-      publish: () => {},
-      streams: () => undefined,
-      localSupported: true,
       timing: { helloTimeoutMs: 30, sessionRetryMs: 10, backoffMinMs: 10, timeoutRetryMinMs: 50, timeoutRetryMaxMs: 80 },
     });
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
     await waitFor('the hello timeout error', () => m.state().status === 'error');
     expect(dials).toBe(1);
     expect(m.state().error).toContain('no reply in time');
@@ -456,8 +441,6 @@ describe('machines', () => {
     const beforeWake = dials;
     m.wake();
     await waitFor('the manual retry', () => dials > beforeWake && m.state().status === 'error');
-    ac.abort();
-    await done;
   });
 
   // A previously ready SSH machine auto-retries quickly on SSHTimeoutError
@@ -468,7 +451,7 @@ describe('machines', () => {
     let mode: 'ok' | 'timeout' = 'ok';
     let timeoutDials = 0;
     const logs: string[] = [];
-    const m = new Machine(sshSpec('x'), {
+    const m = start(sshSpec('x'), {
       dial: async (spec, signal, progress) => {
         if (mode === 'timeout') {
           timeoutDials++;
@@ -477,9 +460,6 @@ describe('machines', () => {
         return agent(spec, signal, progress);
       },
       logger: (l) => void logs.push(l),
-      publish: () => {},
-      streams: () => undefined,
-      localSupported: true,
       timing: {
         sessionRetryMs: 10,
         backoffMinMs: 10,
@@ -489,8 +469,6 @@ describe('machines', () => {
         timeoutRetryMaxMs: 60,
       },
     });
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
     await waitFor('initial ready', () => m.ready);
 
     // Simulate remote host reboot / VPN handshake: session drops and subsequent SSH connects time out briefly, then succeed.
@@ -512,73 +490,33 @@ describe('machines', () => {
     const slowCount = timeoutDials;
     mode = 'ok';
     await waitFor('recovered automatically during slow retry', () => m.ready && agent.agents.length === 3 && timeoutDials >= slowCount);
-    ac.abort();
-    await done;
   });
 
-  // OS wake-from-sleep (resume()): probes live SSH sessions so half-open
-  // tunnels fail fast (invoking lost to stop stuck ControlMasters), wakes
-  // slow-retrying machines immediately into a fresh fast-recovery window,
-  // and leaves explicitly stopped machines parked.
-  test('resume() probes half-open SSH sessions, wakes slow retries into fast recovery, and respects stop()', async () => {
-    const { duplexPair } = await import('node:stream');
-    const { Session } = await import('./transport/session.ts');
-    const { Session: Yamux } = await import('#shared/proto/yamux.ts');
-    const { readLine, writeLine, Op } = await import('#shared/proto/agentproto/index.ts');
-    const { Reader } = await import('#shared/lib/streamio.ts');
-
-    let dials = 0;
-    let lostCalls = 0;
-    let blackholePeer = false;
-    let blackholeActive = false;
-
-    const m = new Machine(sshSpec('vpn'), {
-      dial: async () => {
-        dials++;
-        const [a, b] = duplexPair();
-        // Serve Op.Hello over Yamux; optionally freeze the peer's Yamux loop to simulate a half-open VPN tunnel.
-        const peerMux = new Yamux(b, false, { keepAliveMs: 0 });
-        void (async () => {
-          for (;;) {
-            let st;
-            try {
-              st = await peerMux.accept();
-            } catch {
-              return;
-            }
-            const reader = new Reader(st);
-            const h = await readLine<{ op: string }>(reader).catch(() => null);
-            if (h?.op === Op.Hello) {
-              await writeLine(st, { ok: true, info: { version: '1', os: 'linux', arch: 'amd64', hostname: 'vpn', home: '/h', user: 'u' } });
-            }
-            st.end();
-          }
-        })();
-        if (blackholePeer) {
-          // Drop traffic once the test flips blackholeActive after hello succeeds.
-          const origWrite = a.write.bind(a);
-          a.write = ((chunk: unknown, ...rest: unknown[]) => {
-            if (blackholeActive) {
-              const cb = rest.find((x) => typeof x === 'function') as (() => void) | undefined;
-              cb?.();
-              return true;
-            }
-            return (origWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
-          }) as typeof a.write;
-        }
-        const sess = new Session(
-          a,
-          () => peerMux.close(),
-          () => {
-            lostCalls++;
-          },
-        );
-        return { session: sess, platform: 'linux/amd64' };
+  // Pausing the peer after hello leaves the socket open but prevents it
+  // answering yamux pings, as when a VPN tunnel dies during sleep.
+  function vpnDialer() {
+    const peers: Duplex[] = [];
+    let lost = 0;
+    return {
+      peers,
+      get lost() {
+        return lost;
       },
-      logger: () => {},
-      publish: () => {},
-      streams: () => undefined,
-      localSupported: true,
+      async dial() {
+        const [client, peer] = duplexPair();
+        peers.push(peer);
+        const server = new Yamux(peer, false, { keepAliveMs: 0 });
+        const { session, kill } = fakeAgent({ lost: () => lost++ }, { client, server, kill: () => server.close() });
+        void session.done().then(kill);
+        return { session, platform: 'linux/amd64' };
+      },
+    };
+  }
+
+  test('resume() probes healthy SSH sessions and reconnects a half-open tunnel', async () => {
+    const vpn = vpnDialer();
+    const m = start(sshSpec('vpn'), {
+      dial: vpn.dial,
       timing: {
         sessionRetryMs: 10,
         backoffMinMs: 15,
@@ -590,46 +528,32 @@ describe('machines', () => {
       },
     });
 
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
-
-    // 1. Live responsive session survives resume() without dropping.
     await waitFor('initial ready', () => m.ready);
     const healthySess = m.live();
     expect(m.resume()).toBe(true);
     expect(await healthySess.probeLiveness(40)).toBe(true);
     expect(m.ready).toBe(true);
     expect(m.live()).toBe(healthySess);
-    expect(lostCalls).toBe(0);
+    expect(vpn.lost).toBe(0);
 
-    // 2. Replace with a half-open session (drops post-hello traffic): resume() detects it in ~40ms, invokes lost(), and reconnects.
-    blackholePeer = true;
     healthySess.close();
-    await waitFor('second session ready', () => m.ready && dials === 2);
+    await waitFor('second session ready', () => m.ready && vpn.peers.length === 2);
     const halfOpen = m.live();
-    blackholeActive = true;
-    blackholePeer = false;
+    vpn.peers[1].pause();
     expect(m.resume()).toBe(true);
-    await waitFor('half-open torn down and reconnected', () => halfOpen.closed && m.ready && dials === 3);
-    blackholeActive = false;
-    expect(lostCalls).toBe(1);
+    await waitFor('half-open torn down and reconnected', () => halfOpen.closed && m.ready && vpn.peers.length === 3);
+    expect(vpn.lost).toBe(1);
+  });
 
-    ac.abort();
-    await done;
-
-    // 3. Machine parked in slow 60s retry wakes immediately on resume() into a fresh fast-recovery window.
-
+  test('resume() wakes slow retries into fast recovery and respects stop()', async () => {
     let slowDials = 0;
     const slowLogs: string[] = [];
-    const m2 = new Machine(sshSpec('vpn2'), {
+    const m2 = start(sshSpec('vpn2'), {
       dial: async () => {
         slowDials++;
         throw new SSHTimeoutError('ssh: connect to host vpn2 port 22: Operation timed out');
       },
       logger: (l) => void slowLogs.push(l),
-      publish: () => {},
-      streams: () => undefined,
-      localSupported: true,
       timing: {
         backoffMinMs: 15,
         backoffMaxMs: 30,
@@ -638,14 +562,12 @@ describe('machines', () => {
         timeoutRetryMaxMs: 120_000,
       },
     });
-    const ac2 = new AbortController();
-    const done2 = m2.run(ac2.signal);
     await waitFor('m2 in 60s slow retry', () => slowDials === 1 && slowLogs.some((l) => l.includes('slow retry')));
     expect(m2.resume()).toBe(true);
     await waitFor('m2 woken immediately and retrying quickly', () => slowDials >= 3);
     expect(slowLogs.some((l) => l.includes('(retry in '))).toBe(true);
 
-    // 4. User-stopped, disabled, unusable and local machines are NOT woken by resume().
+    // Stopped, disabled, unusable and local machines stay parked.
     m2.stop();
     await waitFor('m2 stopped', () => m2.state().stopped === true);
     const stoppedDials = slowDials;
@@ -657,9 +579,6 @@ describe('machines', () => {
     expect(slowDials).toBe(stoppedDials);
     expect(m2.state().stopped).toBe(true);
 
-    ac2.abort();
-    await done2;
-
     const noopDeps = { dial: agentDialer(), logger: () => {}, publish: () => {}, streams: () => undefined, localSupported: true };
     expect(new Machine(localSpec(), noopDeps).resume()).toBe(false);
     expect(new Machine({ ...sshSpec('off'), enabled: false }, noopDeps).resume()).toBe(false);
@@ -670,18 +589,12 @@ describe('machines', () => {
   // after prior backoff growth uses sessionRetryMs and resets backoff to
   // backoffMinMs rather than waiting on the grown backoff.
   test('resume() on a short-lived half-open session after prior backoff resets backoff and redials quickly', async () => {
-    const { duplexPair } = await import('node:stream');
-    const { Session } = await import('./transport/session.ts');
-    const { Session: Yamux } = await import('#shared/proto/yamux.ts');
-    const { readLine, writeLine, Op } = await import('#shared/proto/agentproto/index.ts');
-    const { Reader } = await import('#shared/lib/streamio.ts');
-
+    const vpn = vpnDialer();
     let dials = 0;
-    let blackholeActive = false;
     let fifthDialAt = 0;
     const logs: string[] = [];
 
-    const m = new Machine(sshSpec('vpn-backoff'), {
+    const m = start(sshSpec('vpn-backoff'), {
       dial: async () => {
         dials++;
         // Dials 1..3 fail so backoff grows: 60 -> 120 -> 240 -> 480ms.
@@ -690,39 +603,9 @@ describe('machines', () => {
           fifthDialAt = performance.now();
           throw new Error('after-resume');
         }
-        const [a, b] = duplexPair();
-        const peerMux = new Yamux(b, false, { keepAliveMs: 0 });
-        void (async () => {
-          for (;;) {
-            let st;
-            try {
-              st = await peerMux.accept();
-            } catch {
-              return;
-            }
-            const reader = new Reader(st);
-            const h = await readLine<{ op: string }>(reader).catch(() => null);
-            if (h?.op === Op.Hello) {
-              await writeLine(st, { ok: true, info: { version: '1', os: 'linux', arch: 'amd64', hostname: 'vpn', home: '/h', user: 'u' } });
-            }
-            st.end();
-          }
-        })();
-        const origWrite = a.write.bind(a);
-        a.write = ((chunk: unknown, ...rest: unknown[]) => {
-          if (blackholeActive) {
-            const cb = rest.find((x) => typeof x === 'function') as (() => void) | undefined;
-            cb?.();
-            return true;
-          }
-          return (origWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
-        }) as typeof a.write;
-        return { session: new Session(a, () => peerMux.close()), platform: 'linux/amd64' };
+        return vpn.dial();
       },
       logger: (l) => void logs.push(l),
-      publish: () => {},
-      streams: () => undefined,
-      localSupported: true,
       timing: {
         sessionRetryMs: 10,
         backoffMinMs: 60,
@@ -732,13 +615,11 @@ describe('machines', () => {
       },
     });
 
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
     await waitFor('connected after 3 backoff failures', () => m.ready && dials === 4);
     const halfOpen = m.live();
     // Simulate immediate OS sleep + wake within STABLE_SESSION_MS (30s):
     // half-open session fails probeLiveness and tears down.
-    blackholeActive = true;
+    vpn.peers[0].pause();
     expect(m.resume()).toBe(true);
     await halfOpen.done();
     const droppedAt = performance.now();
@@ -750,47 +631,35 @@ describe('machines', () => {
     const match = /\(retry in ([0-9.]+)s\)/.exec(afterLog);
     expect(match).not.toBeNull();
     expect(Number(match![1])).toBeLessThan(0.15);
-    ac.abort();
-    await done;
   });
 
   // wake() or resume() called while an in-flight dial succeeds is cleared once
   // hello() succeeds so it does not stay latched until a much later drop.
-  test('wake() and resume() during an in-flight dial do not stay latched after hello succeeds', async () => {
-    for (const action of ['wake', 'resume'] as const) {
-      const agent = agentDialer();
-      const gate = Promise.withResolvers<void>();
-      let dials = 0;
-      let secondDialAt = 0;
-      const m = new Machine(sshSpec(`inflight-${action}`), {
-        dial: async (spec, signal, progress) => {
-          dials++;
-          if (dials === 1) await gate.promise;
-          if (dials === 2) secondDialAt = performance.now();
-          return agent(spec, signal, progress);
-        },
-        logger: () => {},
-        publish: () => {},
-        streams: () => undefined,
-        localSupported: true,
-        timing: { sessionRetryMs: 15, backoffMinMs: 180 },
-      });
-      const ac = new AbortController();
-      const done = m.run(ac.signal);
-      await waitFor(`first dial in flight (${action})`, () => dials === 1 && m.state().status === 'connecting');
-      if (action === 'wake') m.wake();
-      else expect(m.resume()).toBe(true);
-      gate.resolve();
-      await waitFor(`ready (${action})`, () => m.ready);
-      const droppedAt = performance.now();
-      agent.agents[0].kill();
-      await waitFor(`second dial (${action})`, () => dials === 2);
-      // Session was <STABLE_SESSION_MS: neither retry.woken (0ms) nor resumeRecovery (15ms)
-      // may leak from the in-flight call; must wait backoffMinMs (180ms * 0.8 = 144ms).
-      expect(secondDialAt - droppedAt).toBeGreaterThanOrEqual(100);
-      ac.abort();
-      await done;
-    }
+  test.each(['wake', 'resume'])('%s during an in-flight dial does not stay latched after hello succeeds', async (action) => {
+    const agent = agentDialer();
+    const gate = Promise.withResolvers<void>();
+    let dials = 0;
+    let secondDialAt = 0;
+    const m = start(sshSpec(`inflight-${action}`), {
+      dial: async (spec, signal, progress) => {
+        dials++;
+        if (dials === 1) await waitForResult(gate.promise, signal);
+        if (dials === 2) secondDialAt = performance.now();
+        return agent(spec, signal, progress);
+      },
+      timing: { sessionRetryMs: 15, backoffMinMs: 180 },
+    });
+    await waitFor(`first dial in flight (${action})`, () => dials === 1 && m.state().status === 'connecting');
+    if (action === 'wake') m.wake();
+    else expect(m.resume()).toBe(true);
+    gate.resolve();
+    await waitFor(`ready (${action})`, () => m.ready);
+    const droppedAt = performance.now();
+    agent.agents[0].kill();
+    await waitFor(`second dial (${action})`, () => dials === 2);
+    // Session was <STABLE_SESSION_MS: neither retry.woken (0ms) nor resumeRecovery (15ms)
+    // may leak from the in-flight call; must wait backoffMinMs (180ms * 0.8 = 144ms).
+    expect(secondDialAt - droppedAt).toBeGreaterThanOrEqual(100);
   });
 
   // wake() while connected is a no-op and does not shorten the next session drop's retry wait.
@@ -798,20 +667,14 @@ describe('machines', () => {
     const agent = agentDialer();
     let secondDialAt = 0;
     let dials = 0;
-    const m = new Machine(sshSpec('x'), {
+    const m = start(sshSpec('x'), {
       dial: async (spec, signal, progress) => {
         dials++;
         if (dials === 2) secondDialAt = performance.now();
         return agent(spec, signal, progress);
       },
-      logger: () => {},
-      publish: () => {},
-      streams: () => undefined,
-      localSupported: true,
       timing: { sessionRetryMs: 120, backoffMinMs: 10 },
     });
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
     await waitFor('ready', () => m.ready);
     m.wake();
     const droppedAt = performance.now();
@@ -819,8 +682,6 @@ describe('machines', () => {
     await waitFor('second dial', () => dials === 2);
     // retryDelay applies ±20% jitter, so 120ms waits at least ~90ms; a leaked wake() would redial in <10ms.
     expect(secondDialAt - droppedAt).toBeGreaterThanOrEqual(70);
-    ac.abort();
-    await done;
   });
 
   // A machine whose build cannot be deployed shows the failure's code
@@ -828,26 +689,18 @@ describe('machines', () => {
   test('a deployment failure carries its code', async () => {
     const { Unsupported } = await import('./transport/errors.ts');
     let dials = 0;
-    const m = new Machine(sshSpec('x'), {
+    const m = start(sshSpec('x'), {
       dial: async () => {
         dials++;
         throw new Unsupported('build_unavailable', 'no machine build for linux-amd64');
       },
-      logger: () => {},
-      publish: () => {},
-      streams: () => undefined,
-      localSupported: true,
       timing: { backoffMinMs: 10_000 },
     });
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
     await waitFor('the error', () => m.state().status === 'error');
     expect(m.state().failure).toBe('build_unavailable');
     expect(m.state().code).toBeUndefined();
     m.wake();
     await waitFor('the second dial', () => dials === 2);
-    ac.abort();
-    await done;
   });
 
   // What the dial does is published while connecting: each step at once,
@@ -865,15 +718,10 @@ describe('machines', () => {
       return agent(spec, signal, progress);
     };
     const states: State[] = [];
-    const m = new Machine(sshSpec('x'), {
+    const m = start(sshSpec('x'), {
       dial,
-      logger: () => {},
       publish: (st) => void states.push(st),
-      streams: () => undefined,
-      localSupported: true,
     });
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
     await waitFor('ready', () => m.ready);
     const steps = states.filter((st) => st.deploy).map((st) => st.deploy!.step);
     expect([...new Set(steps)]).toEqual(['probe', 'upload', 'install', 'start']);
@@ -881,8 +729,6 @@ describe('machines', () => {
     expect(m.state().deploy).toBeUndefined();
     late!({ step: 'probe' });
     expect(m.state().deploy).toBeUndefined();
-    ac.abort();
-    await done;
   });
 
   // A machine is ready once its agent answers, quietly.
@@ -898,8 +744,7 @@ describe('machines', () => {
       localSupported: true,
     });
     expect(m.state().status).toBe('connecting');
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
+    const stop = running(m);
     await waitFor('ready', () => m.ready);
     await flush();
     const st = m.state();
@@ -908,8 +753,7 @@ describe('machines', () => {
     expect(m.sshConnection).toBe('10.0.0.1 5555 10.0.0.2 22');
     expect(states.at(-1)?.status).toBe('ready');
     expect(logs).toEqual([]);
-    ac.abort();
-    await done;
+    await stop();
     expect(dial.agents[0].session.closed).toBe(true);
     // Without a session, calls fail offline.
     expect(failCode(() => m.live())).toBe('offline');
@@ -918,22 +762,14 @@ describe('machines', () => {
   // A session that ends is shown as an error and dialed again.
   test('a lost session is dialed again', async () => {
     const dial = agentDialer();
-    const m = new Machine(sshSpec('x'), {
+    const m = start(sshSpec('x'), {
       dial,
-      logger: () => {},
-      publish: () => {},
-      streams: () => undefined,
-      localSupported: true,
       timing: { sessionRetryMs: 10, backoffMinMs: 10 },
     });
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
     await waitFor('ready', () => m.ready);
     dial.agents[0].kill();
     await waitFor('a second session', () => dial.agents.length === 2 && m.ready);
     expect(m.live()).toBe(dial.agents[1].session);
-    ac.abort();
-    await done;
   });
 
   // A node that another took over announces its drain: the machine dials
@@ -942,16 +778,11 @@ describe('machines', () => {
   test('drain moves to the node that took over', async () => {
     const dial = agentDialer();
     const logs: string[] = [];
-    const m = new Machine(sshSpec('x'), {
+    const m = start(sshSpec('x'), {
       dial,
       logger: (l) => void logs.push(l),
-      publish: () => {},
-      streams: () => undefined,
-      localSupported: true,
       timing: { drainGraceMs: 20 },
     });
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
     await waitFor('ready', () => m.ready);
     const conn = await dial.agents[0].open({ op: Op.NodeDrain });
     expect(await readLine<Reply>(conn.reader)).toEqual({ ok: true });
@@ -960,8 +791,6 @@ describe('machines', () => {
     await dial.agents[0].session.done();
     expect(m.ready).toBe(true);
     expect(logs).toEqual(['machine x: moved to the node that took over']);
-    ac.abort();
-    await done;
   });
 
   // A dial that reached the machine through an older build: once this one
@@ -974,7 +803,7 @@ describe('machines', () => {
     let installed!: () => void;
     let upgraded: Promise<void> | undefined = new Promise((r) => (installed = r));
     const states: string[] = [];
-    const m = new Machine(sshSpec('x'), {
+    const m = start(sshSpec('x'), {
       dial: async (s, signal, progress) => {
         const d = await dial(s, signal, progress);
         const u = upgraded;
@@ -983,12 +812,8 @@ describe('machines', () => {
       },
       logger: (l) => void logs.push(l),
       publish: (st) => void states.push(st.status),
-      streams: () => undefined,
-      localSupported: true,
       timing: { drainGraceMs: 20 },
     });
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
     await waitFor('ready', () => m.ready);
     states.length = 0;
     installed();
@@ -1000,15 +825,13 @@ describe('machines', () => {
     await flush();
     await flush();
     expect(dial.agents).toHaveLength(2);
-    ac.abort();
-    await done;
   });
 
   test('drain without a node to move to keeps the session', async () => {
     const dial = agentDialer();
     let fail = false;
     const failedDial = Promise.withResolvers<void>();
-    const m = new Machine(sshSpec('x'), {
+    const m = start(sshSpec('x'), {
       dial: async (s, signal, progress) => {
         if (fail) {
           failedDial.resolve();
@@ -1016,13 +839,7 @@ describe('machines', () => {
         }
         return dial(s, signal, progress);
       },
-      logger: () => {},
-      publish: () => {},
-      streams: () => undefined,
-      localSupported: true,
     });
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
     await waitFor('ready', () => m.ready);
     fail = true;
     const conn = await dial.agents[0].open({ op: Op.NodeDrain });
@@ -1030,8 +847,6 @@ describe('machines', () => {
     await failedDial.promise;
     await flush();
     expect([m.ready, m.live() === dial.agents[0].session]).toEqual([true, true]);
-    ac.abort();
-    await done;
   });
 
   // The streams an agent opens go to the stream handler with their header;
@@ -1040,16 +855,11 @@ describe('machines', () => {
   test('streams the agent opens', async () => {
     const dial = agentDialer();
     let handler: StreamHandler | undefined;
-    const m = new Machine(sshSpec('x'), {
+    const m = start(sshSpec('x'), {
       dial,
-      logger: () => {},
-      publish: () => {},
       streams: () => handler,
-      localSupported: true,
       timing: { headerTimeoutMs: 50 },
     });
-    const ac = new AbortController();
-    const done = m.run(ac.signal);
     await waitFor('ready', () => m.ready);
     const agent = dial.agents[0];
     let conn = await agent.open({ op: Op.Plugin, plugin: 'p' });
@@ -1069,8 +879,6 @@ describe('machines', () => {
     silent.stream.resume();
     await new Promise((r) => silent.stream.once('close', r));
     expect(got.length).toBe(1);
-    ac.abort();
-    await done;
   });
 
   // Disabling a connected machine ends its session at once; enabling it
@@ -1212,8 +1020,8 @@ describe('machines', () => {
       ['a', 'b', 'nope'],
       ['a', 'b', LOCAL_ID, 'a'],
     ])
-      expect(failCode(() => mg.setOrder(bad))).toBe('invalid');
-    mg.setOrder(['b', LOCAL_ID, 'a']);
+      expect(failCode(() => mg.setOrder(bad, [LOCAL_ID, 'a', 'b']))).toBe('invalid');
+    mg.setOrder(['b', LOCAL_ID, 'a'], [LOCAL_ID, 'a', 'b']);
     expect(mg.list().map((m) => m.id)).toEqual(['b', LOCAL_ID, 'a']);
     const again = testMachines([localSpec(), sshSpec('c'), sshSpec('a')], { registry: Registry.open(path) });
     expect(again.list().map((m) => m.id)).toEqual([LOCAL_ID, 'a', 'c']);
@@ -1238,17 +1046,18 @@ describe('machines', () => {
     const oldSess = mg.get('a')!.live();
 
     // Validation & conflicts leave existing machines intact.
-    expect(await asyncFailCode(mg.replaceTarget(LOCAL_ID, { id: 'n1', target: 'u@x' }))).toBe('local');
-    expect(await asyncFailCode(mg.replaceTarget('a', { id: 'n1', target: '-oProxyCommand=x' }))).toBe('invalid_target');
-    expect(await asyncFailCode(mg.replaceTarget('a', { id: 'n1', target: 'u@b' }))).toBe('machine_exists');
+    expect(failCode(() => mg.replaceTarget(LOCAL_ID, { id: 'n1', target: 'u@x' }))).toBe('local');
+    expect(failCode(() => mg.replaceTarget('a', { id: 'n1', target: '-oProxyCommand=x' }))).toBe('invalid_target');
+    expect(failCode(() => mg.replaceTarget('a', { id: 'n1', target: 'u@b' }))).toBe('machine_exists');
     // Unchanged target is a no-op.
-    const same = await mg.replaceTarget('a', { id: 'n1', target: 'u@a' });
+    const same = mg.replaceTarget('a', { id: 'n1', target: 'u@a' });
     expect([same.replaced, same.machine.id, oldSess.closed]).toEqual([false, 'a', false]);
 
     // Custom label kept, position kept, old session closed, new id connected.
-    const r1 = await mg.replaceTarget('a', { id: 'a2', target: 'u@a-new' });
+    const r1 = mg.replaceTarget('a', { id: 'a2', target: 'u@a-new' });
     expect([r1.replaced, r1.machine.id, r1.machine.label, r1.machine.target]).toEqual([true, 'a2', 'GPU box', 'u@a-new']);
     expect(mg.get('a')).toBeUndefined();
+    if (r1.replaced) await r1.stopped;
     await oldSess.done();
     await waitFor('a2 ready', () => mg.get('a2')!.ready);
     expect(mg.list().map((m) => m.id)).toEqual([LOCAL_ID, 'a2', 'b']);
@@ -1260,7 +1069,7 @@ describe('machines', () => {
     ]);
 
     // Default label (label === oldTarget) updates to the new target.
-    const r2 = await mg.replaceTarget('b', { id: 'b2', target: 'u@b-new' });
+    const r2 = mg.replaceTarget('b', { id: 'b2', target: 'u@b-new' });
     expect([r2.replaced, r2.machine.id, r2.machine.label, r2.machine.target]).toEqual([true, 'b2', 'u@b-new', 'u@b-new']);
     expect(mg.list().map((m) => m.id)).toEqual([LOCAL_ID, 'a2', 'b2']);
     await stop();

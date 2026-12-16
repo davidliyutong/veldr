@@ -1,5 +1,6 @@
+import { uiResolve, uiRuntime } from '@workspace/ui/vite';
+import { clientBoundaries } from '../../scripts/client-boundaries.mts';
 import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tokens from '../../spec/tokens.json' with { type: 'json' };
@@ -18,30 +19,11 @@ function brandHtmlPlugin(): Plugin {
   };
 }
 
-// The web UI's kit (../../web/src/ui) draws the portal with the portal's
-// React and icons: one copy of each, whichever directory imports it.
-const SHARED_PACKAGES = ['react', 'react-dom', 'lucide-react'];
-
-// The kit's messages load only the active language's small kit bundle
-// (../../web/src/i18n/kit.renderer.ts); tests keep the synchronous entry.
-function webLocale(): Plugin {
-  const kitEntry = fileURLToPath(new URL('../../web/src/i18n/kit.ts', import.meta.url));
-  const kitRenderer = fileURLToPath(new URL('../../web/src/i18n/kit.renderer.ts', import.meta.url));
-  return {
-    name: 'web-locale',
-    enforce: 'pre',
-    async resolveId(source, importer, options) {
-      const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
-      return resolved?.id === kitEntry ? kitRenderer : null;
-    },
-  };
-}
-
 const apiTarget = process.env.CLOUD_DEV_URL || 'http://127.0.0.1:8787';
 
 export default defineConfig({
-  plugins: [webLocale(), react(), brandHtmlPlugin()],
-  resolve: { dedupe: SHARED_PACKAGES },
+  plugins: [clientBoundaries(resolve(import.meta.dirname, '../..'), 'cloud/web'), uiRuntime(), react(), brandHtmlPlugin()],
+  resolve: uiResolve(import.meta.dirname),
   server: {
     host: '127.0.0.1',
     port: 5174,

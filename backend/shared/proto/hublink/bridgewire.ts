@@ -1,6 +1,6 @@
 // The stream bridge's wire: how an HTTP request and a WebSocket channel ride
 // a port, whether a MessagePort or a hublink L1 stream (streamport.ts; served
-// by backend/kernel/hublink/bridge and consumed by the desktop shell, hub-to-hub
+// by backend/shared/proto/hublink/bridge and consumed by the desktop shell, hub-to-hub
 // links, Mobile PWA, and E2E harness).
 //
 // On a hublink stream the OPEN payload is `{t: 'request', head}` or

@@ -1,0 +1,6 @@
+{
+  "id": "performance",
+  "order": 6,
+  "messageNamespaces": ["perf"],
+  "ui": "settings"
+}

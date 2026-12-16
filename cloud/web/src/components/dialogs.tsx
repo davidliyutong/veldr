@@ -2,9 +2,9 @@
 // sheet at the screen's foot in the narrow one: styles/portal.css), played
 // in and out by the kit's Presence.
 import { useState, type FormEvent, type ReactNode } from 'react';
-import { Dialog } from '../../../../web/src/ui/Dialog.tsx';
-import { Presence } from '../../../../web/src/ui/presence.tsx';
-import { ErrorState } from '../../../../web/src/ui/States.tsx';
+import { Dialog } from '@workspace/ui/Dialog';
+import { Presence } from '@workspace/ui/presence';
+import { ErrorState } from '@workspace/ui/States';
 import { useI18n } from '../i18n/index.tsx';
 import { ActionButton } from './fields.tsx';
 

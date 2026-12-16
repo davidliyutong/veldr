@@ -5,7 +5,7 @@ import type { CapturedChildView, Desktop } from '../harness/desktop';
 import type { Instance } from '../harness/instance';
 import { ALIAS } from '../harness/sshd';
 import type { TermClient } from '../harness/term';
-import { terminalOfPane } from '../harness/ui';
+import { renameLocalMachine, terminalOfPane } from '../harness/ui';
 import { waitFor } from '../harness/wait';
 import { costReport, metrics, processes, sourceFiles, usageSnapshot } from './demo';
 import { HEIGHT, imagePath, type Locale, type SceneName, WIDTH } from './manifest';
@@ -21,7 +21,7 @@ export async function seedWorkspace(home: { work: string }) {
 /** Prepares the demo Hub machine label and dark/opaque English UI settings on
  * the Electron desktop's local built-in Hub, verifying exact 2000×1141 @1x. */
 export async function prepare(page: Page, instance: Instance) {
-  await instance.api('PUT', '/api/m/local/label', { label: 'workstation' });
+  await renameLocalMachine(instance, 'workstation');
   await page.evaluate(async () => {
     const setUi = async (key: string, value: unknown) => {
       const r = await fetch('/api/ui/settings', {

@@ -1,10 +1,6 @@
-// Paired devices registry for remote hublink clients (PLAN.md §6.3, §7):
-//
-//   - Persists devices in SQLite (`paired_devices`, max 32 per backend Hub).
-//   - Maps each device's X25519 static public key to a concrete user id and
-//     device class ('desktop' | 'mobile').
-//   - Wires into Access.setOnPairApproved so approving a pending pairing request
-//     atomically inserts the device into paired_devices.
+// @state device-registry | Running hub and paired identities | committed changes and reload | publish complete device and push records together | revoke the key and close its sessions | Hub authentication
+// @state-input paired-devices | Replace in-memory identities only after a successful read or write
+// Paired devices persist independently of a hub restart.
 //   - Revoking a device deletes its row immediately and notifies listeners so
 //     all active hublink sessions of that device disconnect immediately.
 //   - Tracks recently revoked pubkeys in a bounded in-memory ring so reconnecting
@@ -13,14 +9,11 @@
 //     pairing, the routing id the phone reports over its own session), which
 //     goes with the device when it is revoked
 //     (docs/features/53-mobile-pwa.md#notifications).
-import { randomBytes } from 'node:crypto';
-import type { Access } from '../access/index.ts';
-import type { Audit } from '../audit.ts';
 import { Fail } from '../fail.ts';
 import { normalizeX25519Pubkey } from './identity.ts';
 import {
-  MAX_PAIRED_DEVICES,
   PairedDevicesStore,
+  registeredDevice,
   validateRegisterInput,
   type DevicePush,
   type PairedDevice,
@@ -82,15 +75,13 @@ export class PairedDevices {
   constructor(opts: PairedDevicesOptions = {}) {
     this.store = opts.store;
     this.now = opts.now ?? (() => Date.now());
-    for (const d of opts.devices ?? []) this.putLocal(d);
-    for (const [id, p] of opts.store?.listPush() ?? []) if (this.byId.has(id)) this.pushById.set(id, p);
+    const saved = this.store?.load();
+    this.restore(opts.devices ?? saved?.devices ?? [], saved?.push);
   }
 
   /** Opens a SQLite-backed live PairedDevices registry at dbPath. */
   static open(dbPath: string, opts: Omit<PairedDevicesOptions, 'store' | 'devices'> = {}): PairedDevices {
-    const store = PairedDevicesStore.open(dbPath);
-    const devices = store.list();
-    return new PairedDevices({ ...opts, store, devices });
+    return new PairedDevices({ ...opts, store: new PairedDevicesStore(dbPath) });
   }
 
   get rev(): number {
@@ -172,38 +163,14 @@ export class PairedDevices {
   }
 
   /** Registers (or updates an existing pubkey's metadata) in paired_devices. */
-  register(input: RegisterDeviceInput): PairedDevice {
+  register(input: RegisterDeviceInput, pendingId?: string): PairedDevice {
     const now = this.now();
     let saved: PairedDevice;
     if (this.store) {
-      saved = this.store.upsert(input, now);
+      saved = this.store.upsert(input, now, pendingId);
     } else {
-      const { pubkey, name, user, deviceClass } = validateRegisterInput(input);
-      const existing = this.byPubkey.get(pubkey);
-      if (existing) {
-        saved = {
-          id: existing.id,
-          pubkey,
-          name,
-          user,
-          deviceClass,
-          createdAt: existing.createdAt,
-          lastSeen: now,
-        };
-      } else {
-        if (this.byId.size >= MAX_PAIRED_DEVICES) {
-          throw new Fail('limit_exceeded', 400, `at most ${MAX_PAIRED_DEVICES} paired devices allowed`);
-        }
-        saved = {
-          id: randomBytes(8).toString('hex'),
-          pubkey,
-          name,
-          user,
-          deviceClass,
-          createdAt: now,
-          lastSeen: now,
-        };
-      }
+      const registration = validateRegisterInput(input);
+      saved = registeredDevice(registration, this.byPubkey.get(registration.pubkey), now, () => this.byId.size);
     }
     this.revokedPubkeys.delete(saved.pubkey);
     this.putLocal(saved);
@@ -244,7 +211,7 @@ export class PairedDevices {
     const updated: PairedDevice = { ...existing, lastSeen: now };
     this.putLocal(updated);
     const prev = this.lastPersisted.get(id) ?? 0;
-    if (this.store && !this.store.readOnly && now - prev >= LAST_SEEN_PERSIST_MS) {
+    if (this.store && now - prev >= LAST_SEEN_PERSIST_MS) {
       this.lastPersisted.set(id, now);
       try {
         this.store.touchLastSeen(id, now);
@@ -254,14 +221,20 @@ export class PairedDevices {
     }
   }
 
-  /** Reloads devices from SQLite when store-backed. */
-  reload(): void {
-    if (!this.store) return;
+  private restore(devices: readonly PairedDevice[], push?: ReadonlyMap<string, DevicePush>): void {
     this.byId.clear();
     this.byPubkey.clear();
     this.pushById.clear();
-    for (const d of this.store.list()) this.putLocal(d);
-    for (const [id, p] of this.store.listPush()) if (this.byId.has(id)) this.pushById.set(id, p);
+    this.lastPersisted.clear();
+    for (const d of devices) this.putLocal(d);
+    for (const [id, target] of push ?? []) if (this.byId.has(id)) this.pushById.set(id, target);
+  }
+
+  /** Keep the current registry intact if the replacement cannot be read. */
+  reload(): void {
+    if (!this.store) return;
+    const { devices, push } = this.store.load();
+    this.restore(devices, push);
     this._rev++;
     this.pushChanged();
   }
@@ -287,7 +260,7 @@ export class PairedDevices {
   setPushKey(id: string, pushPubkey: string): DevicePush {
     const d = this.byId.get(id);
     if (!d) throw new Fail('not_found', 404, `unknown paired device ${id}`);
-    if (d.deviceClass !== 'mobile') throw new Fail('device_class_denied', 403, 'push targets are for mobile devices');
+    if (d.deviceClass !== 'mobile') throw new Fail('push_unavailable', 409, 'push targets are for mobile devices');
     const key = normalizePushPubkey(pushPubkey);
     if (!key) throw new Fail('invalid', 400, 'invalid push public key (expected a 32-byte X25519 key)');
     const prev = this.pushById.get(id);
@@ -325,44 +298,5 @@ export class PairedDevices {
       out.push({ device: { ...device }, routingId: p.routingId, pushPubkey: p.pushPubkey });
     }
     return out;
-  }
-
-  /** Wires Access.setOnPairApproved so approving a pending pairing request
-   * or a pairing code's claim atomically registers the device in
-   * paired_devices before the request or claim is settled (PLAN.md §7);
-   * the hook returns the device's id. */
-  wireAccessApproval(access: Access, audit?: Audit): () => void {
-    access.setOnPairApproved((approved) => {
-      const dev = this.register({
-        pubkey: approved.pubkey,
-        name: approved.deviceName,
-        user: approved.userId,
-        deviceClass: approved.deviceClass,
-      });
-      audit?.log({ user: approved.userId }, 'device.pair', {
-        subject: dev.user,
-        device: dev.id,
-        device_class: dev.deviceClass,
-        ...(approved.via === 'pair_code'
-          ? { code_id: approved.requestId, via: 'pair_code' }
-          : { request_id: approved.requestId, via: 'pair_approval' }),
-      });
-      return { deviceId: dev.id };
-    });
-    return () => access.setOnPairApproved(undefined);
-  }
-}
-
-/** Restores owner admin privileges during local `socket-owner` pairing
- * (`<slug> pair` owner recovery, PLAN.md §7). Only mutates Access when `owner`
- * is disabled or currently lacks global `admin`. */
-export function ensureOwnerRecovery(access: Access): void {
-  if (access.readOnly) return;
-  const ownerUser = access.getUser('owner');
-  if (ownerUser?.disabled) {
-    access.updateUser('owner', { disabled: false });
-  }
-  if (access.levelOf({ user: 'owner' }, 'remote', []) !== 'admin') {
-    access.setGrant({ subject: 'owner', tag: '*', level: 'admin' });
   }
 }

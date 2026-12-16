@@ -11,7 +11,7 @@ describe('backend API contract snapshot (spec/hub-api/)', () => {
 
   test('snapshot covers backend routes, proxies, WS protocols, capabilities, and excludes UI routes', () => {
     const snap = buildHubApiSnapshot(REPO_ROOT);
-    expect(snap.api).toBeGreaterThanOrEqual(1);
+    expect(snap.api).toBeGreaterThanOrEqual(2);
     expect(snap.proto).toBeGreaterThanOrEqual(1);
     expect(snap.capabilities).toContain('forward.stream');
     expect(snap.capabilities).toContain('vault.proof');
@@ -28,6 +28,7 @@ describe('backend API contract snapshot (spec/hub-api/)', () => {
     // Includes backend routes, devices, proxies, and WS endpoints
     expect(routePaths.has('/api/devices')).toBe(true);
     expect(routePaths.has('/api/devices/:did')).toBe(true);
+    expect(routePaths.has('/api/access/pair-requests/:rid/approve')).toBe(true);
     expect(routePaths.has('/api/v1/term')).toBe(true);
     expect(routePaths.has('/api/p/chat/ws')).toBe(true);
     expect(routePaths.has('/m/:id/gui/:win/ws')).toBe(true);
@@ -36,13 +37,12 @@ describe('backend API contract snapshot (spec/hub-api/)', () => {
     // Protocols & error codes populated
     expect(snap.wsEvents.out).toContain('machines');
     expect(snap.wsEvents.out).toContain('access');
-    expect(snap.protocols.term.readMethods).toContain('terminal.list');
-    expect(snap.protocols.term.writeMethods).toContain('terminal.run');
+    expect(snap.protocols.term.methods).toContain('terminal.list');
+    expect(snap.protocols.term.methods).toContain('terminal.run');
     expect(snap.protocols.chat.inboundOps).toEqual(['attach', 'command', 'detach']);
     expect(snap.protocols.gui.outboundEvents).toContain('window');
     expect(snap.protocols.hublinkForward).toEqual({ lane: 'bulk', capability: 'forward.stream', openFields: ['m', 'port'] });
     expect(snap.errorCodes).toContain('device_revoked');
-    expect(snap.errorCodes).toContain('device_class_denied');
     expect(snap.errorCodes).toContain('pair_requests_full');
     expect(snap.errorCodes).not.toContain('proxy_secret');
   });
@@ -80,7 +80,7 @@ describe('backend API contract snapshot (spec/hub-api/)', () => {
     expect(diffHubApiSnapshots(base, removedWs).requiresApiBump).toBe(true);
 
     const removedTerm = clone(base);
-    (removedTerm.protocols.term.writeMethods as string[]).pop();
+    (removedTerm.protocols.term.methods as string[]).pop();
     expect(diffHubApiSnapshots(base, removedTerm).requiresApiBump).toBe(true);
 
     const removedErr = clone(base);

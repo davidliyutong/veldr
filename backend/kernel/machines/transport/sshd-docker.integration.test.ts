@@ -20,12 +20,12 @@ import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '#shared/proto/hublin
 import { openClientSession } from '#shared/proto/hublink/session.ts';
 import { connectSocket } from '#shared/proto/hublink/socket.ts';
 import { removeAtEnd, tempDir } from '#shared/testdata/tempdir.ts';
-import { sendHublinkRequest } from '#kernel/hublink/bridge.ts';
+import { sendHublinkRequest } from '#shared/proto/hublink/bridge.ts';
 import { callSocketOwner } from '#kernel/hublink/socket-owner.ts';
 import { Registry } from '#kernel/machines/registry.ts';
 import { localSpec, sshSpec, testHub, testMachines } from '#kernel/testing.ts';
-import { machinesFeature } from '#features/machines/hub.ts';
-import { vaultFeature } from '#features/vault/hub.ts';
+import { machinesFeature } from '../../../../plugins/machines/hub/index.ts';
+import { vaultFeature } from '../../../../plugins/vault/hub/index.ts';
 import { Askpass, TRUST_HOST_KEY, type Prompt } from './askpass.ts';
 import { ASKPASS_CMD } from './askpass-client.ts';
 import { controlDir as makeControlDir } from './controldir.ts';
@@ -204,7 +204,6 @@ describe.skipIf((!process.env.EXTENDED_TESTS && !process.env.INTEGRATION_TESTS) 
           vault,
         ],
         machines,
-        level: 'admin',
         settings: { 'plugins.vault.enabled': true },
       });
       let token = '';

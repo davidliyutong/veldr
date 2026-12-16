@@ -1,11 +1,11 @@
 // Thin React adapter around MobileHubController using useSyncExternalStore.
+import { activeNamespace } from '../state/pairing.ts';
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import type { ConnectWss, MobileCloudClient } from '../auth/index.ts';
 import type { MobileRuntimeConfig } from '../config.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import type { MobileNamespaceStore } from '../storage/index.ts';
-import { activeNamespace } from './helpers.ts';
 import {
   FOREGROUND_REFRESH_MS,
   MobileHubController,
@@ -62,10 +62,7 @@ export function useMobileHub({
     onOpsClientReady?.(controller.ops);
   }, [controller, onOpsClientReady]);
 
-  const account = useMobileStore((s) => s.account);
-  const pairings = useMobileStore((s) => s.pairings);
-  const activeHubId = useMobileStore((s) => s.activeHubId);
-  const namespaceAccountId = activeNamespace({ pairings, activeHubId, account })?.accountId ?? null;
+  const namespaceAccountId = useMobileStore(activeNamespace)?.accountId ?? null;
 
   return {
     ...snapshot,
@@ -77,10 +74,9 @@ export function useMobileHub({
     setCloudAuthState: controller.setCloudAuthState,
     retryCloudBoot: controller.retryCloudBoot,
     setMfaPending: controller.setMfaPending,
-    setDirectoryHubs: controller.setDirectoryHubs,
+    refreshDirectoryHubs: controller.refreshDirectoryHubs,
     setNotifyPerm: controller.setNotifyPerm,
     setQueueError: controller.setQueueError,
-    prepareCloudSignIn: controller.prepareCloudSignIn,
     loadPairings: controller.loadPairings,
     syncAllHubData: controller.syncAllHubData,
     loadMachineChats: controller.loadMachineChats,

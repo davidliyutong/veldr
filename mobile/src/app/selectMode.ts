@@ -3,12 +3,12 @@
 // or holding a row that has no sheet) with that row checked. A tap checks
 // or unchecks a row, the bar on top counts them and selects all or none,
 // and Cancel, leaving the list or an action run on them ends it. Only rows
-// shown stay selected (the kit's model, web/src/ui/selection.ts): one that
+// shown stay selected (the kit's model, packages/ui/src/ui/selection.ts): one that
 // leaves the list (archived, ended, answered elsewhere) leaves the
 // selection, so no action reaches a row out of sight.
 import { useEffect, useMemo } from 'react';
 import { create } from 'zustand';
-import { prune, selectToggle, type Selection } from '../../../web/src/ui/selection.ts';
+import { prune, selectToggle, type Selection } from '@workspace/ui/selection';
 
 /** The lists whose rows are selected together: the home list's sessions,
  * Chats not open, the actions of unknown outcome. */

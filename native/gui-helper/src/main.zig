@@ -1,6 +1,6 @@
 //! The GUI helper of Linux machines (docs/features/14-gui-windows.md): what
 //! of program windows is native work, for the machine side in TypeScript
-//! (backend/features/gui/machine), which runs it as
+//! (plugins/gui/machine), which runs it as
 //!
 //!   gui-wm    --socket S --pid P --xauth F --hc-socket H --name N
 //!             the display's window manager and capture, driven over

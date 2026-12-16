@@ -14,6 +14,16 @@ import { focusTerminal, newTerminalTab } from '../harness/ui';
 
 const extended = process.env.EXTENDED_TESTS === '1';
 
+// Each scenario moves panels and starts with the bottom group empty.
+// Output ships in that group, so move it using the same menu as a user.
+test.use({ appOptions: { isolated: true } });
+test.beforeEach(async ({ app }) => {
+  const bottom = app.getByRole('group', { name: 'Bottom Panel' });
+  await bottom.getByRole('button', { name: 'Output', exact: true }).click({ button: 'right' });
+  await app.getByRole('menuitem', { name: 'Move to Right' }).click();
+  await expect(bottom).toHaveCount(0);
+});
+
 /** Toggle Bottom Panel's default key on this system. */
 const toggleDock = process.platform === 'darwin' ? 'Meta+j' : 'Control+Shift+j';
 
@@ -109,3 +119,56 @@ const toggleDock = process.platform === 'darwin' ? 'Meta+j' : 'Control+Shift+j';
   await expect(dock.locator('.dock-head .ui-panel-header-title')).toHaveText('Source Control');
   await expect(bottom.getByRole('button')).toHaveCount(1);
 });
+
+for (const direction of ['standard', 'reversed', 'auto', 'disabled']) {
+  test.describe(`tool wheel ${direction}`, () => {
+    test.use({
+      appOptions: {
+        isolated: true,
+        desktopSettings: {
+          'appearance.wheelSteps': direction !== 'disabled',
+          'layout.swipeTools': direction === 'disabled' ? 'standard' : direction,
+        },
+      },
+    });
+    (extended ? test : test.skip)('steps only the right or bottom group under the pointer', async ({ app }) => {
+      const rail = app.getByRole('navigation', { name: 'Panels' });
+      const right = rail.locator('.rail-group[data-place="right"] .rail-button');
+      const bottom = rail.locator('.rail-group[data-place="bottom"] .rail-button');
+      const delta = direction === 'reversed' || (direction === 'auto' && process.platform !== 'darwin') ? -40 : 40;
+      await expect(right.first()).toBeVisible();
+      const step = async (buttons: typeof right) => {
+        const first = buttons.first(),
+          second = buttons.nth(1);
+        if ((await first.getAttribute('aria-pressed')) !== 'true') await first.click();
+        await expect(first).toHaveAttribute('aria-pressed', 'true');
+        await first.hover();
+        const event = app.evaluate(
+          () =>
+            new Promise<boolean>((resolve) => {
+              window.addEventListener('wheel', (e) => resolve(e.defaultPrevented), { once: true });
+            }),
+        );
+        await app.mouse.wheel(0, delta);
+        expect(await event).toBe(direction !== 'disabled');
+        if (direction !== 'disabled') {
+          await expect(second).toHaveAttribute('aria-pressed', 'true');
+          await second.hover();
+          await app.mouse.wheel(0, -delta);
+        }
+        await expect(first).toHaveAttribute('aria-pressed', 'true');
+      };
+      await step(right);
+      for (const name of ['Explorer', 'Source Control']) {
+        await rail.getByRole('button', { name, exact: true }).click({ button: 'right' });
+        await app.getByRole('menuitem', { name: 'Move to Bottom' }).click();
+      }
+      await expect(bottom).toHaveCount(2);
+      const active = right.and(app.locator('[aria-pressed=true]'));
+      if (!(await active.count())) await right.first().click();
+      const before = await active.getAttribute('data-panel');
+      await step(bottom);
+      await expect(active).toHaveAttribute('data-panel', before!);
+    });
+  });
+}

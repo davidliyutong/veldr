@@ -5,7 +5,7 @@ import { BrowserWindow, clipboard, Menu, shell, type ContextMenuParams, type Men
 import { appWindowMenu, browserViewMenu, isWebAddress, type ContextAction, type ContextEntry } from '../contextMenu';
 import { isExternal } from '../policy';
 import { translateFor } from './prefs';
-import { MAIN_WINDOW_ID, type MainState } from './state';
+import type { MainState } from './state';
 
 function run(wc: WebContents, p: ContextMenuParams, action: ContextAction): void {
   if (wc.isDestroyed()) return;
@@ -39,13 +39,8 @@ function ownerWindow(state: MainState, wc: WebContents): BrowserWindow | undefin
   if (direct && !direct.isDestroyed()) return direct;
   const adapted = state.adapters.lookupBrowserContents(wc);
   const windowId = adapted ? state.browserHost?.windowIdOfWebContents(adapted) : undefined;
-  if (!windowId) return undefined;
-  if (windowId === MAIN_WINDOW_ID) {
-    return state.mainWindow && !state.mainWindow.isDestroyed() ? state.mainWindow : undefined;
-  }
-  if (!windowId.startsWith('detached:')) return undefined;
-  const entry = state.detachedWindows.get(windowId.slice('detached:'.length));
-  return entry && !entry.win.isDestroyed() ? entry.win : undefined;
+  const win = windowId && state.windows.get(windowId)?.win;
+  return win && !win.isDestroyed() ? win : undefined;
 }
 
 function show(state: MainState, wc: WebContents, p: ContextMenuParams, entries: ContextEntry[]): void {

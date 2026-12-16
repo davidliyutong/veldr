@@ -1,7 +1,3 @@
-// Which machines the hub observes for its remote devices
-// (kernel/devices/watch.ts): those whose terminals the user of a phone with
-// an enabled push target may view, while notifications can leave, and of a
-// device with an open session; none once neither holds; each machine once.
 import { describe, expect, test } from 'bun:test';
 import { discard } from '#shared/lib/log.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
@@ -9,14 +5,13 @@ import { generateHpkeKeyPair } from '#shared/push/index.ts';
 import { Access } from '../access/index.ts';
 import { Machines } from '../machines/manager.ts';
 import { Registry } from '../machines/registry.ts';
-import { PairedDevices } from './index.ts';
 import { AgentWatch } from './watch.ts';
 
 const key = () => Buffer.from(generateX25519KeyPair().publicKey).toString('hex');
 
 async function rig() {
-  const access = new Access([{ subject: 'owner', tag: 'machine:m1', level: 'view' }]);
-  const devices = new PairedDevices();
+  const access = new Access();
+  const { devices } = access;
   const phone = devices.register({ pubkey: key(), name: 'iPhone', user: 'owner', deviceClass: 'mobile' });
   devices.setPushKey(phone.id, (await generateHpkeKeyPair()).publicKeyB64Url);
   const laptop = devices.register({ pubkey: key(), name: 'Laptop', user: 'owner', deviceClass: 'desktop' });
@@ -31,7 +26,6 @@ async function rig() {
   /** How many observers each machine has. */
   const observers = new Map<string, number>();
   const watch = new AgentWatch({
-    devices,
     access,
     machines,
     online: () => state.online,
@@ -55,10 +49,7 @@ describe('AgentWatch', () => {
     const r = await rig();
     expect(r.observed()).toEqual([]);
     r.devices.setPushRoute(r.phone.id, 'rt_phone');
-    // Its user may view m1's terminals, not m2's.
-    expect([r.observed(), r.watch.observed()]).toEqual([['m1'], ['m1']]);
-    r.access.setGrant({ subject: 'owner', tag: '*', level: 'view' });
-    expect(r.observed()).toEqual(['m1', 'm2']);
+    expect(r.watch.observed()).toEqual(['m1', 'm2']);
     // A disabled machine is not observed.
     r.machines.setEnabled('m2', false);
     expect(r.observed()).toEqual(['m1']);
@@ -82,14 +73,14 @@ describe('AgentWatch', () => {
     r.watch.close();
   });
 
-  test('a device with an open session, as its class', async () => {
+  test('an open session on either kind of device observes all enabled machines', async () => {
     const r = await rig();
     r.state.online = [r.laptop.id];
     r.sessions();
-    expect(r.observed()).toEqual(['m1']);
+    expect(r.observed()).toEqual(['m1', 'm2']);
     r.state.online = [r.laptop.id, r.phone.id];
     r.sessions();
-    expect(r.observed()).toEqual(['m1']);
+    expect(r.observed()).toEqual(['m1', 'm2']);
     // Gone: nothing is observed.
     r.state.online = [];
     r.sessions();
@@ -97,20 +88,10 @@ describe('AgentWatch', () => {
     // Closed: every machine let go.
     r.state.online = [r.laptop.id];
     r.sessions();
-    expect(r.observed()).toEqual(['m1']);
+    expect(r.observed()).toEqual(['m1', 'm2']);
     r.watch.close();
     expect(r.observed()).toEqual([]);
-    r.access.setGrant({ subject: 'owner', tag: '*', level: 'view' });
+    r.access.notify('remote');
     expect(r.observed()).toEqual([]);
-  });
-
-  test('a user who may view no terminal needs none observed', async () => {
-    const r = await rig();
-    r.access.deleteGrant('owner', 'machine:m1');
-    r.devices.setPushRoute(r.phone.id, 'rt_phone');
-    r.state.online = [r.laptop.id];
-    r.sessions();
-    expect(r.observed()).toEqual([]);
-    r.watch.close();
   });
 });

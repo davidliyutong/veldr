@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { generateX25519KeyPair } from './crypto';
-import { MAX_WIRE_FRAME } from './frame';
-import { HublinkHandshakeError, type Hello } from './hello';
+import { FrameType, MAX_WIRE_FRAME, fragmentMessage } from './frame';
+import { byteStreamTransport, encodeLengthPrefixed } from './framing';
+import { HublinkHandshakeError, encodeHello, type Hello } from './hello';
 import { createMemoryTransportPair } from './memory';
 import { acceptServerSession, openClientSession } from './session';
 import { connectSocket, listenSocket } from './socket';
@@ -41,7 +42,7 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
       hello: baseHello({ proto: { min: 1, max: 2 }, api: { min: 1, max: 3 }, caps: ['forward.stream', 'a', 'c'], build: 'hub-1' }),
       staticKeyPair: serverKeys,
       lookupDevice: (pub) => {
-        if (toHex(pub) === toHex(clientKeys.publicKey)) return { status: 'ok', deviceId: 'dev-1', principal: 'owner' };
+        if (toHex(pub) === toHex(clientKeys.publicKey)) return { status: 'ok', deviceId: 'dev-1' };
         return { status: 'unknown' };
       },
       mux: {
@@ -77,7 +78,6 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
     expect(cSess.peerBuild).toBe('hub-1');
     expect(sSess.peerBuild).toBe('desktop-1');
     expect(sSess.deviceId).toBe('dev-1');
-    expect(sSess.principal).toBe('owner');
     expect(toHex(sSess.peerStaticPubKey!)).toBe(toHex(clientKeys.publicKey));
     expect(toHex(cSess.peerStaticPubKey!)).toBe(toHex(serverKeys.publicKey));
 
@@ -213,7 +213,7 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
       const sp = acceptServerSession(server, {
         hello: baseHello(),
         staticKeyPair: serverKeys,
-        lookupDevice: () => ({ status: 'revoked', deviceId: 'dev-old' }),
+        lookupDevice: () => ({ status: 'revoked' }),
       });
       const [ce, se] = await Promise.all([cp.catch((e) => e), sp.catch((e) => e)]);
       expect(ce.code).toBe('device_revoked');
@@ -278,6 +278,46 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
     expect(await serverClosed.promise).toContain('AEAD decryption failed');
     expect(sSess.mux.closed).toBe(true);
     cSess.close();
+  });
+
+  test('stdio preserves a fragmented message pipelined with the hello', async () => {
+    const payload = Buffer.alloc(3 * MAX_WIRE_FRAME, 0x55);
+    const frames = [encodeHello(baseHello()), ...fragmentMessage(FrameType.SESSION_MSG, 0, 0, payload)];
+    const transport = byteStreamTransport(new PassThrough(), new PassThrough(), {
+      kind: 'stdio',
+      initialBytes: Buffer.concat(frames.map((m) => encodeLengthPrefixed(m))),
+    });
+    const received: Uint8Array[] = [];
+    const session = await acceptServerSession(transport, { hello: baseHello(), mux: { onSessionMessage: (m) => received.push(m) } });
+    session.close();
+    expect(received).toHaveLength(1);
+    expect(payload.equals(received[0]!)).toBe(true);
+  });
+
+  test('a malformed stdio reply and a failed device lookup close both receive paths', async () => {
+    const fromHub = new PassThrough();
+    const io = stdioTransport(fromHub, new PassThrough());
+    const opening = openClientSession(io, { hello: baseHello() });
+    fromHub.write(encodeLengthPrefixed(Buffer.from('{')));
+    await expect(opening).rejects.toThrow(HublinkHandshakeError);
+    expect(fromHub.listenerCount('data')).toBe(0);
+
+    const { client, server } = createMemoryTransportPair();
+    const keys = generateX25519KeyPair();
+    const answers = await Promise.allSettled([
+      acceptServerSession(server, {
+        hello: baseHello(),
+        staticKeyPair: keys,
+        lookupDevice: () => {
+          throw new Error('lookup unavailable');
+        },
+      }),
+      openClientSession(client, { hello: baseHello(), staticKeyPair: generateX25519KeyPair(), serverStaticPubKey: keys.publicKey }),
+    ]);
+    expect(answers).toMatchObject([
+      { status: 'rejected', reason: { message: 'lookup unavailable' } },
+      { status: 'rejected', reason: { code: 'handshake_failed' } },
+    ]);
   });
 
   test('stdio skips Noise IK, negotiates hello, and carries stdio verifyKey', async () => {

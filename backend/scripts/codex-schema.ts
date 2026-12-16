@@ -1,5 +1,5 @@
 // Writes the TypeScript types of Codex's app-server protocol that the chat
-// host's Codex adapter speaks (features/chat/machine/codex/appserver.gen.ts)
+// host's Codex adapter speaks (plugins/chat/machine/codex/appserver.gen.ts)
 // from the JSON schema Codex prints, kept verbatim in spec/codex-app-server
 // (codex_app_server_protocol.schemas.json, of the version in VERSION); with
 // --check by scripts/check.sh. spec/codex-app-server/README.md says how to
@@ -27,11 +27,13 @@ import { parseArgs } from 'node:util';
 import { zstdDecompressSync } from 'node:zlib';
 import * as prettier from 'prettier';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
+import { responseText } from '#shared/lib/response-body.ts';
+import { codexExports, type DownloadTransport } from './download.ts';
 
 /** The schema's file, as Codex names it. */
 export const SCHEMA_FILE = 'codex_app_server_protocol.schemas.json';
 const SPEC = join(REPO_ROOT, 'spec', 'codex-app-server');
-const OUT = join(REPO_ROOT, 'backend', 'features', 'chat', 'machine', 'codex', 'appserver.gen.ts');
+const OUT = join(REPO_ROOT, 'plugins', 'chat', 'machine', 'codex', 'appserver.gen.ts');
 
 /** The client's requests the adapter sends. */
 const REQUESTS = [
@@ -388,25 +390,25 @@ export type ServerNotificationMethod = ${names(serverNotifications)};
 
 /** The module formatted as the repository's prettier formats it. */
 async function formatted(text: string): Promise<string> {
-  const config = (await prettier.resolveConfig(OUT)) ?? {};
+  // The generator and backend format command own the schema's style,
+  // even when the output is in a plugin outside the backend directory.
+  const config = (await prettier.resolveConfig(import.meta.path)) ?? {};
   return prettier.format(text, { ...config, parser: 'typescript' });
 }
 
-const REPOSITORY = 'https://raw.githubusercontent.com/openai/codex';
-const EXPORTS = 'codex-rs/app-server-protocol/schema/precomputed/app-server-exports-experimental.json.zst';
-
-/** codex-cli version's schema from Codex's repository: the file of the
- * experimental exports its tag records. */
-async function fetchSchema(version: string): Promise<string> {
-  const url = `${REPOSITORY}/rust-v${version}/${EXPORTS}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`${url}: ${res.status}`);
-  const exports = JSON.parse(zstdDecompressSync(Buffer.from(await res.arrayBuffer())).toString('utf8')) as {
-    json_schema?: Record<string, string>;
-  };
-  const text = exports.json_schema?.[SCHEMA_FILE];
-  if (typeof text !== 'string') throw new Error(`${url} has no ${SCHEMA_FILE}`);
+/** The experimental exports contain the schemas and generated code for an
+ * entire release. Bound expansion before decoding or parsing any of it. */
+export function schemaFromExports(archive: Uint8Array, maxOutputLength = 32 << 20): string {
+  const bytes = zstdDecompressSync(archive, { maxOutputLength });
+  if (bytes.byteLength > maxOutputLength) throw new Error('Codex exports too large');
+  const exports = JSON.parse(responseText(bytes)) as { json_schema?: Record<string, string> } | null;
+  const text = exports?.json_schema?.[SCHEMA_FILE];
+  if (typeof text !== 'string') throw new Error(`Codex exports have no ${SCHEMA_FILE}`);
   return text;
+}
+
+export async function fetchSchema(version: string, transport?: DownloadTransport): Promise<string> {
+  return schemaFromExports(await codexExports(version, transport));
 }
 
 if (import.meta.main) {
@@ -418,16 +420,16 @@ if (import.meta.main) {
       version: { type: 'string' },
     },
   });
-  if (f.from !== undefined || f.fetch !== undefined) {
-    const version = f.fetch ?? f.version;
-    if (!version || !/^\d+\.\d+\.\d+$/.test(version)) throw new Error('--from needs --version V, --fetch a version (0.171.0)');
-    const text = f.fetch !== undefined ? await fetchSchema(version) : readFileSync(join(f.from!, SCHEMA_FILE), 'utf8');
-    JSON.parse(text);
+  const importing = f.from !== undefined || f.fetch !== undefined;
+  const version = importing ? (f.fetch ?? f.version) : readFileSync(join(SPEC, 'VERSION'), 'utf8').trim();
+  if (!version || !/^\d+\.\d+\.\d+$/.test(version)) throw new Error('--from needs --version V, --fetch a version (0.171.0)');
+  const text = f.fetch !== undefined ? await fetchSchema(version) : responseText(readFileSync(join(f.from ?? SPEC, SCHEMA_FILE)));
+  // A failed import must leave the previous pin and generated types intact.
+  const want = await formatted(generate(text, version));
+  if (importing && !f.check) {
     writeFileSync(join(SPEC, SCHEMA_FILE), text);
     writeFileSync(join(SPEC, 'VERSION'), version + '\n');
   }
-  const version = readFileSync(join(SPEC, 'VERSION'), 'utf8').trim();
-  const want = await formatted(generate(readFileSync(join(SPEC, SCHEMA_FILE), 'utf8'), version));
   if (f.check) {
     let have = '';
     try {

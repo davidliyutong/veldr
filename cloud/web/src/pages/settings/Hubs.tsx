@@ -3,8 +3,8 @@
 // so it runs at once. A Hub's id and key can be copied.
 import { useCallback, useMemo, useState } from 'react';
 import { Copy, Eye, EyeOff } from 'lucide-react';
-import { Badge } from '../../../../../web/src/ui/Badge.tsx';
-import { copyWithFeedback } from '../../../../../web/src/ui/toast.ts';
+import { Badge } from '@workspace/ui/Badge';
+import { copyWithFeedback } from '@workspace/ui/toast';
 import { api, type CloudHub } from '../../api/index.ts';
 import { RefreshAction } from '../../components/fields.tsx';
 import { FilterField, matchesFilter } from '../../components/Filter.tsx';

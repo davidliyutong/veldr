@@ -29,20 +29,25 @@ import { auditLog } from '../backend/kernel/audit.ts';
 import { RemoteKey } from '../backend/kernel/config/remote.ts';
 import type { Peer } from '../backend/kernel/http/env.ts';
 import { Guard } from '../backend/kernel/http/guard.ts';
-import type { RemoteStatus } from '../backend/kernel/hublink/remote-types.ts';
+import type {
+  RemoteStatus,
+  StartCloudPairResult,
+  CloudPairStatusResult,
+  ConfirmCloudPairResult,
+} from '../packages/hub-contract/src/remote.ts';
 import { LOCAL_ID } from '../backend/kernel/machines/spec.ts';
 import type { Machine } from '../backend/kernel/machines/machine.ts';
 import { localPlatform } from '../backend/kernel/machines/transport/local.ts';
 import { bareName, machineKey } from '../backend/kernel/machines/transport/builds.ts';
 import { payloads as payloadsOf, type Payloads } from '../backend/kernel/payloads.ts';
-import type { TerminalsFeature } from '../backend/features/terminals/hub.ts';
+import type { TerminalsFeature } from '../plugins/terminals/hub/index.ts';
 import { Op } from '../backend/shared/proto/agentproto/index.ts';
 import { Conn } from '../backend/shared/proto/hc/index.ts';
 import { pairDuplex } from '../backend/shared/proto/yamux.ts';
 import { SLUG } from '../backend/shared/lib/brand.ts';
 import { discard } from '../backend/shared/lib/log.ts';
 import { base64UrlEncode } from '../backend/shared/push/hpke.ts';
-import { keyFingerprint } from '../backend/shared/proto/hublink/pairing.ts';
+import { keyFingerprint } from '../backend/shared/proto/pairing/request.ts';
 import { RtcHelperManager, type RtcTransport } from '../backend/shared/proto/hublink-transports/rtc.ts';
 import { MIN_MAX_MESSAGE } from '../backend/shared/proto/hublink-transports/transport.ts';
 
@@ -65,7 +70,7 @@ const CLOUD_WEB_DIST = join(REPO_ROOT, 'cloud', 'web', 'dist');
 
 const HUB_HOST = `${SLUG}.localhost`;
 const HUB_ORIGIN = `https://${HUB_HOST}`;
-const DESKTOP_ADMIN: Peer = { desktop: true };
+const DESKTOP_PEER: Peer = { desktop: true };
 
 /** Minimal per-origin cookie jar for browser-equivalent `credentials: 'include'` requests in Bun. */
 class CookieJar {
@@ -136,7 +141,7 @@ function wsEventDataToString(data: unknown): string {
   return String(data);
 }
 
-async function hubAdminApi<T = Record<string, unknown>>(
+async function hubDesktopApi<T = Record<string, unknown>>(
   composed: Composed,
   method: string,
   path: string,
@@ -152,7 +157,7 @@ async function hubAdminApi<T = Record<string, unknown>>(
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     }),
-    DESKTOP_ADMIN,
+    DESKTOP_PEER,
   );
   const text = await res.text();
   const data = (text.trim() ? JSON.parse(text) : {}) as T;
@@ -791,14 +796,14 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     });
 
     // Point remote.cloud.url at the local Cloud server via real Hub settings route.
-    const setCloudUrlRes = await hubAdminApi(composed, 'PUT', '/api/backend/settings', {
+    const setCloudUrlRes = await hubDesktopApi(composed, 'PUT', '/api/backend/settings', {
       key: RemoteKey.CloudUrl,
       value: cloud.url,
     });
     expect(setCloudUrlRes.status).toBe(200);
     await composed.publisher.reconcile();
 
-    const remoteBeforeLogin = await hubAdminApi<RemoteStatus>(composed, 'GET', '/api/remote');
+    const remoteBeforeLogin = await hubDesktopApi<RemoteStatus>(composed, 'GET', '/api/remote');
     expect(remoteBeforeLogin.status).toBe(200);
     expect(remoteBeforeLogin.data.cloud).toMatchObject({
       url: cloud.url,
@@ -810,7 +815,7 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     });
 
     // Trigger Hub device-code login -> approve as signed-in admin on Cloud.
-    const startLoginRes = await hubAdminApi<{
+    const startLoginRes = await hubDesktopApi<{
       userCode: string;
       verificationUrl: string;
       verificationUrlComplete: string;
@@ -834,14 +839,14 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     // Wait for Hub background poller to receive token and report cloud.signedIn === true.
     await waitUntil(
       async () => {
-        const st = await hubAdminApi<RemoteStatus>(composed, 'GET', '/api/remote');
+        const st = await hubDesktopApi<RemoteStatus>(composed, 'GET', '/api/remote');
         return st.status === 200 && st.data.cloud.signedIn === true;
       },
       10_000,
       'Hub cloud.signedIn === true',
     );
 
-    const remoteAfterLogin = await hubAdminApi<RemoteStatus>(composed, 'GET', '/api/remote');
+    const remoteAfterLogin = await hubDesktopApi<RemoteStatus>(composed, 'GET', '/api/remote');
     expect(remoteAfterLogin.data.cloud).toMatchObject({
       signedIn: true,
       user: { id: adminAccountId, username: 'admin' },
@@ -857,7 +862,7 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     }
 
     // Enable remote.cloud.publish = true -> Hub registers in Cloud directory & connects signaling WS.
-    const setPublishRes = await hubAdminApi(composed, 'PUT', '/api/backend/settings', {
+    const setPublishRes = await hubDesktopApi(composed, 'PUT', '/api/backend/settings', {
       key: RemoteKey.CloudPublish,
       value: true,
     });
@@ -865,7 +870,7 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
 
     await waitUntil(
       async () => {
-        const st = await hubAdminApi<RemoteStatus>(composed, 'GET', '/api/remote');
+        const st = await hubDesktopApi<RemoteStatus>(composed, 'GET', '/api/remote');
         return st.status === 200 && st.data.cloud.published === true && st.data.cloud.connected === true;
       },
       10_000,
@@ -885,12 +890,7 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     );
 
     // Trigger Cloud QR pairing on Hub (`POST /api/remote/cloud/pair`).
-    const startPairRes = await hubAdminApi<{
-      sessionId: string;
-      qrPayload: { v: 1; sessionId: string; hubId: string; hubPubkey: string; credential: string; challenge: string; expiresAt: number };
-      qrText: string;
-      expiresAt: number;
-    }>(composed, 'POST', '/api/remote/cloud/pair', { user: 'owner', deviceClass: 'mobile' });
+    const startPairRes = await hubDesktopApi<StartCloudPairResult>(composed, 'POST', '/api/remote/cloud/pair', { deviceClass: 'mobile' });
     expect(startPairRes.status).toBe(201);
     const { sessionId: pairSessionId, qrText } = startPairRes.data;
 
@@ -915,14 +915,11 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
 
     // Hub polls GET /api/remote/cloud/pair/:sid and verifies claimed status + matching key fingerprint.
     const expectedFingerprint = keyFingerprint(claimed.deviceKeys.noisePublicKeyRaw);
-    const pollPairRes = await hubAdminApi<{
-      sessionId: string;
-      status: string;
-      deviceName?: string;
-      fingerprint?: string;
-      devicePubkey?: string;
-      deviceClass?: string;
-    }>(composed, 'GET', `/api/remote/cloud/pair/${encodeURIComponent(pairSessionId)}`);
+    const pollPairRes = await hubDesktopApi<CloudPairStatusResult>(
+      composed,
+      'GET',
+      `/api/remote/cloud/pair/${encodeURIComponent(pairSessionId)}`,
+    );
     expect(pollPairRes.status).toBe(200);
     expect(pollPairRes.data).toMatchObject({
       sessionId: pairSessionId,
@@ -934,14 +931,15 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     });
 
     // Hub confirms pairing (registers device locally in PairedDevices + confirms on Cloud).
-    const confirmPairRes = await hubAdminApi<{
-      device: { id: string; user: string; deviceClass: string; name: string };
-      session: { id: string; status: string; confirmedDeviceId: string | null };
-    }>(composed, 'POST', `/api/remote/cloud/pair/${encodeURIComponent(pairSessionId)}/confirm`, {
-      user: 'owner',
-      deviceClass: 'mobile',
-      expectedDevicePubkey: claimed.deviceKeys.noisePublicKeyB64Url,
-    });
+    const confirmPairRes = await hubDesktopApi<ConfirmCloudPairResult>(
+      composed,
+      'POST',
+      `/api/remote/cloud/pair/${encodeURIComponent(pairSessionId)}/confirm`,
+      {
+        deviceClass: 'mobile',
+        expectedDevicePubkey: claimed.deviceKeys.noisePublicKeyB64Url,
+      },
+    );
     expect(confirmPairRes.status).toBe(200);
     expect(confirmPairRes.data.device).toMatchObject({
       user: 'owner',
@@ -965,10 +963,12 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
       confirmedSession,
       deviceName: 'Offline E2E Mobile PWA',
       hubName: 'E2E Local Hub',
+      previous: claimed.previous,
+      devicePublicKey: claimed.deviceKeys.noisePublicKeyB64Url,
       pushPubkey: claimed.pushKey.publicKeyB64Url,
     });
     expect(pairingRecord.hubPubkey).toBe(parsedQr.hubPubkey);
-    expect(pairingRecord.deviceId).toBe(confirmPairRes.data.session.confirmedDeviceId!);
+    expect(pairingRecord.deviceId).toBe(confirmPairRes.data.session.confirmedDeviceId);
 
     const storedPairing = await mobileStore.getPairing(adminAccountId, composed.identity.hubId);
     expect(storedPairing?.hubPubkey).toBe(parsedQr.hubPubkey);
@@ -1051,7 +1051,7 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     cleanups.push(() => void stopHubAgents());
     composed.hub.machines.setEnabled(LOCAL_ID, true);
     await waitUntil(() => composed.hub.machines.get(LOCAL_ID)!.state().status === 'ready', 60_000, 'the local machine ready');
-    expect((await hubAdminApi(composed, 'POST', `/api/m/${LOCAL_ID}/hc/start`)).status).toBe(200);
+    expect((await hubDesktopApi(composed, 'POST', `/api/m/${LOCAL_ID}/hc/start`)).status).toBe(200);
     const local = composed.hub.machines.get(LOCAL_ID)!;
     const agentsDir = mkdtempSync(join(tempHome, 'agents-'));
     const runAgent = async (name: string, title: string) => {
@@ -1175,7 +1175,7 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     expect(hubAgents.some((x) => x.agent === null)).toBe(false);
 
     // The machine's terminal core and its programs end; the machine is disabled again.
-    expect((await hubAdminApi(composed, 'POST', `/api/m/${LOCAL_ID}/hc/stop`)).status).toBe(200);
+    expect((await hubDesktopApi(composed, 'POST', `/api/m/${LOCAL_ID}/hc/stop`)).status).toBe(200);
     composed.hub.machines.setEnabled(LOCAL_ID, false);
     await waitUntil(() => composed.hub.machines.get(LOCAL_ID)!.state().status === 'disabled', 15_000, 'the local machine disabled');
 
@@ -1245,7 +1245,7 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     expect(mobileSession.noise.mode).toBe('normal');
 
     await waitUntil(() => composed.hublink.activeSessionCount === 1, 5_000, 'Hub activeSessionCount === 1');
-    const remoteWithRtc = await hubAdminApi<RemoteStatus>(composed, 'GET', '/api/remote');
+    const remoteWithRtc = await hubDesktopApi<RemoteStatus>(composed, 'GET', '/api/remote');
     expect(remoteWithRtc.data.cloud.activeSessions).toBe(1);
 
     // Verify Hub audit log recorded the real WebRTC mobile session opening.
@@ -1274,13 +1274,10 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     const inboxSubReply = await opsClient.invoke('inbox.subscribe').promise;
     expect(inboxSubReply).toMatchObject({ ok: true, result: { subscribed: true } });
 
-    // 3) Terminal list over `/api/v1/term` WS channel (machine is absent/offline -> Hub returns
-    //    `unknown_machine`/`offline` rather than `device_class_denied`, proving mobile access to `/api/v1/term`).
     const termListReply = await opsClient.call('terminal.list', { machineId: 'm_offline' }).promise;
     expect(termListReply.ok).toBe(false);
-    expect(termListReply.error).not.toBe('device_class_denied');
 
-    // 4) Shell / capabilities routes over hublink bridge.
+    // 4) The paired phone can inspect the same Hub configuration as the desktop.
     const virtualHost = hubHost(pairingRecord.hubId, SLUG);
     const machinesRes = await hublinkRequest(mobileSession.mux, virtualHost, { method: 'GET', path: '/api/machines' });
     expect(machinesRes.status).toBe(200);
@@ -1288,38 +1285,8 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     const configRes = await hublinkRequest(mobileSession.mux, virtualHost, { method: 'GET', path: '/api/backend/config' });
     expect(configRes.status).toBe(200);
     expect(configRes.json()).toMatchObject({ device_class: 'mobile' });
-
-    const capsRes = await hublinkRequest(mobileSession.mux, virtualHost, { method: 'GET', path: '/api/access/capabilities' });
-    expect(capsRes.status).toBe(200);
-    expect(capsRes.json()).toMatchObject({
-      deviceClass: 'mobile',
-      canAdmin: false,
-      operations: expect.objectContaining({
-        hub: true,
-        attention: true,
-        chat: true,
-        terminal: true,
-        machines: false,
-        collab: false,
-      }),
-    });
-
-    // --- Disallowed desktop-only operations MUST be refused 403 (`device_class_denied`) ---
-    const disallowedChecks: Array<{ method: string; path: string; body?: unknown }> = [
-      { method: 'PUT', path: '/api/backend/settings', body: { key: RemoteKey.CloudPublish, value: false } },
-      { method: 'GET', path: '/api/remote' },
-      { method: 'POST', path: '/api/remote/cloud/pair', body: {} },
-      { method: 'GET', path: '/api/p/collab/sessions' },
-    ];
-    for (const req of disallowedChecks) {
-      const deniedRes = await hublinkRequest(mobileSession.mux, virtualHost, req);
-      expect([req.method, req.path, deniedRes.status, (deniedRes.json() as { error?: string } | null)?.error]).toEqual([
-        req.method,
-        req.path,
-        403,
-        'device_class_denied',
-      ]);
-    }
+    const remote = await hublinkRequest(mobileSession.mux, virtualHost, { method: 'GET', path: '/api/remote' });
+    expect(remote.status).toBe(200);
 
     // Verify real in-process ICE restart through Cloud signaling WS keeps Noise IK + Hublink alive!
     await rtcClient.iceRestart();

@@ -4,20 +4,9 @@
 // the agents plugin; the AI usage feature and the chat host read the
 // transcripts it locates) share this.
 //
-// resolve maps a terminal's foreground program (its pid, command line and
-// directory, as the terminal core reports them) to the id of its agent's
-// session, trying in order the command line (each kind's resume and
-// session arguments: claude.ts, codex.ts, agy.ts, kimi.ts, grok.ts,
-// opencode.ts), Claude Code's record of its
-// process (<claude dir>/sessions/<pid>.json), the files the process holds
-// open (Codex's rollouts and thread-writer-locks, Antigravity's presence
-// locks: Linux's /proc, macOS's libproc), the only session of the
-// directory made since the process started, and, as a guess, the newest
-// transcript of the directory written since then (one driver per format,
-// driver.ts); resolveStatus says how sure that is, and candidates.ts lists
-// the sessions a user may choose from. stamp is a cheap fingerprint of
-// what resolve reads, so a caller polls with a few stats and resolves
-// again on a change (Claude Code's /clear rewrites its record).
+// Resolution ranks process evidence before directory heuristics. Only a
+// resolved result opens a preview. Keep the sessions seen during a scan so
+// a later root session can invalidate a manual choice.
 //
 // locate maps a session id to its transcript. The id is the only thing a
 // browser names: it must be a lower-case UUID (or OpenCode's ses_ id, for
@@ -36,10 +25,10 @@ import { createHash } from 'node:crypto';
 import { stat, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { validSessionId, validSessionIdFor } from '#shared/agents/kinds.ts';
-import { SessionFrom } from '#shared/proto/agentproto/index.ts';
 import { rolloutMeta, type RolloutMeta } from './codex.ts';
 import { driverOf } from './driver.ts';
-import { Files, sameFile, type FileId } from './files.ts';
+import { sameFile, type FileId } from '#shared/host/regular.ts';
+import { Files } from './files.ts';
 import { systemProcs, type ProcEntry, type ProcSource } from './procs.ts';
 import { ReadOnlySQLiteWorker } from './sqlworker.ts';
 import {
@@ -50,7 +39,6 @@ import {
   TIMING,
   clean,
   formatOf,
-  isUnambiguousSource,
   recordPid,
   samePath,
   uniq,
@@ -173,41 +161,15 @@ export class Resolver {
     this.dbWorker = null;
   }
 
-  /** The session of the agent of kind that p runs; null when none is known
-   * (yet: Codex writes no file before the first prompt, and a caller tries
-   * again when stamp changes). */
-  async resolve(kind: string, p: Proc, signal: AbortSignal = new AbortController().signal): Promise<Found | null> {
-    const driver = driverOf(formatOf(kind));
-    return driver ? driver.resolve(this, kind, p, signal) : null;
-  }
-
-  /** Strict ambiguity-aware resolution for terminal transcript previews:
-   * returns 'resolved' ONLY when the session can be unambiguously identified
-   * (argv, pid, fd, start, hook), 'ambiguous' when multiple sessions or peer
-   * terminals compete in p.cwd without PID/argv/FD disambiguation, and 'none'
-   * when no session exists yet. */
   async resolveStatus(kind: string, p: Proc, signal: AbortSignal = new AbortController().signal): Promise<ResolutionResult> {
     const driver = driverOf(formatOf(kind));
-    if (!driver) return { status: 'none', found: null };
-    if (driver.resolveStatus) return driver.resolveStatus(this, kind, p, signal);
-    const found = await driver.resolve(this, kind, p, signal);
-    if (found) {
-      if (isUnambiguousSource(found.source)) return { status: 'resolved', found };
-      if (found.source === SessionFrom.Guess || found.source === SessionFrom.Ambiguous) {
-        return { status: 'ambiguous', found: null, reason: 'multiple_sessions' };
-      }
-      return { status: 'none', found: null };
-    }
-    if (p.pid > 0 && p.cwd !== '' && this.peers(kind, p.cwd) > 0) {
-      return { status: 'ambiguous', found: null, reason: 'peers' };
-    }
-    return { status: 'none', found: null };
+    return driver ? driver.resolve(this, kind, p, signal) : { status: 'none', found: null };
   }
 
   /** Something cheap that changes when resolve's answer may have changed
    * (the mtime and size of Claude Code's <pid>.json and of its sessions
    * directory; for Codex the newest rollout's name in the dated
-   * directories resolve reads, and its mtime when last is a guess; for
+   * directories the driver reads; for
    * Antigravity its summary index and conversations directory); "" for a
    * kind without sessions. */
   async stamp(kind: string, p: Proc, last: Found): Promise<string> {
@@ -447,6 +409,10 @@ export class Resolver {
   grokHomes(): string[] {
     const h = this.home();
     return uniq(this.expand(this.getenv('GROK_HOME'), h), under(h, '.grok'));
+  }
+  piDir(): string {
+    const h = this.home();
+    return this.expand(this.getenv('PI_CODING_AGENT_DIR'), h) || under(h, '.pi/agent');
   }
 
   /** The agent's user's OpenCode data directories: $XDG_DATA_HOME/opencode, ~/.local/share/opencode. */

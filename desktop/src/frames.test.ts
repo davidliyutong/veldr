@@ -4,8 +4,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { posted } from './fakeWindow';
-import { installPortSocket } from '../../web/src/lib/portSocket';
-import { CHANNEL_PORT, type DesktopChannels } from '../../web/src/host/contract';
+import { installPortSocket } from '@workspace/desktop-contract/portSocket';
+import { CHANNEL_PORT, type DesktopChannels } from '@workspace/desktop-contract';
 import { channels } from './bridge';
 import { isChannelId } from './hub';
 import { executed, exposed, receive, sent } from './fakeElectron';

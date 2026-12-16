@@ -7,6 +7,7 @@
 // @ts-expect-error The portal's program has no Node types; its tests run in Node.
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { uncommented, unguardedHovers } from '@workspace/ui/testing/stylesheets';
 
 /** The portal's sources, by their path from here. */
 const sources = import.meta.glob<string>(['../**/*.ts', '../**/*.tsx', '!../__tests__/**'], {
@@ -15,70 +16,40 @@ const sources = import.meta.glob<string>(['../**/*.ts', '../**/*.tsx', '!../__te
   eager: true,
 });
 /** A stylesheet's text, by its path from here (Vite gives tests none). */
-const stylesheet = (path: string): string => readFileSync(new URL(path, import.meta.url), 'utf8');
+const stylesheet = (path: string): string =>
+  readFileSync(path.startsWith('@workspace/') ? new URL(import.meta.resolve(path)) : new URL(path, import.meta.url), 'utf8');
 
 const ENTRY = '../main.tsx';
 const CSS_IMPORT = /^import '([^']+\.css)';$/gm;
 
 /** The stylesheets the entry imports, in order, by their path from here. */
-const loaded = Array.from(sources[ENTRY]!.matchAll(CSS_IMPORT), (m) => `../${m[1]!.replace(/^\.\//, '')}`);
+const loaded = Array.from(sources[ENTRY]!.matchAll(CSS_IMPORT), (m) =>
+  m[1]!.startsWith('@workspace/') ? m[1]! : `../${m[1]!.replace(/^\.\//, '')}`,
+);
 const own = (path: string) => path.startsWith('../styles/');
-
-const uncommented = (css: string) => css.replace(/\/\*[\s\S]*?\*\//g, '');
-
-/** The selectors of a stylesheet's style rules with a positive `:hover`,
- * with the at-rules around each. */
-function hoverRules(css: string): { selector: string; within: string[] }[] {
-  const text = uncommented(css);
-  const out: { selector: string; within: string[] }[] = [];
-  const stack: string[] = [];
-  let start = 0;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (c === ';' || c === '}') {
-      if (c === '}') stack.pop();
-      start = i + 1;
-    } else if (c === '{') {
-      const prelude = text.slice(start, i).trim();
-      stack.push(prelude);
-      if (!prelude.startsWith('@')) {
-        for (const selector of prelude.split(',').map((s) => s.trim())) {
-          if (selector.replace(/:not\(:hover\)/g, '').includes(':hover')) out.push({ selector, within: stack.slice(0, -1) });
-        }
-      }
-      start = i + 1;
-    }
-  }
-  return out;
-}
 
 describe('the stylesheets the portal loads', () => {
   it('are the web UI’s tokens, controls and kit, never its page base, then the portal’s own', () => {
     expect(loaded).toEqual(
       expect.arrayContaining([
-        '../../../../web/src/tokens.css',
-        '../../../../web/src/styles/vars.css',
-        '../../../../web/src/styles/controls.css',
-        '../../../../web/src/ui/ui.css',
+        '@workspace/ui/tokens.css',
+        '@workspace/ui/styles/vars.css',
+        '@workspace/ui/styles/controls.css',
+        '@workspace/ui/styles/ui.css',
       ]),
     );
     for (const path of loaded) expect(stylesheet(path).length, path).toBeGreaterThan(0);
     // The web UI's base.css keeps its page from scrolling.
-    expect(loaded).not.toContain('../../../../web/src/styles/base.css');
+    expect(loaded).not.toContain('../../../../renderer/src/styles/base.css');
     // The portal's own come last, over the kit's; only the entry loads any.
     expect(loaded.slice(-2)).toEqual(['../styles/base.css', '../styles/portal.css']);
-    expect(loaded.slice(0, -2).every((p) => p.startsWith('../../../../web/src/'))).toBe(true);
+    expect(loaded.slice(0, -2).every((p) => p.startsWith('@workspace/ui/'))).toBe(true);
     const others = Object.entries(sources).filter(([path, text]) => path !== ENTRY && /^import '[^']+\.css';$/m.test(text));
     expect(others.map(([path]) => path)).toEqual([]);
   });
 
   it('style hover only where a pointer hovers', () => {
-    const bare = loaded.flatMap((path) =>
-      hoverRules(stylesheet(path))
-        .filter((r) => !r.within.some((at) => /^@media\s*\(hover:\s*hover\)$/.test(at)))
-        .map((r) => `${path}: ${r.selector}`),
-    );
-    expect(bare).toEqual([]);
+    for (const path of loaded) expect(unguardedHovers(stylesheet(path)), path).toEqual([]);
   });
 
   it('size the page by the pointer: the portal’s root under a mouse, the touch root and sizes under a finger', () => {
@@ -105,12 +76,5 @@ describe('the stylesheets the portal loads', () => {
     const components = Object.entries(sources).filter(([path]) => path.endsWith('.tsx'));
     expect(components.length).toBeGreaterThan(10);
     expect(components.filter(([, text]) => /\bstyle=\{/.test(text)).map(([path]) => path)).toEqual([]);
-  });
-
-  it('finds a hover style outside the media query', () => {
-    expect(hoverRules('a:hover { color: red }\n@media (hover: hover) { b:hover, c { color: red } }\nd:not(:hover) {}')).toEqual([
-      { selector: 'a:hover', within: [] },
-      { selector: 'b:hover', within: ['@media (hover: hover)'] },
-    ]);
   });
 });

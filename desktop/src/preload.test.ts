@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './fakeWindow';
-import { CONTRACT_LIMITS, HOST_ENDPOINT_LIST, HOST_ENDPOINTS, type DesktopShell, type OpenedFolders } from '../../web/src/host/contract';
+import { CONTRACT_LIMITS, HOST_ENDPOINT_LIST, HOST_ENDPOINTS, type DesktopShell, type OpenedFolders } from '@workspace/desktop-contract';
 import { channels } from './bridge';
 import { answers, exposed, invoked, onDisk, receive, sent } from './fakeElectron';
 import { desktopShellFor } from './preload';
@@ -13,6 +13,7 @@ const common = [
   'diagnostics',
   'downloads',
   'hubs',
+  'inspection',
   'materials',
   'metrics',
   'mode',
@@ -36,6 +37,7 @@ const remoteCommon = [
   'downloads',
   'forwards',
   'hubs',
+  'inspection',
   'materials',
   'metrics',
   'mode',
@@ -218,6 +220,7 @@ test('detached tab windows bridge exposes only per-window methods and validates 
     'onCommand',
     'pathForFile',
     'profiles',
+    'setDisabledCommands',
     'setUnsaved',
     'vscode',
     'windows',
@@ -235,7 +238,7 @@ test('detached tab windows bridge exposes only per-window methods and validates 
     assert.equal('notifications' in det, false);
     assert.equal('metrics' in det, false);
     assert.equal('onOpenFolders' in det, false);
-    assert.equal('setDisabledCommands' in det, false);
+    assert.equal(typeof det.setDisabledCommands, 'function');
   }
   invoked.length = 0;
   sent.length = 0;
@@ -243,14 +246,16 @@ test('detached tab windows bridge exposes only per-window methods and validates 
   answers.set(channels.windowIsOverMain, true);
   assert.equal(await shell.windows!.openTab({ m: '', pane: 't1' }), false);
   assert.equal(await shell.windows!.openTab({ m: 'local', pane: 't1', x: 50, y: 60 }), true);
-  shell.windows!.focusMain();
+  answers.set(channels.windowDock, true);
+  assert.equal(await shell.windows!.dock(), true);
   assert.equal(await shell.windows!.isOverMain(NaN, 10), false);
   assert.equal(await shell.windows!.isOverMain(100, 200), true);
   assert.deepEqual(invoked, [
     { channel: channels.windowOpenTab, args: [{ m: 'local', pane: 't1', x: 50, y: 60 }] },
+    { channel: channels.windowDock, args: [] },
     { channel: channels.windowIsOverMain, args: [{ x: 100, y: 200 }] },
   ]);
-  assert.deepEqual(sent, [{ channel: channels.windowFocusMain, value: undefined }]);
+  assert.deepEqual(sent, []);
   invoked.length = 0;
   sent.length = 0;
 });
@@ -618,8 +623,8 @@ test('Step 2 native browser, profiles, and isolated VS Code preload bridges vali
   shell.browser!.setShortcuts!(Array(65).fill('cmd+l')); // exceeds 64 cap -> dropped
 
   assert.deepEqual(await shell.profiles!.sync(), { ok: true, profiles: ['work'] });
-  assert.equal(await shell.profiles!.deletePartition!('../escape'), false);
-  assert.equal(await shell.profiles!.deletePartition!('work'), true);
+  assert.equal(await shell.profiles!.deletePartition!({ profileId: '../escape', removalId: 'a'.repeat(64) }), false);
+  assert.equal(await shell.profiles!.deletePartition!({ profileId: 'work', removalId: 'a'.repeat(64) }), true);
 
   assert.equal(await shell.vscode!.open({ viewId: 'local|c1', machineId: 'local', folder: '/tmp' }), true);
   shell.vscode!.place({ viewId: 'local|c1', rect: { x: 0, y: 0, width: 400, height: 300 } });

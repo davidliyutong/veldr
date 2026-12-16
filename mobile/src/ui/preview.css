@@ -1,5 +1,5 @@
 /* The coding agent's preview over a terminal's page (TerminalPreview.tsx):
-   the web UI's curtain (web/src/components/terminalPreview/terminalPreview.css)
+   the web UI's curtain (packages/session-views/src/terminalPreview/terminalPreview.css)
    at a finger's size. Layers apart by the greys alone: no shadow under the
    pill or the curtain. The terminal's view takes no text selection or
    callout; the conversation in the curtain does, as a chat's page. */

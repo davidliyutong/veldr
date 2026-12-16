@@ -1,0 +1,17 @@
+{
+  "id": "machines",
+  "order": 3,
+  "messageNamespaces": ["machine", "auth", "addMachine", "core"],
+  "ui": "core",
+  "hub": "provided",
+  "operation": "machines",
+  "hubOrder": 12,
+  "shortcuts": [
+    {
+      "id": "app.addMachine",
+      "section": "app",
+      "before": "app.undo",
+      "order": 1
+    }
+  ]
+}

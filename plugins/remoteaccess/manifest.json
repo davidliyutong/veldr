@@ -1,0 +1,6 @@
+{
+  "id": "remoteaccess",
+  "order": 5,
+  "messageNamespaces": ["remote", "access"],
+  "ui": "settings"
+}

@@ -1,0 +1,28 @@
+{
+  "id": "search",
+  "order": 28,
+  "build": true,
+  "ui": "lazy",
+  "hub": "factory",
+  "operation": "search",
+  "hubOrder": 36,
+  "machine": true,
+  "machineOrder": 125,
+  "shortcuts": [
+    {
+      "id": "view.panel.search",
+      "section": "view",
+      "order": 50,
+      "defaults": [
+        {
+          "key": "cmd+shift+f",
+          "platforms": ["mac"]
+        },
+        {
+          "key": "ctrl+alt+f",
+          "platforms": ["windows", "linux"]
+        }
+      ]
+    }
+  ]
+}

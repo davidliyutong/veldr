@@ -1,5 +1,5 @@
 // The phone's side of hublink's stream bridge: delegates HTTP requests and
-// WebSocket channels to the unified stream bridge (`backend/kernel/hublink/bridge.ts`),
+// WebSocket channels to the unified stream bridge (`backend/shared/proto/hublink/bridge.ts`),
 // shared `HublinkStreamPort`, and unified `classifyHttpStreamKind` lane
 // classifier, while keeping the Mobile PWA's bounded buffered `HubResponse`
 // and `BridgeError` surface.
@@ -16,7 +16,7 @@ import {
   classifyHttpStreamKind,
   type ChannelHead,
   type RequestHead,
-} from '../../../backend/kernel/hublink/bridge.ts';
+} from '../../../backend/shared/proto/hublink/bridge.ts';
 import type { MuxStream, Multiplexer } from '../../../backend/shared/proto/hublink/mux.ts';
 
 /** The longest response body the phone buffers. */

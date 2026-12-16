@@ -1,3 +1,5 @@
+// @state desktop-vault-unlock | Desktop install and instance | enrollment, unlock or keychain migration | reuse the install identity and decrypt only on demand | absent or unreadable keys require enrollment | Local encrypted unlock secret
+// @state-input keychain-migration | Re-read the file after migration or use launch-scoped keys
 // What this install keeps for the variable vault's unlock keys, in a file of
 // the app's user data (0600): its install id, which names its unlock entry
 // in the hub, and the shellSecret, 32 random bytes that go into the entry's
@@ -76,17 +78,23 @@ export async function readSmall(file: string): Promise<string | undefined> {
 /** Writes body to file: beside it and renamed over it, so a failed write
  * leaves the old one; created 0600, never through an existing file or
  * link. */
-export async function writeAtomic(file: string, body: string, random: (n: number) => Buffer = randomBytes): Promise<void> {
+export async function writeAtomic(
+  file: string,
+  body: string,
+  random: (n: number) => Buffer = randomBytes,
+  beforeCommit?: () => Promise<void>,
+): Promise<void> {
   const tmp = `${file}.${random(6).toString('hex')}.tmp`;
   const handle = await open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   try {
-    await handle.writeFile(body);
-    await handle.chmod(0o600);
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  try {
+    try {
+      await handle.writeFile(body);
+      await handle.chmod(0o600);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await beforeCommit?.();
     await rename(tmp, file);
   } catch (error) {
     await rm(tmp, { force: true });

@@ -12,9 +12,11 @@ Desktop users want an app their system installs and launches, with no terminal t
 
 Tauri and WKWebView were rejected because VS Code webviews need Chromium's service workers.
 
+The IPC package bundles Zod Mini into the preload. Disabling dynamic compilation keeps schema validation compatible with the sandbox. The main process validates independently because a compromised renderer could bypass preload normalization.
+
 ### The hub is a child on stdio, with no listener
 
-The main process spawns the hub executable (`<slug> desktop`) and speaks a multiplex over its stdio ([42](42-typescript-backend.md), wire in [architecture](../architecture.md#desktop-app)). The stdio multiplex reuses the same `hublink` stream bridge, `HublinkStreamPort` and `classifyHttpStreamKind` classifier as remote mode so local uploads, downloads and VS Code proxy transfers stay on the yielding `bulk` lane instead of starving terminal or `/ws` traffic. The app's session intercepts `https://<slug>.localhost` and hands every request that is not a UI file straight to that stream port without creating an intra-process `MessageChannelMain`; MessagePorts are allocated only for WebSockets that must cross IPC into a renderer. A hub on a loopback port was rejected: any local process could reach it, and the app's requests would need a launch cookie. A custom scheme was rejected because code-server's resources and CacheStorage need https. The origin is a secure context and the same at every launch, which keeps the page's storage and permissions. A request is the app's (`client: 'desktop'`, always `admin`, [08](08-web-access-and-security.md#users-and-authorization)) because the main process hands it over; the windows otherwise use only the HTTP and WebSocket API that paired devices use.
+Local requests use the same stream priorities as remote connections so bulk transfers cannot starve terminal input. The shell owns the connection to the local hub and establishes the caller’s authority. A stable HTTPS origin preserves storage and gives code-server a secure context without exposing a TCP listener.
 
 ### The UI's files
 
@@ -22,7 +24,7 @@ The shell carries the built web UI and serves it to every window itself, from `a
 
 ### Hub lifetime is tied to the shell
 
-A crashed hub restarts with the windows kept, a bounded number of times a minute, after which the app reports it and quits. The hub also stops when its stdin closes, so it never outlives the shell. Quitting asks the hub to stop and kills it after a deadline, never holding up a logout.
+A crashed hub restarts with the windows kept, a bounded number of times a minute, after which the app reports it and quits. Development reloads wait for the old process to release its lock. A build that fails to start during a reload can be replaced on the next edit without spending the crash budget. The hub also stops when its stdin closes, so it never outlives the shell. Quitting asks the hub to stop and kills it after a deadline, never holding up a logout.
 
 ### The production instance shares the CLI's home
 
@@ -33,6 +35,10 @@ Production is instance `desktop` in the default namespace ([39](39-nodes.md#name
 Menu items show their key, but terminals own most chords ([04](04-layout-and-keyboard.md)). macOS registers only Cmd keys, for places where the page does not act (text fields, VS Code); Windows and Linux register none, since Ctrl+C, Ctrl+M or Ctrl+Q belong to programs in terminals.
 
 ### Switching hubs is all or nothing
+
+Window close and hub switch decisions cover only the revisions shown in the question. An edit to an already dirty file can invalidate the answer without changing the number of files. Each window checks again before saving the next document and after the last save. A file already saved elsewhere needs no second write. The temporary exemption from the page unload prompt expires on the next unreviewed edit.
+
+The native application menu follows the focused window. Each tracked window owns its disabled-command snapshot because its selection, dialogs and undo history are local. The shell and renderer share the set of native commands a detached tab handles. The shell keeps Close Tab and sends application settings to the main window. A burst of terminal output must not defer a menu update indefinitely.
 
 Switching the main window to another hub closes the detached windows, so the shell asks each page with unsaved panes in turn; a cancel or failed save in any of them cancels the whole switch and every window stays as it was.
 
@@ -60,6 +66,6 @@ Following [Electron's security guidance](https://www.electronjs.org/docs/latest/
 - No Node integration; sandbox, context isolation and web security in every renderer. Browser-pane webviews get no preload, in a sandboxed partition of their own ([32](32-browser-and-ports.md)).
 - Navigation stays on the app's origin; external links open only credential-free HTTP(S). Permissions are limited to notifications, clipboard, File System Access, local fonts, and audio-only microphone capture for the app's top frame ([43](43-ai-assistant.md)).
 - The UI's files go only to a page of the window's own origin or a navigation the shell starts; a path names a file only when it resolves to a regular file below the UI's root.
-- The shell listens on nothing, and the hub on nothing until an administrator publishes it ([46](46-remote-mode.md#publishing-a-hub-both-hosts)), on the same code path as `veldr serve`. Devices that reach it then are paired devices bound by their users' grants; only the app's windows are `client: 'desktop'`.
+- The shell has no listener. The [hub](46-remote-mode.md) listens on TCP only when published. A local window uses the shell’s private channel. Paired devices authenticate over hublink.
 - Full Disk Access actions carry nothing from the page, and the shell signs the vault's presence proofs with a per-launch key only after the system's prompt (Touch ID, Windows Hello), whose text comes from the hub, never the page ([30](30-variable-vault.md)).
 - Packaged builds refuse the remote-debugging switches and ignore the development overrides; unpackaged development builds bind the debugging port to loopback only.

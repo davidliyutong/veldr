@@ -36,7 +36,7 @@ export const AGENTS: readonly string[] = agentkinds
   .sort();
 
 /** The terminal color schemes the UIs offer; "default" is the design
- * tokens' colors of the theme in use (web/src/terminal/schemes.ts has the
+ * tokens' colors of the theme in use (renderer/src/core/schemes.ts has the
  * colors of the others). */
 export const SCHEMES = [
   'default',

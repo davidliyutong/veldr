@@ -1,0 +1,17 @@
+{
+  "id": "collab",
+  "order": 72,
+  "ui": "lazy",
+  "hub": "provided",
+  "operation": "collab",
+  "hubOrder": 69,
+  "machine": true,
+  "machineOrder": 170,
+  "shortcuts": [
+    {
+      "id": "view.panel.collab",
+      "section": "view",
+      "order": 60
+    }
+  ]
+}

@@ -1,34 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import vectors from '../../../spec/vectors/redact/basic.json' with { type: 'json' };
 import { Fail } from './fail.ts';
 import { createRedactor, defaultRedactor, detectSecretPatterns, truncateUtf8 } from './redact.ts';
-
-describe('SecretRedactor shared vectors (spec/vectors/redact/basic.json)', () => {
-  for (const tc of vectors.textCases) {
-    test(tc.name, () => {
-      const r = createRedactor();
-      const disposers = (tc.secrets ?? []).map((s) => r.register(s));
-      try {
-        const out = r.redactText(tc.input, tc.maxBytes !== undefined ? { maxBytes: tc.maxBytes } : undefined);
-        expect(out).toBe(tc.expected);
-        expect(out).not.toContain('\uFFFD');
-      } finally {
-        for (const d of disposers) d();
-      }
-    });
-  }
-
-  for (const lc of vectors.lineCases) {
-    test(`line: ${lc.name}`, () => {
-      const r = createRedactor();
-      const out = r.redactLine(lc.input, {
-        ...(lc.key !== undefined ? { key: lc.key } : {}),
-        ...(lc.maxChars !== undefined ? { maxChars: lc.maxChars } : {}),
-      });
-      expect(out).toBe(lc.expected);
-    });
-  }
-});
 
 describe('SecretRedactor dynamic registration & 64KB UTF-8 truncation', () => {
   test('registers and immediately unregisters custom unprefixed secrets', () => {

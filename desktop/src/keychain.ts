@@ -1,3 +1,4 @@
+// @state keychain-migration | Login keychain and running app identity | application signature change | re-seal known installs or keep the previous keys | release migration state after this launch | System keychain and build identity
 // macOS: Electron's safeStorage keeps its key in the login keychain item
 // "<app name> Safe Storage" (account "<app name> Key"), which the build of
 // the app that first used safeStorage made. The item's access list trusts

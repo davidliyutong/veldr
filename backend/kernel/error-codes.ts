@@ -9,7 +9,6 @@ export const HUBLINK_PROTOCOL_ERROR_CODES = [
   'bad_request',
   'cancelled',
   'conflict',
-  'device_class_denied',
   'device_revoked',
   'device_unknown',
   'forbidden',
@@ -30,11 +29,9 @@ export const HUBLINK_PROTOCOL_ERROR_CODES = [
   'rate_limited',
   'unauthenticated',
   'unavailable',
-  'unknown_user',
   'upstream_error',
   'upstream_rejected',
   'upstream_unreachable',
-  'user_disabled',
 ] as const;
 
 export const ACCESS_ERROR_CODES = [
@@ -53,13 +50,10 @@ export const ACCESS_ERROR_CODES = [
   'pairing_codes_full',
   'pairing_rejected',
   'remote_not_published',
-  'unknown_user',
-  'user_disabled',
 ] as const;
 
 export const DEVICES_ERROR_CODES = [
   'database_read_only',
-  'device_class_denied',
   'invalid',
   'limit_exceeded',
   'not_found',
@@ -67,12 +61,11 @@ export const DEVICES_ERROR_CODES = [
   'push_unavailable',
 ] as const;
 
-export const DIAGNOSTICS_ERROR_CODES = ['device_class_denied', 'logs_failed', 'machine_offline', 'not_found', 'unsupported'] as const;
+export const DIAGNOSTICS_ERROR_CODES = ['logs_failed', 'machine_offline', 'not_found', 'unsupported'] as const;
 
 export const CONFIG_ERROR_CODES = ['file', 'gesture', 'invalid', 'locked', 'parse', 'scope', 'unknown'] as const;
 
 export const KERNEL_CORE_ERROR_CODES = [
-  'device_class_denied',
   'forbidden',
   'invalid_result',
   'not_found',

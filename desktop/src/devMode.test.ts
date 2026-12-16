@@ -14,6 +14,7 @@ import {
   resolveDevMode,
   viteAssets,
   watchBackendSources,
+  isPluginServerSource,
   type CommandLineLike,
   type RestartableHub,
   type WindowRef,
@@ -258,6 +259,19 @@ test("viteAssets answers a window's static files from Vite with the dev CSP, at 
     throw new Error('ECONNREFUSED');
   });
   assert.equal(down?.status, 503);
+});
+
+test('server plugin sources restart the development hub and UI edits stay with Vite', () => {
+  for (const file of [
+    'chat/hub/index.ts',
+    'usage/shared/providers.ts',
+    'git/protocol.ts',
+    'gui\\machine\\index.ts',
+    'agents/machine/detect/manifests/pi.toml',
+  ])
+    assert.equal(isPluginServerSource(file), true, file);
+  for (const file of ['chat/ui/index.ts', 'ai/ui/manifest.ts', 'git/manifest.json', 'vault/hub/store.test.ts'])
+    assert.equal(isPluginServerSource(file), false, file);
 });
 
 test('isBackendSourceFile and watchBackendSources filter backend runtime sources', () => {

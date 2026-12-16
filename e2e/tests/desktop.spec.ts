@@ -1,6 +1,6 @@
 // The desktop app with its hub in its utility process (harness/desktop.ts):
 // the UI loads from the app's origin with nothing of the hub listening on
-// TCP until an administrator turns its WSS endpoint on, the local machine
+// TCP until a paired device turns its WSS endpoint on, the local machine
 // gets ready, a terminal runs a command, a file
 // downloads, an ssh login runs in a terminal of the hub's host
 // (node-pty), the hub comes back after a crash with the window kept, and
@@ -202,9 +202,10 @@ test('the desktop app runs its hub in process, without a listener', async ({ des
   expect(codeCheck.origin).toContain('.code.');
   expect(codeCheck.hasDesktopShell).toBe(false);
   expect(codeCheck.secretBlocked).toBe(true);
+  await desktop.roundTripNativeTab(isolatedCodeId);
 });
 
-// The built-in hub opens nothing to other devices until an administrator
+// The built-in hub opens nothing to other devices until a paired device
 // publishes it (Settings › Remote Access, docs/features/46-remote-mode.md):
 // remote.wss.listen on loopback starts exactly one TCP listener, the WSS
 // endpoint, and turning it off closes it again; SSH stays off.

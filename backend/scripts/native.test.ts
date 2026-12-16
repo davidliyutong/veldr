@@ -5,13 +5,47 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { extended } from '../shared/testdata/extended.ts';
-import { checkNative, goRequirements, NATIVE_MATRIX, readNativeSums, REPO, verified } from './native.ts';
+import { MACHINE_KEYS, keyOfTarget } from '../kernel/machines/transport/builds.ts';
+import { compileTarget } from './targets.ts';
+import {
+  checkNative,
+  missingEmbeddedHelper,
+  NATIVE_PLATFORMS,
+  goRequirements,
+  NATIVE_MATRIX,
+  readNativeSums,
+  REPO,
+  verified,
+} from './native.ts';
 
 describe('native helpers', () => {
   extended('the matrix is the one native/build.sh builds', () => {
     const p = spawnSync('bash', [join(REPO, 'native', 'build.sh'), '--print-matrix'], { encoding: 'utf8' });
     expect(p.status).toBe(0);
     expect(p.stdout.trim().split('\n')).toEqual(NATIVE_MATRIX.map((e) => `${e.helper} ${e.platform} ${e.file}`));
+  });
+
+  test('every machine compiler target carries its own holder and the required helpers', () => {
+    expect([...NATIVE_PLATFORMS['pty-holder']].sort()).toEqual([...MACHINE_KEYS].sort());
+    for (const platform of MACHINE_KEYS) {
+      expect(keyOfTarget(compileTarget(platform))).toBe(platform);
+      const holder = Buffer.from('holder:' + platform + '!');
+      const staged = {
+        'pty-holder.gz': holder,
+        'herdr-core.gz': Buffer.from('legacy'),
+        'quic.gz': Buffer.from('quic'),
+        'gui-helper.gz': Buffer.from('gui'),
+        'gpupick.so': Buffer.from('pick'),
+      };
+      const image = Buffer.concat(Object.values(staged));
+      expect(missingEmbeddedHelper(image, platform, staged)).toBeUndefined();
+      expect(missingEmbeddedHelper(image, platform, { ...staged, 'pty-holder.gz': Buffer.from('other holder') })).toBe('pty-holder.gz');
+      expect(missingEmbeddedHelper(image, platform, { ...staged, 'herdr-core.gz': Buffer.from('missing') })).toBe('herdr-core.gz');
+      expect(missingEmbeddedHelper(image.subarray(holder.length), platform, staged)).toBe('pty-holder.gz');
+      expect(missingEmbeddedHelper(image, platform, { ...staged, 'gpupick.so': new Uint8Array() })).toBe(
+        platform.startsWith('linux-') ? 'gpupick.so' : undefined,
+      );
+    }
   });
 
   test('the repository passes its own check', () => {

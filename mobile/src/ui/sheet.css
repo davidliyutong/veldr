@@ -1,5 +1,5 @@
 /* A session's actions (SessionMenu.tsx): the kit's menu sheet (MenuSheet,
-   web/src/ui/ui.css: the sheet at the shell's foot over the backdrop, on the
+   packages/ui/src/ui/ui.css: the sheet at the shell's foot over the backdrop, on the
    sidebar's grey, the large radius at its top, no shadow) clear of the
    screen's sides and its home indicator, its title where the page's text
    starts; its rows are the page's (page.css `.m-rows`). styles/dialog.css

@@ -1,0 +1,21 @@
+{
+  "name": "@workspace/session-i18n",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./en": "./src/en.ts",
+    "./zh-CN": "./src/zh-CN.ts",
+    "./conversation/en": "./src/conversation/en.ts"
+  },
+  "dependencies": {
+    "@workspace/ui": "link:../ui"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  },
+  "packageManager": "pnpm@12.8.1"
+}

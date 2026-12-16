@@ -47,6 +47,7 @@ export class CloudSignalingClient {
   private readonly d: CloudSignalingDeps;
   private connected = false;
   private connectGen = 0;
+  private ticket?: AbortController;
   private reconnectAttempts = 0;
   private missedPongs = 0;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
@@ -67,7 +68,7 @@ export class CloudSignalingClient {
   }
 
   get hasSocketOrReconnect(): boolean {
-    return Boolean(this.ws || this.reconnectTimer);
+    return Boolean(this.ws || this.reconnectTimer || this.ticket);
   }
 
   getPeer(peerId: string): SignalPeerInfo | undefined {
@@ -98,6 +99,15 @@ export class CloudSignalingClient {
     const creds = this.d.getCreds();
     if (gen !== this.connectGen || this.d.isClosed() || !url || !creds || !this.d.getDesiredPublish()) return;
     const token = creds.token;
+    this.ticket?.abort();
+    const ticketRequest = (this.ticket = new AbortController());
+    const current = () =>
+      !ticketRequest.signal.aborted &&
+      gen === this.connectGen &&
+      !this.d.isClosed() &&
+      this.d.getCloudUrl() === url &&
+      this.d.getCreds()?.token === token &&
+      this.d.getDesiredPublish();
 
     let ticketRes: {
       ticket?: unknown;
@@ -108,14 +118,17 @@ export class CloudSignalingClient {
         method: 'POST',
         token,
         body: { hubId: this.d.hubId, role: 'hub' },
+        signal: ticketRequest.signal,
       });
     } catch (e) {
-      if (gen !== this.connectGen || this.d.isClosed()) return;
+      if (!current()) return;
       this.d.handlePublishError(e);
       if (this.d.getCreds() && this.d.getDesiredPublish()) this.scheduleReconnect(gen);
       return;
+    } finally {
+      if (this.ticket === ticketRequest) this.ticket = undefined;
     }
-    if (gen !== this.connectGen || this.d.isClosed()) return;
+    if (!current()) return;
 
     const ticket = typeof ticketRes.ticket === 'string' ? ticketRes.ticket : '';
     if (!ticket) {
@@ -132,8 +145,8 @@ export class CloudSignalingClient {
     let ws: CloudWebSocketLike;
     try {
       ws = this.d.createWs(wsUrl, { headers: { 'X-Signaling-Ticket': ticket } });
-    } catch (e) {
-      this.d.logger(`cloud signaling socket: ${(e as Error).message}`);
+    } catch {
+      this.d.logger('cloud signaling socket failed');
       this.d.setLastError(RemoteErrorCode.CloudUnreachable);
       this.d.onStateChange();
       this.scheduleReconnect(gen);
@@ -239,6 +252,8 @@ export class CloudSignalingClient {
   }
 
   private clearTimers(): void {
+    this.ticket?.abort();
+    this.ticket = undefined;
     this.clearPingTimer();
     if (this.reconnectTimer !== undefined) {
       clearTimeout(this.reconnectTimer);
@@ -331,9 +346,7 @@ export class CloudSignalingClient {
         return;
       }
       case 'error': {
-        const code = typeof msg.code === 'string' ? msg.code : 'unknown';
-        const text = typeof msg.message === 'string' ? msg.message : '';
-        this.d.logger(`cloud signaling error (${code}): ${text}`);
+        this.d.logger('cloud signaling request rejected');
         return;
       }
     }

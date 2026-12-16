@@ -1,3 +1,4 @@
+// @covers-plugin basket chat
 // Hand to Agent and the context basket (docs/features/07-agent-native-
 // workflow.md): an object's menu hands it to a chat at work or a new one,
 // and what it gives waits in the chat's composer, unsent (a file as an
@@ -25,7 +26,7 @@ import { waitFor } from '../harness/wait';
 
 const extended = process.env.EXTENDED_TESTS === '1';
 
-/** What a drag of objects carries (web/src/objects.ts OBJECTS_MIME). */
+/** What a drag of objects carries (packages/ui/src/objects.ts OBJECTS_MIME). */
 const OBJECTS_MIME = `application/x-${paths.slug}-objects+json`;
 const xtest = extended ? test : test.skip;
 

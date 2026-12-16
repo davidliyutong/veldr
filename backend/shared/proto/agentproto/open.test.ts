@@ -21,6 +21,7 @@ test('a path to open is absolute, normalized and printable', () => {
     '/a\x7f',
     '/a\0b',
     `/${'x'.repeat(MAX_OPEN_PATH)}`,
+    `/${'é'.repeat(MAX_OPEN_PATH / 2)}`,
     7,
   ])
     expect(validOpenPath(p)).toBe(false);

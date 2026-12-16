@@ -18,7 +18,7 @@ mkdir -p "$iconset"
 # omits shadows, rim highlights and the secondary panes' status marks.
 render() {
   local source=desktop/assets/icon.svg
-  [[ "$1" -le 32 ]] && source=web/public/icon.svg
+  [[ "$1" -le 32 ]] && source=renderer/public/icon.svg
   rsvg-convert -w "$1" -h "$1" "$source" -o "$2"
 }
 

@@ -1,15 +1,12 @@
-// Shared detached node launcher and fd-3 readiness pipe (`ready_fd`), used by
-// both `machine/dial.ts` (SSH `node dial`) and `kernel/machines/transport/local.ts`
-// (local machine hub transport), plus the child-side writers called by
-// `machine/node.ts`.
+// A detached node reports readiness on fd 3 to the local hub or SSH dialer.
 //
 // Readiness travels over pipe fd 3 (named by `${ENV_PREFIX}NODE_READY_FD=3`),
 // requiring zero disk writes so ENOSPC / EROFS / EACCES failures surface in
 // <10 ms instead of blind-polling node.sock for 15 s and pointing at an empty
 // node.log. Older nodes that ignore the env var fall back seamlessly to socket
 // polling.
-import { spawn } from 'node:child_process';
-import { closeSync, openSync, renameSync, statSync, writeSync } from 'node:fs';
+import childProcess, { type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
 import { posix } from 'node:path';
 import type { Readable } from 'node:stream';
 import { env as brandEnv } from '../lib/brand.ts';
@@ -54,25 +51,39 @@ export function takeNodeReadyFd(env: NodeJS.ProcessEnv = process.env): number | 
   return Number.isSafeInteger(fd) && fd >= 3 ? fd : undefined;
 }
 
+function closeFd(fd: number): void {
+  try {
+    fs.closeSync(fd);
+  } catch {
+    // Never retry close: the descriptor number may already have been reused.
+  }
+}
+
 function writeAndClose(fd: number, payload: string): void {
   try {
     const buf = Buffer.from(payload, 'utf8');
     let off = 0;
     while (off < buf.length) {
-      const n = writeSync(fd, buf, off, buf.length - off);
+      const n = fs.writeSync(fd, buf, off, buf.length - off);
       if (n <= 0) break;
       off += n;
     }
   } catch {
     // Parent already closed its end or fd is invalid.
   } finally {
-    try {
-      closeSync(fd);
-    } catch {
-      // already closed
-    }
+    closeFd(fd);
   }
 }
+
+function startupError(err: unknown) {
+  const code = err instanceof Fail ? err.code : (classifySystemError(err)?.code ?? 'start_failed');
+  const raw = err instanceof Fail ? (err.detail ?? err.message) : err instanceof Error ? err.message : String(err);
+  const detail = defaultRedactor.redactLine(raw);
+  return { code, ...(detail ? { detail } : {}) };
+}
+
+// No captured startup state while the runtime finishes reporting a failed spawn.
+const ignoreLateError = () => {};
 
 /** Signals to the launcher parent over fd 3 that the node is bound and serving. */
 export function writeNodeReady(fd: number | undefined): void {
@@ -83,11 +94,7 @@ export function writeNodeReady(fd: number | undefined): void {
 /** Classifies a startup error, signals structured JSON over fd 3, and closes it. */
 export function writeNodeReadyError(fd: number | undefined, err: unknown): void {
   if (fd === undefined) return;
-  const sys = classifySystemError(err);
-  const code = err instanceof Fail ? err.code : (sys?.code ?? 'start_failed');
-  const raw = err instanceof Fail ? (err.detail ?? err.message) : err instanceof Error ? err.message : String(err);
-  const detail = defaultRedactor.redactLine(raw);
-  writeAndClose(fd, `${JSON.stringify({ ok: false, code, ...(detail ? { detail } : {}) })}\n`);
+  writeAndClose(fd, `${JSON.stringify({ ok: false, ...startupError(err) })}\n`);
 }
 
 /** Builds a Fail from a structured node ready_fd error, preserving HTTP status. */
@@ -123,134 +130,109 @@ export function parseNodeReadyLine(line: string): NodeReadyResult | null {
 export function startDetachedNode(opts: StartNodeOptions): StartedNode {
   const log = posix.join(opts.hostDir, 'node.log');
   try {
-    if (statSync(log).size > NODE_LOG_MAX) renameSync(log, posix.join(opts.hostDir, 'node.old.log'));
+    if (fs.statSync(log).size > NODE_LOG_MAX) fs.renameSync(log, posix.join(opts.hostDir, 'node.old.log'));
   } catch {
     // no log yet or fs full/read-only
   }
-  let logFd: number | null = null;
+  let logFd: number | 'ignore' = 'ignore';
   try {
-    logFd = openSync(log, 'a', 0o600);
+    logFd = fs.openSync(log, 'a', 0o600);
   } catch {
-    // Disk may be full or read-only: still spawn with fd 3 so the node reports
-    // the exact startup error immediately without touching disk.
-    logFd = null;
+    // Disk full or read-only: fd 3 can still report the startup error.
   }
 
-  const [exe, ...prefixArgs] = opts.command;
-  const outStdio: number | 'ignore' = logFd ?? 'ignore';
-  const env: NodeJS.ProcessEnv = { ...(opts.env ?? process.env), [NODE_READY_FD_ENV]: '3' };
-
-  let child: ReturnType<typeof spawn>;
+  let child: ChildProcess;
   try {
-    child = spawn(exe!, [...prefixArgs, 'node', '--instance', opts.instance, ...(opts.takeover ? ['--takeover'] : [])], {
+    const [exe, ...prefixArgs] = opts.command;
+    child = childProcess.spawn(exe, [...prefixArgs, 'node', '--instance', opts.instance, ...(opts.takeover ? ['--takeover'] : [])], {
       detached: true,
-      stdio: ['ignore', outStdio, outStdio, 'pipe'],
+      stdio: ['ignore', logFd, logFd, 'pipe'],
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
-      env,
+      env: { ...(opts.env ?? process.env), [NODE_READY_FD_ENV]: '3' },
     });
-  } catch (e) {
-    if (logFd !== null) closeSync(logFd);
-    const sys = classifySystemError(e);
-    const detail = defaultRedactor.redactLine((e as Error)?.message ?? String(e));
-    return {
-      ready: Promise.resolve({ kind: 'error', code: sys?.code ?? 'start_failed', ...(detail ? { detail } : {}) }),
-      dispose: () => {},
-    };
+  } catch (err) {
+    return { ready: Promise.resolve<NodeReadyResult>({ kind: 'error', ...startupError(err) }), dispose: () => {} };
   } finally {
-    if (logFd !== null) {
-      try {
-        closeSync(logFd);
-      } catch {
-        // already closed
-      }
-    }
+    if (logFd !== 'ignore') closeFd(logFd);
   }
 
-  const readyPipe = child.stdio[3] as Readable | null;
+  const pipe = child.stdio?.[3] as (Readable & { unref?(): void }) | null | undefined;
+  const bytes = Buffer.allocUnsafe(MAX_READY_BYTES);
+  let length = 0;
   let settled = false;
-  let resolveReady!: (r: NodeReadyResult) => void;
-  const ready = new Promise<NodeReadyResult>((resolve) => {
-    resolveReady = resolve;
-  });
+  const { promise: ready, resolve: resolveReady } = Promise.withResolvers<NodeReadyResult>();
 
-  const finish = (r: NodeReadyResult) => {
+  function finish(result: NodeReadyResult) {
     if (settled) return;
     settled = true;
-    cleanupPipe();
-    resolveReady(r);
-  };
-
-  const cleanupPipe = () => {
-    if (!readyPipe) return;
-    readyPipe.removeAllListeners('data');
-    readyPipe.removeAllListeners('end');
-    readyPipe.removeAllListeners('close');
-    readyPipe.removeAllListeners('error');
-    try {
-      readyPipe.destroy();
-    } catch {
-      // already closed
-    }
-  };
-
-  let buf = '';
-  let exitCode: number | null = null;
-  let exitSignal: NodeJS.Signals | null = null;
-
-  const finishFromExit = () => {
-    const parsed = parseNodeReadyLine(buf);
-    if (parsed) return finish(parsed);
-    const code = exitCode ?? child.exitCode;
-    const sig = exitSignal ?? child.signalCode;
-    if (code !== null && code !== 0) {
-      return finish({ kind: 'error', code: 'start_failed', detail: `node exited with code ${code}` });
-    }
-    if (sig) {
-      return finish({ kind: 'error', code: 'start_failed', detail: `node exited with signal ${sig}` });
-    }
-    return finish({ kind: 'eof' });
-  };
-
-  if (readyPipe) {
-    readyPipe.on('data', (chunk: Buffer) => {
-      if (settled) return;
-      buf += chunk.toString('utf8');
-      const nl = buf.indexOf('\n');
-      if (nl >= 0) {
-        const parsed = parseNodeReadyLine(buf.slice(0, nl));
-        finish(parsed ?? { kind: 'eof' });
-      } else if (Buffer.byteLength(buf, 'utf8') >= MAX_READY_BYTES) {
-        const parsed = parseNodeReadyLine(buf);
-        finish(parsed ?? { kind: 'eof' });
-      }
-    });
-    readyPipe.on('end', finishFromExit);
-    readyPipe.on('error', finishFromExit);
-    // Never keep the parent event loop alive solely on the readiness pipe.
-    (readyPipe as unknown as { unref?: () => void }).unref?.();
+    resolveReady(result);
+    child.off('error', onError);
+    child.off('exit', onExit);
+    child.off('close', onClose);
+    if (!pipe) return;
+    pipe.off('data', onData);
+    pipe.off('end', onEnd);
+    pipe.off('close', onEnd);
+    pipe.off('error', onEnd);
+    if (!pipe.closed) pipe.once('error', ignoreLateError);
+    pipe.destroy();
   }
 
-  child.once('error', (err) => {
-    const sys = classifySystemError(err);
-    const detail = defaultRedactor.redactLine(err.message);
-    finish({ kind: 'error', code: sys?.code ?? 'start_failed', ...(detail ? { detail } : {}) });
-  });
-  child.once('exit', (code, sig) => {
+  function onError(err: Error) {
+    finish({ kind: 'error', ...startupError(err) });
+  }
+
+  function onData(chunk: Buffer) {
+    if (settled) return;
+    const newline = chunk.indexOf(10);
+    length += chunk.copy(bytes, length, 0, newline < 0 ? chunk.length : newline);
+    if (newline >= 0 || length === bytes.length) onEnd();
+  }
+
+  let exitCode: number | null = null;
+  let exitSignal: NodeJS.Signals | null = null;
+  function onExit(code: number | null, signal: NodeJS.Signals | null) {
     exitCode = code;
-    exitSignal = sig;
-    // Wait for readyPipe 'end' when a pipe exists so buffered JSON bytes are
-    // drained before falling back to exitCode.
-    if (!readyPipe) finishFromExit();
-  });
-  child.once('close', (code, sig) => {
-    if (exitCode === null) exitCode = code;
-    if (exitSignal === null) exitSignal = sig;
-    finishFromExit();
-  });
+    exitSignal = signal;
+    // Buffered fd-3 bytes can still carry the more precise failure.
+    if (!pipe) onEnd();
+  }
+
+  function onClose(code: number | null, signal: NodeJS.Signals | null) {
+    exitCode ??= code;
+    exitSignal ??= signal;
+    onEnd();
+  }
+
+  function onEnd() {
+    if (settled) return;
+    const parsed = parseNodeReadyLine(bytes.toString('utf8', 0, length));
+    if (parsed) return finish(parsed);
+    const code = exitCode ?? child.exitCode;
+    const signal = exitSignal ?? child.signalCode;
+    if (code != null && code !== 0) return finish({ kind: 'error', code: 'start_failed', detail: `node exited with code ${code}` });
+    if (signal) return finish({ kind: 'error', code: 'start_failed', detail: `node exited with signal ${signal}` });
+    finish({ kind: 'eof' });
+  }
+
+  child.once('error', onError);
+  child.once('exit', onExit);
+  child.once('close', onClose);
   child.unref();
+  if (pipe) {
+    pipe.once('end', onEnd);
+    pipe.once('error', onEnd);
+    pipe.once('close', onEnd);
+    pipe.unref?.();
+    pipe.on('data', onData);
+  }
 
   return {
     ready,
-    dispose: () => finish({ kind: 'eof' }),
+    dispose() {
+      // A failed spawn without a PID reports its error on a later tick.
+      if (!settled && !child.pid) child.once('error', ignoreLateError);
+      finish({ kind: 'eof' });
+    },
   };
 }

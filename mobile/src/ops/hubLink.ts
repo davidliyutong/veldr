@@ -9,7 +9,7 @@
 // (the Hub refused it: it was not carried out) or LinkLostError (the session
 // ended, or the Hub could not say: it may have been carried out).
 
-import { isChatPluginEnvelope } from '../../../backend/shared/push/layout.ts';
+import { isChatPluginEnvelope, isTerminalPluginEnvelope } from '../../../backend/shared/push/layout.ts';
 import { APP_SLUG } from '../brand.ts';
 import { BridgeError, hubHost, hublinkChannel, hublinkRequest, type HublinkChannel } from '../transport/bridge.ts';
 import type { MobileHublinkSession } from '../transport/hublink.ts';
@@ -22,7 +22,7 @@ import {
   type MobileOpEventName,
   type MobileOpLink,
 } from './hubTypes.ts';
-import { MOBILE_OP_SET_VERSION, MOBILE_OP_TABLE, type HubOpDispatchContext, type MobileAllowedOp } from './table.ts';
+import { MOBILE_OP_SET_VERSION, MOBILE_OP_TABLE, type HubOpDispatchContext, type MobileOpName } from './table.ts';
 
 export { HubOpError, LinkLostError, type HubOpsLinkOptions, type MobileOpEvent, type MobileOpEventName, type MobileOpLink };
 
@@ -41,6 +41,7 @@ export class HubOpsLink implements MobileOpLink {
   private term?: TermChannel;
   private chat?: ChatChannel;
   private inbox?: HublinkChannel;
+  private openingInbox?: Promise<unknown>;
   private readonly dispatchCtx: HubOpDispatchContext;
 
   constructor(session: MobileHublinkSession, opts: HubOpsLinkOptions) {
@@ -76,7 +77,7 @@ export class HubOpsLink implements MobileOpLink {
     this.lost(reason);
   }
 
-  execute(op: MobileAllowedOp, params: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<unknown> {
+  execute(op: MobileOpName, params: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<unknown> {
     if (this.closedReason !== null) return Promise.reject(new LinkLostError(`session closed: ${this.closedReason}`));
     try {
       return MOBILE_OP_TABLE[op].dispatch(this.dispatchCtx, params, signal);
@@ -138,7 +139,8 @@ export class HubOpsLink implements MobileOpLink {
 
   private subscribeInbox(): Promise<unknown> {
     if (this.inbox && this.inbox.state !== 'closed') return Promise.resolve({ subscribed: true });
-    return this.openChannel(
+    if (this.openingInbox) return this.openingInbox;
+    this.openingInbox = this.openChannel(
       '/ws',
       (data) => {
         if (typeof data !== 'string') return;
@@ -160,7 +162,7 @@ export class HubOpsLink implements MobileOpLink {
           this.emit('inbox.update', { machineId: m.m, ...m.data });
           return;
         }
-        if (m.t === 'plugin' && m.plugin === 'terminals' && typeof m.m === 'string' && m.data && typeof m.data === 'object') {
+        if (isTerminalPluginEnvelope(m)) {
           this.emit('terminal.update', { machineId: m.m, msg: m.data });
           return;
         }
@@ -173,10 +175,16 @@ export class HubOpsLink implements MobileOpLink {
         // The Hub ended the event channel: the app subscribes again.
         this.emit('session.notice', { kind: 'inbox.closed', reason });
       },
-    ).then((ch) => {
-      this.inbox = ch;
-      return { subscribed: true };
-    });
+    )
+      .then((ch) => {
+        if (ch.state === 'closed' || this.closedReason !== null) throw new LinkLostError('inbox closed');
+        this.inbox = ch;
+        return { subscribed: true };
+      })
+      .finally(() => {
+        this.openingInbox = undefined;
+      });
+    return this.openingInbox;
   }
 
   private termChannel(): TermChannel {

@@ -1,0 +1,6 @@
+{
+  "id": "mdpreview",
+  "order": 25,
+  "ui": "startup",
+  "requires": ["files"]
+}

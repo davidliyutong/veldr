@@ -1,13 +1,16 @@
-// Local `client.sock` paths (Doc 40 runtime directory) and `socket-owner`
-// command handling strictly scoped to `pair` and `devices` (PLAN.md §6.3, §6.5, §7).
+// Only the private, unrelayed client socket accepts local pairing commands.
 import { join } from 'node:path';
 import { z } from 'zod';
 import { dirsFor, dirsOf } from '#shared/host/hostdirs.ts';
-import { canUseSocketOwner, connectSocket } from '#shared/proto/hublink/socket.ts';
-import { DEVICE_CLASSES, type Access, type DeviceClass } from '../access/index.ts';
+import { canUseSocketOwner } from '#shared/proto/hublink/socket.ts';
+import type { Access } from '../access/index.ts';
+import { DEVICE_CLASSES } from '../access/types.ts';
+import type { SocketOwnerResponse } from './socket-client.ts';
 import type { Audit } from '../audit.ts';
-import { ensureOwnerRecovery, type HubIdentity, type PairedDevice, type PairedDevices } from '../devices/index.ts';
+import type { HubIdentity } from '../devices/index.ts';
 import { failOf } from '../fail.ts';
+
+export { callSocketOwner, type SocketOwnerResponse } from './socket-client.ts';
 
 /** Socket filename inside the Doc 40 runtime directory (11 bytes, matching SOCKET_NAME_BYTES). */
 export const CLIENT_SOCK = 'client.sock';
@@ -24,45 +27,10 @@ export function clientSocketPathForBase(baseDir: string): string {
   return join(dirsOf(baseDir).run, CLIENT_SOCK);
 }
 
-export type SocketOwnerRequest =
-  | {
-      op: 'pair';
-      pubkey: string;
-      name: string;
-      user?: string;
-      deviceClass?: DeviceClass;
-    }
-  | {
-      op: 'devices';
-      action: 'list';
-    }
-  | {
-      op: 'devices';
-      action: 'revoke';
-      id: string;
-    };
-
-export type SocketOwnerResponse =
-  | {
-      ok: true;
-      hubId: string;
-      pubkey: string;
-      device?: PairedDevice;
-      devices?: PairedDevice[];
-      revoked?: string;
-      disconnected?: number;
-    }
-  | {
-      ok: false;
-      error: string;
-      message: string;
-    };
-
 const pairReqSchema = z.object({
   op: z.literal('pair'),
   pubkey: z.string().min(1).max(256),
   name: z.string().min(1).max(128),
-  user: z.string().min(1).max(128).optional(),
   deviceClass: z.enum(DEVICE_CLASSES).optional(),
 });
 
@@ -71,9 +39,11 @@ const devicesReqSchema = z.discriminatedUnion('action', [
   z.object({ op: z.literal('devices'), action: z.literal('revoke'), id: z.string().min(1).max(128) }),
 ]);
 
+const requestSchema = z.union([pairReqSchema, devicesReqSchema]);
+export type SocketOwnerRequest = z.infer<typeof requestSchema>;
+
 export interface SocketOwnerHandlerDeps {
   identity: HubIdentity;
-  devices: PairedDevices;
   access: Access;
   audit: Audit;
   /** Must be false for any valid socket-owner request (defense-in-depth check). */
@@ -104,128 +74,31 @@ export function handleSocketOwnerCommand(rawBytes: Uint8Array, deps: SocketOwner
     return { ok: false, error: 'forbidden', message: `socket-owner does not permit operation ${op}` };
   }
 
+  const parsed = requestSchema.safeParse(raw);
+  if (!parsed.success)
+    return {
+      ok: false,
+      error: 'invalid',
+      message: parsed.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '),
+    };
+  const req = parsed.data;
+  const header = { ok: true, hubId: deps.identity.hubId, pubkey: deps.identity.publicKeyHex } as const;
+  const { devices } = deps.access;
   try {
-    if (op === 'pair') {
-      const parsed = pairReqSchema.safeParse(raw);
-      if (!parsed.success) {
-        return {
-          ok: false,
-          error: 'invalid',
-          message: parsed.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '),
-        };
-      }
-      const user = parsed.data.user?.trim() || 'owner';
-      const deviceClass: DeviceClass = parsed.data.deviceClass ?? 'desktop';
-      // Owner recovery (PLAN.md §7): local OS account owner running `pair`
-      // restores owner's enabled admin access if grants/users were locked out.
-      if (user === 'owner') {
-        ensureOwnerRecovery(deps.access);
-      }
-      const device = deps.devices.register({
-        pubkey: parsed.data.pubkey,
-        name: parsed.data.name,
-        user,
-        deviceClass,
-      });
-      deps.audit.log({ user: 'socket-owner' }, 'device.pair', {
-        subject: device.user,
-        device: device.id,
-        device_class: device.deviceClass,
-        via: 'socket-owner',
-      });
-      deps.access.notify('devices');
-      return {
-        ok: true,
-        hubId: deps.identity.hubId,
-        pubkey: deps.identity.publicKeyHex,
-        device,
-      };
-    }
-
-    // op === 'devices'
-    const parsed = devicesReqSchema.safeParse(raw);
-    if (!parsed.success) {
-      return {
-        ok: false,
-        error: 'invalid',
-        message: parsed.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '),
-      };
-    }
-    if (parsed.data.action === 'list') {
-      return {
-        ok: true,
-        hubId: deps.identity.hubId,
-        pubkey: deps.identity.publicKeyHex,
-        devices: deps.devices.list(),
-      };
-    }
-    const { device, disconnected } = deps.devices.revoke(parsed.data.id);
-    deps.audit.log({ user: 'socket-owner' }, 'device.revoke', {
+    if (req.op === 'devices' && req.action === 'list') return { ...header, devices: devices.list() };
+    const pairing = req.op === 'pair';
+    const { device, disconnected } = pairing ? { device: devices.register(req), disconnected: undefined } : devices.revoke(req.id);
+    deps.audit.log({ user: 'socket-owner' }, pairing ? 'device.pair' : 'device.revoke', {
       subject: device.user,
       device: device.id,
       device_class: device.deviceClass,
-      disconnected,
+      ...(pairing ? {} : { disconnected }),
       via: 'socket-owner',
     });
     deps.access.notify('devices');
-    return {
-      ok: true,
-      hubId: deps.identity.hubId,
-      pubkey: deps.identity.publicKeyHex,
-      revoked: device.id,
-      disconnected,
-    };
+    return disconnected === undefined ? { ...header, device } : { ...header, revoked: device.id, disconnected };
   } catch (err) {
     const f = failOf(err);
     return { ok: false, error: f.code, message: f.message };
   }
-}
-
-/** Sends a single `socket-owner` JSON command directly to `client.sock`
- * (without DIAL_RELAY_MAGIC) and returns the parsed JSON response. */
-export async function callSocketOwner(
-  socketPath: string,
-  req: SocketOwnerRequest | Record<string, unknown>,
-  opts: { timeoutMs?: number } = {},
-): Promise<SocketOwnerResponse> {
-  const timeoutMs = opts.timeoutMs ?? 5000;
-  const transport = await connectSocket(socketPath, { relayed: false, timeoutMs });
-  return new Promise<SocketOwnerResponse>((resolve, reject) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      transport.close('timeout');
-      reject(new Error(`socket-owner command timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    (timer as { unref?: () => void }).unref?.();
-
-    const done = (err: Error | null, res?: SocketOwnerResponse) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      transport.close('done');
-      if (err) reject(err);
-      else resolve(res!);
-    };
-
-    transport.onClose((reason) => {
-      done(new Error(`client.sock closed before reply: ${reason}`));
-    });
-    transport.lanes.control.onMessage((msg) => {
-      try {
-        const parsed = JSON.parse(Buffer.from(msg.buffer, msg.byteOffset, msg.byteLength).toString('utf8')) as SocketOwnerResponse;
-        if (typeof parsed !== 'object' || parsed === null || typeof parsed.ok !== 'boolean') {
-          done(new Error('invalid socket-owner reply'));
-          return;
-        }
-        done(null, parsed);
-      } catch (e) {
-        done(e instanceof Error ? e : new Error(String(e)));
-      }
-    });
-
-    const bytes = Buffer.from(JSON.stringify(req), 'utf8');
-    transport.lanes.control.send(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
-  });
 }

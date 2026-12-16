@@ -1,6 +1,6 @@
 # 38 · State in SQLite
 
-The state the program keeps for itself (the hub's grants and records, the machines' caches and snapshots, the chat host's journal) is in SQLite databases with versioned schemas, one per owner and host.
+The state the program keeps for itself (the hub's pairings and records, the machines' caches and snapshots, the chat host's journal) is in SQLite databases with versioned schemas, one per owner and host.
 
 ## Context
 
@@ -14,19 +14,24 @@ The features need transactions and crash safety without a compiled addon, on hom
 
 ### Off the event loop
 
-`node:sqlite` is synchronous, so statements run in worker threads (`backend/hosts/bun/state-worker.ts` on machines, `backend/hosts/common/hub-state-worker.ts` in the hub). The exception is the hub's authorization tables: a handful of rows read into memory at startup and written durably on an administrator's change (`backend/kernel/access/store.ts`).
+Keep synchronous `node:sqlite` work off the event loop for the hub and machine state databases. Pairing registration is a bounded synchronous operation. Store the device and consume its pending request in one durable transaction. Only publish the key for handshakes after commit.
 
 ### Write-ahead log, durable where it matters
 
-Connections use WAL with `synchronous` NORMAL (a power loss may lose the last transactions, never the database) and `IMMEDIATE` transactions; `DB.durable` syncs a commit before it returns where a record must exist before something happens (the vault's release records, history snapshots).
+Connections use WAL with `synchronous` NORMAL (a power loss may lose the last transactions, never the database) and `IMMEDIATE` write transactions. A multi-query read can use `DB.snapshot` to hold the same view of related tables while another connection commits. Its callback is synchronous and only receives the query methods. `DB.durable` syncs a commit before it returns where a record must exist before something happens (the vault's release records, history snapshots).
 
 ### Per-host names
 
 A database a process of a machine owns is named for its host with `hostFile`, whose naming rules (the host's id, files of earlier releases adopted where they are) are [40](40-shared-homes.md#the-hosts-name-in-its-files)'s. Rejected: the host's short name, which clones and equal names in two domains would share; and a rollback journal on shared homes, where readers would wait for frequent writers. `pruneHostFiles` removes other hosts' databases unused for 30 days, only under SQLite's writer lock taken without waiting, never another instance's, and none on Windows.
 
+### Tracing state owners
+
+The [development inventory](../../CONTRIBUTING.md#reviewing-a-change) keeps authority, scope, invalidation, recovery and deletion decisions with their source modules. A derived value can survive a restart yet still be replaceable, while an unsaved working copy may exist only in memory. A plugin’s directory can contain code compiled by different hosts. Resolve the project from the side of the package and keep a shared contract visible to both compilers. Only an explicit invalidation edge can propagate a change across processes. Consequently an import graph can suggest consumers and tests but cannot decide what may be removed.
+
 ## Invariants
 
 - Directory 0700, files 0600, the user's and not links, SQLite's `-wal`, `-shm` and `-journal` included (`UnsafeError`); on Windows the profile's ACL.
 - `PRAGMA user_version` counts migrations; a released migration never changes, and a schema change is a new one at the end.
-- A database of a newer version opens read-only (`NewerError`): each owner reads it and writes nothing (history's writes answer `io`, the vault refuses releases, usage keeps its cache in memory, whiteboards open read-only, a chat host does not serve).
+- A newer layout permits reads only if the feature has all the migrations its reader needs. A failed migration releases the borrowed connection.
+- A partial read cannot authorize a replacement. Retain undecodable usage records and concurrent changes. A malformed board scene blocks saves to that board while other boards remain usable.
 - A hub without a settings file keeps its state in memory.

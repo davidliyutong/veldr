@@ -3,7 +3,7 @@
    the key bar on the bar's grey with a divider above, clear of the home
    indicator (or right above the keyboard). The emulator's own elements
    (the hidden textarea, the composition shown at the cursor, its canvases)
-   are those of the web UI's terminals (web/src/styles/workspace.css). */
+   are those of the web UI's terminals (renderer/src/styles/workspace.css). */
 .m-terminal-page {
   overscroll-behavior: none;
 }
@@ -91,7 +91,7 @@
   height: 100%;
   display: block;
 }
-/* WebGL2: one canvas behind the page (web/src/vt/sharedCanvas.ts), which
+/* WebGL2: one canvas behind the page (packages/terminal/src/vt/sharedCanvas.ts), which
    the shell, the page and the terminal let through. */
 .term-shared-canvas {
   position: fixed;

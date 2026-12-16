@@ -8,6 +8,24 @@ importers:
 
   .:
     dependencies:
+      '@workspace/client-core':
+        specifier: link:../packages/client-core
+        version: link:../packages/client-core
+      '@workspace/conversation':
+        specifier: link:../packages/conversation
+        version: link:../packages/conversation
+      '@workspace/session-i18n':
+        specifier: link:../packages/session-i18n
+        version: link:../packages/session-i18n
+      '@workspace/session-views':
+        specifier: link:../packages/session-views
+        version: link:../packages/session-views
+      '@workspace/terminal':
+        specifier: link:../packages/terminal
+        version: link:../packages/terminal
+      '@workspace/ui':
+        specifier: link:../packages/ui
+        version: link:../packages/ui
       jsqr:
         specifier: ^1.4.0
         version: 1.4.0

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { readFile, mkdir, mkdtemp, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createConnection, createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +11,7 @@ import {
   type ChannelHead,
   type Port,
   type RequestHead,
-} from '../../backend/kernel/hublink/bridge';
+} from '../../backend/shared/proto/hublink/bridge';
 import {
   acceptServerSession,
   CancelCode,
@@ -29,7 +29,6 @@ import {
 } from '../../backend/shared/proto/hublink/index';
 import type { SafeStorage } from './unlockStore';
 import {
-  cleanupOrphanedHubDirs,
   DEVICE_KEY_FILE,
   DeviceKeyStore,
   formatRemoteAgentNotification,
@@ -43,14 +42,13 @@ import {
 import { channels } from './bridge';
 import { extended } from './extended';
 import { createIpcRouter, type IpcEventLike, type IpcWebContentsLike } from './ipcContract';
-import { APP_ORIGIN, remoteHubOrigin } from './origin';
-import { hubPartition, HUB_DIR_PREFIX } from './policy';
+import { APP_ORIGIN, HUB_DIR_PREFIX, remoteHubOrigin, remoteHubPartition } from './origin';
 import { serveRemoteHub } from './protocol';
 import { openRelay, relayKey } from './relay';
 import { RemoteForwardsManager } from './remoteForwards';
 import { AUX_JSON } from '../../backend/shared/proto/hublink/bridgewire';
 import { HublinkStreamPort } from '../../backend/shared/proto/hublink/streamport';
-import { RemoteWindowRouter, sendHublinkRequest } from './remoteRouter';
+import { RemoteWindowRouter, sendHublinkRequest, type RemoteSessionSnapshot } from './remoteRouter';
 import { RemoteVaultRouter } from './remoteVault';
 import { proofMac, verifier } from './verify';
 import { HUB_BIN } from '../../backend/shared/lib/brand';
@@ -129,7 +127,7 @@ function createMockRemoteHub(hubId: string): MockRemoteHub {
         staticKeyPair: keyPair,
         lookupDevice: (peerPub) => {
           const decision = opts?.authorize?.(peerPub) ?? 'normal';
-          if (decision === 'revoked') return { status: 'revoked', deviceId: 'dev-1' };
+          if (decision === 'revoked') return { status: 'revoked' };
           if (decision === 'pairing') {
             authMode = 'pairing';
             return { status: 'unknown', allowPairing: true };
@@ -532,6 +530,7 @@ test('HubsStore writes 0600, preserves unknown future address kinds untouched, a
     await writeFile(store.file, JSON.stringify(initial, null, 2), { mode: 0o600 });
 
     const loaded = await store.load();
+    assert.equal(store.connectionRecord('hub-ssh'), undefined);
     assert.deepEqual(
       loaded.map((h) => h.id),
       ['hub-ssh', 'hub-wss', 'hub-rtc', 'hub-future'],
@@ -544,6 +543,11 @@ test('HubsStore writes 0600, preserves unknown future address kinds untouched, a
       extraFlag: true,
     });
 
+    await assert.rejects(store.patchMetadata('hub-ssh', { notifications: false }));
+    await writeFile(store.file, JSON.stringify({ version: 1, hubs: loaded }));
+    await store.load();
+    assert.deepEqual(store.connectionRecord('hub-ssh'), store.get('hub-ssh'));
+    assert.equal(store.connectionRecord('hub-future'), undefined);
     // Mutate another hub and save: unknown future hub & fields MUST remain untouched, file mode stays 0600.
     await store.patchMetadata('hub-ssh', { notifications: false });
     if (process.platform !== 'win32') {
@@ -578,11 +582,205 @@ test('HubsStore writes 0600, preserves unknown future address kinds untouched, a
 });
 
 // ---------------------------------------------------------------------------
-// 3. Orphaned hub-* partition cleanup on startup
+// 3. Catalog integrity and explicit hub partition cleanup
 // ---------------------------------------------------------------------------
-test('cleanupOrphanedHubDirs removes unlisted hub-* partition dirs while preserving listed hubs and ignoring symlinks', async () => {
+test('startup preserves partitions and refuses writes with an incomplete hub catalog', async () => {
+  const work = { id: 'work', name: 'Work', pubkey: 'aa'.repeat(32), address: { kind: 'ssh', target: 'work' }, notifications: true };
+  const partial = JSON.stringify({ version: 1, hubs: [work, { ...work, pubkey: 'bb'.repeat(32) }] });
+  for (const raw of ['{', '{"version":2,"hubs":[]}', '{"version":1,"hubs":[{}]}', partial, ' '.repeat(262145), undefined]) {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-incomplete-'));
+    const dials: string[] = [];
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: 'test',
+      dialTransport: (_address, { hubId }) => {
+        dials.push(hubId);
+        throw new Error('unexpected dial');
+      },
+    });
+    try {
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      await writeFile(join(part, 'sentinel'), 'kept');
+      if (raw !== undefined) await writeFile(mgr.store.file, raw);
+      await mgr.start();
+      const { catalogError, hubs } = await mgr.listSnapshot('local');
+      assert.equal(catalogError, true);
+      if (raw === partial) {
+        assert.equal(hubs[0]?.name, work.name);
+        assert.equal(hubs[0]?.supportedAddress, true);
+        assert.equal(mgr.store.connectionRecord(work.id), undefined);
+        mgr.attachWindow('main', work.id);
+        assert.equal((await mgr.connect(work.id)).state, 'disconnected');
+        assert.equal(await mgr.reconnect(work.id), false);
+        assert.equal(await mgr.setNotifications(work.id, false), false);
+        assert.equal(await mgr.removeHub(work.id), false);
+      }
+      assert.deepEqual(dials, []);
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept');
+      await assert.rejects(mgr.store.upsert(work));
+      if (raw !== undefined) assert.equal(await readFile(mgr.store.file, 'utf8'), raw);
+    } finally {
+      mgr.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a new pairing cannot claim a retained partition or the contents of a linked parent', async () => {
+  for (const scenario of ['unlisted', 'late', 'alias', 'linked-parent'] as const) {
+    const dir = await mkdtemp(join(tmpdir(), 'pair-origin-'));
+    try {
+      const store = new HubsStore(dir);
+      const parent = join(dir, 'Partitions');
+      const original = '{"version":1,"hubs":[]}';
+      if (scenario !== 'late') await writeFile(store.file, original);
+      await store.load();
+      const outside = join(dir, 'other');
+      await mkdir(outside);
+      const link = async (name: string) => symlink(outside, name, process.platform === 'win32' ? 'junction' : 'dir');
+      if (scenario === 'linked-parent') await link(parent);
+      else {
+        await mkdir(parent);
+        const part = join(parent, 'hub-work');
+        if (scenario === 'alias') await link(part);
+        else await mkdir(part);
+        await writeFile(join(part, 'sentinel'), 'kept');
+      }
+      await assert.rejects(
+        store.upsert({
+          id: scenario === 'late' ? 'another' : 'work',
+          name: 'New',
+          pubkey: 'aa'.repeat(32),
+          address: { kind: 'ssh', target: 'work' },
+        }),
+      );
+      if (scenario !== 'linked-parent') assert.equal(await readFile(join(parent, 'hub-work', 'sentinel'), 'utf8'), 'kept');
+      if (scenario === 'late') await assert.rejects(stat(store.file));
+      else assert.equal(await readFile(store.file, 'utf8'), original);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('cleanup decisions count outcomes without recording hub identity, paths or exceptions', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hub-decisions-'));
+  try {
+    const observations: unknown[] = [];
+    const store = new HubsStore(dir, (entry) => {
+      observations.push(entry);
+      throw new Error('observer');
+    });
+    for (const id of ['sensitive-a', 'sensitive-b', 'sensitive-c']) {
+      await store.upsert({ id, name: id, pubkey: 'ab'.repeat(32), address: { kind: 'ssh', target: id } });
+      await mkdir(join(dir, 'Partitions', 'hub-' + id), { recursive: true });
+      await store.remove(id, {
+        detach: async () => {},
+        clear: async () => {
+          if (id !== 'sensitive-c') throw new Error(id);
+        },
+      });
+    }
+    assert.deepEqual(observations, [
+      { catalog: 'complete', outcome: 'cleanup_failed', count: 1 },
+      { catalog: 'complete', outcome: 'cleanup_failed', count: 2 },
+      { catalog: 'complete', outcome: 'removed', count: 1 },
+    ]);
+    assert.doesNotMatch(JSON.stringify(observations), /sensitive|hub-decisions/);
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+test('re-pairing or replacing the catalog while windows close revokes cleanup', async () => {
+  for (const change of ['pair', 'disk']) {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-reuse-'));
+    try {
+      const store = new HubsStore(dir);
+      const rec = await store.upsert({ id: 'work', name: 'Work', pubkey: 'ab'.repeat(32), address: { kind: 'ssh', target: 'work' } });
+      const partition = join(dir, 'Partitions', 'hub-work');
+      await mkdir(partition, { recursive: true });
+      await writeFile(join(partition, 'sentinel'), 'kept');
+      let cleared = false;
+      await store.remove('work', {
+        detach: async () => {
+          if (change === 'pair') await store.upsert(rec);
+          else await writeFile(store.file, '{');
+        },
+        clear: async () => {
+          cleared = true;
+        },
+      });
+      assert.equal(cleared, false);
+      assert.equal(store.writable, change === 'pair');
+      assert.equal(await readFile(join(partition, 'sentinel'), 'utf8'), 'kept');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a removal prepared before a same-id pairing cannot remove the newer record', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-repeat-'));
+  try {
+    const store = new HubsStore(dir);
+    const record = await store.upsert({ id: 'work', name: 'Work', pubkey: 'ab'.repeat(32), address: { kind: 'ssh', target: 'work' } });
+    const removal = store.prepareRemoval(record.id)!;
+    await store.upsert(record);
+    assert.equal(removal.current(), false);
+    assert.equal(await removal.commit(), false);
+    assert.equal(store.get(record.id)?.pubkey, record.pubkey);
+    assert.equal((await store.load()).length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('an unpair never clears a replacement directory at the same path', async () => {
+  for (const phase of ['detach', 'clear', 'alias']) {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-swap-'));
+    try {
+      const store = new HubsStore(dir);
+      await store.upsert({ id: 'work', name: 'Work', pubkey: 'cd'.repeat(32), address: { kind: 'ssh', target: 'work' } });
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      const swap = async () => {
+        await rename(part, join(dir, 'original'));
+        await mkdir(part);
+        await writeFile(join(part, 'sentinel'), 'kept');
+      };
+      if (phase === 'alias') {
+        await rename(part, join(dir, 'original'));
+        await writeFile(join(dir, 'original', 'sentinel'), 'kept');
+        await symlink(join(dir, 'original'), part, process.platform === 'win32' ? 'junction' : 'dir');
+      }
+      let cleared = 0;
+      await store.remove('work', {
+        detach: async () => {
+          if (phase === 'detach') await swap();
+        },
+        clear: async () => {
+          cleared++;
+          if (phase === 'clear') await swap();
+        },
+      });
+      assert.equal(cleared, phase === 'clear' ? 1 : 0);
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('explicit hub partition removal preserves other hubs and refuses symlinks', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'hubs-orphan-'));
   try {
+    const store = new HubsStore(dir);
+    for (const id of ['symlink-escape', 'stale-hub']) {
+      await store.upsert({ id, name: id, pubkey: 'aa'.repeat(32), address: { kind: 'ssh', target: 'work' } });
+    }
     const partDir = join(dir, 'Partitions');
     await mkdir(join(partDir, `${HUB_DIR_PREFIX}kept-hub`), { recursive: true });
     await mkdir(join(partDir, `${HUB_DIR_PREFIX}stale-hub`), { recursive: true });
@@ -593,8 +791,19 @@ test('cleanupOrphanedHubDirs removes unlisted hub-* partition dirs while preserv
     await mkdir(outside, { recursive: true });
     await symlink(outside, join(partDir, `${HUB_DIR_PREFIX}symlink-escape`), process.platform === 'win32' ? 'junction' : 'dir');
 
-    const removed = cleanupOrphanedHubDirs(dir, new Set(['kept-hub']), 'linux');
-    assert.deepEqual(removed, [`${HUB_DIR_PREFIX}stale-hub`]);
+    const cleared: string[] = [];
+    for (const id of ['symlink-escape', 'stale-hub']) {
+      assert.equal(
+        await store.remove(id, {
+          detach: async () => {},
+          clear: async () => {
+            cleared.push(id);
+          },
+        }),
+        true,
+      );
+    }
+    assert.deepEqual(cleared, ['stale-hub']);
 
     await stat(join(partDir, `${HUB_DIR_PREFIX}kept-hub`));
     await stat(join(partDir, 'app'));
@@ -639,8 +848,7 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
       { mode: 0o600 },
     );
 
-    let resolveAgentEvent!: () => void;
-    const gotAgentEvent = new Promise<void>((r) => (resolveAgentEvent = r));
+    const { promise: gotAgentEvent, resolve: resolveAgentEvent } = Promise.withResolvers<void>();
 
     const mgr = new RemoteHubManager({
       userDataDir: dir,
@@ -698,10 +906,12 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
     });
 
     const started = await mgr.start();
-    assert.deepEqual(started.removedPartitions, [`${HUB_DIR_PREFIX}orphan-1`]);
+    assert.deepEqual(started.removedPartitions, []);
+    await stat(join(dir, 'Partitions', 'hub-orphan-1'));
 
     // Future unknown kind hub is flagged as unsupported_address ("Update desktop app").
     const before = await mgr.listSnapshot('local');
+    assert.equal(before.catalogError, undefined);
     const futureSummary = before.hubs.find((h) => h.id === 'future-hub');
     assert.ok(futureSummary);
     assert.equal(futureSummary.supportedAddress, false);
@@ -754,11 +964,16 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
     // Restore genuine server and reconnect.
     dialMitm = false;
     assert.equal(await mgr.reconnect('lab-hub'), true);
-    assert.equal(mgr.snapshot('lab-hub').state, 'connected');
+    const original = mgr.snapshot('lab-hub').session!;
+    const replacement = await mgr.pairSsh({ target: 'dev@lab-new', binary: '/opt/hub/bin/hub' });
+    assert.equal(replacement.ok && replacement.status === 'paired' && replacement.hub.state, 'connected');
+    assert.ok(original.mux.closed);
+    assert.notEqual(mgr.snapshot('lab-hub').session, original);
 
     // P6 restricted-SSH dial-only pairing request flow.
+    await mkdir(join(dir, 'guest'));
     const p6Mgr = new RemoteHubManager({
-      userDataDir: dir,
+      userDataDir: join(dir, 'guest'),
       safeStorage: fakeSafeStorage(true),
       appVersion: '1.0.0-test',
       defaultDeviceName: 'Test Desktop',
@@ -784,8 +999,8 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
     const removed = await mgr.removeHub('lab-hub');
     assert.equal(removed, true);
     assert.equal(revokedOnServer, true);
-    assert.deepEqual(clearedPartitions, [hubPartition('lab-hub')]);
-    assert.deepEqual(removeOrder, ['onRemoved:start:lab-hub', 'onRemoved:end:lab-hub', `clearSession:${hubPartition('lab-hub')}`]);
+    assert.deepEqual(clearedPartitions, [remoteHubPartition('lab-hub')]);
+    assert.deepEqual(removeOrder, ['onRemoved:start:lab-hub', 'onRemoved:end:lab-hub', `clearSession:${remoteHubPartition('lab-hub')}`]);
     assert.equal(mgr.store.get('lab-hub'), undefined);
     await assert.rejects(() => stat(join(dir, 'Partitions', `${HUB_DIR_PREFIX}lab-hub`)));
 
@@ -866,7 +1081,7 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
     remote.acceptTransport(server),
   ]);
 
-  let currentSnap: { state: 'connected' | 'revoked' | 'upgrade_required'; session?: HublinkSession } = {
+  let currentSnap: RemoteSessionSnapshot = {
     state: 'connected',
     session: clientSession,
   };
@@ -1067,11 +1282,11 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
 });
 
 // ---------------------------------------------------------------------------
-// 7. Remote Loopback Port Forwarding (grant isolation, forward.stream cap,
+// 7. Remote Loopback Port Forwarding (hub isolation, forward.stream cap,
 //    disconnect keeps listener / rejects conns / resumes on reconnect,
 //    revoke & stop close listeners immediately, idle expiry, port_in_use)
 // ---------------------------------------------------------------------------
-test('RemoteForwardsManager binds loopback, isolates grants by hub, preserves listener across disconnect/reconnect, and closes on revoke/stop', async () => {
+test('RemoteForwardsManager binds loopback, isolates listeners by hub, preserves listener across disconnect/reconnect, and closes on revoke/stop', async () => {
   const hubA = createMockRemoteHub('hub-a');
   const hubB = createMockRemoteHub('hub-b');
   const devKey = generateX25519KeyPair();
@@ -1092,7 +1307,7 @@ test('RemoteForwardsManager binds loopback, isolates grants by hub, preserves li
   let sessionA = await connectHub(hubA);
   let sessionB = await connectHub(hubB);
 
-  const sessions = new Map<string, { state: 'connected' | 'disconnected' | 'revoked'; session?: HublinkSession }>([
+  const sessions = new Map<string, RemoteSessionSnapshot>([
     ['hub-a', { state: 'connected', session: sessionA }],
     ['hub-b', { state: 'connected', session: sessionB }],
   ]);
@@ -1105,13 +1320,11 @@ test('RemoteForwardsManager binds loopback, isolates grants by hub, preserves li
     },
     getDeviceId: (id) => `dev-${id}`,
     idleMs: () => 60_000,
-    reapEveryMs: 60_000,
     now: () => nowMs,
   });
 
   try {
-    // Open forwards to the SAME machineId ('local') and remote port (8080) on BOTH hubs:
-    // grants & entries MUST be isolated per (hubId, deviceId, machineId, port).
+    // The same machine and port on two hubs need independent listeners.
     const openA = await mgr.open('hub-a', { m: 'local', port: 8080 });
     const openB = await mgr.open('hub-b', { m: 'local', port: 8080 });
     assert.equal(openA.ok, true);
@@ -1121,9 +1334,6 @@ test('RemoteForwardsManager binds loopback, isolates grants by hub, preserves li
     assert.notEqual(openA.forward.local, openB.forward.local);
     assert.equal(mgr.list('hub-a').forwards.length, 1);
     assert.equal(mgr.list('hub-b').forwards.length, 1);
-    assert.equal(mgr.hasGrant('hub-a', 'dev-hub-a', 'local', 8080), true);
-    assert.equal(mgr.hasGrant('hub-b', 'dev-hub-b', 'local', 8080), true);
-    assert.equal(mgr.hasGrant('hub-a', 'dev-hub-b', 'local', 8080), false);
 
     // Traffic to A's local port reaches hub-a; traffic to B's reaches hub-b.
     assert.equal(await tcpExchange(openA.forward.local, 'hello'), '[hub-a]hello');
@@ -1149,16 +1359,19 @@ test('RemoteForwardsManager binds loopback, isolates grants by hub, preserves li
     sessionA.close('transient drop');
     mgr.onHubDisconnected('hub-a');
 
-    assert.equal(mgr.inspectEntry('hub-a', 'dev-hub-a', 'local', 8080)?.suspended, true);
-    assert.equal(mgr.inspectEntry('hub-a', 'dev-hub-a', 'local', 8080)?.listening, true);
-    assert.equal(mgr.list('hub-a').forwards[0]?.local, savedPort);
-    await assert.rejects(() => tcpExchange(savedPort, 'during-drop'));
+    const suspended = mgr.list('hub-a').forwards[0];
+    assert.equal(suspended?.suspended, true);
+    assert.equal(suspended?.local, savedPort);
+    await assert.rejects(
+      () => tcpExchange(savedPort, 'during-drop'),
+      (err: NodeJS.ErrnoException) => err.code !== 'ECONNREFUSED',
+    );
 
     // Reconnect hub-a with a fresh session -> forwarding resumes on the SAME local port!
     sessionA = await connectHub(hubA);
     sessions.set('hub-a', { state: 'connected', session: sessionA });
     mgr.onHubReconnected('hub-a', sessionA);
-    assert.equal(mgr.inspectEntry('hub-a', 'dev-hub-a', 'local', 8080)?.suspended, false);
+    assert.equal(mgr.list('hub-a').forwards[0]?.suspended, undefined);
     assert.equal(await tcpExchange(savedPort, 'after-reconnect'), '[hub-a]after-reconnect');
 
     // Auto vs manual idle expiry: switch hub-b to manual, advance clock past 1 minute.
@@ -1169,12 +1382,11 @@ test('RemoteForwardsManager binds loopback, isolates grants by hub, preserves li
     assert.equal(mgr.list('hub-a').forwards.length, 0, 'auto forward should expire after idle timeout');
     assert.equal(mgr.list('hub-b').forwards.length, 1, 'manual forward must NOT expire on idle');
 
-    // Revocation on hub-b MUST close the loopback listener and delete grants immediately!
+    // Revocation closes the loopback listener immediately.
     const portB = openB.forward.local;
     sessions.set('hub-b', { state: 'revoked' });
     mgr.onHubRevoked('hub-b');
     assert.equal(mgr.list('hub-b').forwards.length, 0);
-    assert.equal(mgr.hasGrant('hub-b', 'dev-hub-b', 'local', 8080), false);
     await assert.rejects(
       () => tcpExchange(portB, 'after-revoke'),
       (err: NodeJS.ErrnoException) => err.code === 'ECONNREFUSED' || err.message === 'closed_without_data',
@@ -1241,7 +1453,7 @@ test('RemoteVaultRouter signs proofs & relays with Noise-derived session verifyK
   };
 
   let { cSession, sSession } = await connect();
-  let current: { state: 'connected' | 'disconnected'; session?: HublinkSession } = {
+  let current: RemoteSessionSnapshot = {
     state: 'connected',
     session: cSession,
   };
@@ -1387,7 +1599,6 @@ test('formatRemoteAgentNotification parses AgentStatusEvent payloads with per-pa
 test('RemoteHubManager handles immediate post-handshake close & GOAWAY revocation without leaving a dead connected session', async () => {
   assert.equal(parseRevokedCloseReason('device_revoked'), 'device_revoked');
   assert.equal(parseRevokedCloseReason('goaway(4): device_revoked'), 'device_revoked');
-  assert.equal(parseRevokedCloseReason('goaway(0): user_disabled'), 'user_disabled');
   assert.equal(parseRevokedCloseReason('EOF'), undefined);
 
   const dir = await mkdtemp(join(tmpdir(), 'hubs-early-close-'));
@@ -1397,10 +1608,8 @@ test('RemoteHubManager handles immediate post-handshake close & GOAWAY revocatio
     const revokedEvents: string[] = [];
     const disconnectedEvents: string[] = [];
 
-    let resolveRevoked!: () => void;
-    const gotRevoked = new Promise<void>((r) => (resolveRevoked = r));
-    let resolveDisconnected!: () => void;
-    const gotDisconnected = new Promise<void>((r) => (resolveDisconnected = r));
+    const { promise: gotRevoked, resolve: resolveRevoked } = Promise.withResolvers<void>();
+    const { promise: gotDisconnected, resolve: resolveDisconnected } = Promise.withResolvers<void>();
 
     const mgr = new RemoteHubManager({
       userDataDir: dir,
@@ -1460,6 +1669,7 @@ test('RemoteHubManager handles immediate post-handshake close & GOAWAY revocatio
     assert.ok(disconnectedEvents.length >= 1);
 
     mgr.dispose();
+    await mgr.store.whenIdle();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1601,6 +1811,7 @@ test('RemoteHubManager client keepAlive and onSystemResume recover half-open and
     assert.equal(dials, dialsBeforeWake + 1);
 
     mgr.dispose();
+    await mgr.store.whenIdle();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1675,11 +1886,29 @@ test('RemoteHubManager onSystemResume resets stale backoff during an in-flight p
     assert.equal(mgr.snapshot(remote.hubId).state, 'disconnected');
 
     t.mock.timers.tick(1_000);
-    await settle(12);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connecting');
+    assert.equal((await mgr.connect(remote.hubId)).state, 'connected');
     assert.equal(dials, 7);
-    assert.equal(mgr.snapshot(remote.hubId).state, 'connected');
+
+    // A dialer that ignores cancellation cannot overwrite a later explicit connection.
+    await mgr.setNotifications(remote.hubId, false);
+    mode = 'hang';
+    mgr.attachWindow('last', remote.hubId);
+    const abandoned = mgr.connect(remote.hubId);
+    await settle();
+    assert.equal(dials, 8);
+    mgr.detachWindow('last');
+    assert.equal(mgr.snapshot(remote.hubId).state, 'disconnected');
+    mode = 'succeed';
+    const manual = await mgr.connect(remote.hubId);
+    rejectInFlight!(new Error('late dial failure'));
+    await settle();
+    assert.equal((await abandoned).state, 'disconnected');
+    assert.equal(manual.state, 'connected');
+    assert.equal(mgr.snapshot(remote.hubId).session, manual.session);
 
     mgr.dispose();
+    await mgr.store.whenIdle();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1696,6 +1925,7 @@ test('RemoteHubManager.sendPresence feeds background /ws channels and sends urge
       for (let i = 0; i < turns; i++) await new Promise((r) => setImmediate(r));
     };
     const remote = createMockRemoteHub('bg-presence-hub');
+    const { promise: paused, resolve: release } = Promise.withResolvers<void>();
     const mgr = new RemoteHubManager({
       userDataDir: dir,
       safeStorage: fakeSafeStorage(true),
@@ -1703,6 +1933,7 @@ test('RemoteHubManager.sendPresence feeds background /ws channels and sends urge
       defaultDeviceName: 'Test Desktop',
       onAgentEvent: () => {},
       dialTransport: async () => {
+        await paused;
         const { client, server } = createMemoryTransportPair();
         void remote.acceptTransport(server).catch(() => {});
         return client;
@@ -1714,12 +1945,15 @@ test('RemoteHubManager.sendPresence feeds background /ws channels and sends urge
       name: 'BG Presence Hub',
       address: { kind: 'ssh', target: 'dev@bg-presence' },
       pubkey: remote.pubkeyHex,
-      notifications: true,
+      notifications: false,
     });
 
     // Seed presence before connect so channel open delivers initial presence immediately.
     mgr.sendPresence({ idleMs: 1200, focused: true, screenLocked: false, mobilePolicy: 'suppress_when_desktop_active' }, false);
-    await mgr.connect(remote.hubId);
+    const connecting = mgr.connect(remote.hubId);
+    await mgr.setNotifications(remote.hubId, true);
+    release();
+    await connecting;
     const ws = await remote.waitForChannel('/ws');
     await settle();
 
@@ -1757,6 +1991,7 @@ test('RemoteHubManager.sendPresence feeds background /ws channels and sends urge
     assert.equal(ws.received.length, 4);
 
     mgr.dispose();
+    await mgr.store.whenIdle();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

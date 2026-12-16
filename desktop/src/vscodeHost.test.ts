@@ -1,121 +1,38 @@
-// Isolated-origin VS Code host tests (PLAN.md §5.5, §13 Step 2 desktop):
-// - Safe collision-free DNS label encoding & per-(hubId, machineId) origin + partition isolation.
-// - Strict single-machine `protocol.handle('https')` routing (no other machines, no other Hub APIs,
-//   no port proxy, no APP_ORIGIN access, external HTTPS passthrough).
-// - Strictly scoped MessagePort WebSocket routing (`resolveChannelHead` / `codeChannelHead`).
-// - Shared placement scaling, lazy creation, reparenting, lifecycle freeze/unload tiers & exemptions.
-// - Main-process focus event reporting (`vscode.viewFocus`), permission scoping, navigation containment.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { FakeChild, FakeGuest, nativeFixture, lateDestruction, verifyActivity, verifyPlacement } from './fakeNativeViews';
 import type { WebPreferences, WindowOpenHandlerResponse } from 'electron';
-import type { ViewRect, VscodeViewFocus } from '../../web/src/host/contract';
+import type { VscodeViewFocus } from '@workspace/desktop-contract';
 import { channels } from './bridge';
+import { dockNativeViews } from './nativeDock';
 import { APP_HOST, APP_ORIGIN, DNS_LABEL_RE, isCodeOrigin, parseCodeOrigin } from './origin';
 import { FREEZE_AFTER_MS, UNLOAD_AFTER_MS } from './viewLifecycle';
 import {
   encodeDnsLabel,
   VscodeHost,
+  MAX_VSCODE_VIEWS_PER_WINDOW,
   vscodeOriginFor,
   vscodePaneUrl,
   type VscodeDownloadItemLike,
-  type VscodeHostWindowLike,
   type VscodeSessionLike,
   type VscodeWebContentsLike,
   type VscodeWebContentsViewLike,
 } from './vscodeHost';
 
-class FakeDebugger {
-  attached = false;
-  readonly commands: Array<{ method: string; params?: Record<string, unknown> }> = [];
-  isAttached() {
-    return this.attached;
-  }
-  attach() {
-    this.attached = true;
-  }
-  detach() {
-    this.attached = false;
-  }
-  async sendCommand(method: string, params?: Record<string, unknown>) {
-    this.commands.push({ method, params });
-    return {};
-  }
-}
-
-class FakeVscodeWebContents implements VscodeWebContentsLike {
-  readonly debugger = new FakeDebugger();
-  private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+class FakeVscodeWebContents extends FakeGuest implements VscodeWebContentsLike {
   windowOpenHandler?: (details: { url: string }) => WindowOpenHandlerResponse;
-  destroyed = false;
-  lateDestroyed = false;
-  audible = false;
-  devtoolsOpen = false;
-  url = '';
-  loadedUrls: string[] = [];
   zoomFactors: number[] = [];
-  focusCount = 0;
-
-  isDestroyed() {
-    return this.destroyed;
-  }
-  isCurrentlyAudible() {
-    return this.audible;
-  }
-  isDevToolsOpened() {
-    return this.devtoolsOpen;
-  }
-  loadURL(url: string) {
-    this.url = url;
-    this.loadedUrls.push(url);
-  }
-  getURL() {
-    return this.url;
-  }
-  focus() {
-    this.focusCount++;
-  }
-  close() {
-    if (!this.destroyed) {
-      this.destroyed = true;
-      if (!this.lateDestroyed) this.emit('destroyed');
-    }
-  }
-  reportDestroyed() {
-    this.emit('destroyed');
-  }
   setZoomFactor(factor: number) {
     this.zoomFactors.push(factor);
   }
   setWindowOpenHandler(handler: (details: { url: string }) => WindowOpenHandlerResponse) {
     this.windowOpenHandler = handler;
   }
-  on = ((event: string, listener: (...args: unknown[]) => void) => {
-    if (!this.listeners.has(event)) this.listeners.set(event, []);
-    this.listeners.get(event)!.push(listener);
-  }) as VscodeWebContentsLike['on'];
-  emit(event: string, ...args: unknown[]) {
-    for (const fn of [...(this.listeners.get(event) ?? [])]) fn(...args);
-  }
 }
 
-class FakeVscodeView implements VscodeWebContentsViewLike {
-  readonly webContents = new FakeVscodeWebContents();
-  bounds: ViewRect | null = null;
-  boundsCalls = 0;
-  visible = false;
-  visibleCalls: boolean[] = [];
-  backgroundColor?: string;
-  constructor(readonly prefs: WebPreferences) {}
-  setBounds(rect: ViewRect) {
-    this.bounds = { ...rect };
-    this.boundsCalls++;
-  }
-  setVisible(visible: boolean) {
-    this.visible = visible;
-    this.visibleCalls.push(visible);
-  }
-  setBackgroundColor(color: string) {
-    this.backgroundColor = color;
+class FakeVscodeView extends FakeChild<FakeVscodeWebContents> implements VscodeWebContentsViewLike {
+  constructor(prefs: WebPreferences) {
+    super(new FakeVscodeWebContents(), prefs);
   }
 }
 
@@ -158,47 +75,16 @@ class FakeVscodeSession implements VscodeSessionLike {
   }
 }
 
-class FakeHostWindow implements VscodeHostWindowLike {
-  destroyed = false;
-  scaleFactor = 1;
-  readonly children: FakeVscodeView[] = [];
-  readonly sent: Array<{ channel: string; payload: unknown }> = [];
-  constructor(readonly id: string) {}
-  isDestroyed() {
-    return this.destroyed;
-  }
-  getScaleFactor() {
-    return this.scaleFactor;
-  }
-  addChildView(view: VscodeWebContentsViewLike) {
-    const v = view as FakeVscodeView;
-    if (!this.children.includes(v)) this.children.push(v);
-  }
-  removeChildView(view: VscodeWebContentsViewLike) {
-    const i = this.children.indexOf(view as FakeVscodeView);
-    if (i >= 0) this.children.splice(i, 1);
-  }
-  send(channel: string, payload: unknown) {
-    this.sent.push({ channel, payload });
-  }
-}
-
 function createFixture() {
-  let clock = 10_000;
-  let scheduled: { at: number; fn: () => void } | undefined;
-  const windows = new Map<string, FakeHostWindow>([
-    ['main', new FakeHostWindow('main')],
-    ['detached:gpu-1\nc1', new FakeHostWindow('detached:gpu-1\nc1')],
-  ]);
+  const { windows, activities, advanceFor, deps } = nativeFixture('detached:gpu-1\nc1');
   const sessions = new Map<string, FakeVscodeSession>();
   const views: FakeVscodeView[] = [];
   const hubRequests: Array<{ hubId: string; method: string; url: string; origin: string | undefined }> = [];
   const openedExternal: string[] = [];
-  const activities: Array<{ windowId: string; kind: 'focus' | 'input' }> = [];
 
   const host = new VscodeHost({
     framePreloadPath: '/app/frames.cjs',
-    onUserActivity: (windowId, kind) => activities.push({ windowId, kind }),
+    ...deps,
     getHub: (hubId) =>
       hubId === 'local' || hubId === 'hub-remote' || hubId === 'hub-a' || hubId === 'hub'
         ? {
@@ -208,7 +94,6 @@ function createFixture() {
             },
           }
         : undefined,
-    getWindow: (id) => windows.get(id),
     getSession: (part) => {
       let s = sessions.get(part);
       if (!s) sessions.set(part, (s = new FakeVscodeSession()));
@@ -221,28 +106,9 @@ function createFixture() {
     },
     openExternal: (url) => openedExternal.push(url),
     getZoomFactor: () => 1.1,
-    now: () => clock,
-    setTimer: (fn, ms) => {
-      const entry = { at: clock + ms, fn };
-      scheduled = entry;
-      return () => {
-        if (scheduled === entry) scheduled = undefined;
-      };
-    },
   });
 
-  const advance = async (ms: number) => {
-    clock += ms;
-    if (scheduled && scheduled.at <= clock) {
-      const fn = scheduled.fn;
-      scheduled = undefined;
-      fn();
-    } else {
-      host.sweepLifecycle();
-    }
-    await Promise.resolve();
-  };
-
+  const advance = advanceFor(host);
   return { host, windows, sessions, views, hubRequests, openedExternal, activities, advance };
 }
 
@@ -415,7 +281,8 @@ test('VS Code WebContentsView lifecycle, scaled placement, reparenting, permissi
   const det = f.windows.get('detached:gpu-1\nc1')!;
   main.scaleFactor = 1.5;
 
-  assert.equal(f.host.open('main', { viewId: 'gpu-1|c1', machineId: 'gpu-1', folder: '/src' }), true);
+  const pane = { viewId: 'gpu-1|c1', machineId: 'gpu-1', folder: '/src' };
+  assert.equal(f.host.open('main', pane), true);
   assert.equal(f.views.length, 0, 'lazily created on first show');
 
   assert.equal(f.host.place('main', 'gpu-1|c1', { x: 20, y: 30, width: 800, height: 600 }), true);
@@ -465,8 +332,45 @@ test('VS Code WebContentsView lifecycle, scaled placement, reparenting, permissi
   assert.equal(view.webContents.windowOpenHandler!({ url: 'https://github.com/' }).action, 'deny');
   assert.deepEqual(f.openedExternal, ['https://docs.python.org/', 'https://github.com/']);
 
-  // Reparenting moves the view without reloading.
-  assert.equal(f.host.reparent('main', 'gpu-1|c1', 'detached:gpu-1\nc1'), true);
+  for (const change of [{ hubId: 'hub-remote' }, { machineId: 'gpu-2' }, { folder: '/other' }])
+    assert.equal(f.host.open(det.id, { ...pane, ...change }), false);
+  assert.deepEqual(main.children, [view]);
+  assert.equal(view.visible, true);
+  assert.equal(f.host.open(det.id, { ...pane, hubId: 'local' }), true);
+  assert.deepEqual(det.children, [view]);
+  assert.equal(f.host.place(det.id, pane.viewId, { x: 1, y: 2, width: 300, height: 400 }), true);
+  // A full second host must reject the entire batch before the first native detach.
+  const other = createFixture();
+  const lazy = { ...pane, viewId: 'lazy' };
+  assert.equal(other.host.open(det.id, lazy), true);
+  for (let i = 0; i < MAX_VSCODE_VIEWS_PER_WINDOW; i++) other.host.open(main.id, { ...pane, viewId: 'tab-' + i });
+  const dock = () => dockNativeViews(det.id, main.id, [f.host, other.host]);
+  const calls = view.visibleCalls.length;
+  assert.equal(dock(), false);
+  assert.equal(view.visibleCalls.length, calls);
+  other.host.destroy(main.id, 'tab-0');
+
+  // Throw after the native attachment. Both hosts retain their visible originals.
+  const otherMain = other.windows.get(main.id)!;
+  const add = otherMain.addChildView.bind(otherMain);
+  const bounds = { ...view.bounds! };
+  other.host.place(det.id, lazy.viewId, bounds);
+  otherMain.addChildView = (child) => {
+    add(child);
+    throw new Error('attachment failed');
+  };
+  assert.equal(dock(), false);
+  assert.deepEqual(det.children, [view]);
+  assert.deepEqual(view.bounds, bounds);
+  assert.equal(view.visible, true);
+  assert.equal(otherMain.children.length, 0);
+  assert.equal(other.host.inspect(lazy.viewId)?.windowId, det.id);
+  otherMain.addChildView = add;
+  assert.equal(dock(), true);
+  assert.equal(dock(), true); // empty source at capacity
+  assert.equal(other.host.inspect(lazy.viewId)?.windowId, main.id);
+  assert.equal(f.host.open(det.id, pane), true);
+  assert.equal(view.webContents.loadedUrls.length, 1);
   assert.equal(main.children.length, 0);
   assert.deepEqual(det.children, [view]);
   assert.equal(f.views.length, 1);
@@ -483,50 +387,13 @@ test('VS Code WebContentsView lifecycle, scaled placement, reparenting, permissi
   assert.equal(f.host.inspect('gpu-1|c1'), undefined);
 });
 
-test('VS Code late-destroyed race after unload, rematerialize, and destroy+reopen', async () => {
+test('VS Code ignores late destruction and replaces the workbench when its folder changes', async () => {
   const f = createFixture();
-  const main = f.windows.get('main')!;
-  const showRect = { x: 0, y: 0, width: 800, height: 600 };
-
-  assert.equal(f.host.open('main', { viewId: 'gpu-1|c1', machineId: 'gpu-1', folder: '/src' }), true);
-  assert.equal(f.host.place('main', 'gpu-1|c1', showRect), true);
-  const first = f.views[0]!;
-  first.webContents.lateDestroyed = true;
-
-  // Unload after 15 min hidden; late destroyed arrives afterwards and must NOT remove unloaded entry.
-  f.host.place('main', 'gpu-1|c1', null);
-  await f.advance(UNLOAD_AFTER_MS);
-  assert.equal(f.host.inspect('gpu-1|c1')?.state, 'unloaded');
-  first.webContents.reportDestroyed();
-  assert.equal(f.host.inspect('gpu-1|c1')?.state, 'unloaded');
-
-  // Revisit rematerializes view2.
-  assert.equal(f.host.place('main', 'gpu-1|c1', showRect), true);
-  const second = f.views[1]!;
-  assert.equal(f.host.inspect('gpu-1|c1')?.hasLiveView, true);
-
-  // Unload + revisit BEFORE late destroyed arrives: view3 stays intact.
-  second.webContents.lateDestroyed = true;
-  f.host.place('main', 'gpu-1|c1', null);
-  await f.advance(UNLOAD_AFTER_MS);
-  assert.equal(f.host.place('main', 'gpu-1|c1', showRect), true);
-  const third = f.views[2]!;
-  second.webContents.reportDestroyed();
-  assert.equal(f.host.inspect('gpu-1|c1')?.hasLiveView, true);
-  assert.equal(f.host.inspect('gpu-1|c1')?.visible, true);
-  assert.ok(main.children.includes(third));
-  assert.equal(third.webContents.isDestroyed(), false);
-
-  // Destroy + reopen under same id (e.g. Undo Close) before late destroyed arrives.
-  third.webContents.lateDestroyed = true;
-  assert.equal(f.host.destroy('main', 'gpu-1|c1'), true);
-  assert.equal(f.host.open('main', { viewId: 'gpu-1|c1', machineId: 'gpu-1', folder: '/src' }), true);
-  assert.equal(f.host.place('main', 'gpu-1|c1', showRect), true);
-  const fourth = f.views[3]!;
-  third.webContents.reportDestroyed();
-  assert.equal(f.host.inspect('gpu-1|c1')?.hasLiveView, true);
-  assert.ok(main.children.includes(fourth));
-  assert.equal(f.host.place('main', 'gpu-1|c1', showRect), true);
+  const pane = { viewId: 'gpu-1|c1', machineId: 'gpu-1', folder: '/src' };
+  const view = await lateDestruction(f, f.views, pane.viewId, () => assert.equal(f.host.open('main', pane), true));
+  assert.equal(f.host.open('main', { ...pane, folder: '/new' }), true);
+  assert.equal(view.webContents.isDestroyed(), true);
+  assert.equal(f.host.inspect(pane.viewId)?.state, 'lazy');
 });
 
 test('VS Code hidden view ignores focus and frozen view awaits unfreeze before becoming visible', async () => {
@@ -557,42 +424,11 @@ test('VS Code hidden view ignores focus and frozen view awaits unfreeze before b
 
 test('VS Code host deduplicates unchanged setBounds/setVisible, clears lastBounds on unload, and updates background color', async () => {
   const f = createFixture();
-  const rect1 = { x: 10, y: 20, width: 900, height: 700 };
-  const rect2 = { x: 30, y: 40, width: 800, height: 600 };
-
   assert.equal(f.host.open('main', { viewId: 'gpu-1|c1', machineId: 'gpu-1', folder: '/src' }), true);
   assert.equal(f.host.open('main', { viewId: 'gpu-1|lazy', machineId: 'gpu-1', folder: '/lazy' }), true);
 
-  // First show materializes (initial setVisible(false) + setBounds + setVisible(true)).
-  assert.equal(f.host.place('main', 'gpu-1|c1', rect1), true);
+  const rect2 = verifyPlacement(f, f.views, 'gpu-1|c1');
   const view1 = f.views[0]!;
-  assert.equal(view1.boundsCalls, 1);
-  assert.deepEqual(view1.visibleCalls, [false, true]);
-
-  // Repeating identical show rect does NOT call setBounds or setVisible again.
-  assert.equal(f.host.place('main', 'gpu-1|c1', rect1), true);
-  assert.equal(view1.boundsCalls, 1);
-  assert.deepEqual(view1.visibleCalls, [false, true]);
-
-  // Moving to a new rect updates bounds once without calling setVisible again.
-  assert.equal(f.host.place('main', 'gpu-1|c1', rect2), true);
-  assert.equal(view1.boundsCalls, 2);
-  assert.deepEqual(view1.bounds, rect2);
-  assert.deepEqual(view1.visibleCalls, [false, true]);
-
-  // Repeated hide calls setVisible(false) only once.
-  assert.equal(f.host.place('main', 'gpu-1|c1', null), true);
-  assert.equal(f.host.place('main', 'gpu-1|c1', null), true);
-  assert.deepEqual(view1.visibleCalls, [false, true, false]);
-
-  // Showing again at the same rect skips redundant setBounds and calls setVisible(true) once.
-  assert.equal(f.host.place('main', 'gpu-1|c1', rect2), true);
-  assert.equal(view1.boundsCalls, 2);
-  assert.deepEqual(view1.visibleCalls, [false, true, false, true]);
-
-  // Theme background color propagates to live views and skips lazy views safely.
-  f.host.applyBackgroundColor('#111214');
-  assert.equal(view1.backgroundColor, '#111214');
 
   // Unloading clears lastBounds and skips destroyed views on subsequent applyBackgroundColor;
   // rematerializing at the same rect sets bounds on the new view.
@@ -611,28 +447,9 @@ test('VS Code host deduplicates unchanged setBounds/setVisible, clears lastBound
   assert.equal(view2.backgroundColor, '#222428');
 });
 
-test('VS Code view focus and user input invoke onUserActivity only while visible', () => {
+test('VS Code reports user activity only while visible', () => {
   const f = createFixture();
   assert.equal(f.host.open('main', { viewId: 'gpu-1|c1', machineId: 'gpu-1' }), true);
-  assert.equal(f.host.place('main', 'gpu-1|c1', { x: 0, y: 0, width: 600, height: 400 }), true);
-  const view = f.views[0]!;
-
-  view.webContents.emit('focus');
-  view.webContents.emit('before-input-event', {}, { type: 'keyDown' });
-  view.webContents.emit('before-input-event', {}, { type: 'keyUp' });
-  view.webContents.emit('input-event', {}, { type: 'mouseDown' });
-  view.webContents.emit('input-event', {}, { type: 'mouseMove' });
-  assert.deepEqual(f.activities, [
-    { windowId: 'main', kind: 'focus' },
-    { windowId: 'main', kind: 'input' },
-    { windowId: 'main', kind: 'input' },
-  ]);
-
-  // Hidden view ignores focus and input for presence.
-  f.activities.length = 0;
-  f.host.place('main', 'gpu-1|c1', null);
-  view.webContents.emit('focus');
-  view.webContents.emit('before-input-event', {}, { type: 'keyDown' });
-  view.webContents.emit('input-event', {}, { type: 'mouseWheel' });
-  assert.deepEqual(f.activities, []);
+  assert.equal(f.host.place('main', 'gpu-1|c1', { x: 0, y: 0, width: 600, height: 480 }), true);
+  verifyActivity(f, 'gpu-1|c1', f.views[0]!.webContents);
 });

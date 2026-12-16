@@ -1,0 +1,14 @@
+{
+  "name": "@workspace/hub-contract",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./chat": "./src/chat.ts",
+    "./chatPage": "./src/chatPage.ts",
+    "./gui": "./src/gui.ts",
+    "./pairing": "./src/pairing.ts",
+    "./remote": "./src/remote.ts",
+    "./settings": "./src/settings.ts",
+    "./terminal": "./src/terminal.ts"
+  }
+}

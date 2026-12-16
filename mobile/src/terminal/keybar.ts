@@ -1,8 +1,8 @@
 // The keys over the phone's keyboard (ui/KeyBar.tsx), as data: a fixed first
 // row and pages of a second one, each key the key events a keyboard would
-// send for it, which the terminal's encoder (web/src/vt/input.ts keyInput,
+// send for it, which the terminal's encoder (packages/terminal/src/vt/input.ts keyInput,
 // then libghostty-vt) turns into the bytes the program's modes ask for. No
-// key carries bytes of its own; web/src/__tests__/testdata/vt-keys.json pins
+// key carries bytes of its own; spec/vectors/vt-keys.json pins
 // what each one sends, and mobile/src/__tests__/keybar.test.ts checks every
 // key here against it. A later version can let the user arrange them.
 import type { MessageKey } from '../i18n/index.ts';

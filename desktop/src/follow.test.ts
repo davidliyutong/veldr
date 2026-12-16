@@ -178,13 +178,32 @@ test('reads local UI-side settings and keybindings once /api/ui/ws is open, then
   assert.equal(sockets.length, 1, 'no reconnection after stop');
 });
 
-test('opens the channel again when it drops', async (t) => {
+test('reconnects once and ignores initial reads superseded by a push, close or stop', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const { hub, sockets } = fakeHub({});
-  const stop = followHub(hub, 'mac', { bindings: () => {}, settings: () => {} });
+  const { hub, sockets } = fakeHub({
+    '/api/ui/settings': { values: { 'appearance.theme': { value: 'dark' } } },
+    '/api/keybindings': { effective: { mac: [] } },
+  });
+  const seen: string[] = [];
+  const stop = followHub(hub, 'mac', { bindings: () => seen.push('keys'), settings: (s) => seen.push(s.theme) });
+  sockets[0].on.open();
+  await Promise.resolve(); // Fetch has completed, JSON decoding is pending.
   sockets[0].on.close();
-  t.mock.timers.tick(750);
-  await settle();
+  sockets[0].on.close();
+  t.mock.timers.tick(1500);
   assert.equal(sockets.length, 2);
+  sockets[1].on.open();
+  await Promise.resolve();
+  sockets[1].push({ t: 'ui.settings', values: { 'appearance.theme': { value: 'light' } } });
+  sockets[0].push({ t: 'keybindings', effective: { mac: [] } });
+  await settle();
+  assert.deepEqual(seen, ['light', 'keys']);
+
+  sockets[1].on.close();
+  t.mock.timers.tick(2500);
+  sockets[2].on.open();
+  await Promise.resolve();
   stop();
+  await settle();
+  assert.deepEqual(seen, ['light', 'keys']);
 });

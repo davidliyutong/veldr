@@ -20,9 +20,7 @@
 //     version does not know, is logged and the notification goes out. A
 //     session not told of is looked at as far as the re-alert throttle
 //     goes: once it is shown, its next transition is told.
-//   - A phone is told only of machines its user may view as a mobile client
-//     (chat, terminal), and not of a done chat turn seen before the
-//     notification left the queue.
+//   - A phone skips a completed turn seen before the notification left the queue.
 //   - A phone in use (an open hublink session whose page is shown: the
 //     phone says when it is hidden, PUT /api/push/presence, and a session
 //     starts shown) tells of the transition itself; what it is not told is
@@ -30,7 +28,7 @@
 //     HELD_TTL_MS), and told once it is no longer in use (its page hidden,
 //     its last session ended, also by the hub's probes), as far as it still
 //     holds: the session's latest status is the one it told, and a chat was
-//     not seen further meanwhile. The layout, mute and grants decide again;
+//     not seen further meanwhile. The layout and mute decide again;
 //     the event id is the transition's, so the Cloud drops one it relayed.
 //   - Nothing is sent without a configured, signed-in Cloud. What waits for
 //     the relay is bounded (MAX_PUSH_QUEUE, oldest dropped); a request that
@@ -48,8 +46,6 @@ import {
   type PushDecision,
   type PushRelay,
 } from '#shared/push/index.ts';
-import { Caller } from '../access/caller.ts';
-import type { Access } from '../access/index.ts';
 import type { DevicePushTarget, PairedDevices } from './index.ts';
 import type { PresenceArbitrator } from './presence.ts';
 
@@ -74,7 +70,6 @@ export interface HubPushNotifierOptions {
   /** The hub's name the notifications show (its host name). */
   readonly hubName?: () => string;
   readonly devices: PairedDevices;
-  readonly access: Access;
   /** The configured Cloud's relay and the hub's credentials there (HubCloudConnector.pushRelay). */
   readonly relay: () => PushRelay | null;
   /** The ids of the paired devices in use: with an open hublink session that
@@ -477,9 +472,6 @@ export class HubPushNotifier {
     return false;
   }
 
-  /** The phones p is for now (p's phone alone when it was held for one):
-   * those whose user may view its machine's chats or terminals; without
-   * presence (onPresence), none in use. */
   private targets(p: Pending): DevicePushTarget[] {
     const { event } = p;
     if (event.source === 'chat' && event.status === 'done' && event.seq !== undefined) {
@@ -487,13 +479,9 @@ export class HubPushNotifier {
       if (mark && mark.seen >= event.seq) return [];
     }
     const inUse = this.o.onPresence || this.o.presence ? null : new Set(this.o.inUse());
-    const [operation, plugin] = event.source === 'chat' ? (['chat', 'chat'] as const) : (['terminal', undefined] as const);
-    return this.o.devices.pushTargets().filter((t) => {
-      if (p.device !== undefined && t.device.id !== p.device) return false;
-      if (inUse?.has(t.device.id)) return false;
-      const caller = new Caller(this.o.access, { user: t.device.user }, 'remote', 'mobile');
-      return caller.machineLevel(event.machineId, operation, plugin) !== undefined;
-    });
+    return this.o.devices
+      .pushTargets()
+      .filter(({ device }) => (p.device === undefined || p.device === device.id) && !inUse?.has(device.id));
   }
 }
 

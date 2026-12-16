@@ -9,6 +9,7 @@ import { GENERATION, Kind, MAX_HELLO, WINDOW, encodeFrame, readFrame } from '#sh
 
 export type EventType =
   | 'created'
+  | 'lost'
   | 'exited'
   | 'finished'
   | 'removed'
@@ -258,7 +259,7 @@ export class CreditStream {
     this.flush();
     if (!this.closed && this.exitTimer === undefined) {
       this.exitTimer = setTimeout(() => {
-        if (!this.closed) this.sendCloseAndDetach(exit);
+        this.disconnect(exit);
       }, STREAM_EXIT_DRAIN_MS);
       this.exitTimer.unref?.();
     }
@@ -275,19 +276,15 @@ export class CreditStream {
       this.writeFrame(encodeFrame(this.channel, Kind.Data, slice));
     }
     if (!this.closed && this.pendingExit && this.queue.length === 0) {
-      this.sendCloseAndDetach(this.pendingExit);
+      this.disconnect(this.pendingExit);
     }
   }
 
-  private sendCloseAndDetach(exit: Exit): void {
+  /** An empty close detaches a viewer without claiming the program exited. */
+  disconnect(exit?: Exit): void {
     if (this.closed) return;
-    this.closed = true;
-    if (this.exitTimer !== undefined) clearTimeout(this.exitTimer);
-    this.exitTimer = undefined;
-    this.queue = [];
-    this.queuedBytes = 0;
-    this.writeFrame(encodeFrame(this.channel, Kind.Close, Buffer.from(JSON.stringify(exit), 'utf8')));
-    this.onDetach();
+    this.writeFrame(encodeFrame(this.channel, Kind.Close, exit && Buffer.from(JSON.stringify(exit), 'utf8')));
+    this.close();
   }
 
   close(): void {

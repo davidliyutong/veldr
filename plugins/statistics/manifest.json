@@ -1,0 +1,7 @@
+{
+  "id": "statistics",
+  "order": 100,
+  "panel": "ChartNoAxesColumn",
+  "operation": "search",
+  "machine": true
+}

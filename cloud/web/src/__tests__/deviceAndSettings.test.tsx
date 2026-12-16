@@ -168,7 +168,8 @@ describe('Device-code authorization and personal Settings flows', () => {
     restoreFetch = mock.restore;
 
     mounted = await mountPortal('/settings');
-    await until(() => mounted!.container.textContent?.includes('Admin User') === true);
+    await until(() => mounted!.container.querySelector('#pw-current') !== null);
+    expect(mounted.container.textContent).toContain('Admin User');
 
     // 1. Change password
     await setInputValue(mounted.container.querySelector<HTMLInputElement>('#pw-current')!, 'oldpass123');

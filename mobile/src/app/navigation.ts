@@ -1,10 +1,14 @@
+// @state mobile-navigation | Page and pairing generation | hub switch or replacement | start a fresh history branch | retire earlier destinations without deleting pairing data | Current user navigation
+// @state-input mobile-sessions | A different pairing retires earlier browser history destinations
 // The app's navigation on the store's stack (state/mobileStore.ts `nav`):
 // entering and leaving places, through the browser's history while the app
 // shows (useNavHistory), on the store alone before (a test that renders no
 // app).
+import { activeNamespace } from '../state/pairing.ts';
 import { useEffect } from 'react';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { HOME_STACK, NavHistory, popTo, pushEntry, type NavEntry } from './nav.ts';
+import { samePairing } from '../storage/index.ts';
 import { stopSelecting, useSelectMode } from './selectMode.ts';
 
 let bound: NavHistory | null = null;
@@ -63,12 +67,16 @@ export function useNavHistory(): void {
       else h.popSelect();
     });
     let hub = store().activeHubId;
+    let owner = activeNamespace(store());
     const off = useMobileStore.subscribe((s) => {
-      if (s.activeHubId === hub) return;
+      const next = activeNamespace(s);
+      const replaced = owner && (!next || !samePairing(owner, next));
+      owner = next;
+      if (s.activeHubId === hub && !replaced) return;
       const was = hub;
       hub = s.activeHubId;
       // Another Hub's places are not this one's.
-      if (was !== null && (s.nav.length > 1 || useSelectMode.getState().list !== null)) navigateHome();
+      if (was !== null) h.changeHub();
     });
     return () => {
       offSelect();

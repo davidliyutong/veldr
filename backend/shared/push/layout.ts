@@ -11,6 +11,8 @@ import { layoutPlacements, type LayoutPlacements } from '../lib/layout.ts';
 export {
   CHAT_LAYOUT_VIEW_KIND,
   CHAT_WIRE_PLUGIN,
+  TERMINAL_WIRE_PLUGIN,
+  isTerminalPluginEnvelope,
   LAYOUT_DOCUMENT,
   isChatPluginEnvelope,
   layoutPlacements,

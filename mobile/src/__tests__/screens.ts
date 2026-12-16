@@ -3,7 +3,7 @@
 // row or a button as the user sees them, and deterministic fake-clock helpers.
 import { act } from 'react';
 import { vi } from 'vitest';
-import { HOLD_MS } from '../../../web/src/ui/HoldButton.tsx';
+import { HOLD_MS } from '@workspace/ui/HoldButton';
 import { HOME, HOME_STACK, type NavEntry, type NavStack } from '../app/nav.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { LONG_PRESS_MS } from '../terminal/gestures.ts';

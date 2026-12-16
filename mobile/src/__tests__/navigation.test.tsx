@@ -7,9 +7,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // The terminal page's emulator in jsdom (vtStage.ts).
-vi.mock('../../../web/src/vt/module.ts', async (a) => (await import('./vtStage.ts')).moduleMock(a));
-vi.mock('../../../web/src/vt/atlas.ts', async (a) => (await import('./vtStage.ts')).atlasMock(a));
-vi.mock('../../../web/src/vt/renderer.ts', async (a) => (await import('./vtStage.ts')).rendererMock(a));
+vi.mock('@workspace/terminal/vt/module', async (a) => (await import('./vtStage.ts')).moduleMock(a));
+vi.mock('@workspace/terminal/vt/atlas', async (a) => (await import('./vtStage.ts')).atlasMock(a));
+vi.mock('@workspace/terminal/vt/renderer', async (a) => (await import('./vtStage.ts')).rendererMock(a));
 
 import { App } from '../App.tsx';
 import {
@@ -31,7 +31,7 @@ import { navigate, navigateBack } from '../app/navigation.ts';
 import { t } from '../i18n/index.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
-import { paneHandle } from '../../../web/src/state/panes.ts';
+import { paneHandle } from '@workspace/terminal/panes';
 import { createFakeLink } from './fakeLink.ts';
 import { at, button, elapse, startAt, until, useFakeClock } from './screens.ts';
 import { stage } from './vtStage.ts';
@@ -148,6 +148,39 @@ describe('the stack in the history', () => {
     mem.history.go(2);
     mem.settle();
     expect(stack()).toEqual([HOME, MENU, APPEARANCE]);
+  });
+
+  it('reopens the same menu on a new hub before the old history traversal has landed', () => {
+    const mem = memoryHistory();
+    const { nav, stack } = keeper(mem);
+    nav.start();
+    nav.push(MENU);
+    nav.backTo(0);
+    nav.push(MENU);
+    mem.settle();
+    expect(stack()).toEqual([HOME, MENU]);
+    expect(mem.index).toBe(1);
+    nav.back();
+    mem.settle();
+    expect(stack()).toEqual(HOME_STACK);
+  });
+
+  it('keeps only new destinations when several actions race a return to the home list', () => {
+    const mem = memoryHistory();
+    const { nav, stack } = keeper(mem);
+    nav.start();
+    nav.push(CHAT);
+    nav.push(MENU);
+    nav.back();
+    nav.backTo(0);
+    nav.push(TERM);
+    nav.push(MENU);
+    nav.back();
+    expect(stack()).toEqual([HOME, TERM]);
+    mem.settle();
+    expect(stack()).toEqual([HOME, TERM]);
+    expect(mem.index).toBe(1);
+    expect(mem.history.state).toMatchObject({ [HISTORY_KEY]: [HOME, TERM] });
   });
 
   it('never leaves past the home list when going back twice before the history moved', () => {
@@ -303,7 +336,6 @@ describe('the app on the history', () => {
       window.dispatchEvent(new CustomEvent('mobile:open-target', { detail: { machineId: 'm1', chatId: 'c0123456789abcdef' } }));
     });
     expect(useMobileStore.getState().nav).toEqual([HOME, CHAT]);
-    expect(useMobileStore.getState()).toMatchObject({ selectedChatId: 'c0123456789abcdef', selectedChatMachineId: 'm1' });
     // Its session's menu lies over it, the chat still shown under it.
     act(() => navigate({ page: 'sessionMenu' }));
     expect(container!.querySelector('.chat-page, .m-session')).not.toBeNull();
@@ -369,5 +401,12 @@ describe('the app on the history', () => {
     expect(useMobileStore.getState().nav).toEqual([HOME, CHAT]);
     act(() => useMobileStore.getState().setActiveHub('hub_other'));
     await until(() => useMobileStore.getState().nav.length === 1);
+    await act(async () => {
+      const moved = new Promise<void>((resolve) => window.addEventListener('popstate', () => resolve(), { once: true }));
+      window.history.forward();
+      await moved;
+    });
+    expect(useMobileStore.getState().nav).toEqual(HOME_STACK);
+    expect(window.history.state[HISTORY_KEY]).toEqual(HOME_STACK);
   });
 });

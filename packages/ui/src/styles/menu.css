@@ -1,0 +1,159 @@
+/* ---------- context menu ---------- */
+.context-menu {
+  position: fixed;
+  z-index: var(--ds-layer-popover);
+  /* Its own width also near the window's right edge, where it is measured
+     before being moved inside. */
+  width: max-content;
+  min-width: 200px;
+  max-width: 360px;
+  padding: 4px;
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: 0 12px 32px var(--shadow);
+  font-size: var(--fs-md);
+  outline: none;
+  user-select: none;
+  /* Taller than the window: its items scroll, the filter stays on top. */
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 8px);
+}
+.context-list {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+/* What is typed to filter the items. */
+.context-filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-height: var(--h-row);
+  margin: 0 0 4px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--line);
+  color: var(--fg-mute);
+}
+.context-filter .lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.context-filter input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  color: var(--fg);
+  background: transparent;
+  border: none;
+  outline: none;
+  padding: 0;
+}
+.context-filter input::placeholder {
+  color: var(--fg-mute);
+}
+.context-empty {
+  padding: 4px 10px 6px;
+}
+.context-item.sel mark.match {
+  text-decoration-color: currentColor;
+}
+.context-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--h-row);
+  padding: 2px 10px 2px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  color: var(--fg);
+}
+.context-item.sel {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.context-item.sel .context-icon,
+.context-item.sel .context-chevron,
+.context-item.sel .hint {
+  color: inherit;
+}
+.context-item.danger.sel,
+.context-item.danger:not(.disabled) .context-icon {
+  color: var(--error);
+}
+.context-item.disabled {
+  color: var(--fg-mute);
+  cursor: default;
+}
+/* A disabled item the pointer or the keyboard is on, which says why it
+   cannot run under its label (MenuItem.disabledReason): marked, never as
+   an item that runs. */
+.context-item.disabled.sel {
+  background: var(--bg-2);
+  color: var(--fg-mute);
+}
+.context-icon {
+  display: inline-flex;
+  width: 1.15em;
+  color: var(--fg-dim);
+}
+.context-item .hint {
+  margin-left: auto;
+  padding-left: 16px;
+  white-space: nowrap;
+}
+/* An item that acts when held (MenuItem.hold): what it ends under its
+   label, and a fill from its start edge for the time of the hold. */
+.context-item.hold {
+  position: relative;
+  isolation: isolate;
+  touch-action: none;
+}
+.context-hold {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 2px 0;
+}
+.context-hold-what {
+  opacity: 0.75;
+  white-space: nowrap;
+}
+.context-item.hold::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--error);
+  opacity: 0.45;
+  transform: scaleX(0);
+  transform-origin: left center;
+  pointer-events: none;
+}
+.context-item.hold[data-holding]::before {
+  animation: ui-hold-fill var(--hold-ms, 700ms) linear forwards;
+}
+:root[data-motion='reduced'] .context-item.hold[data-holding]::before {
+  animation-timing-function: steps(3, jump-end);
+}
+/* The countdown (ui.css ui-hold-count) at the item's end. */
+:root[data-motion='reduced'] .context-item.hold[data-holding]::after {
+  content: counter(hold-left);
+  counter-reset: hold-left var(--hold-left);
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+  animation: ui-hold-count var(--hold-ms, 700ms) steps(3, jump-end) forwards;
+}
+.context-chevron {
+  display: inline-flex;
+  color: var(--fg-dim);
+}
+.context-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line);
+}

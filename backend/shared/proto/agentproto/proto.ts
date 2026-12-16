@@ -104,7 +104,7 @@ export const Op = {
   NodeDrain: 'node.drain',
   /** Opened by the agent towards a hub for one MCP request of an agent's
    * collaboration session it relays: the hub takes the node's identity from
-   * the connection (backend/features/collab/hub.ts). */
+   * the connection (plugins/collab/hub/index.ts). */
   CollabMcp: 'collab.mcp',
   /** Opened by the agent towards a hub for `<slug> open` in a terminal:
    * probe, then open in the window that typed into it last (open.ts). */
@@ -220,10 +220,14 @@ export interface Header {
    * none runs (terminals.core); a core that already answers is adopted
    * whatever it is. Absent (older hubs): auto. */
   core?: CoreChoice;
+  /** Opt-in read-only inventory for hc status. */
+  hc_inventory?: boolean;
   // plugin
   plugin?: string;
   params?: unknown;
   params_length?: number;
+  /** Opaque, optional task diagnostic correlation. */
+  task_trace?: string;
   // vault
   process?: VaultProcess[];
   // detect
@@ -364,6 +368,8 @@ export interface Stat {
   mode: number;
   /** Unix milliseconds. */
   mtime: number;
+  /** Optional identity and change time stamp for single-file reads. */
+  stamp?: string;
   /** File inode for strong HTTP ETag validation (absent from earlier releases). */
   ino?: number;
   is_dir: boolean;
@@ -393,7 +399,18 @@ export type CoreKind = 'internal' | 'herdr-core';
 /** What the hub asks for when no core runs (terminals.core). */
 export type CoreChoice = 'auto' | CoreKind;
 
+/** A point-in-time observation. Even an empty list cannot authorize a switch. */
+export interface CoreInventory {
+  instance: string;
+  host: string;
+  state: 'unknown' | 'internal' | 'legacy-occupied' | 'legacy-empty';
+  live?: number;
+  chatHosts?: number;
+  chatActivity?: 'busy' | 'idle' | 'unknown';
+  layoutVersion?: number;
+}
 export interface HCStatus {
+  inventory?: CoreInventory;
   /** The node can install and start or restart under one lock. */
   atomic_ensure?: boolean;
   /** herdr-core's executable, installed: set only when the core that runs,

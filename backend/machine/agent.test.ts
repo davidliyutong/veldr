@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join, posix } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { z } from 'zod';
 import { SLUG } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
@@ -15,7 +16,7 @@ import { dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
 import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { extended } from '#shared/testdata/extended.ts';
-import { Agent } from './agent.ts';
+import { Agent, AgentSession } from './agent.ts';
 import { defineMachine } from './feature.ts';
 import { housekeepOnce } from './housekeeping.ts';
 import { PENDING_DIR } from './pending.ts';
@@ -113,16 +114,19 @@ describe('file operations', () => {
     const { conn } = await r.session.open({ op: Op.FsWrite, path: '~/proj/a.bin' });
     const cw = new ChunkWriter(conn.stream);
     await cw.write(Buffer.from('part'));
-    await until(() => existsSync(pending) && readdirSync(pending).length === 1, 'the note');
-    const note = join(pending, readdirSync(pending)[0]);
-    const temp = (JSON.parse(readFileSync(note, 'utf8')) as { path: string }).path;
+    // The handshake only returns after publishing the complete note.
+    const names = readdirSync(pending);
+    expect(names).toHaveLength(1);
+    const note = join(pending, names[0]);
+    const record = JSON.parse(readFileSync(note, 'utf8'));
+    const temp = record.path;
     expect(posix.dirname(temp)).toBe(proj);
     expect(existsSync(temp)).toBe(true);
     // Running: the sweep leaves it.
     await housekeepOnce(r.dirs.base, r.dirs.host, discard);
     expect(existsSync(temp)).toBe(true);
     // Its writer gone (another process's number, a start that is not its).
-    writeFileSync(note, JSON.stringify({ path: temp, pid: process.pid, start: 'another' }));
+    writeFileSync(note, JSON.stringify({ ...record, start: 'another' }));
     await housekeepOnce(r.dirs.base, r.dirs.host, discard);
     expect([existsSync(temp), existsSync(note)]).toEqual([false, false]);
     conn.stream.destroy();
@@ -173,6 +177,38 @@ describe('file operations', () => {
 });
 
 describe('what features see of the sessions', () => {
+  test('a withdrawn request never writes a header to a late stream', async () => {
+    let grant!: (stream: PassThrough) => void;
+    const session = new AgentSession(
+      1,
+      {
+        kind: 'yamux',
+        closed: false,
+        open: () => new Promise<PassThrough>((resolve) => (grant = resolve)),
+        accept: async () => {
+          throw new Error('unexpected accept');
+        },
+        close() {},
+        onClose() {},
+      },
+      'hub',
+      '',
+    );
+    const reason = new Error('client gone');
+    const ask = (signal: AbortSignal) => session.ask({ op: Op.CollabMcp }, 30_000, signal);
+    await expect(ask(AbortSignal.abort(reason))).rejects.toBe(reason);
+    expect(grant).toBeUndefined();
+    const ac = new AbortController();
+    const pending = ask(ac.signal);
+    ac.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    const late = new PassThrough();
+    const closed = new Promise<void>((resolve) => late.once('close', resolve));
+    grant(late);
+    await closed;
+    expect(late.readableLength).toBe(0);
+  });
+
   // A feature's op learns its session; the agent's sessions count their
   // pipes to each socket (VS Code keeps code-server for the hubs that
   // show it); the node's hand-over and the agent's end reach the features.

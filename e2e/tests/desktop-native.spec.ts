@@ -14,143 +14,45 @@
 //      redundant `setBounds` churn.
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import { join } from 'node:path';
-import type { Desktop } from '../harness/desktop';
-import { expect, test } from '../harness/fixtures';
+import { expect, type Locator } from '../harness/fixtures';
+import {
+  ALICE,
+  directLogin,
+  evalInWebContents,
+  guestViews,
+  installSite,
+  launchSite,
+  newBrowserTab,
+  test,
+  visitSite,
+} from '../harness/browserSite';
+import { openWebAppSettings, saveWebApps, webApps } from '../harness/webApps';
 import { waitFor } from '../harness/wait';
+import { paths } from '../harness/paths';
 
-interface LocalSite {
-  baseUrl: string;
-  port: number;
-  close(): Promise<void>;
-}
-
-/** Local zero-network HTTP site with session cookie, localStorage reflection,
- * and an external link for native context-menu testing. */
-async function startLocalTestSite(): Promise<LocalSite> {
-  const sessions = new Map<string, string>();
-  const cookieOf = (req: IncomingMessage, name: string): string | undefined => {
-    const raw = req.headers.cookie ?? '';
-    for (const part of raw.split(';')) {
-      const i = part.indexOf('=');
-      if (i < 0) continue;
-      if (part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
-    }
-    return undefined;
-  };
-
-  const handler = (req: IncomingMessage, res: ServerResponse) => {
-    const url = new URL(req.url ?? '/', 'http://localhost');
-    if (req.method === 'GET' && url.pathname === '/login') {
-      const user = (url.searchParams.get('user') ?? 'alice').trim();
-      const sid = randomBytes(12).toString('hex');
-      sessions.set(sid, user);
-      res.writeHead(302, {
-        Location: '/',
-        'Set-Cookie': `sid=${encodeURIComponent(sid)}; Path=/; Max-Age=86400; HttpOnly; SameSite=Lax`,
-      });
-      res.end();
-      return;
-    }
-    if (req.method === 'GET' && url.pathname === '/') {
-      const sid = cookieOf(req, 'sid');
-      const user = sid ? (sessions.get(sid) ?? 'anonymous') : 'anonymous';
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(`<!doctype html>
-<html>
-<head><title>Native Test Site</title></head>
-<body style="margin:0;padding:24px;font-family:sans-serif;min-height:100vh;">
-  <div id="user">${user}</div>
-  <div id="ls"></div>
-  <p style="margin-top:24px;"><a id="ext-link" href="https://example.com/docs" style="display:inline-block;padding:12px 24px;">Example Link</a></p>
-  <div id="blank-area" style="margin-top:40px;width:240px;height:120px;">Plain background</div>
-  <script>
-    document.getElementById('ls').textContent = localStorage.getItem('site_marker') ?? 'empty';
-  </script>
-</body>
-</html>`);
-      return;
-    }
-    res.writeHead(404).end('not found');
-  };
-
-  const server: Server = createServer(handler);
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const port = (server.address() as { port: number }).port;
-
-  let server6: Server | undefined;
-  try {
-    const s6 = createServer(handler);
-    await new Promise<void>((resolve, reject) => {
-      s6.once('error', reject);
-      s6.listen(port, '::1', () => {
-        s6.off('error', reject);
-        resolve();
-      });
-    });
-    server6 = s6;
-  } catch {
-    // IPv4-only environment
-  }
-
-  return {
-    port,
-    baseUrl: `http://localhost:${port}/`,
-    close: async () => {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      if (server6) await new Promise<void>((resolve) => server6!.close(() => resolve()));
-    },
-  };
-}
-
-interface GuestViewInfo {
-  id: number;
-  url: string;
-  partition: string;
-  user: string;
-  ls: string;
-}
-
-async function guestViews(desktop: Desktop, port: number): Promise<GuestViewInfo[]> {
-  return desktop.app.evaluate(async ({ webContents }, targetPort) => {
-    const out: Array<{ id: number; url: string; partition: string; user: string; ls: string }> = [];
-    for (const wc of webContents.getAllWebContents()) {
-      const raw = wc.getURL();
-      let parsed: URL;
-      try {
-        parsed = new URL(raw);
-      } catch {
-        continue;
-      }
-      const host = parsed.hostname.toLowerCase();
-      if ((host !== 'localhost' && host !== '127.0.0.1') || Number(parsed.port) !== targetPort) continue;
-      const partition = wc.session.storagePath ?? '';
-      const info = await wc
-        .executeJavaScript(
-          `(() => ({
-              user: document.querySelector('#user')?.textContent?.trim() ?? '',
-              ls: document.querySelector('#ls')?.textContent?.trim() ?? '',
-            }))()`,
-        )
-        .catch(() => ({ user: '', ls: '' }));
-      out.push({ id: wc.id, url: raw, partition, ...info });
-    }
-    return out;
-  }, port);
-}
-
-async function evalInWebContents<T>(desktop: Desktop, wcId: number, script: string): Promise<T> {
-  return desktop.app.evaluate(
-    async ({ webContents }, [id, code]) => {
-      const wc = webContents.fromId(id);
-      if (!wc) throw new Error(`WebContents ${id} not found`);
-      return (await wc.executeJavaScript(code)) as T;
-    },
-    [wcId, script] as const,
-  );
-}
+test('diagnostic archive contains exactly the preview and is saved only on request', async ({ desktop }) => {
+  await desktop.localReady();
+  const dir = join(desktop.home.dir, 'diagnostic-download');
+  mkdirSync(dir, { recursive: true });
+  await desktop.saveDownloadsTo(dir);
+  const file = join(dir, 'diagnostics.json.gz');
+  const page = desktop.win;
+  await page.getByRole('navigation', { name: 'Panels' }).getByRole('button', { name: 'Output', exact: true }).click();
+  await page.getByRole('button', { name: 'Review Diagnostics…' }).click();
+  const preview = page.locator('.output-preview pre');
+  await expect(preview).toContainText('"format": 1');
+  const text = await preview.textContent();
+  expect(text).not.toContain('"logs":');
+  expect(text).not.toContain(desktop.home.dir);
+  expect(existsSync(file)).toBe(false);
+  await page.getByRole('button', { name: 'Save .gz', exact: true }).click();
+  await expect(preview).toBeHidden();
+  // Electron can create the destination before the gzip trailer reaches disk.
+  const archive = await waitFor(() => gunzipSync(readFileSync(file)), { what: 'the complete diagnostics archive' });
+  expect(archive.toString('utf8')).toBe(text);
+});
 
 test('real Electron will-download persists downloads.json, spies showItemInFolder/openPath, and refuses executables', async ({
   desktop,
@@ -338,39 +240,25 @@ test('real Electron will-download persists downloads.json, spies showItemInFolde
   }
 });
 
-test('native Electron context menu placement anchors to the owner window and frame with expected items', async ({ desktop }) => {
+test('native Electron context menu placement anchors to the owner window and frame with expected items', async ({ desktop, site }) => {
   test.setTimeout(120_000);
   await desktop.localReady();
-  const site = await startLocalTestSite();
 
   // Spy on Menu.prototype.popup in Electron main process so no OS popup blocks execution.
+  type Popup = { windowId?: number; hasFrame: boolean; frameUrl: string; labels: string[] };
   await desktop.app.evaluate(({ Menu }) => {
-    type PopupRec = {
-      windowId?: number;
-      hasFrame: boolean;
-      frameUrl: string;
-      items: Array<{ label: string; role?: string; type: string; enabled: boolean }>;
-    };
-    const g = globalThis as unknown as {
-      __e2eMenuSpy?: { orig: typeof Menu.prototype.popup; calls: PopupRec[] };
-    };
+    const calls: Popup[] = [];
     const orig = Menu.prototype.popup;
-    const calls: PopupRec[] = [];
-    g.__e2eMenuSpy = { orig, calls };
-    type MenuLike = {
-      items: Array<{ label: string; role?: string; type: string; enabled: boolean }>;
-    };
-    Menu.prototype.popup = function (this: MenuLike, opts?: { window?: { id: number }; frame?: { url?: string } }) {
+    (globalThis as unknown as { __e2eMenuSpy: { orig: typeof orig; calls: Popup[] } }).__e2eMenuSpy = { orig, calls };
+    Menu.prototype.popup = function (
+      this: { items: Array<{ label: string }> },
+      opts?: { window?: { id: number }; frame?: { url?: string } },
+    ) {
       calls.push({
         windowId: opts?.window?.id,
         hasFrame: Boolean(opts?.frame),
         frameUrl: opts?.frame?.url ?? '',
-        items: this.items.map((item) => ({
-          label: item.label,
-          ...(item.role ? { role: item.role } : {}),
-          type: item.type,
-          enabled: item.enabled,
-        })),
+        labels: this.items.map((item) => item.label),
       });
     };
   });
@@ -378,66 +266,35 @@ test('native Electron context menu placement anchors to the owner window and fra
   try {
     const mainWinId = await desktop.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.id);
     expect(typeof mainWinId).toBe('number');
+    const checkMenu = async (what: string, labels: string[]) => {
+      const popup = await waitFor(
+        () =>
+          desktop.app.evaluate(() => (globalThis as unknown as { __e2eMenuSpy: { calls: Popup[] } }).__e2eMenuSpy.calls.splice(0).at(-1)),
+        { what, timeout: 10_000 },
+      );
+      expect(popup.windowId).toBe(mainWinId);
+      expect(popup.hasFrame).toBe(true);
+      expect(popup.labels).toEqual(expect.arrayContaining(labels));
+      return popup;
+    };
 
-    // 1. App window editing context menu: open a Browser tab and right-click `.browser-address` input.
-    await desktop.win.locator('[data-new-tab-kinds]').first().click();
-    await desktop.win.getByRole('menuitem', { name: 'Browser' }).click();
-    const addr = desktop.win.locator('.browser-address');
-    await expect(addr).toBeVisible();
+    const addr = await newBrowserTab(desktop.win);
     await addr.fill('https://example.com');
     await addr.click({ button: 'right' });
+    await checkMenu('address field menu', ['Undo', 'Redo', 'Cut', 'Copy', 'Paste', 'Select All']);
 
-    type PopupRec = {
-      windowId?: number;
-      hasFrame: boolean;
-      frameUrl: string;
-      items: Array<{ label: string; role?: string; type: string; enabled: boolean }>;
-    };
-    const appPopup = await waitFor(
-      async () => {
-        const list = await desktop.app.evaluate(
-          () => (globalThis as unknown as { __e2eMenuSpy?: { calls: PopupRec[] } }).__e2eMenuSpy?.calls ?? [],
-        );
-        return list.length >= 1 ? list[list.length - 1] : undefined;
-      },
-      { what: 'app window native context menu popup', timeout: 10_000 },
-    );
-    expect(appPopup.windowId).toBe(mainWinId);
-    expect(appPopup.hasFrame).toBe(true);
-    expect(appPopup.items.map((i) => i.label)).toEqual(expect.arrayContaining(['Undo', 'Redo', 'Cut', 'Copy', 'Paste', 'Select All']));
+    // Right-click the page and an external link in the same native child view.
+    const view = await visitSite(desktop, site, addr);
 
-    // 2. Native Browser WebContentsView context menu: navigate to our local test site
-    //    and right-click both blank background and the external link inside the child view.
-    await addr.fill(site.baseUrl);
-    await addr.press('Enter');
-    const view = await waitFor(
-      async () => {
-        const list = await guestViews(desktop, site.port);
-        return list.find((v) => v.user === 'anonymous');
-      },
-      { what: 'browser pane WebContentsView to load local test site', timeout: 25_000 },
-    );
-
-    const coords = await evalInWebContents<{ blank: { x: number; y: number }; link: { x: number; y: number } }>(
-      desktop,
-      view.id,
-      `(() => {
-        const b = document.getElementById('blank-area').getBoundingClientRect();
-        const l = document.getElementById('ext-link').getBoundingClientRect();
-        return {
-          blank: { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) },
-          link: { x: Math.round(l.left + l.width / 2), y: Math.round(l.top + l.height / 2) },
-        };
-      })()`,
-    );
-
-    // Clear previous popup calls before testing child WebContentsView context menus.
-    await desktop.app.evaluate(() => {
-      const spy = (globalThis as unknown as { __e2eMenuSpy?: { calls: unknown[] } }).__e2eMenuSpy;
-      if (spy) spy.calls.length = 0;
-    });
-
-    const rightClickInView = async (x: number, y: number) => {
+    const rightClickInView = async (target: 'blank-area' | 'ext-link') => {
+      const [x, y] = await evalInWebContents<[number, number]>(
+        desktop,
+        view.id,
+        `(() => {
+          const rect = document.getElementById('${target}').getBoundingClientRect();
+          return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.height / 2)];
+        })()`,
+      );
       await desktop.app.evaluate(
         ({ webContents }, [id, px, py]) => {
           const wc = webContents.fromId(id);
@@ -450,34 +307,12 @@ test('native Electron context menu placement anchors to the owner window and fra
       );
     };
 
-    await rightClickInView(coords.blank.x, coords.blank.y);
-    const pagePopup = await waitFor(
-      async () => {
-        const list = await desktop.app.evaluate(
-          () => (globalThis as unknown as { __e2eMenuSpy?: { calls: PopupRec[] } }).__e2eMenuSpy?.calls ?? [],
-        );
-        return list.length >= 1 ? list[0] : undefined;
-      },
-      { what: 'browser WebContentsView page context menu popup', timeout: 10_000 },
-    );
-    expect(pagePopup.windowId).toBe(mainWinId);
-    expect(pagePopup.hasFrame).toBe(true);
+    await rightClickInView('blank-area');
+    const pagePopup = await checkMenu('page menu', ['Back', 'Forward', 'Reload', 'Inspect']);
     expect(pagePopup.frameUrl).toContain(`:${site.port}/`);
-    expect(pagePopup.items.map((i) => i.label)).toEqual(expect.arrayContaining(['Back', 'Forward', 'Reload', 'Inspect']));
 
-    await rightClickInView(coords.link.x, coords.link.y);
-    const linkPopup = await waitFor(
-      async () => {
-        const list = await desktop.app.evaluate(
-          () => (globalThis as unknown as { __e2eMenuSpy?: { calls: PopupRec[] } }).__e2eMenuSpy?.calls ?? [],
-        );
-        return list.length >= 2 ? list[1] : undefined;
-      },
-      { what: 'browser WebContentsView link context menu popup', timeout: 10_000 },
-    );
-    expect(linkPopup.windowId).toBe(mainWinId);
-    expect(linkPopup.hasFrame).toBe(true);
-    expect(linkPopup.items.map((i) => i.label)).toEqual(expect.arrayContaining(['Open Link in System Browser', 'Copy Link', 'Inspect']));
+    await rightClickInView('ext-link');
+    await checkMenu('link menu', ['Open Link in System Browser', 'Copy Link', 'Inspect']);
   } finally {
     await desktop.app.evaluate(({ Menu }) => {
       const g = globalThis as unknown as { __e2eMenuSpy?: { orig: typeof Menu.prototype.popup } };
@@ -486,312 +321,225 @@ test('native Electron context menu placement anchors to the owner window and fra
         delete g.__e2eMenuSpy;
       }
     });
-    await site.close();
   }
 });
 
-test('clear profile site data (clearPartitionData) wipes cookies and localStorage via UI and while visible', async ({ desktop }) => {
+test('a broken Web Apps catalog pauses saves without losing the open profile draft', async ({ desktop }) => {
+  await desktop.localReady();
+  await saveWebApps(desktop, {
+    profiles: [{ id: 'work', name: 'Work', color: 'blue' }],
+    apps: [],
+  });
+  const path = join(desktop.home.dir, `.${paths.slug}-${desktop.home.name}`, 'web-apps.json');
+  const original = readFileSync(path);
+  const settings = await openWebAppSettings(desktop.win);
+  const work = settings.getByTestId('webapps-select-profile-work');
+  await expect(work).toBeVisible();
+  await settings.getByTestId('webapps-add-profile').click();
+  const form = settings.getByTestId('webapps-profile-form');
+  const name = form.locator('input[type=text]').first();
+  const save = form.locator('button[type=submit]');
+  const retry = settings.getByTestId('webapps-settings').locator('[data-action=retry]');
+  await name.fill('Draft');
+  await expect(save).toBeEnabled();
+  try {
+    writeFileSync(path, '{');
+    await expect(retry).toBeVisible({ timeout: 15000 });
+    await expect(save).toBeDisabled();
+    await expect(work).toBeVisible();
+    await expect(name).toHaveValue('Draft');
+    expect(readFileSync(path, 'utf8')).toBe('{');
+  } finally {
+    writeFileSync(path, original);
+  }
+  await expect(retry).toBeHidden({ timeout: 15000 });
+  await expect(save).toBeEnabled();
+  await expect(name).toHaveValue('Draft');
+  await save.click();
+  await expect(form).toBeHidden();
+  const doc = await webApps(desktop);
+  expect(doc.profiles.map((p) => p.name).sort()).toEqual(['Draft', 'Work']);
+});
+
+test('clear profile site data (clearPartitionData) wipes cookies and localStorage via UI and while visible', async ({ desktop, site }) => {
   test.setTimeout(150_000);
   await desktop.localReady();
-  const site = await startLocalTestSite();
+  await installSite(desktop, site, [ALICE]);
 
-  try {
-    await desktop.api('PUT', '/api/web-apps', {
-      version: 1,
-      profiles: [{ id: 'alice', name: 'Alice', color: '#3b82f6' }],
-      apps: [{ id: 'clearsite', name: 'ClearSite', url: site.baseUrl, profile: 'alice' }],
-    });
-    await desktop.win.evaluate(() =>
-      (window as unknown as { desktopShell?: { profiles?: { sync(): Promise<unknown> } } }).desktopShell?.profiles?.sync(),
-    );
-
-    const launchBtn = desktop.win.getByTestId('webapp-launch-clearsite');
-    await expect(launchBtn).toBeVisible({ timeout: 15_000 });
-    await launchBtn.click();
-
-    const seedState = async (marker: string) => {
-      const view = await waitFor(async () => (await guestViews(desktop, site.port)).find((v) => v.partition.includes('profile-alice')), {
-        what: 'Alice WebContentsView',
+  const expectState = (user: string, ls: string) =>
+    expect
+      .poll(async () => (await guestViews(desktop, site)).find((v) => v.partition.includes('profile-alice')), {
         timeout: 25_000,
+      })
+      .toMatchObject({ user, ls });
+
+  const seedState = async (marker: string) => {
+    const view = await launchSite(desktop, site, 'alice');
+    await expectState('anonymous', 'empty');
+    await evalInWebContents(desktop, view.id, `localStorage.setItem('site_marker', ${JSON.stringify(marker)})`);
+    await directLogin(desktop, view.id, 'alice');
+    await expectState('alice', marker);
+
+    // Wait for a new document so reading the old one cannot prove persistence.
+    await desktop.app.evaluate(async ({ webContents }, id) => {
+      const wc = webContents.fromId(id);
+      if (!wc) throw new Error(`WebContents ${id} gone`);
+      await new Promise<void>((resolve) => {
+        wc.once('did-finish-load', () => resolve());
+        wc.reload();
       });
-      await evalInWebContents(
-        desktop,
-        view.id,
-        `(() => {
-          localStorage.setItem('site_marker', ${JSON.stringify(marker)});
-          location.href = '/login?user=alice';
-        })()`,
-      );
-      await waitFor(
-        async () => {
-          const v = (await guestViews(desktop, site.port)).find((x) => x.partition.includes('profile-alice'));
-          return v?.user === 'alice' && v.ls === marker ? v : undefined;
-        },
-        { what: 'cookie and localStorage seeded in Alice profile', timeout: 20_000 },
-      );
-      // Confirm both survive a normal reload before clearing.
-      await desktop.app.evaluate(({ webContents }, id) => webContents.fromId(id)?.reload(), view.id);
-      await waitFor(
-        async () => {
-          const v = (await guestViews(desktop, site.port)).find((x) => x.partition.includes('profile-alice'));
-          return v?.user === 'alice' && v.ls === marker ? v : undefined;
-        },
-        { what: 'cookie and localStorage persisted across reload', timeout: 20_000 },
-      );
-      return view;
-    };
+    }, view.id);
+    await expectState('alice', marker);
+  };
 
-    // Pass 1: Clear Site Data through Settings › Browser › Web Apps & Profiles (view hidden -> unloaded & cleared).
-    await seedState('secret-from-pass-1');
+  // Settings hides the guest and clears its data. Reopening must show a clean profile.
+  await seedState('secret-from-pass-1');
+  const settings = await openWebAppSettings(desktop.win);
+  await settings.getByTestId('webapps-select-profile-alice').click();
+  await settings.getByTestId('webapps-profile-detail').getByRole('button', { name: 'Clear Site Data' }).click();
+  const confirm = desktop.win.getByRole('dialog');
+  await expect(confirm).toBeVisible();
+  await confirm.getByRole('button', { name: 'Clear Site Data' }).click();
+  await expect(confirm).toHaveCount(0);
+  await expect(desktop.win.locator('[data-toasts]')).toContainText('Alice');
 
-    await desktop.win.locator('.sidebar-head button').last().click();
-    const settings = desktop.win.locator('[role=tabpanel] .settings-page');
-    await settings
-      .locator('.settings-nav button')
-      .filter({ hasText: /^Browser$/ })
-      .click();
-    await settings.getByRole('tab', { name: 'Web Apps & Profiles' }).click();
-    await settings.getByTestId('webapps-select-profile-alice').click();
-    await settings.getByTestId('webapps-profile-detail').getByRole('button', { name: 'Clear Site Data' }).click();
-    const confirm = desktop.win.getByRole('dialog');
-    await expect(confirm).toBeVisible();
-    await confirm.getByRole('button', { name: 'Clear Site Data' }).click();
-    await expect(confirm).toHaveCount(0);
-    await expect(desktop.win.locator('[data-toasts]')).toContainText('Alice');
-
-    // Return to ClearSite tab: view rematerializes clean with zero cookie and zero localStorage!
-    await launchBtn.click();
-    await waitFor(
-      async () => {
-        const v = (await guestViews(desktop, site.port)).find((x) => x.partition.includes('profile-alice'));
-        return v?.user === 'anonymous' && v.ls === 'empty' ? v : undefined;
-      },
-      { what: 'Alice cookies and localStorage cleared after Settings Clear Site Data', timeout: 25_000 },
-    );
-
-    // Pass 2: Seed again and invoke `clearData('alice')` while the view is visible
-    // so the visible-reload branch of `BrowserHost.clearPartitionData` is exercised too.
-    await seedState('secret-from-pass-2');
-    const cleared = await desktop.win.evaluate(() =>
-      (window as unknown as { desktopShell: { profiles: { clearData(id: string): Promise<boolean> } } }).desktopShell.profiles.clearData(
-        'alice',
-      ),
-    );
-    expect(cleared).toBe(true);
-    await waitFor(
-      async () => {
-        const v = (await guestViews(desktop, site.port)).find((x) => x.partition.includes('profile-alice'));
-        return v?.user === 'anonymous' && v.ls === 'empty' ? v : undefined;
-      },
-      { what: 'visible Alice view auto-reloaded with cleared cookies and localStorage', timeout: 25_000 },
-    );
-  } finally {
-    await site.close();
-  }
+  // The next launch verifies the Settings clear before reseeding. This time
+  // clear the visible guest directly and wait for it to reload itself.
+  await seedState('secret-from-pass-2');
+  const { digest, rev } = await webApps(desktop);
+  const cleared = await desktop.win.evaluate(
+    (target) => {
+      const { profiles } = (window as unknown as { desktopShell: { profiles: { clearData(value: typeof target): Promise<boolean> } } })
+        .desktopShell;
+      return profiles.clearData(target);
+    },
+    { profileId: 'alice', digest, rev },
+  );
+  expect(cleared).toBe(true);
+  await expectState('anonymous', 'empty');
 });
 
 test('switching repeatedly between two workspaces showing the same Web App avoids hide/flicker and setBounds churn', async ({
   desktop,
+  site,
 }) => {
   test.setTimeout(150_000);
   await desktop.localReady();
-  const site = await startLocalTestSite();
+  await installSite(desktop, site);
+  const aliceView = await launchSite(desktop, site, 'alice');
 
-  try {
-    await desktop.api('PUT', '/api/web-apps', {
-      version: 1,
-      profiles: [
-        { id: 'alice', name: 'Alice', color: '#3b82f6' },
-        { id: 'bob', name: 'Bob', color: '#10b981' },
-      ],
-      apps: [{ id: 'sharedapp', name: 'SharedApp', url: site.baseUrl, profile: 'alice' }],
-    });
-    await desktop.win.evaluate(() =>
-      (window as unknown as { desktopShell?: { profiles?: { sync(): Promise<unknown> } } }).desktopShell?.profiles?.sync(),
-    );
+  // Open the same Web App in Bob's profile in a second workspace.
+  const localMachine = desktop.win.locator('.machine').first();
+  const selected = localMachine.locator('.ws-item.selected[data-ws-id]');
+  const aliceWs = await selected.getAttribute('data-ws-id');
+  expect(aliceWs).toBeTruthy();
+  await localMachine.locator('.machine-label').click({ button: 'right' });
+  await desktop.win.getByRole('menuitem', { name: 'New Workspace…' }).click();
+  const wsDialog = desktop.win.getByRole('dialog');
+  await wsDialog.getByLabel('Name').fill('ws-two');
+  await wsDialog.getByRole('button', { name: 'Create' }).click();
+  await expect(wsDialog).toHaveCount(0);
+  await expect(localMachine.locator('.ws-item.selected')).toContainText('ws-two');
+  // Let the initial terminal settle before opening the Web App.
+  await expect(desktop.win.locator('[role="tablist"] [role="tab"]')).toHaveCount(1, { timeout: 15_000 });
 
-    const launchBtn = desktop.win.getByTestId('webapp-launch-sharedapp');
-    await expect(launchBtn).toBeVisible({ timeout: 15_000 });
+  const bobView = await launchSite(desktop, site, 'bob');
 
-    // Workspace 1: open SharedApp (Alice profile).
-    await launchBtn.click();
-    const aliceView = await waitFor(async () => (await guestViews(desktop, site.port)).find((v) => v.partition.includes('profile-alice')), {
-      what: 'SharedApp Alice view in workspace 1',
-      timeout: 25_000,
-    });
-
-    // Create Workspace 2 on local machine and open the same SharedApp (Bob profile).
-    const localMachine = desktop.win.locator('.machine').first();
-    const selected = localMachine.locator('.ws-item.selected[data-ws-id]');
-    const aliceWs = await selected.getAttribute('data-ws-id');
-    expect(aliceWs).toBeTruthy();
-    await localMachine.locator('.machine-label').click({ button: 'right' });
-    await desktop.win.getByRole('menuitem', { name: 'New Workspace…' }).click();
-    const wsDialog = desktop.win.getByRole('dialog');
-    await wsDialog.getByLabel('Name').fill('ws-two');
-    await wsDialog.getByRole('button', { name: 'Create' }).click();
-    await expect(wsDialog).toHaveCount(0);
-    await expect(localMachine.locator('.ws-item.selected')).toContainText('ws-two');
-    // Wait for `newWorkspace`'s automatic initial terminal tab to settle before opening SharedApp
-    // so it neither steals focus from SharedApp nor races teardown.
-    await expect(desktop.win.locator('[role="tablist"] [role="tab"]')).toHaveCount(1, { timeout: 15_000 });
-
-    await launchBtn.click({ button: 'right' });
-    await desktop.win.getByRole('menuitem', { name: 'Open with profile…' }).hover();
-    await desktop.win.getByRole('menuitem', { name: 'Bob' }).click();
-
-    const bobView = await waitFor(async () => (await guestViews(desktop, site.port)).find((v) => v.partition.includes('profile-bob')), {
-      what: 'SharedApp Bob view in workspace 2',
-      timeout: 25_000,
-    });
-
-    // Switch back to Workspace 1 once so both views have settled initial bounds.
-    const ws1 = localMachine.locator(`.ws-item[data-ws-id="${aliceWs}"]`);
-    const ws2 = localMachine.locator('.ws-item[data-ws-id]').filter({ hasText: 'ws-two' });
-    await ws1.click();
-    await expect(ws1).toHaveClass(/selected/);
+  // Switch back to Workspace 1 once so both views have settled initial bounds.
+  const ws1 = localMachine.locator(`.ws-item[data-ws-id="${aliceWs}"]`);
+  const ws2 = localMachine.locator('.ws-item[data-ws-id]').filter({ hasText: 'ws-two' });
+  const switchWorkspace = async (target: Locator, visible: number, hidden: number, timeout = 10_000) => {
+    await target.click();
+    await expect(target).toHaveClass(/selected/);
     await waitFor(
-      async () =>
+      () =>
         desktop.app.evaluate(
-          ({ BrowserWindow }, [aId, bId]) => {
-            const win = BrowserWindow.getAllWindows()[0];
-            const children = (win?.contentView?.children ?? []) as Array<{
+          ({ BrowserWindow }, [visId, hidId]) => {
+            const children = (BrowserWindow.getAllWindows()[0]?.contentView.children ?? []) as Array<{
               webContents?: { id: number };
               getVisible?: () => boolean;
             }>;
-            const a = children.find((c) => c.webContents?.id === aId);
-            const b = children.find((c) => c.webContents?.id === bId);
-            return Boolean(a?.getVisible?.() && !b?.getVisible?.());
+            const showing = (id: number) => children.find((c) => c.webContents?.id === id)?.getVisible?.();
+            return showing(visId) && !showing(hidId);
           },
-          [aliceView.id, bobView.id] as const,
+          [visible, hidden] as const,
         ),
-      { what: 'workspace 1 view visible and workspace 2 view hidden before instrumentation', timeout: 20_000 },
+      { what: `workspace switch settling with view ${visible} visible`, timeout },
     );
+  };
+  await switchWorkspace(ws1, aliceView.id, bobView.id, 20_000);
 
-    // Instrument `setVisible` and `setBounds` on both live WebContentsViews in main process
-    // to record exact transition ordering and visible-view count across repeated switches.
-    await desktop.app.evaluate(
-      ({ BrowserWindow }, [aId, bId]) => {
-        const win = BrowserWindow.getAllWindows()[0];
-        type RectLike = { x: number; y: number; width: number; height: number };
-        type ViewLike = {
-          webContents?: { id: number };
-          getVisible(): boolean;
-          setVisible(v: boolean): void;
-          setBounds(b: RectLike): void;
-        };
-        const children = (win?.contentView?.children ?? []) as unknown as ViewLike[];
-        const views = new Map<number, ViewLike>();
-        for (const c of children) {
-          if (c.webContents?.id === aId || c.webContents?.id === bId) views.set(c.webContents.id, c);
-        }
-        if (views.size !== 2) throw new Error(`expected 2 child views, found ${views.size}`);
-        const visibleMap = new Map<number, boolean>([
-          [aId, views.get(aId)!.getVisible()],
-          [bId, views.get(bId)!.getVisible()],
-        ]);
-        const trace: Array<{ wcId: number; op: 'setVisible' | 'setBounds'; value: unknown; visibleAfter: number }> = [];
-        const originals = new Map<number, { setVisible: ViewLike['setVisible']; setBounds: ViewLike['setBounds'] }>();
-        for (const [id, v] of views) {
-          const origVis = v.setVisible.bind(v);
-          const origBounds = v.setBounds.bind(v);
-          originals.set(id, { setVisible: origVis, setBounds: origBounds });
-          v.setVisible = (vis: boolean) => {
-            origVis(vis);
-            visibleMap.set(id, vis);
-            const count = [...visibleMap.values()].filter(Boolean).length;
-            trace.push({ wcId: id, op: 'setVisible', value: vis, visibleAfter: count });
-          };
-          v.setBounds = (rect: RectLike) => {
-            origBounds(rect);
-            const count = [...visibleMap.values()].filter(Boolean).length;
-            trace.push({ wcId: id, op: 'setBounds', value: rect, visibleAfter: count });
-          };
-        }
-        (
-          globalThis as unknown as { __e2eFlickerSpy?: { views: typeof views; originals: typeof originals; trace: typeof trace } }
-        ).__e2eFlickerSpy = { views, originals, trace };
-      },
-      [aliceView.id, bobView.id] as const,
-    );
-
-    try {
-      // Switch repeatedly WS1 -> WS2 -> WS1 -> WS2 -> WS1.
-      for (const [target, expectedVisible, expectedHidden] of [
-        [ws2, bobView.id, aliceView.id],
-        [ws1, aliceView.id, bobView.id],
-        [ws2, bobView.id, aliceView.id],
-        [ws1, aliceView.id, bobView.id],
-      ] as const) {
-        await target.click();
-        await expect(target).toHaveClass(/selected/);
-        await waitFor(
-          async () =>
-            desktop.app.evaluate(
-              ({ BrowserWindow }, [visId, hidId]) => {
-                const win = BrowserWindow.getAllWindows()[0];
-                const children = (win?.contentView?.children ?? []) as Array<{
-                  webContents?: { id: number };
-                  getVisible?: () => boolean;
-                }>;
-                const vis = children.find((c) => c.webContents?.id === visId);
-                const hid = children.find((c) => c.webContents?.id === hidId);
-                return Boolean(vis?.getVisible?.() && !hid?.getVisible?.());
-              },
-              [expectedVisible, expectedHidden] as const,
-            ),
-          { what: `workspace switch settling with view ${expectedVisible} visible`, timeout: 10_000 },
-        );
+  // Instrument `setVisible` and `setBounds` on both live WebContentsViews in main process
+  // to record exact transition ordering and visible-view count across repeated switches.
+  type ViewEvent = { wcId: number; op: 'setVisible' | 'setBounds'; value: unknown; visibleAfter: number };
+  type Main = typeof globalThis & { __e2eFlickerSpy?: { trace: ViewEvent[]; restore(): void } };
+  await desktop.app.evaluate(
+    ({ BrowserWindow }, [aId, bId]) => {
+      const win = BrowserWindow.getAllWindows()[0];
+      type RectLike = { x: number; y: number; width: number; height: number };
+      type ViewLike = {
+        webContents?: { id: number };
+        getVisible(): boolean;
+        setVisible(v: boolean): void;
+        setBounds(b: RectLike): void;
+      };
+      const children = (win?.contentView?.children ?? []) as unknown as ViewLike[];
+      const views = new Map<number, ViewLike>();
+      for (const c of children) {
+        if (c.webContents?.id === aId || c.webContents?.id === bId) views.set(c.webContents.id, c);
       }
-
-      const trace = await desktop.app.evaluate(
-        () =>
-          (
-            globalThis as unknown as {
-              __e2eFlickerSpy?: {
-                trace: Array<{ wcId: number; op: 'setVisible' | 'setBounds'; value: unknown; visibleAfter: number }>;
-              };
-            }
-          ).__e2eFlickerSpy?.trace ?? [],
-      );
-
-      const visEvents = trace.filter((e) => e.op === 'setVisible');
-      const boundsEvents = trace.filter((e) => e.op === 'setBounds');
-
-      // 4 workspace switches -> at least 4 show + 4 hide transitions recorded.
-      expect(visEvents.length).toBeGreaterThanOrEqual(8);
-      // Anti-flicker invariant: incoming view is ALWAYS shown BEFORE outgoing view hides,
-      // so the number of visible native views NEVER drops to 0 mid-switch!
-      const zeroGaps = visEvents.filter((e) => e.visibleAfter === 0);
-      expect(zeroGaps, `blank-frame gap trace: ${JSON.stringify(visEvents)}`).toEqual([]);
-      // Bounds caching invariant: after initial layout, repeated switches at the same geometry
-      // do not churn `setBounds` on every toggle.
-      expect(boundsEvents.length).toBeLessThanOrEqual(1);
-
-      // Both native WebContentsViews stayed alive with the exact same WebContents IDs (zero recreations).
-      const after = await guestViews(desktop, site.port);
-      expect(after.map((v) => v.id)).toEqual(expect.arrayContaining([aliceView.id, bobView.id]));
-    } finally {
-      await desktop.app.evaluate(() => {
-        const g = globalThis as unknown as {
-          __e2eFlickerSpy?: {
-            views: Map<number, { setVisible: unknown; setBounds: unknown }>;
-            originals: Map<number, { setVisible: unknown; setBounds: unknown }>;
-          };
+      if (views.size !== 2) throw new Error(`expected 2 child views, found ${views.size}`);
+      const visible = new Set<number>();
+      const trace: ViewEvent[] = [];
+      const reset: Array<() => void> = [];
+      for (const [wcId, view] of views) {
+        if (view.getVisible()) visible.add(wcId);
+        const { setVisible, setBounds } = view;
+        reset.push(() => Object.assign(view, { setVisible, setBounds }));
+        view.setVisible = (value) => {
+          setVisible.call(view, value);
+          if (value) visible.add(wcId);
+          else visible.delete(wcId);
+          trace.push({ wcId, op: 'setVisible', value, visibleAfter: visible.size });
         };
-        if (g.__e2eFlickerSpy) {
-          for (const [id, orig] of g.__e2eFlickerSpy.originals) {
-            const v = g.__e2eFlickerSpy.views.get(id);
-            if (v) {
-              v.setVisible = orig.setVisible;
-              v.setBounds = orig.setBounds;
-            }
-          }
-          delete g.__e2eFlickerSpy;
-        }
-      });
+        view.setBounds = (value) => {
+          setBounds.call(view, value);
+          trace.push({ wcId, op: 'setBounds', value, visibleAfter: visible.size });
+        };
+      }
+      (globalThis as Main).__e2eFlickerSpy = { trace, restore: () => reset.forEach((restore) => restore()) };
+    },
+    [aliceView.id, bobView.id] as const,
+  );
+
+  try {
+    for (let i = 0; i < 2; i++) {
+      await switchWorkspace(ws2, bobView.id, aliceView.id);
+      await switchWorkspace(ws1, aliceView.id, bobView.id);
     }
+
+    const trace = await desktop.app.evaluate(() => (globalThis as Main).__e2eFlickerSpy!.trace);
+
+    const visEvents = trace.filter((e) => e.op === 'setVisible');
+    const boundsEvents = trace.filter((e) => e.op === 'setBounds');
+
+    // 4 workspace switches -> at least 4 show + 4 hide transitions recorded.
+    expect(visEvents.length).toBeGreaterThanOrEqual(8);
+    // The incoming view must appear before the outgoing view hides.
+    const zeroGaps = visEvents.filter((e) => e.visibleAfter === 0);
+    expect(zeroGaps, `blank-frame gap trace: ${JSON.stringify(visEvents)}`).toEqual([]);
+    // Bounds caching invariant: after initial layout, repeated switches at the same geometry
+    // do not churn `setBounds` on every toggle.
+    expect(boundsEvents.length).toBeLessThanOrEqual(1);
+
+    // Both native WebContentsViews stayed alive with the exact same WebContents IDs (zero recreations).
+    const after = await guestViews(desktop, site);
+    expect(after.map((v) => v.id)).toEqual(expect.arrayContaining([aliceView.id, bobView.id]));
   } finally {
-    await site.close();
+    await desktop.app.evaluate(() => {
+      const main = globalThis as Main;
+      main.__e2eFlickerSpy?.restore();
+      delete main.__e2eFlickerSpy;
+    });
   }
 });

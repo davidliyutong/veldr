@@ -224,7 +224,10 @@ export class Machines {
    * machine with a new id at the same position in the order (keeping a custom
    * label). When the target is unchanged, returns the existing machine
    * without replacing it. */
-  async replaceTarget(id: string, next: { id: string; target: string }): Promise<{ machine: Machine; replaced: boolean }> {
+  replaceTarget(
+    id: string,
+    next: { id: string; target: string },
+  ): { machine: Machine; replaced: false } | { machine: Machine; replaced: true; stopped: Promise<void> } {
     const old = this.must(id);
     if (old.local) throw new Fail('local', 400, 'the local machine cannot be changed');
     if (!validTarget(next.target)) throw new Fail('invalid_target', 400, 'invalid ssh target');
@@ -236,14 +239,15 @@ export class Machines {
     // Persist the replacement before dropping the old machine so a failed save
     // leaves the existing machine intact.
     this.o.registry.replace(id, spec);
-    const pos = this.order.indexOf(id);
-    await this.drop(id);
+    // Publish the same order as the registry before abort callbacks or
+    // concurrent list edits can observe a missing slot.
     const m = this.create(spec);
-    if (pos >= 0 && pos <= this.order.length) this.order.splice(pos, 0, spec.id);
-    else this.order.push(spec.id);
+    this.order[this.order.indexOf(id)] = spec.id;
+    this.byId.delete(id);
     this.byId.set(spec.id, m);
+    const stopped = this.stopSession(id);
     this.start(m);
-    return { machine: m, replaced: true };
+    return { machine: m, replaced: true, stopped };
   }
 
   /** Removes an ssh machine and ends its session. */
@@ -251,13 +255,12 @@ export class Machines {
     const m = this.must(id);
     if (m.local) throw new Fail('local', 400, 'the local machine cannot be removed');
     this.o.registry.delete(id);
-    await this.drop(id);
-  }
-
-  /** Takes machine id out of the list and ends its session. */
-  private drop(id: string): Promise<void> {
     this.byId.delete(id);
     this.order = this.order.filter((x) => x !== id);
+    await this.stopSession(id);
+  }
+
+  private stopSession(id: string): Promise<void> {
     const stop = this.stops.get(id);
     this.stops.delete(id);
     return stop?.() ?? Promise.resolve();
@@ -280,7 +283,9 @@ export class Machines {
   }
 
   /** Reorders the machines: ids names each of them once. */
-  setOrder(ids: readonly string[]): void {
+  setOrder(ids: readonly string[], before: readonly string[]): void {
+    if (before.length !== this.order.length || before.some((id, i) => id !== this.order[i]))
+      throw new Fail('conflict', 409, 'the machine order changed');
     if (ids.length !== this.order.length || new Set(ids).size !== ids.length || ids.some((id) => !this.byId.has(id)))
       throw new Fail('invalid', 400, 'the order does not name each machine once');
     this.o.registry.setOrder(ids);

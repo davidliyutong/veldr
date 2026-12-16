@@ -20,7 +20,7 @@ import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { paths } from './paths';
+import { paths } from './paths.ts';
 
 /** The marker that makes a directory below /tmp one of ours, and its owner. */
 export const MARKER = 'e2e-instance.json';

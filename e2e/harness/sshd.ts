@@ -24,6 +24,8 @@ import type { Instance } from './instance';
 import { paths } from './paths';
 import { waitFor } from './wait';
 
+type SshHome = Pick<Instance, 'home' | 'name' | 'bin'>;
+
 const run = promisify(execFile);
 export const IMAGE = `${paths.slug}-e2e-sshd`;
 const LABEL = `${paths.slug}.e2e`;
@@ -96,7 +98,7 @@ export class SSHMachine {
   private removed = false;
 
   private constructor(
-    private inst: Instance,
+    private inst: SshHome,
     private image = IMAGE,
     trusted = true,
   ) {
@@ -108,7 +110,7 @@ export class SSHMachine {
 
   /** Starts a container for the instance and writes the instance's ssh
    * setup for it; answers once ssh signs in. */
-  static async start(inst: Instance, options: { image?: string; trusted?: boolean } = {}): Promise<SSHMachine> {
+  static async start(inst: SshHome, options: { image?: string; trusted?: boolean } = {}): Promise<SSHMachine> {
     sshUnavailable();
     const m = new SSHMachine(inst, options.image, options.trusted ?? true);
     try {

@@ -1,0 +1,12 @@
+{
+  "id": "output",
+  "order": 1019,
+  "ui": "startup",
+  "shortcuts": [
+    {
+      "id": "view.panel.output",
+      "section": "view",
+      "order": 150
+    }
+  ]
+}

@@ -2,7 +2,8 @@
 // the same bytes, whatever their order and times, and keep their contents,
 // modes and compression.
 import { expect, test } from 'bun:test';
-import yauzl from 'yauzl';
+import { buffer } from 'node:stream/consumers';
+import { zipEntries } from '#shared/testdata/zip.ts';
 import { ZipFile } from 'yazl';
 import { normalize } from './zipnorm.ts';
 
@@ -20,32 +21,7 @@ function zip(order: number[], mtime: Date): Promise<Buffer> {
     z.addBuffer(Buffer.from(body), name, { mtime, mode, compress: i !== 1 });
   }
   z.end();
-  return new Promise((resolve) => {
-    const chunks: Buffer[] = [];
-    z.outputStream.on('data', (c: Buffer) => chunks.push(c));
-    z.outputStream.on('end', () => resolve(Buffer.concat(chunks)));
-  });
-}
-
-function entries(b: Buffer): Promise<Array<[string, string, number, number]>> {
-  return new Promise((resolve, reject) => {
-    yauzl.fromBuffer(b, { lazyEntries: true }, (err, z) => {
-      if (err || !z) return reject(err);
-      const out: Array<[string, string, number, number]> = [];
-      z.on('end', () => resolve(out));
-      z.on('entry', (e: yauzl.Entry) =>
-        z.openReadStream(e, (_, s) => {
-          const chunks: Buffer[] = [];
-          s!.on('data', (c: Buffer) => chunks.push(c));
-          s!.on('end', () => {
-            out.push([e.fileName, Buffer.concat(chunks).toString(), e.externalFileAttributes >>> 16, e.compressionMethod]);
-            z.readEntry();
-          });
-        }),
-      );
-      z.readEntry();
-    });
-  });
+  return buffer(z.outputStream);
 }
 
 test('the same files give the same bytes', async () => {
@@ -53,14 +29,14 @@ test('the same files give the same bytes', async () => {
   const b = await normalize(await zip([3, 2, 1, 0], new Date(2026, 10, 25, 8, 0)));
   expect(a.equals(b)).toBe(true);
   expect((await normalize(a)).equals(a)).toBe(true);
-  const got = await entries(a);
-  expect(got.map((e) => e[0])).toEqual([
+  const got = await zipEntries(a);
+  expect(got.map((e) => e.name)).toEqual([
     '[Content_Types].xml',
     'extension.vsixmanifest',
     'extension/dist/run.sh',
     'extension/package.json',
   ]);
-  for (const [name, body, mode, method] of got) {
+  for (const { name, body, mode, method } of got) {
     const i = files.findIndex((f) => f[0] === name);
     expect([name, body, mode, method]).toEqual([name, files[i]![1], files[i]![2], i === 1 ? 0 : 8]);
   }

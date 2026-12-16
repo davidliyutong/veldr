@@ -4,7 +4,7 @@
 // Sign Out.
 import { useNavigate } from 'react-router';
 import { LogOut } from 'lucide-react';
-import { List, ListRow } from '../../../../web/src/ui/ListRow.tsx';
+import { List, ListRow } from '@workspace/ui/ListRow';
 import { AppBar } from '../components/Page.tsx';
 import { navFor, type NavItem } from '../components/nav.ts';
 import { LanguageSelect, ThemeSegmented } from '../components/Preferences.tsx';

@@ -2,13 +2,14 @@
 // its connection (connect, disconnect), its lock-screen notifications (for
 // a Hub paired through the Cloud), the key this phone pinned for it, and
 // removing the pairing, which asks first.
+import { isSelected, pairingIdentity } from '../../state/pairing.ts';
 import { useEffect, useState } from 'react';
 import { KeyRound, Pencil, Trash2 } from 'lucide-react';
-import { useMinuteClock } from '../../../../web/src/lib/scheduler.ts';
-import { StatusDot } from '../../../../web/src/ui/Badge.tsx';
-import { Dialog } from '../../../../web/src/ui/Dialog.tsx';
-import { ListRow } from '../../../../web/src/ui/ListRow.tsx';
-import { Switch } from '../../../../web/src/ui/Switch.tsx';
+import { useMinuteClock } from '@workspace/ui/scheduler';
+import { StatusDot } from '@workspace/ui/Badge';
+import { Dialog } from '@workspace/ui/Dialog';
+import { ListRow } from '@workspace/ui/ListRow';
+import { Switch } from '@workspace/ui/Switch';
 import { useApp } from '../../app/context.ts';
 import { writeLastChosenHubId } from '../../app/helpers.ts';
 import { navigateBack } from '../../app/navigation.ts';
@@ -21,7 +22,7 @@ import { LOCAL_ACCOUNT_ID, type HubPairingRecord } from '../../storage/index.ts'
 import { errorText } from '../errorText.ts';
 import { Group, Note, Rows } from '../Page.tsx';
 import { useHubState } from './HubsPage.tsx';
-import { MenuFrame } from './MenuLayer.tsx';
+import { MenuFrame } from './MenuFrame.tsx';
 
 /** Naming the Hub on this phone: empty shows the Hub's own name again. */
 function RenameDialog({ pairing, onDone }: { readonly pairing: HubPairingRecord; readonly onDone: () => void }) {
@@ -87,7 +88,7 @@ export function PushSwitch({ pairing }: { readonly pairing: HubPairingRecord }) 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const support = evaluatePushSupport();
-  const refused = useMobileStore((s) => s.pushRefusals[pairing.hubId]);
+  const refused = useMobileStore((s) => s.pushRefusals[pairing.nsKey]);
   const usable = support === 'ready' && Boolean(auth.effectiveVapidPublicKey) && account?.id === pairing.accountId;
   return (
     <>
@@ -123,10 +124,14 @@ function useLeaseMinutes(active: boolean): number | null {
   return active && lease && lease > now ? Math.max(1, Math.ceil((lease - now) / 60_000)) : null;
 }
 
-export function HubPage({ hubId }: { readonly hubId: string }) {
+export function HubPage({ hubId, pairingKey }: { readonly hubId: string; readonly pairingKey?: string }) {
+  const pairing = useMobileStore((s) => s.pairings.find((p) => p.hubId === hubId && (!pairingKey || p.nsKey === pairingKey)) ?? null);
+  return <PairingPage key={pairing ? pairingIdentity(pairing) : hubId} hubId={hubId} pairing={pairing} />;
+}
+
+function PairingPage({ hubId, pairing }: { hubId: string; pairing: HubPairingRecord | null }) {
   const { hub, auth } = useApp();
-  const pairing = useMobileStore((s) => s.pairings.find((p) => p.hubId === hubId) ?? null);
-  const active = useMobileStore((s) => s.activeHubId === hubId);
+  const active = useMobileStore((s) => !!pairing && isSelected(s, pairing));
   const transport = useMobileStore((s) => s.transportKind);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [renaming, setRenaming] = useState(false);
@@ -191,7 +196,7 @@ export function HubPage({ hubId }: { readonly hubId: string }) {
                   type="button"
                   className="primary"
                   onClick={() => {
-                    writeLastChosenHubId(pairing.hubId);
+                    writeLastChosenHubId(pairing.hubId, pairing.nsKey);
                     void hub.connectToHub(pairing);
                   }}
                 >

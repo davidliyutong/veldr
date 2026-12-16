@@ -1,0 +1,53 @@
+name: pricing review
+on:
+  schedule:
+    - cron: '43 4 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        with:
+          package_json_file: renderer/package.json
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.5
+      - run: pnpm -C backend install --prod --frozen-lockfile --ignore-scripts
+      - name: Compare the bundled table with public candidates
+        id: comparison
+        shell: bash
+        run: |
+          sha256sum spec/pricing/pricing.json > review.txt
+          result=0
+          bun backend/scripts/pricecheck.ts --json > review.json || result=$?
+          if [[ -s review.json ]]; then
+            jq '{status,reason,coverage,baseline,candidate,skipped,differ,missing,prefixConflicts,unclassified,incomplete}' review.json | tee -a review.txt
+          fi
+          if [[ "$result" != 0 && "$result" != 1 ]]; then exit "$result"; fi
+          jq -e '.status == "matched" or .status == "review-required"' review.json > /dev/null
+          jq -e '.review.pending | type == "array"' review.json > /dev/null
+          pending=$(jq '.review.pending | length' review.json)
+          echo "pending=$pending" >> "$GITHUB_OUTPUT"
+          jq '{maintainer:.review.maintainer,pending:.review.pending,rejected:(.review.rejected|length),obsolete:(.review.obsolete|length)}' review.json >> review.txt
+          jq -r '.review | "\(.maintainer) — \(.pending|length) pending, \(.rejected|length) rejected, \(.obsolete|length) obsolete. See pricing-review for details."' review.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: pricing-review
+          path: |
+            review.txt
+            review.json
+          retention-days: 14
+          if-no-files-found: error
+      - name: Record completed comparison
+        run: jq '{status,baseline,candidate,coverage}' review.json
+      - name: Flag differences for manual review
+        if: steps.comparison.outputs.pending != '0' && success()
+        run: exit 1

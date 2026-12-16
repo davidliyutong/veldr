@@ -15,125 +15,52 @@
 // "inherit" option follows.
 import { z } from 'zod';
 
-/** The type of a setting's value, as the API lists it. */
-export type SettingType = 'bool' | 'number' | 'string' | 'enum' | 'color' | 'list';
+import type {
+  Control,
+  Requirement,
+  Scope,
+  Section,
+  SettingFields,
+  SettingOwner,
+  SettingPlacement,
+  SettingTarget,
+  SettingType,
+  SettingValue,
+} from '../../../../packages/hub-contract/src/settings.ts';
+export {
+  DOMAINS,
+  domainOf,
+  type Control,
+  type Domain,
+  type Effect,
+  type Entity,
+  type Requirement,
+  type Scope,
+  type Section,
+  type SettingOwner,
+  type SettingType,
+  type SettingValue,
+} from '../../../../packages/hub-contract/src/settings.ts';
 
-/** Which machines may have their own value: none (app), any, or those
- * other than the hub's host. */
-export type Scope = 'app' | 'machine' | 'remote-machine';
+export type Placement = SettingPlacement &
+  Pick<SettingFields, 'section' | 'group' | 'flag' | 'requires' | 'effect' | 'advanced' | 'entity'> & {
+    order?: number;
+    /** Help text for the CLI flag, kept on the hub. */
+    usage?: string;
+  };
 
-/** Which half of the hub owns a setting: the local UI side (stays on the
- * client's host, must have scope 'app') or the backend (shared by every
- * client of that backend, may vary per machine). */
-export type SettingOwner = 'ui' | 'backend';
+export type Setting<T extends SettingValue = SettingValue> = SettingFields<T> &
+  Readonly<SettingTarget> & {
+    readonly schema: z.ZodType<T>;
+    readonly usage?: string;
+  };
 
-export type SettingValue = boolean | number | string | string[];
-
-/** When a change applies, when not at once: the UIs say so beside it
- * ('reload': a change reloads the window, which reads it only when it
- * starts). */
-export type Effect = 'reload' | 'newTerminals' | 'newPanes' | 'newChats' | 'reconnect' | 'restart' | 'coreStart';
-
-/** A setting matters only while another one has one of values (canonical
- * form): the UIs grey it out and say which. */
-export interface Requirement {
-  key: string;
-  values: readonly SettingValue[];
-}
-
-/** The member of a family a setting is about (chat.permissionMode.claude is
- * about the agent claude): its key is the family's key, a dot and id. */
-export interface Entity {
-  kind: 'agent' | 'usageProvider';
-  id: string;
-}
-
-/** How an enum is chosen: its few values side by side, or from a list. */
-export type Control = 'segmented' | 'select';
-
-/** Where a setting goes and what may set it besides the UIs. */
-export interface Placement {
-  /** Which half of the hub owns the setting: 'ui' (scope must be 'app')
-   * or 'backend'. */
-  owner: SettingOwner;
-  /** The section it is shown in; order places it there, group names a
-   * heading within the section. */
-  section: string;
-  order?: number;
-  group?: string;
-  /** Absent: app. */
-  scope?: Scope;
-  /** A command-line flag that sets and locks the setting (its name without
-   * dashes), with usage as its help. */
-  flag?: string;
-  usage?: string;
-  /** Only an administrator of the hub may change it (what opens the hub to
-   * the network: kernel/config/routes.ts refuses others `forbidden`). */
-  admin?: boolean;
-  /** What it needs of other settings to matter. */
-  requires?: readonly Requirement[];
-  /** When a change applies, if not at once. */
-  effect?: Effect;
-  /** For those who know what they change: listed last on its page,
-   * folded. */
-  advanced?: boolean;
-  /** The member of a family it is about. */
-  entity?: Entity;
-}
-
-export interface Setting<T extends SettingValue = SettingValue> {
-  readonly type: SettingType;
-  readonly default: T;
-  /** Checks a value as decoded from JSON and gives its canonical form (a
-   * color in lower case); its first issue's message says why not. */
-  readonly schema: z.ZodType<T>;
-  readonly owner: SettingOwner;
-  readonly scope: Scope;
-  readonly section: string;
-  readonly order: number;
-  readonly group?: string;
-  readonly flag?: string;
-  readonly usage?: string;
-  /** Only an administrator of the hub may change it. */
-  readonly admin?: boolean;
-  /** The values of an enum. */
-  readonly enum?: readonly string[];
-  /** A number's bounds (absent: unbounded); integer refuses fractions;
-   * step is what the UIs' stepper adds (absent: 1). */
-  readonly min?: number;
-  readonly max?: number;
-  readonly integer?: boolean;
-  readonly step?: number;
-  /** A number setting its value may not exceed. */
-  readonly atMost?: string;
-  /** A list's items; length the number it must have (absent: up to
-   * MAX_ITEMS); options the strings the UIs offer, others can be added. */
-  readonly item?: 'string' | 'color';
-  readonly length?: number;
-  readonly options?: readonly string[];
-  /** A string of several lines (the UIs edit it in a text area). */
-  readonly multiline?: boolean;
-  readonly requires?: readonly Requirement[];
-  readonly effect?: Effect;
-  readonly advanced?: boolean;
-  readonly entity?: Entity;
-  /** An enum's vocabulary: settings of the same values share their words
-   * (vocab.<vocab>.<value>) and their control. */
-  readonly vocab?: string;
-  /** An enum's control, when its vocabulary does not decide it. */
-  readonly control?: Control;
-  /** Its set of options grows (a language, a font, a provider, values that
-   * come from data): an enum, or a string the UIs offer a list for. The UIs
-   * choose it from a list, never side by side, however few it has today,
-   * so adding one never changes its control; a growing setting may not be
-   * segmented (definitions refuses it). */
-  readonly growing?: boolean;
-  /** The setting an enum's "inherit" value follows (the UIs show what it
-   * resolves to). */
-  readonly inheritsFrom?: string;
-  /** What other settings an enum's values need ("full" needs
-   * chat.allowFullAccess): the UIs disable such a value and say why. */
-  readonly optionRequires?: Readonly<Record<string, readonly Requirement[]>>;
+/** Also validate declarations supplied through untyped module boundaries. */
+export function settingTarget(owner: SettingOwner, scope: Scope): SettingTarget {
+  if (owner === 'backend') return { owner, scope };
+  if (owner !== 'ui') throw new Error(`settings: invalid owner ${String(owner)}`);
+  if (scope !== 'app') throw new Error(`settings: UI-owned setting must have scope 'app' (got ${scope})`);
+  return { owner, scope };
 }
 
 /** A setting's value type. */
@@ -141,28 +68,6 @@ export type ValueOf<D> = D extends Setting<infer T> ? T : never;
 
 /** Settings by key ("terminal.fontSize"). */
 export type Defs = { readonly [key: string]: Setting };
-
-/** The areas the UIs' navigation gathers the settings' pages in, in their
- * order: General & Appearance, Terminal, AI & Agents, Plugins & Tools,
- * Remote Access & Security, System & Maintenance. */
-export const DOMAINS = ['general', 'terminal', 'ai', 'plugins', 'remote', 'system'] as const;
-export type Domain = (typeof DOMAINS)[number];
-
-/** A group of settings in the UIs, a page of their navigation: in its
- * domain, by order (the UIs' own pages, such as the keyboard shortcuts,
- * take their places among them). A feature's section names its feature
- * (plugin): the UIs say when it is off. */
-export interface Section {
-  id: string;
-  order: number;
-  /** Absent: plugins for a feature's section, general otherwise
-   * (domainOf). */
-  domain?: Domain;
-  plugin?: string;
-}
-
-/** The domain a section's page is in. */
-export const domainOf = (s: Pick<Section, 'domain' | 'plugin'>): Domain => s.domain ?? (s.plugin ? 'plugins' : 'general');
 
 /** What a feature (or the kernel) registers: its sections and settings. */
 export interface Module<S extends Defs = Defs> {
@@ -207,11 +112,8 @@ function setting<T extends SettingValue>(
   type: SettingType,
   schema: z.ZodType<T>,
   o: Options<T>,
-  extra: Partial<Setting<T>> = {},
+  extra: Partial<SettingFields<T>> = {},
 ): Setting<T> {
-  if (o.owner !== 'ui' && o.owner !== 'backend') throw new Error(`settings: invalid owner ${String(o.owner)}`);
-  const scope = o.scope ?? 'app';
-  if (o.owner === 'ui' && scope !== 'app') throw new Error(`settings: UI-owned setting must have scope 'app' (got ${scope})`);
   const check = o.check;
   return {
     type,
@@ -225,13 +127,11 @@ function setting<T extends SettingValue>(
           { when: (p) => p.issues.length === 0 },
         )
       : schema,
-    owner: o.owner,
-    scope,
+    ...settingTarget(o.owner, o.scope ?? 'app'),
     section: o.section,
     order: o.order ?? 0,
     ...(o.group ? { group: o.group } : {}),
     ...(o.flag ? { flag: o.flag, usage: o.usage ?? '' } : {}),
-    ...(o.admin ? { admin: true } : {}),
     ...(o.requires?.length ? { requires: o.requires } : {}),
     ...(o.effect ? { effect: o.effect } : {}),
     ...(o.advanced ? { advanced: true } : {}),

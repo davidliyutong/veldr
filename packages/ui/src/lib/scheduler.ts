@@ -1,0 +1,161 @@
+import { useEffect, useState } from 'react';
+
+/** Default maximum backoff delay for startVisiblePolling after failures. */
+export const DEFAULT_MAX_BACKOFF_MS = 60_000;
+
+/** Whether the page is currently visible (returns true in non-DOM environments). */
+export function isPageVisible(): boolean {
+  if (typeof document === 'undefined') return true;
+  if (document.hidden) return false;
+  return document.visibilityState === undefined || document.visibilityState === 'visible';
+}
+
+// @state visible-scheduling | Window visibility and subscriber | Page hidden, listener removed or task stopped | Resume a visible owner without overlapping a pending poll | Stop timers and release the last document listener | Browser window
+const visListeners = new Set<(visible: boolean) => void>();
+
+function handleVisibilityChange() {
+  const vis = isPageVisible();
+  for (const fn of [...visListeners]) if (visListeners.has(fn)) fn(vis);
+}
+
+/** Subscribes to page visibility transitions; attaches a single shared
+ * document visibilitychange listener only while subscribers exist. */
+export function onVisibilityChange(fn: (visible: boolean) => void): () => void {
+  if (typeof document === 'undefined') return () => {};
+  if (visListeners.size === 0) document.addEventListener('visibilitychange', handleVisibilityChange);
+  const listener = (visible: boolean) => fn(visible);
+  visListeners.add(listener);
+  return () => {
+    visListeners.delete(listener);
+    if (visListeners.size === 0) document.removeEventListener('visibilitychange', handleVisibilityChange);
+  };
+}
+
+export interface VisiblePollingOptions {
+  /** Maximum wait between polls after consecutive failures (default 60_000).
+   * Pass a value <= ms (e.g. ms or 0) to disable exponential backoff. */
+  maxBackoffMs?: number;
+  /** Run poll immediately on start when the page is visible (default false). */
+  immediate?: boolean;
+  /** Trigger a fresh poll immediately when the page becomes visible again (default true). */
+  runOnShow?: boolean;
+}
+
+type PollState = { kind: 'paused' | 'running' | 'stopped' } | { kind: 'waiting'; timer: ReturnType<typeof setTimeout> };
+
+// A running poll owns the next scheduling decision, even across hide/show.
+export function startVisiblePolling(ms: number, poll: () => unknown, opts: VisiblePollingOptions = {}): () => void {
+  const base = Math.max(1, ms);
+  const max = Math.max(base, opts.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS);
+  let wait = base;
+  let phase: PollState = { kind: 'paused' };
+  function transition(next: PollState) {
+    if (phase.kind === 'waiting') clearTimeout(phase.timer);
+    phase = next;
+  }
+  function schedule() {
+    transition(isPageVisible() ? { kind: 'waiting', timer: setTimeout(run, wait) } : { kind: 'paused' });
+  }
+  function finish(ok: boolean) {
+    if (phase.kind !== 'running') return;
+    wait = ok ? base : Math.min(wait * 2, max);
+    schedule();
+  }
+  function run() {
+    if (!isPageVisible()) return transition({ kind: 'paused' });
+    transition({ kind: 'running' });
+    try {
+      const result = poll();
+      if (typeof (result as PromiseLike<unknown> | undefined)?.then === 'function')
+        Promise.resolve(result).then(
+          () => finish(true),
+          () => finish(false),
+        );
+      else finish(true);
+    } catch {
+      finish(false);
+    }
+  }
+  const unsubscribe = onVisibilityChange((visible) => {
+    if (!visible && phase.kind === 'waiting') transition({ kind: 'paused' });
+    else if (visible && phase.kind === 'paused') {
+      if (opts.runOnShow === false) schedule();
+      else run();
+    }
+  });
+  if (opts.immediate) run();
+  else schedule();
+  return () => {
+    transition({ kind: 'stopped' });
+    unsubscribe();
+  };
+}
+
+interface SharedClock {
+  listeners: Set<(time: number) => void>;
+  stop(): void;
+}
+
+const clocks = new Map<number, SharedClock>();
+
+function sharedClock(step: number): SharedClock {
+  const listeners = new Set<(time: number) => void>();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const pause = () => {
+    clearInterval(timer);
+    timer = undefined;
+  };
+  const tick = () => {
+    if (!isPageVisible()) return pause();
+    const now = Date.now();
+    for (const fn of [...listeners]) if (listeners.has(fn)) fn(now);
+  };
+  const resume = () => {
+    timer ??= setInterval(tick, step);
+  };
+  const unsubscribe = onVisibilityChange((visible) => {
+    if (!visible) return pause();
+    resume();
+    tick();
+  });
+  if (isPageVisible()) resume();
+  return {
+    listeners,
+    stop() {
+      pause();
+      unsubscribe();
+    },
+  };
+}
+
+function useSharedClock(active: boolean, stepMs: number): number {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!active) return;
+    const step = Math.max(1, Math.floor(stepMs));
+    const clock = clocks.get(step) ?? sharedClock(step);
+    clocks.set(step, clock);
+    clock.listeners.add(setNow);
+    setNow(Date.now());
+    return () => {
+      clock.listeners.delete(setNow);
+      if (!clock.listeners.size) {
+        clocks.delete(step);
+        clock.stop();
+      }
+    };
+  }, [active, stepMs]);
+  return now;
+}
+
+/** Shared 1s clock (Unix ms) ref-counted across all active subscribers and
+ * paused automatically whenever the page is hidden or no subscriber is active. */
+export function useSecondTick(active: boolean): number {
+  return useSharedClock(active, 1000);
+}
+
+/** Shared relative-time clock (Unix ms, default 30s step) ref-counted across
+ * all active subscribers and paused whenever the page is hidden or unused. */
+export function useMinuteClock(active: boolean, stepMs = 30_000): number {
+  return useSharedClock(active, stepMs);
+}

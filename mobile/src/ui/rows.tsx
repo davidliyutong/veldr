@@ -6,12 +6,12 @@
 // sheet of its actions; while its list selects (app/selectMode.ts) it is a
 // check mark that a tap or a hold sets or clears, and opens nothing.
 import { BellOff, MoreHorizontal, SquareTerminal } from 'lucide-react';
-import { AgentIcon } from '../../../web/src/components/AgentIcon.tsx';
-import { StatusDot as DesktopStatusDot } from '../../../web/src/components/StatusDot.tsx';
-import '../../../web/src/styles/status-dots.css';
-import { IconButton } from '../../../web/src/ui/IconButton.tsx';
-import { ListRow } from '../../../web/src/ui/ListRow.tsx';
-import { since } from '../../../web/src/ui/time.ts';
+import { AgentIcon } from '@workspace/session-views/components/AgentIcon';
+import { StatusDot as DesktopStatusDot } from '@workspace/session-views/components/StatusDot';
+import '@workspace/session-views/styles/status-dots.css';
+import { IconButton } from '@workspace/ui/IconButton';
+import { ListRow } from '@workspace/ui/ListRow';
+import { since } from '@workspace/ui/time';
 import { t } from '../i18n/index.ts';
 import type { AgentStatus, WorkspaceAgentItem, WorkspaceTerminalItem } from '../model/workspaces.ts';
 import { useLongPress } from './longPress.ts';
@@ -21,7 +21,7 @@ import { CheckMark } from './Selecting.tsx';
 export const agentStatusText = (s: AgentStatus): string => t(`agentStatus.${s}`);
 
 /** An agent's state (a chat's or a terminal's) as the desktop app draws it
- * (web/src/components/StatusDot.tsx): the accent for one waiting for the
+ * (packages/session-views/src/components/StatusDot.tsx): the accent for one waiting for the
  * user, working's and done's colors, idle's grey. */
 export function AgentDot({ status }: { readonly status: AgentStatus }) {
   return <DesktopStatusDot status={status} title={agentStatusText(status)} labelled />;

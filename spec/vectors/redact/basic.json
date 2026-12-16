@@ -1,5 +1,5 @@
 {
-  "description": "Shared SecretRedactor vectors verified byte-for-byte by backend/shared/lib/redact.ts and web/src/lib/redact.ts",
+  "description": "SecretRedactor vectors for @workspace/redaction",
   "textCases": [
     {
       "name": "preserves multiline stack trace and indentation while redacting tokens",

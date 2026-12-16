@@ -2,6 +2,9 @@
 // Re-exports shared L0 types & helpers from `backend/shared/proto/hublink/transport.ts`.
 
 import {
+  firstControl,
+  DEFAULT_PENDING_BYTES,
+  LaneReceiver,
   LANE_CLASSES,
   LANE_ID,
   MIN_MAX_MESSAGE,
@@ -12,7 +15,18 @@ import {
   type Transport as BaseTransport,
 } from '../../../backend/shared/proto/hublink/transport.ts';
 
-export { LANE_CLASSES, LANE_ID, MIN_MAX_MESSAGE, isSinglePipe, laneFromId, type Lane, type LaneClass };
+export {
+  firstControl,
+  DEFAULT_PENDING_BYTES,
+  LaneReceiver,
+  LANE_CLASSES,
+  LANE_ID,
+  MIN_MAX_MESSAGE,
+  isSinglePipe,
+  laneFromId,
+  type Lane,
+  type LaneClass,
+};
 
 export type MobileTransportKind = 'rtc' | 'wss' | 'memory';
 

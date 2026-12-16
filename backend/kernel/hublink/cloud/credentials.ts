@@ -1,73 +1,48 @@
-// Atomic, symlink-safe 0600 persistence for Cloud credentials (`<data>/hub-cloud.json`).
-import { randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+// @state cloud-credentials | Hub and Cloud URL | login, logout, URL change or linked-device revocation | reload only regular files and check origin before reuse | disconnect removes persisted credentials | Cloud account binding and linked device keys
+import { lstatSync, unlinkSync } from 'node:fs';
+import { readPrivateJson, write } from '#shared/host/userfile.ts';
 import { normalizeX25519Pubkey } from '../../devices/index.ts';
 import { cloudUrlRefusal, normalizeCloudUrl } from '../listen.ts';
-import { isRecord, type CloudCredentials } from './types.ts';
+import { z } from 'zod';
+import type { CloudCredentials } from './types.ts';
 
-interface PersistedCloudFile {
-  version?: 1;
-  url: string;
-  token: string;
-  user: {
-    id: string;
-    username: string;
-    email?: string | null;
-    displayName?: string | null;
-  };
-  savedAt: number;
-  cloudDevices?: Record<string, string>;
-}
+const persistedCloudFile = z.object({
+  version: z.literal(1).optional(),
+  url: z
+    .string()
+    .trim()
+    .min(1)
+    .refine((url) => !cloudUrlRefusal(url)),
+  token: z.string().refine((token) => !!token.trim()),
+  user: z.object({
+    id: z.string().min(1),
+    username: z.string().min(1),
+    email: z.string().nullable().catch(null),
+    displayName: z.string().nullable().catch(null),
+  }),
+  savedAt: z.number().catch(() => Date.now()),
+  cloudDevices: z.record(z.string(), z.unknown()).catch({}).default({}),
+});
 
 /** Loads persisted Cloud credentials from `filePath` (refuses symlinks, enforces mode 0600). */
 export function loadCloudCredentials(filePath: string): CloudCredentials | null {
   if (!filePath) return null;
-  const st = lstatSync(filePath, { throwIfNoEntry: false });
-  if (!st) return null;
-  if (!st.isFile()) throw new Error(`${filePath}: not a regular file`);
-  if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
-    chmodSync(filePath, 0o600);
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(filePath, 'utf8'));
-  } catch (e) {
-    throw new Error(`${filePath}: invalid JSON: ${(e as Error).message}`);
-  }
-  if (!isRecord(parsed)) throw new Error(`${filePath}: expected JSON object`);
-  const d = parsed as Partial<PersistedCloudFile>;
-  if (d.version !== undefined && d.version !== 1) throw new Error(`${filePath}: unsupported credentials version ${String(d.version)}`);
-  if (typeof d.url !== 'string' || !d.url.trim() || cloudUrlRefusal(d.url.trim())) {
-    throw new Error(`${filePath}: invalid cloud url`);
-  }
-  if (typeof d.token !== 'string' || !d.token.trim()) {
-    throw new Error(`${filePath}: invalid token`);
-  }
-  if (!isRecord(d.user) || typeof d.user.id !== 'string' || !d.user.id || typeof d.user.username !== 'string' || !d.user.username) {
-    throw new Error(`${filePath}: invalid user`);
-  }
-  const savedAt = typeof d.savedAt === 'number' && Number.isFinite(d.savedAt) ? d.savedAt : Date.now();
+  const parsed = readPrivateJson(filePath);
+  if (parsed === undefined) return null;
+  const result = persistedCloudFile.safeParse(parsed);
+  if (!result.success) throw new Error(`${filePath}: invalid ${String(result.error.issues[0]?.path[0] ?? 'credentials')}`);
+  const { url, token, user, savedAt, cloudDevices: devices } = result.data;
   const cloudDevices: Record<string, string> = {};
-  if (isRecord(d.cloudDevices)) {
-    for (const [k, v] of Object.entries(d.cloudDevices)) {
-      const hex = normalizeX25519Pubkey(k);
-      if (hex && typeof v === 'string' && v.trim()) {
-        cloudDevices[hex] = v.trim();
-      }
-    }
+  for (const [key, value] of Object.entries(devices)) {
+    const hex = normalizeX25519Pubkey(key);
+    if (hex && typeof value === 'string' && value.trim()) cloudDevices[hex] = value.trim();
   }
   return {
-    url: normalizeCloudUrl(d.url),
-    token: d.token,
-    user: {
-      id: d.user.id,
-      username: d.user.username,
-      email: typeof d.user.email === 'string' ? d.user.email : null,
-      displayName: typeof d.user.displayName === 'string' ? d.user.displayName : null,
-    },
+    url: normalizeCloudUrl(url),
+    token,
+    user,
     savedAt,
-    ...(Object.keys(cloudDevices).length > 0 ? { cloudDevices } : {}),
+    ...(Object.keys(cloudDevices).length ? { cloudDevices } : {}),
   };
 }
 
@@ -78,10 +53,7 @@ export function saveCloudCredentials(filePath: string, creds: CloudCredentials):
   if (existing && !existing.isFile()) {
     throw new Error(`${filePath}: refusing to overwrite non-regular file`);
   }
-  const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmp = join(dir, `.hub-cloud-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
-  const payload: PersistedCloudFile = {
+  const payload: z.input<typeof persistedCloudFile> = {
     version: 1,
     url: normalizeCloudUrl(creds.url),
     token: creds.token,
@@ -94,31 +66,7 @@ export function saveCloudCredentials(filePath: string, creds: CloudCredentials):
     savedAt: creds.savedAt,
     ...(creds.cloudDevices && Object.keys(creds.cloudDevices).length > 0 ? { cloudDevices: { ...creds.cloudDevices } } : {}),
   };
-  let fd = -1;
-  try {
-    fd = openSync(tmp, 'wx', 0o600);
-    writeSync(fd, JSON.stringify(payload, null, 2) + '\n', 0, 'utf8');
-    fsyncSync(fd);
-    closeSync(fd);
-    fd = -1;
-    if (process.platform !== 'win32') chmodSync(tmp, 0o600);
-    renameSync(tmp, filePath);
-    if (process.platform !== 'win32') chmodSync(filePath, 0o600);
-  } catch (err) {
-    if (fd >= 0) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore close error
-      }
-    }
-    try {
-      unlinkSync(tmp);
-    } catch {
-      // ignore cleanup error
-    }
-    throw err;
-  }
+  write(filePath, JSON.stringify(payload, null, 2) + '\n');
 }
 
 /** Removes persisted Cloud credentials file when present (refuses symlinks). */

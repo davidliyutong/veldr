@@ -5,17 +5,15 @@
 // clock of vitest (timers and Date frozen; real setImmediate flushes React,
 // IndexedDB, WebCrypto, and in-process Hub microtasks without wall-clock drift).
 import { act } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateX25519KeyPair } from '../../../backend/shared/proto/hublink/crypto.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '../../../backend/shared/proto/hublink/hello.ts';
 import { openClientSession } from '../../../backend/shared/proto/hublink/session.ts';
 import type { Transport as BackendTransport } from '../../../backend/shared/proto/hublink/transport.ts';
-import { App } from '../App.tsx';
+import type { MobileAppProps } from '../App.tsx';
 import type { ConnectRtc } from '../app/useMobileHub.ts';
 import { MobileCloudClient, type CloudUser } from '../auth/index.ts';
 import { t } from '../i18n/index.ts';
-import type { MobileOpsClient } from '../ops/index.ts';
 import { ChatChannel, TermChannel, type HubChannelHost } from '../ops/hubChannels.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import {
@@ -29,42 +27,30 @@ import type { BrowserWebRtcConnectOptions, BrowserWebRtcTransport, HublinkChanne
 import { HOME_STACK } from '../app/nav.ts';
 import { LAST_CHOSEN_HUB_KEY, writeLastChosenHubId } from '../app/helpers.ts';
 import { navigate } from '../app/navigation.ts';
-import { createFakeLink } from './fakeLink.ts';
-import { hubRig, type Cleanups, type HubRig } from './hubRig.ts';
+import { appFixture, attachFakeLink } from './appFixture.tsx';
+import { hubRig, pairedPhone, type Cleanups, type HubRig } from './hubRig.ts';
 import { button, elapse, flushAct, row, startAt, until, useFakeClock } from './screens.ts';
 import { teardown } from './teardown.ts';
 import { currentRun, stillRunning } from './testRun.ts';
 
-let root: Root | null = null;
-let container: HTMLDivElement | null = null;
+const app = appFixture();
 const cleanups: Cleanups = [];
 
 /** The run of the test now (testRun.ts): its helpers act only in it. */
 let run = 0;
 
-beforeEach(() => {
-  run = currentRun();
-  useFakeClock();
-});
-
 let visibility: DocumentVisibilityState = 'visible';
 
 beforeEach(() => {
+  run = currentRun();
+  useFakeClock();
   visibility = 'visible';
   Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
 });
 
 afterEach(() =>
   teardown(
-    () => {
-      const r = root;
-      root = null;
-      if (r) act(() => r.unmount());
-    },
-    () => {
-      container?.remove();
-      container = null;
-    },
+    app.unmount,
     async () => {
       // Each cleanup runs, also after one that failed.
       await teardown(...cleanups.splice(0).reverse());
@@ -92,90 +78,12 @@ async function fire(target: EventTarget, type: string): Promise<void> {
   });
 }
 
-function resetStore(): void {
-  useMobileStore.getState().resetNamespaceData();
-  startAt();
-  useMobileStore.setState({
-    locale: 'en',
-    account: null,
-    pairings: [],
-    activeHubId: null,
-    connectionStatus: 'disconnected',
-    transportKind: null,
-    noiseVerified: false,
-    uncertainActions: [],
-    statusMessage: null,
-  });
-}
-
-/** A phone paired directly with each rig (its WSS URL `wss://<name>.test/hublink`); the
- * first rig is the Hub it connected to last. */
-async function phonePairedWith(rigs: ReadonlyArray<readonly [string, HubRig]>) {
-  const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
-  const keys = await generateMobileDeviceKeyBundle(LOCAL_ACCOUNT_ID);
-  await store.saveDeviceKeys(keys);
-  for (const [i, [name, rig]] of rigs.entries()) {
-    const dev = rig.devices.register({ pubkey: keys.noisePublicKeyRaw, name: 'Phone', user: 'owner', deviceClass: 'mobile' });
-    await store.savePairing({
-      accountId: LOCAL_ACCOUNT_ID,
-      hubId: rig.identity.hubId,
-      hubName: name,
-      hubPubkey: rig.offer().key,
-      deviceId: dev.id,
-      deviceName: 'Phone',
-      directEndpoints: [{ kind: 'wss', url: `wss://${name}.test/hublink`, priority: 0 }],
-      pushRoutingId: null,
-      pushPubkey: null,
-      pairedAt: 100 - i,
-      revoked: false,
-    });
-    await store.saveSession({
-      accountId: LOCAL_ACCOUNT_ID,
-      hubId: rig.identity.hubId,
-      leaseId: null,
-      leaseToken: null,
-      leaseExpiresAt: null,
-      lastTransportKind: 'wss',
-      lastConnectedAt: 5000 - i,
-      uncertainActions: [],
-    });
-  }
-  const connectWss = (url: string) => {
-    const rig = rigs.find(([name]) => url.includes(`${name}.test`))?.[1];
-    if (!rig) return Promise.reject(new Error(`no Hub at ${url}`));
-    return rig.connectTransport(url);
-  };
-  return { store, keys, connectWss };
-}
-
 type ConnectWss = (url: string) => ReturnType<HubRig['connectTransport']>;
 
-async function mount(
-  store: MobileNamespaceStore,
-  connectWss: ConnectWss,
-  extra: {
-    readonly cloud?: MobileCloudClient | null;
-    readonly connectRtc?: ConnectRtc;
-    readonly onOpsClientReady?: (c: MobileOpsClient) => void;
-    readonly autoConnect?: boolean;
-  } = {},
-) {
-  resetStore();
-  container = document.createElement('div');
-  document.body.appendChild(container);
-  root = createRoot(container);
-  await act(async () => {
-    root!.render(
-      <App
-        cloud={extra.cloud ?? null}
-        store={store}
-        connectWss={connectWss}
-        connectRtc={extra.connectRtc}
-        onOpsClientReady={extra.onOpsClientReady}
-        autoConnect={extra.autoConnect}
-      />,
-    );
-  });
+function mount(store: MobileNamespaceStore, connectWss: ConnectWss, extra: MobileAppProps = {}) {
+  useMobileStore.setState({ ...useMobileStore.getInitialState(), locale: 'en' });
+  startAt();
+  return app.mount({ cloud: null, ...extra, store, connectWss });
 }
 
 /** A desktop app's session on rig, taking one of its slots. */
@@ -202,9 +110,9 @@ describe('which Hub the phone reconnects to', () => {
   it('switching to another Hub never connects back to the one left', async () => {
     const lab = hubRig(cleanups);
     const home = hubRig(cleanups);
-    const phone = await phonePairedWith([
-      ['lab', lab],
-      ['home', home],
+    const phone = await pairedPhone([
+      ['lab', lab, 5000],
+      ['home', home, 4999],
     ]);
     await mount(phone.store, phone.connectWss);
     await until(() => state().connectionStatus === 'connected');
@@ -212,7 +120,7 @@ describe('which Hub the phone reconnects to', () => {
 
     // Menu › Hubs › home › Connect.
     act(() => navigate({ page: 'menu', menu: 'hub', hubId: home.identity.hubId }));
-    await act(async () => button(container!, t('hubs.connect'))!.click());
+    await act(async () => button(app.container, t('hubs.connect'))!.click());
     await until(() => state().connectionStatus === 'connected' && state().activeHubId === home.identity.hubId);
 
     await elapse(60_000);
@@ -225,12 +133,12 @@ describe('which Hub the phone reconnects to', () => {
 
   it('disconnecting stops reconnecting, and the Hub drops the session', async () => {
     const lab = hubRig(cleanups);
-    const phone = await phonePairedWith([['lab', lab]]);
+    const phone = await pairedPhone([['lab', lab]]);
     await mount(phone.store, phone.connectWss);
     await until(() => state().connectionStatus === 'connected');
 
     act(() => navigate({ page: 'menu', menu: 'hub', hubId: lab.identity.hubId }));
-    await act(async () => button(container!, t('hubs.disconnect'))!.click());
+    await act(async () => button(app.container, t('hubs.disconnect'))!.click());
     await until(() => lab.server.activeSessionCount === 0);
     await show('hidden');
     await show('visible');
@@ -243,9 +151,9 @@ describe('which Hub the phone reconnects to', () => {
   it('prefers the Hub the user last explicitly chose at boot over lastConnectedAt', async () => {
     const lab = hubRig(cleanups);
     const home = hubRig(cleanups);
-    const phone = await phonePairedWith([
-      ['lab', lab],
-      ['home', home],
+    const phone = await pairedPhone([
+      ['lab', lab, 5000],
+      ['home', home, 4999],
     ]);
     // lab has newer lastConnectedAt (5000 vs 4999), but user explicitly chose home.
     writeLastChosenHubId(home.identity.hubId);
@@ -261,7 +169,7 @@ describe('connecting again with backoff', () => {
   it('retries a first connection the Hub closes in the handshake, 1 s doubling, until it gets in', async () => {
     const lab = hubRig(cleanups, { server: { maxSessions: 1 } });
     const desk = await desktopSession(lab);
-    const phone = await phonePairedWith([['lab', lab]]);
+    const phone = await pairedPhone([['lab', lab]]);
     const attempts = () => lab.urls.filter((u) => u.includes('lab.test')).length;
     let dropped = 0;
     await mount(phone.store, async (url) => {
@@ -326,7 +234,7 @@ describe('connecting again with backoff', () => {
 
   it('says the Hub’s key may have changed when it keeps closing handshakes for no reason', async () => {
     const lab = hubRig(cleanups);
-    const phone = await phonePairedWith([['lab', lab]]);
+    const phone = await pairedPhone([['lab', lab]]);
     // The Hub reads the first message under another key: it closes without a word.
     const other = hubRig(cleanups);
     let dropped = 0;
@@ -342,22 +250,23 @@ describe('connecting again with backoff', () => {
     await until(() => dropped === 3 && state().statusMessage === t('status.keyMaybeChanged'));
     expect(state().connectionStatus).toBe('reconnecting');
     // Retrying may not fix it: the notice leads to the Hub's page too.
-    const notice = container!.querySelector('[data-connection="reconnecting"]')!;
+    const notice = app.container.querySelector('[data-connection="reconnecting"]')!;
     expect(button(notice, t('connection.retryNow'))).toBeDefined();
     await act(async () => button(notice, t('connection.manage'))!.click());
-    expect(state().nav.at(-1)).toEqual({ page: 'menu', menu: 'hub', hubId: lab.identity.hubId });
+    const pairing = await phone.store.getPairing(LOCAL_ACCOUNT_ID, lab.identity.hubId);
+    expect(state().nav.at(-1)).toEqual({ page: 'menu', menu: 'hub', hubId: lab.identity.hubId, pairingKey: pairing!.nsKey });
   });
 
   it('a notification of a Hub not paired here leads to the Hubs page, saying why, instead of waiting for it', async () => {
     const lab = hubRig(cleanups);
-    const phone = await phonePairedWith([['lab', lab]]);
+    const phone = await pairedPhone([['lab', lab]]);
     await mount(phone.store, phone.connectWss);
     await until(() => state().connectionStatus === 'connected');
     await act(async () => {
       window.dispatchEvent(new CustomEvent('mobile:open-target', { detail: { hubId: 'hub_removed', machineId: 'm1', chatId: 'c1' } }));
     });
     expect(state().nav.at(-1)).toEqual({ page: 'menu', menu: 'hubs' });
-    expect(container!.querySelector('[data-note="signIn"]')!.textContent).toBe(t('hubs.noteSignIn'));
+    expect(app.container.querySelector('[data-note="signIn"]')!.textContent).toBe(t('hubs.noteSignIn'));
     // Still on the Hub it was on.
     expect(state().activeHubId).toBe(lab.identity.hubId);
     expect(lab.urls).toHaveLength(1);
@@ -445,6 +354,46 @@ describe('a cloud pairing over WebRTC', () => {
     return { store, cloud, calls, transports, connectRtc, connectWss, wssCalls, requests, device: dev };
   }
 
+  it.each(['direct', 'cloud', 'recent'])('restores the %s route without guessing the Cloud account during boot', async (choice) => {
+    const lab = hubRig(cleanups);
+    const phone = await cloudPhone(lab);
+    const { store, pairings, connectWss } = await pairedPhone([['lab', lab]], phone.store);
+    const direct = pairings[0]!;
+    const cloud = (await store.getPairing(USER.id, direct.hubId))!;
+    const other = await store.savePairing({ ...cloud, accountId: 'different', hubName: 'Private' });
+    await store.updateSession(other, { transport: 'rtc', connectedAt: 6000, leaseExpiresAt: null });
+    await store.updateSession(cloud, { transport: 'rtc', connectedAt: 5000, leaseExpiresAt: null });
+    const target = choice === 'direct' ? direct : cloud;
+    if (choice !== 'recent') writeLastChosenHubId(target.hubId, target.nsKey);
+
+    let finish!: () => void;
+    vi.spyOn(phone.cloud, 'getMe').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ user: USER, mfa_pending: false });
+        }),
+    );
+    const { opsClient } = await mount(store, (url) => (url.includes('unreachable') ? phone.connectWss(url) : connectWss(url)), {
+      cloud: phone.cloud,
+      connectRtc: phone.connectRtc,
+    });
+    await until(() => !!finish);
+    expect(state().account).toBeNull();
+    expect(state().pairings.map((p) => p.nsKey)).toEqual([direct.nsKey]);
+    expect(phone.calls).toHaveLength(0);
+    if (choice === 'direct') await until(() => opsClient.connected);
+    else expect(lab.urls).toEqual([]);
+    const early = opsClient.connectionId;
+
+    await act(async () => finish());
+    await until(() => state().pairings.length === 2 && state().connectionStatus === 'connected');
+    expect(state().activePairingKey).toBe(target.nsKey);
+    expect(state().pairings).not.toContainEqual(other);
+    expect(lab.urls).toHaveLength(1);
+    if (choice === 'direct') expect(opsClient.connectionId).toBe(early);
+    else expect(phone.calls).toHaveLength(1);
+  });
+
   it('says on its notification switch when the Hub refuses the phone’s target', async () => {
     const lab = hubRig(cleanups);
     const phone = await cloudPhone(lab, { push: true });
@@ -452,9 +401,10 @@ describe('a cloud pairing over WebRTC', () => {
     lab.devices.setPushKey(phone.device.id, (await generateScopedPushKey('other', 'acc_1', lab.identity.hubId)).publicKeyB64Url);
     await mount(phone.store, phone.connectWss, { cloud: phone.cloud, connectRtc: phone.connectRtc });
     await until(() => state().connectionStatus === 'connected');
-    await until(() => state().pushRefusals[lab.identity.hubId] === 'push_key_mismatch');
+    const paired = state().pairings.find((p) => p.hubId === lab.identity.hubId && p.accountId === USER.id)!;
+    await until(() => state().pushRefusals[paired.nsKey] === 'push_key_mismatch');
     act(() => navigate({ page: 'menu', menu: 'hub', hubId: lab.identity.hubId }));
-    expect(container!.textContent).toContain(t('push.hubRefused', { reason: '' }).split('(')[0]!.trim());
+    expect(app.container.textContent).toContain(t('push.hubRefused', { reason: '' }).split('(')[0]!.trim());
   });
 
   it('removing it ends its lock-screen notifications: the Hub forgets the target, the Cloud the registration, the browser the subscription', async () => {
@@ -480,7 +430,7 @@ describe('a cloud pairing over WebRTC', () => {
     await until(() => lab.devices.pushOf(phone.device.id)?.routingId === 'rt_phone');
 
     act(() => navigate({ page: 'menu', menu: 'hub', hubId: lab.identity.hubId }));
-    await act(async () => (row(container!, 'remove')!.querySelector('.ui-row-main') as HTMLButtonElement).click());
+    await act(async () => (row(app.container, 'remove')!.querySelector('.ui-row-main') as HTMLButtonElement).click());
     const dialog = document.querySelector('.modal.dialog') as HTMLElement;
     expect(dialog.textContent).toContain(t('hubs.removeBody'));
     expect(document.activeElement?.textContent).toBe(t('dialog.cancel'));
@@ -511,6 +461,9 @@ describe('a cloud pairing over WebRTC', () => {
     await elapse(1_000);
     await until(() => state().connectionStatus === 'connected');
     expect(phone.calls).toHaveLength(2);
+    // A delayed revocation belongs to the expired lease, even on the same Hub.
+    act(() => phone.calls[0]!.onRevoked?.('device_revoked'));
+    expect(state().connectionStatus).toBe('connected');
   });
 
   it('stops for good when Cloud revokes the phone', async () => {
@@ -544,9 +497,9 @@ describe('a cloud pairing over WebRTC', () => {
       },
     });
     await mount(phone.store, phone.connectWss, { cloud: signedOutCloud, connectRtc: phone.connectRtc });
-    await until(() => container!.textContent!.includes(t('home.signInTitle')));
-    expect(container!.textContent).not.toContain(t('home.pairTitle'));
-    await act(async () => button(container!, t('auth.signIn'))!.click());
+    await until(() => app.container.textContent!.includes(t('home.signInTitle')));
+    expect(app.container.textContent).not.toContain(t('home.pairTitle'));
+    await act(async () => button(app.container, t('auth.signIn'))!.click());
     expect(state().nav.at(-1)).toEqual({ page: 'menu', menu: 'hubs' });
   });
 
@@ -570,8 +523,8 @@ describe('a cloud pairing over WebRTC', () => {
       },
     });
     await mount(phone.store, phone.connectWss, { cloud: flakyCloud, connectRtc: phone.connectRtc });
-    await until(() => container!.textContent!.includes(t('home.cloudUnreachable')));
-    expect(container!.textContent).not.toContain(t('home.pairTitle'));
+    await until(() => app.container.textContent!.includes(t('home.cloudUnreachable')));
+    expect(app.container.textContent).not.toContain(t('home.pairTitle'));
 
     // Network comes back: online event retries Cloud auth and connects to the stored Cloud Hub.
     online = true;
@@ -584,7 +537,7 @@ describe('a cloud pairing over WebRTC', () => {
 describe('the page going away and coming back', () => {
   it('keeps the session across a short trip away, which a PING confirms', async () => {
     const lab = hubRig(cleanups);
-    const phone = await phonePairedWith([['lab', lab]]);
+    const phone = await pairedPhone([['lab', lab]]);
     await mount(phone.store, phone.connectWss);
     await until(() => state().connectionStatus === 'connected');
 
@@ -599,7 +552,7 @@ describe('the page going away and coming back', () => {
 
   it('coming back to a session that died while away connects anew, in place of the dead one', async () => {
     const lab = hubRig(cleanups);
-    const phone = await phonePairedWith([['lab', lab]]);
+    const phone = await pairedPhone([['lab', lab]]);
     await mount(phone.store, phone.connectWss);
     await until(() => state().connectionStatus === 'connected');
 
@@ -618,7 +571,7 @@ describe('the page going away and coming back', () => {
 
   it('pagehide ends the session so the Hub frees its slot at once; pageshow connects again', async () => {
     const lab = hubRig(cleanups);
-    const phone = await phonePairedWith([['lab', lab]]);
+    const phone = await pairedPhone([['lab', lab]]);
     await mount(phone.store, phone.connectWss);
     await until(() => state().connectionStatus === 'connected');
 
@@ -635,7 +588,7 @@ describe('the page going away and coming back', () => {
 
   it('a drop while hidden waits for the page to come back instead of retrying meanwhile', async () => {
     const lab = hubRig(cleanups);
-    const phone = await phonePairedWith([['lab', lab]]);
+    const phone = await pairedPhone([['lab', lab]]);
     await mount(phone.store, phone.connectWss);
     await until(() => state().connectionStatus === 'connected');
 
@@ -656,9 +609,8 @@ describe('a terminal agent the Hub says is gone', () => {
    * Code waiting in its terminal t9, as reading its layout told it. */
   async function phoneWithAgent() {
     const lab = hubRig(cleanups);
-    const phone = await phonePairedWith([['lab', lab]]);
-    let ops: MobileOpsClient | null = null;
-    await mount(phone.store, phone.connectWss, { onOpsClientReady: (c) => (ops = c) });
+    const phone = await pairedPhone([['lab', lab]]);
+    const { opsClient: ops } = await mount(phone.store, phone.connectWss);
     await until(() => state().connectionStatus === 'connected');
     await elapse(1_100);
     act(() =>
@@ -667,7 +619,7 @@ describe('a terminal agent the Hub says is gone', () => {
         terminalRecords: { m1: { t9: { address: 't9', state: 'live', title: 'refactor', agent: 'claude', agent_status: 'blocked' } } },
       }),
     );
-    const invokes = vi.spyOn(ops!, 'invoke');
+    const invokes = vi.spyOn(ops, 'invoke');
     const reads = () =>
       invokes.mock.calls.filter(([op]) => op === 'terminal.layout').map(([, params]) => (params as { machineId?: string })?.machineId);
     const clearReads = () => invokes.mockClear();
@@ -725,7 +677,7 @@ describe('attaching again to what the Hub ended', () => {
   it('a chat the Hub detached is attached again with backoff while it is shown', async () => {
     vi.spyOn(Math, 'random').mockReturnValue(0.5);
     const lab = hubRig(cleanups);
-    const phone = await phonePairedWith([['lab', lab]]);
+    const phone = await pairedPhone([['lab', lab]]);
     let subscribes = 0;
     let settled = 0;
     await mount(phone.store, phone.connectWss, {
@@ -789,14 +741,13 @@ describe('attaching again to what the Hub ended', () => {
 
 describe('what the phone missed while away', () => {
   it('reading the Hub again tells a change to blocked that no live event told', async () => {
-    let ops: MobileOpsClient | null = null;
-    await mount(new MobileNamespaceStore(new MemoryIndexedDbDriver()), () => Promise.reject(new Error('unused')), {
-      autoConnect: false,
-      onOpsClientReady: (c) => (ops = c),
-    });
+    const { opsClient: ops } = await mount(
+      new MobileNamespaceStore(new MemoryIndexedDbDriver()),
+      () => Promise.reject(new Error('unused')),
+      { autoConnect: false },
+    );
     act(() => useMobileStore.setState({ activeHubId: 'hub_away', connectionStatus: 'connected' }));
-    const fake = createFakeLink();
-    ops!.attachLink(fake.link);
+    const fake = attachFakeLink(ops);
 
     /** Reads the Hub (the menu's refresh, as a reconnect's resume does), its
      * one machine's terminal t9 running Claude Code at status: read with the
@@ -804,15 +755,17 @@ describe('what the phone missed while away', () => {
     const readHub = async (status: string) => {
       const before = fake.sent.length;
       await act(async () => {
-        if (!row(container!, 'refresh')) navigate({ page: 'menu', menu: 'root' });
+        if (!row(app.container, 'refresh')) navigate({ page: 'menu', menu: 'root' });
       });
       await act(async () => {
-        (row(container!, 'refresh')!.querySelector('.ui-row-main') as HTMLButtonElement).click();
+        (row(app.container, 'refresh')!.querySelector('.ui-row-main') as HTMLButtonElement).click();
+      });
+      await act(async () => {
+        fake.sent.findLast((s) => s.op === 'inbox.subscribe')!.resolve({ subscribed: true });
       });
       await act(async () => {
         for (const req of fake.sent.slice(before)) {
-          if (req.op === 'inbox.subscribe') req.resolve({ subscribed: true });
-          else if (req.op === 'machines.list') req.resolve([{ id: 'local', label: 'MacBook', kind: 'local', status: 'ready' }]);
+          if (req.op === 'machines.list') req.resolve([{ id: 'local', label: 'MacBook', kind: 'local', status: 'ready' }]);
           else if (req.op === 'inbox.list') req.resolve({ machines: {} });
         }
       });
@@ -839,16 +792,16 @@ describe('what the phone missed while away', () => {
 
     await readHub('working');
     await elapse(1_100);
-    expect(container!.querySelector('.m-banner')).toBeNull();
+    expect(app.container.querySelector('.m-banner')).toBeNull();
 
     // Meanwhile the agent stopped for a decision; the event never came.
     await readHub('blocked');
-    await until(() => container!.querySelector('.m-banner.blocked') !== null);
-    expect(container!.querySelector('.m-banner.blocked')?.textContent).toContain('Claude Code');
+    await until(() => app.container.querySelector('.m-banner.blocked') !== null);
+    expect(app.container.querySelector('.m-banner.blocked')?.textContent).toContain('Claude Code');
 
     // Read again with nothing new: no second alert.
     act(() => useMobileStore.getState().setLiveBanner(null));
     await readHub('blocked');
-    expect(container!.querySelector('.m-banner')).toBeNull();
+    expect(app.container.querySelector('.m-banner')).toBeNull();
   });
 });

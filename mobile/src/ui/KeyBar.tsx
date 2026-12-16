@@ -5,12 +5,13 @@
 // focus); a modifier shows whether it is held once or locked; an arrow held
 // repeats. A key drawn as an icon that a hold does not repeat (paste, close
 // the keyboard) says its name in the kit's hint (a long press).
-import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from 'react';
+import { localPreferences } from '@workspace/client-core/preferences';
+import { useLayoutEffect, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from 'react';
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ClipboardPaste, KeyboardOff } from 'lucide-react';
-import { Tooltip } from '../../../web/src/ui/Tooltip.tsx';
+import { Tooltip } from '@workspace/ui/Tooltip';
 import { APP_SLUG } from '../brand.ts';
 import { t } from '../i18n/index.ts';
-import { FIXED_ROW, PAGES, type BarIcon, type BarKey, type BarSendKey } from '../terminal/keybar.ts';
+import { FIXED_ROW, PAGES, type BarIcon, type BarKey, type BarModifierKey, type BarSendKey } from '../terminal/keybar.ts';
 import { holdToRepeat, type StickyModifiers } from '../terminal/keys.ts';
 
 const ICONS: Readonly<Record<BarIcon, ReactNode>> = {
@@ -33,105 +34,92 @@ export interface KeyBarProps {
 /** A press on a key does not take the keyboard's focus from the terminal. */
 const keepFocus = (e: { preventDefault(): void }) => e.preventDefault();
 
-function Key({ k, mods, onKey, onAction, disabled }: { readonly k: BarKey } & KeyBarProps) {
-  const state = useSyncExternalStore(
-    (fn) => mods.subscribe(fn),
-    () => (k.kind === 'modifier' ? mods.get(k.mod) : 'off'),
-  );
-  const release = useRef<(() => void) | undefined>(undefined);
-  useEffect(() => () => release.current?.(), []);
-  const name = t(k.aria);
-  const content = k.icon ? ICONS[k.icon] : k.label;
-  // Characters and control keys in the terminal's font; names in the page's.
+function buttonProps(k: BarKey, disabled?: boolean) {
+  // Characters and control keys in the terminal's font, names in the page's.
   const mono = !!k.label && ([...k.label].length === 1 || k.label.startsWith('^'));
-  const common = {
+  return {
     type: 'button' as const,
     className: mono ? 'm-key mono' : 'm-key',
     'data-key': k.id,
+    'aria-label': t(k.aria),
     disabled,
     onMouseDown: keepFocus,
+    onPointerDown: keepFocus,
+    children: k.icon ? ICONS[k.icon] : k.label,
   };
-  if (k.kind === 'modifier') {
-    return (
-      <button
-        {...common}
-        aria-label={state === 'locked' ? t('terminal.key.locked', { key: name }) : name}
-        aria-pressed={state !== 'off'}
-        data-state={state}
-        onPointerDown={keepFocus}
-        onClick={() => mods.tap(k.mod)}
-      >
-        {content}
-      </button>
-    );
-  }
-  if (k.kind === 'action') {
-    return (
-      <Tooltip content={name}>
-        <button {...common} aria-label={name} onPointerDown={keepFocus} onClick={() => onAction(k.action)}>
-          {content}
-        </button>
-      </Tooltip>
-    );
-  }
-  if (k.repeat) {
-    const stop = () => {
-      release.current?.();
-      release.current = undefined;
-    };
-    return (
-      <button
-        {...common}
-        aria-label={name}
-        onPointerDown={(e: PointerEvent<HTMLButtonElement>) => {
-          keepFocus(e);
-          if (disabled) return;
-          stop();
-          release.current = holdToRepeat((repeat) => onKey(k, repeat));
-        }}
-        onPointerUp={stop}
-        onPointerCancel={stop}
-        onPointerLeave={stop}
-        // A key pressed from a keyboard or an assistive technology.
-        onClick={(e) => e.detail === 0 && onKey(k, false)}
-      >
-        {content}
-      </button>
-    );
-  }
+}
+
+function Modifier({ k, mods, disabled }: { k: BarModifierKey } & Pick<KeyBarProps, 'mods' | 'disabled'>) {
+  const state = useSyncExternalStore(mods.subscribe, () => mods.get(k.mod));
+  const props = buttonProps(k, disabled);
+  const name = props['aria-label'];
   return (
-    <button {...common} aria-label={name} onPointerDown={keepFocus} onClick={() => onKey(k, false)}>
-      {content}
-    </button>
+    <button
+      {...props}
+      aria-label={state === 'locked' ? t('terminal.key.locked', { key: name }) : name}
+      aria-pressed={state !== 'off'}
+      data-state={state}
+      onClick={() => mods.tap(k.mod)}
+    />
   );
 }
 
-/** Where the second row's last shown page index is kept on this phone (localStorage). */
+function RepeatingKey({ k, onKey, disabled }: { k: BarSendKey } & Pick<KeyBarProps, 'onKey' | 'disabled'>) {
+  const held = useRef<{ pointer: number; release: () => void } | undefined>(undefined);
+  const stop = (e?: PointerEvent<HTMLButtonElement>) => {
+    if (e && e.pointerId !== held.current?.pointer) return;
+    held.current?.release();
+    held.current = undefined;
+  };
+  useLayoutEffect(() => () => stop(), [disabled, onKey]);
+  const press = (e: PointerEvent<HTMLButtonElement>) => {
+    keepFocus(e);
+    if (disabled || held.current || e.button !== 0) return;
+    const release = holdToRepeat((repeat) => onKey(k, repeat));
+    const blur = () => stop();
+    window.addEventListener('blur', blur);
+    held.current = {
+      pointer: e.pointerId,
+      release: () => {
+        window.removeEventListener('blur', blur);
+        release();
+      },
+    };
+  };
+  return (
+    <button
+      {...buttonProps(k, disabled)}
+      onPointerDown={press}
+      onPointerUp={stop}
+      onPointerCancel={stop}
+      onPointerLeave={stop}
+      onLostPointerCapture={stop}
+      onClick={(e) => e.detail === 0 && onKey(k, false)}
+    />
+  );
+}
+
+function Key({ k, mods, onKey, onAction, disabled }: { readonly k: BarKey } & KeyBarProps) {
+  if (k.kind === 'modifier') return <Modifier k={k} mods={mods} disabled={disabled} />;
+  if (k.kind === 'key' && k.repeat) return <RepeatingKey k={k} onKey={onKey} disabled={disabled} />;
+  const props = buttonProps(k, disabled);
+  const button = <button {...props} onClick={() => (k.kind === 'action' ? onAction(k.action) : onKey(k, false))} />;
+  return k.kind === 'action' ? <Tooltip content={props['aria-label']}>{button}</Tooltip> : button;
+}
+
+// @state mobile-keybar-page | Mobile origin and key bar | mount or changed page list | restore an available page | reset invalid indices to the first page | User's last scroll position
+// @state-input browser-preferences | Only the page index persists, never keys or held modifiers
 export const KEYBAR_PAGE_KEY = `${APP_SLUG}.mobile.keybarPage`;
 
 function readKeyBarPage(): number {
-  try {
-    const raw = typeof localStorage === 'undefined' ? null : localStorage.getItem(KEYBAR_PAGE_KEY);
-    if (raw === null) return 0;
-    const n = Number.parseInt(raw, 10);
-    return Number.isInteger(n) && n >= 0 && n < PAGES.length ? n : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function writeKeyBarPage(page: number): void {
-  try {
-    if (typeof localStorage !== 'undefined') localStorage.setItem(KEYBAR_PAGE_KEY, String(page));
-  } catch {
-    // private window without storage
-  }
+  const page = localPreferences.read(KEYBAR_PAGE_KEY);
+  return typeof page === 'number' && Number.isInteger(page) && page >= 0 && page < PAGES.length ? page : 0;
 }
 
 export function KeyBar(props: KeyBarProps) {
   const pagesRef = useRef<HTMLDivElement>(null);
-  const [page, setPage] = useState<number>(() => readKeyBarPage());
-  useEffect(() => {
+  const [page, setPage] = useState(readKeyBarPage);
+  useLayoutEffect(() => {
     const el = pagesRef.current;
     if (!el || page === 0) return;
     const target = el.children[page] as HTMLElement | undefined;
@@ -149,8 +137,9 @@ export function KeyBar(props: KeyBarProps) {
     [...el.children].forEach((c, i) => {
       if ((c as HTMLElement).offsetLeft <= mid) shown = i;
     });
+    if (shown === page) return;
     setPage(shown);
-    writeKeyBarPage(shown);
+    localPreferences.write(KEYBAR_PAGE_KEY, shown);
   };
   return (
     <div className="m-keybar" role="toolbar" aria-label={t('terminal.keys')}>

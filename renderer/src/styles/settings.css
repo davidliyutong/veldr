@@ -1,0 +1,798 @@
+/* ---------- settings ---------- */
+/* The settings tab's panel (Workspace.tsx) lies over the layout's tab,
+ * which stays mounted underneath, hidden: the page fills the workspace's
+ * area, a search and the scopes above the list of pages and the page,
+ * whose rows keep a readable width however wide the window is. */
+.settings-panel {
+  position: absolute;
+  inset: 0;
+  display: flex;
+}
+.settings-page {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.settings-page .settings-nav {
+  background: var(--bg-1);
+}
+.settings-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--h-header);
+  padding: 0 6px 0 12px;
+  border-bottom: 1px solid var(--line);
+}
+.settings-search {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 34rem;
+  margin: 0 auto 0 0;
+  padding: 1px 2px 1px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--field);
+  color: var(--fg-mute);
+}
+.settings-search:focus-within {
+  border-color: var(--focus-ring);
+}
+.settings-search input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  height: 1.75rem;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+}
+.settings-search .ui-icon-button {
+  flex: none;
+}
+/* Whose settings: Me (All Machines) or a machine's (the kit's scope
+   selector), at the end of the head with the settings files' "⋯". */
+.settings-head .settings-scope {
+  flex: 0 1 auto;
+  min-width: 10rem;
+  max-width: 18rem;
+}
+/* The pages as a searchable list, at a phone's width only. */
+.settings-nav-pick {
+  display: none;
+}
+.settings-main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.settings-nav {
+  flex: none;
+  width: 13rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 10px 8px;
+  border-right: 1px solid var(--line);
+  overflow: auto;
+}
+.settings-nav button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--fg-dim);
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  min-height: 1.85rem;
+}
+.settings-nav button:hover {
+  background: var(--bg-3);
+  color: var(--fg);
+}
+.settings-nav button.on {
+  background: var(--bg-3);
+  color: var(--fg);
+  font-weight: 500;
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.settings-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.settings-nav-group:first-child .settings-nav-heading {
+  margin-top: 4px;
+}
+.settings-nav-heading {
+  margin: 12px 10px 4px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--fg-mute);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.nav-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.settings-body {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  padding: 6px 28px 28px;
+}
+.settings-content {
+  max-width: 56rem;
+  container: settings-content / inline-size;
+}
+.settings-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 10px 0 0;
+}
+.settings-back svg {
+  width: 14px;
+  height: 14px;
+}
+.settings-page-title {
+  margin: 14px 0 6px;
+  font-size: var(--fs-xl);
+  font-weight: 600;
+}
+.settings-section h3 {
+  margin: 20px 0 4px;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+}
+.settings-group {
+  margin: 22px 0 2px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--fg-mute);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.settings-note {
+  margin: 8px 0 4px;
+  font-size: var(--fs-md);
+  color: var(--fg-dim);
+}
+/* One setting: its title, its description, its control (SettingItem). A
+   setting changed from its default (or a machine's own value) has a dot
+   after its name, and while pointed at a button that puts it back. */
+.setting {
+  position: relative;
+  padding: 10px 12px 12px;
+  margin: 0 -12px;
+  border-radius: var(--radius);
+}
+.setting:hover,
+.setting:focus-within {
+  background: color-mix(in srgb, var(--bg-3) 45%, transparent);
+}
+/* The row the tab was opened at (openSettings({row})). */
+.setting.asked {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+/* Changed from its default (SettingRow), and the page in the navigation
+   that has such settings (.nav-dot). */
+.setting-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+/* Its name and description on the left, its control on the right
+   (SettingItem); on a narrow page the control goes under the text. */
+.setting-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 16px;
+}
+.setting-text {
+  min-width: 0;
+}
+.setting-end {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+  max-width: 28rem;
+}
+/* What needs the row's width: swatches, a preview, a list, a table. */
+.setting-wide {
+  margin-top: 6px;
+  min-width: 0;
+}
+@container settings-content (max-width: 36rem) {
+  .setting-main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .setting-end {
+    justify-content: flex-start;
+    margin-top: 4px;
+    max-width: none;
+  }
+}
+.setting-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 1.6rem;
+}
+.setting-title {
+  font-weight: 600;
+}
+.setting-scope-badge {
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--fg-mute);
+  background: var(--bg-1);
+  white-space: nowrap;
+}
+.setting-scope-badge.setting-scope-ui {
+  border-color: var(--line-2);
+  color: var(--fg-dim);
+  background: var(--bg-2);
+}
+.setting-scope-badge.setting-scope-backend {
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+/* Expanded unified settings search groups (pages, plugins, shortcuts). */
+.settings-search-group {
+  margin-bottom: 12px;
+}
+/* Pages and what they show, one per line with where they are. */
+.settings-search-pages {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+}
+.settings-search-page {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 4px 8px;
+  margin: 0 -8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+}
+.settings-search-page:hover {
+  background: color-mix(in srgb, var(--bg-3) 45%, transparent);
+}
+.settings-search-page > .lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--fg-mute);
+}
+.settings-search-path {
+  flex: 0 1 auto;
+  color: var(--fg-mute);
+  font-size: var(--fs-md);
+}
+.settings-search-name {
+  flex: 0 1 auto;
+}
+/* A search result's group after its page: "Page › Group". */
+.settings-crumb {
+  font-weight: 400;
+  color: var(--fg-mute);
+}
+.settings-search-shortcuts {
+  margin-top: 12px;
+}
+.settings-search-shortcuts-head {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 4px;
+}
+/* The row's menu and Reset to Default show while it is pointed at or has
+   the keyboard; without a pointer to hover with (a phone) they stay. */
+.setting-more,
+.setting-reset {
+  display: inline-flex;
+  flex: none;
+  opacity: 0;
+}
+.setting:hover .setting-more,
+.setting:focus-within .setting-more,
+.setting:hover .setting-reset,
+.setting:focus-within .setting-reset {
+  opacity: 1;
+}
+@media (hover: none) {
+  .setting-more,
+  .setting-reset {
+    opacity: 1;
+  }
+}
+/* A number, its unit after it, its range under it. */
+.setting-number {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+.setting-number .ui-number-field.inherited .ui-number-input {
+  color: var(--fg-dim);
+}
+.setting-number .ui-number-field.inherited .ui-number-group {
+  border-style: dashed;
+}
+.setting-unit {
+  line-height: var(--ctl);
+  white-space: nowrap;
+}
+.setting-saving {
+  white-space: nowrap;
+}
+/* What a setting needs of another to matter, or why its value is not in
+   effect: a line under the control with a way to the other setting. */
+.setting-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  color: var(--fg-dim);
+}
+.setting-note > span {
+  min-width: 0;
+}
+.setting-note > button {
+  flex: none;
+  white-space: nowrap;
+}
+.setting-note > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+}
+.setting-note.warning,
+.setting-note.warning > .lucide {
+  color: var(--warning);
+}
+.setting.unmet .setting-end > :not(.setting-more),
+.setting.unmet .setting-wide {
+  opacity: 0.6;
+}
+/* When a change applies, where else it is set. */
+.setting-foot {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 6px;
+}
+.setting-foot > * {
+  min-width: 0;
+}
+.setting-foot > button {
+  flex: none;
+  white-space: nowrap;
+}
+.setting-foot button.link {
+  color: var(--fg-dim);
+}
+.setting-foot button.link:hover {
+  color: var(--fg);
+}
+.setting-desc-more {
+  color: var(--fg-dim);
+  font-size: inherit;
+}
+.setting-desc {
+  margin: 2px 0 6px;
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+  line-height: 1.45;
+  max-width: 46rem;
+}
+.setting-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  min-width: 0;
+}
+.row-gap {
+  gap: 8px;
+}
+.setting-text-editor {
+  min-width: 0;
+  max-width: 100%;
+}
+.setting-text-editor [role='status'] {
+  margin-top: 4px;
+  color: var(--fg-dim);
+}
+.settings-input {
+  width: 22rem;
+  max-width: 100%;
+}
+/* A setting of several lines (SettingDef.multiline). */
+.settings-textarea {
+  display: block;
+  width: 32rem;
+  padding: 4px 6px;
+  line-height: 1.45;
+  resize: vertical;
+}
+.settings-problems {
+  display: flex;
+  gap: 8px;
+  margin: 12px 0 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-2);
+  border-left: 3px solid var(--warning);
+  border-radius: var(--radius);
+}
+.settings-problems > svg {
+  flex: none;
+  color: var(--warning);
+}
+.settings-problems-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  min-width: 0;
+}
+.settings-problems-actions > button {
+  flex: none;
+}
+.settings-locked {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  color: var(--warning);
+}
+
+/* The terminal font: a button showing the font in itself, a list of the
+   installed monospace fonts, a preview line. */
+.font-picker {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(30rem, 100%);
+}
+.font-picker-trigger {
+  display: flex;
+  min-width: 0;
+}
+.font-picker-button {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-lg);
+}
+.font-note {
+  padding: 2px 6px 0;
+}
+/* Terminals draw each cell alone: no ligatures in the preview either. */
+.font-preview {
+  font-variant-ligatures: none;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--card);
+  white-space: pre-wrap;
+  line-height: 1.4;
+}
+
+/* The color theme: a card per theme, its accent on both backgrounds. */
+.theme-picker {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(7.5rem, 1fr));
+  gap: 8px;
+  width: min(46rem, 100%);
+}
+.theme-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  min-height: 0;
+  padding: 6px;
+  line-height: 1.3;
+  background: transparent;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  color: var(--fg-dim);
+  text-align: left;
+}
+.theme-card:hover:not([aria-disabled='true']) {
+  background: var(--bg-2);
+  color: var(--fg);
+}
+.theme-card.on {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--fg);
+}
+.theme-swatch {
+  display: flex;
+  height: 2.6rem;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.theme-swatch-half {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+}
+.theme-swatch-half:first-child {
+  border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+}
+.theme-swatch-half:last-child {
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+}
+.theme-swatch-bar {
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+}
+.theme-swatch-button {
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+.theme-name {
+  font-size: var(--fs-md);
+}
+/* Terminal colors: a scheme with a preview, then named swatches. */
+/* A scheme in its list: its background and four of its colors. */
+.scheme-mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 3px;
+  height: 1rem;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+}
+.scheme-mini > span {
+  width: 4px;
+  height: 0.6rem;
+  border-radius: var(--radius-xs);
+}
+.scheme-preview {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 1.9rem;
+  padding: 0 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  font-family: var(--mono);
+}
+.scheme-text {
+  margin-right: 6px;
+  font-weight: 600;
+}
+.scheme-chip {
+  width: 0.7rem;
+  height: 0.9rem;
+  border-radius: var(--radius-xs);
+}
+.swatches {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+.swatch-group,
+.swatch-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 11rem));
+  gap: 6px 10px;
+}
+.swatch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 1.85rem;
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
+}
+.swatch:hover {
+  background: var(--bg-3);
+}
+.swatch-name {
+  flex: 1;
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+}
+.swatch.own .swatch-name {
+  color: var(--fg);
+  font-weight: 500;
+}
+.swatch-reset {
+  display: inline-flex;
+  flex: none;
+}
+/* The keyboard shortcuts: a table of commands, keys and where they come from. */
+/* Settings › Keyboard Shortcuts (KeyboardShortcuts.tsx): the page fills the
+   settings' body and its table (the kit's, windowed) scrolls its rows; in
+   a search's results the table is a few rows high. A row is one row high,
+   its chips and buttons the inline size. */
+.settings-body:has(> .settings-content > .keys-page) {
+  display: flex;
+  flex-direction: column;
+}
+.settings-content:has(> .keys-page) {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.settings-content:has(> .keys-page) > :not(.keys-page) {
+  flex: none;
+}
+.keys-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.keys-page > :not(.keys-table) {
+  flex: none;
+}
+.keys-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 4px 0 8px;
+  min-width: 0;
+}
+.key-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.keys-table {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.keys-page .keys-table {
+  flex: 1;
+  min-height: 12rem;
+}
+.keys-table[data-embedded] .ui-collection-body {
+  max-height: 20rem;
+}
+.keys-command[data-modified]::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-end: 6px;
+  vertical-align: middle;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.keys-keys {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+.keys-source {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+/* The row's own buttons show under the pointer and on keyboard focus. */
+.keys-table [data-key-add],
+.keys-table [data-key-reset] {
+  opacity: 0;
+}
+.keys-table .ui-collection-row:hover [data-key-add],
+.keys-table .ui-collection-row:hover [data-key-reset],
+.keys-table .ui-collection-row:focus-within [data-key-add],
+.keys-table .ui-collection-row:focus-within [data-key-reset] {
+  opacity: 1;
+}
+@media (hover: none) {
+  .keys-table [data-key-add],
+  .keys-table [data-key-reset] {
+    opacity: 1;
+  }
+}
+.key-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.key-chip kbd,
+.key-recorder {
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  line-height: 1.3;
+  padding: 0 6px;
+  border: 1px solid var(--line-2);
+  border-bottom-width: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--field);
+  white-space: nowrap;
+}
+.key-chip [data-key-remove] {
+  visibility: hidden;
+}
+.key-chip:hover [data-key-remove],
+.key-chip [data-key-remove]:focus-visible {
+  visibility: visible;
+}
+.key-chip.conflict kbd {
+  border-color: var(--warning);
+}
+.key-conflict {
+  display: inline-flex;
+  color: var(--warning);
+}
+.key-conflict > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.key-recorder {
+  min-width: 10rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  outline: 2px solid var(--focus-ring);
+  cursor: text;
+}
+.key-recorder.invalid {
+  outline-color: var(--error);
+}
+.modal-title {
+  font-weight: 600;
+  margin-right: 8px;
+}
+
+/* Settings for those who know what they change: last on their page,
+   folded until opened (open while one of them is changed). */
+.settings-advanced > summary {
+  cursor: pointer;
+  list-style-position: inside;
+}

@@ -1,0 +1,6 @@
+{
+  "id": "pdf",
+  "order": 8,
+  "build": true,
+  "ui": "lazy"
+}

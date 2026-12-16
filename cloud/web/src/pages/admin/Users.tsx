@@ -6,9 +6,9 @@
 // say so.
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Crown, Plus, ShieldOff, Trash2, UserCheck, UserMinus, UserX } from 'lucide-react';
-import { Badge } from '../../../../../web/src/ui/Badge.tsx';
-import { IconButton } from '../../../../../web/src/ui/IconButton.tsx';
-import { Segmented } from '../../../../../web/src/ui/Segmented.tsx';
+import { Badge } from '@workspace/ui/Badge';
+import { IconButton } from '@workspace/ui/IconButton';
+import { Segmented } from '@workspace/ui/Segmented';
 import { api, type AdminUpdateUserInput, type User, type UserRole } from '../../api/index.ts';
 import { ConfirmDialog, FormDialog, type ConfirmRequest } from '../../components/dialogs.tsx';
 import { ActionButton, Field, FormGrid, PasswordInput, RefreshAction, TextInput } from '../../components/fields.tsx';
@@ -151,6 +151,9 @@ export function UsersPage() {
   const you = (u: User) => (u.id === me.id ? ` (${t('common.you')})` : '');
 
   const totalPages = Math.max(1, Math.ceil(total / PER_PAGE));
+  useEffect(() => {
+    if (users.data && !users.loading && !users.error && page > totalPages) setPage(totalPages);
+  }, [users.data, users.loading, users.error, page, totalPages]);
   const rangeStart = total === 0 ? 0 : (page - 1) * PER_PAGE + 1;
   const rangeEnd = Math.min(total, page * PER_PAGE);
 
@@ -226,7 +229,7 @@ export function UsersPage() {
         ]}
         commands={commands}
       />
-      {total > 0 && (
+      {total > 0 && page <= totalPages && (
         <div className="portal-pager">
           <span className="portal-muted">{t('common.pageRange', { start: rangeStart, end: rangeEnd, total })}</span>
           {totalPages > 1 && (

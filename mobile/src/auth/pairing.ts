@@ -29,7 +29,6 @@ export const MAX_QR_PAIRING_TTL_MS = 5 * 60_000;
 export const CloudPairingStage = {
   Claiming: 'claiming',
   WaitingConfirm: 'waiting_confirm',
-  Confirmed: 'confirmed',
 } as const;
 export type CloudPairingStage = (typeof CloudPairingStage)[keyof typeof CloudPairingStage];
 
@@ -173,6 +172,7 @@ export function parseQrPairingPayload(rawInput: string, now = Date.now()): QrPai
 }
 
 export interface ClaimQrPairingInput {
+  readonly signal?: AbortSignal;
   readonly cloud: MobileCloudClient;
   readonly store: MobileNamespaceStore;
   readonly accountId: string;
@@ -182,6 +182,7 @@ export interface ClaimQrPairingInput {
 }
 
 export interface ClaimedQrPairingResult {
+  readonly previous: HubPairingRecord | undefined;
   readonly session: CloudPairingSession;
   readonly deviceKeys: MobileDeviceKeyBundle;
   readonly pushKey: HpkePushKeyRecord;
@@ -193,12 +194,15 @@ export async function ensureAccountDeviceKeys(
   store: MobileNamespaceStore,
   accountId: string,
   now = Date.now(),
+  signal?: AbortSignal,
 ): Promise<MobileDeviceKeyBundle> {
   const existing = await store.getDeviceKeys(accountId);
   if (existing) return existing;
   const fresh = await generateMobileDeviceKeyBundle(accountId, { signingAlg: 'ES256', now });
-  await store.saveDeviceKeys(fresh);
-  return fresh;
+  await store.saveDeviceKeys(fresh, { signal });
+  const saved = await store.getDeviceKeys(accountId);
+  if (!saved || saved.accountId !== accountId) throw new Error('device_key_unavailable');
+  return saved;
 }
 
 /**
@@ -213,11 +217,17 @@ export async function claimQrPairing(input: ClaimQrPairingInput): Promise<Claime
     throw new QrPairingError('pairing_expired', 'QR pairing code has expired');
   }
 
-  const deviceKeys = await ensureAccountDeviceKeys(input.store, input.accountId, nowFn());
-  const pushKey =
-    (await input.store.getPushKey(input.accountId, input.qr.hubId)) ??
-    (await generateScopedPushKey(`push_${input.qr.hubId}`, input.accountId, input.qr.hubId, nowFn()));
-  await input.store.savePushKey(pushKey);
+  input.signal?.throwIfAborted();
+  const previous = await input.store.getPairing(input.accountId, input.qr.hubId);
+  const deviceKeys = await ensureAccountDeviceKeys(input.store, input.accountId, nowFn(), input.signal);
+  input.signal?.throwIfAborted();
+  let pushKey = await input.store.getPushKey(input.accountId, input.qr.hubId);
+  if (!pushKey) {
+    const created = await generateScopedPushKey(`push_${input.qr.hubId}`, input.accountId, input.qr.hubId, nowFn());
+    await input.store.savePushKey(created, { signal: input.signal });
+    pushKey = await input.store.getPushKey(input.accountId, input.qr.hubId);
+  }
+  if (!pushKey || pushKey.accountId !== input.accountId || pushKey.hubId !== input.qr.hubId) throw new Error('push_key_unavailable');
 
   const canonical = buildPairingPopMessage({
     sessionId: input.qr.sessionId,
@@ -229,18 +239,24 @@ export async function claimQrPairing(input: ClaimQrPairingInput): Promise<Claime
 
   const popSignature = await signPairingPopMessage(deviceKeys, canonical);
 
-  const session = await input.cloud.claimPairingSession(input.qr.sessionId, {
-    credential: input.qr.credential,
-    deviceName: input.deviceName.trim() || 'Mobile PWA',
-    deviceClass: 'mobile',
-    devicePubkey: deviceKeys.noisePublicKeyB64Url,
-    signingPubkey: deviceKeys.signingPublicKeyB64Url,
-    signingAlg: deviceKeys.signingAlg,
-    pushPubkey: pushKey.publicKeyB64Url,
-    popSignature,
-  });
+  input.signal?.throwIfAborted();
+  if (input.qr.expiresAt <= nowFn()) throw new QrPairingError('pairing_expired', 'QR pairing code has expired');
+  const session = await input.cloud.claimPairingSession(
+    input.qr.sessionId,
+    {
+      credential: input.qr.credential,
+      deviceName: input.deviceName.trim() || 'Mobile PWA',
+      deviceClass: 'mobile',
+      devicePubkey: deviceKeys.noisePublicKeyB64Url,
+      signingPubkey: deviceKeys.signingPublicKeyB64Url,
+      signingAlg: deviceKeys.signingAlg,
+      pushPubkey: pushKey.publicKeyB64Url,
+      popSignature,
+    },
+    input.signal,
+  );
 
-  return { session, deviceKeys, pushKey, popSignature };
+  return { session, deviceKeys, pushKey, popSignature, previous };
 }
 
 export interface WaitForPairingConfirmationOptions {
@@ -257,72 +273,24 @@ function isDocumentHidden(): boolean {
   return typeof document !== 'undefined' && document.visibilityState === 'hidden';
 }
 
-function waitUntilVisible(signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) {
-    return Promise.reject(new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted'));
-  }
-  if (!isDocumentHidden()) {
-    return Promise.resolve();
-  }
-  return new Promise<void>((resolve, reject) => {
-    const cleanup = () => {
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
-      signal?.removeEventListener('abort', onAbort);
-    };
-    const onAbort = () => {
-      cleanup();
-      reject(new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted'));
-    };
-    const onVis = () => {
-      if (!isDocumentHidden()) {
-        cleanup();
-        resolve();
-      }
-    };
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-function sleepVisible(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) {
-    return Promise.reject(new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted'));
-  }
-  if (isDocumentHidden()) {
-    return waitUntilVisible(signal);
-  }
-  return new Promise<void>((resolve, reject) => {
+// The delay applies only while the app stays visible. Returning to the
+// foreground calls for a fresh status immediately.
+function waitForVisiblePoll(delay: number, signal?: AbortSignal): Promise<void> | undefined {
+  const hidden = isDocumentHidden();
+  if (signal?.aborted || (!hidden && delay <= 0)) return;
+  return new Promise<void>((resolve) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const clearTimer = () => {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        timer = undefined;
-      }
-    };
-    const cleanup = () => {
-      clearTimer();
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
-      signal?.removeEventListener('abort', onAbort);
-    };
-    const onAbort = () => {
-      cleanup();
-      reject(new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted'));
-    };
-    const onVis = () => {
-      if (isDocumentHidden()) {
-        clearTimer();
-      } else {
-        cleanup();
-        resolve();
-      }
-    };
-    timer = setTimeout(() => {
+    const wake = () => {
+      clearTimeout(timer);
       timer = undefined;
-      cleanup();
+      if (!signal?.aborted && isDocumentHidden()) return;
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', wake);
+      signal?.removeEventListener('abort', wake);
       resolve();
-    }, ms);
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
-    signal?.addEventListener('abort', onAbort, { once: true });
+    };
+    if (!hidden) timer = setTimeout(wake, delay);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', wake);
+    signal?.addEventListener('abort', wake, { once: true });
   });
 }
 
@@ -337,20 +305,16 @@ export async function waitForPairingConfirmation(opts: WaitForPairingConfirmatio
   const maxPolls = Math.max(1, Math.min(300, opts.maxPolls ?? 200));
 
   for (let attempt = 0; attempt < maxPolls; attempt++) {
-    if (opts.signal?.aborted) {
-      throw new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted');
-    }
-    if (isDocumentHidden()) {
-      await waitUntilVisible(opts.signal);
-    }
-    if (opts.signal?.aborted) {
-      throw new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted');
-    }
+    const delay = attempt === 0 ? 0 : Math.min(intervalMs, opts.expiresAt - nowFn());
+    const wait = waitForVisiblePoll(delay, opts.signal);
+    if (wait) await wait;
+    if (opts.signal?.aborted) throw new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted');
     if (nowFn() >= opts.expiresAt) {
       throw new QrPairingError('pairing_expired', 'QR pairing session expired before Hub confirmation');
     }
 
-    const session = await opts.cloud.getPairingSession(opts.sessionId);
+    const session = await opts.cloud.getPairingSession(opts.sessionId, opts.signal);
+    if (opts.signal?.aborted) throw new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted');
     if (session.status === 'confirmed') {
       return session;
     }
@@ -360,17 +324,6 @@ export async function waitForPairingConfirmation(opts: WaitForPairingConfirmatio
     if (session.status === 'cancelled') {
       throw new QrPairingError('pairing_cancelled', 'QR pairing session was cancelled');
     }
-
-    if (attempt + 1 >= maxPolls) break;
-    if (isDocumentHidden()) {
-      await waitUntilVisible(opts.signal);
-      continue;
-    }
-    const remainingMs = opts.expiresAt - nowFn();
-    if (remainingMs <= 0) {
-      throw new QrPairingError('pairing_expired', 'QR pairing session expired before Hub confirmation');
-    }
-    await sleepVisible(Math.min(intervalMs, remainingMs), opts.signal);
   }
 
   throw new QrPairingError('pairing_timeout', 'Timed out waiting for Hub operator confirmation');
@@ -390,6 +343,9 @@ export async function finalizeConfirmedPairing(input: {
   readonly accountId: string;
   readonly qr: QrPairingPayload;
   readonly confirmedSession: CloudPairingSession;
+  readonly previous: HubPairingRecord | undefined;
+  readonly devicePublicKey: string;
+  readonly signal?: AbortSignal;
   readonly deviceName: string;
   /** The Hub's name in the Cloud directory, if it is published there. */
   readonly hubName?: string;
@@ -403,20 +359,33 @@ export async function finalizeConfirmedPairing(input: {
     throw new QrPairingError('hub_pubkey_mismatch', 'Confirmed Hub public key does not match scanned QR public key');
   }
 
-  const existing = await input.store.getPairing(input.accountId, input.qr.hubId);
-  const kept = existing?.hubPubkey === input.qr.hubPubkey ? existing : undefined;
-  return input.store.savePairing({
-    accountId: input.accountId,
-    hubId: input.qr.hubId,
-    hubName: cleanHubName(input.hubName ?? '') ?? (kept && kept.hubName !== kept.hubId ? kept.hubName : ''),
-    ...(kept?.customName ? { customName: kept.customName } : {}),
-    hubPubkey: input.qr.hubPubkey,
-    deviceId: input.confirmedSession.confirmedDeviceId,
-    deviceName: input.deviceName.trim() || 'Mobile PWA',
-    directEndpoints: input.qr.directEndpoints ?? [],
-    pushRoutingId: null,
-    pushPubkey: input.pushPubkey,
-    pairedAt: input.now ?? Date.now(),
-    revoked: false,
-  });
+  const receipt = input.confirmedSession;
+  if (
+    receipt.id !== input.qr.sessionId ||
+    receipt.hubId !== input.qr.hubId ||
+    receipt.accountId !== input.accountId ||
+    receipt.challenge !== input.qr.challenge ||
+    receipt.claimedPopVerified !== true ||
+    receipt.claimedDevicePubkey !== input.devicePublicKey ||
+    receipt.claimedPushPubkey !== input.pushPubkey ||
+    (receipt.claimedDeviceId != null && receipt.claimedDeviceId !== receipt.confirmedDeviceId)
+  ) {
+    throw new QrPairingError('pairing_changed', 'Pairing confirmation does not match this claim');
+  }
+  return input.store.savePairing(
+    {
+      accountId: input.accountId,
+      hubId: input.qr.hubId,
+      hubName: cleanHubName(input.hubName ?? '') ?? '',
+      hubPubkey: input.qr.hubPubkey,
+      deviceId: input.confirmedSession.confirmedDeviceId,
+      deviceName: input.deviceName.trim() || 'Mobile PWA',
+      directEndpoints: input.qr.directEndpoints ?? [],
+      pushRoutingId: null,
+      pushPubkey: input.pushPubkey,
+      pairedAt: input.now ?? Date.now(),
+      revoked: false,
+    },
+    { previous: input.previous, devicePublicKey: input.devicePublicKey, signal: input.signal },
+  );
 }

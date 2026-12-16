@@ -30,8 +30,10 @@ import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { keyOfTarget } from '../kernel/machines/transport/builds.ts';
+import { writePayloadArchive } from './payload-archive.ts';
+import { MAX_EXECUTABLE } from './hcdist.ts';
 import { ENCODER_PLATFORMS } from './deps.ts';
-import { nativeFile, readNativeSums, verified } from './native.ts';
+import { missingEmbeddedHelper, nativeFile, readNativeSums, verified } from './native.ts';
 
 const { values: o } = parseArgs({
   options: {
@@ -63,6 +65,8 @@ const entries: Record<string, Uint8Array> = {};
 /** Files embedded beside the payload archive (Bun.embeddedFiles). */
 const extra: Record<string, Uint8Array> = {};
 const key = ownKey(o.target);
+if (o.native && !key && !(o.target ? o.target.startsWith('bun-windows-') : process.platform === 'win32'))
+  throw new Error('No machine platform for native helpers');
 // The platform, os-arch, of the herdr-core this build carries.
 const ownPlatform = key.replace(/-musl$/, '');
 entries['machine/release.json'] = Buffer.from(
@@ -70,14 +74,17 @@ entries['machine/release.json'] = Buffer.from(
 );
 const hcs: Record<string, string> = {};
 if (o.hc)
-  for (const name of readdirSync(o.hc)) {
+  for (const name of readdirSync(o.hc).sort()) {
     const m = /^hc-([a-z0-9]+-[a-z0-9]+)\.gz$/.exec(name);
-    if (m) hcs[m[1]!] = sha256(gunzipSync(readFileSync(join(o.hc, name))));
+    if (!m) continue;
+    const compressed = readFileSync(join(o.hc, name));
+    const executable = gunzipSync(compressed, { maxOutputLength: MAX_EXECUTABLE });
+    if (!executable.length) throw new Error(`Empty herdr-core in ${name}`);
+    hcs[m[1]!] = sha256(executable);
+    if (m[1] === ownPlatform) extra['herdr-core.gz'] = compressed;
   }
 entries['machine/hc.json'] = Buffer.from(JSON.stringify(hcs));
-// Without one (tests), its node installs none and runs the machine's.
-if (key && hcs[ownPlatform]) extra['herdr-core.gz'] = readFileSync(join(o.hc, `hc-${ownPlatform}.gz`));
-else if (key) console.warn(`${o.out}: no herdr-core for ${ownPlatform} (--hc)`);
+if (key && o.hc && !extra['herdr-core.gz']) throw new Error(`Missing herdr-core for ${ownPlatform} in ${o.hc}`);
 if (key && o.native) {
   const sums = readNativeSums(o.native);
   // musl builds get the static musl pty-holder; Go's QUIC helper is static
@@ -116,8 +123,7 @@ const stage = resolve(`${o.out}.files`);
 rmSync(stage, { recursive: true, force: true });
 mkdirSync(stage, { recursive: true });
 try {
-  const payload = join(stage, 'payload.tar');
-  await Bun.Archive.write(payload, entries);
+  const payload = writePayloadArchive(stage, entries);
   const files = [payload];
   for (const [name, b] of Object.entries(extra)) {
     writeFileSync(join(stage, name), b);
@@ -148,7 +154,15 @@ try {
   // Anthropic's Agent SDK is fetched by the machines that use it, never
   // shipped (features/chat/claudesdk.ts): an executable with its code in it
   // is not one to release.
-  if (readFileSync(o.out).includes(SDK_MARKER)) {
+  const image = readFileSync(o.out);
+  if (key && o.native) {
+    const missing = missingEmbeddedHelper(image, key, extra);
+    if (missing) {
+      rmSync(o.out, { force: true });
+      throw new Error(`Compiled ${key} executable lacks the staged ${missing}`);
+    }
+  }
+  if (image.includes(SDK_MARKER)) {
     rmSync(o.out, { force: true });
     console.error(`${o.out}: it holds @anthropic-ai/claude-agent-sdk's code (a value import of it outside the tests?); removed`);
     process.exit(1);

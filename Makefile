@@ -18,7 +18,8 @@ SITE_WRANGLER_CONFIG = $(if $(wildcard site/wrangler.local.jsonc),wrangler.local
 # the pinned native submodules (vt, encoder; the AI runtime when asked);
 # native/build.sh builds the helpers of native/.
 deps:
-	pnpm -C web install --frozen-lockfile
+	bash scripts/install-client-packages.sh
+	pnpm -C renderer install --frozen-lockfile
 	pnpm -C $(EXT) install --frozen-lockfile
 	pnpm -C desktop install --frozen-lockfile
 	pnpm -C e2e install --frozen-lockfile
@@ -60,6 +61,7 @@ test-extended:
 # Runs only the unit tests affected by git-changed files (vitest related for
 # web/mobile/cloud-web, TS import graph for backend/desktop/site/cloud).
 # Pass CHANGED_ARGS='--list' to inspect or CHANGED_ARGS='--base origin/main'.
+# CHANGED_ARGS='--evidence dist/changed.json' saves a new selection and results report.
 test-changed:
 	bun scripts/test-changed.ts $(CHANGED_ARGS)
 
@@ -74,6 +76,7 @@ check:
 # in docs/reference.md, the zero-import ownership table (backend/kernel/ownership.ts)
 # and the backend API contract snapshot (spec/hub-api/snapshot.json).
 tokens:
+	bun backend/scripts/contributions.ts
 	bun backend/scripts/tokens.ts
 	pnpm -C backend registry
 	cd backend && bun scripts/ownership.ts --write
@@ -118,7 +121,7 @@ test-clean:
 # End-to-end tests: the hub of this platform on isolated instances,
 # driven through the desktop app's Electron, and SSH machines in Docker
 # containers (e2e/, scripts/e2e.sh); not part of make test.
-# Arguments for Playwright: make e2e E2E_ARGS='tests/chat.spec.ts'.
+# Arguments for Playwright: make e2e E2E_ARGS='plugins/chat/tests/chat.spec.ts'.
 e2e:
 	scripts/e2e.sh $(E2E_ARGS)
 
@@ -330,4 +333,11 @@ site-deploy:
 	cd site && pnpm exec wrangler deploy --config $(SITE_WRANGLER_CONFIG)
 
 clean:
-	rm -rf dist desktop/dist web/dist/assets site/.wrangler cloud/.wrangler cloud/web/dist mobile/dist mobile/.wrangler
+	rm -rf dist desktop/dist renderer/dist/assets site/.wrangler cloud/.wrangler cloud/web/dist mobile/dist mobile/.wrangler
+
+.PHONY: guide playground
+guide:
+	bun scripts/dev.ts guide $(GUIDE_ARGS)
+
+playground:
+	bun scripts/dev.ts playground $(PLAYGROUND_ARGS)

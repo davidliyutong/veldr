@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { NotificationTarget } from '../../web/src/host/contract';
+import type { NotificationTarget } from '@workspace/desktop-contract';
 import {
   createNotifications,
   MAX_ACTIVE_NOTIFICATIONS,

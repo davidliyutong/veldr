@@ -2,15 +2,16 @@
 // open, and the lock-screen notifications of each Hub paired through the
 // Cloud (a Hub paired directly sends none; docs/features/53-mobile-pwa.md).
 import { Bell } from 'lucide-react';
-import { ListRow } from '../../../../web/src/ui/ListRow.tsx';
+import { ListRow } from '@workspace/ui/ListRow';
 import { useApp } from '../../app/context.ts';
 import { t } from '../../i18n/index.ts';
 import { hubLabel } from '../../model/hubName.ts';
+import { pairingIdentity } from '../../state/pairing.ts';
 import { useMobileStore } from '../../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID } from '../../storage/index.ts';
 import { Group, Note, Rows } from '../Page.tsx';
 import { PushSwitch } from './HubPage.tsx';
-import { MenuFrame } from './MenuLayer.tsx';
+import { MenuFrame } from './MenuFrame.tsx';
 
 export function NotificationsPage() {
   const { hub, auth } = useApp();
@@ -41,7 +42,7 @@ export function NotificationsPage() {
       </Group>
       <Group title={t('push.lockScreen')}>
         {viaCloud.map((p) => (
-          <div key={p.nsKey} className="m-push-hub">
+          <div key={pairingIdentity(p)} className="m-push-hub">
             <div className="m-push-hub-name">{hubLabel(p)}</div>
             <PushSwitch pairing={p} />
           </div>

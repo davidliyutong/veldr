@@ -1,12 +1,18 @@
 // Public interfaces, internal shared types, constants and pure helpers for
 // Hub Cloud connectivity (`backend/kernel/hublink/cloud.ts`).
+import type {
+  CloudEndpointCandidate,
+  StartCloudPairResult,
+  CloudPairStatusResult,
+  ConfirmCloudPairResult,
+} from '../../../../packages/hub-contract/src/remote.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { sleep } from '#shared/lib/wait.ts';
 import type { RtcSessionOptions, RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
 import type { RtcIceCandidate } from '#shared/proto/hublink-transports/rtcProto.ts';
 import type { Access, DeviceClass } from '../../access/index.ts';
 import type { Audit } from '../../audit.ts';
-import type { HubIdentity, PairedDevice, PairedDevices } from '../../devices/index.ts';
+import type { HubIdentity } from '../../devices/index.ts';
 import { isLoopbackCloudUrl } from '../listen.ts';
 import type { CloudLoginPending, OfferEndpoints, RemoteCloudUser } from '../remote-types.ts';
 import type { HublinkServer } from '../server.ts';
@@ -50,72 +56,25 @@ export interface CloudCredentials {
   readonly cloudDevices?: Readonly<Record<string, string>>;
 }
 
-export interface CloudEndpointCandidate {
-  readonly kind: 'wss' | 'rtc' | 'lan';
-  readonly url?: string;
-  readonly certPin?: string;
-  readonly priority: number;
-}
-
-export interface CloudQrPayload {
-  readonly v: 1;
-  readonly sessionId: string;
-  readonly hubId: string;
-  readonly hubPubkey: string;
-  readonly credential: string;
-  readonly challenge: string;
-  readonly expiresAt: number;
-  readonly directEndpoints?: readonly CloudEndpointCandidate[];
-}
-
-export interface CloudPairingSessionInfo {
-  readonly id: string;
-  readonly hubId: string;
-  readonly status: 'open' | 'claimed' | 'confirmed' | 'expired' | 'cancelled';
-  readonly claimedDeviceId: string | null;
-  readonly claimedDevicePubkey: string | null;
-  readonly claimedDeviceClass: DeviceClass | null;
-  readonly claimedDeviceName: string | null;
-  /** The X25519 key the claiming phone's notifications are encrypted to (any
-   * form; the hub keeps a valid 32-byte one, docs/features/53-mobile-pwa.md). */
-  readonly claimedPushPubkey: string | null;
-  readonly claimedPopVerified: boolean;
-  readonly confirmedDeviceId: string | null;
-  readonly expiresAt: number;
-}
-
-export interface StartCloudPairResult {
-  readonly sessionId: string;
-  readonly qrPayload: CloudQrPayload;
-  readonly qrText: string;
-  readonly expiresAt: number;
-}
-
-export interface CloudPairStatusResult {
-  readonly sessionId: string;
-  readonly status: CloudPairingSessionInfo['status'];
-  readonly deviceName?: string;
-  readonly fingerprint?: string;
-  readonly devicePubkey?: string;
-  readonly deviceClass?: DeviceClass;
-  readonly expiresAt: number;
-}
-
-export interface ConfirmCloudPairResult {
-  readonly device: PairedDevice;
-  readonly session: CloudPairingSessionInfo;
-}
+export type {
+  CloudEndpointCandidate,
+  CloudQrPayload,
+  CloudPairingSessionInfo,
+  StartCloudPairResult,
+  CloudPairStatusResult,
+  ConfirmCloudPairResult,
+} from '../../../../packages/hub-contract/src/remote.ts';
 
 /** Actions exposed to HTTP routes (`/api/remote/cloud/*`). */
 export interface HubCloudActions {
   startLogin(): Promise<CloudLoginPending>;
   cancelLogin(): void;
   logout(): Promise<void>;
-  startCloudPair(opts?: { user?: string; deviceClass?: DeviceClass }): Promise<StartCloudPairResult>;
+  startCloudPair(opts?: { deviceClass?: DeviceClass }): Promise<StartCloudPairResult>;
   getCloudPair(sessionId: string): Promise<CloudPairStatusResult>;
   confirmCloudPair(
     sessionId: string,
-    opts?: { user?: string; deviceClass?: DeviceClass; expectedDevicePubkey?: string; confirmedBy?: string },
+    opts?: { deviceClass?: DeviceClass; expectedDevicePubkey?: string; confirmedBy?: string },
   ): Promise<ConfirmCloudPairResult>;
 }
 
@@ -129,7 +88,6 @@ export interface CloudDesiredConfig {
 export interface HubCloudConnectorOptions {
   readonly hublink: HublinkServer;
   readonly identity: HubIdentity;
-  readonly devices: PairedDevices;
   readonly access: Access;
   readonly audit: Audit;
   readonly logger: Logger;
@@ -189,7 +147,6 @@ export interface ActiveRtcPeer {
 
 export interface PendingCloudPairMeta {
   readonly sessionId: string;
-  readonly user: string;
   readonly deviceClass: DeviceClass;
   readonly expiresAt: number;
 }
@@ -206,7 +163,7 @@ export const DEFAULT_RTC_OPEN_TIMEOUT_MS = 30_000;
 export const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
 export const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
-export const REVOCATION_REASONS = new Set(['device_revoked', 'pairing_revoked', 'account_disabled', 'lease_revoked', 'user_disabled']);
+export const REVOCATION_REASONS = new Set(['device_revoked', 'pairing_revoked', 'account_disabled', 'lease_revoked']);
 
 export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 

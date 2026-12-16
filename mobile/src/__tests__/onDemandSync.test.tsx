@@ -10,11 +10,13 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SourceEvent } from '../../../web/src/conversation/model.ts';
+import type { SourceEvent } from '@workspace/conversation/model';
 import { App } from '../App.tsx';
 import { PROBE_EVENTS } from '../app/approvalProbe.ts';
 import { keepUiState, restoreUiState, UI_STATE_WRITE_MS } from '../app/uiState.ts';
-import { clearChatCache, openChatSource } from '../chat/source.ts';
+import { scopedKey, setClientScope } from '@workspace/client-core/clientScope';
+import { clearSavedScrolls, peekSavedScroll, setSavedScroll } from '@workspace/conversation/scrollState';
+import { clearChatCache, openChatSource, chatConnectionOf } from '../chat/source.ts';
 import { t } from '../i18n/index.ts';
 import {
   ACK_FRAME_MS,
@@ -79,6 +81,43 @@ describe('a chat command on a chat no page shows', () => {
     vi.useRealTimers();
   });
 
+  it('uses the narrowest choice, refuses substitution and ignores late options after completion', async () => {
+    const { host, hub, json } = channelHost();
+    const ch = new ChatChannel(host, 30_000);
+    const connected = ch.subscribe('m1', CHAT);
+    await vi.advanceTimersByTimeAsync(0);
+    const sub = json().find((m) => m.op === 'attach')!.sub;
+    hub({ t: 'attached', sub, chat: { id: CHAT }, first: 1 });
+    await connected;
+    const announce = (seq: number) =>
+      hub({
+        t: 'event',
+        sub,
+        ev: {
+          t: 'permission',
+          seq,
+          id: 'p',
+          options: [
+            { optionId: 'always', kind: 'allow_always' },
+            { optionId: 'allow_session', kind: 'allow_always' },
+            { optionId: 'no', kind: 'reject_once' },
+          ],
+        },
+      });
+    announce(5);
+    const answer = (option?: string) => ch.permissionAnswer('m1', CHAT, 'p', true, option);
+    expect(answer()).toEqual({ op: 'permission', request: 'p', option: 'allow_session' });
+    expect(() => answer('gone')).toThrow();
+    expect(() => answer('no')).toThrow();
+    hub({ t: 'event', sub, ev: { t: 'permission_done', seq: 6, id: 'p' } });
+    announce(5);
+    expect(() => answer('always')).toThrow();
+    hub({ t: 'event', sub, ev: { t: 'reset', seq: 1, live: true } });
+    announce(2);
+    expect(answer('always')).toMatchObject({ option: 'always' });
+    expect(json().some((m) => m.op === 'command')).toBe(false);
+  });
+
   it('attaches after every stored event (no replay), reuses that subscription, and ends it once idle', async () => {
     const { host, json, events, hub } = channelHost();
     const ch = new ChatChannel(host, 30_000);
@@ -136,6 +175,26 @@ describe('a chat command on a chat no page shows', () => {
     const cmd = json().find((m) => m.op === 'command')!;
     hub({ t: 'ack', id: cmd.id });
     await expect(cancel).resolves.toEqual({});
+
+    // A lost host reply can arrive as an ack while the phone stays online.
+    const ops = new MobileOpsClient();
+    ops.attachLink({
+      ...createFakeLink().link,
+      execute: (_op, { text }) => ch.command('m1', CHAT, () => ({ op: 'prompt', content: [{ type: 'text', text }] })),
+    });
+    for (const code of ['busy', 'lost', 'offline', 'not_attached']) {
+      const sent = ops.call('chat.send', { machineId: 'm1', chatId: CHAT, text: code });
+      await vi.advanceTimersByTimeAsync(0);
+      hub({ t: 'ack', id: json().at(-1)!.id, error: { code } });
+      if (code === 'busy') await expect(sent.promise).resolves.toMatchObject({ ok: false, error: code });
+      else await expect(sent.promise).rejects.toMatchObject({ code: 'action_outcome_uncertain' });
+    }
+    expect(
+      ops
+        .getUncertainActions()
+        .map((item) => item.payload?.text)
+        .sort(),
+    ).toEqual(['lost', 'not_attached', 'offline']);
   });
 });
 
@@ -158,6 +217,27 @@ describe('a chat page’s source on the phone', () => {
     link.emit({ v: 1, event: 'chat.attached', data: { machineId: 'm1', chatId: CHAT, ref, ...data } });
   const event = (link: FakeLink, ref: string, ev: Record<string, unknown>) =>
     link.emit({ v: 1, event: 'chat.event', data: { machineId: 'm1', chatId: CHAT, ref, ev } });
+
+  it('retries a failed channel open on a live link without retiring its replacement', async () => {
+    useFakeClock();
+    const source = openChatSource(ops, 'm1', CHAT);
+    try {
+      fake.sent[0]!.lose('channel closed before opening');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fake.sent.map((s) => s.params.ref)).toEqual(['v1', 'v2']);
+      const next = createFakeLink();
+      ops.attachLink(next.link);
+      // Replacing the link rejects the old v2 call after its successor starts.
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(next.sent.map((s) => s.params.ref)).toEqual(['v2']);
+      attached(next, 'v2', { chat: { id: CHAT, seq: 1 }, first: 1 });
+      event(next, 'v2', { t: 'user', seq: 1, content: [] });
+      expect(source.lastSeq()).toBe(1);
+    } finally {
+      source.close();
+      vi.useRealTimers();
+    }
+  });
 
   it('loads the chat’s last events in one batch, pages earlier ones with before, and after a reconnect asks only what came since', async () => {
     const source = openChatSource(ops, 'm1', CHAT);
@@ -203,6 +283,68 @@ describe('a chat page’s source on the phone', () => {
     const again = next.sent.find((s) => s.op === 'chat.subscribe')!;
     expect(again.params).toEqual({ machineId: 'm1', chatId: CHAT, from: 203, ref: 'v1' });
     source.close();
+
+    // A rewind while the page was away invalidates even the first attach
+    // made from a detached snapshot. Its old events cannot refill the view.
+    const back = openChatSource(ops, 'm1', CHAT);
+    try {
+      expect(back.lastSeq()).toBe(203);
+      const latest = () => next.sent.findLast((s) => s.op === 'chat.subscribe')!;
+      expect(latest().params).toMatchObject({ from: 203, ref: 'v2' });
+      attached(next, 'v2', { chat: { id: CHAT, seq: 2 }, first: 1 });
+      event(next, 'v2', { t: 'user', seq: 204, content: [] });
+      await flush();
+      expect(back.lastSeq()).toBe(0);
+      expect(latest().params).toMatchObject({ tail: 300, ref: 'v3' });
+      attached(next, 'v3', { chat: { id: CHAT, seq: 2 }, first: 1, replayFrom: 1, replayTo: 2 });
+      event(next, 'v3', { t: 'user', seq: 1, content: [] });
+      event(next, 'v3', { t: 'turn', seq: 2, state: 'end' });
+      expect(back.lastSeq()).toBe(2);
+    } finally {
+      back.close();
+    }
+  });
+
+  it('restores and resets only the reading position of the current pairing', async () => {
+    setClientScope('a');
+    const position = { atEnd: false, scrollTop: 80, limit: 300, anchorSeq: 50 };
+    setSavedScroll(scopedKey(CHAT, 'b'), { ...position, anchorSeq: 90 });
+    setSavedScroll(scopedKey(CHAT), position);
+    const source = openChatSource(ops, 'm1', CHAT);
+    try {
+      await flush();
+      const sub = fake.sent.find((s) => s.op === 'chat.subscribe')!;
+      expect(sub.params).toMatchObject({ chatId: CHAT, around: 50 });
+      attached(fake, 'v1', { chat: { id: CHAT, seq: 80 }, first: 1, replayFrom: 50, replayTo: 50 });
+      sub.resolve({});
+      event(fake, 'v1', { t: 'user', seq: 50, content: [] });
+      event(fake, 'v1', { t: 'reset', live: true });
+      await flush();
+      expect(peekSavedScroll(source.id)).toBeUndefined();
+      expect(peekSavedScroll(scopedKey(CHAT, 'b'))?.anchorSeq).toBe(90);
+    } finally {
+      source.close();
+      clearSavedScrolls();
+      setClientScope('');
+    }
+  });
+
+  it('ends a chat on scope change before React cleanup even when the old scope returns', async () => {
+    setClientScope('a');
+    const source = openChatSource(ops, 'm1', CHAT);
+    try {
+      await flush();
+      expect(chatConnectionOf(ops).size).toBe(1);
+      setClientScope('b');
+      setClientScope('a');
+      expect(chatConnectionOf(ops).size).toBe(0);
+      expect(source.viewOnly).toBe(true);
+      await expect(source.send([{ type: 'text', text: 'stale' }], 'stale')).rejects.toThrow();
+      expect(fake.sent.some((s) => s.op === 'chat.send')).toBe(false);
+    } finally {
+      source.close();
+      setClientScope('');
+    }
   });
 
   it('answers a permission with the option chosen, and sends a message under its client id through the phone’s operations', async () => {
@@ -223,6 +365,8 @@ describe('a chat page’s source on the phone', () => {
     sub.resolve({});
     await flush();
 
+    await expect(source.respond('p9', { option: 'missing' })).rejects.toThrow();
+    expect(fake.sent.some((s) => s.op === 'chat.approve')).toBe(false);
     const deny = source.respond('p9', { option: 'o_no' });
     await flush();
     const op = fake.sent.find((s) => s.op === 'chat.deny')!;
@@ -398,10 +542,24 @@ describe('the app reading a Hub', () => {
   async function mountConnected(): Promise<FakeLink> {
     useMobileStore.getState().resetNamespaceData();
     startAt();
+    const storage = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    const pairing = await storage.savePairing({
+      accountId: 'local',
+      hubId: 'hub_sync',
+      hubName: 'A',
+      hubPubkey: 'key',
+      deviceId: 'device',
+      deviceName: 'Phone',
+      directEndpoints: [],
+      pushPubkey: null,
+      pushRoutingId: null,
+      pairedAt: 1,
+      revoked: false,
+    });
     useMobileStore.setState({
       locale: 'en',
       account: null,
-      pairings: [],
+      pairings: [pairing],
       activeHubId: 'hub_sync',
       connectionStatus: 'connected',
       uncertainActions: [],
@@ -412,14 +570,7 @@ describe('the app reading a Hub', () => {
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
-      root!.render(
-        <App
-          cloud={null}
-          store={new MobileNamespaceStore(new MemoryIndexedDbDriver())}
-          autoConnect={false}
-          onOpsClientReady={(c) => (ops = c)}
-        />,
-      );
+      root!.render(<App cloud={null} store={storage} autoConnect={false} onOpsClientReady={(c) => (ops = c)} />);
     });
     const fake = createFakeLink();
     act(() => ops!.attachLink(fake.link));
@@ -434,9 +585,11 @@ describe('the app reading a Hub', () => {
     });
     await openRow(container!, 'refresh');
     await act(async () => {
+      fake.sent.findLast((s) => s.op === 'inbox.subscribe')!.resolve({ subscribed: true });
+    });
+    await act(async () => {
       for (const req of fake.sent) {
-        if (req.op === 'inbox.subscribe') req.resolve({ subscribed: true });
-        else if (req.op === 'machines.list')
+        if (req.op === 'machines.list')
           req.resolve([
             { id: 'm1', label: 'One', kind: 'ssh', status: 'ready' },
             { id: 'm2', label: 'Two', kind: 'ssh', status: 'ready' },
@@ -475,9 +628,11 @@ describe('the app reading a Hub', () => {
       });
       await openRow(container!, 'refresh');
       await act(async () => {
+        fake.sent.findLast((s) => s.op === 'inbox.subscribe')!.resolve({ subscribed: true });
+      });
+      await act(async () => {
         for (const req of fake.sent) {
-          if (req.op === 'inbox.subscribe') req.resolve({ subscribed: true });
-          else if (req.op === 'machines.list') req.resolve([{ id: 'm1', label: 'One', kind: 'ssh', status: 'ready' }]);
+          if (req.op === 'machines.list') req.resolve([{ id: 'm1', label: 'One', kind: 'ssh', status: 'ready' }]);
           else if (req.op === 'inbox.list') req.resolve({ machines: {} });
         }
       });
@@ -537,7 +692,12 @@ describe('the app reading a Hub', () => {
       const emit = (event: MobileOpEventName, data: Record<string, unknown>) => act(() => fake.emit({ v: 1, event, data }));
       // A terminal it shows, a chat it knows: nothing to read.
       emit('agent.update', { machineId: 'm1', terminal: 't1', agent: 'claude', agent_status: 'working' });
-      emit('inbox.update', { machineId: 'm2', states: [{ id: CHAT, kind: 'claude', title: 'old', state: 'working', status: 'working' }] });
+      emit('inbox.update', {
+        machineId: 'm2',
+        full: true,
+        rev: 1,
+        states: [{ id: CHAT, kind: 'claude', title: 'old', state: 'working', status: 'working' }],
+      });
       await act(async () => vi.advanceTimersByTimeAsync(STALE_LAYOUT_MS * 2));
       expect(layoutReads()).toEqual([]);
       // An agent in a terminal it does not know, twice: one read of its machine.
@@ -548,6 +708,7 @@ describe('the app reading a Hub', () => {
       // A chat it does not know: its machine's.
       emit('inbox.update', {
         machineId: 'm2',
+        rev: 2,
         states: [{ id: 'c9999999999999999', kind: 'codex', title: 'new', state: 'working', status: 'working' }],
       });
       await act(async () => vi.advanceTimersByTimeAsync(0));
@@ -558,8 +719,14 @@ describe('the app reading a Hub', () => {
       expect(layoutReads()).toEqual(['m1', 'm2']);
       await act(async () => vi.advanceTimersByTimeAsync(100));
       expect(layoutReads()).toEqual(['m1', 'm2', 'm1']);
-      // No machine is followed for it.
-      for (const req of fake.sent) if (req.op === 'terminal.layout') req.resolve({ version: 0, value: null });
+      // Both m1 reads share a single passive subscription. Its earlier
+      // reply cannot change core availability or release the later read.
+      const reads = fake.sent.filter((req) => req.op === 'terminal.layout');
+      reads[0]!.refuse('no_core');
+      await act(async () => vi.advanceTimersByTimeAsync(0));
+      expect(useMobileStore.getState().coreless.m1).toBeUndefined();
+      expect(fake.sent.some((s) => s.op === 'terminal.unwatch')).toBe(false);
+      for (const req of reads.slice(1)) req.resolve({ version: 0, value: null });
       await act(async () => vi.advanceTimersByTimeAsync(0));
       expect(fake.sent.some((s) => s.op === 'terminal.watch')).toBe(false);
       expect(
@@ -567,7 +734,7 @@ describe('the app reading a Hub', () => {
           .filter((s) => s.op === 'terminal.unwatch')
           .map((s) => s.params.machineId)
           .sort(),
-      ).toEqual(['m1', 'm1', 'm2']);
+      ).toEqual(['m1', 'm2']);
 
       // Passive /ws plugin events for `terminals` (`t: 'doc'` or `t: 'changed'`) mark layout stale.
       await act(async () => vi.advanceTimersByTimeAsync(STALE_LAYOUT_MS));
@@ -592,6 +759,115 @@ describe('the app reading a Hub', () => {
     }
   });
 
+  it('does not restore a deleted chat from a late snapshot', async () => {
+    const fake = await mountConnected();
+    const chat = { id: CHAT, kind: 'claude', title: 'Test', cwd: '/w', state: 'idle', updated: '', seq: 41 };
+    await act(async () => {
+      fake.emit({ v: 1, event: 'inbox.update', data: { machineId: 'm1', rev: 10, full: true, states: [chat] } });
+    });
+    await act(async () => {
+      button(container!, t('menu.title'))!.click();
+    });
+    await openRow(container!, 'refresh');
+    await act(async () => {
+      fake.sent.find((s) => s.op === 'inbox.subscribe')!.resolve({ subscribed: true });
+    });
+    expect(fake.sent.some((s) => s.op === 'inbox.list')).toBe(true);
+    await act(async () => {
+      fake.emit({
+        v: 1,
+        event: 'inbox.update',
+        data: { machineId: 'm1', rev: 11, full: false, states: [{ ...chat, state: 'deleted', seq: 42 }] },
+      });
+      for (const req of fake.sent) {
+        if (req.op === 'machines.list') req.resolve([{ id: 'm1', label: 'One', kind: 'local', status: 'offline' }]);
+        if (req.op === 'inbox.list') req.resolve({ machines: { m1: { rev: 10, states: [chat] } } });
+      }
+    });
+    expect(useMobileStore.getState().chatStates.m1?.[CHAT]).toBeUndefined();
+  });
+
+  it('refreshes a replaced wait without an intervening idle event and ignores a late probe after an answer', async () => {
+    useFakeClock();
+    const fake = await mountConnected();
+    let revision = 0;
+    const blocked = (seq: number) =>
+      fake.emit({
+        v: 1,
+        event: 'inbox.update',
+        data: {
+          machineId: 'm1',
+          full: true,
+          rev: ++revision,
+          states: [{ id: CHAT, kind: 'claude', title: 'Test', state: 'waiting', status: 'blocked', seq }],
+        },
+      });
+    const event = (ev: Record<string, unknown>) => fake.emit({ v: 1, event: 'chat.event', data: { machineId: 'm1', chatId: CHAT, ev } });
+    const reads = () => fake.sent.filter((s) => s.op === 'chat.read');
+    const current = () => useMobileStore.getState().pendingApprovals['m1:' + CHAT]?.approvalId;
+    await act(async () => blocked(41));
+    await act(async () => reads()[0]!.resolve({ events: [{ t: 'permission', seq: 42, id: 'first' }] }));
+    expect(current()).toBe('first');
+    await act(async () => blocked(41));
+    expect(reads()).toHaveLength(1);
+    await act(async () => blocked(48));
+    expect(current()).toBeUndefined();
+    expect(reads()).toHaveLength(2);
+    await act(async () => event({ t: 'permission_done', seq: 50, id: 'next' }));
+    await act(async () => reads()[1]!.resolve({ events: [{ t: 'permission', seq: 49, id: 'next' }] }));
+    await act(async () => event({ t: 'permission', seq: 49, id: 'next' }));
+    expect(current()).toBeUndefined();
+    await act(async () => {
+      event({ t: 'permission', seq: 58, id: 'latest' });
+      blocked(57);
+      event({ t: 'permission', seq: 42, id: 'first' });
+    });
+    expect(current()).toBe('latest');
+    expect(reads()).toHaveLength(2);
+  });
+
+  it('discards a permission read from a settled wait', async () => {
+    useFakeClock();
+    const fake = await mountConnected();
+    let revision = 0;
+    const state = (seq: number, waiting: boolean) =>
+      fake.emit({
+        v: 1,
+        event: 'inbox.update',
+        data: {
+          machineId: 'm1',
+          full: true,
+          rev: ++revision,
+          states: [
+            {
+              id: CHAT,
+              kind: 'claude',
+              title: 'Test',
+              cwd: '/w',
+              state: waiting ? 'waiting' : 'working',
+              status: waiting ? 'blocked' : 'working',
+              updated: '',
+              seq,
+            },
+          ],
+        },
+      });
+    await act(async () => {
+      state(41, true);
+      state(44, false);
+    });
+    await act(async () => {
+      fake.sent
+        .find((s) => s.op === 'chat.read')!
+        .resolve({ events: [{ t: 'permission', seq: 42, id: 'p41', options: [{ optionId: 'a', kind: 'allow_once' }] }] });
+    });
+    await act(async () => {
+      state(46, true);
+    });
+    expect(fake.sent.filter((s) => s.op === 'chat.read')).toHaveLength(2);
+    expect(Object.values(useMobileStore.getState().pendingApprovals)).toEqual([]);
+  });
+
   it('answers the permission a waiting chat asks from its last events, attaching nothing', async () => {
     useFakeClock();
     const fake = await mountConnected();
@@ -607,6 +883,7 @@ describe('the app reading a Hub', () => {
         data: {
           machineId: 'm1',
           full: true,
+          rev: 1,
           states: [{ id: CHAT, kind: 'claude', title: 'Fix it', cwd: '/w', state: 'waiting', status: 'blocked', updated: '', seq: 41 }],
         },
       });
@@ -652,9 +929,11 @@ describe('the app reading a Hub', () => {
     act(() => navigate({ page: 'menu', menu: 'root' }));
     await openRow(container!, 'refresh');
     await act(async () => {
+      fake.sent.findLast((s) => s.op === 'inbox.subscribe')!.resolve({ subscribed: true });
+    });
+    await act(async () => {
       for (const s of fake.sent) {
-        if (s.op === 'inbox.subscribe') s.resolve({ subscribed: true });
-        else if (s.op === 'inbox.list') s.resolve({ machines: {} });
+        if (s.op === 'inbox.list') s.resolve({ machines: {} });
         else if (s.op === 'machines.list') s.refuse('forbidden');
       }
     });
@@ -669,9 +948,11 @@ describe('the app reading a Hub', () => {
       (container!.querySelector('.ui-error button') as HTMLButtonElement).click();
     });
     await act(async () => {
+      fake.sent.findLast((s) => s.op === 'inbox.subscribe')!.resolve({ subscribed: true });
+    });
+    await act(async () => {
       for (const s of fake.sent.slice(before)) {
-        if (s.op === 'inbox.subscribe') s.resolve({ subscribed: true });
-        else if (s.op === 'inbox.list') s.resolve({ machines: {} });
+        if (s.op === 'inbox.list') s.resolve({ machines: {} });
         else if (s.op === 'machines.list') s.resolve([{ id: 'm1', label: 'Studio', kind: 'local', status: 'ready' }]);
       }
     });
@@ -696,8 +977,23 @@ describe('where the user was on a Hub', () => {
   it('is kept and shown again at the next start', async () => {
     const storage = new MobileNamespaceStore(new MemoryIndexedDbDriver());
     useMobileStore.getState().resetNamespaceData();
-    useMobileStore.setState({ activeHubId: 'hub_a', nav: HOME_STACK });
-    const stop = keepUiState(storage, 'local', 'hub_a');
+    useMobileStore.setState({ nav: HOME_STACK });
+    const pairing = await storage.savePairing({
+      accountId: 'local',
+      hubId: 'hub_a',
+      hubName: 'A',
+      hubPubkey: 'key',
+      deviceId: 'device',
+      deviceName: 'Phone',
+      directEndpoints: [],
+      pushPubkey: null,
+      pushRoutingId: null,
+      pairedAt: 1,
+      revoked: false,
+    });
+    useMobileStore.getState().setPairings([pairing]);
+    useMobileStore.getState().setActiveHub(pairing.hubId, pairing.nsKey);
+    const stop = keepUiState(storage, pairing);
     navigate({ page: 'chat', machineId: 'm1', chatId: CHAT });
     // A layer over the chat (its menu) is a passing place: the chat is kept.
     navigate({ page: 'sessionMenu' });
@@ -711,11 +1007,10 @@ describe('where the user was on a Hub', () => {
     useMobileStore.setState({ nav: HOME_STACK });
     restoreUiState(ui);
     expect(useMobileStore.getState().nav).toEqual([{ page: 'home' }, { page: 'chat', machineId: 'm1', chatId: CHAT }]);
-    expect(useMobileStore.getState()).toMatchObject({ selectedChatId: CHAT, selectedChatMachineId: 'm1' });
 
     // Not once the user went elsewhere meanwhile.
     useMobileStore.setState({ nav: [{ page: 'home' }, { page: 'menu', menu: 'root' }] });
-    restoreUiState({ ...ui, selectedChatId: 'c0000000000000009' });
+    restoreUiState(ui);
     expect(useMobileStore.getState().nav).toEqual([{ page: 'home' }, { page: 'menu', menu: 'root' }]);
   });
 });

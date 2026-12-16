@@ -6,6 +6,7 @@ import { defaultRedactor } from '#shared/lib/redact.ts';
 import { classifySystemError } from '#shared/lib/syserr.ts';
 import { HCCode, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import { validDigest, type TerminalCore } from './core.ts';
+import { prepareCoreSocket } from './coresocket.ts';
 import type { Conn } from './stream.ts';
 
 type Failed = (code: string, e: unknown, extra?: Pick<Reply, 'hc_installed'>) => Promise<void>;
@@ -33,7 +34,8 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
     if (e instanceof Fail) return e.code;
     return classifySystemError(e)?.code ?? fallback;
   };
-  if (h.action === 'status') return writeLine(st, { ok: true, hc: await core.status(signal, pref) } satisfies Reply);
+  if (h.action === 'status')
+    return writeLine(st, { ok: true, hc: await core.status(signal, pref, h.hc_inventory === true) } satisfies Reply);
   return core.serialized(async () => {
     signal.throwIfAborted();
     switch (h.action) {
@@ -51,6 +53,7 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
           }
           break;
         }
+        if (c.running && h.action === 'start') break;
         const herdr = core.herdr;
         if (h.digest) {
           const got = await herdr.digest(true);
@@ -61,12 +64,12 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
         // herdr-core starts the core detached from the node (a user service
         // or launchd job); a restart's successor adopts the programs.
         try {
+          if (!c.running) await prepareCoreSocket(core.socket);
           await herdr.run(['server', h.action, '--json'], signal);
         } catch (e) {
           return failed(codeOf(e, HCCode.StartFailed), e);
         }
         await herdr.privateSocket();
-        core.pendingRestart = '';
         break;
       }
       case 'stop':
@@ -76,29 +79,22 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
         } catch (e) {
           return failed(e instanceof Fail && e.code === HCCode.NotInstalled ? e.code : HCCode.StopFailed, e);
         }
-        core.pendingRestart = '';
         break;
       case 'install': {
         // herdr-core's executable, uploaded by the hub.
-        const before = await core.herdr.digest();
-        const running = (await core.running(signal)) === 'herdr-core';
         await writeLine(st, { ok: true } satisfies Reply);
         try {
           await core.herdr.install(h.digest ?? '', conn.reader);
         } catch (e) {
           return failed(codeOf(e, HCCode.BadDigest), e);
         }
-        if (running && h.digest && before !== h.digest) core.pendingRestart = h.digest;
         break;
       }
       case 'install-embedded':
         // The herdr-core this build carries, when it is the one the hub
         // expects (the digest this build reported).
         try {
-          const before = await core.herdr.digest();
-          const running = (await core.running(signal)) === 'herdr-core';
           await core.herdr.installEmbedded(h.digest ?? '');
-          if (running && h.digest && before !== h.digest) core.pendingRestart = h.digest;
         } catch (e) {
           return failed((e as { code?: string }).code ?? HCCode.BadDigest, e);
         }
@@ -139,6 +135,9 @@ async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSi
     } satisfies Reply);
     return;
   }
+  // A reconnect is never authority to rotate a running legacy executable.
+  if (c.running && !h.restart)
+    return writeLine(conn.stream, { ok: true, hc: await core.status(signal, pref), hc_installed: false } satisfies Reply);
   const herdr = core.herdr;
   const before = await herdr.digest();
   const expected = h.digest ?? '';
@@ -153,20 +152,19 @@ async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSi
         await herdr.install(expected, conn.reader);
       }
       installed = true;
-      if (c.running) core.pendingRestart = expected;
     } catch (e) {
       const sys = classifySystemError(e);
       return failed(e instanceof Fail ? e.code : (sys?.code ?? HCCode.InstallFailed), e);
     }
   }
   const digest = expected || before;
-  const action = !c.running ? 'start' : h.restart || (digest && core.pendingRestart === digest) ? 'restart' : undefined;
-  if (!action) return writeLine(conn.stream, { ok: true, hc: await core.status(signal, pref), hc_installed: installed } satisfies Reply);
+  const action = c.running ? 'restart' : 'start';
   if (!digest) return failed(HCCode.NotInstalled, new Error('herdr-core is not installed'));
   const extra = { hc_installed: installed };
   if ((await herdr.digest(true)) !== digest) return failed(HCCode.BadDigest, new Error("herdr-core's executable changed"), extra);
   try {
     signal.throwIfAborted();
+    if (!c.running) await prepareCoreSocket(core.socket);
     await herdr.run(['server', action, '--json'], signal);
   } catch (e) {
     const sys = classifySystemError(e);
@@ -174,6 +172,5 @@ async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSi
   }
   await herdr.privateSocket();
   const now = await core.status(signal, pref);
-  if (now.running) core.pendingRestart = '';
   await writeLine(conn.stream, { ok: true, hc: now, hc_installed: installed, hc_action: action } satisfies Reply);
 }

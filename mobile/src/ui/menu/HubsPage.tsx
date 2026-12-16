@@ -1,12 +1,13 @@
 // Hubs and pairing: the Cloud account (signing in is needed only for Hubs
 // paired through the Cloud), the Hubs paired on this phone (each its own
 // page), pairing another, and the Hubs the Cloud account published.
+import { isSelected } from '../../state/pairing.ts';
 import { useEffect, useState, type FormEvent } from 'react';
 import { ExternalLink, LogOut, Plus, RefreshCw, Server, UserRound } from 'lucide-react';
-import { StatusDot } from '../../../../web/src/ui/Badge.tsx';
-import { Dialog } from '../../../../web/src/ui/Dialog.tsx';
-import { IconButton } from '../../../../web/src/ui/IconButton.tsx';
-import { ListRow } from '../../../../web/src/ui/ListRow.tsx';
+import { StatusDot } from '@workspace/ui/Badge';
+import { Dialog } from '@workspace/ui/Dialog';
+import { IconButton } from '@workspace/ui/IconButton';
+import { ListRow } from '@workspace/ui/ListRow';
 import { useApp } from '../../app/context.ts';
 import { navigate } from '../../app/navigation.ts';
 import type { CloudUser } from '../../auth/cloudClient.ts';
@@ -17,7 +18,7 @@ import { useMobileStore } from '../../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, type HubPairingRecord } from '../../storage/index.ts';
 import { errorText } from '../errorText.ts';
 import { Group, Note, Rows } from '../Page.tsx';
-import { MenuFrame, MenuRow } from './MenuLayer.tsx';
+import { MenuFrame, MenuRow } from './MenuFrame.tsx';
 
 function identity(user: CloudUser): string | undefined {
   const parts: string[] = [];
@@ -28,7 +29,7 @@ function identity(user: CloudUser): string | undefined {
 
 /** A paired Hub's state: the active one's connection, else not connected. */
 export function useHubState(p: HubPairingRecord): { readonly status: keyof typeof CONNECTION_STATUS; readonly text: string } {
-  const active = useMobileStore((s) => s.activeHubId === p.hubId);
+  const active = useMobileStore((s) => isSelected(s, p));
   const status = useMobileStore((s) => (active ? s.connectionStatus : 'disconnected'));
   const how = p.accountId === LOCAL_ACCOUNT_ID ? t('hubs.direct') : t('hubs.viaCloud');
   return { status, text: `${t(`status.${status}`)} · ${how}` };
@@ -36,7 +37,7 @@ export function useHubState(p: HubPairingRecord): { readonly status: keyof typeo
 
 function PairedHubRow({ pairing }: { readonly pairing: HubPairingRecord }) {
   const { status, text } = useHubState(pairing);
-  const active = useMobileStore((s) => s.activeHubId === pairing.hubId);
+  const active = useMobileStore((s) => isSelected(s, pairing));
   return (
     <MenuRow
       icon={
@@ -47,7 +48,7 @@ function PairedHubRow({ pairing }: { readonly pairing: HubPairingRecord }) {
       }
       title={hubLabel(pairing)}
       meta={[active ? t('hubs.active') : null, text, shortHubFingerprint(pairing.hubPubkey)].filter(Boolean).join(' · ')}
-      onOpen={() => navigate({ page: 'menu', menu: 'hub', hubId: pairing.hubId })}
+      onOpen={() => navigate({ page: 'menu', menu: 'hub', hubId: pairing.hubId, pairingKey: pairing.nsKey })}
       row={`hub:${pairing.hubId}`}
     />
   );
@@ -311,7 +312,9 @@ export function HubsPage() {
                       ' · ',
                     )}
                     onOpen={() =>
-                      paired ? navigate({ page: 'menu', menu: 'hub', hubId: paired.hubId }) : navigate({ page: 'menu', menu: 'pair' })
+                      paired
+                        ? navigate({ page: 'menu', menu: 'hub', hubId: paired.hubId, pairingKey: paired.nsKey })
+                        : navigate({ page: 'menu', menu: 'pair' })
                     }
                     data-row={`published:${d.hubId}`}
                   />

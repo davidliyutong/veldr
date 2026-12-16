@@ -75,6 +75,7 @@ export interface MachineEnv {
 
 /** What one action gets besides its params. */
 export interface ActionContext extends Omit<MachineEnv, 'signal'> {
+  readonly taskTrace?: string;
   /** Names the hub that asked (its process; "" when unknown): the hubs a
    * node serves share work that concerns the machine and tell each other
    * apart by it. */

@@ -11,6 +11,7 @@
 //     only when the user allows it. "permission <name> when <flag>" asks
 //     once the file $HOME/<flag> exists, so a test decides when.
 //   - "hold": a turn that keeps working until session/cancel.
+//   - "demo command": display the Playground's long command without running it.
 //   - "demo review": the fixed, rich conversation used by the screenshot generator.
 //   - anything else: "Echo #<n>: <text>", n counting the session's turns,
 //     which the session keeps across processes (session/resume), so a test
@@ -24,6 +25,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { type Json, type Message, type Obj, Requests, Signal, hasID, paramsOf, send, serve, str } from './lib';
 import { extractCollabMessageId, McpPool, parseAcpMcpServers, parseMcpDirective } from './mcp';
+import { sampleCommand } from '../../scripts/lib/playgroundSample.mjs';
 
 interface Session {
   sessionId: string;
@@ -231,6 +233,15 @@ async function turn(id: Json | undefined, s: Session, text: string, cancel: Sign
       say('Holding until cancelled.');
       await cancel.wait;
       stop = 'cancelled';
+    } else if (text === 'demo command') {
+      update(s.sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: `call-${s.turns + 1}`,
+        title: 'Shell',
+        kind: 'execute',
+        status: 'completed',
+        rawInput: { command: sampleCommand() },
+      });
     } else if (text === 'demo review') {
       update(s.sessionId, {
         sessionUpdate: 'tool_call',

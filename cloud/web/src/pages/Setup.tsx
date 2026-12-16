@@ -3,7 +3,7 @@ import { Navigate, useNavigate } from 'react-router';
 import { CheckCircle2, Circle, Rocket } from 'lucide-react';
 import { api } from '../api/index.ts';
 import { APP_NAME } from '../brand.ts';
-import { ErrorState } from '../../../../web/src/ui/States.tsx';
+import { ErrorState } from '@workspace/ui/States';
 import { ActionButton, Field, FormGrid, PasswordInput, TextInput } from '../components/fields.tsx';
 import { FIRST_PLACE } from '../components/nav.ts';
 import { CenteredLayout } from '../components/Shell.tsx';

@@ -2,9 +2,12 @@
 // the one regular file at the root of an archive of the pinned digest.
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { Header } from 'tar';
-import { extract, verify } from './fetch-hc.ts';
+import { tempDir } from '../shared/testdata/tempdir.ts';
+import { extract, fetchArchive, verify } from './fetch-hc.ts';
 import { EXECUTABLE, LICENSE, MAX_EXECUTABLE, NOTICES, PLATFORMS, VERSION, forPlatform, urlOf, type Artifact } from './hcdist.ts';
 
 interface Member {
@@ -48,6 +51,47 @@ test('platforms and their archives', () => {
     expect(urlOf(a)).toBe(`https://releases.herdr.dev/core/${VERSION}/${name}`);
   }
   expect(() => forPlatform('windows/amd64')).toThrow('unsupported');
+});
+
+test('a failed or stalled transfer leaves the previous cache entry intact and releases its body', async () => {
+  const cacheDir = tempDir('hc-transfer-');
+  const { gz, a } = archive({ path: EXECUTABLE, body: 'bin' });
+  const lookup = async () => [{ address: '1.1.1.1' }];
+  writeFileSync(join(cacheDir, a.name), 'old');
+  const fetch = async () => new Response(gz, { status: 206 });
+  await expect(fetchArchive(a, cacheDir, { lookup, fetch })).rejects.toThrow('206');
+  const ctl = new AbortController();
+  const reading = Promise.withResolvers<void>();
+  let cancelled = false;
+  const response = new Response(
+    new ReadableStream(
+      {
+        pull() {
+          reading.resolve();
+        },
+        cancel() {
+          cancelled = true;
+          return new Promise<void>(() => {});
+        },
+      },
+      { highWaterMark: 0 },
+    ),
+  );
+  const task = fetchArchive(a, cacheDir, { lookup, fetch: async () => response, signal: ctl.signal });
+  await reading.promise;
+  const reason = new Error('deadline');
+  ctl.abort(reason);
+  await expect(task).rejects.toBe(reason);
+  expect(cancelled).toBe(true);
+  expect(response.body?.locked).toBe(false);
+  expect(readdirSync(cacheDir)).toEqual([a.name]);
+  const good = { lookup, fetch: async () => new Response(gz) };
+  expect(await fetchArchive(a, cacheDir, good)).toEqual(gz);
+  // The old cache path is reused without even attempting resolution.
+  const blocked = async () => {
+    throw new Error('offline');
+  };
+  expect(await fetchArchive(a, cacheDir, { lookup: blocked, fetch: blocked })).toEqual(gz);
 });
 
 test('an archive of another digest is refused', async () => {

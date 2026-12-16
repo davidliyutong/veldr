@@ -1,11 +1,11 @@
 // Keys the phone's page sends itself (the bar's, and a character its
 // keyboard typed while a modifier is held on the bar) as the key events a
-// keyboard would send, for the terminal's encoder (web/src/vt/input.ts
+// keyboard would send, for the terminal's encoder (packages/terminal/src/vt/input.ts
 // keyInput, then libghostty-vt): the program gets the bytes its modes ask for
 // (application cursor keys, the kitty keyboard protocol), as from a desktop
 // keyboard. Also the bar's modifiers held on screen and a held key's repeat.
-import { keyInput, usChar, usKey, type KeyLike } from '../../../web/src/vt/input.ts';
-import type { KeyInput } from '../../../web/src/vt/terminal.ts';
+import { keyInput, usChar, usKey, type KeyLike } from '@workspace/terminal/vt/input';
+import type { KeyInput } from '@workspace/terminal/vt/terminal';
 import type { BarKeyEvent, Modifier } from './keybar.ts';
 
 /** The bar's modifiers held now. */
@@ -102,10 +102,10 @@ export class StickyModifiers {
   }
 
   /** Calls fn on every change; returns the stop. */
-  subscribe(fn: () => void): () => void {
+  readonly subscribe = (fn: () => void): (() => void) => {
     this.fns.add(fn);
     return () => void this.fns.delete(fn);
-  }
+  };
 
   private set(mod: Modifier, s: ModifierState): void {
     if (this.state[mod] === s) return;
@@ -133,7 +133,7 @@ export function holdToRepeat(fire: (repeat: boolean) => void): () => void {
   const next = (ms: number) => {
     timer = setTimeout(() => {
       fire(true);
-      next(repeatInterval(n++));
+      if (timer !== undefined) next(repeatInterval(n++));
     }, ms);
   };
   fire(false);

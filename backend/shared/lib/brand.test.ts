@@ -14,7 +14,7 @@ const tsConst = (src: string, name: string) => {
 // their copies agree with them.
 test('the copies of the names agree', () => {
   expect(brand.ENV_PREFIX).toBe(brand.SLUG.toUpperCase().replaceAll('-', '_') + '_');
-  const web = readFileSync(join(REPO_ROOT, 'web/src/brand.ts'), 'utf8');
+  const web = readFileSync(join(REPO_ROOT, 'packages/client-core/src/brand.ts'), 'utf8');
   expect([tsConst(web, 'APP_NAME'), tsConst(web, 'APP_SLUG'), tsConst(web, 'APP_DOMAIN')]).toEqual([brand.NAME, brand.SLUG, brand.DOMAIN]);
   const extDir = join(REPO_ROOT, 'extensions', brand.BRIDGE_EXT);
   const ext = readFileSync(join(extDir, 'src', 'brand.ts'), 'utf8');

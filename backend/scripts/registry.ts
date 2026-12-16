@@ -1,4 +1,4 @@
-// Writes spec/generated/registry.json and the settings and commands tables
+// Writes the desktop and session registries and the settings and commands tables
 // of docs/reference.md from the features the hosts compose
 // (kernel/config/registry.ts says what they hold); run by `make tokens`,
 // and with --check by scripts/check.sh.

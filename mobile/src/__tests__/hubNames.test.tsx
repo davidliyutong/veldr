@@ -3,10 +3,11 @@
 // the Hub's own name as it tells it on every connection (`hub_name`, in
 // any script), the Cloud directory's meanwhile, the user's own on this
 // phone, and a short fingerprint beside each.
+import { fillInput } from '@workspace/ui/testing/input';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { keyFingerprint } from '../../../backend/shared/proto/hublink/pairing.ts';
+import { keyFingerprint } from '../../../backend/shared/proto/pairing/request.ts';
 import { base64UrlDecode, base64UrlEncode } from '../../../backend/shared/push/hpke.ts';
 import { App } from '../App.tsx';
 import { adoptDirectoryNames } from '../app/hubNames.ts';
@@ -15,12 +16,13 @@ import { finalizeConfirmedPairing, pairWithOffer, type CloudDirectoryHub, type Q
 import { t } from '../i18n/index.ts';
 import { customHubName, hostNameOfMachines, hubLabel, hubNameOfConfig, shortHubFingerprint } from '../model/hubName.ts';
 import { MobileOpsClient } from '../ops/index.ts';
-import { levelsOfConfig, observesOnly, useMobileStore } from '../state/mobileStore.ts';
+import { useMobileStore } from '../state/mobileStore.ts';
 import {
   LOCAL_ACCOUNT_ID,
   MemoryIndexedDbDriver,
   MobileNamespaceStore,
   generateMobileDeviceKeyBundle,
+  generateScopedPushKey,
   type HubPairingRecord,
 } from '../storage/index.ts';
 import { actionPlace } from '../ui/UncertainPage.tsx';
@@ -67,14 +69,6 @@ const record = (o: Partial<HubPairingRecord> = {}): Omit<HubPairingRecord, 'nsKe
   ...o,
 });
 
-async function setInputValue(el: HTMLInputElement, value: string): Promise<void> {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
-  await act(async () => {
-    setter.call(el, value);
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-  });
-}
-
 /** A phone paired directly with rig, its pairing stored with hubName (an
  * earlier release's: the Hub's id), the app shown and connecting. */
 async function phoneOf(rig: HubRig, hubName: string) {
@@ -99,6 +93,7 @@ async function phoneOf(rig: HubRig, hubName: string) {
     account: null,
     pairings: [],
     activeHubId: null,
+    activePairingKey: null,
     connectionStatus: 'disconnected',
     uncertainActions: [],
     statusMessage: null,
@@ -154,22 +149,6 @@ describe('how a paired Hub is named', () => {
     expect(hubNameOfConfig(null)).toBeUndefined();
     expect(customHubName('  实验室 \u0007')).toBe('实验室');
     expect(customHubName('   ')).toBe('');
-  });
-});
-
-// The user's levels the Hub tells with its name: below operate on a
-// machine (or on the Hub, for a machine it does not list) the phone only
-// observes there; a Hub that tells none observes nothing.
-describe('the user’s levels on the Hub', () => {
-  it('are read from what the Hub tells of itself, a machine’s before the Hub’s', () => {
-    const levels = levelsOfConfig({
-      level: 'view',
-      capabilities: { level: 'view', machines: { dev: { level: 'operate' }, lab: { level: null } } },
-    });
-    expect(levels).toEqual({ hub: 'view', machines: { dev: 'operate', lab: null } });
-    expect([observesOnly(levels, 'dev'), observesOnly(levels, 'lab'), observesOnly(levels, 'other')]).toEqual([false, false, true]);
-    expect(observesOnly(levelsOfConfig({ level: 'operate' }), 'dev')).toBe(false);
-    expect([levelsOfConfig(null), observesOnly(null, 'dev')]).toEqual([null, false]);
   });
 });
 
@@ -264,7 +243,7 @@ describe('the user’s name for a Hub', () => {
     const dialog = document.querySelector('[data-dialog="rename-hub"]') as HTMLFormElement;
     const input = dialog.querySelector('input')!;
     expect(input.placeholder).toBe(CHINESE);
-    await setInputValue(input, '  实验室  ');
+    await fillInput(input, '  实验室  ');
     await act(async () => {
       dialog.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
@@ -289,7 +268,7 @@ describe('the user’s name for a Hub', () => {
     act(() => navigate({ page: 'menu', menu: 'hub', hubId: rig.identity.hubId }));
     await act(async () => button(c, t('hubs.rename'))!.click());
     const again = document.querySelector('[data-dialog="rename-hub"]') as HTMLFormElement;
-    await setInputValue(again.querySelector('input')!, '');
+    await fillInput(again.querySelector('input')!, '');
     await act(async () => {
       again.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
@@ -320,12 +299,37 @@ describe('cloud pairings', () => {
 
   it('take the directory’s name, else none: never the Hub’s id; a name the user gave stays', async () => {
     const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
-    const base = { store, accountId: 'acc_1', qr, confirmedSession: confirmed as never, deviceName: 'Phone', pushPubkey: KEY };
-    expect((await finalizeConfirmedPairing(base)).hubName).toBe('');
-    expect((await finalizeConfirmedPairing({ ...base, hubName: ` ${CHINESE}\n` })).hubName).toBe(CHINESE);
+    const keys = await generateMobileDeviceKeyBundle('acc_1');
+    const push = await generateScopedPushKey('push', 'acc_1', HEX_ID);
+    await store.saveDeviceKeys(keys);
+    await store.savePushKey(push);
+    const base = {
+      store,
+      accountId: 'acc_1',
+      qr,
+      confirmedSession: {
+        ...confirmed,
+        accountId: 'acc_1',
+        challenge: qr.challenge,
+        claimedDevicePubkey: keys.noisePublicKeyB64Url,
+        claimedPushPubkey: push.publicKeyB64Url,
+        claimedPopVerified: true,
+        claimedDeviceId: null,
+        confirmedBy: null,
+        confirmedAt: Date.now(),
+      },
+      deviceName: 'Phone',
+      pushPubkey: push.publicKeyB64Url,
+      devicePublicKey: keys.noisePublicKeyB64Url,
+    };
+    const first = await finalizeConfirmedPairing({ ...base, previous: undefined });
+    expect(first.hubName).toBe('');
+    const second = await finalizeConfirmedPairing({ ...base, previous: first, hubName: ` ${CHINESE}\n` });
+    expect(second.hubName).toBe(CHINESE);
     await store.renamePairing('acc_1', HEX_ID, { customName: '实验室' });
     // Paired again from a directory that does not list it: both names stay.
-    const again = await finalizeConfirmedPairing(base);
+    await expect(finalizeConfirmedPairing({ ...base, previous: first })).rejects.toMatchObject({ code: 'pairing_changed' });
+    const again = await finalizeConfirmedPairing({ ...base, previous: second });
     expect(again.hubName).toBe(CHINESE);
     expect(again.customName).toBe('实验室');
   });

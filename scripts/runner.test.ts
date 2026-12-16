@@ -6,6 +6,7 @@ import {
   REPO_ROOT,
   buildAnnotatedJUnitXml,
   decodeXmlEntities,
+  desktopNameFromFile,
   disambiguateTestCaseKeys,
   escapeXml,
   formatDuration,
@@ -16,9 +17,90 @@ import {
   toRepoRelPath,
   type FlakyRecord,
 } from './lib/runner-utils.ts';
+import { backendSource } from './lib/workspace.mts';
+import { clientBoundaries, rendererBoundaries } from './client-boundaries.mts';
 import { runSuiteOnce, runSuiteRepeated } from './test-all.ts';
-import { planChangedTests } from './test-changed.ts';
+import { executionEvidence, detectChangedFiles, createTestPlanner } from './test-changed.ts';
 import { isKnownRuntimeWarning } from '../desktop/src/testConsoleGuard.ts';
+import { formattedConsole, plainConsole, scoped } from './__tests__/consoleGuard.ts';
+
+function validateGraph(check: ReturnType<typeof rendererBoundaries>) {
+  return (owner: string, eager: string[], lazy: string[]) => {
+    const path = (file: string) => join(REPO_ROOT, file);
+    const importedIds = eager.map(path);
+    const dynamicallyImportedIds = lazy.map(path);
+    check.generateBundle.call({
+      getModuleIds: () => [path(owner), ...importedIds, ...dynamicallyImportedIds],
+      getModuleInfo: (id) => (id === path(owner) ? { importedIds, dynamicallyImportedIds } : null),
+    });
+  };
+}
+
+test('browser builds check private entries, direct roots and transitive edges even after alias resolution', () => {
+  const mobile = validateGraph(clientBoundaries(REPO_ROOT, 'mobile'));
+  const worker = validateGraph(clientBoundaries(REPO_ROOT, 'mobile-worker'));
+  const portal = validateGraph(clientBoundaries(REPO_ROOT, 'cloud/web'));
+  const page = 'mobile/src/main.tsx';
+  const card = 'packages/ui/src/ui/Card.tsx';
+  const keys = 'packages/input/src/keys.ts';
+  const api = 'backend/shared/proto/hublink/bridge.ts';
+  mobile(page, [api, card], []);
+  portal(card, [keys], []);
+  const cloudRequest = 'packages/client-core/src/cloudRequest.ts';
+  worker('mobile/src/sw.ts', ['backend/shared/push/hpke.ts', cloudRequest], []);
+  portal('cloud/web/src/api/client.ts', [cloudRequest], []);
+  const preferences = 'packages/client-core/src/preferences.ts';
+  portal('cloud/web/src/brand.ts', [preferences], []);
+  expect(() => worker('mobile/src/sw.ts', [preferences], [])).toThrow(preferences);
+  const scope = 'packages/client-core/src/clientScope.ts';
+  expect(() => worker(cloudRequest, [scope], [])).toThrow(scope);
+  expect(() => portal('cloud/web/src/api/client.ts', [scope], [])).toThrow(scope);
+  expect(() => worker('mobile/src/sw.ts', [], [card])).toThrow(card);
+  expect(() => portal('cloud/web/src/main.tsx', [keys], [])).toThrow('main.tsx -> ' + keys);
+  expect(() => portal('cloud/web/src/main.tsx', [], [api])).toThrow(api);
+  expect(() => mobile(page, [], ['backend/kernel/hublink/server.ts?import'])).toThrow('backend/kernel/hublink/server.ts');
+  expect(() => mobile(page, ['packages/ui/src/internal.ts'], [])).toThrow('main.tsx -> packages/ui/src/internal.ts');
+  expect(() => mobile(keys, [], [card])).toThrow(keys + ' -> ' + card);
+});
+
+test('resolved renderer edges retain plugin ownership and layer order after transforms', () => {
+  const catalog = 'renderer/src/plugin-host/builtins.ts';
+  const plugin = 'plugins/sample/ui/index.ts';
+  const manifest = 'plugins/sample/ui/manifest.ts';
+  const boundary = rendererBoundaries(REPO_ROOT, { [catalog]: { eager: [manifest], lazy: [plugin] } });
+  const validate = validateGraph(boundary);
+  const ids = [catalog, manifest, plugin].map((path) => join(REPO_ROOT, path));
+  expect(() =>
+    boundary.generateBundle.call({
+      getModuleIds: () => ids,
+      getModuleInfo: (id) => ({ importedIds: id === ids[0] ? [ids[1]!] : id === ids[1] ? [ids[2]!] : [], dynamicallyImportedIds: [] }),
+    }),
+  ).toThrow('eager import of lazy plugin: ' + catalog + ' -> ' + manifest + ' -> ' + plugin);
+  const contracts = 'renderer/src/plugin-host/platform/contracts.ts';
+  validate(contracts, ['renderer/src/core/workingCopy.ts'], []);
+  const state = 'renderer/src/state/terms.ts';
+  validate(state, ['renderer/src/core/layout.ts'], []);
+  expect(() => validate(state, [], [contracts])).toThrow(state + ' -> ' + contracts);
+  expect(() => validate('renderer/src/actions/context.ts', ['renderer/src/components/Workspace.tsx'], [])).toThrow('Workspace.tsx');
+  expect(() => validate(contracts, ['renderer/src/editor/workingCopy.ts'], [])).toThrow('renderer/src/editor/workingCopy.ts');
+  const owned = 'renderer/src/ai/providers.ts';
+  validate('plugins/providers/ui/index.ts', [owned], []);
+  validate(plugin, ['renderer/src/plugin-host/providers.ts'], []);
+  expect(() => validate(plugin, [], [owned])).toThrow(plugin + ' -> ' + owned);
+  validate(catalog, [], [plugin]);
+  expect(() => validate(catalog, [plugin], [])).toThrow(catalog + ' -> ' + plugin);
+  expect(() => validate(catalog, [], ['plugins/other/ui/index.ts'])).toThrow('plugins/other/ui/index.ts');
+  validate(plugin, ['renderer/src/plugin-host/access.ts', 'packages/ui/src/ui/Card.tsx'], ['plugins/sample/ui/view.tsx']);
+  expect(() => validate('renderer/src/core/options.ts', [], ['renderer/src/app/main.tsx?import'])).toThrow(
+    'renderer/src/core/options.ts -> renderer/src/app/main.tsx',
+  );
+  expect(() => validate(plugin, ['plugins/other/ui/view.tsx'], ['renderer/src/app/main.tsx'])).toThrow(
+    /plugins\/other\/ui\/view\.tsx[\s\S]*renderer\/src\/app\/main\.tsx/,
+  );
+  expect(() => validate('packages/ui/src/ui/Card.tsx', [], [plugin])).toThrow(plugin);
+  expect(() => validate(plugin, [], ['packages/terminal/vite.ts?import'])).toThrow('packages/terminal/vite.ts');
+  expect(() => validate('packages/ui/src/ui/Card.tsx', ['packages/ui/vite.mjs'], [])).toThrow('packages/ui/vite.mjs');
+});
 
 describe('runner-utils', () => {
   test('reads product slug dynamically from brand.ts', () => {
@@ -41,6 +123,12 @@ describe('runner-utils', () => {
       'desktop/src/hubPairing.test.ts',
     );
     expect(toRepoRelPath('C:\\Temp\\desktop-tests-abc123\\hub.test.cjs', pkgDir, REPO_ROOT)).toBe('desktop/src/hub.test.ts');
+    for (const file of ['browser/controls.test.ts', 'window/controls.test.tsx']) {
+      const rel = toRepoRelPath('/tmp/desktop-tests-abc/' + file + '.cjs', pkgDir, REPO_ROOT);
+      expect(rel).toBe('desktop/src/' + file);
+      expect(desktopNameFromFile(rel)).toBe(file.split('.')[0]!);
+      expect(desktopNameFromFile(rel.replaceAll('/', '\\'))).toBe(file.split('.')[0]!);
+    }
     // Already repo-relative paths emitted by desktop/junit-reporter.mjs must not double-prefix desktop/.
     expect(toRepoRelPath('desktop/src/hub.test.ts', pkgDir, REPO_ROOT)).toBe('desktop/src/hub.test.ts');
   });
@@ -213,13 +301,13 @@ describe('runner-utils', () => {
   });
 
   test('annotates flaky tests explicitly in JUnit XML output', () => {
-    const flakyKey = 'web/src/__tests__/sample.test.ts::recovers on retry';
+    const flakyKey = 'renderer/src/__tests__/sample.test.ts::recovers on retry';
     const flakyMap = new Map<string, FlakyRecord>([
       [
         flakyKey,
         {
           suite: 'web',
-          file: 'web/src/__tests__/sample.test.ts',
+          file: 'renderer/src/__tests__/sample.test.ts',
           name: 'recovers on retry',
           firstFailure: 'Timed out waiting for element',
           firstDetail: 'Error: Timed out waiting for element\n  at sample.test.ts:42',
@@ -231,9 +319,9 @@ describe('runner-utils', () => {
       [
         {
           key: flakyKey,
-          file: 'web/src/__tests__/sample.test.ts',
+          file: 'renderer/src/__tests__/sample.test.ts',
           name: 'recovers on retry',
-          classname: 'web/src/__tests__/sample.test.ts',
+          classname: 'renderer/src/__tests__/sample.test.ts',
           timeSec: 0.12,
           status: 'passed',
         },
@@ -300,51 +388,144 @@ describe('runner-utils', () => {
 });
 
 describe('test-changed selection', () => {
+  const planChangedTests = createTestPlanner(REPO_ROOT);
+
   test('returns no selections for docs-only changes', () => {
-    const plan = planChangedTests(['README.md', 'docs/architecture.md'], REPO_ROOT);
+    const plan = planChangedTests(['README.md', 'docs/architecture.md']);
     expect(plan.selections).toEqual([]);
   });
 
   test('maps backend source changes via transitive import graph (including #aliases)', () => {
-    const plan = planChangedTests(['backend/machine/guard.ts'], REPO_ROOT);
+    const plan = planChangedTests(['backend/machine/guard.ts']);
     const be = plan.selections.find((s) => s.suite === 'backend');
     expect(be).toBeDefined();
     expect(be!.mode).toBe('targeted');
     expect(be!.tests.length).toBeGreaterThan(0);
-    expect(be!.tests.every((t) => t.startsWith('backend/') && t.endsWith('.test.ts'))).toBe(true);
+    expect(be!.tests.every((t) => backendSource(t) && t.endsWith('.test.ts'))).toBe(true);
     expect(be!.tests.some((t) => t.endsWith('/integration.test.ts'))).toBe(false);
   });
 
   test('falls back to full suite when test harness setup helpers change', () => {
-    expect(planChangedTests(['backend/bunfig.toml'], REPO_ROOT).selections.find((s) => s.suite === 'backend')?.mode).toBe('full');
-    expect(planChangedTests(['web/src/__tests__/envShim.ts'], REPO_ROOT).selections.find((s) => s.suite === 'web')?.mode).toBe('full');
-    expect(planChangedTests(['web/src/__tests__/consoleGuard.ts'], REPO_ROOT).selections.find((s) => s.suite === 'web')?.mode).toBe('full');
-    expect(planChangedTests(['mobile/src/__tests__/testRun.ts'], REPO_ROOT).selections.find((s) => s.suite === 'mobile')?.mode).toBe(
-      'full',
-    );
-    expect(planChangedTests(['desktop/src/testConsoleGuard.ts'], REPO_ROOT).selections.find((s) => s.suite === 'desktop')?.mode).toBe(
-      'full',
-    );
-    expect(planChangedTests(['cloud/test/console-guard.ts'], REPO_ROOT).selections.find((s) => s.suite === 'cloud')?.mode).toBe('full');
+    for (const [file, suite] of [
+      ['backend/bunfig.toml', 'backend'],
+      ['renderer/src/__tests__/envShim.ts', 'web'],
+      ['renderer/src/__tests__/consoleGuard.ts', 'web'],
+      ['mobile/src/__tests__/testRun.ts', 'mobile'],
+      ['desktop/src/testConsoleGuard.ts', 'desktop'],
+      ['cloud/test/console-guard.ts', 'cloud'],
+    ] as const) {
+      expect(planChangedTests([file]).selections.find((s) => s.suite === suite)?.mode, file).toBe('full');
+    }
+    const plan = planChangedTests(['scripts/__tests__/consoleGuard.ts']);
+    expect(
+      plan.selections
+        .filter((s) => s.mode === 'full')
+        .map((s) => s.suite)
+        .sort(),
+    ).toEqual(['backend', 'cloud', 'cloud-web', 'desktop', 'mobile', 'web']);
+    expect(plan.selections.find((s) => s.suite === 'site')?.tests).toContain('site/src/worker.test.ts');
+    expect(plan.selections.find((s) => s.suite === 'scripts')?.tests).toContain('scripts/runner.test.ts');
   });
 
   test('maps web source changes to vitest-related and CSS changes to cssOwnership', () => {
-    const plan = planChangedTests(['web/src/lib/docViewState.ts', 'web/src/styles/app.css'], REPO_ROOT);
+    const plan = planChangedTests(['renderer/src/lib/docViewState.ts', 'renderer/src/styles/app.css']);
     const web = plan.selections.find((s) => s.suite === 'web');
     expect(web).toBeDefined();
     expect(web!.mode).toBe('vitest-related');
-    expect(web!.relatedInputs).toContain('web/src/lib/docViewState.ts');
-    expect(web!.extraTests).toContain('web/src/__tests__/cssOwnership.test.ts');
+    expect(web!.relatedInputs).toContain('renderer/src/lib/docViewState.ts');
+    expect(web!.extraTests).toContain('renderer/src/__tests__/cssOwnership.test.ts');
   });
 
-  test('traces cross-package chat protocol changes to backend wire.test.ts', () => {
-    const plan = planChangedTests(['web/src/plugins/chat/protocol.ts'], REPO_ROOT);
-    const be = plan.selections.find((s) => s.suite === 'backend');
-    expect(be?.tests).toContain('backend/features/chat/wire.test.ts');
+  test('a plugin build hook selects its own renderer suite without server integration', () => {
+    const plan = planChangedTests(['plugins/whiteboard/build.ts']);
+    expect(plan.selections.find((s) => s.suite === 'web')?.tests).toContain('plugins/whiteboard/ui/__tests__/whiteboardPatch.test.ts');
+    expect(plan.checks.some((c) => c.command === 'make it')).toBe(false);
+    expect(plan.checks.some((c) => c.command === 'pnpm -C renderer run build')).toBe(true);
+  });
+
+  test('keeps feature integration obligations separate from unit tests across a mixed plugin diff', () => {
+    const plan = planChangedTests(['plugins/gui/manifest.json', 'plugins/files/ui/opener.ts', 'plugins/files/ui/i18n/en.ts']);
+    const tests = plan.selections.find((s) => s.suite === 'backend')!.tests;
+    expect(tests).toContain('plugins/gui/machine/__tests__/machine.test.ts');
+    expect(tests).not.toContain('plugins/gui/tests/integration/integration.test.ts');
+    expect(tests.some((p) => p.startsWith('plugins/files/') || p.startsWith('plugins/statistics/'))).toBe(false);
+    expect(plan.plugins.find((p) => p.id === 'files')?.scenarios).toEqual(
+      expect.arrayContaining(['plugins/files/tests/files.spec.ts', 'e2e/tests/save-compatibility.spec.ts']),
+    );
+    expect(plan.checks).toContainEqual(
+      expect.objectContaining({
+        path: 'plugins/gui/manifest.json',
+        command: 'make it',
+        status: 'not-run',
+      }),
+    );
+    expect(plan.checks.some((c) => c.command.includes('plugins/gui/tests/gui.spec.ts'))).toBe(true);
+  });
+
+  test('retains non-unit work even when no suite was selected', () => {
+    const scenario = 'plugins/gui/tests/gui.spec.ts';
+    const plan = planChangedTests(['native/pty-holder/protocol.h', scenario]);
+    expect(plan.selections).toEqual([]);
+    expect(plan.checks.map((c) => c.path)).toEqual(plan.changedFiles);
+    expect(plan.checks[1]?.command).toBe("make e2e E2E_ARGS='" + scenario + "'");
+    expect(plan.checks.every((c) => c.status === 'not-run')).toBe(true);
+  });
+
+  test('package configuration follows client dependencies, including indirect UI dependencies', () => {
+    const full = (file: string) =>
+      planChangedTests([file])
+        .selections.filter((s) => s.mode === 'full')
+        .map((s) => s.suite);
+    expect(full('packages/terminal/vite.ts')).toEqual(['web', 'mobile']);
+    expect(full('packages/desktop-contract/package.json')).toEqual(['web', 'desktop']);
+    expect(full('packages/input/pnpm-lock.yaml')).toEqual(['web', 'desktop', 'mobile', 'cloud-web']);
+  });
+
+  test('selects the mounted pane consumers in both clients by package export', () => {
+    const plan = planChangedTests(['packages/terminal/src/panes.ts']);
+    expect(plan.selections.map((s) => s.suite)).toEqual(expect.arrayContaining(['web', 'mobile']));
+    expect(plan.selections.find((s) => s.suite === 'mobile')?.relatedInputs).toContain('mobile/src/ui/TerminalScreen.tsx');
+  });
+
+  test('resolves package exports for desktop and renderer consumers', () => {
+    const plan = planChangedTests(['packages/input/src/keys.ts']);
+    expect(plan.selections.flatMap((s) => s.tests)).toEqual(
+      expect.arrayContaining(['desktop/src/menu.test.ts', 'renderer/src/__tests__/keys.test.ts']),
+    );
+  });
+
+  test('traces a shared Web App contract to all three consumers', () => {
+    const plan = planChangedTests(['plugins/browser/shared/contract.ts']);
+    expect(plan.selections.flatMap((s) => s.tests)).toEqual(
+      expect.arrayContaining([
+        'plugins/browser/hub/__tests__/webapps.test.ts',
+        'desktop/src/webAppIcons.test.ts',
+        'plugins/browser/ui/__tests__/browserAppIcons.test.tsx',
+      ]),
+    );
+  });
+
+  test('traces shared chat contracts to the hub and both clients, and client adapters only to their consumers', () => {
+    for (const [source, shared] of [
+      ['packages/hub-contract/src/chat.ts', true],
+      ['packages/hub-contract/src/chatPage.ts', true],
+      ['packages/conversation/src/wire.ts', false],
+      ['packages/conversation/src/chatProtocol.ts', false],
+    ] as const) {
+      const { selections } = planChangedTests([source]);
+      const web = selections.find((s) => s.suite === 'web');
+      const mobile = selections.find((s) => s.suite === 'mobile');
+      expect(web?.relatedInputs, source).toContain(source);
+      expect(web?.tests, source).toContain('plugins/chat/ui/__tests__/chatConnection.test.ts');
+      expect(mobile?.relatedInputs, source).toContain('mobile/src/app/hubController.ts');
+      expect(mobile?.tests, source).toContain('mobile/src/__tests__/hubController.test.ts');
+      if (shared) expect(selections.find((s) => s.suite === 'backend')?.tests, source).toContain('plugins/chat/hub/__tests__/wire.test.ts');
+      else expect(selections.map((s) => s.suite).sort(), source).toEqual(['mobile', 'web']);
+    }
   });
 
   test('traces cross-package hublink changes to backend, desktop, and mobile', () => {
-    const plan = planChangedTests(['backend/shared/proto/hublink/mux.ts'], REPO_ROOT);
+    const plan = planChangedTests(['backend/shared/proto/hublink/mux.ts']);
     const suites = plan.selections.map((s) => s.suite);
     expect(suites).toContain('backend');
     expect(suites).toContain('desktop');
@@ -352,7 +533,7 @@ describe('test-changed selection', () => {
   });
 
   test('maps scripts/install.sh to site tests and cloud source to cloud tests', () => {
-    const plan = planChangedTests(['scripts/install.sh', 'cloud/src/app.ts', 'cloud/web/src/i18n/en.ts'], REPO_ROOT);
+    const plan = planChangedTests(['scripts/install.sh', 'cloud/src/app.ts', 'cloud/web/src/i18n/en.ts']);
     expect(plan.selections.find((s) => s.suite === 'site')?.tests).toContain('site/src/worker.test.ts');
     const cloud = plan.selections.find((s) => s.suite === 'cloud');
     expect(cloud?.mode).toBe('targeted');
@@ -360,20 +541,83 @@ describe('test-changed selection', () => {
     expect(plan.selections.find((s) => s.suite === 'cloud-web')?.mode).toBe('vitest-related');
   });
 
+  test('selects the guide and inventory tests for changes to the development CLI', () => {
+    for (const path of [
+      'scripts/dev.ts',
+      'scripts/dev-inventory.ts',
+      'backend/scripts/state-references.ts',
+      'backend/scripts/datasets.ts',
+      'scripts/dev-replay.ts',
+      'scripts/dev.test.ts',
+      'scripts/layout-client.ts',
+      'renderer/scripts/playground.mjs',
+      'renderer/scripts/playgroundEvidence.mjs',
+      'scripts/lib/playgroundSample.mjs',
+      'renderer/src/pages/playgroundFixtures.json',
+      'e2e/harness/playgroundProtocol.ts',
+      'packages/desktop-contract/src/contract/inspectionRpc.ts',
+    ]) {
+      const suite = planChangedTests([path]).selections.find((s) => s.suite === 'scripts');
+      expect(suite?.tests).toContain('scripts/dev.test.ts');
+    }
+    expect(planChangedTests(['scripts/test-changed.ts']).selections.find((s) => s.suite === 'scripts')?.tests).toEqual([
+      'scripts/runner.test.ts',
+      'scripts/dev.test.ts',
+    ]);
+  });
+
+  test('preserves non-ASCII untracked paths and refuses an invalid baseline', () => {
+    const root = mkdtempSync(join(tmpdir(), 'guide-'));
+    try {
+      expect(Bun.spawnSync(['git', 'init', '-q'], { cwd: root }).exitCode).toBe(0);
+      writeFileSync(join(root, '新 file.ts'), '');
+      expect(detectChangedFiles(root).files).toEqual(['新 file.ts']);
+      expect(() => detectChangedFiles(root, { base: '--invalid' })).toThrow();
+      expect(() => detectChangedFiles(root, { explicitFiles: ['../sibling.ts'] })).toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('evidence never counts predictions, skipped suites or unseen tests as passed', () => {
+    const plan = planChangedTests(['scripts/test-changed.ts', 'backend/scripts/describe-hub.test.ts']);
+    const evidence = (counts?: { passed: number; skipped: number; failed: number }) =>
+      executionEvidence(plan, [
+        {
+          suite: 'scripts',
+          mode: 'targeted',
+          counts,
+          exitCode: 0,
+          ok: true,
+          cancelled: false,
+          durationMs: 1,
+        },
+      ]);
+    expect(evidence()).toContainEqual(expect.objectContaining({ suite: 'scripts', status: 'unverified' }));
+    expect(evidence()).toContainEqual(expect.objectContaining({ suite: 'backend', status: 'not-run' }));
+    expect(evidence()).toContainEqual(expect.objectContaining({ suite: 'desktop', status: 'not-selected' }));
+    for (const [passed, skipped, status] of [
+      [1, 1, 'passed'],
+      [0, 1, 'skipped'],
+      [0, 0, 'no-tests'],
+    ] as const)
+      expect(evidence({ passed, skipped, failed: 0 })).toContainEqual(expect.objectContaining({ suite: 'scripts', status }));
+  });
+
   test('maps orchestration script edits to scripts/runner.test.ts', () => {
-    const plan = planChangedTests(['scripts/test-all.ts'], REPO_ROOT);
+    const plan = planChangedTests(['scripts/test-all.ts']);
     expect(plan.selections.find((s) => s.suite === 'scripts')?.tests).toEqual(['scripts/runner.test.ts']);
   });
 
   test('maps mobile/public/_headers to mobile CSP test (standalone and alongside mobile/src changes)', () => {
-    const onlyHeaders = planChangedTests(['mobile/public/_headers'], REPO_ROOT);
+    const onlyHeaders = planChangedTests(['mobile/public/_headers']);
     const mOnly = onlyHeaders.selections.find((s) => s.suite === 'mobile');
     expect(mOnly).toBeDefined();
     expect(mOnly!.mode).toBe('targeted');
     expect(mOnly!.tests).toEqual(['mobile/src/__tests__/csp.test.ts']);
     expect(mOnly!.extraTests).toEqual(['mobile/src/__tests__/csp.test.ts']);
 
-    const withSrc = planChangedTests(['mobile/public/_headers', 'mobile/src/config.ts'], REPO_ROOT);
+    const withSrc = planChangedTests(['mobile/public/_headers', 'mobile/src/config.ts']);
     const mWithSrc = withSrc.selections.find((s) => s.suite === 'mobile');
     expect(mWithSrc?.mode).toBe('vitest-related');
     expect(mWithSrc?.relatedInputs).toContain('mobile/src/config.ts');
@@ -381,8 +625,25 @@ describe('test-changed selection', () => {
     expect(mWithSrc?.tests).toContain('mobile/src/__tests__/csp.test.ts');
   });
 
+  test('a shared vector alone selects each package reading the fixture', () => {
+    const cases = [
+      ['terminal-screen.json', 'backend', 'backend/machine/termcore/termcore.test.ts'],
+      ['terminal-screen.json', 'web', 'renderer/src/__tests__/vt.test.ts'],
+      ['hublink/noise-ik.json', 'mobile', 'mobile/src/__tests__/noiseAndTransport.test.ts'],
+      ['ip-hosts.json', 'cloud', 'cloud/test/security-guards.test.ts'],
+    ] as const;
+    for (const [path, suite, testFile] of cases) {
+      const run = planChangedTests(['spec/vectors/' + path]).selections.find((s) => s.suite === suite);
+      expect(run?.mode).toBe('targeted');
+      expect(run?.tests).toContain(testFile);
+      expect(run?.reason).toContain('shared vector');
+    }
+    const mixed = planChangedTests(['spec/vectors/hublink/noise-ik.json', 'mobile/src/config.ts']);
+    expect(mixed.selections.find((s) => s.suite === 'mobile')?.extraTests).toContain('mobile/src/__tests__/noiseAndTransport.test.ts');
+  });
+
   test('maps spec/hub-api/snapshot.json to targeted backend hub-api and web api tests (not full backend)', () => {
-    const plan = planChangedTests(['spec/hub-api/snapshot.json'], REPO_ROOT);
+    const plan = planChangedTests(['spec/hub-api/snapshot.json']);
     const be = plan.selections.find((s) => s.suite === 'backend');
     expect(be).toBeDefined();
     expect(be!.mode).toBe('targeted');
@@ -391,18 +652,18 @@ describe('test-changed selection', () => {
     const web = plan.selections.find((s) => s.suite === 'web');
     expect(web).toBeDefined();
     expect(web!.mode).toBe('targeted');
-    expect(web!.tests).toEqual(['web/src/__tests__/api.test.ts']);
-    expect(web!.extraTests).toEqual(['web/src/__tests__/api.test.ts']);
+    expect(web!.tests).toEqual(['renderer/src/__tests__/api.test.ts']);
+    expect(web!.extraTests).toEqual(['renderer/src/__tests__/api.test.ts']);
 
-    const combined = planChangedTests(['spec/hub-api/snapshot.json', 'web/src/lib/docViewState.ts'], REPO_ROOT);
+    const combined = planChangedTests(['spec/hub-api/snapshot.json', 'renderer/src/lib/docViewState.ts']);
     const webCombined = combined.selections.find((s) => s.suite === 'web');
     expect(webCombined?.mode).toBe('vitest-related');
-    expect(webCombined?.extraTests).toContain('web/src/__tests__/api.test.ts');
-    expect(webCombined?.tests).toContain('web/src/__tests__/api.test.ts');
+    expect(webCombined?.extraTests).toContain('renderer/src/__tests__/api.test.ts');
+    expect(webCombined?.tests).toContain('renderer/src/__tests__/api.test.ts');
   });
 
   test('traces cross-package backend/shared/lib/ip.ts changes to cloud urlGuard tests (not site or cloud-web)', () => {
-    const plan = planChangedTests(['backend/shared/lib/ip.ts'], REPO_ROOT);
+    const plan = planChangedTests(['backend/shared/lib/ip.ts']);
     const cloud = plan.selections.find((s) => s.suite === 'cloud');
     expect(cloud).toBeDefined();
     expect(cloud!.mode).toBe('targeted');
@@ -416,7 +677,7 @@ describe('test-changed selection', () => {
   });
 
   test('traces cross-package backend/shared/lib/brand.ts changes to cloud, site, and cloud-web', () => {
-    const plan = planChangedTests(['backend/shared/lib/brand.ts'], REPO_ROOT);
+    const plan = planChangedTests(['backend/shared/lib/brand.ts']);
     const site = plan.selections.find((s) => s.suite === 'site');
     expect(site).toBeDefined();
     expect(site!.mode).toBe('targeted');
@@ -435,22 +696,69 @@ describe('test-changed selection', () => {
     expect(cloudWeb!.tests).toContain('cloud/web/src/__tests__/i18n.test.ts');
   });
 
-  test('traces web UI kit changes (web/src/ui) to the Cloud Portal tests that draw with it', () => {
-    const plan = planChangedTests(['web/src/ui/Dialog.tsx'], REPO_ROOT);
+  test('traces web UI kit changes (packages/ui/src/ui) to the Cloud Portal tests that draw with it', () => {
+    const plan = planChangedTests(['packages/ui/src/ui/Dialog.tsx']);
     const cloudWeb = plan.selections.find((s) => s.suite === 'cloud-web');
     expect(cloudWeb).toBeDefined();
     expect(cloudWeb!.mode).toBe('vitest-related');
     expect(cloudWeb!.relatedInputs).toContain('cloud/web/src/components/dialogs.tsx');
     expect(cloudWeb!.tests).toContain('cloud/web/src/__tests__/layouts.test.tsx');
     // A kit module the portal reaches only through another kit module.
-    const deep = planChangedTests(['web/src/ui/overlay.ts'], REPO_ROOT).selections.find((s) => s.suite === 'cloud-web');
+    const deep = planChangedTests(['packages/ui/src/ui/overlay.ts']).selections.find((s) => s.suite === 'cloud-web');
     expect(deep?.relatedInputs).toContain('cloud/web/src/components/dialogs.tsx');
   });
 
   test('maps desktop/junit-reporter.mjs to full desktop suite and scripts/runner.test.ts', () => {
-    const plan = planChangedTests(['desktop/junit-reporter.mjs'], REPO_ROOT);
+    const plan = planChangedTests(['desktop/junit-reporter.mjs']);
     expect(plan.selections.find((s) => s.suite === 'desktop')?.mode).toBe('full');
     expect(plan.selections.find((s) => s.suite === 'scripts')?.tests).toEqual(['scripts/runner.test.ts']);
+  });
+});
+
+describe('console expectations', () => {
+  test('retains runner-specific nesting and restores the original console even across nested failures', async () => {
+    const original = console.warn;
+    for (const precedence of ['inner', 'outer'] as const) {
+      const guard = formattedConsole(precedence);
+      guard.begin();
+      try {
+        const outer = guard.expectConsole(['warn']);
+        const inner = guard.expectConsole(/duplicate/g);
+        console.warn('%s %o', 'duplicate', { key: 1 });
+        expect(outer.calls.length).toBe(precedence === 'outer' ? 1 : 0);
+        expect([...outer.calls, ...inner.calls].map((c) => c.text)).toEqual(['duplicate {"key":1}']);
+        outer.restore();
+        inner.restore();
+        await expect(
+          scoped(async () => {
+            throw Error('failed');
+          }, guard.expectConsole().restore),
+        ).rejects.toThrow('failed');
+        console.warn('outside');
+        expect(() => guard.check()).toThrow('console.warn: outside');
+        expect(guard.drain()).toEqual([]);
+      } finally {
+        guard.restore();
+      }
+      expect(console.warn).toBe(original);
+    }
+  });
+
+  test('checks every expected worker pattern and keeps raw arguments', async () => {
+    const guard = plainConsole();
+    guard.begin();
+    try {
+      const pattern = /raw %s value/g;
+      const { calls } = await guard.withExpectedConsole({ warn: [pattern] }, () => console.warn('raw %s', 'value'));
+      expect(calls).toEqual([{ method: 'warn', text: 'raw %s value' }]);
+      expect(pattern.lastIndex).toBe(0);
+      await expect(guard.withExpectedConsole({ warn: [pattern, /missing/] }, () => console.warn('raw %s', 'value'))).rejects.toThrow(
+        '/missing/',
+      );
+      guard.check();
+    } finally {
+      guard.restore();
+    }
   });
 });
 

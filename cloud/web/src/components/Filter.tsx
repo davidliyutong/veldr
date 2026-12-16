@@ -4,7 +4,7 @@
 // is a search field at a finger's size.
 import { useEffect, useRef } from 'react';
 import { Search } from 'lucide-react';
-import { openOverlays } from '../../../../web/src/ui/overlay.ts';
+import { openOverlays } from '@workspace/ui/overlay';
 import { useLayout } from '../lib/layout.tsx';
 
 /** Whether a key goes to a field (or another control that types). */

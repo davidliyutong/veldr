@@ -1,5 +1,5 @@
 // Shared types and error classes for the Mobile PWA Hub operation link.
-import type { MOBILE_OP_SET_VERSION, MobileAllowedOp } from './table.ts';
+import type { MOBILE_OP_SET_VERSION, MobileOpName } from './table.ts';
 
 export type MobileOpEventName =
   | 'machines.update'
@@ -24,7 +24,7 @@ export interface MobileOpLink {
   /** Carries out op. Operations on one terminal or one chat reach the Hub in
    * the order they were executed. A read given a signal is ended when it
    * aborts (the Hub is told to end the request). */
-  execute(op: MobileAllowedOp, params: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<unknown>;
+  execute(op: MobileOpName, params: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<unknown>;
   onEvent(fn: (ev: MobileOpEvent) => void): void;
   onClose(fn: (reason: string) => void): void;
   close(reason?: string): void;

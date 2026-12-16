@@ -21,13 +21,13 @@ import {
 } from './hello';
 import { Multiplexer, type MuxOptions, type MuxStream } from './mux';
 import { NoiseIKInitiator, NoiseIKResponder, derivePerLaneCiphers, wrapEncryptedTransport } from './noise';
-import { isSinglePipe, type Lane, type Transport } from './transport';
+import { firstControl, isSinglePipe, type Transport } from './transport';
 import { deriveSessionVerifyKey } from './verify';
 
 export type DeviceLookupResult =
-  | { readonly status: 'ok'; readonly deviceId: string; readonly principal?: unknown }
+  | { readonly status: 'ok'; readonly deviceId: string }
   | { readonly status: 'unknown'; readonly allowPairing?: boolean }
-  | { readonly status: 'revoked'; readonly deviceId?: string }
+  | { readonly status: 'revoked' }
   /** The server takes no session now (it has as many as it keeps): the
    * transport closes with reason and no reply, as a connection the server
    * refuses before its handshake does, so the hello's replies stay as they are. */
@@ -78,8 +78,6 @@ export interface HublinkSession {
   readonly peerStaticPubKey?: Uint8Array;
   /** Device ID returned by server's lookupDevice (normal authenticated Noise sessions). */
   readonly deviceId?: string;
-  /** Opaque principal returned by server's lookupDevice. */
-  readonly principal?: unknown;
   /** 32-byte Noise IK handshake hash `h` (undefined on plaintext stdio). */
   readonly handshakeHash?: Uint8Array;
   /** 64-char hex vault verify key: derived from Noise handshake hash on remote
@@ -94,52 +92,15 @@ export interface HublinkSession {
 
 export type { MuxStream };
 
-interface ReceivedOnce {
-  readonly message: Uint8Array;
-  /** Replays any pipelined control frames that arrived after `message` and
-   * before the post-handshake handler was installed. */
-  drainOverflow(handler: (msg: Uint8Array) => void): void;
-}
-
-function receiveOnce(transport: Transport, timeoutMs: number): Promise<ReceivedOnce> {
-  return new Promise<ReceivedOnce>((resolve, reject) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const overflow: Uint8Array[] = [];
-
-    const finish = (err: Error | null, msg?: Uint8Array) => {
-      if (settled) return;
-      settled = true;
-      if (timer !== undefined) clearTimeout(timer);
-      if (err) {
-        overflow.length = 0;
-        reject(err);
-      } else {
-        resolve({
-          message: msg!,
-          drainOverflow(handler: (m: Uint8Array) => void) {
-            while (overflow.length > 0) handler(overflow.shift()!);
-          },
-        });
-      }
-    };
-
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        transport.close('handshake timeout');
-        finish(new HublinkHandshakeError('handshake_failed', `handshake timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      (timer as { unref?: () => void }).unref?.();
-    }
-
-    transport.onClose((reason) => {
-      finish(new HublinkHandshakeError('handshake_failed', `transport closed during handshake: ${reason}`));
-    });
-
-    transport.lanes.control.onMessage((msg) => {
-      if (!settled) finish(null, msg);
-      else overflow.push(msg);
-    });
+function receiveOnce(transport: Transport, timeoutMs: number) {
+  return firstControl(transport, {
+    timeoutMs,
+    timeoutReason: 'handshake timeout',
+    error: (reason) =>
+      new HublinkHandshakeError(
+        'handshake_failed',
+        reason === undefined ? `handshake timed out after ${timeoutMs}ms` : `transport closed during handshake: ${reason}`,
+      ),
   });
 }
 
@@ -163,7 +124,13 @@ export async function openClientSession(transport: Transport, opts: ClientSessio
     const replyPromise = receiveOnce(transport, timeoutMs);
     transport.lanes.control.send(clientHelloBytes);
     const received = await replyPromise;
-    const reply = decodeHelloReply(received.message);
+    let reply: ReturnType<typeof decodeHelloReply>;
+    try {
+      reply = decodeHelloReply(received.message);
+    } catch (err) {
+      transport.close('bad_hello');
+      throw err;
+    }
     if (!reply.ok) {
       transport.close(reply.error);
       throw new HublinkHandshakeError(reply.error, `stdio hello rejected: ${reply.error}`, {
@@ -180,36 +147,13 @@ export async function openClientSession(transport: Transport, opts: ClientSessio
       transport.close('api_mismatch');
       throw new HublinkHandshakeError('api_mismatch', `server chose unsupported api ${reply.api}`);
     }
-    let muxControlHandler: ((m: Uint8Array) => void) | undefined;
-    const tapTransport: Transport = {
-      ...transport,
-      lanes: {
-        ...transport.lanes,
-        control: {
-          send: (m) => transport.lanes.control.send(m),
-          onDrain: (fn) => transport.lanes.control.onDrain(fn),
-          onMessage: (fn) => {
-            muxControlHandler = fn;
-            transport.lanes.control.onMessage(fn);
-          },
-        },
-      },
-    };
-    const mux = new Multiplexer(
-      isSinglePipe(transport)
-        ? {
-            ...tapTransport,
-            lanes: { control: tapTransport.lanes.control, events: tapTransport.lanes.control, bulk: tapTransport.lanes.control },
-          }
-        : tapTransport,
-      {
-        ...opts.mux,
-        role: 'initiator',
-        singlePipe: isSinglePipe(transport),
-        maxFrameBytes: Math.min(MAX_WIRE_FRAME, transport.maxMessage),
-      },
-    );
-    if (muxControlHandler) received.drainOverflow(muxControlHandler);
+    const mux = new Multiplexer(received.transport, {
+      ...opts.mux,
+      role: 'initiator',
+      singlePipe: isSinglePipe(transport),
+      maxFrameBytes: Math.min(MAX_WIRE_FRAME, transport.maxMessage),
+    });
+    received.resume();
     return {
       role: 'initiator',
       transportKind: transport.kind,
@@ -260,6 +204,7 @@ export async function openClientSession(transport: Transport, opts: ClientSessio
     decryptedPayload = r.payload;
     result = r.result;
   } catch (err) {
+    noise.destroy();
     transport.close('noise handshake failed');
     throw new HublinkHandshakeError('handshake_failed', err instanceof Error ? err.message : String(err));
   }
@@ -315,14 +260,14 @@ export async function openClientSession(transport: Transport, opts: ClientSessio
   cleanupRawResult();
 
   const verifyKey = deriveSessionVerifyKey(handshakeHash);
-  const enc = wrapEncryptedTransport(transport, laneCiphers);
-  const mux = new Multiplexer(enc.transport, {
+  const enc = wrapEncryptedTransport(received.transport, laneCiphers);
+  const mux = new Multiplexer(enc, {
     ...opts.mux,
     role: 'initiator',
     singlePipe: isSinglePipe(transport),
     maxFrameBytes: Math.min(MAX_WIRE_FRAME, transport.maxMessage) - ENCRYPTED_OVERHEAD,
   });
-  received.drainOverflow(enc.onControlWire);
+  received.resume();
 
   return {
     role: 'initiator',
@@ -387,26 +332,14 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
       mode: 'normal',
       peer: { proto: opts.hello.proto, api: opts.hello.api },
     };
-    let muxControlHandler: ((m: Uint8Array) => void) | undefined;
-    const controlTap: Lane = {
-      send: (m) => transport.lanes.control.send(m),
-      onDrain: (fn) => transport.lanes.control.onDrain(fn),
-      onMessage: (fn) => {
-        muxControlHandler = fn;
-        transport.lanes.control.onMessage(fn);
-      },
-    };
-    const tapTransport: Transport = isSinglePipe(transport)
-      ? { ...transport, lanes: { control: controlTap, events: controlTap, bulk: controlTap } }
-      : { ...transport, lanes: { ...transport.lanes, control: controlTap } };
-    const mux = new Multiplexer(tapTransport, {
+    const mux = new Multiplexer(received.transport, {
       ...opts.mux,
       role: 'responder',
       singlePipe: isSinglePipe(transport),
       maxFrameBytes: Math.min(MAX_WIRE_FRAME, transport.maxMessage),
     });
     transport.lanes.control.send(encodeHelloReply(accept));
-    if (muxControlHandler) received.drainOverflow(muxControlHandler);
+    received.resume();
     return {
       role: 'responder',
       transportKind: transport.kind,
@@ -445,6 +378,7 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
     remoteStaticPubKey = r.remoteStaticPubKey;
   } catch (err) {
     // Cannot authenticate client or decrypt hello: fail silently without replying.
+    noise.destroy();
     transport.close('noise handshake failed');
     throw new HublinkHandshakeError('handshake_failed', err instanceof Error ? err.message : String(err));
   }
@@ -471,8 +405,16 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
     throw rejectWith({ ok: false, error: 'bad_hello', build: opts.hello.build }, 'client hello invalid');
   }
 
-  const lookup = await opts.lookupDevice(remoteStaticPubKey, clientHello);
+  let lookup: DeviceLookupResult;
+  try {
+    lookup = await opts.lookupDevice(remoteStaticPubKey, clientHello);
+  } catch (err) {
+    noise.destroy();
+    transport.close('device lookup failed');
+    throw err;
+  }
   if (lookup.status === 'drop') {
+    noise.destroy();
     transport.close(lookup.reason);
     throw new HublinkHandshakeError('handshake_failed', `connection dropped: ${lookup.reason}`, {
       proto: clientHello.proto,
@@ -534,8 +476,8 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
 
   // Install encrypted transport + L1 mux BEFORE sending msg2 so immediate
   // pipelined client frames arriving right after msg2 are never missed.
-  const enc = wrapEncryptedTransport(transport, laneCiphers);
-  const mux = new Multiplexer(enc.transport, {
+  const enc = wrapEncryptedTransport(received.transport, laneCiphers);
+  const mux = new Multiplexer(enc, {
     ...opts.mux,
     role: 'responder',
     singlePipe: isSinglePipe(transport),
@@ -544,7 +486,7 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
 
   // Send handshake msg2 in plaintext on L0 control lane (encrypted by Noise IK handshake).
   transport.lanes.control.send(msg2);
-  received.drainOverflow(enc.onControlWire);
+  received.resume();
 
   const verifyKey = deriveSessionVerifyKey(handshakeHash);
   return {
@@ -557,7 +499,7 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
     caps: neg.negotiated.caps,
     peerBuild: clientHello!.build,
     peerStaticPubKey: remoteStaticPubKey,
-    ...(lookup.status === 'ok' ? { deviceId: lookup.deviceId, principal: lookup.principal } : {}),
+    ...(lookup.status === 'ok' ? { deviceId: lookup.deviceId } : {}),
     handshakeHash,
     verifyKey,
     mux,

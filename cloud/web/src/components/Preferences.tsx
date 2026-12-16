@@ -7,16 +7,15 @@
 import { useRef } from 'react';
 import { Globe, LogOut, Monitor, Moon, Sun, UserCircle } from 'lucide-react';
 import { useNavigate } from 'react-router';
-import { useMenu } from '../../../../web/src/contextMenu.ts';
-import { IconButton } from '../../../../web/src/ui/IconButton.tsx';
-import { Segmented } from '../../../../web/src/ui/Segmented.tsx';
-import { Dropdown } from '../../../../web/src/ui/Dropdown.tsx';
-import type { SelectItem } from '../../../../web/src/ui/Select.tsx';
-import { initials } from '../../../../web/src/ui/PresenceIndicator.tsx';
+import { useMenu } from '@workspace/ui/contextMenu';
+import { IconButton } from '@workspace/ui/IconButton';
+import { Segmented } from '@workspace/ui/Segmented';
+import { Dropdown } from '@workspace/ui/Dropdown';
+import type { SelectItem } from '@workspace/ui/Select';
 import { LOCALES, localeName, systemLocale, useI18n, type LanguageChoice } from '../i18n/index.tsx';
 import { THEME_CHOICES, useAppearance, type ThemeChoice } from '../lib/appearance.tsx';
 import { useActions, type Command, type CommandEntry } from '../lib/commands.tsx';
-import { displayName } from '../lib/format.ts';
+import { displayName, initials } from '../lib/format.ts';
 import { useSession, useUser } from '../lib/session.tsx';
 import { FIRST_PLACE } from './nav.ts';
 

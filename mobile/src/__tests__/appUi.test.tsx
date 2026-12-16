@@ -1,43 +1,50 @@
+import { dispatchInput } from '@workspace/ui/testing/input';
 import { act } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
+import { appFixture, attachFakeLink, setInputValue } from './appFixture.tsx';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // The terminal page's emulator in jsdom (vtStage.ts).
-vi.mock('../../../web/src/vt/module.ts', async (a) => (await import('./vtStage.ts')).moduleMock(a));
-vi.mock('../../../web/src/vt/atlas.ts', async (a) => (await import('./vtStage.ts')).atlasMock(a));
-vi.mock('../../../web/src/vt/renderer.ts', async (a) => (await import('./vtStage.ts')).rendererMock(a));
-import { PairingErrorCode, keyFingerprint } from '../../../backend/shared/proto/hublink/pairing.ts';
+vi.mock('@workspace/terminal/vt/module', async (a) => (await import('./vtStage.ts')).moduleMock(a));
+vi.mock('@workspace/terminal/vt/atlas', async (a) => (await import('./vtStage.ts')).atlasMock(a));
+vi.mock('@workspace/terminal/vt/renderer', async (a) => (await import('./vtStage.ts')).rendererMock(a));
+import { PairingErrorCode, keyFingerprint } from '../../../backend/shared/proto/pairing/request.ts';
 import { PairingOfferErrorCode } from '../../../backend/shared/proto/pairing/offer.ts';
 import { base64UrlDecode, base64UrlEncode } from '../../../backend/shared/push/hpke.ts';
-import { App } from '../App.tsx';
-import { DirectPairingErrorCode, MobileCloudClient, type CloudUser } from '../auth/index.ts';
+import type { MobileAppProps } from '../App.tsx';
+import { DirectPairingErrorCode, MobileCloudClient, type CloudServerInfo, type CloudUser } from '../auth/index.ts';
 import { en } from '../i18n/en.ts';
 import { setLocale, t } from '../i18n/index.ts';
 import { zhCN } from '../i18n/zh-CN.ts';
-import { MobileActionUncertainError, type MobileOpsClient } from '../ops/index.ts';
+import { MobileActionUncertainError } from '../ops/index.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { APPEARANCE_KEY } from '../app/appearance.ts';
-import { LAST_CHOSEN_HUB_KEY } from '../app/helpers.ts';
+import { LAST_CHOSEN_HUB_KEY, preferredPairing, writeLastChosenHubId } from '../app/helpers.ts';
+import { hubLabel } from '../model/hubName.ts';
 import { DEVICE_NAME_KEY } from '../ui/menu/PairPage.tsx';
-import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
+import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore, type HubPairingRecord } from '../storage/index.ts';
 import { pairingErrorText } from '../ui/pairingText.ts';
 import { navigate } from '../app/navigation.ts';
 import type { NavStack } from '../app/nav.ts';
-import { pickCurtainForm } from '../../../web/src/terminalPreview/form.ts';
-import { storage } from '../../../web/src/brand.ts';
-import { CurtainMode, previewKey, TERMINAL_PREVIEW_STORAGE_KEY, useTerminalPreviewState } from '../../../web/src/terminalPreview/state.ts';
-import { terminalComposerId } from '../../../web/src/terminalPreview/terminalComposer.ts';
-import { draftOf, keepDraft } from '../../../web/src/conversation/composer/drafts.ts';
-import { inputHistory, recordInput } from '../../../web/src/conversation/inputHistory.ts';
-import type { ChatSource } from '../../../web/src/conversation/source.ts';
-import { clientScope, scopedKey } from '../../../web/src/lib/clientScope.ts';
+import { pickCurtainForm } from '@workspace/session-views/terminalPreview/form';
+import { storage } from '@workspace/client-core/brand';
+import {
+  CurtainMode,
+  previewKey,
+  TERMINAL_PREVIEW_STORAGE_KEY,
+  useTerminalPreviewState,
+} from '@workspace/session-views/terminalPreview/state';
+import { terminalComposerId } from '@workspace/session-views/terminalPreview/terminalComposer';
+import { draftOf, keepDraft } from '@workspace/conversation/drafts';
+import { inputHistory, recordInput } from '@workspace/conversation/inputHistory';
+import type { ChatSource } from '@workspace/conversation/source';
+import { activeNamespace, hubScope } from '../state/pairing.ts';
+import { clientScope, scopedKey } from '@workspace/client-core/clientScope';
 import { createFakeLink } from './fakeLink.ts';
 import { hubRig, type Cleanups } from './hubRig.ts';
 import { at, button, elapse, flushAct, hold, openRow, row, startAt, until, useFakeClock } from './screens.ts';
 import { teardown } from './teardown.ts';
 
-let mountedRoot: Root | null = null;
-let container: HTMLDivElement | null = null;
+const app = appFixture();
 
 const cleanups: Cleanups = [];
 
@@ -55,17 +62,9 @@ const DEV_USER: CloudUser = {
 
 afterEach(() =>
   teardown(
-    () => {
-      const r = mountedRoot;
-      mountedRoot = null;
-      if (r) act(() => r.unmount());
-    },
-    () => {
-      container?.remove();
-      container = null;
-    },
+    app.unmount,
     () => setLocale('en'),
-    () => useMobileStore.getState().resetNamespaceData(),
+    () => useMobileStore.getState().setAccount(null),
     () => localStorage.removeItem(DEVICE_NAME_KEY),
     () => localStorage.removeItem(LAST_CHOSEN_HUB_KEY),
     // Each cleanup runs, also after one that failed.
@@ -73,62 +72,58 @@ afterEach(() =>
   ),
 );
 
-/** A cloud with no signed-in session. */
-const signedOutCloud = () =>
-  new MobileCloudClient({
-    baseUrl: 'https://cloud.example.test',
-    fetchImpl: async (input) => {
-      if (String(input).endsWith('/api/info')) {
-        return new Response(
-          JSON.stringify({
-            name: 'Cloud',
-            version: '1.0.0',
-            setup_required: false,
-            oidc_enabled: false,
-            oidc_button_label: 'Sign in with SSO',
-            public_url: 'https://cloud.example.test',
-            vapid_public_key: null,
-          }),
-          { status: 200 },
-        );
-      }
-      return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
-    },
-  });
+const memoryStore = () => new MobileNamespaceStore(new MemoryIndexedDbDriver());
+const publicKey = (fill: number) => base64UrlEncode(new Uint8Array(32).fill(fill));
+const unauthorized = () => Response.json({ error: 'unauthorized' }, { status: 401 });
+const notFound = () => Response.json({ error: 'not_found' }, { status: 404 });
 
-/** Sets a controlled input's value cleanly in React 19 + jsdom. */
-async function setInputValue(el: HTMLInputElement | HTMLTextAreaElement, value: string): Promise<void> {
-  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-  const setter = Object.getOwnPropertyDescriptor(proto, 'value')!.set!;
-  await act(async () => {
-    setter.call(el, value);
-    el.dispatchEvent(new Event('input', { bubbles: true }));
+function cloudClient(route: (url: string, method: string, init: RequestInit) => Response, info: Partial<CloudServerInfo> = {}) {
+  const baseUrl = info.public_url ?? 'https://cloud.selfhost.test';
+  return new MobileCloudClient({
+    baseUrl,
+    fetchImpl: async (input, init = {}) => {
+      const url = String(input);
+      const method = init.method ?? 'GET';
+      if (method === 'GET' && url.endsWith('/api/info'))
+        return Response.json({
+          name: 'My Cloud',
+          version: '1.0.0',
+          setup_required: false,
+          oidc_enabled: false,
+          oidc_button_label: 'SSO',
+          public_url: baseUrl,
+          vapid_public_key: null,
+          ...info,
+        } satisfies CloudServerInfo);
+      return route(url, method, init);
+    },
   });
 }
 
+const signedOutCloud = () =>
+  cloudClient(unauthorized, {
+    name: 'Cloud',
+    public_url: 'https://cloud.example.test',
+    oidc_button_label: 'Sign in with SSO',
+  });
+
 /** Renders the app signed out on the menu's Hubs and pairing page. */
-async function renderSignedOut(props: Partial<Parameters<typeof App>[0]> = {}, stack: NavStack = at({ page: 'menu', menu: 'hubs' })) {
+async function renderSignedOut(props: MobileAppProps = {}, stack: NavStack = at({ page: 'menu', menu: 'hubs' })) {
   startAt(stack);
   useMobileStore.setState({
     locale: 'en',
     account: null,
     pairings: [],
     activeHubId: null,
+    activePairingKey: null,
     connectionStatus: 'disconnected',
     transportKind: null,
     noiseVerified: false,
     uncertainActions: [],
     statusMessage: null,
   });
-  const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
-  container = document.createElement('div');
-  document.body.appendChild(container);
-  mountedRoot = createRoot(container);
-  await act(async () => {
-    mountedRoot!.render(<App cloud={signedOutCloud()} store={store} {...props} />);
-    await Promise.resolve();
-    await Promise.resolve();
-  });
+  const store = props.store ?? memoryStore();
+  const { container } = await app.mount({ cloud: signedOutCloud(), ...props, store });
   return { store, root: container };
 }
 
@@ -137,13 +132,63 @@ async function pastePairing(root: HTMLElement, text: string): Promise<void> {
   if (!root.querySelector('#mobile-qr-payload')) act(() => navigate({ page: 'menu', menu: 'pair' }));
   const textarea = root.querySelector('#mobile-qr-payload') as HTMLTextAreaElement;
   await setInputValue(textarea, text);
+  await submit(textarea);
+}
+
+async function submit(field: Element) {
   await act(async () => {
-    textarea.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    field.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await Promise.resolve();
   });
 }
 
-const buttonByText = button;
+async function passwordLogin(root: HTMLElement, username: string, password: string) {
+  const field = root.querySelector<HTMLInputElement>('#mobile-auth-username')!;
+  await setInputValue(field, username);
+  await setInputValue(root.querySelector<HTMLInputElement>('#mobile-auth-password')!, password);
+  await submit(field);
+}
+
+const pendingSession = {
+  accountId: 'acc_1',
+  hubId: 'hub_1',
+  leaseId: null,
+  leaseToken: null,
+  leaseExpiresAt: null,
+  lastTransportKind: 'rtc',
+  lastConnectedAt: 1000,
+} as const;
+
+function seedPairing(
+  store: MobileNamespaceStore,
+  pairing: Pick<HubPairingRecord, 'hubId' | 'hubName' | 'hubPubkey'> & Partial<Pick<HubPairingRecord, 'pairedAt' | 'deviceId'>>,
+) {
+  return store.savePairing({
+    accountId: DEV_USER.id,
+    deviceId: 'dev_1',
+    deviceName: 'Phone',
+    directEndpoints: [],
+    pushPubkey: null,
+    pushRoutingId: null,
+    pairedAt: 1,
+    revoked: false,
+    ...pairing,
+  });
+}
+
+const seedPendingPairing = (store: MobileNamespaceStore) =>
+  seedPairing(store, { hubId: 'hub_1', hubName: 'Hub', hubPubkey: 'key', deviceId: 'device' });
+
+const cloudOffer = () =>
+  JSON.stringify({
+    v: 1,
+    sessionId: 'pair_1',
+    hubId: 'hub_1',
+    hubPubkey: publicKey(7),
+    credential: 'cred',
+    challenge: 'chal',
+    expiresAt: Date.now() + 60_000,
+  });
 
 describe('Mobile PWA i18n & Responsive UI Shell', () => {
   it('keeps EN and zh-CN translation tables strictly in sync with zero empty entries', () => {
@@ -158,15 +203,13 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
 
   it('hydrates persisted uncertainActions after reload so Put aside & Send again work, and switches EN/zh-CN cleanly', async () => {
     const cloud = signedOutCloud();
-    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
-    await store.saveSession({
-      accountId: 'acc_1',
-      hubId: 'hub_1',
-      leaseId: null,
-      leaseToken: null,
-      leaseExpiresAt: null,
-      lastTransportKind: 'rtc',
-      lastConnectedAt: 1000,
+    const store = memoryStore();
+    const pairing = await seedPendingPairing(store);
+    // The page has not received its authorized pairing list yet. A fresh
+    // pairing would deliberately retire this session's replay data.
+    const withheld = vi.spyOn(store, 'listAllPairings').mockResolvedValue([]);
+    await store.initializeSession({
+      ...pendingSession,
       uncertainActions: [
         {
           id: 'u_reload_1',
@@ -175,7 +218,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
           summary: 'Approve terraform apply',
           payload: { machineId: 'm1', chatId: 'c1', approvalId: 'ap_1', decision: 'approve' },
           sentAt: 1000,
-          disconnectedAt: 1050,
+          disconnectedAt: Date.now(),
         },
         {
           id: 'u_reload_2',
@@ -184,7 +227,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
           summary: 'Ship release notes',
           payload: { machineId: 'm1', chatId: 'c1', text: 'Ship release notes' },
           sentAt: 1020,
-          disconnectedAt: 1050,
+          disconnectedAt: Date.now(),
         },
       ],
     });
@@ -193,6 +236,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     useMobileStore.setState({
       locale: 'en',
       account: DEV_USER,
+      pairings: [],
       activeHubId: 'hub_1',
       connectionStatus: 'connected',
       transportKind: 'rtc',
@@ -200,25 +244,22 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
       uncertainActions: [],
     });
 
-    let opsClient: MobileOpsClient | null = null;
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    mountedRoot = createRoot(container);
+    const { container, opsClient } = await app.mount({ cloud, store });
 
+    // An account and hub id alone do not authorize restoring a review.
+    expect(container.textContent).not.toContain('Approve terraform apply');
+    expect(opsClient.getUncertainActions()).toHaveLength(0);
+    withheld.mockRestore();
     await act(async () => {
-      mountedRoot!.render(<App cloud={cloud} store={store} onOpsClientReady={(c) => (opsClient = c)} />);
-      await Promise.resolve();
-      await Promise.resolve();
+      useMobileStore.getState().setPairings([pairing]);
     });
-
     // Both persisted uncertain actions hydrated from IndexedDB into UI AND opsClient!
     expect(container.textContent).toContain('Approve terraform apply');
     expect(container.textContent).toContain('Ship release notes');
-    expect(opsClient!.getUncertainActions().length).toBe(2);
+    expect(opsClient.getUncertainActions().length).toBe(2);
 
     // Attach a live link: "Send again" on the first asks first, then sends it, once.
-    const live = createFakeLink();
-    opsClient!.attachLink(live.link);
+    const live = attachFakeLink(opsClient);
     const first = row(container, 'uncertain:u_reload_1')!;
     await act(async () => {
       button(first, t('uncertain.retryExplicit'))!.click();
@@ -234,7 +275,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     expect(live.sent[0]!.op).toBe('chat.approve');
     // It leaves the list, its row busy until the Hub answers, then says what came of it.
     expect(row(container, 'uncertain:u_reload_1')).toBeNull();
-    const resent = () => row(container!, 'resent:u_reload_1')!;
+    const resent = () => row(container, 'resent:u_reload_1')!;
     expect(resent().getAttribute('data-state')).toBe('sending');
     expect(resent().textContent).toContain(t('uncertain.sending'));
     await act(async () => live.sent[0]!.refuse('forbidden'));
@@ -243,7 +284,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
 
     // "Put aside" on the second removes it, and so does the session's record; Undo puts it back.
     await act(async () => {
-      button(row(container!, 'uncertain:u_reload_2')!, t('uncertain.dismiss'))!.click();
+      button(row(container, 'uncertain:u_reload_2')!, t('uncertain.dismiss'))!.click();
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -253,30 +294,54 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     );
     await until(() => true);
     expect((await store.getSession('acc_1', 'hub_1'))?.uncertainActions).toEqual([]);
-    await act(async () => button(container!.querySelector('[data-notice="put-aside"]')!, t('uncertain.undo'))!.click());
+    await act(async () => button(container.querySelector('[data-notice="put-aside"]')!, t('uncertain.undo'))!.click());
     expect(row(container, 'uncertain:u_reload_2')).not.toBeNull();
-    expect(opsClient!.getUncertainActions().map((a) => a.id)).toEqual(['u_reload_2']);
+    expect(opsClient.getUncertainActions().map((a) => a.id)).toEqual(['u_reload_2']);
     await act(async () => {
-      button(row(container!, 'uncertain:u_reload_2')!, t('uncertain.dismiss'))!.click();
+      button(row(container, 'uncertain:u_reload_2')!, t('uncertain.dismiss'))!.click();
       await Promise.resolve();
     });
     expect(row(container, 'uncertain:u_reload_2')).toBeNull();
     expect((await store.getSession('acc_1', 'hub_1'))?.uncertainActions).toEqual([]);
 
+    const old = {
+      kind: 'approval' as const,
+      targetId: 'x',
+      summary: '',
+      payload: { machineId: 'm', chatId: 'c', approvalId: 'x' },
+      sentAt: 100,
+      disconnectedAt: Date.now(),
+    };
+    await act(async () => {
+      await opsClient.refreshReviews(async () => [
+        { ...old, id: 'ambiguous' },
+        { ...old, id: 'aged', payload: {}, reviewOnly: 'expired' as const },
+      ]);
+    });
+    for (const [id, message] of [
+      ['ambiguous', t('uncertain.incomplete')],
+      ['aged', t('uncertain.expired')],
+    ] as const) {
+      const marker = row(container, 'uncertain:' + id)!;
+      expect(marker.textContent).toContain(message);
+      expect(marker.textContent).not.toContain(t('uncertain.retryExplicit'));
+    }
+
     // The menu's Appearance switches the language, and keeps it on this phone.
     act(() => navigate({ page: 'menu', menu: 'appearance' }));
     expect(container.textContent).toContain(t('appearance.language'));
     await act(async () => {
-      (container!.querySelector('[role="radiogroup"][aria-label="Language"] [data-value="zh-CN"]') as HTMLButtonElement).click();
+      (container.querySelector('[role="radiogroup"][aria-label="Language"] [data-value="zh-CN"]') as HTMLButtonElement).click();
     });
-    await until(() => container!.textContent!.includes(zhCN['appearance.language']));
+    await until(() => container.textContent!.includes(zhCN['appearance.language']));
     expect(JSON.parse(localStorage.getItem(APPEARANCE_KEY)!)).toMatchObject({ language: 'zh-CN' });
     localStorage.removeItem(APPEARANCE_KEY);
   });
 
   it('the actions of unknown outcome open their place, and are put aside all at once only when held, with an Undo', async () => {
     useFakeClock();
-    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    const store = memoryStore();
+    const pairing = await seedPendingPairing(store);
     const records = [
       {
         id: 'u_t1',
@@ -297,57 +362,47 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
         disconnectedAt: Date.now() - 59_000,
       },
     ];
-    await store.saveSession({
-      accountId: 'acc_1',
-      hubId: 'hub_1',
-      leaseId: null,
-      leaseToken: null,
-      leaseExpiresAt: null,
-      lastTransportKind: 'rtc',
-      lastConnectedAt: 1000,
+    await store.initializeSession({
+      ...pendingSession,
       uncertainActions: records,
     });
     startAt(at({ page: 'uncertain' }));
     useMobileStore.setState({
       locale: 'en',
       account: DEV_USER,
+      pairings: [pairing],
       activeHubId: 'hub_1',
       connectionStatus: 'connected',
       uncertainActions: [],
       terminalRecords: { m1: { t1: { address: 't1', state: 'live', title: 'build shell', cwd: '/w' } } },
     });
-    let opsClient: MobileOpsClient | null = null;
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    mountedRoot = createRoot(container);
-    await act(async () => {
-      mountedRoot!.render(<App cloud={signedOutCloud()} store={store} onOpsClientReady={(c) => (opsClient = c)} />);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    const { container, opsClient } = await app.mount({ cloud: signedOutCloud(), store });
     // Its row says where it went and when, never an id.
     const term = row(container, 'uncertain:u_t1')!;
     expect(term.textContent).toContain('build shell');
+    expect(term.textContent).toContain(t('uncertain.inputNotSaved'));
+    expect(term.textContent).not.toContain('ls^M');
+    expect(term.textContent).not.toContain(t('uncertain.retryExplicit'));
     expect(term.textContent).not.toContain('t1 ');
     expect(term.querySelector('.m-time')).not.toBeNull();
 
     // Put all aside: a tap says to hold, and puts nothing aside.
-    const all = () => container!.querySelector('[data-action="dismiss-all"]') as HTMLButtonElement;
+    const all = () => container.querySelector('[data-action="dismiss-all"]') as HTMLButtonElement;
     await act(async () => {
       all().dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
       all().dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
       all().click();
     });
     expect(all().textContent).toContain(t('uncertain.holdDismissAll', { count: 2 }));
-    expect(opsClient!.getUncertainActions()).toHaveLength(2);
+    expect(opsClient.getUncertainActions()).toHaveLength(2);
     // Held: both go, with an Undo that puts both back.
     await hold(all());
-    expect(opsClient!.getUncertainActions()).toHaveLength(0);
+    expect(opsClient.getUncertainActions()).toHaveLength(0);
     expect(container.textContent).toContain(t('uncertain.none'));
     const notice = container.querySelector('[data-notice="put-aside"]')!;
     expect(notice.textContent).toContain(t('uncertain.putAsideAll', { count: 2 }));
     await act(async () => button(notice, t('uncertain.undo'))!.click());
-    expect(opsClient!.getUncertainActions().map((a) => a.id)).toEqual(['u_t1', 'u_c1']);
+    expect(opsClient.getUncertainActions().map((a) => a.id)).toEqual(['u_t1', 'u_c1']);
 
     // A row opens its terminal, over the list: back leads to it again.
     await openRow(container, 'uncertain:u_t1');
@@ -356,40 +411,14 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
       { page: 'uncertain' },
       { page: 'terminal', machineId: 'm1', terminal: 't1' },
     ]);
-    await until(() => container!.querySelector('.ui-loading') === null);
+    await until(() => container.querySelector('.ui-loading') === null);
   });
 
   it('prevents uncertainActions from leaking across Hub/Account switches in App + IndexedDB', async () => {
     const cloud = signedOutCloud();
-    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
-    const hub1Pub = base64UrlEncode(new Uint8Array(32).fill(0x11));
-    const hub2Pub = base64UrlEncode(new Uint8Array(32).fill(0x22));
-    const p1 = await store.savePairing({
-      accountId: 'acc_1',
-      hubId: 'hub_1',
-      hubName: 'Hub One',
-      hubPubkey: hub1Pub,
-      deviceId: 'dev_1',
-      deviceName: 'Phone',
-      directEndpoints: [],
-      pushRoutingId: null,
-      pushPubkey: null,
-      pairedAt: 100,
-      revoked: false,
-    });
-    const p2 = await store.savePairing({
-      accountId: 'acc_1',
-      hubId: 'hub_2',
-      hubName: 'Hub Two',
-      hubPubkey: hub2Pub,
-      deviceId: 'dev_1',
-      deviceName: 'Phone',
-      directEndpoints: [],
-      pushRoutingId: null,
-      pushPubkey: null,
-      pairedAt: 200,
-      revoked: false,
-    });
+    const store = memoryStore();
+    const p1 = await seedPairing(store, { hubId: 'hub_1', hubName: 'Hub One', hubPubkey: publicKey(0x11), pairedAt: 100 });
+    const p2 = await seedPairing(store, { hubId: 'hub_2', hubName: 'Hub Two', hubPubkey: publicKey(0x22), pairedAt: 200 });
 
     startAt(at({ page: 'hubSwitcher' }));
     useMobileStore.setState({
@@ -401,21 +430,11 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
       uncertainActions: [],
     });
 
-    let opsClient: MobileOpsClient | null = null;
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    mountedRoot = createRoot(container);
-
-    await act(async () => {
-      mountedRoot!.render(<App cloud={cloud} store={store} onOpsClientReady={(c) => (opsClient = c)} />);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    const { container, opsClient } = await app.mount({ cloud, store });
 
     // Disconnect on hub_1 with an in-flight approval -> persisted to (acc_1, hub_1)
-    const t1 = createFakeLink();
-    opsClient!.attachLink(t1.link);
-    const act1 = opsClient!.call(
+    const t1 = attachFakeLink(opsClient);
+    const act1 = opsClient.call(
       'chat.approve',
       { machineId: 'm1', chatId: 'c1', approvalId: 'ap_hub1' },
       { summary: 'Hub 1 Secret Approval' },
@@ -436,13 +455,12 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     });
 
     expect(useMobileStore.getState().activeHubId).toBe('hub_2');
-    expect(opsClient!.getUncertainActions()).toEqual([]);
+    expect(opsClient.getUncertainActions()).toEqual([]);
     expect(container.textContent).not.toContain('Hub 1 Secret Approval');
 
     // Disconnect on hub_2 with a chat submit -> MUST NOT contain hub_1's approval!
-    const t2 = createFakeLink();
-    opsClient!.attachLink(t2.link);
-    const act2 = opsClient!.call('chat.send', { machineId: 'm2', chatId: 'c2', text: 'Hub 2 Message' });
+    const t2 = attachFakeLink(opsClient);
+    const act2 = opsClient.call('chat.send', { machineId: 'm2', chatId: 'c2', text: 'Hub 2 Message' });
     await act(async () => {
       t2.disconnect();
       await expect(act2.promise).rejects.toThrow(MobileActionUncertainError);
@@ -460,24 +478,56 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     expect(container.textContent).not.toContain('acc_1');
   });
 
+  it('distinguishes direct and cloud pairings of the same Hub after reordering and restoration', async () => {
+    const store = memoryStore();
+    const cloud = await seedPendingPairing(store);
+    const direct = await store.savePairing({ ...cloud, accountId: LOCAL_ACCOUNT_ID });
+    const ui = useMobileStore.getState();
+    ui.setAccount(DEV_USER);
+    ui.setPairings([direct, cloud]);
+    ui.setActiveHub(cloud.hubId, cloud.nsKey);
+    writeLastChosenHubId(cloud.hubId, cloud.nsKey);
+    expect(preferredPairing([direct, cloud])).toBe(cloud);
+    expect(clientScope()).toBe(hubScope(cloud));
+    ui.setActiveHub(direct.hubId, direct.nsKey);
+    ui.setPairings([cloud, direct]);
+    expect(activeNamespace(useMobileStore.getState())).toBe(direct);
+    expect(clientScope()).toBe(hubScope(direct));
+    ui.setPairings([cloud]);
+    expect(activeNamespace(useMobileStore.getState())).toBeNull();
+  });
+
+  it('isolates a replacement pairing from the old view while preserving names and legacy keys on refresh', async () => {
+    const store = memoryStore();
+    const first = await seedPendingPairing(store);
+    const ui = useMobileStore.getState();
+    ui.setAccount(DEV_USER);
+    ui.setPairings([first]);
+    ui.setActiveHub(first.hubId);
+    const original = clientScope();
+    const chat = () => ({ id: scopedKey('same') }) as ChatSource;
+    keepDraft(chat(), { text: 'original', attachments: [], attachedFiles: [], mentions: [] }, false);
+    ui.setConnection({ status: 'connected', noiseVerified: true });
+    ui.setPushRefusal(first, 'push_key_mismatch');
+    ui.setPairings([{ ...first, customName: 'renamed' }]);
+    expect(useMobileStore.getState().pushRefusals[first.nsKey]).toBe('push_key_mismatch');
+    expect(draftOf(chat()).text).toBe('original');
+    expect(useMobileStore.getState().connectionStatus).toBe('connected');
+    const replacement = await seedPendingPairing(store);
+    ui.setPairings([replacement]);
+    // A late refusal cannot follow an address into a replacement pairing.
+    ui.setPushRefusal(first, 'push_key_mismatch');
+    expect(useMobileStore.getState().pushRefusals).toEqual({});
+    expect(clientScope()).not.toBe(original);
+    expect(draftOf(chat()).text).toBe('');
+    expect(useMobileStore.getState()).toMatchObject({ connectionStatus: 'disconnected', noiseVerified: false });
+    expect(hubScope({ ...first, viewScopeVersion: undefined })).toBe('acc_1/hub_1');
+  });
+
   it('keeps what the web UI’s modules hold by a terminal’s or a chat’s ids apart per Hub, and forgets a removed Hub’s', async () => {
-    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
-    const pairing = (hubId: string, hubName: string, fill: number) =>
-      store.savePairing({
-        accountId: 'acc_1',
-        hubId,
-        hubName,
-        hubPubkey: base64UrlEncode(new Uint8Array(32).fill(fill)),
-        deviceId: 'dev_1',
-        deviceName: 'Phone',
-        directEndpoints: [],
-        pushRoutingId: null,
-        pushPubkey: null,
-        pairedAt: fill,
-        revoked: false,
-      });
-    const p1 = await pairing('hub_1', 'Hub One', 1);
-    const p2 = await pairing('hub_2', 'Hub Two', 2);
+    const store = memoryStore();
+    const p1 = await seedPairing(store, { hubId: 'hub_1', hubName: 'Hub One', hubPubkey: publicKey(1) });
+    const p2 = await seedPairing(store, { hubId: 'hub_2', hubName: 'Hub Two', hubPubkey: publicKey(2), pairedAt: 2 });
     startAt(at({ page: 'menu', menu: 'hub', hubId: 'hub_1' }));
     useMobileStore.setState({
       locale: 'en',
@@ -488,17 +538,12 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
       uncertainActions: [],
     });
     useTerminalPreviewState.getState().resetAll();
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    mountedRoot = createRoot(container);
-    await act(async () => {
-      mountedRoot!.render(<App cloud={signedOutCloud()} store={store} autoConnect={false} />);
-    });
+    const { container } = await app.mount({ cloud: signedOutCloud(), store, autoConnect: false });
     await flushAct();
 
     // Hub One's terminal t1 on machine local: its preview's form, its Send to
     // Terminal bar's input, a chat's draft.
-    expect(clientScope()).toBe('acc_1/hub_1');
+    expect(clientScope()).toBe(hubScope(p1));
     const chat = (): ChatSource => ({ id: scopedKey('c1') }) as ChatSource;
     pickCurtainForm('local', 't1', CurtainMode.Cli);
     recordInput(terminalComposerId('local', 't1'), 'hub one secret');
@@ -507,7 +552,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
 
     // Hub Two has a machine and a terminal of the same ids: none of it.
     act(() => useMobileStore.getState().setActiveHub('hub_2'));
-    expect(clientScope()).toBe('acc_1/hub_2');
+    expect(clientScope()).toBe(hubScope(p2));
     expect(useTerminalPreviewState.getState().panes[previewKey('local', 't1')]).toBeUndefined();
     expect(inputHistory(terminalComposerId('local', 't1'))).toEqual([]);
     expect(draftOf(chat()).text).toBe('');
@@ -526,7 +571,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
       await Promise.resolve();
     });
     act(() => navigate({ page: 'menu', menu: 'hub', hubId: 'hub_1' }));
-    await openRow(container!, 'remove');
+    await openRow(container, 'remove');
     await act(async () => {
       document.body.querySelector<HTMLButtonElement>('button.primary.danger')!.click();
       await Promise.resolve();
@@ -537,7 +582,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     expect(stored).toEqual([previewKey('local', 't1')]);
     expect(useTerminalPreviewState.getState().panes[previewKey('local', 't1')]?.mode).toBe(CurtainMode.Fullscreen);
     expect(inputHistory(terminalComposerId('local', 't1'))).toEqual(['hub two input']);
-    act(() => useMobileStore.setState({ activeHubId: 'hub_1', pairings: [p1, p2] }));
+    act(() => useMobileStore.setState({ activeHubId: 'hub_1', activePairingKey: p1.nsKey, pairings: [p1, p2] }));
     await flushAct();
     expect(inputHistory(terminalComposerId('local', 't1'))).toEqual([]);
     expect(draftOf(chat()).text).toBe('');
@@ -545,85 +590,56 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
 
   it('polls QR pairing confirmation in UI until confirmed and pins the Hub public key', async () => {
     useFakeClock();
-    const hubPubkey = base64UrlEncode(new Uint8Array(32).fill(0x55));
+    const hubPubkey = publicKey(0x55);
     const expiresAt = Date.now() + 5 * 60_000;
     let pollCalls = 0;
+    let claim: { devicePubkey: string; pushPubkey: string };
 
     const cloud = new MobileCloudClient({
       baseUrl: 'https://cloud.example.test',
-      fetchImpl: async (input) => {
+      fetchImpl: async (input, init) => {
         const url = String(input);
-        if (url.endsWith('/v1/pairing/sessions/pair_ui_1/claim')) {
-          return new Response(
-            JSON.stringify({
-              session: {
-                id: 'pair_ui_1',
-                hubId: 'hub_new',
-                accountId: 'acc_1',
-                hubPubkey,
-                challenge: 'chal_ui',
-                status: 'claimed',
-                claimedDeviceId: null,
-                claimedDevicePubkey: 'dp',
-                claimedPushPubkey: 'pp',
-                claimedPopVerified: true,
-                confirmedDeviceId: null,
-                confirmedBy: null,
-                confirmedAt: null,
-                expiresAt,
-              },
-            }),
-            { status: 200 },
-          );
-        }
-        if (url.endsWith('/v1/pairing/sessions/pair_ui_1')) {
-          pollCalls++;
+        const claiming = url.endsWith('/v1/pairing/sessions/pair_ui_1/claim');
+        if (claiming || url.endsWith('/v1/pairing/sessions/pair_ui_1')) {
+          if (claiming) claim = JSON.parse(String(init?.body));
+          else pollCalls++;
           const status = pollCalls >= 2 ? 'confirmed' : 'claimed';
-          return new Response(
-            JSON.stringify({
-              session: {
-                id: 'pair_ui_1',
-                hubId: 'hub_new',
-                accountId: 'acc_1',
-                hubPubkey,
-                challenge: 'chal_ui',
-                status,
-                claimedDeviceId: null,
-                claimedDevicePubkey: 'dp',
-                claimedPushPubkey: 'pp',
-                claimedPopVerified: true,
-                confirmedDeviceId: status === 'confirmed' ? 'dev_ui_99' : null,
-                confirmedBy: status === 'confirmed' ? 'dev@example.com' : null,
-                confirmedAt: status === 'confirmed' ? Date.now() : null,
-                expiresAt,
-              },
-            }),
-            { status: 200 },
-          );
+          return Response.json({
+            session: {
+              id: 'pair_ui_1',
+              hubId: 'hub_new',
+              accountId: 'acc_1',
+              hubPubkey,
+              challenge: 'chal_ui',
+              status,
+              claimedDeviceId: null,
+              claimedDevicePubkey: claim.devicePubkey,
+              claimedPushPubkey: claim.pushPubkey,
+              claimedPopVerified: true,
+              confirmedDeviceId: status === 'confirmed' ? 'dev_ui_99' : null,
+              confirmedBy: status === 'confirmed' ? 'dev@example.com' : null,
+              confirmedAt: status === 'confirmed' ? Date.now() : null,
+              expiresAt,
+            },
+          });
         }
-        return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
+        return unauthorized();
       },
     });
 
-    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    const store = memoryStore();
     startAt(at({ page: 'menu', menu: 'pair' }));
     useMobileStore.setState({
       locale: 'en',
       account: DEV_USER,
       pairings: [],
       activeHubId: null,
+      activePairingKey: null,
       connectionStatus: 'disconnected',
       uncertainActions: [],
     });
 
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    mountedRoot = createRoot(container);
-
-    await act(async () => {
-      mountedRoot!.render(<App cloud={cloud} store={store} pairingPollIntervalMs={10} />);
-      await Promise.resolve();
-    });
+    const { container } = await app.mount({ cloud, store, pairingPollIntervalMs: 10 });
 
     const qrJson = JSON.stringify({
       v: 1,
@@ -635,19 +651,16 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
       expiresAt,
     });
 
-    const textarea = container.querySelector('#mobile-qr-payload') as HTMLTextAreaElement;
-    await setInputValue(textarea, qrJson);
-
-    const form = textarea.closest('form')!;
-    await act(async () => {
-      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    });
+    await pastePairing(container, qrJson);
     await until(() => pollCalls === 1);
+    expect(container.textContent).toContain(t('pair.waitingConfirm'));
     await elapse(10);
-    await until(() => container!.textContent?.includes(t('pair.confirmed')) === true);
-
+    await until(() => !!button(container, t('pair.done')));
+    expect(button(container, t('pair.cancel'))).toBeUndefined();
     expect(pollCalls).toBe(2);
     const pinned = await store.getPairing('acc_1', 'hub_new');
+    expect(container.textContent).toContain(t('pair.paired', { hub: hubLabel(pinned!) }));
+    expect(useMobileStore.getState().activeHubId).toBe('hub_new');
     expect(pinned?.hubPubkey).toBe(hubPubkey);
     expect(pinned?.deviceId).toBe('dev_ui_99');
   });
@@ -655,7 +668,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
 
 describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud Mode', () => {
   it('supports password login -> TOTP 2FA -> published hubs + account link, OIDC redirect, and sign out', async () => {
-    const publishedHubPub = base64UrlEncode(new Uint8Array(32).fill(0x77));
+    const publishedHubPub = publicKey(0x77);
     const user: CloudUser = {
       id: 'usr_1',
       username: 'alice',
@@ -672,41 +685,23 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
     let directoryCalls = 0;
     let logoutCalls = 0;
 
-    const cloud = new MobileCloudClient({
-      baseUrl: 'https://cloud.selfhost.test',
-      fetchImpl: async (input, init) => {
-        const url = String(input);
-        const method = init?.method ?? 'GET';
-
-        if (method === 'GET' && url.endsWith('/api/info')) {
-          return new Response(
-            JSON.stringify({
-              name: 'My Cloud',
-              version: '1.0.0',
-              setup_required: false,
-              oidc_enabled: true,
-              oidc_button_label: 'Continue with Corp SSO',
-              public_url: 'https://cloud.selfhost.test',
-              vapid_public_key: 'BTestVapidKeyFromApiInfo',
-            }),
-            { status: 200 },
-          );
-        }
+    const cloud = cloudClient(
+      (url, method, init) => {
         if (method === 'GET' && url.endsWith('/api/auth/me')) {
-          if (state === 'out') return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
-          return new Response(JSON.stringify({ user, mfa_pending: state === 'mfa' }), { status: 200 });
+          if (state === 'out') return unauthorized();
+          return Response.json({ user, mfa_pending: state === 'mfa' });
         }
         if (method === 'POST' && url.endsWith('/api/auth/login')) {
           const body = JSON.parse(String(init?.body)) as { username: string; password: string };
           expect(body).toEqual({ username: 'alice', password: 's3cret-password' });
           state = 'mfa';
-          return new Response(JSON.stringify({ user, mfa_required: true }), { status: 200 });
+          return Response.json({ user, mfa_required: true });
         }
         if (method === 'POST' && url.endsWith('/api/auth/mfa')) {
           const body = JSON.parse(String(init?.body)) as { code: string };
           expect(body).toEqual({ code: '123456' });
           state = 'in';
-          return new Response(JSON.stringify({ user }), { status: 200 });
+          return Response.json({ user });
         }
         if (method === 'POST' && url.endsWith('/api/auth/logout')) {
           logoutCalls++;
@@ -715,27 +710,25 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
         }
         if (method === 'GET' && url.endsWith('/v1/directory/hubs')) {
           directoryCalls++;
-          return new Response(
-            JSON.stringify({
-              hubs: [
-                {
-                  hubId: 'hub_gpu_01',
-                  name: 'GPU Workstation',
-                  hubPubkey: publishedHubPub,
-                  published: true,
-                  endpoints: [],
-                  version: '1.2.0',
-                  online: true,
-                  lastSeenAt: Date.now(),
-                },
-              ],
-            }),
-            { status: 200 },
-          );
+          return Response.json({
+            hubs: [
+              {
+                hubId: 'hub_gpu_01',
+                name: 'GPU Workstation',
+                hubPubkey: publishedHubPub,
+                published: true,
+                endpoints: [],
+                version: '1.2.0',
+                online: true,
+                lastSeenAt: Date.now(),
+              },
+            ],
+          });
         }
-        return new Response(JSON.stringify({ error: 'not_found' }), { status: 404 });
+        return notFound();
       },
-    });
+      { oidc_enabled: true, oidc_button_label: 'Continue with Corp SSO', vapid_public_key: 'BTestVapidKeyFromApiInfo' },
+    );
 
     const navigated: string[] = [];
     const { root } = await renderSignedOut({
@@ -750,36 +743,23 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
 
     // Clicking OIDC SSO triggers top-level browser redirect to /api/auth/oidc/start?redirect=...
     await act(async () => {
-      buttonByText(root, 'Continue with Corp SSO')!.click();
+      button(root, 'Continue with Corp SSO')!.click();
     });
     expect(navigated).toEqual([
       `https://cloud.selfhost.test/api/auth/oidc/start?redirect=${encodeURIComponent(`${window.location.origin}/`)}`,
     ]);
 
     // Step 1: Username + password login returns mfa_required: true -> TOTP step renders
-    await setInputValue(root.querySelector('#mobile-auth-username') as HTMLInputElement, 'alice');
-    await setInputValue(root.querySelector('#mobile-auth-password') as HTMLInputElement, 's3cret-password');
-    await act(async () => {
-      root
-        .querySelector('#mobile-auth-username')!
-        .closest('form')!
-        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-      await Promise.resolve();
-    });
+    await passwordLogin(root, 'alice', 's3cret-password');
 
     await until(() => root.querySelector('#mobile-auth-mfa-code') !== null);
     expect(root.textContent).toContain(t('auth.mfaTitle'));
     expect(directoryCalls).toBe(0);
 
     // Step 2: Submit TOTP code -> signed in, settings link & published hubs shown!
-    await setInputValue(root.querySelector('#mobile-auth-mfa-code') as HTMLInputElement, '123456');
-    await act(async () => {
-      root
-        .querySelector('#mobile-auth-mfa-code')!
-        .closest('form')!
-        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-      await Promise.resolve();
-    });
+    const code = root.querySelector<HTMLInputElement>('#mobile-auth-mfa-code')!;
+    await setInputValue(code, '123456');
+    await submit(code);
 
     await until(() => root.textContent!.includes('GPU Workstation'));
     expect(root.textContent).toContain('Alice Chen');
@@ -796,7 +776,7 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
     // Sign out asks first, naming what it does, the keyboard on Cancel;
     // then it clears account and published hubs cleanly.
     await act(async () => {
-      buttonByText(root, t('auth.signOut'))!.click();
+      button(root, t('auth.signOut'))!.click();
       await Promise.resolve();
     });
     const confirm = document.querySelector('[data-dialog="sign-out"]') as HTMLElement;
@@ -804,7 +784,7 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
     expect(document.activeElement?.textContent).toBe(t('dialog.cancel'));
     expect(logoutCalls).toBe(0);
     await act(async () => {
-      buttonByText(confirm, t('auth.signOut'))!.click();
+      button(confirm, t('auth.signOut'))!.click();
       await Promise.resolve();
     });
     await until(() => root.querySelector('#mobile-auth-username') !== null);
@@ -814,34 +794,15 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
 
   it('resumes TOTP 2FA verification step automatically when GET /api/auth/me reports mfa_pending and cancels cleanly', async () => {
     let logoutCalled = 0;
-    const cloud = new MobileCloudClient({
-      baseUrl: 'https://cloud.selfhost.test',
-      fetchImpl: async (input, init) => {
-        const url = String(input);
-        const method = init?.method ?? 'GET';
-        if (url.endsWith('/api/info')) {
-          return new Response(
-            JSON.stringify({
-              name: 'My Cloud',
-              version: '1.0.0',
-              setup_required: false,
-              oidc_enabled: false,
-              oidc_button_label: 'SSO',
-              public_url: 'https://cloud.selfhost.test',
-              vapid_public_key: null,
-            }),
-            { status: 200 },
-          );
-        }
-        if (url.endsWith('/api/auth/me')) {
-          return new Response(JSON.stringify({ user: { ...DEV_USER, totp_enabled: true }, mfa_pending: true }), { status: 200 });
-        }
-        if (method === 'POST' && url.endsWith('/api/auth/logout')) {
-          logoutCalled++;
-          return new Response(null, { status: 204 });
-        }
-        return new Response(JSON.stringify({ error: 'not_found' }), { status: 404 });
-      },
+    const cloud = cloudClient((url, method) => {
+      if (url.endsWith('/api/auth/me')) {
+        return Response.json({ user: { ...DEV_USER, totp_enabled: true }, mfa_pending: true });
+      }
+      if (method === 'POST' && url.endsWith('/api/auth/logout')) {
+        logoutCalled++;
+        return new Response(null, { status: 204 });
+      }
+      return notFound();
     });
 
     const { root } = await renderSignedOut({ cloud });
@@ -850,7 +811,7 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
 
     // Cancelling MFA clears the pending session and returns to username/password login
     await act(async () => {
-      buttonByText(root, t('auth.mfaCancel'))!.click();
+      button(root, t('auth.mfaCancel'))!.click();
       await Promise.resolve();
     });
     await until(() => root.querySelector('#mobile-auth-username') !== null);
@@ -858,45 +819,18 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
   });
 
   it('signs in directly with password when mfa_required is false', async () => {
-    const cloud = new MobileCloudClient({
-      baseUrl: 'https://cloud.selfhost.test',
-      fetchImpl: async (input, init) => {
-        const url = String(input);
-        const method = init?.method ?? 'GET';
-        if (method === 'GET' && url.endsWith('/api/info')) {
-          return new Response(
-            JSON.stringify({
-              name: 'My Cloud',
-              version: '1.0.0',
-              setup_required: false,
-              oidc_enabled: false,
-              oidc_button_label: 'SSO',
-              public_url: 'https://cloud.selfhost.test',
-              vapid_public_key: null,
-            }),
-            { status: 200 },
-          );
-        }
-        if (method === 'POST' && url.endsWith('/api/auth/login')) {
-          return new Response(JSON.stringify({ user: DEV_USER, mfa_required: false }), { status: 200 });
-        }
-        if (method === 'GET' && url.endsWith('/v1/directory/hubs')) {
-          return new Response(JSON.stringify({ hubs: [] }), { status: 200 });
-        }
-        return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
-      },
+    const cloud = cloudClient((url, method) => {
+      if (method === 'POST' && url.endsWith('/api/auth/login')) {
+        return Response.json({ user: DEV_USER, mfa_required: false });
+      }
+      if (method === 'GET' && url.endsWith('/v1/directory/hubs')) {
+        return Response.json({ hubs: [] });
+      }
+      return unauthorized();
     });
 
     const { root } = await renderSignedOut({ cloud });
-    await setInputValue(root.querySelector('#mobile-auth-username') as HTMLInputElement, 'dev@example.com');
-    await setInputValue(root.querySelector('#mobile-auth-password') as HTMLInputElement, 'pw-123456');
-    await act(async () => {
-      root
-        .querySelector('#mobile-auth-username')!
-        .closest('form')!
-        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-      await Promise.resolve();
-    });
+    await passwordLogin(root, 'dev@example.com', 'pw-123456');
 
     await until(() => root.textContent!.includes(t('auth.signedInAs', { user: 'Dev' })));
     expect(root.querySelector('#mobile-auth-mfa-code')).toBeNull();
@@ -919,16 +853,7 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
     expect(row(root, 'pair')!.textContent).toContain(t('hubs.pairNew'));
 
     // Pasting a v1 cloud QR payload explains Cloud is not configured
-    const v1 = JSON.stringify({
-      v: 1,
-      sessionId: 'pair_1',
-      hubId: 'hub_1',
-      hubPubkey: base64UrlEncode(new Uint8Array(32).fill(7)),
-      credential: 'cred',
-      challenge: 'chal',
-      expiresAt: Date.now() + 60_000,
-    });
-    await pastePairing(root, v1);
+    await pastePairing(root, cloudOffer());
     await until(() => root.textContent!.includes(t('pair.error.cloud_unavailable')));
 
     // Direct v2 WSS pairing offer works seamlessly with no Cloud configured
@@ -946,39 +871,22 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
     const vapidKp = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])) as CryptoKeyPair;
     const vapidRaw = new Uint8Array(await crypto.subtle.exportKey('raw', vapidKp.publicKey));
     const vapidB64Url = base64UrlEncode(vapidRaw);
-    const hubPub = base64UrlEncode(new Uint8Array(32).fill(0x99));
+    const hubPub = publicKey(0x99);
     let pushRegisterCalls = 0;
 
-    const cloud = new MobileCloudClient({
-      baseUrl: 'https://cloud.selfhost.test',
-      fetchImpl: async (input, init) => {
-        const url = String(input);
-        const method = init?.method ?? 'GET';
-        if (url.endsWith('/api/info')) {
-          return new Response(
-            JSON.stringify({
-              name: 'My Cloud',
-              version: '1.0.0',
-              setup_required: false,
-              oidc_enabled: false,
-              oidc_button_label: 'SSO',
-              public_url: 'https://cloud.selfhost.test',
-              vapid_public_key: vapidB64Url,
-            }),
-            { status: 200 },
-          );
-        }
+    const cloud = cloudClient(
+      (url, method, init) => {
         if (url.endsWith('/api/auth/me')) {
-          return new Response(JSON.stringify({ user: DEV_USER, mfa_pending: false }), { status: 200 });
+          return Response.json({ user: DEV_USER, mfa_pending: false });
         }
         if (url.endsWith('/v1/directory/hubs')) {
-          return new Response(JSON.stringify({ hubs: [] }), { status: 200 });
+          return Response.json({ hubs: [] });
         }
         if (method === 'POST' && url.endsWith('/v1/push/subscriptions')) {
           pushRegisterCalls++;
           expect(init?.credentials).toBe('include');
-          return new Response(
-            JSON.stringify({
+          return Response.json(
+            {
               subscription: {
                 routingId: 'rt_from_info_1',
                 accountId: DEV_USER.id,
@@ -987,28 +895,17 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
                 endpoint: 'https://push.example.test/sub1',
                 disabledAt: null,
               },
-            }),
+            },
             { status: 201 },
           );
         }
-        return new Response(JSON.stringify({ error: 'not_found' }), { status: 404 });
+        return notFound();
       },
-    });
+      { vapid_public_key: vapidB64Url },
+    );
 
-    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
-    await store.savePairing({
-      accountId: DEV_USER.id,
-      hubId: 'hub_push_1',
-      hubName: 'Push Hub',
-      hubPubkey: hubPub,
-      deviceId: 'dev_1',
-      deviceName: 'Phone',
-      directEndpoints: [],
-      pushRoutingId: null,
-      pushPubkey: null,
-      pairedAt: 100,
-      revoked: false,
-    });
+    const store = memoryStore();
+    await seedPairing(store, { hubId: 'hub_push_1', hubName: 'Push Hub', hubPubkey: hubPub, pairedAt: 100 });
 
     // Stub browser Push APIs cleanly for this test only
     let subscribedKey: Uint8Array | null = null;
@@ -1049,27 +946,11 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
       else delete (navigator as unknown as { serviceWorker?: unknown }).serviceWorker;
     });
 
-    startAt(at({ page: 'menu', menu: 'notifications' }));
-    useMobileStore.setState({
-      locale: 'en',
-      account: null,
-      pairings: [],
-      activeHubId: null,
-      connectionStatus: 'disconnected',
-      uncertainActions: [],
-    });
-
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    mountedRoot = createRoot(container);
-    await act(async () => {
-      mountedRoot!.render(<App cloud={cloud} store={store} />);
-      await Promise.resolve();
-    });
+    const { root: container } = await renderSignedOut({ cloud, store }, at({ page: 'menu', menu: 'notifications' }));
 
     // Wait for /api/info + /api/auth/me -> the Hub's lock-screen switch becomes usable without passing vapidPublicKey prop!
     const pushSwitch = () =>
-      container!.querySelector(
+      container.querySelector(
         `[role="switch"][aria-label="${t('push.lockScreenNamed', { hub: 'Push Hub' })}"]`,
       ) as HTMLButtonElement | null;
     await until(() => pushSwitch() !== null && !pushSwitch()!.disabled);
@@ -1089,21 +970,24 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
 });
 
 describe('pairing by code, without a cloud account', () => {
-  it('pastes a pairing text, shows the fingerprint to compare with a countdown, and connects once the Hub approves', async () => {
+  async function waitForApproval() {
     const rig = hubRig(cleanups);
     const hub = rig.issueCode();
     const { store, root } = await renderSignedOut({ connectWss: rig.connectTransport });
-    // Signed out, the pairing page still takes a pairing text.
     expect(root.querySelector('#mobile-auth-username')).not.toBeNull();
-
     await pastePairing(root, rig.offerLink());
     await until(() => root.querySelector('.pair-fingerprint') !== null);
+    return { rig, hub, store, root };
+  }
+
+  it('pastes a pairing text, shows the fingerprint to compare with a countdown, and connects once the Hub approves', async () => {
+    const { rig, hub, store, root } = await waitForApproval();
     const keys = (await store.getDeviceKeys(LOCAL_ACCOUNT_ID))!;
     expect(root.querySelector('.pair-fingerprint')!.textContent).toBe(keyFingerprint(keys.noisePublicKeyRaw));
     expect(hub.claimFingerprint).toBe(keyFingerprint(keys.noisePublicKeyRaw));
     expect(root.textContent).toContain(t('pair.waitingApproval', { hub: 'Lab Hub' }));
     expect(root.querySelector('.pair-countdown')!.textContent).toMatch(/\d+:\d\d/);
-    expect(buttonByText(root, t('pair.cancel'))).toBeDefined();
+    expect(button(root, t('pair.cancel'))).toBeDefined();
 
     await act(async () => {
       await hub.approve();
@@ -1122,30 +1006,22 @@ describe('pairing by code, without a cloud account', () => {
   });
 
   it('cancels a pairing waiting for approval', async () => {
-    const rig = hubRig(cleanups);
-    const hub = rig.issueCode();
-    const { store, root } = await renderSignedOut({ connectWss: rig.connectTransport });
-    await pastePairing(root, rig.offerLink());
-    await until(() => root.querySelector('.pair-fingerprint') !== null);
+    const { rig, hub, store, root } = await waitForApproval();
 
     await act(async () => {
-      buttonByText(root, t('pair.cancel'))!.click();
+      button(root, t('pair.cancel'))!.click();
     });
     await until(() => root.textContent!.includes(t('pair.cancelled')));
     expect(root.querySelector('.pair-fingerprint')).toBeNull();
     expect(root.querySelector('.error-text')).toBeNull();
-    // The phone ends its pairing session; the claim stays for the administrator.
+    // Disconnecting the phone leaves the claim pending.
     await until(() => rig.server.activeSessionCount === 0);
     expect(hub.view().state).toBe('claimed');
     expect(await store.listPairingsForAccount(LOCAL_ACCOUNT_ID)).toEqual([]);
   });
 
   it('aborts an in-flight pairing on PairPage unmount so a later approval never switches the active Hub', async () => {
-    const rig = hubRig(cleanups);
-    const hub = rig.issueCode();
-    const { store, root } = await renderSignedOut({ connectWss: rig.connectTransport });
-    await pastePairing(root, rig.offerLink());
-    await until(() => root.querySelector('.pair-fingerprint') !== null);
+    const { rig, hub, store } = await waitForApproval();
 
     // Leave PairPage while waiting for approval: unmounting aborts the pairing.
     act(() => navigate({ page: 'menu', menu: 'hubs' }));
@@ -1166,10 +1042,8 @@ describe('pairing by code, without a cloud account', () => {
     const input = root.querySelector('#mobile-qr-device') as HTMLInputElement;
     const payload = root.querySelector('#mobile-qr-payload') as HTMLTextAreaElement;
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'My Pocket iPhone');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(payload, 'not-a-valid-offer');
-      payload.dispatchEvent(new Event('input', { bubbles: true }));
+      dispatchInput(input, 'My Pocket iPhone');
+      dispatchInput(payload, 'not-a-valid-offer');
     });
     await act(async () => {
       (root.querySelector('form button[type="submit"]') as HTMLButtonElement).click();
@@ -1183,21 +1057,9 @@ describe('pairing by code, without a cloud account', () => {
   });
 
   it('preserves published Cloud hubs on refresh failure with an error note, opens PairPage on unpaired hub tap, and copies pinned key on HubPage', async () => {
-    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
-    const pubkey = base64UrlEncode(new Uint8Array(32).fill(9));
-    await store.savePairing({
-      accountId: DEV_USER.id,
-      hubId: 'hub_paired',
-      hubName: 'Work Hub',
-      hubPubkey: pubkey,
-      deviceId: 'dev_1',
-      deviceName: 'Phone',
-      directEndpoints: [],
-      pushRoutingId: null,
-      pushPubkey: null,
-      pairedAt: 1,
-      revoked: false,
-    });
+    const store = memoryStore();
+    const pubkey = publicKey(9);
+    await seedPairing(store, { hubId: 'hub_paired', hubName: 'Work Hub', hubPubkey: pubkey });
     let failDirectory = false;
     const cloud = new MobileCloudClient({
       baseUrl: 'https://cloud.example.test',
@@ -1207,65 +1069,33 @@ describe('pairing by code, without a cloud account', () => {
         if (url.endsWith('/api/auth/me')) return Response.json({ user: DEV_USER });
         if (url.endsWith('/v1/directory/hubs')) {
           if (failDirectory) return Response.json({ error: 'timeout' }, { status: 504 });
+          const common = { hubPubkey: pubkey, published: true, endpoints: [], version: '1', online: true, lastSeenAt: 1 };
           return Response.json({
             hubs: [
-              {
-                hubId: 'hub_paired',
-                name: 'Work Hub',
-                hubPubkey: pubkey,
-                published: true,
-                endpoints: [],
-                version: '1',
-                online: true,
-                lastSeenAt: 1,
-              },
-              {
-                hubId: 'hub_unpaired',
-                name: 'Lab Hub',
-                hubPubkey: pubkey,
-                published: true,
-                endpoints: [],
-                version: '1',
-                online: true,
-                lastSeenAt: 1,
-              },
+              { ...common, hubId: 'hub_paired', name: 'Work Hub' },
+              { ...common, hubId: 'hub_unpaired', name: 'Lab Hub' },
             ],
           });
         }
-        return Response.json({ error: 'not_found' }, { status: 404 });
+        return notFound();
       },
     });
 
-    startAt(at({ page: 'menu', menu: 'hubs' }));
-    useMobileStore.setState({
-      locale: 'en',
-      account: null,
-      pairings: [],
-      activeHubId: null,
-      connectionStatus: 'disconnected',
-      uncertainActions: [],
-    });
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    mountedRoot = createRoot(container);
-    await act(async () => {
-      mountedRoot!.render(<App cloud={cloud} store={store} autoConnect={false} />);
-      await Promise.resolve();
-    });
-    await until(() => row(container!, 'published:hub_unpaired') !== null);
+    const { root: container } = await renderSignedOut({ cloud, store, autoConnect: false });
+    await until(() => row(container, 'published:hub_unpaired') !== null);
 
     // Refresh failure keeps existing list and shows error note.
     failDirectory = true;
     await act(async () => {
-      button(container!, t('hubs.refresh'))!.click();
+      button(container, t('hubs.refresh'))!.click();
       await Promise.resolve();
     });
-    await until(() => container!.textContent!.includes(t('error.timeout')));
-    expect(row(container!, 'published:hub_unpaired')).not.toBeNull();
+    await until(() => container.textContent!.includes(t('error.timeout')));
+    expect(row(container, 'published:hub_unpaired')).not.toBeNull();
 
     // Tapping unpaired published hub opens PairPage.
     await act(async () => {
-      (row(container!, 'published:hub_unpaired')!.querySelector('.ui-row-main') as HTMLButtonElement).click();
+      (row(container, 'published:hub_unpaired')!.querySelector('.ui-row-main') as HTMLButtonElement).click();
     });
     expect(useMobileStore.getState().nav.at(-1)).toEqual({ page: 'menu', menu: 'pair' });
 
@@ -1281,18 +1111,28 @@ describe('pairing by code, without a cloud account', () => {
       else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
     });
     act(() => navigate({ page: 'menu', menu: 'hub', hubId: 'hub_paired' }));
-    await until(() => row(container!, 'key') !== null);
+    await until(() => row(container, 'key') !== null);
     await act(async () => {
-      (row(container!, 'key')!.querySelector('.ui-row-main') as HTMLButtonElement).click();
+      (row(container, 'key')!.querySelector('.ui-row-main') as HTMLButtonElement).click();
       await Promise.resolve();
     });
     expect(copied).toBe(keyFingerprint(base64UrlDecode(pubkey)));
-    expect(row(container!, 'key')!.textContent).toContain(t('session.copied'));
+    expect(row(container, 'key')!.textContent).toContain(t('session.copied'));
   });
 
   it('dismisses session queueError and resets it when switching to another session', async () => {
-    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
-    let ops: MobileOpsClient | null = null;
+    const store = memoryStore();
+    const chat = (id: string, title: string, status: 'working' | 'idle') => ({
+      id,
+      kind: 'claude',
+      title,
+      cwd: '/w/app',
+      state: status,
+      status,
+      unread: false,
+      updated: new Date().toISOString(),
+      seq: 1,
+    });
     startAt(at({ page: 'chat', machineId: 'm1', chatId: 'c1' }));
     useMobileStore.setState({
       locale: 'en',
@@ -1302,81 +1142,38 @@ describe('pairing by code, without a cloud account', () => {
       connectionStatus: 'disconnected',
       uncertainActions: [],
       machines: [{ id: 'm1', label: 'Studio', kind: 'local', status: 'ready' }],
-      chatStates: {
-        m1: {
-          c1: {
-            id: 'c1',
-            kind: 'claude',
-            title: 'One',
-            cwd: '/w/app',
-            state: 'working',
-            status: 'working',
-            unread: false,
-            updated: new Date().toISOString(),
-            seq: 1,
-          },
-          c2: {
-            id: 'c2',
-            kind: 'claude',
-            title: 'Two',
-            cwd: '/w/app',
-            state: 'idle',
-            status: 'idle',
-            unread: false,
-            updated: new Date().toISOString(),
-            seq: 1,
-          },
-        },
-      },
+      chatStates: { m1: { c1: chat('c1', 'One', 'working'), c2: chat('c2', 'Two', 'idle') } },
     });
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    mountedRoot = createRoot(container);
-    await act(async () => {
-      mountedRoot!.render(<App cloud={null} store={store} autoConnect={false} onOpsClientReady={(c) => (ops = c)} />);
-    });
+    const { container, opsClient: ops } = await app.mount({ cloud: null, store, autoConnect: false });
     const fake = createFakeLink();
     act(() => {
-      ops!.attachLink(fake.link);
+      ops.attachLink(fake.link);
       useMobileStore.getState().setConnection({ status: 'connected' });
     });
 
-    // Trigger a queueError via ChatSessionMenu -> Stop the turn failing.
-    act(() => navigate({ page: 'sessionMenu' }));
-    await until(() => container!.querySelector('[data-action="stop"]') !== null);
-    await act(async () => {
-      (container!.querySelector('[data-action="stop"] .ui-row-main') as HTMLButtonElement).click();
-    });
-    const cancelOp = fake.sent.find((s) => s.op === 'chat.cancel')!;
-    await act(async () => {
-      cancelOp.lose('disconnected');
-      await Promise.resolve();
-    });
-    await until(() => container!.querySelector('.m-session-error') !== null);
-    expect(container!.querySelector('.m-session-error')!.textContent).toContain(t('error.outcome_unknown'));
+    async function failStop() {
+      act(() => navigate({ page: 'sessionMenu' }));
+      await until(() => container.querySelector('[data-action="stop"]') !== null);
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-action="stop"] .ui-row-main')!.click());
+      const cancel = fake.sent.findLast((s) => s.op === 'chat.cancel')!;
+      await act(async () => cancel.lose('disconnected'));
+      await until(() => container.querySelector('.m-session-error') !== null);
+    }
+    await failStop();
+    expect(container.querySelector('.m-session-error')!.textContent).toContain(t('error.outcome_unknown'));
 
     // Dismiss button clears it.
     await act(async () => {
-      (container!.querySelector('.m-session-error button') as HTMLButtonElement).click();
+      (container.querySelector('.m-session-error button') as HTMLButtonElement).click();
     });
-    expect(container!.querySelector('.m-session-error')).toBeNull();
+    expect(container.querySelector('.m-session-error')).toBeNull();
 
     // Trigger again, then switch to chat c2: queueError resets automatically.
     await until(() => useMobileStore.getState().nav.at(-1)?.page === 'chat');
-    act(() => navigate({ page: 'sessionMenu' }));
-    await until(() => container!.querySelector('[data-action="stop"]') !== null);
-    await act(async () => {
-      (container!.querySelector('[data-action="stop"] .ui-row-main') as HTMLButtonElement).click();
-    });
-    const cancelOp2 = fake.sent.filter((s) => s.op === 'chat.cancel').at(-1)!;
-    await act(async () => {
-      cancelOp2.lose('disconnected');
-      await Promise.resolve();
-    });
-    await until(() => container!.querySelector('.m-session-error') !== null);
+    await failStop();
     act(() => navigate({ page: 'chat', machineId: 'm1', chatId: 'c2' }));
-    await until(() => container!.querySelector('.m-session-error') === null);
-    await until(() => container!.querySelector('.ui-loading') === null);
+    await until(() => container.querySelector('.m-session-error') === null);
+    await until(() => container.querySelector('.ui-loading') === null);
   });
 
   it('says why a pairing cannot start: a self-signed-only Hub, a cloud payload while signed out', async () => {
@@ -1387,16 +1184,7 @@ describe('pairing by code, without a cloud account', () => {
     await until(() => root.textContent!.includes(t('pair.error.untrusted_certificate')));
     expect(rig.urls).toEqual([]);
 
-    const v1 = JSON.stringify({
-      v: 1,
-      sessionId: 'pair_1',
-      hubId: 'hub_1',
-      hubPubkey: base64UrlEncode(new Uint8Array(32).fill(7)),
-      credential: 'cred',
-      challenge: 'chal',
-      expiresAt: Date.now() + 60_000,
-    });
-    await pastePairing(root, v1);
+    await pastePairing(root, cloudOffer());
     await until(() => root.textContent!.includes(t('pair.error.sign_in_required')));
   });
 

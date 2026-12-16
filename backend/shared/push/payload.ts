@@ -25,6 +25,10 @@ const VALID_KINDS: ReadonlySet<string> = new Set<AgentPushKind>(['blocked', 'don
 export const MAX_EVENT_ID_LEN = 128;
 export const EVENT_ID_PATTERN = /^[A-Za-z0-9_.:-]+$/;
 
+function validEventId(id: string): boolean {
+  return id.length <= MAX_EVENT_ID_LEN && EVENT_ID_PATTERN.test(id);
+}
+
 /**
  * Plaintext notification payload encrypted inside HPKE ciphertext.
  * Never sent in plaintext to the Cloud Worker or Push Service — decrypted ONLY
@@ -90,11 +94,9 @@ export function sanitizeEventId(raw: string): string {
   if (!trimmed) {
     throw new HpkeError('invalid_ciphertext', 'eventId must be non-empty');
   }
-  const replaced = trimmed.replace(/[^A-Za-z0-9_.:-]+/g, '_').replace(/^_+|_+$/g, '');
-  const base = replaced || 'evt';
-  if (base === trimmed && base.length <= MAX_EVENT_ID_LEN && EVENT_ID_PATTERN.test(base)) {
-    return base;
-  }
+  // A keyed base64url ID can end in an underscore. Only trim separators when repairing an invalid ID.
+  if (validEventId(trimmed)) return trimmed;
+  const base = trimmed.replace(/[^A-Za-z0-9_.:-]+/g, '_').replace(/^_+|_+$/g, '') || 'evt';
   const suffix = `_${fnv1a32Hex(trimmed)}`;
   const maxPrefix = MAX_EVENT_ID_LEN - suffix.length;
   return `${base.slice(0, maxPrefix)}${suffix}`;
@@ -214,7 +216,8 @@ export function buildCloudPushRelayPayload(input: {
 }): CloudPushRelayPayload {
   const payload: CloudPushRelayPayload = {
     routingId: input.routingId.trim(),
-    eventId: sanitizeEventId(input.eventId),
+    // Already bound to the ciphertext as associated data.
+    eventId: input.eventId,
     ciphertext: input.ciphertext.trim(),
   };
   assertOpaqueCloudRelayPayload(payload);
@@ -239,7 +242,7 @@ export function assertOpaqueCloudRelayPayload(payload: unknown): asserts payload
   if (typeof obj.routingId !== 'string' || !obj.routingId.trim() || obj.routingId.length > 128) {
     throw new HpkeError('invalid_ciphertext', 'Cloud relay payload missing valid routingId');
   }
-  if (typeof obj.eventId !== 'string' || !obj.eventId || obj.eventId.length > MAX_EVENT_ID_LEN || !EVENT_ID_PATTERN.test(obj.eventId)) {
+  if (typeof obj.eventId !== 'string' || !validEventId(obj.eventId)) {
     throw new HpkeError('invalid_ciphertext', 'Cloud relay payload missing valid eventId');
   }
   if (typeof obj.ciphertext !== 'string' || !obj.ciphertext.trim()) {

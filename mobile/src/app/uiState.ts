@@ -1,56 +1,57 @@
+// @state mobile-place | Account, hub and pairing | base page changes | restore on the home page | retire on pairing replacement | Current navigation stack
+// @state-input mobile-navigation | Overlays leave the base page unchanged
+// @state-input mobile-sessions | Reject a delayed write to a replacement pairing
 // Where the user is on a Hub (the chat or terminal page shown, else the
 // home list), kept per (account, Hub) in IndexedDB and shown again at the
 // next start, above the home list so that going back leads there: the chat
 // or terminal page then attaches what it shows once the Hub is connected.
 // The menu's pages are passing places and are not kept.
-import { useMobileStore, type MobileAppState } from '../state/mobileStore.ts';
-import type { IsolatedUiStateRecord, MobileNamespaceStore } from '../storage/index.ts';
-import { basePage } from './nav.ts';
+import { isSelected } from '../state/pairing.ts';
+import { useMobileStore } from '../state/mobileStore.ts';
+import type { HubPairingRecord, IsolatedUiStateRecord, MobileNamespaceStore } from '../storage/index.ts';
+import { basePage, sameEntry } from './nav.ts';
 import { navigate } from './navigation.ts';
 
 /** How long after the last change the place is written. */
 export const UI_STATE_WRITE_MS = 500;
 
-interface Place {
-  readonly page: IsolatedUiStateRecord['activeTab'];
-  readonly machineId: string | null;
-  readonly id: string | null;
+// Only the storage boundary uses the flat IndexedDB fields.
+function storedPlace(page: ReturnType<typeof basePage>) {
+  const empty = { selectedChatId: null, selectedChatMachineId: null, selectedTerminalId: null, selectedTerminalMachineId: null };
+  switch (page.page) {
+    case 'chat':
+      return { ...empty, activeTab: page.page, selectedChatId: page.chatId, selectedChatMachineId: page.machineId } as const;
+    case 'terminal':
+      return { ...empty, activeTab: page.page, selectedTerminalId: page.terminal, selectedTerminalMachineId: page.machineId } as const;
+    case 'home':
+      return { ...empty, activeTab: page.page } as const;
+  }
 }
-
-function placeOf(s: MobileAppState): Place {
-  const p = basePage(s.nav);
-  if (p.page === 'chat') return { page: 'chat', machineId: p.machineId, id: p.chatId };
-  if (p.page === 'terminal') return { page: 'terminal', machineId: p.machineId, id: p.terminal };
-  return { page: 'home', machineId: null, id: null };
-}
-
-const samePlace = (a: Place, b: Place): boolean => a.page === b.page && a.machineId === b.machineId && a.id === b.id;
 
 /** Writes where the user is on hubId while it is the active Hub; returns the stop. */
-export function keepUiState(storage: MobileNamespaceStore, accountId: string, hubId: string): () => void {
+export function keepUiState(storage: MobileNamespaceStore, pairing: HubPairingRecord): () => void {
+  const { accountId, hubId } = pairing;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let last = placeOf(useMobileStore.getState());
+  let last = basePage(useMobileStore.getState().nav);
   const write = () => {
     timer = undefined;
-    const p = last;
     void storage
-      .saveUiState({
-        accountId,
-        hubId,
-        activeTab: p.page,
-        selectedChatId: p.page === 'chat' ? p.id : null,
-        selectedChatMachineId: p.page === 'chat' ? p.machineId : null,
-        selectedTerminalId: p.page === 'terminal' ? p.id : null,
-        selectedTerminalMachineId: p.page === 'terminal' ? p.machineId : null,
-        updatedAt: Date.now(),
-      })
+      .saveUiState(
+        {
+          accountId,
+          hubId,
+          ...storedPlace(last),
+          updatedAt: Date.now(),
+        },
+        pairing,
+      )
       .catch(() => {});
   };
   const off = useMobileStore.subscribe((s) => {
     // Switching Hubs clears the place first: that is not this Hub's.
-    if (s.activeHubId !== hubId) return;
-    const p = placeOf(s);
-    if (samePlace(p, last)) return;
+    if (!isSelected(s, pairing)) return;
+    const p = basePage(s.nav);
+    if (sameEntry(p, last)) return;
     last = p;
     if (timer !== undefined) clearTimeout(timer);
     timer = setTimeout(write, UI_STATE_WRITE_MS);

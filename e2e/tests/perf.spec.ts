@@ -1,3 +1,4 @@
+// @covers-plugin chat terminals
 // P0 extended end-to-end rendering performance scenario:
 // 4 terminals × 200k lines + 2 streaming chats + continuous sidebar drag,
 // recording long-task total duration, dropped frames, and JS heap budget.

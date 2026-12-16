@@ -26,7 +26,6 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { TestHome } from './home';
 import {
-  findClientSocket,
   generateX25519KeyPair,
   HublinkClient,
   listDevicesOnSocket,
@@ -71,7 +70,7 @@ export class Instance {
   hubId = '';
   /** Backend Hub's 64-char hex static X25519 public key. */
   pubkey = '';
-  /** Device id of the harness's internal admin hublink session. */
+  /** Device id of the harness's internal hublink session. */
   harnessDeviceId = '';
   /** The WSS endpoint of a hub started with `--wss-listen` (its ready line). */
   wss?: { url: string; spkiPin: string };
@@ -162,11 +161,11 @@ export class Instance {
 
   /** Starts a headless hub on a new instance and waits until its terminal core runs. */
   static async start(
-    options: { settings?: Record<string, unknown>; codeServerSeed?: string; args?: readonly string[] } = {},
+    options: { settings?: Record<string, unknown>; codeServerSeed?: string; args?: readonly string[]; executable?: string } = {},
   ): Promise<Instance> {
     const inst = new Instance(undefined, options);
     try {
-      await inst.launch();
+      await inst.launch(options.executable);
       await inst.ready();
     } catch (e) {
       await inst.stop();
@@ -213,7 +212,8 @@ export class Instance {
 
     // `serve.ts` binds `client.sock` under `nodeInstance` (`this.name`), even for
     // `peer()` hubs whose `--instance` (`this.instance`) differs from `this.name`.
-    this.socketPath = ready.socket || findClientSocket(this.home, this.name);
+    if (!ready.socket) throw new Error('Hub did not publish a client socket');
+    this.socketPath = ready.socket;
     if (ready.hubId) this.hubId = ready.hubId;
     if (ready.pubkey) this.pubkey = ready.pubkey;
     if (ready.wss) this.wss = ready.wss;
@@ -223,7 +223,6 @@ export class Instance {
     const paired = await pairOnSocket(this.socketPath, {
       pubkey: pubHex,
       name: 'e2e-harness',
-      user: 'owner',
       deviceClass: 'desktop',
     });
     this.hubId = paired.hubId;
@@ -288,7 +287,7 @@ export class Instance {
   pairDevice(
     pubkeyHex: string,
     name: string,
-    opts?: { user?: string; deviceClass?: 'desktop' | 'mobile' },
+    opts?: { deviceClass?: 'desktop' | 'mobile' },
   ): Promise<{ hubId: string; pubkey: string; device: PairedDeviceInfo }> {
     return pairOnSocket(this.socketPath, { pubkey: pubkeyHex, name, ...opts });
   }

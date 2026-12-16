@@ -12,13 +12,12 @@
 // terminal stream it closed (`terminal.closed`, with its reason), and every
 // one of them, with `terminal.channelClosed`, when it closed the whole
 // channel (the codes `channel_closed`).
+import { uncertainChatAck } from '@workspace/conversation/chatProtocol';
+import { ChannelPermissions, optionDecision, preferredOption } from '../model/approvals.ts';
 import type { HublinkChannel } from '../transport/bridge.ts';
 import { HubOpError, LinkLostError, type MobileOpEventName } from './hubTypes.ts';
 
-/** Binary frame kinds of the terminal protocol. */
-const FRAME_DATA = 0;
-const FRAME_RESIZE = 3;
-const FRAME_AUTOMATIC = 6;
+import { decodeFrame, encodeFrame, frameGrid, FrameKind } from '@workspace/terminal/protocol';
 
 /** Output is acknowledged once per frame (the hub takes an ack of several
  * output frames' bytes at once, docs/features/22): what a stream's view drew
@@ -31,7 +30,7 @@ export const ACK_MAX_BYTES = 64 << 10;
 export const CHANNEL_CLOSED = 'channel_closed';
 
 /** The terminal protocol's code for a machine on which no terminal core
- * runs, told to a passive subscription (backend/features/terminals). */
+ * runs, told to a passive subscription (plugins/terminals). */
 export const NO_CORE = 'no_core';
 
 export interface HubChannelHost {
@@ -51,24 +50,43 @@ function settle<T>(w: Waiter<T> | undefined, fn: (w: Waiter<T>) => void): void {
   fn(w);
 }
 
+type ChannelPhase =
+  | { kind: 'opening'; readonly pending: Set<(channel?: HublinkChannel) => void> }
+  | { kind: 'open'; readonly channel: HublinkChannel }
+  | { kind: 'closed' };
+
 /** A channel whose messages are JSON text, opened on first use; what is sent
  * before it opened waits for it, in order. */
 abstract class JsonChannel {
-  dead = false;
   protected readonly link: HubChannelHost;
-  private ch?: HublinkChannel;
-  private readonly opening: Promise<HublinkChannel>;
+  private phase: ChannelPhase = { kind: 'opening', pending: new Set() };
+
+  get dead(): boolean {
+    return this.phase.kind === 'closed';
+  }
 
   constructor(link: HubChannelHost, path: string) {
     this.link = link;
-    this.opening = link.openChannel(
+    const opening = link.openChannel(
       path,
-      (data) => this.receive(data),
+      (data) => {
+        if (!this.dead) this.receive(data);
+      },
       (reason) => this.closedByHub(reason),
     );
-    this.opening.then(
+    opening.then(
       (ch) => {
-        this.ch = ch;
+        if (ch.state !== 'open') this.closedByHub(CHANNEL_CLOSED);
+        if (this.phase.kind === 'opening') {
+          // A send can synchronously close the channel or enqueue another send.
+          const { pending } = this.phase;
+          for (const write of pending) {
+            pending.delete(write);
+            write(ch);
+          }
+        }
+        if (!this.dead) this.phase = { kind: 'open', channel: ch };
+        else if (ch.state !== 'closed') ch.close();
       },
       (e: Error) => this.fail(e.message, e),
     );
@@ -76,11 +94,13 @@ abstract class JsonChannel {
 
   /** Sends a message once the channel is open; rejects when it is not sent. */
   protected send(msg: string | Uint8Array): Promise<void> {
-    if (this.dead) return Promise.reject(new LinkLostError('channel closed'));
-    if (this.ch) return this.ch.send(msg) ? Promise.resolve() : Promise.reject(new LinkLostError('channel closed'));
-    return this.opening.then((ch) => {
-      if (!ch.send(msg)) throw new LinkLostError('channel closed');
-    });
+    const phase = this.phase;
+    if (phase.kind === 'opening') return new Promise((resolve) => phase.pending.add((ch) => resolve(this.write(msg, ch))));
+    return this.write(msg, phase.kind === 'open' ? phase.channel : undefined);
+  }
+
+  private async write(msg: string | Uint8Array, channel?: HublinkChannel): Promise<void> {
+    if (!channel?.send(msg)) throw new LinkLostError('channel closed');
   }
 
   protected abstract receive(data: string | Uint8Array): void;
@@ -94,8 +114,13 @@ abstract class JsonChannel {
   protected abstract closedByHub(reason: string): void;
 
   protected markDead(): void {
-    this.dead = true;
-    if (this.ch && this.ch.state !== 'closed') this.ch.close(1000, '');
+    const phase = this.phase;
+    this.phase = { kind: 'closed' };
+    if (phase.kind === 'open' && phase.channel.state !== 'closed') phase.channel.close();
+    if (phase.kind === 'opening') {
+      for (const write of phase.pending) write();
+      phase.pending.clear();
+    }
   }
 }
 
@@ -228,28 +253,19 @@ export class TermChannel extends JsonChannel {
     return s ?? Promise.reject(new HubOpError('not_attached', `terminal ${terminal} is not subscribed`));
   }
 
-  /** A binary frame of kind for stream s. */
-  private frame(s: number, kind: number, bytes: Uint8Array): Uint8Array {
-    const frame = new Uint8Array(5 + bytes.byteLength);
-    new DataView(frame.buffer).setUint32(0, s, true);
-    frame[4] = kind;
-    frame.set(bytes, 5);
-    return frame;
-  }
-
   /** Types bytes (or text, as UTF-8) into the terminal's stream. */
   input(m: string, terminal: string, data: string | Uint8Array): Promise<unknown> {
     const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
     // Inputs of a terminal wait for the same attach, so they go out in the
     // order they were given.
-    return this.stream(m, terminal).then((s) => this.send(this.frame(s, FRAME_DATA, bytes)).then(() => ({ sent: bytes.byteLength })));
+    return this.stream(m, terminal).then((s) => this.send(encodeFrame(s, FrameKind.Data, bytes)).then(() => ({ sent: bytes.byteLength })));
   }
 
   /** The terminal's own answers to its program (device attributes, cursor
    * reports) on stream s, which the terminal core takes as automatic input. */
   answer(s: number, bytes: Uint8Array): Promise<unknown> {
     if (!this.streams.has(s)) return Promise.resolve({});
-    return this.send(this.frame(s, FRAME_AUTOMATIC, bytes)).then(() => ({}));
+    return this.send(encodeFrame(s, FrameKind.Automatic, bytes)).then(() => ({}));
   }
 
   resize(m: string, terminal: string, cols: number, rows: number): Promise<unknown> {
@@ -375,20 +391,17 @@ export class TermChannel extends JsonChannel {
    * stream's view as it came, which acknowledges it once drawn (ack), so
    * the terminal core sends as fast as the phone draws. */
   private output(f: Uint8Array): void {
-    if (f.byteLength < 5) return;
-    const view = new DataView(f.buffer, f.byteOffset, f.byteLength);
-    const s = view.getUint32(0, true);
+    const frame = decodeFrame(f);
+    if (!frame) return;
+    const { stream: s, kind, payload } = frame;
     const st = this.streams.get(s);
     if (!st) return;
-    const kind = f[4];
-    const payload = f.subarray(5);
-    if (kind === FRAME_RESIZE && payload.byteLength === 4) {
-      const cols = payload[0]! | (payload[1]! << 8);
-      const rows = payload[2]! | (payload[3]! << 8);
-      this.link.emit('terminal.resize', { machineId: st.machine, terminal: st.terminal, s, cols, rows });
+    const grid = frameGrid(frame);
+    if (grid) {
+      this.link.emit('terminal.resize', { machineId: st.machine, terminal: st.terminal, s, ...grid });
       return;
     }
-    if (kind !== FRAME_DATA || payload.byteLength === 0) return;
+    if (kind !== FrameKind.Data || payload.byteLength === 0) return;
     this.link.emit('terminal.output', { machineId: st.machine, terminal: st.terminal, s, data: payload });
   }
 
@@ -437,12 +450,6 @@ export class TermChannel extends JsonChannel {
     this.streams.clear();
     this.byTerminal.clear();
   }
-}
-
-interface PermissionOption {
-  readonly optionId: string;
-  readonly name?: string;
-  readonly kind: string;
 }
 
 /** chatproto.AFTER_ALL (backend/shared/proto/chatproto, which needs Node):
@@ -498,7 +505,7 @@ export class ChatChannel extends JsonChannel {
   private readonly commanders = new Map<string, ChatSub>();
   private readonly attaching = new Map<string, Waiter<unknown>>();
   private readonly acks = new Map<string, { w: Waiter<unknown>; sub: ChatSub }>();
-  private readonly options = new Map<string, readonly PermissionOption[]>();
+  private readonly options = new ChannelPermissions();
 
   constructor(link: HubChannelHost, answerTimeoutMs: number) {
     super(link, '/api/p/chat/ws');
@@ -609,15 +616,19 @@ export class ChatChannel extends JsonChannel {
     explicitOptionId?: string,
     cancelled = false,
   ): Record<string, unknown> {
+    const known = this.options.get(machine, chat, request);
+    const decision = allow ? 'approve' : 'deny';
+    if (known === null) throw new HubOpError('no_option', 'Permission already settled');
     if (cancelled) return { op: 'permission', request, cancelled: true };
-    const opts = this.options.get(`${machine}\u0000${chat}\u0000${request}`) ?? [];
-    if (explicitOptionId) {
-      const matched = opts.find((o) => o.optionId === explicitOptionId);
-      if (matched || opts.length === 0) return { op: 'permission', request, option: explicitOptionId };
+    if (explicitOptionId !== undefined) {
+      // An inbox answer can come from chat.read without a live subscription.
+      // Preserve that exact id. If the channel has evidence, it must agree.
+      if (!explicitOptionId || (known && optionDecision(known, explicitOptionId) !== decision))
+        throw new HubOpError('no_option', 'Permission choice changed');
+      return { op: 'permission', request, option: explicitOptionId };
     }
-    const pick = (kinds: string[]) => kinds.map((k) => opts.find((o) => o.kind === k)).find((o) => o !== undefined);
-    const chosen = allow ? pick(['allow_once', 'allow_always']) : pick(['reject_once', 'reject_always']);
-    if (chosen) return { op: 'permission', request, option: chosen.optionId };
+    const option = preferredOption(known ?? [], decision);
+    if (option) return { op: 'permission', request, option };
     if (allow) throw new HubOpError('no_option', `permission ${request} is not waiting, or offers no allow option`);
     return { op: 'permission', request, cancelled: true };
   }
@@ -713,28 +724,14 @@ export class ChatChannel extends JsonChannel {
         }
         const code = typeof err.code === 'string' ? err.code : 'error';
         const msg = typeof err.message === 'string' ? err.message : undefined;
-        // "lost": the subscription ended before the answer; the command may
-        // have been carried out.
-        settle(a?.w, (x) => x.reject(code === 'lost' ? new LinkLostError(msg ?? 'lost') : new HubOpError(code, msg)));
+        settle(a?.w, (x) => x.reject(uncertainChatAck(code) ? new LinkLostError(msg ?? code) : new HubOpError(code, msg)));
         return;
       }
     }
   }
 
   private event(s: ChatSub, ev: Record<string, unknown>): void {
-    const id = typeof ev.id === 'string' ? ev.id : '';
-    // The permissions' options, so that an answer names one.
-    if (ev.t === 'permission') {
-      const opts = Array.isArray(ev.options)
-        ? (ev.options as unknown[]).filter(
-            (o): o is PermissionOption =>
-              !!o && typeof (o as PermissionOption).optionId === 'string' && typeof (o as PermissionOption).kind === 'string',
-          )
-        : [];
-      this.options.set(`${s.machine}\u0000${s.chat}\u0000${id}`, opts);
-    } else if (ev.t === 'permission_done') {
-      this.options.delete(`${s.machine}\u0000${s.chat}\u0000${id}`);
-    }
+    this.options.observe(s.machine, s.chat, ev);
     this.link.emit('chat.event', { machineId: s.machine, chatId: s.chat, ...(s.ref !== undefined ? { ref: s.ref } : {}), ev });
   }
 

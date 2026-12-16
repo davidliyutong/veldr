@@ -13,7 +13,6 @@ import {
   APPEARANCE_KEY,
   BACKDROP,
   applyAppearance,
-  applySystemAccess,
   DEFAULT_APPEARANCE,
   readAppearance,
   resolveTheme,
@@ -23,7 +22,7 @@ import {
   under,
   useAppearance,
 } from '../app/appearance.ts';
-import { useClosable } from '../../../web/src/dialogClose.ts';
+import { useClosable } from '@workspace/ui/dialogClose';
 import { applyLanguage } from '../app/language.ts';
 import { KEYBOARD_MIN_PX, trackViewport, useViewport } from '../app/viewport.ts';
 import { getLocale } from '../i18n/index.ts';
@@ -108,36 +107,7 @@ describe('the theme on the page', () => {
     expect(document.querySelectorAll('meta[name="theme-color"]')).toHaveLength(1);
   });
 
-  it('follows the system’s light or dark until the user chooses, and every choice at once', () => {
-    const listeners = new Set<(e: MediaQueryListEvent) => void>();
-    const query = {
-      matches: true,
-      addEventListener: (_: string, fn: (e: MediaQueryListEvent) => void) => listeners.add(fn),
-      removeEventListener: (_: string, fn: (e: MediaQueryListEvent) => void) => listeners.delete(fn),
-    };
-    const original = window.matchMedia;
-    window.matchMedia = (() => query) as unknown as typeof window.matchMedia;
-    try {
-      const stop = startAppearance();
-      const root = document.documentElement;
-      expect(root.dataset.theme).toBe('dark');
-      for (const fn of listeners) fn({ matches: false } as MediaQueryListEvent);
-      expect(root.dataset.theme).toBe('light');
-      expect(document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!.content).toBe(tokens.color.sidebar.light);
-      setAppearance({ theme: 'dark' }, null);
-      expect(root.dataset.theme).toBe('dark');
-      setAppearance({ colorTheme: 'amber' }, null);
-      expect(root.dataset.accent).toBe('amber');
-      stop();
-      expect(listeners.size).toBe(0);
-    } finally {
-      window.matchMedia = original;
-      delete document.documentElement.dataset.contrast;
-      delete document.documentElement.dataset.motion;
-    }
-  });
-
-  it('follows the system’s increased contrast and reduced motion, which the tokens key on', () => {
+  it('follows system contrast and motion even after the user overrides the theme', () => {
     const queries = new Map<string, { matches: boolean; listeners: Set<() => void> }>();
     const original = window.matchMedia;
     window.matchMedia = ((q: string) => {
@@ -154,18 +124,24 @@ describe('the theme on the page', () => {
     const root = document.documentElement;
     try {
       const stop = startAppearance();
-      expect(root.dataset.contrast).toBeUndefined();
-      expect(root.dataset.motion).toBeUndefined();
-      for (const q of ['(prefers-contrast: more)', '(prefers-reduced-motion: reduce)']) {
-        const entry = queries.get(q)!;
-        entry.matches = true;
+      const change = (name: string, matches: boolean) => {
+        const entry = queries.get(name)!;
+        entry.matches = matches;
         for (const fn of entry.listeners) fn();
+      };
+      expect(root.dataset.theme).toBe('light');
+      change('(prefers-color-scheme: dark)', true);
+      expect(root.dataset.theme).toBe('dark');
+      setAppearance({ theme: 'light', colorTheme: 'amber' }, null);
+      for (const matches of [true, false]) {
+        change('(prefers-contrast: more)', matches);
+        change('(prefers-reduced-motion: reduce)', matches);
+        expect(root.dataset.contrast).toBe(matches ? 'high' : undefined);
+        expect(root.dataset.motion).toBe(matches ? 'reduced' : undefined);
+        expect(root.dataset.theme).toBe('light');
+        expect(root.dataset.accent).toBe('amber');
+        expect(document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!.content).toBe(tokens.color.sidebar.light);
       }
-      expect(root.dataset.contrast).toBe('high');
-      expect(root.dataset.motion).toBe('reduced');
-      applySystemAccess(false, false);
-      expect(root.dataset.contrast).toBeUndefined();
-      expect(root.dataset.motion).toBeUndefined();
       stop();
       expect([...queries.values()].every((e) => e.listeners.size === 0)).toBe(true);
     } finally {
@@ -178,7 +154,7 @@ describe('the theme on the page', () => {
 
 describe('the status bar under a dialog', () => {
   it('dims as the stylesheet’s backdrop does in each theme', () => {
-    const css = readFileSync(resolve(process.cwd(), '../web/src/styles/vars.css'), 'utf8');
+    const css = readFileSync(resolve(process.cwd(), '../packages/ui/src/styles/vars.css'), 'utf8');
     const backdrops = [...css.matchAll(/--backdrop: rgba\(([^)]+)\)/g)].map((m) => m[1]!.split(',').map(Number));
     expect(backdrops).toEqual([[...BACKDROP.dark], [...BACKDROP.light]]);
   });

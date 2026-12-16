@@ -1,8 +1,8 @@
 // An entry point of the machine executable for SQLite worker threads.
 import { workerData } from 'node:worker_threads';
-import { serveJournal } from '#features/chat/machine/host/journal-worker.ts';
-import { historyOperations, type HistoryWorkerData } from '#features/history/machine/operations.ts';
-import { cacheOperations, type CacheWorkerData } from '#features/usage/machine/cache.ts';
+import { serveJournal } from '../../../plugins/chat/machine/host/journal-worker.ts';
+import { historyOperations, type HistoryWorkerData } from '../../../plugins/history/machine/operations.ts';
+import { cacheOperations, type CacheWorkerData } from '../../../plugins/usage/machine/cache.ts';
 import { serveStateWorker } from '#shared/lib/state-worker.ts';
 
 type StateWorkerData = HistoryWorkerData | CacheWorkerData | { kind: 'journal' };

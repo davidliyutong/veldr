@@ -6,10 +6,9 @@
 //     and can only establish a Noise IK session. Safe for OpenSSH
 //     authorized_keys `command="<slug> dial --instance X",restrict`.
 //
-//   <slug> pair [--instance X] [--pubkey KEY --name NAME [--user U] [--device-class C]]
+//   <slug> pair [--instance X] [--pubkey KEY --name NAME [--device-class C]]
 //     Registers a device's X25519 public key and name via `client.sock`
-//     (`socket-owner`), returning `{hubId, pubkey, device}` as JSON. Also
-//     serves as local owner admin recovery when grants/users were locked out.
+//     (`socket-owner`), returning `{hubId, pubkey, device}` as JSON.
 //     Accepts flags or a single JSON object on stdin.
 //
 //   <slug> devices [--instance X] [list | revoke <id>] [--json]
@@ -178,7 +177,7 @@ export async function dialCommand(argv: string[], io: CliIO = {}): Promise<numbe
   });
 }
 
-/** `<slug> pair [--instance X] [--pubkey KEY --name NAME [--user U] [--device-class C]]` */
+/** `<slug> pair [--instance X] [--pubkey KEY --name NAME [--device-class C]]` */
 export async function pairCommand(argv: string[], io: CliIO = {}): Promise<number> {
   const platform = io.platform ?? process.platform;
   if (platform === 'win32') {
@@ -190,7 +189,6 @@ export async function pairCommand(argv: string[], io: CliIO = {}): Promise<numbe
     instance: string;
     pubkey: string;
     name: string;
-    user: string;
     'device-class': string;
   };
   try {
@@ -200,7 +198,6 @@ export async function pairCommand(argv: string[], io: CliIO = {}): Promise<numbe
         instance: { type: 'string', default: '' },
         pubkey: { type: 'string', default: '' },
         name: { type: 'string', default: '' },
-        user: { type: 'string', default: '' },
         'device-class': { type: 'string', default: '' },
       },
       strict: true,
@@ -210,7 +207,7 @@ export async function pairCommand(argv: string[], io: CliIO = {}): Promise<numbe
     writeErr(
       io,
       'invalid_args',
-      `${(err as Error).message}; usage: ${HUB_BIN} pair [--instance NAME] [--pubkey KEY --name NAME [--user USER] [--device-class desktop|mobile]]`,
+      `${(err as Error).message}; usage: ${HUB_BIN} pair [--instance NAME] [--pubkey KEY --name NAME [--device-class desktop|mobile]]`,
     );
     return EXIT_USAGE;
   }
@@ -223,10 +220,9 @@ export async function pairCommand(argv: string[], io: CliIO = {}): Promise<numbe
 
   let pubkey = values.pubkey.trim();
   let name = values.name.trim();
-  let user = values.user.trim();
   let deviceClassRaw = values['device-class'].trim();
 
-  // Support passing `{ pubkey, name, user?, deviceClass? }` as JSON on stdin
+  // Support passing `{ pubkey, name, deviceClass? }` as JSON on stdin
   // (e.g. desktop pairing over SSH without putting device metadata in argv).
   if (!pubkey) {
     const stdin = io.stdin ?? process.stdin;
@@ -260,7 +256,6 @@ export async function pairCommand(argv: string[], io: CliIO = {}): Promise<numbe
     }
     if (typeof obj.pubkey === 'string') pubkey = obj.pubkey.trim();
     if (!name && typeof obj.name === 'string') name = obj.name.trim();
-    if (!user && typeof obj.user === 'string') user = obj.user.trim();
     if (!deviceClassRaw && typeof obj.deviceClass === 'string') deviceClassRaw = obj.deviceClass.trim();
   }
 
@@ -291,7 +286,6 @@ export async function pairCommand(argv: string[], io: CliIO = {}): Promise<numbe
       op: 'pair',
       pubkey,
       name,
-      ...(user ? { user } : {}),
       deviceClass,
     });
     if (!res.ok) {
@@ -303,7 +297,7 @@ export async function pairCommand(argv: string[], io: CliIO = {}): Promise<numbe
       JSON.stringify({
         hubId: res.hubId,
         pubkey: res.pubkey,
-        ...(res.device ? { device: res.device } : {}),
+        device: res.device,
       }) + '\n',
     );
     return EXIT_OK;
@@ -376,8 +370,8 @@ export async function devicesCommand(argv: string[], io: CliIO = {}): Promise<nu
       return EXIT_ERR;
     }
 
-    if (sub === 'list') {
-      const devices = res.devices ?? [];
+    if ('devices' in res) {
+      const { devices } = res;
       if (parsed.values.json) {
         writeOut(io, JSON.stringify({ hubId: res.hubId, pubkey: res.pubkey, devices }) + '\n');
       } else if (devices.length === 0) {
@@ -393,9 +387,9 @@ export async function devicesCommand(argv: string[], io: CliIO = {}): Promise<nu
     }
 
     if (parsed.values.json) {
-      writeOut(io, JSON.stringify({ revoked: res.revoked, disconnected: res.disconnected ?? 0 }) + '\n');
+      writeOut(io, JSON.stringify({ revoked: res.revoked, disconnected: res.disconnected }) + '\n');
     } else {
-      writeOut(io, `revoked ${res.revoked} (${res.disconnected ?? 0} active session(s) closed)\n`);
+      writeOut(io, `revoked ${res.revoked} (${res.disconnected} active session(s) closed)\n`);
     }
     return EXIT_OK;
   } catch (err) {

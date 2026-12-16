@@ -4,6 +4,17 @@ import { expect, type Locator, type Page } from '@playwright/test';
 import type { TermClient } from './term';
 import { waitFor } from './wait';
 
+/** Click a SelectionBar action directly or through its overflow menu on narrow bars. */
+export async function clickBarAction(page: Page, bar: Locator, label: string) {
+  const direct = bar.getByRole('button', { name: label, exact: true }).first();
+  if (await direct.isVisible()) {
+    await direct.click();
+    return;
+  }
+  await bar.locator('[data-action-more]').click();
+  await page.getByRole('menuitem', { name: label, exact: true }).click();
+}
+
 /** Opens a terminal tab with the New Tab button and waits for its shell. */
 export async function newTerminalTab(page: Page) {
   const tabs = page.getByRole('tablist', { name: 'Tabs' }).getByRole('tab');
@@ -85,4 +96,12 @@ export async function terminalOfPane(term: TermClient, n: number): Promise<strin
 /** Orders terminal addresses by their creation (t2 before t10). */
 export function byAddress(a: string, b: string): number {
   return a.length - b.length || a.localeCompare(b);
+}
+
+export async function renameLocalMachine(client: { api<T>(method: string, path: string, body?: unknown): Promise<T> }, after: string) {
+  const machines = await client.api<Array<{ id: string; label: string }>>('GET', '/api/machines');
+  const local = machines.find((m) => m.id === 'local');
+  if (!local) throw new Error('No local machine');
+  await client.api('PUT', '/api/m/local/label', { before: local.label, after });
+  return local.label;
 }

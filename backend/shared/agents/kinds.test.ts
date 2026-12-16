@@ -18,8 +18,8 @@ import {
 } from './kinds.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { MODES } from '#shared/proto/chatproto/index.ts';
-import { PROVIDERS } from '#features/usage/settings.ts';
-import { acpIsolationMode } from '#features/chat/machine/acp/oneshot.ts';
+import { PROVIDERS } from '../../../plugins/usage/hub/settings.ts';
+import { acpIsolationMode } from '../../../plugins/chat/machine/acp/oneshot.ts';
 
 const repo = REPO_ROOT;
 const ids = (list: Kind[]) => list.map((k) => k.id);
@@ -28,7 +28,7 @@ const sorted = (list: string[]) => [...list].sort();
 // The detector's manifests (features/agents/machine/detect/manifests), by
 // id: each file's top-level id.
 function manifestIds(): string[] {
-  const dir = join(repo, 'backend/features/agents/machine/detect/manifests');
+  const dir = join(repo, 'plugins/agents/machine/detect/manifests');
   return readdirSync(dir)
     .filter((f) => f.endsWith('.toml'))
     .map((f) => {
@@ -91,8 +91,11 @@ test('kinds keep the UI’s commands', () => {
     opencode: 'opencode --continue',
     kimi: 'kimi --continue',
     grok: 'grok --continue',
+    pi: 'pi --continue',
   });
-  expect(started).toEqual(['claude', 'codex', 'agy', 'gemini', 'opencode', 'kimi', 'grok', 'cursor', 'copilot', 'qwen', 'amp']);
+  expect(started).toEqual(['claude', 'codex', 'agy', 'gemini', 'opencode', 'kimi', 'grok', 'cursor', 'copilot', 'qwen', 'amp', 'pi']);
+  expect(byId('pi')?.resumeById).toEqual(['pi', '--session', PLACEHOLDER]);
+  expect(byId('pi')?.newSession).toEqual(['--session-id', PLACEHOLDER]);
   const claude = byId('claude')!;
   expect(claude.resumeById).toEqual(['claude', '--resume', PLACEHOLDER]);
   expect([...claude.start!, ...claude.newSession!]).toEqual(['claude', '--session-id', PLACEHOLDER]);
@@ -185,7 +188,7 @@ test('kinds are copies', () => {
 // TCP port without authentication.
 test('chat kinds', () => {
   const manifests = manifestIds();
-  expect(ids(chatKinds())).toEqual(['claude', 'codex', 'agy', 'kimi', 'grok']);
+  expect(ids(chatKinds())).toEqual(['claude', 'codex', 'agy', 'kimi', 'grok', 'pi']);
   expect(chatIds()).toEqual(ids(chatKinds()));
   for (const k of all()) {
     const spec = chatSpec(k.id);
@@ -202,7 +205,7 @@ test('chat kinds', () => {
     expect(spec!.argv[0]).toBe(k.start![0]!);
     // Its permission modes: some of chatproto's, in their order, the
     // default first, as the kind's JSON has them.
-    expect(spec!.modes[0]).toBe('default');
+    expect(spec!.modes[0]).toBe(k.id === 'pi' ? 'full' : 'default');
     expect(spec!.modes).toEqual(MODES.filter((m) => spec!.modes.includes(m)));
     expect(k.chat.modes).toEqual(spec!.modes);
     // Its one-shot's tier, which the UI tells (an opt-in agent).
@@ -221,12 +224,13 @@ test('chat kinds', () => {
     agy: 'acp [agy acp --stdio]',
     kimi: 'acp [kimi acp]',
     grok: 'acp [grok agent --no-leader stdio]',
+    pi: 'pi [pi]',
   };
   for (const [id, w] of Object.entries(want)) {
     const spec = chatSpec(id)!;
     expect(`${spec.adapter} [${spec.argv.join(' ')}]`).toBe(w);
   }
-  expect(ADAPTERS).toEqual(['claude', 'codex', 'acp']);
+  expect(ADAPTERS).toEqual(['claude', 'codex', 'acp', 'pi']);
   const modes = Object.fromEntries(chatKinds().map((k) => [k.id, k.chat!.modes.join(' ')]));
   expect(modes).toEqual({
     claude: 'default acceptEdits plan full',
@@ -234,6 +238,7 @@ test('chat kinds', () => {
     agy: 'default acceptEdits plan auto full',
     kimi: 'default plan auto full',
     grok: 'default acceptEdits full',
+    pi: 'full',
   });
 });
 
@@ -249,6 +254,7 @@ test('one-shots', () => {
     agy: { isolation: 'opt_in' },
     kimi: { isolation: 'ephemeral_home' },
     grok: { isolation: 'ephemeral_home' },
+    pi: { isolation: 'strict', minVersion: '1.0.4' },
   });
   for (const [id, o] of oneShots()) {
     const spec = chatSpec(id)!;

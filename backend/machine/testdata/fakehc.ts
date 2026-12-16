@@ -19,6 +19,7 @@ export class FakeCore {
   readonly calls: Array<{ method: string; params: Record<string, unknown> }> = [];
   /** machine.exec's result. */
   exec: unknown = { code: 0 };
+  doc: unknown = { version: 0, value: null };
   /** Overrides an answer: an error kind for a method. */
   fail = new Map<string, string>();
   /** terminal.kill removes the terminal and answers not_found, as
@@ -62,6 +63,12 @@ export class FakeCore {
       }
       const p = req.params;
       switch (req.method) {
+        case 'doc.get':
+          send({ result: this.doc });
+          break;
+        case 'terminal.list':
+          send({ result: { terminals: [...this.terminals.values()] } });
+          break;
         case 'terminal.run': {
           const name = p.name as string | undefined;
           if (name && [...this.terminals.values()].some((t) => t.name === name && t.state === 'live')) {

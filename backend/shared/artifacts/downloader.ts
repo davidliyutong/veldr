@@ -1,4 +1,4 @@
-// Unified streaming resumable artifact downloader, URL/SSRF guard, safe
+// Unified streaming resumable artifact downloader, safe
 // tarball extraction (node-tar traversal/symlink refusal), and cache pruner.
 //
 // Invariants:
@@ -10,54 +10,40 @@
 // - Never follows symlinks on staged partial files, metadata, or cache pruning.
 // - Pure Node APIs only (no Bun.* / bun:*) so shared/ stays runtime-agnostic.
 import { createHash, randomBytes, type Hash } from 'node:crypto';
-import { lookup } from 'node:dns/promises';
-import { constants, createReadStream, existsSync } from 'node:fs';
+import { constants, createReadStream, existsSync, type Stats } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, rename, rm, type FileHandle } from 'node:fs/promises';
 import { dirname, join, posix } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { extract, type ReadEntry } from 'tar';
+import { artifactBusy, sameArtifact, withArtifactPaths } from './paths.ts';
 import { Fail } from '#shared/lib/fail.ts';
-import {
-  isLoopbackIp,
-  isNonPublicHost,
-  isPrivateOrReservedIp as isSharedPrivateOrReservedIp,
-  isPrivateOrReservedIpv4,
-  isPrivateOrReservedIpv6,
-  parseIpv4,
-  parseIpv6,
-  unwrapIpLiteral,
-} from '#shared/lib/ip.ts';
+import { discardResponse, receiveResponse } from '#shared/lib/response-body.ts';
+import { waitForResult } from '#shared/lib/wait.ts';
 import { shownURL } from '#shared/lib/urls.ts';
+import type { FetchLike } from '#shared/lib/http.ts';
 
 /** Retention for unused cached artifacts (14 days). */
 export const DEFAULT_CACHE_RETENTION_MS = 14 * 24 * 60 * 60_000;
 /** Retention for incomplete `.part` / `.part.json` / scratch files (24 hours). */
 export const DEFAULT_PART_RETENTION_MS = 24 * 60 * 60_000;
 
-const MAX_URL_LENGTH = 1024;
 const PART_FILE_RE = /(\.part(\.json)?$)|(^\.(dl|tmp|upload|download|install|digest)-)|(\.\d+\.[0-9a-f-]{8,}$)/;
-
-export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
-export type DnsLookupLike = (hostname: string, options: { all: true; verbatim: true }) => Promise<readonly { address: string }[]>;
 
 /** HTTP status failure from an upstream artifact download (preserves status for retry decisions). */
 export class ArtifactHttpError extends Fail {
   readonly httpStatus: number;
-  readonly statusText: string;
-  constructor(status: number, statusText: string, url: string) {
-    super('provider_error', 502, `GET ${shownURL(url)}: ${status}${statusText ? ` ${statusText}` : ''}`);
+  constructor(status: number, url: string) {
+    super('provider_error', 502, `GET ${shownURL(url)}: ${status}`);
     this.httpStatus = status;
-    this.statusText = statusText;
   }
 }
 
 /** Network or premature-EOF failure while streaming an artifact (retryable; `.part` kept). */
 export class ArtifactNetworkError extends Fail {
-  constructor(message: string, cause?: unknown) {
+  constructor(message: string) {
     super('provider_error', 502, message);
-    if (cause !== undefined) (this as { cause?: unknown }).cause = cause;
   }
 }
 
@@ -70,154 +56,6 @@ export class ArtifactChecksumError extends Fail {
     this.got = got;
     this.expected = expected;
   }
-}
-
-// ---- URL & SSRF security discipline (shared with features/deps/fetch.ts) ----
-
-/** Whether host is an explicit loopback address or localhost name. */
-export function isLoopbackHost(host: string): boolean {
-  const raw = host.trim().toLowerCase();
-  if (!raw || raw.includes('..')) return false;
-  if (isLoopbackIp(raw)) return true;
-  if (raw.startsWith('[') || raw.includes(':')) return false;
-  return raw.replace(/\.+$/, '') === 'localhost';
-}
-
-/** Whether ip (v4 or v6) is non-global / private / loopback / link-local / multicast / reserved. */
-export function isPrivateOrReservedIp(rawIp: string): boolean {
-  return isSharedPrivateOrReservedIp(rawIp, { blockAllIpv4Mapped: true, blockAllNat64: true });
-}
-
-/** Whether a hostname is disallowed for strict public artifact/manifest fetches (SSRF guard). */
-export function isDisallowedPublicHost(hostname: string): boolean {
-  return isNonPublicHost(hostname, {
-    blockAllIpv4Mapped: true,
-    blockAllNat64: true,
-    blockSingleLabel: true,
-    blockInternalNames: true,
-  });
-}
-
-/** Strict fail-closed check for a resolved DNS IP string. */
-function isPublicResolvedIp(raw: unknown): boolean {
-  if (typeof raw !== 'string') return false;
-  const addr = raw.trim();
-  if (!addr || addr.includes('%')) return false;
-  const v4 = parseIpv4(addr);
-  if (v4) return !isPrivateOrReservedIpv4(v4);
-  const v6 = parseIpv6(addr, { allowZone: false });
-  if (v6) return !isPrivateOrReservedIpv6(v6, { blockAllIpv4Mapped: true, blockAllNat64: true });
-  return false;
-}
-
-/** Validates a strict HTTPS-only URL without credentials, query parameters,
- * fragments, or private/loopback/local hosts (unless allowLoopback in tests). */
-export function strictUrlRefusal(raw: string, opts: { allowLoopback?: boolean; label?: string } = {}): string | undefined {
-  const label = opts.label ?? 'URL';
-  const trimmed = raw.trim();
-  if (!trimmed) return `${label} is empty`;
-  if (trimmed.length > MAX_URL_LENGTH) return `${label} exceeds ${MAX_URL_LENGTH} characters`;
-  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return `${label} contains control characters`;
-
-  let u: URL;
-  try {
-    u = new URL(trimmed);
-  } catch {
-    return 'not a valid URL';
-  }
-
-  const loopback = Boolean(opts.allowLoopback) && isLoopbackHost(u.hostname);
-  if (u.protocol !== 'https:' && !(loopback && u.protocol === 'http:')) {
-    return 'must use https';
-  }
-  if (!u.hostname) return 'missing host';
-  if (u.username !== '' || u.password !== '') return `credentials are forbidden in ${label}`;
-  if (u.search !== '' || trimmed.includes('?')) return `query parameters are forbidden in ${label}`;
-  if (u.hash !== '' || trimmed.includes('#')) return `fragments are forbidden in ${label}`;
-
-  if (!loopback && isDisallowedPublicHost(u.hostname)) {
-    return `private, loopback, or local addresses are not allowed for ${label}s`;
-  }
-  return undefined;
-}
-
-/** Verifies via literal parsing and DNS lookup that hostname resolves only to
- * global public unicast IP addresses. */
-export async function assertPublicDns(
-  hostname: string,
-  lookupFn: DnsLookupLike = lookup,
-  errorCode = 'manifest_url_refused',
-): Promise<void> {
-  const trimmed = hostname.trim();
-  if (isDisallowedPublicHost(trimmed)) {
-    throw new Fail(errorCode, 400, 'private, loopback, or invalid host refused');
-  }
-  const clean = unwrapIpLiteral(trimmed);
-  if (!clean) {
-    throw new Fail(errorCode, 400, 'invalid host');
-  }
-  if (parseIpv4(clean) || parseIpv6(clean, { allowZone: false })) {
-    if (!isPublicResolvedIp(clean)) {
-      throw new Fail(errorCode, 400, 'private IP address refused');
-    }
-    return;
-  }
-  let records: readonly { address: string }[];
-  try {
-    records = await lookupFn(clean, { all: true, verbatim: true });
-  } catch {
-    // Let fetch report the network/DNS failure uniformly.
-    return;
-  }
-  for (const r of records) {
-    if (!isPublicResolvedIp(r?.address)) {
-      throw new Fail(errorCode, 400, `manifest host ${clean} resolved to a private, reserved, or unparseable IP address`);
-    }
-  }
-}
-
-/** Reads a small bounded HTTP response into memory, refusing 3xx redirects and
- * bodies over maxBytes (used for manifests and small metadata fetches). */
-export async function readBoundedResponse(
-  res: Response,
-  maxBytes: number,
-  url: string,
-  codes: { redirect?: string; fetch?: string; tooLarge?: string } = {},
-): Promise<Buffer> {
-  const redirectCode = codes.redirect ?? 'manifest_redirect_refused';
-  const fetchCode = codes.fetch ?? 'manifest_fetch_failed';
-  const tooLargeCode = codes.tooLarge ?? 'manifest_too_large';
-  if (res.status >= 300 && res.status < 400) {
-    await res.body?.cancel().catch(() => {});
-    throw new Fail(redirectCode, 502, `redirects are refused for ${shownURL(url)}`);
-  }
-  if (!res.ok || !res.body) {
-    await res.body?.cancel().catch(() => {});
-    throw new Fail(fetchCode, 502, `GET ${shownURL(url)} returned HTTP ${res.status}`);
-  }
-  const declaredLen = Number(res.headers.get('content-length') ?? '0');
-  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-    await res.body.cancel().catch(() => {});
-    throw new Fail(tooLargeCode, 502, `${shownURL(url)} exceeds ${maxBytes} bytes`);
-  }
-  const reader = res.body.getReader();
-  const chunks: Buffer[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        throw new Fail(tooLargeCode, 502, `${shownURL(url)} exceeds ${maxBytes} bytes`);
-      }
-      chunks.push(Buffer.from(value));
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, total);
 }
 
 // ---- Safe tarball extraction (node-tar traversal & symlink refusal) ----
@@ -343,12 +181,8 @@ export interface DownloadArtifactOptions {
   readonly computeSha256?: boolean;
   /** Compute SHA-512 SRI even if expectedSha512Sri is omitted (default false). */
   readonly computeSha512Sri?: boolean;
-  /** Redirect behavior ('manual' when strictUrl is true, else 'follow'; 'manual' refuses 3xx). */
+  /** Pinned sources can opt out of following redirects. */
   readonly redirect?: 'follow' | 'manual';
-  /** Enforce strict HTTPS/no-query/SSRF DNS check on url (default false). */
-  readonly strictUrl?: boolean;
-  readonly allowLoopback?: boolean;
-  readonly lookup?: DnsLookupLike;
   /** Additional request headers (e.g. `{ 'Accept-Encoding': 'identity' }`). */
   readonly headers?: Record<string, string>;
   /** Preserve `<partPath>` + `<partPath>.json` on transient network/5xx errors so
@@ -444,7 +278,8 @@ async function readPartState(
 ): Promise<{ offset: number; meta?: PartMeta }> {
   try {
     const st = await lstat(partPath);
-    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > maxBytes) {
+    if (!st.isFile()) return { offset: 0 };
+    if (st.size <= 0 || st.size > maxBytes) {
       await rm(partPath, { force: true }).catch(() => {});
       await rm(metaPath, { force: true }).catch(() => {});
       return { offset: 0 };
@@ -508,6 +343,20 @@ async function savePartMeta(metaPath: string, meta: PartMeta): Promise<void> {
  * `Buffer.concat`. */
 export async function downloadArtifactResumable(opts: DownloadArtifactOptions): Promise<DownloadArtifactResult> {
   const partPath = opts.partPath ?? `${opts.dest}.part`;
+  // Large local-model files may take hours. Even when no caller supplies
+  // a shorter budget, a stalled transport cannot hold a slot indefinitely.
+  const deadline = AbortSignal.timeout(opts.timeoutMs ?? 2 * 60 * 60_000);
+  const signal = opts.signal ? AbortSignal.any([opts.signal, deadline]) : deadline;
+  const paths = [opts.dest, partPath, partPath + '.json'];
+  return withArtifactPaths(paths, signal, () => transfer(opts, partPath, signal, deadline));
+}
+
+async function transfer(
+  opts: DownloadArtifactOptions,
+  partPath: string,
+  signal: AbortSignal,
+  deadline: AbortSignal,
+): Promise<DownloadArtifactResult> {
   const metaPath = `${partPath}.json`;
   const fileMode = opts.fileMode ?? 0o600;
   const dirMode = opts.dirMode ?? 0o700;
@@ -517,16 +366,11 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
   const wantSha512 = (opts.computeSha512Sri ?? false) || Boolean(opts.expectedSha512Sri);
   const fetcher = opts.fetch ?? globalThis.fetch;
 
+  const redirect = opts.redirect ?? 'follow';
+  signal.throwIfAborted();
   const u = new URL(opts.url);
   if (u.protocol !== 'https:' && u.protocol !== 'http:') {
     throw new Fail('bad_url', 400, `unsupported URL scheme: ${u.protocol}`);
-  }
-  if (opts.strictUrl) {
-    const why = strictUrlRefusal(opts.url, { allowLoopback: opts.allowLoopback, label: 'artifact URL' });
-    if (why) throw new Fail('url_refused', 400, why);
-    if (!(opts.allowLoopback && isLoopbackHost(u.hostname))) {
-      await assertPublicDns(u.hostname, opts.lookup, 'url_refused');
-    }
   }
 
   const removePart = async () => {
@@ -534,38 +378,12 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
     await rm(metaPath, { force: true }).catch(() => {});
   };
 
-  const abortError = (): unknown => opts.signal?.reason ?? new Fail('cancelled', 499, 'download cancelled');
-
   const partDir = dirname(partPath);
   const destDir = dirname(opts.dest);
   if (!existsSync(partDir)) await mkdir(partDir, { recursive: true, mode: dirMode });
   if (destDir !== partDir && !existsSync(destDir)) await mkdir(destDir, { recursive: true, mode: dirMode });
 
-  const timeoutSignal = opts.timeoutMs !== undefined ? AbortSignal.timeout(opts.timeoutMs) : undefined;
-  const signal = opts.signal && timeoutSignal ? AbortSignal.any([opts.signal, timeoutSignal]) : (opts.signal ?? timeoutSignal);
-
-  const checkAborted = async (): Promise<void> => {
-    if (opts.signal?.aborted) {
-      if (opts.removePartOnAbort) await removePart();
-      throw abortError();
-    }
-    signal?.throwIfAborted();
-  };
-
-  const hashPart = async (): Promise<{ sha256?: string; sha512Sri?: string }> => {
-    try {
-      await checkAborted();
-      const hashes = await hashFileAsync(partPath, wantSha256, wantSha512, signal);
-      await checkAborted();
-      return hashes;
-    } catch (e) {
-      if (opts.signal?.aborted) {
-        if (opts.removePartOnAbort) await removePart();
-        throw abortError();
-      }
-      throw e;
-    }
-  };
+  const hashPart = () => hashFileAsync(partPath, wantSha256, wantSha512, signal);
 
   // Every successful response passes the same length, integrity and cancellation
   // checks before the single atomic publication of the staged file.
@@ -581,11 +399,12 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
       throw new ArtifactNetworkError(`GET ${shownURL(opts.url)}: received ${received} of ${totalBytes} bytes`);
     }
 
-    await checkAborted();
+    signal.throwIfAborted();
     opts.onVerifying?.(received, totalBytes >= 0 ? totalBytes : received);
-    await checkAborted();
+    signal.throwIfAborted();
 
     const hashes = streamedHashes ?? (await hashPart());
+    signal.throwIfAborted();
 
     const mismatch256 = opts.expectedSha256 && hashes.sha256 !== opts.expectedSha256;
     const mismatch512 = opts.expectedSha512Sri && hashes.sha512Sri !== opts.expectedSha512Sri;
@@ -606,8 +425,9 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
       );
     }
 
-    await checkAborted();
+    signal.throwIfAborted();
     if (process.platform !== 'win32') await chmod(partPath, fileMode).catch(() => {});
+    signal.throwIfAborted();
     await rename(partPath, opts.dest);
     await rm(metaPath, { force: true }).catch(() => {});
     return {
@@ -621,7 +441,7 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
   };
 
   const runOnce = async (allowResume: boolean): Promise<{ result?: DownloadArtifactResult; retryFresh?: boolean }> => {
-    await checkAborted();
+    signal.throwIfAborted();
     const existing =
       allowResume && existsSync(partPath)
         ? await readPartState(partPath, metaPath, opts.url, opts.maxBytes)
@@ -637,23 +457,16 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
 
     let res: Response;
     try {
-      res = await fetcher(opts.url, {
-        method: 'GET',
-        redirect: opts.redirect ?? (opts.strictUrl ? 'manual' : 'follow'),
-        headers,
-        signal,
-      });
-    } catch (e) {
-      if (opts.signal?.aborted) {
-        if (opts.removePartOnAbort) await removePart();
-        throw opts.signal.reason ?? new Fail('cancelled', 499, 'download cancelled');
-      }
+      res = await receiveResponse(() => fetcher(opts.url, { method: 'GET', redirect, headers, signal }), signal);
+    } catch {
+      signal.throwIfAborted();
       if (!keepPartOnError) await removePart();
-      throw new ArtifactNetworkError(`GET ${shownURL(opts.url)} failed: ${(e as Error).message}`, e);
+      throw new ArtifactNetworkError(`GET ${shownURL(opts.url)} failed`);
     }
 
-    if (res.status >= 300 && res.status < 400) {
-      await res.body?.cancel().catch(() => {});
+    if (signal.aborted || (redirect === 'manual' && res.redirected) || (res.status >= 300 && res.status < 400)) {
+      discardResponse(res);
+      signal.throwIfAborted();
       if (!keepPartOnError) await removePart();
       throw new Fail('redirect_refused', 502, `redirects are refused for ${shownURL(opts.url)}`);
     }
@@ -662,7 +475,7 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
     // A 416 describes today's remote length. It cannot authenticate an old
     // prefix, even if its length matches. Require a pinned digest for reuse.
     if (res.status === 416 && resumeOffset > 0) {
-      await res.body?.cancel().catch(() => {});
+      discardResponse(res);
       const cr = parseContentRange(res.headers.get('content-range'));
       const knownTotal = existing.meta?.totalBytes;
       if (cr?.start === undefined && cr?.total === resumeOffset && (knownTotal === undefined || knownTotal === resumeOffset) && pinned) {
@@ -695,7 +508,7 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
         (existing.meta?.totalBytes === undefined || cr.total === existing.meta.totalBytes) &&
         (expectedResponseLen < 0 || expectedResponseLen === rangeLen);
       if (!validCompleteTail) {
-        await res.body.cancel().catch(() => {});
+        discardResponse(res);
         await removePart();
         return { retryFresh: true };
       }
@@ -708,37 +521,43 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
       startOffset = 0;
       totalBytes = expectedResponseLen >= 0 ? expectedResponseLen : -1;
     } else {
-      await res.body?.cancel().catch(() => {});
+      discardResponse(res);
       if (!keepPartOnError || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429)) {
         await removePart();
       }
-      throw new ArtifactHttpError(res.status, res.statusText, opts.url);
+      throw new ArtifactHttpError(res.status, opts.url);
     }
 
     if (totalBytes > opts.maxBytes || (expectedResponseLen >= 0 && startOffset + expectedResponseLen > opts.maxBytes)) {
-      await res.body.cancel().catch(() => {});
+      discardResponse(res);
       await removePart();
       throw new Fail('too_large', 413, `${shownURL(opts.url)} exceeds ${opts.maxBytes} bytes`);
     }
 
-    // Refuse symlink sitting at partPath before opening for write/append.
+    // An unexpected directory or device is never a disposable download.
+    // Only an obsolete symlink itself can be unlinked, never its target.
     try {
-      const st = await lstat(partPath);
-      if (st.isSymbolicLink() || !st.isFile()) {
-        await rm(partPath, { recursive: true, force: true });
+      const st = await lstat(partPath).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (st && !st.isFile()) {
+        if (!st.isSymbolicLink()) throw new Fail('io', 500, 'Invalid artifact staging path');
+        await rm(partPath, { force: true });
         if (appending) {
-          await res.body.cancel().catch(() => {});
+          discardResponse(res);
           await removePart();
           return { retryFresh: true };
         }
       }
-    } catch {
-      // does not exist yet
+    } catch (error) {
+      discardResponse(res);
+      throw error;
     }
 
     const etag = res.headers.get('etag') ?? (appending ? existing.meta?.etag : undefined) ?? undefined;
     const lastModified = res.headers.get('last-modified') ?? (appending ? existing.meta?.lastModified : undefined) ?? undefined;
     try {
+      signal.throwIfAborted();
       await savePartMeta(metaPath, {
         url: opts.url,
         ...(etag ? { etag } : {}),
@@ -747,7 +566,7 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
         updatedAt: Date.now(),
       });
     } catch (e) {
-      await res.body.cancel().catch(() => {});
+      discardResponse(res);
       throw e;
     }
 
@@ -757,23 +576,23 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
     let fh: FileHandle | undefined;
     let received = startOffset;
 
-    if (appending && startOffset > 0) {
-      opts.onProgress?.(startOffset, totalBytes);
-    }
-
     try {
+      signal.throwIfAborted();
+      if (appending && startOffset > 0) opts.onProgress?.(startOffset, totalBytes);
+      signal.throwIfAborted();
       const openFlags =
         constants.O_WRONLY | constants.O_CREAT | (appending ? constants.O_APPEND : constants.O_TRUNC) | (constants.O_NOFOLLOW ?? 0);
       fh = await open(partPath, openFlags, fileMode);
       for (;;) {
-        signal?.throwIfAborted();
+        signal.throwIfAborted();
         let next: Awaited<ReturnType<typeof reader.read>>;
         try {
-          next = await reader.read();
-        } catch (e) {
-          if (opts.signal?.aborted) throw opts.signal.reason ?? new Fail('cancelled', 499, 'download cancelled');
-          throw new ArtifactNetworkError(`GET ${shownURL(opts.url)}: response ended early`, e);
+          next = await waitForResult(reader.read(), signal);
+        } catch {
+          signal.throwIfAborted();
+          throw new ArtifactNetworkError(`GET ${shownURL(opts.url)}: response ended early`);
         }
+        signal.throwIfAborted();
         if (next.done) break;
         const value = next.value;
         if (!value || value.byteLength === 0) continue;
@@ -787,17 +606,15 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
         h256?.update(value);
         h512?.update(value);
         await writeAllAsync(fh, value);
+        signal.throwIfAborted();
         opts.onProgress?.(received, totalBytes);
       }
       await fh.close();
       fh = undefined;
     } catch (e) {
-      await reader.cancel().catch(() => {});
+      void reader.cancel().catch(() => {});
       await fh?.close().catch(() => {});
-      if (opts.signal?.aborted) {
-        if (opts.removePartOnAbort) await removePart();
-        throw opts.signal.reason ?? new Fail('cancelled', 499, 'download cancelled');
-      }
+      signal.throwIfAborted();
       if (!keepPartOnError) await removePart();
       throw e;
     } finally {
@@ -817,11 +634,25 @@ export async function downloadArtifactResumable(opts: DownloadArtifactOptions): 
     );
   };
 
-  const first = await runOnce(true);
-  if (first.result) return first.result;
-  const second = await runOnce(false);
-  if (second.result) return second.result;
-  throw new ArtifactNetworkError(`GET ${shownURL(opts.url)}: failed after restarting from byte 0`);
+  try {
+    const first = await runOnce(true);
+    if (first.result) return first.result;
+    const second = await runOnce(false);
+    if (second.result) return second.result;
+    throw new ArtifactNetworkError(`GET ${shownURL(opts.url)}: failed after restarting from byte 0`);
+  } catch (error) {
+    // Only clean up after the writer has closed. A deadline is transient,
+    // while an explicit user cancellation may request removal of the prefix.
+    if (opts.signal?.aborted) {
+      if (opts.removePartOnAbort) await removePart();
+      throw opts.signal.reason ?? new Fail('cancelled', 499, 'download cancelled');
+    }
+    if (deadline.aborted) {
+      if (!keepPartOnError) await removePart();
+      throw new ArtifactNetworkError('Artifact download timed out');
+    }
+    throw error;
+  }
 }
 
 // ---- Unified cache pruning ----
@@ -836,6 +667,8 @@ export async function pruneArtifactCache(
     retentionMs?: number;
     partRetentionMs?: number;
     keep?: ReadonlySet<string>;
+    /** Only the installer knows which staging directories it created. */
+    stagingDirectory?: (name: string) => boolean;
     logger?: (line: string) => void;
   } = {},
 ): Promise<{ removed: number }> {
@@ -843,7 +676,10 @@ export async function pruneArtifactCache(
   const retentionMs = opts.retentionMs ?? DEFAULT_CACHE_RETENTION_MS;
   const partRetentionMs = opts.partRetentionMs ?? DEFAULT_PART_RETENTION_MS;
   let names: string[];
+  let root: Stats;
   try {
+    root = await lstat(dir);
+    if (!root.isDirectory()) return { removed: 0 };
     names = await readdir(dir);
   } catch {
     return { removed: 0 };
@@ -853,11 +689,20 @@ export async function pruneArtifactCache(
     if (opts.keep?.has(name)) continue;
     const p = join(dir, name);
     try {
+      if (artifactBusy(p)) continue;
       const st = await lstat(p);
       const limit = PART_FILE_RE.test(name) ? partRetentionMs : retentionMs;
-      if (nowMs - st.mtimeMs <= limit) continue;
-      await rm(p, { recursive: true, force: true });
-      removed++;
+      if (nowMs - st.mtimeMs <= limit || artifactBusy(p)) continue;
+      const directory = st.isDirectory();
+      if (directory ? !opts.stagingDirectory?.(name) : !st.isFile() && !st.isSymbolicLink()) continue;
+      await withArtifactPaths([p], undefined, async () => {
+        const parent = await lstat(dir);
+        if (!parent.isDirectory() || parent.dev !== root.dev || parent.ino !== root.ino) return;
+        const current = await lstat(p);
+        if (!sameArtifact(st, current) || opts.keep?.has(name)) return;
+        await rm(p, { recursive: directory, force: true });
+        removed++;
+      });
     } catch (e) {
       opts.logger?.(`prune ${name}: ${(e as Error).message}`);
     }

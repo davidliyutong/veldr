@@ -12,10 +12,9 @@ import { ambiguousHostEntries } from '#shared/host/hostentry.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { cleanHubName } from '#shared/proto/pairing/offer.ts';
 import { defaultHubName, hubName as hubNameOf } from '#kernel/hublink/hubname.ts';
-import { Access, DEFAULT_GRANTS } from '#kernel/access/index.ts';
-import { accessRoutes, knownCapabilities } from '#kernel/access/routes.ts';
+import { Access } from '#kernel/access/index.ts';
+import { accessRoutes } from '#kernel/access/routes.ts';
 import { DiagnosticHub, diagnosticRoutes } from '#kernel/diagnostics/index.ts';
-import { open as openAgent } from '#kernel/agent.ts';
 import type { Audit } from '#kernel/audit.ts';
 import {
   ephemeralHubIdentity,
@@ -30,11 +29,10 @@ import { AgentWatch } from '#kernel/devices/watch.ts';
 import { deviceRoutes } from '#kernel/devices/routes.ts';
 import { HublinkServer, HubPublisher, type HubCloudActions, type OfferEndpoints, type RemoteStatus } from '#kernel/hublink/index.ts';
 import { remoteRoutes } from '#kernel/hublink/routes.ts';
-import { closeStream } from '#kernel/machines/transport/session.ts';
 import { hostFileEntry } from '#shared/store/host.ts';
 import { hubDBBeside, hubDBName } from '#shared/store/hubdb.ts';
 import { Keybindings } from '#kernel/config/keybindings/index.ts';
-import { WebApps, webAppsRoutes } from '#kernel/webapps/index.ts';
+import { WebApps, webAppsRoutes } from '../../../plugins/browser/hub/webapps/index.ts';
 import { hubWorker } from '#shared/lib/hub-worker.ts';
 import { StateWorker } from '#shared/lib/state-worker.ts';
 import type { maintenance } from './hub-state-worker.ts';
@@ -45,7 +43,6 @@ import { settingsRoutes } from '#kernel/config/routes.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { routeMeta, type FeatureDef } from '#kernel/feature.ts';
 import { createHub, type Hub } from '#kernel/hub.ts';
-import type { Ctx } from '#kernel/http/env.ts';
 import type { Guard } from '#kernel/http/guard.ts';
 import { uiRoutes } from '#kernel/ui/index.ts';
 import { payloads as payloadsOf, type Payloads } from '#kernel/payloads.ts';
@@ -58,30 +55,26 @@ import { resolveHubQuicBinary, resolveQuicHost, tryUpgradeToQuic } from '#kernel
 import { dialWithLogin } from '#kernel/machines/transport/askpass.ts';
 import { DownloadFailures, dialSSH, type Installs } from '#kernel/machines/transport/ssh.ts';
 import { requireSSH, type HubSSH } from '#kernel/machines/transport/hubssh.ts';
-import { DOWNLOAD, TRANSPORT } from '#features/machines/settings.ts';
-import { machinesFeature } from '#features/machines/hub.ts';
-import { terminalsFeature, type TerminalsFeature } from '#features/terminals/hub.ts';
-import { guiFeature } from '#features/gui/hub.ts';
-import { browserFeature } from '#features/browser/hub.ts';
-import { browserProtocol } from '#features/browser/protocol.ts';
-import { searchFeature } from '#features/search/hub.ts';
-import { gitFeature } from '#features/git/hub.ts';
-import { monitorFeature } from '#features/monitor/hub.ts';
-import { usageFeature } from '#features/usage/hub.ts';
-import { vaultFeature } from '#features/vault/hub.ts';
-import { agentsFeature } from '#features/agents/hub.ts';
-import { historyFeature } from '#features/history/hub.ts';
-import { fileTransfersFeature, filesFeature } from '#features/files/hub.ts';
-import { chatFeature, type ChatFeature } from '#features/chat/hub.ts';
-import { aiFeature, type AiOptions } from '#features/ai/hub.ts';
-import { AI_PURPOSES } from '#features/ai/settings.ts';
-import { CHAT_PURPOSES } from '#features/chat/settings.ts';
-import { databasesFeature } from '#features/databases/hub.ts';
-import { depsFeature } from '#features/deps/hub.ts';
-import { providersFeature } from '#features/providers/hub.ts';
-import { vscodeFeatures } from '#features/vscode/hub.ts';
-import { whiteboardFeature } from '#features/whiteboard/hub.ts';
-import { collabFeature } from '#features/collab/hub.ts';
+import { DOWNLOAD, TRANSPORT } from '../../../plugins/machines/hub/settings.ts';
+import { machinesFeature } from '../../../plugins/machines/hub/index.ts';
+import { terminalsFeature, type TerminalsFeature } from '../../../plugins/terminals/hub/index.ts';
+import { guiFeature } from '../../../plugins/gui/hub/index.ts';
+import { bundledPricing } from '#shared/pricing/index.ts';
+import { builtins } from './builtins.ts';
+import { gitFeature } from '../../../plugins/git/hub/index.ts';
+import { usageFeature } from '../../../plugins/usage/hub/index.ts';
+import { vaultFeature } from '../../../plugins/vault/hub/index.ts';
+import { filesFeature } from '../../../plugins/files/hub/index.ts';
+import { fileTransfersFeature } from '../../../plugins/transfers/hub/index.ts';
+import { chatFeature, type ChatFeature } from '../../../plugins/chat/hub/index.ts';
+import { aiFeature, type AiOptions } from '../../../plugins/ai/hub/index.ts';
+import { AI_PURPOSES } from '../../../plugins/ai/shared/settings.ts';
+import { CHAT_PURPOSES } from '../../../plugins/chat/hub/settings.ts';
+import { depsFeature } from '../../../plugins/deps/hub/index.ts';
+import { providersFeature } from '../../../plugins/providers/hub/index.ts';
+import { codestopFeature } from '../../../plugins/codestop/hub/index.ts';
+import { vscodeFeature } from '../../../plugins/vscode/hub/index.ts';
+import { collabFeature } from '../../../plugins/collab/hub/index.ts';
 import type { DesktopControlChannel } from '#hosts/desktop/control.ts';
 import { buildCollabChatBridge, buildCollabDesktopBrowserBridge, buildCollabTerminalBridge } from './collab-bridge.ts';
 
@@ -96,13 +89,13 @@ export interface FeatureInputs {
   verifyKey: string;
   /** A terminal on the hub's host, for an interactive ssh login. */
   pty?: SpawnPty;
-  codeServer: Omit<Parameters<typeof vscodeFeatures>[0], 'bridgeVSIX'>;
+  codeServer: Omit<NonNullable<Parameters<typeof vscodeFeature>[0]>, 'bridgeVSIX' | 'offline'>;
   /** Where machines get Anthropic's Agent SDK for Claude Code's chats:
-   * the operator's directories (--seed-dir, as code-server's), offline, the
+   * the operator's directories (--seed-dir, as code-server's) and the
    * npm registry (--npm-registry). */
-  chatSdk?: { seedDirs?: readonly string[]; offline?: boolean; registry?: string };
+  chatSdk?: { seedDirs?: readonly string[]; registry?: string };
   /** Host capabilities for the Hub AI Assistant (subscriptions, local runtime). */
-  ai?: AiOptions;
+  ai?: Omit<AiOptions, 'offline'>;
   /** Desktop control channel (local stdio or remote hublink) for P8/P9 browser bridges. */
   desktopControl?: DesktopControlChannel;
 }
@@ -121,24 +114,25 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
   const terminals = terminalsFeature({
     embeddedHC: (os, arch) => payloads.embeddedHC(os, arch),
     paneEnv: gui.paneEnv,
-    workspaceEnv: (m, ws, client) => vault.workspaceEnv(m.id, ws, 'terminal', client),
+    workspaceEnv: (m, ws) => vault.workspaceEnv(m.id, ws, 'terminal'),
     onReady: gui.terminalReady,
   });
   // Every way to reach a model, and what each feature uses (first: the
   // features that serve or use its entries set up after it).
   const providers = providersFeature({ purposes: [...CHAT_PURPOSES, ...AI_PURPOSES] });
   // Managed external dependency channels, manual pin overrides & doctor.
+  const { offline } = payloads;
   const deps = depsFeature({
-    offline: o.chatSdk?.offline ?? o.ai?.offline ?? (o.codeServer as { offline?: boolean } | undefined)?.offline,
+    offline,
     npmRegistry: o.chatSdk?.registry,
     registry: providers.registry,
   });
   let collab!: ReturnType<typeof collabFeature>;
   const chat = chatFeature({
-    sdk: o.chatSdk,
+    sdk: { ...o.chatSdk, offline },
     deps,
     registry: providers.registry,
-    workspaceEnv: (m, ws, client) => vault.workspaceEnv(m, ws, 'chat', client),
+    workspaceEnv: (m, ws) => vault.workspaceEnv(m, ws, 'chat'),
     managedConfig: (m, ws) => collab.managedConfigState(m, ws),
     collabChats: {
       enabled: (m, ws) => collab.chatCollaborates(m, ws),
@@ -159,37 +153,45 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     desktopControl: (ch, owner) => desktopBrowser.adoptChannel(ch, owner),
   });
   const git = gitFeature();
-  return [
-    providers,
+  const vscode = vscodeFeature({
+    ...o.codeServer,
+    offline,
     deps,
-    machinesFeature({ home: () => userHomeDir(), controlDir: o.controlDir, hubSSH: o.hubSSH, pty: o.pty, secrets: () => vault.ssh() }),
-    terminals,
-    gui,
-    ...vscodeFeatures({
-      ...o.codeServer,
+    bridgeVSIX: () => payloads.bridgeVSIX(),
+  });
+  const mutations = { onMutate: (m: string, paths: readonly string[]) => git.notifyFilesMutated(m, paths) };
+  return builtins(
+    {
+      providers,
       deps,
-      bridgeVSIX: () => payloads.bridgeVSIX(),
-    }),
-    browserFeature(),
-    fileTransfersFeature({ onMutate: (m, paths) => git.notifyFilesMutated(m, paths) }),
-    filesFeature({ onMutate: (m, paths) => git.notifyFilesMutated(m, paths) }),
-    searchFeature(),
-    git,
-    monitorFeature(),
-    usageFeature(),
-    vault,
-    agentsFeature(),
-    chat,
-    historyFeature(),
-    aiFeature({
-      ...o.ai,
-      registry: providers.registry,
-      deps,
-    }),
-    whiteboardFeature(),
-    databasesFeature(),
-    collab,
-  ];
+      machines: machinesFeature({
+        home: () => userHomeDir(),
+        controlDir: o.controlDir,
+        hubSSH: o.hubSSH,
+        pty: o.pty,
+        secrets: () => vault.ssh(),
+      }),
+      terminals,
+      gui,
+      vscode,
+      codestop: codestopFeature(vscode.stop),
+      transfers: fileTransfersFeature(mutations),
+      files: filesFeature(mutations),
+      git,
+      usage: usageFeature({ offline, pricing: deps.pricing, onPricingChanged: deps.onPricingChanged }),
+      vault,
+      chat,
+      ai: aiFeature({
+        ...o.ai,
+        offline,
+        pricing: () => deps.pricing()?.snapshot ?? bundledPricing,
+        registry: providers.registry,
+        deps,
+      }),
+      collab,
+    },
+    { offline },
+  );
 }
 
 /** The features with placeholder inputs (no payloads, machines or
@@ -201,7 +203,7 @@ export function describedFeatures(): FeatureDef[] {
     payloads: payloadsOf({ files: { get: async () => null } }),
     controlDir: '/nonexistent',
     verifyKey: '',
-    codeServer: { seedDirs: [], offline: false, idle: 0 },
+    codeServer: { seedDirs: [], idle: 0 },
   });
 }
 
@@ -215,25 +217,24 @@ export function hostRoutes(
     keybindings: Keybindings;
     webApps?: WebApps;
     identity?: HubIdentity;
-    devices?: PairedDevices;
     sshLogin: boolean;
     /** The hub's remote publishing (kernel/hublink/publisher.ts): its status
      * (/api/remote), Cloud actions and where pairing offers say it is reached. */
     remote?: { status(): RemoteStatus; offerEndpoints(): OfferEndpoints; cloud?: HubCloudActions };
     /** The ids of the paired devices with an open hublink session. */
     online?: () => readonly string[];
-    pluginIds?: readonly string[];
+    access: Access;
     /** The hub's name, which its pairing offers carry and /api/backend/config
      * tells its devices (default: kernel/hublink/hubname.ts with no
      * setting, the computer's name). */
     hubName?: () => string;
-    /** Override for ambiguous hub DB entries reported to admins (tests). */
+    /** Override for ambiguous hub DB entries (tests). */
     ambiguousDbs?: () => Array<{ chosen: string; others: string[] }>;
   },
 ): () => void {
+  const { access } = o;
   const identity = o.identity ?? ephemeralHubIdentity();
   const hubName = () => (o.hubName ? cleanHubName(o.hubName()) : hubNameOf('')) ?? null;
-  const devices = o.devices ?? new PairedDevices();
   const stopSettings = settingsRoutes(hub.http, { settings: o.settings, pages: hub.pages });
   const stopWebApps = webAppsRoutes(hub.http, {
     webApps: o.webApps ?? new WebApps(''),
@@ -248,35 +249,22 @@ export function hostRoutes(
     legacyPages: hub.pages,
   });
   const stopAccess = accessRoutes(hub.http, {
-    access: hub.http.options.access,
+    access,
     pages: hub.pages,
-    machines: hub.machines,
-    pluginIds: () => o.pluginIds ?? [],
     identity,
     ...(o.remote ? { offerEndpoints: () => o.remote!.offerEndpoints() } : {}),
     hubName: () => hubName() ?? '',
   });
   deviceRoutes(hub.http, {
     identity,
-    devices,
-    access: hub.http.options.access,
+    access,
     ...(o.online ? { online: o.online } : {}),
   });
   diagnosticRoutes(hub.http, {
     diagnostics: hub.diagnostics,
-    access: hub.http.options.access,
     machines: hub.machines,
   });
   remoteRoutes(hub.http, o.remote ? { status: () => o.remote!.status(), cloud: o.remote.cloud } : {});
-  const stopPairApproval = o.devices ? devices.wireAccessApproval(hub.http.options.access, hub.http.options.audit) : () => {};
-  const capabilitiesOf = (c: Ctx) =>
-    knownCapabilities(
-      hub.http.options.access.capabilitiesFor(c.var.who, c.var.client, {
-        deviceClass: c.var.deviceClass,
-        machineIds: hub.machines.states().map((m) => m.id),
-        pluginIds: o.pluginIds ?? [],
-      }),
-    );
   const ambiguousHubDbs = (): Array<{ chosen: string; others: string[] }> => {
     if (o.ambiguousDbs) return o.ambiguousDbs();
     const dir = o.settings.path ? dirname(o.settings.path) : '';
@@ -289,20 +277,16 @@ export function hostRoutes(
       })
       .map((e) => ({ chosen: basename(e.path), others: e.others.map((other) => basename(other)) }));
   };
-  const configMeta = routeMeta({ owner: 'backend', operation: 'hub', isBootstrapRead: true });
-  // Backend-only runtime config (build version, authorization level,
-  // capabilities, SSH login support, and the hub's name, which a paired
-  // phone reads on every connection to name the hub by).
+  const configMeta = routeMeta({ owner: 'backend', operation: 'hub' });
   hub.http.app.get('/api/backend/config', configMeta, (c) => {
-    const ambiguousDbs = c.var.hubLevel === 'admin' ? ambiguousHubDbs() : [];
+    const ambiguousDbs = ambiguousHubDbs();
     return c.json({
       version: VERSION,
       hub_name: hubName(),
-      level: c.var.hubLevel ?? null,
+      client: c.var.client,
       ssh_login: o.sshLogin,
       device_class: c.var.deviceClass,
       user: c.var.who.user ?? null,
-      capabilities: capabilitiesOf(c),
       ...(ambiguousDbs.length > 0 ? { ambiguous_dbs: ambiguousDbs } : {}),
     });
   });
@@ -312,16 +296,13 @@ export function hostRoutes(
       name: NAME,
       slug: SLUG,
       version: VERSION,
-      level: c.var.hubLevel ?? null,
       ssh_login: o.sshLogin,
       client: c.var.client,
       device_class: c.var.deviceClass,
       user: c.var.who.user ?? null,
-      capabilities: capabilitiesOf(c),
     }),
   );
   return () => {
-    stopPairApproval();
     stopAccess();
     stopSettings();
     stopWebApps();
@@ -329,15 +310,10 @@ export function hostRoutes(
   };
 }
 
-/** Sends the Cloud-paired phones lock-screen notifications of the machines'
- * agents (kernel/devices/push.ts) through the relay of the Cloud the hub is
- * signed in to, nothing without one, and has the terminals feature observe
- * the terminal agents of the machines those phones, and the devices with an
- * open session, may view (kernel/devices/watch.ts). Returns what stops it. */
+// Observe agents on enabled machines when a device is online or needs notifications.
 export function phoneNotifications(o: {
   hubId: string;
   hubName: () => string;
-  devices: PairedDevices;
   access: Access;
   relay: () => { readonly url: string; readonly token: string } | null;
   /** The paired devices with an open hublink session that shows the app. */
@@ -378,8 +354,7 @@ export function phoneNotifications(o: {
     hubId: o.hubId,
     ...(o.eventIdKey ? { eventIdKey: o.eventIdKey } : {}),
     hubName: o.hubName,
-    devices: o.devices,
-    access: o.access,
+    devices: o.access.devices,
     relay: o.relay,
     inUse: o.inUse,
     ...(o.presence ? { presence: o.presence } : {}),
@@ -408,7 +383,6 @@ export function phoneNotifications(o: {
   const observe = terms?.observe;
   const watch = observe
     ? new AgentWatch({
-        devices: o.devices,
         access: o.access,
         machines: o.machines,
         online: o.online ?? (() => []),
@@ -443,31 +417,20 @@ function reportAdoption(settingsFile: string, logger: Logger): void {
   }
 }
 
-/** The live PairedDevices registry backed by the hub's database beside the
- * settings file; empty in-memory when none or unreadable (fail closed). */
-function devicesOf(settingsFile: string, logger: Logger): PairedDevices {
+function accessOf(settingsFile: string, logger: Logger, audit: Audit): Access {
   const db = hubDBBeside(settingsFile, 'settings');
-  if (!db) return new PairedDevices();
+  if (!db) return new Access({ audit });
   try {
-    return PairedDevices.open(db);
+    return Access.open(db, { audit });
   } catch (e) {
-    logger(`paired devices: ${(e as Error).message}; remote devices cannot authenticate until readable`);
-    return new PairedDevices();
-  }
-}
-
-/** The live Access model backed by the hub's database beside the settings file;
- * without one (no settings file) the default grants in memory. A database that
- * cannot be read gives nobody access but the desktop app's windows: authorization
- * fails closed. */
-function accessOf(settingsFile: string, logger: Logger): Access {
-  const db = hubDBBeside(settingsFile, 'settings');
-  if (!db) return new Access(DEFAULT_GRANTS);
-  try {
-    return Access.open(db);
-  } catch (e) {
-    logger(`grants: ${(e as Error).message}; paired devices have no access until the hub can read them`);
-    return new Access([]);
+    logger(`pairing: ${(e as Error).message}; pending requests will stay in memory`);
+    // A bad pending-request schema should not invalidate existing device keys.
+    try {
+      return new Access({ devices: PairedDevices.open(db), audit });
+    } catch (err) {
+      logger(`paired devices: ${(err as Error).message}; remote devices cannot authenticate until readable`);
+      return new Access({ audit });
+    }
   }
 }
 
@@ -645,47 +608,26 @@ export function composeHub(o: ComposeOptions): Composed {
 
   const identityFile = settingsFile && besideSettings(settingsFile, 'hub-identity');
   const identity = identityFile ? loadOrCreateHubIdentity(identityFile) : ephemeralHubIdentity();
-  const devices = devicesOf(settingsFile, logger);
-
+  const access = accessOf(settingsFile, logger, o.audit);
+  const { devices } = access;
   const hub = createHub({
+    hubId: identity.hubId,
     guard: o.guard,
     audit: o.audit,
-    access: accessOf(settingsFile, logger),
     logger: o.logger,
     diagnostics,
     machines,
     settings,
     features: o.features,
   });
-  const hublink = new HublinkServer({
-    hub,
-    identity,
-    devices,
-    access: hub.http.options.access,
-    audit: o.audit,
-    settings,
-    logger,
-    dialForward: async (mc, port, signal) => {
-      const { conn } = await openAgent(mc, browserProtocol, 'dial', { port }, { signal });
-      const readable = conn.reader.release();
-      return {
-        readable,
-        writable: conn.stream,
-        close: () => {
-          closeStream(conn.stream);
-          if (readable !== conn.stream) readable.destroy();
-        },
-      };
-    },
-  });
+  const hublink = new HublinkServer({ hub, identity, access, audit: o.audit, logger });
   const publisher = new HubPublisher({
     hublink,
     settings,
-    access: hub.http.options.access,
+    access,
     audit: o.audit,
     logger,
     identity,
-    devices,
     host: {
       nodeInstance,
       // The self-signed certificate and Cloud credentials are the namespace's,
@@ -702,19 +644,17 @@ export function composeHub(o: ComposeOptions): Composed {
     keybindings,
     webApps,
     identity,
-    devices,
     remote: publisher,
     online: () => hublink.onlineDeviceIds(),
     sshLogin: controlDir !== '',
-    pluginIds: o.features.map((f) => f.id),
+    access,
     hubName: () => publisher.hubName() ?? '',
   });
   const stopNotifications = phoneNotifications({
     hubId: identity.hubId,
     eventIdKey: eventIdKeyOf(identity.staticKeyPair.privateKey),
     hubName: () => publisher.hubName() ?? '',
-    devices,
-    access: hub.http.options.access,
+    access,
     relay: () => publisher.cloud.pushRelay(),
     inUse: () => hublink.foregroundDeviceIds(),
     online: () => hublink.onlineDeviceIds(),

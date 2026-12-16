@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { OpenedFolders } from '../../web/src/host/contract';
+import type { OpenedFolders } from '@workspace/desktop-contract';
 import { FolderQueue } from './folders';
 
 const opened = (...folders: string[]): OpenedFolders => ({ folders, skipped: 0 });

@@ -184,6 +184,7 @@ extendedDescribe.skipIf(process.platform === 'win32')('sign-in', () => {
     expect([r.ok, r.code, asked]).toEqual([false, 'host_key', []]);
   });
 
+  // Each prompt starts the actual askpass command from source.
   test('a skipped passphrase, then the password; a one-time code after it', async () => {
     const { ssh, askpass } = setup();
     ssh.server('key-then-password', { password: 'pw', passphrase: 'pp' });
@@ -207,7 +208,7 @@ extendedDescribe.skipIf(process.platform === 'win32')('sign-in', () => {
     });
     expect([r.ok, texts]).toEqual([true, [`password ${PASSWORD_PROMPT}`, `other ${OTP_PROMPT}`]]);
     expect(PASSPHRASE_PROMPT).toContain('passphrase');
-  });
+  }, 30_000);
 
   test('without the token the socket answers nothing', async () => {
     const { dir, ssh, askpass } = setup();

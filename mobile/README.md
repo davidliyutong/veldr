@@ -5,7 +5,7 @@ The phone's client of paired hubs (`mobile/`, React and Vite), for iOS/iPadOS Sa
 ## Deploying on another static host
 
 1. Tell the app its Cloud: write `mobile/public/config.json` before building, or put `config.json` in the web root afterwards: `{"cloudUrl": "https://cloud.example.com"}`, or `{}` for no Cloud (pairing over WSS only, without lock-screen notifications). `VITE_CLOUD_API_URL` at build time does the same. With a Cloud, the PWA and the Cloud must be same-site (two hosts of one registrable domain, not on the Public Suffix List), since the Cloud's session is a cookie.
-2. Build into `mobile/dist/`: `pnpm -C mobile build`. The app imports the web UI's modules (`web/src`), so install `web/`'s packages too (`make deps`).
+2. Build into `mobile/dist/`: `pnpm -C mobile build`. Install dependencies with `make deps`. The app uses the shared UI and terminal packages and session views from `packages/session-views`.
 3. Serve `mobile/dist/` over HTTPS, rewriting unknown paths to `/index.html`, with the headers of [public/\_headers](public/_headers): the camera QR scanner needs `Permissions-Policy: camera=(self)`, and `/config.json` and `/sw.js` must not be cached.
 
 ## Development

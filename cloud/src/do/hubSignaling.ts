@@ -1,15 +1,34 @@
-import { getHubPresenceGeneration, setHubOfflineIfGeneration, setHubOnlineWithGeneration } from '../core/directory';
+// @state cloud-presence | Registered hub and signaling generation | reconnect, close, disconnect or alarm | reconcile socket attachments with the durable generation | retire replaced sockets and cancel the final alarm | Signaling object and Cloud directory
+// @state-input cloud-directory | Reclaiming presence must advance the current account's directory generation
+import { claimHubPresence, setHubOfflineIfGeneration } from '../core/directory';
+import type { RedeemedSignalingPeer } from '../core/signaling';
 import { routeSignalMessage, sendSignalJson, type SignalingPeerAttachment, type SignalSocketSink } from '../core/signalingProtocol';
 import type { SqlDatabase } from '../db/adapter';
 import { D1SqlAdapter } from '../db/d1';
 import type { DeviceClass, SignalingRole } from '../types';
 
 export const DO_HEADER_HUB_ID = 'x-internal-hub-id';
+export const DO_HEADER_ACCOUNT_ID = 'x-internal-account-id';
 export const DO_HEADER_ROLE = 'x-internal-role';
 export const DO_HEADER_PEER_ID = 'x-internal-peer-id';
 export const DO_HEADER_DEVICE_ID = 'x-internal-device-id';
 export const DO_HEADER_DEVICE_CLASS = 'x-internal-device-class';
 export const DO_HEADER_LEASE_ID = 'x-internal-lease-id';
+
+/** Start with fresh headers. Only the redeemed ticket can set the peer. */
+export function signalingUpgrade(peer: RedeemedSignalingPeer) {
+  const headers = new Headers({
+    Upgrade: 'websocket',
+    [DO_HEADER_ACCOUNT_ID]: peer.accountId,
+    [DO_HEADER_HUB_ID]: peer.hubId,
+    [DO_HEADER_ROLE]: peer.role,
+    [DO_HEADER_PEER_ID]: peer.peerId,
+  });
+  if (peer.deviceId) headers.set(DO_HEADER_DEVICE_ID, peer.deviceId);
+  if (peer.deviceClass) headers.set(DO_HEADER_DEVICE_CLASS, peer.deviceClass);
+  if (peer.leaseId) headers.set(DO_HEADER_LEASE_ID, peer.leaseId);
+  return new Request('https://hub-signaling.internal/connect', { headers });
+}
 
 export const DEFAULT_PRESENCE_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 
@@ -231,16 +250,14 @@ export class HubSignalingDO {
       if (deviceId) tags.push(`device:${deviceId}`);
 
       if (role === 'hub') {
-        const { client, server, connectedAt } = await this.runSerializedPresence(async () => {
+        const accountId = request.headers.get(DO_HEADER_ACCOUNT_ID);
+        if (!accountId) return Response.json({ error: 'invalid_peer_metadata' }, { status: 400 });
+        const opened = await this.runSerializedPresence(async () => {
           const connectNow = this.now();
           const stored = await this.ctx.storage.get<PersistedHubPresence>(STORAGE_KEY_PRESENCE);
-          const baseGen =
-            stored && typeof stored.generation === 'number' && Number.isFinite(stored.generation) && stored.generation >= 0
-              ? stored.generation
-              : await getHubPresenceGeneration(this.db, hubId);
-          const nextGen = baseGen + 1;
-
-          await setHubOnlineWithGeneration(this.db, hubId, nextGen, connectNow);
+          const baseGen = stored && Number.isSafeInteger(stored.generation) && stored.generation >= 0 ? stored.generation : 0;
+          const nextGen = await claimHubPresence(this.db, hubId, accountId, baseGen, connectNow);
+          if (nextGen === undefined) return;
           await this.ctx.storage.put<PersistedHubPresence>(STORAGE_KEY_PRESENCE, {
             hubId,
             generation: nextGen,
@@ -276,7 +293,8 @@ export class HubSignalingDO {
 
           return { client: pairClient, server: pairServer, connectedAt: connectNow };
         });
-
+        if (!opened) return Response.json({ error: 'hub_unpublished' }, { status: 403 });
+        const { client, server, connectedAt } = opened;
         sendSignalJson(server, {
           type: 'welcome',
           hubId,

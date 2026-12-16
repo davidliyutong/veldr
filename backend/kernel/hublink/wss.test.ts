@@ -2,9 +2,9 @@
 // paired device's hublink session through it, as a hub with --wss-listen
 // serves it (on loopback, a free port, files in a temporary directory).
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { discard } from '#shared/lib/log.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { createMemoryTransportPair } from '#shared/proto/hublink/memory.ts';
@@ -12,31 +12,16 @@ import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION, type Hello } from '#shared/
 import { openClientSession } from '#shared/proto/hublink/session.ts';
 import { computeSpkiSha256, formatSpkiPin, generateSelfSignedCert } from '#shared/proto/hublink-transports/cert.ts';
 import { connectWssTransport } from '#shared/proto/hublink-transports/wss.ts';
-import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
-import { Access } from '../access/index.ts';
-import { auditLog } from '../audit.ts';
-import { Keybindings } from '../config/keybindings/index.ts';
-import { hubModules } from '../config/registry.ts';
-import { Settings } from '../config/settings/index.ts';
-import { PairedDevices, ephemeralHubIdentity } from '../devices/index.ts';
-import { createHub } from '../hub.ts';
-import { Guard } from '../http/guard.ts';
-import { Machines } from '../machines/manager.ts';
-import { Registry } from '../machines/registry.ts';
 import { waitFor } from '../testing.ts';
-import { DEFAULT_MAX_HANDSHAKES_PER_REMOTE, DEFAULT_MAX_SESSIONS, HublinkCloseReason, HublinkServer, sendHublinkRequest } from './index.ts';
+import { sendHublinkRequest } from '#shared/proto/hublink/bridge.ts';
+import { DEFAULT_MAX_HANDSHAKES_PER_REMOTE, DEFAULT_MAX_SESSIONS, HublinkCloseReason } from './index.ts';
 import { RENEW_BEFORE_DAYS, SELF_SIGNED_VALID_DAYS, loadOrCreateSelfSignedCert, parseListenAddress, startWssEndpoint } from './wss.ts';
+import { gpu, testHublink } from './testing.ts';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()!();
 });
-
-const tempDir = () => {
-  const d = mkdtempSync(join(tmpdir(), 'hl-wss-'));
-  cleanups.push(() => rmSync(d, { recursive: true, force: true }));
-  return d;
-};
 
 const hello = (build: string): Hello => ({
   proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
@@ -46,34 +31,9 @@ const hello = (build: string): Hello => ({
 });
 
 function rig() {
-  const records: Array<Record<string, unknown>> = [];
-  const audit = auditLog((line) => records.push(JSON.parse(line) as Record<string, unknown>));
-  const access = new Access();
-  const identity = ephemeralHubIdentity();
-  const devices = new PairedDevices();
-  const features = describedFeatures();
-  const settings = new Settings('', { modules: hubModules(features) });
-  const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], logger: discard }),
-    audit,
-    access,
-    logger: discard,
-    machines: new Machines({
-      specs: [{ id: 'm1', label: 'GPU Box', kind: 'ssh', target: 'gpu.example', enabled: true }],
-      registry: Registry.memory(),
-      logger: discard,
-      dial: () => Promise.reject(new Error('offline')),
-    }),
-    settings,
-    features,
-  });
-  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false });
-  const server = new HublinkServer({ hub, identity, devices, access, audit, settings, logger: discard });
-  cleanups.push(async () => {
-    await server.close();
-    stopRoutes();
-  });
-  return { identity, devices, server, records };
+  const link = testHublink({ specs: [gpu] });
+  cleanups.push(link.mount());
+  return link;
 }
 
 describe('the WSS endpoint address', () => {
@@ -90,7 +50,7 @@ describe('the WSS endpoint address', () => {
 
 describe('the self-signed certificate', () => {
   test('is kept private, reused, and renewed with the same key so its pin stays', () => {
-    const file = join(tempDir(), 'hub-wss.json');
+    const file = join(tempDir('hl-wss-'), 'hub-wss.json');
     const first = loadOrCreateSelfSignedCert(file);
     expect(first.renewed).toBe(false);
     if (process.platform !== 'win32') expect(statSync(file).mode & 0o777).toBe(0o600);
@@ -114,11 +74,11 @@ describe('the self-signed certificate', () => {
 });
 
 describe('a paired device over the WSS endpoint', () => {
-  test('a mobile device gets a Noise IK session whose requests the Hub routes and gates by device class', async () => {
+  test('a mobile device gets a Noise IK session and reaches chat routes', async () => {
     const r = rig();
     const ep = await startWssEndpoint(r.server, {
       listen: '127.0.0.1:0',
-      selfSignedFile: join(tempDir(), 'hub-wss.json'),
+      selfSignedFile: join(tempDir('hl-wss-'), 'hub-wss.json'),
       logger: discard,
     });
     cleanups.push(() => ep.close());
@@ -139,15 +99,7 @@ describe('a paired device over the WSS endpoint', () => {
     const host = `${r.identity.hubId}.hub.localhost`;
     const states = await sendHublinkRequest(session, { method: 'GET', url: `https://${host}/api/p/chat/states`, headers: { Host: host } });
     expect(states.status).toBe(200);
-    const files = await sendHublinkRequest(session, {
-      method: 'GET',
-      url: `https://${host}/api/m/m1/list?path=/`,
-      headers: { Host: host },
-    });
-    expect(files.status).toBe(403);
-    expect(((await files.json()) as { error: string }).error).toBe('device_class_denied');
-
-    const opened = r.records.find((x) => x.event === 'hublink.session_open');
+    const opened = r.records().find((x) => x.event === 'hublink.session_open');
     expect(opened).toMatchObject({ device: dev.id, device_class: 'mobile', transport: 'wss' });
     expect(String(opened?.remote)).toMatch(/^(127\.0\.0\.1|\[::ffff:127\.0\.0\.1\]):\d+$/);
   });
@@ -192,14 +144,14 @@ describe('a paired device over the WSS endpoint', () => {
     await closed;
     expect(answers).toEqual([]);
     expect(r.devices.list().length).toBe(before);
-    expect(r.records.some((x) => x.event === 'device.pair')).toBe(false);
+    expect(r.records().some((x) => x.event === 'device.pair')).toBe(false);
   });
 
   test("network peers' idle connections never keep a device relayed by dial from connecting", async () => {
     const r = rig();
     const ep = await startWssEndpoint(r.server, {
       listen: '127.0.0.1:0',
-      selfSignedFile: join(tempDir(), 'hub-wss.json'),
+      selfSignedFile: join(tempDir('hl-wss-'), 'hub-wss.json'),
       logger: discard,
     });
     cleanups.push(() => ep.close());
@@ -249,7 +201,7 @@ describe('a paired device over the WSS endpoint', () => {
 
   test('serves a certificate the operator gives, which clients verify the usual way', async () => {
     const r = rig();
-    const dir = tempDir();
+    const dir = tempDir('hl-wss-');
     const cert = generateSelfSignedCert({ dnsNames: ['localhost'] });
     writeFileSync(join(dir, 'cert.pem'), cert.certPem);
     writeFileSync(join(dir, 'key.pem'), cert.keyPem);
@@ -271,7 +223,7 @@ describe('a paired device over the WSS endpoint', () => {
 
   test("says when the operator's certificate files changed", async () => {
     const r = rig();
-    const dir = tempDir();
+    const dir = tempDir('hl-wss-');
     const first = generateSelfSignedCert({ dnsNames: ['localhost'] });
     writeFileSync(join(dir, 'cert.pem'), first.certPem);
     writeFileSync(join(dir, 'key.pem'), first.keyPem);

@@ -1,0 +1,8 @@
+{
+  "id": "latex",
+  "order": 90,
+  "panel": "Sigma",
+  "editorExtensions": ["tex", "bib"],
+  "operation": "files",
+  "machine": true
+}

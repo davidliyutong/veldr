@@ -2,18 +2,31 @@
 // eviction, duplex earlyReply ENOSPC fast-fail, and legacy hub drain compat.
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { duplexPair, PassThrough } from 'node:stream';
 import { ChunkReader, ChunkWriter, Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
+import { Fail } from '#shared/lib/fail.ts';
 import { discard } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { Session as Yamux } from '#shared/proto/yamux.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { sendChunks } from '#kernel/http/body.ts';
 import { serveFS } from './fsops.ts';
+import type { Conn } from './stream.ts';
 import { readLeaseNote, sweepPending, writeLeaseNote } from './pending.ts';
-import { LeasedUploadStore, receiveChunks } from './uploads.ts';
+import { copyUploadSource, LeasedUploadStore, receiveChunks } from './uploads.ts';
 
 const sha256 = (b: Uint8Array): string => createHash('sha256').update(b).digest('hex');
 
@@ -33,15 +46,119 @@ function chunkReaderOf(data: Buffer, opts: { cut?: boolean; chunkSize?: number }
   return new ChunkReader(new Reader(pt));
 }
 
+function uploadDirs() {
+  const root = tempDir('uploads-');
+  const hostDir = join(root, 'host');
+  const baseDir = join(root, 'data');
+  const targetDir = join(root, 'work');
+  for (const dir of [hostDir, baseDir, targetDir]) mkdirSync(dir, { mode: 0o700 });
+  return { hostDir, baseDir, targetDir };
+}
+
 describe('LeasedUploadStore & pending leases', () => {
+  test('rechecks the resolved upload directory before accepting the stream', async () => {
+    const { hostDir, baseDir, targetDir } = uploadDirs();
+    const link = join(targetDir, 'link');
+    symlinkSync(baseDir, link);
+    const store = new LeasedUploadStore({ hostDir, baseDir });
+    const target = join(realpathSync(baseDir), 'protected');
+    await expect(
+      store.receiveAndCommit({
+        path: join(link, 'protected'),
+        chunks: chunkReaderOf(Buffer.from('data')),
+        limit: 16,
+        checkDir: (resolved) => {
+          if (resolved === target) throw new Fail('refused', 403, 'protected');
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'refused' });
+    expect(readdirSync(baseDir)).toEqual([]);
+  });
+
+  test.each(['resume', 'abort', 'expire', 'query'] as const)('%s leaves a replacement at a leased name untouched', async (action) => {
+    const { hostDir, targetDir } = uploadDirs();
+    const store = new LeasedUploadStore({ hostDir });
+    const uploadId = 'lease-replaced';
+    const req = { uploadId, path: join(targetDir, 'file'), totalBytes: 8, limit: 16 };
+    await expect(store.receiveAndCommit({ ...req, chunks: chunkReaderOf(Buffer.from('data')) })).rejects.toMatchObject({
+      code: 'incomplete',
+    });
+    const note = (await readLeaseNote(hostDir, uploadId))!;
+    renameSync(note.path, note.path + '.old');
+    writeFileSync(note.path, 'peer');
+    if (action === 'resume') {
+      await expect(store.receiveAndCommit({ ...req, offset: 4, chunks: chunkReaderOf(Buffer.from('more')) })).rejects.toMatchObject({
+        code: 'upload_mismatch',
+      });
+    } else if (action === 'abort') await store.abort(uploadId);
+    else if (action === 'expire') await sweepPending(hostDir, discard, note.leaseUntil);
+    else expect(await store.query(uploadId)).toBeNull();
+    expect(readFileSync(note.path, 'utf8')).toEqual('peer');
+    expect(existsSync(req.path)).toBe(false);
+    expect(await readLeaseNote(hostDir, uploadId)).toBeNull();
+  });
+
+  test.each(['abort', 'expiry', 'quota'] as const)('%s cannot retire the next writer of the same id', async (action) => {
+    const { hostDir, targetDir } = uploadDirs();
+    const uploadId = 'handoff-id';
+    const req = { uploadId, path: join(targetDir, 'file'), totalBytes: 8, limit: 16 };
+    const first = new LeasedUploadStore({ hostDir, now: () => 0, leaseMs: 100 });
+    await expect(first.receiveAndCommit({ ...req, chunks: chunkReaderOf(Buffer.from('old!')) })).rejects.toMatchObject({
+      code: 'incomplete',
+    });
+
+    const store = new LeasedUploadStore({ hostDir, now: () => (action === 'expiry' ? 100 : 1), maxStagedBytes: 0 });
+    const pending = action === 'abort' ? store.abort(uploadId) : action === 'expiry' ? store.query(uploadId) : store.sweep();
+    const resume = action === 'quota';
+    // The old operation has yielded on disk. Start its successor without
+    // waiting, then hold the stream until the cleanup has returned.
+    await store.receiveAndCommit({
+      ...req,
+      offset: resume ? 4 : 0,
+      chunks: chunkReaderOf(Buffer.from(resume ? 'more' : 'new data')),
+      onReady: async () => {
+        expect(await pending).toBe(action === 'abort' ? true : action === 'expiry' ? null : undefined);
+        expect((await store.query(uploadId))?.offset).toBe(resume ? 4 : 0);
+      },
+    });
+    expect(readFileSync(req.path, 'utf8')).toBe(resume ? 'old!more' : 'new data');
+    expect(store.isActive(uploadId)).toBe(false);
+  });
+
+  test('abort can cancel a waiting body, but cannot undo a started in-place commit', async () => {
+    const { hostDir, targetDir } = uploadDirs();
+    const store = new LeasedUploadStore({ hostDir });
+    const uploadId = 'commit-id';
+    const path = join(targetDir, 'file');
+    const link = path + '.link';
+    writeFileSync(path, 'old');
+    linkSync(path, link);
+    const req = { uploadId, path, limit: 16, mode: 'overwrite' as const };
+    await expect(
+      store.receiveAndCommit({
+        ...req,
+        chunks: chunkReaderOf(Buffer.from('cancelled')),
+        onReady: async () => {
+          expect(await store.abort(uploadId)).toBe(true);
+          expect(await readLeaseNote(hostDir, uploadId)).toBeNull();
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'cancelled' });
+    expect(readFileSync(link, 'utf8')).toBe('old');
+    await store.receiveAndCommit({
+      ...req,
+      chunks: chunkReaderOf(Buffer.from('new')),
+      fill: async (fd, src) => {
+        expect(await store.abort(uploadId)).toBe(false);
+        await copyUploadSource(fd, src);
+      },
+    });
+    expect(readFileSync(link, 'utf8')).toBe('new');
+    expect(await store.query(uploadId)).toBeNull();
+  });
+
   test('20 MiB upload cut at 13 MiB survives writer PID exit + sweepPending and resumes to exact SHA-256', async () => {
-    const root = tempDir('uploads-resume-');
-    const hostDir = join(root, 'host');
-    const baseDir = join(root, 'data');
-    const targetDir = join(root, 'work');
-    mkdirSync(hostDir, { recursive: true, mode: 0o700 });
-    mkdirSync(baseDir, { recursive: true, mode: 0o700 });
-    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    const { hostDir, baseDir, targetDir } = uploadDirs();
 
     const total = 20 << 20;
     const cutoff = 13 << 20;
@@ -83,8 +200,6 @@ describe('LeasedUploadStore & pending leases', () => {
     // advance clock by 30s (still well inside 24h lease), and run sweepPending().
     await writeLeaseNote(hostDir, {
       ...noteBefore!,
-      uploadId,
-      leaseUntil: noteBefore!.leaseUntil!,
       pid: 999_999_999,
       start: 'dead-start-token',
     });
@@ -126,13 +241,7 @@ describe('LeasedUploadStore & pending leases', () => {
   });
 
   test('sweepPending removes expired leases and LRU-evicts oldest leases over quota; abort() destroys immediately', async () => {
-    const root = tempDir('uploads-quota-');
-    const hostDir = join(root, 'host');
-    const baseDir = join(root, 'data');
-    const targetDir = join(root, 'work');
-    mkdirSync(hostDir, { recursive: true, mode: 0o700 });
-    mkdirSync(baseDir, { recursive: true, mode: 0o700 });
-    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    const { hostDir, baseDir, targetDir } = uploadDirs();
 
     let clock = 2_000_000_000_000;
     const leaseMs = 60_000;
@@ -198,13 +307,7 @@ describe('LeasedUploadStore & pending leases', () => {
   });
 
   test('offset mismatch and source fingerprint mismatch fail with 409 codes without corrupting partial file', async () => {
-    const root = tempDir('uploads-mismatch-');
-    const hostDir = join(root, 'host');
-    const baseDir = join(root, 'data');
-    const targetDir = join(root, 'work');
-    mkdirSync(hostDir, { recursive: true, mode: 0o700 });
-    mkdirSync(baseDir, { recursive: true, mode: 0o700 });
-    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    const { hostDir, baseDir, targetDir } = uploadDirs();
 
     const store = new LeasedUploadStore({ hostDir, baseDir });
     const data = Buffer.alloc(4096, 0x55);
@@ -252,13 +355,7 @@ describe('LeasedUploadStore & pending leases', () => {
   });
 
   test('post-interrupt and incomplete-upload quota sweeps run after clearing active status', async () => {
-    const root = tempDir('uploads-post-sweep-');
-    const hostDir = join(root, 'host');
-    const baseDir = join(root, 'data');
-    const targetDir = join(root, 'work');
-    mkdirSync(hostDir, { recursive: true, mode: 0o700 });
-    mkdirSync(baseDir, { recursive: true, mode: 0o700 });
-    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    const { hostDir, baseDir, targetDir } = uploadDirs();
 
     let clock = 3_000_000_000_000;
     // Tight 500-byte quota: a single 600-byte interrupted upload must itself be
@@ -314,39 +411,43 @@ describe('LeasedUploadStore & pending leases', () => {
   });
 });
 
+async function upload(serve: (conn: Conn) => Promise<void>, send: (conn: Conn) => Promise<Reply>): Promise<Reply> {
+  const [a, b] = duplexPair();
+  const client = new Yamux(a, true);
+  const server = new Yamux(b, false);
+  try {
+    const [request, response] = await Promise.all([client.open(), server.accept()]);
+    const [reply] = await Promise.all([
+      send({ stream: request, reader: new Reader(request) }),
+      serve({ stream: response, reader: new Reader(response) }).finally(() => response.end()),
+    ]);
+    return reply;
+  } finally {
+    client.close();
+    server.close();
+  }
+}
+
 describe('duplex earlyReply ENOSPC fast-fail and legacy hub drain compatibility', () => {
-  test('earlyReply: true aborts upstream HTTP read within milliseconds on ENOSPC without draining remaining 99 MiB', async () => {
-    const [a, b] = duplexPair();
-    const clientMux = new Yamux(a, true);
-    const serverMux = new Yamux(b, false);
-
-    const serverDone = (async () => {
-      const stream = await serverMux.accept();
-      const reader = new Reader(stream);
+  const failure = { ok: false, code: 'no_space', error: 'no space left on device' } satisfies Reply;
+  const fullDisk =
+    (earlyStop: boolean, failAt: number) =>
+    async ({ reader, stream }: Conn) => {
       let written = 0;
-      let caught: unknown;
-      try {
-        await receiveChunks(
-          new ChunkReader(reader),
-          200 << 20,
-          async (chunk) => {
-            written += chunk.byteLength;
-            if (written >= 1 << 20) {
-              throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
-            }
-          },
-          { earlyStop: true },
-        );
-      } catch (e) {
-        caught = e;
-      }
-      expect((caught as NodeJS.ErrnoException)?.code).toBe('ENOSPC');
-      await writeLine(stream, { ok: false, code: 'no_space', error: 'no space left on device' } satisfies Reply);
-      stream.end();
-    })();
+      const receiving = receiveChunks(
+        new ChunkReader(reader),
+        200 << 20,
+        (chunk) => {
+          written += chunk.byteLength;
+          if (written >= failAt) throw Object.assign(new Error(failure.error), { code: 'ENOSPC' });
+        },
+        { earlyStop },
+      );
+      await expect(receiving).rejects.toMatchObject({ code: 'ENOSPC' });
+      await writeLine(stream, failure);
+    };
 
-    const clientStream = await clientMux.open();
-    const conn = { stream: clientStream, reader: new Reader(clientStream) };
+  test('earlyReply stops pulling the HTTP body when the machine runs out of space', async () => {
     let pulledBytes = 0;
     const totalToSend = 100 << 20;
     const chunk = Buffer.alloc(64 << 10, 0x61);
@@ -366,89 +467,38 @@ describe('duplex earlyReply ENOSPC fast-fail and legacy hub drain compatibility'
       body,
       ...({ duplex: 'half' } as object),
     });
-    const reply = await sendChunks(conn, req, 200 << 20, { earlyReply: true });
-    await serverDone;
-    clientMux.close();
-    serverMux.close();
-
-    expect(reply).toEqual({ ok: false, code: 'no_space', error: 'no space left on device' });
+    const reply = await upload(fullDisk(true, 1 << 20), (conn) => sendChunks(conn, req, 200 << 20, { earlyReply: true }));
+    expect(reply).toEqual(failure);
     // Must stop well before draining the remaining ~99 MiB.
     expect(pulledBytes).toBeLessThan(10 << 20);
   });
 
-  test('legacy hub (without earlyReply) drains cleanly on ENOSPC without yamux deadlock and receives 507/no_space', async () => {
-    const [a, b] = duplexPair();
-    const clientMux = new Yamux(a, true);
-    const serverMux = new Yamux(b, false);
-
-    const serverDone = (async () => {
-      const stream = await serverMux.accept();
-      const reader = new Reader(stream);
-      let written = 0;
-      let caught: unknown;
-      try {
-        await receiveChunks(
-          new ChunkReader(reader),
-          200 << 20,
-          async (chunk) => {
-            written += chunk.byteLength;
-            if (written >= 256 << 10) {
-              throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
-            }
-          },
-          { earlyStop: false },
-        );
-      } catch (e) {
-        caught = e;
-      }
-      expect((caught as NodeJS.ErrnoException)?.code).toBe('ENOSPC');
-      await writeLine(stream, { ok: false, code: 'no_space', error: 'no space left on device' } satisfies Reply);
-      stream.end();
-    })();
-
-    // Legacy hub behavior: writes the entire 2 MiB body (> 256 KiB yamux window)
-    // and cw.finish() BEFORE reading the reply line.
-    const clientStream = await clientMux.open();
-    const cw = new ChunkWriter(clientStream);
-    const block = Buffer.alloc(64 << 10, 0x62);
-    for (let i = 0; i < 32; i++) await cw.write(block);
-    await cw.finish();
-    const reply = await readLine<Reply>(new Reader(clientStream));
-    await serverDone;
-    clientMux.close();
-    serverMux.close();
-
-    expect(reply).toEqual({ ok: false, code: 'no_space', error: 'no space left on device' });
+  test('a legacy hub finishes sending before reading the no_space reply', async () => {
+    const reply = await upload(fullDisk(false, 256 << 10), async ({ stream, reader }) => {
+      // Drain all 2 MiB, well beyond the initial 256 KiB yamux window.
+      const writer = new ChunkWriter(stream);
+      const block = Buffer.alloc(64 << 10, 0x62);
+      for (let i = 0; i < 32; i++) await writer.write(block);
+      await writer.finish();
+      return readLine<Reply>(reader);
+    });
+    expect(reply).toEqual(failure);
   });
 });
 
 describe('serveFsWrite unique non-replace enforcement', () => {
-  async function runFsWrite(header: Header, path: string, body: string, hostDir: string, store: LeasedUploadStore): Promise<Reply> {
-    const [a, b] = duplexPair();
-    const clientMux = new Yamux(a, true);
-    const serverMux = new Yamux(b, false);
-    const serverDone = (async () => {
-      const stream = await serverMux.accept();
-      await serveFS({ stream, reader: new Reader(stream) }, header, path, undefined, hostDir, store);
-      stream.end();
-    })();
-    const clientStream = await clientMux.open();
-    const reader = new Reader(clientStream);
-    const ready = await readLine<Reply>(reader);
-    if (!ready.ok) {
-      await serverDone;
-      clientMux.close();
-      serverMux.close();
-      return ready;
-    }
-    const cw = new ChunkWriter(clientStream);
-    await cw.write(Buffer.from(body, 'utf8'));
-    await cw.finish();
-    const done = await readLine<Reply>(reader);
-    await serverDone;
-    clientMux.close();
-    serverMux.close();
-    return done;
+  function runFsWrite(header: Header, path: string, body: string, hostDir: string, store: LeasedUploadStore) {
+    return upload(
+      (conn) => serveFS(conn, header, path, undefined, hostDir, store),
+      async ({ stream, reader }) => {
+        const ready = await readLine<Reply>(reader);
+        if (!ready.ok) return ready;
+        const writer = new ChunkWriter(stream);
+        await writer.write(Buffer.from(body, 'utf8'));
+        await writer.finish();
+        return readLine<Reply>(reader);
+      },
+    );
   }
 
   test('ignores upload_mode: overwrite whenever h.unique is true', async () => {

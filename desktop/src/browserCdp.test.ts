@@ -22,9 +22,9 @@ import {
   type DesktopRpcRequest,
   type DesktopRpcResponse,
 } from '../../backend/hosts/desktop/control';
-import { serveHublinkChannel as serveChannel, type ChannelHead } from '../../backend/kernel/hublink/bridge';
+import { serveHublinkChannel as serveChannel, type ChannelHead } from '../../backend/shared/proto/hublink/bridge';
 import { NAME, SLUG } from '../../backend/shared/lib/brand';
-import type { ViewRect } from '../../web/src/host/contract';
+import type { ViewRect } from '@workspace/desktop-contract';
 import {
   BrowserCdpController,
   CDP_PROTOCOL_VERSION,
@@ -49,11 +49,14 @@ import {
   createMemoryTransportPair,
   generateX25519KeyPair,
   openClientSession,
+  HUBLINK_API_VERSION,
+  HUBLINK_PROTO_VERSION,
   type Hello,
   type HublinkSession,
 } from '../../backend/shared/proto/hublink/index';
 import { BROWSER_RPC_METHODS, BROWSER_TAKEOVER_EVENT, DesktopBrowserBridge } from './hubBridge';
 import { APP_ORIGIN } from './origin';
+import { FREEZE_AFTER_MS } from './viewLifecycle';
 import { BROWSER_CONTROL_CAPABILITY, BROWSER_CONTROL_PATH, RemoteBrowserLinks } from './remoteBrowser';
 import { HublinkStreamPort } from '../../backend/shared/proto/hublink/streamport';
 import { openHublinkChannel as openHublinkChannelAt } from './remoteRouter';
@@ -613,6 +616,21 @@ test('read_browser enforces output byte bounds, timeout, untracked view refusal,
     assert.equal(res.text, 'Isolated CDP text');
     assert.deepEqual(wc.debugger.attachVersions, ['1.3']);
     assert.equal(wc.debugger.isAttached(), false);
+
+    // A hung fallback command must release the debugger at the deadline.
+    const count = wc.debugger.commands.length;
+    let finish!: () => void;
+    wc.debugger.handler = () =>
+      new Promise((resolve) => {
+        finish = () => resolve({ frameTree: { frame: { id: 'late' } } });
+      });
+    const slow = fallbackHarness.extractor.readView('bv_cdp_fb', { timeoutMs: 60 });
+    t.mock.timers.tick(60);
+    assert.equal((await slow).code, 'timeout');
+    assert.equal(wc.debugger.isAttached(), false);
+    finish();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(wc.debugger.commands.length, count + 1);
   } finally {
     fallbackHarness.bridge.dispose();
     fallbackHarness.cdp.dispose();
@@ -630,8 +648,7 @@ test('CDP controller attaches 1.3 on demand, runs all 8 structured actions, enfo
   try {
     const wc = openView('bv_auto', 'https://app.example.com/start', 'Start');
     let selectorPollCount = 0;
-    let resolveFirstPoll!: () => void;
-    const firstPollDone = new Promise<void>((r) => (resolveFirstPoll = r));
+    const { promise: firstPollDone, resolve: resolveFirstPoll } = Promise.withResolvers<void>();
 
     wc.debugger.handler = (method, params) => {
       if (method === 'Page.enable') return {};
@@ -881,23 +898,33 @@ test('real user keyboard/pointer input or explicit takeOver immediately aborts i
     await started2;
     assert.equal(wc.debugger.isAttached(), true);
     cdp.takeOver('bv_take', 'explicit');
-    const aborted2 = await inFlight2;
-    assert.equal(aborted2.status, 'user_takeover');
-    assert.equal(aborted2.code, 'user_takeover');
     assert.equal(wc.debugger.isAttached(), false);
 
-    // Destroying view during in-flight op detaches cleanly and emits view_closed
+    // Immediately reauthorize. The previous operation's finally must
+    // not detach the replacement or clear its active status.
     cdp.reauthorize('bv_take');
     const started3 = waitEvalStarted();
     const inFlight3 = cdp.act('bv_take', 'snapshot', {});
+    const aborted2 = await inFlight2;
+    assert.equal(aborted2.status, 'user_takeover');
+    assert.equal(aborted2.code, 'user_takeover');
     await started3;
     assert.equal(wc.debugger.isAttached(), true);
+    assert.equal(cdp.takeoverStatus('bv_take').activeAction, 'snapshot');
     host.destroy('main', 'bv_take');
     const aborted3 = await inFlight3;
     assert.equal(aborted3.status, 'error');
     assert.equal(aborted3.code, 'not_found');
     assert.equal(wc.debugger.isAttached(), false);
     assert.equal(events[events.length - 1]!.kind, 'view_closed');
+
+    openView('bv_take', 'https://example.com/new');
+    assert.equal((await cdp.act('bv_take', 'scroll', { deltaY: 5 })).status, 'ok');
+    cdp.takeOver('bv_take');
+    host.destroy('main', 'bv_take');
+    const replacement = openView('bv_take', 'https://example.com/replaced');
+    replacement.emit('input-event', {}, { type: 'mouseDown' });
+    assert.equal(cdp.takeoverStatus('bv_take').takenOver, false);
   } finally {
     bridge.dispose();
     cdp.dispose();
@@ -1134,7 +1161,12 @@ async function remoteHub(caps: string[] = [BROWSER_CONTROL_CAPABILITY]) {
   const clientKeys = generateX25519KeyPair();
   const serverKeys = generateX25519KeyPair();
   const { client, server } = createMemoryTransportPair();
-  const hello: Hello = { proto: { min: 1, max: 1 }, api: { min: 1, max: 1 }, caps, build: 'desktop-test' };
+  const hello: Hello = {
+    proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
+    api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
+    caps,
+    build: 'desktop-test',
+  };
   let control: DesktopControlChannel | undefined;
   const events: DesktopRpcEvent[] = [];
   const stateWaiters = new Set<() => void>();
@@ -1200,8 +1232,7 @@ test("a remote hub's browser calls reach the app over a real hublink session, fo
     windowHubs: { main: 'hub-a', 'detached:local': 'local', 'detached:b': 'hub-b' },
   });
   const hub = await remoteHub();
-  let resolveLinkClosed!: () => void;
-  const linkClosed = new Promise<void>((r) => (resolveLinkClosed = r));
+  const { promise: linkClosed, resolve: resolveLinkClosed } = Promise.withResolvers<void>();
   const links = new RemoteBrowserLinks({
     bridge,
     open: (session, path, on) =>
@@ -1306,8 +1337,7 @@ test('a hub without the capability gets no channel; one that refuses it gets it 
   earlier.hubSession.close('done');
   const { desktopSession, hubSession } = await remoteHub();
   let opened = 0;
-  let resolveRefused!: () => void;
-  const refusedClosed = new Promise<void>((r) => (resolveRefused = r));
+  const { promise: refusedClosed, resolve: resolveRefused } = Promise.withResolvers<void>();
   const links = new RemoteBrowserLinks({
     bridge,
     // A hub that refuses the channel (as it does a user below operate).
@@ -1339,104 +1369,157 @@ test('a hub without the capability gets no channel; one that refuses it gets it 
   }
 });
 
-test('concurrent act() calls on a frozen view serialize via startingOps/activeOps without racing on debugger attach/detach', async () => {
-  const wc = new FakeWebContents(true);
-  wc.url = 'https://example.com/frozen';
-  wc.title = 'Frozen Page';
-  wc.debugger.handler = (method) => {
-    if (method === 'Page.captureScreenshot') {
-      return { data: Buffer.from('frozen-shot').toString('base64') };
-    }
-    return {};
-  };
-
-  let viewState: 'frozen' | 'loaded' = 'frozen';
-  let unfreezeCalls = 0;
-  let resolveUnfreeze!: () => void;
-  let unfreezePending = new Promise<void>((r) => {
-    resolveUnfreeze = r;
+test('an interrupted native wake cannot detach a reauthorized action on the same page', async (t) => {
+  let now = 0;
+  const { openView, host, cdp, bridge } = makeHarness({ now: () => now });
+  t.after(() => {
+    bridge.dispose();
+    cdp.dispose();
+    host.dispose();
   });
-  const automationListeners = new Set<(ev: BrowserHostAutomationEvent) => void>();
+  const id = 'wake';
+  const wc = openView(id, 'https://example.com/wake');
+  host.place('main', id, null);
+  now += FREEZE_AFTER_MS;
+  host.sweepLifecycle();
+  assert.equal(host.inspect(id)?.state, 'frozen');
+  // Keep the next sweep from immediately refreezing the page on release.
+  wc.audible = true;
+  let wake!: () => void;
+  let complete!: () => void;
+  wc.debugger.handler = (method) =>
+    new Promise((resolve) => {
+      if (method === 'Page.setWebLifecycleState') wake = () => resolve({});
+      if (method === 'Page.captureScreenshot') complete = () => resolve({ data: 'eA==' });
+    });
+  const first = cdp.act(id, 'screenshot');
+  cdp.takeOver(id);
+  assert.equal(wc.debugger.isAttached(), false);
+  cdp.reauthorize(id);
+  const next = cdp.act(id, 'screenshot');
+  wake();
+  assert.equal((await first).status, 'user_takeover');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(wc.debugger.isAttached(), true);
+  complete();
+  assert.equal((await next).status, 'ok');
+  assert.equal(wc.debugger.isAttached(), false);
+});
 
-  const mockHost: BrowserCdpHostLike = {
-    listViews: () => [
-      {
-        viewId: 'bv_frozen',
-        windowId: 'main',
-        url: wc.url,
-        title: wc.title,
-        state: viewState,
-        isApp: false,
-        visible: false,
-        hasLiveView: true,
-      },
-    ],
-    getTrackedView(viewId: string): TrackedBrowserViewHandle | undefined {
-      if (viewId !== 'bv_frozen') return undefined;
+function frozenPage() {
+  const id = 'bv_frozen';
+  const makePage = () => {
+    const wc = new FakeWebContents();
+    wc.url = 'https://example.com/frozen';
+    wc.debugger.handler = () => ({ data: 'eA==' });
+    return wc;
+  };
+  let page = makePage();
+  let startCount = 0;
+  const { promise: pending, resolve: finish } = Promise.withResolvers<void>();
+  const listeners = new Set<(ev: BrowserHostAutomationEvent) => void>();
+  const host: BrowserCdpHostLike = {
+    listViews: () => [],
+    getTrackedView(viewId): TrackedBrowserViewHandle | undefined {
+      if (viewId !== id) return;
       return {
-        viewId: 'bv_frozen',
+        viewId,
         windowId: 'main',
-        url: wc.url,
-        title: wc.title,
-        state: viewState,
+        url: page.url,
+        title: page.title,
+        state: startCount ? 'loaded' : 'frozen',
         isApp: false,
         visible: false,
         hasLiveView: true,
-        webContents: wc,
-        async ensureUnfrozen() {
-          unfreezeCalls++;
-          // Mirror BrowserHost.unfreezeEntry: state flips to 'loaded' synchronously
-          // before the async debugger unfreeze finishes!
-          viewState = 'loaded';
-          await unfreezePending;
+        webContents: page,
+        ensureUnfrozen() {
+          // Like BrowserHost, report loaded before the debugger is released.
+          startCount++;
+          return pending;
         },
       };
     },
     onAutomationEvent(listener) {
-      automationListeners.add(listener);
-      return () => automationListeners.delete(listener);
+      listeners.add(listener);
+      return () => listeners.delete(listener);
     },
   };
+  const cdp = new BrowserCdpController({ host, origin: APP_ORIGIN });
+  const read = new BrowserExtractor({ host, origin: APP_ORIGIN });
+  return {
+    cdp,
+    id,
+    original: page,
+    finish,
+    starts: () => startCount,
+    replace: () => (page = makePage()),
+    emit: (ev: BrowserHostAutomationEvent) => {
+      for (const fn of [...listeners]) fn(ev);
+    },
+    request: (action: 'act' | 'read', signal?: AbortSignal) =>
+      action === 'act' ? cdp.act(id, 'screenshot', {}, { signal, timeoutMs: 60 }) : read.readView(id, { signal, timeoutMs: 60 }),
+  };
+}
 
-  const cdp = new BrowserCdpController({ host: mockHost, origin: APP_ORIGIN, actionTimeoutMs: 2000 });
-  try {
-    // Launch two concurrent act() calls while the view is frozen.
-    const first = cdp.act('bv_frozen', 'screenshot', { format: 'png' });
-    const second = cdp.act('bv_frozen', 'screenshot', { format: 'png' });
+test('a frozen view belongs to a single action through unfreeze and debugger release', async (t) => {
+  const p = frozenPage();
+  t.after(() => p.cdp.dispose());
+  const first = p.request('act');
+  assert.equal((await p.request('act')).code, 'view_busy');
+  assert.equal(p.starts(), 1);
+  assert.equal(p.original.debugger.attachVersions.length, 0);
+  p.finish();
+  assert.equal((await first).status, 'ok');
+  assert.equal(p.original.debugger.attachVersions.length, 1);
+  assert.equal(p.original.debugger.detachCount, 1);
+  assert.equal(p.original.debugger.isAttached(), false);
+});
 
-    // Second call MUST fail immediately with view_busy while first is awaiting ensureUnfrozen().
-    const secondRes = await second;
-    assert.equal(secondRes.status, 'error');
-    assert.equal(secondRes.code, 'view_busy');
-    assert.equal(unfreezeCalls, 1);
-    assert.equal(wc.debugger.attachVersions.length, 0);
-
-    // Finish unfreeze -> first call attaches once, completes, and detaches cleanly.
-    resolveUnfreeze();
-    const firstRes = await first;
-    assert.equal(firstRes.status, 'ok');
-    assert.equal(firstRes.data?.format, 'png');
-    assert.equal(wc.debugger.attachVersions.length, 1);
-    assert.equal(wc.debugger.detachCount, 1);
-    assert.equal(wc.debugger.isAttached(), false);
-
-    // Also verify user input arriving during ensureUnfrozen() aborts before attaching debugger!
-    viewState = 'frozen';
-    unfreezePending = new Promise<void>((r) => {
-      resolveUnfreeze = r;
-    });
-    const third = cdp.act('bv_frozen', 'screenshot', { format: 'png' });
-    for (const fn of automationListeners) {
-      fn({ kind: 'before_input', viewId: 'bv_frozen', inputType: 'keyDown', key: 'Escape', code: 'Escape' });
+test('browser reads and actions bound the wake and never follow a reused view id', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const kind of ['act', 'read'] as const) {
+    for (const end of ['abort', 'timeout', 'replace', 'close'] as const) {
+      const p = frozenPage();
+      t.after(() => p.cdp.dispose());
+      const cancel = new AbortController();
+      const work = p.request(kind, cancel.signal);
+      const replacement = end === 'replace' ? p.replace() : undefined;
+      if (end === 'abort') cancel.abort();
+      if (end === 'timeout') t.mock.timers.tick(60);
+      if (end === 'replace') p.finish();
+      if (end === 'close') p.emit({ kind: 'view_destroyed', viewId: p.id });
+      const result = await work;
+      assert.equal(
+        result.code,
+        end === 'abort' ? (kind === 'read' ? 'extract_failed' : 'action_failed') : end === 'timeout' ? 'timeout' : 'not_found',
+      );
+      p.finish();
+      await new Promise((r) => setImmediate(r));
+      for (const wc of [p.original, replacement]) {
+        if (!wc) continue;
+        assert.equal(wc.debugger.attachVersions.length, 0);
+        assert.equal(wc.isolatedWorldCalls.length, 0);
+      }
     }
-    resolveUnfreeze();
-    const thirdRes = await third;
-    assert.equal(thirdRes.status, 'user_takeover');
-    assert.equal(thirdRes.code, 'user_takeover');
-    assert.equal(wc.debugger.attachVersions.length, 1);
-    assert.equal(wc.debugger.isAttached(), false);
-  } finally {
-    cdp.dispose();
+  }
+});
+
+test('takeover or disposal while waking ends the original request even before wake completes', async (t) => {
+  for (const end of ['takeover', 'dispose']) {
+    const p = frozenPage();
+    t.after(() => p.cdp.dispose());
+    const work = p.request('act');
+    if (end === 'dispose') p.cdp.dispose();
+    else {
+      p.emit({ kind: 'before_input', viewId: p.id, inputType: 'keyDown', key: 'Escape', code: 'Escape' });
+      p.cdp.reauthorize(p.id);
+    }
+    assert.equal((await work).code, end === 'dispose' ? 'unavailable' : 'user_takeover');
+    p.finish();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(p.original.debugger.attachVersions.length, 0);
+    const next = await p.request('act');
+    assert.equal(next.status, end === 'dispose' ? 'error' : 'ok');
   }
 });
 

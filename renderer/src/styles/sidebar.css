@@ -1,0 +1,267 @@
+/* ---------- sidebar ---------- */
+.sidebar {
+  grid-area: sidebar;
+  position: relative;
+  background: var(--bg-1);
+  border-right: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  -webkit-user-select: none;
+  user-select: none;
+}
+/* Folders from Finder dragged over the sidebar (desktop app). */
+.sidebar-drop {
+  position: absolute;
+  inset: 6px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  border: 2px dashed var(--accent);
+  border-radius: var(--radius);
+  /* The accent's tint on an opaque sidebar rather than a blur: a
+     backdrop-filter breaks see-through windows (24-design-tokens.md#materials). */
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--ds-color-sidebar);
+  color: var(--fg);
+  text-align: center;
+  pointer-events: none;
+}
+.sidebar-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  height: var(--h-header);
+  padding: 0 4px 0 14px;
+}
+.brand {
+  font-weight: 600;
+  font-size: var(--fs-base);
+  letter-spacing: 0.02em;
+  flex: 1;
+}
+.sidebar-scroll {
+  overflow: auto;
+  flex: 1;
+  padding-bottom: 12px;
+}
+/* The sidebar's right edge, dragged to set its width. */
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: -4px;
+  width: 8px;
+  z-index: 6;
+  cursor: col-resize;
+}
+.sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  background: transparent;
+  transition: background 0.12s 0.1s;
+}
+.sidebar-resizer:hover::after,
+body.resizing .sidebar-resizer::after {
+  background: var(--accent);
+}
+/* A row's "⋯" (machine, workspace: a kit IconButton) shown while the row
+   is pointed at or has the keyboard. */
+[data-row-action] {
+  flex: none;
+  margin: -2px -4px -2px 0;
+  visibility: hidden;
+}
+.machine-head:hover [data-row-action],
+.ws-item:hover [data-row-action],
+.machine-head:focus-visible [data-row-action],
+.ws-item:focus-visible [data-row-action],
+[data-row-action]:focus-visible {
+  visibility: visible;
+}
+@media (hover: none) {
+  [data-row-action] {
+    visibility: visible;
+  }
+}
+/* A row's tooltip: its lines as written. */
+.sidebar-tip {
+  white-space: pre-line;
+}
+.section-title {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fg-dim);
+  padding: 8px 14px 4px;
+}
+.machine {
+  margin-top: 4px;
+}
+.machine-head {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-height: var(--h-row);
+  padding: 2px 8px 2px 8px;
+  cursor: pointer;
+  font-weight: 600;
+  user-select: none;
+}
+.machine-platform {
+  font-weight: 400;
+}
+/* A machine's state and workspaces, under its head: never wider than the
+   sidebar, whatever a workspace's name. */
+.machine-body {
+  min-width: 0;
+}
+.machine-head:hover {
+  background: var(--bg-2);
+}
+.machine-label {
+  flex: 1;
+}
+.caret {
+  color: var(--fg-mute);
+  display: inline-flex;
+}
+.mstatus {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--idle);
+}
+/* A machine's state on its dot only: its status block under its head
+   carries the same class, and takes neither the dot's color nor its pulse. */
+.mstatus.ms-ready {
+  background: var(--done);
+}
+.mstatus.ms-connecting {
+  background: var(--working);
+  animation: pulse 1.2s infinite;
+}
+.mstatus.ms-auth_required {
+  background: var(--warning);
+}
+.mstatus.ms-error {
+  background: var(--error);
+}
+.ws-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--h-row);
+  padding: 2px 8px 2px 30px;
+  cursor: pointer;
+  color: var(--fg-dim);
+}
+.ws-item:hover {
+  background: var(--bg-2);
+  color: var(--fg);
+}
+.ws-item.selected {
+  background: var(--bg-3);
+  color: var(--fg);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.ws-item.add {
+  color: var(--fg-mute);
+}
+/* The agent or workspace a swipe under way picked (swipe.ts), and the note under the list. */
+.inbox .ui-collection-row:has(.inbox-item.swipe-pick),
+.ws-item.swipe-pick {
+  color: var(--fg);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.ws-item.swipe-pick.selected {
+  box-shadow:
+    inset 0 0 0 1px var(--accent),
+    inset 3px 0 0 var(--accent);
+}
+.sidebar-switcher {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  left: 8px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 6px 10px;
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 8px 24px var(--shadow);
+  font-size: var(--fs-sm);
+  pointer-events: none;
+  animation: sidebar-switcher-in 90ms ease-out;
+}
+@keyframes sidebar-switcher-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+:root[data-motion='reduced'] .mstatus.ms-connecting,
+:root[data-motion='reduced'] .sidebar-switcher {
+  animation: none;
+}
+.sidebar-switcher-at {
+  color: var(--fg);
+  font-weight: 600;
+}
+.sidebar-switcher-hint {
+  color: var(--fg-dim);
+  font-size: var(--fs-xs);
+}
+/* Workspaces and machines selected together (workbench/multiSelect.ts). */
+.ws-item.multi,
+.machine-head.multi {
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+/* A hub without machines: what to do, where the tree goes. */
+.sidebar-empty {
+  padding: 8px 12px;
+}
+/* The bar of the machines or workspaces selected together, over the tree. */
+.sidebar-selection {
+  flex: none;
+  padding: 0 6px 0 12px;
+  border-bottom: 1px solid var(--line);
+}
+.ws-num {
+  color: var(--fg-mute);
+  font-variant-numeric: tabular-nums;
+  width: 14px;
+}
+.ws-name {
+  flex: 1;
+  min-width: 0;
+}
+.ws-meta {
+  margin-left: auto;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+/* Plugin sections anchored at the bottom of the sidebar (PluginDef.sidebar). */
+.sidebar-plugins {
+  flex: none;
+  border-top: 1px solid var(--line);
+  max-height: 40%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}

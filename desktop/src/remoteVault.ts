@@ -10,7 +10,7 @@
 //     fresh verify key; stale verifiers are immediately discarded.
 //   - Never falls back to the local built-in Hub's verifyKey for a remote window.
 import { deriveSessionVerifyKey } from '../../backend/shared/proto/hublink/index';
-import { defaultRedactor } from '../../web/src/lib/redact';
+import { defaultRedactor } from '@workspace/redaction';
 import { APP_ORIGIN } from './origin';
 import { sendHublinkRequest, type RemoteSessionProvider } from './remoteRouter';
 import { verifier, type Verifier, type VerifyDeps } from './verify';
@@ -47,9 +47,8 @@ export class RemoteVaultRouter {
     if (hubId === 'local') {
       return this.opts.localVerifier();
     }
-    const snap = this.opts.sessions.snapshot(hubId);
-    const session = snap.session;
-    if (snap.state !== 'connected' || !session || !session.encrypted || !session.handshakeHash) {
+    const { state, session } = this.opts.sessions.snapshot(hubId);
+    if (state !== 'connected' || !session.encrypted || !session.handshakeHash) {
       this.invalidate(hubId);
       return undefined;
     }

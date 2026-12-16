@@ -7,8 +7,8 @@
 // home list after a chat opened from it, Chats not open after one of its
 // chats.
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
-import { List } from '../../../web/src/ui/ListRow.tsx';
-import { Section } from '../../../web/src/ui/Section.tsx';
+import { List } from '@workspace/ui/ListRow';
+import { Section } from '@workspace/ui/Section';
 import './page.css';
 
 /** Where each page that keeps its place was left (scrollTop), by its key

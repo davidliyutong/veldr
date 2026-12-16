@@ -90,7 +90,7 @@
 }
 /* A press is the hover grey (not on a sheet's item that cannot act), the
    row picked the selection grey (the kit's hover tint applies only where a
-   pointer hovers, web/src/ui/ui.css). */
+   pointer hovers, packages/ui/src/ui/ui.css). */
 .m-rows.ui-list > .ui-row.openable:not([data-disabled]):active {
   background: var(--bg-2);
 }

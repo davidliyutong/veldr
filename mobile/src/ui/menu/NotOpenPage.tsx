@@ -5,15 +5,15 @@
 // stopped, their terminals ended at once.
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { MessagesSquare, RefreshCw } from 'lucide-react';
-import { IconButton } from '../../../../web/src/ui/IconButton.tsx';
-import { EmptyState, ErrorState, LoadingState } from '../../../../web/src/ui/States.tsx';
+import { IconButton } from '@workspace/ui/IconButton';
+import { EmptyState, ErrorState, LoadingState } from '@workspace/ui/States';
 import type { SelectedRow } from '../../app/batch.ts';
 import { useApp } from '../../app/context.ts';
 import { useListSelection } from '../../app/selectMode.ts';
 import { navigate } from '../../app/navigation.ts';
 import { t } from '../../i18n/index.ts';
 import { buildWorkspaces } from '../../model/workspaces.ts';
-import { useMobileStore } from '../../state/mobileStore.ts';
+import { activeScope, useMobileStore } from '../../state/mobileStore.ts';
 import { errorText } from '../errorText.ts';
 import { notConnected } from '../reasons.ts';
 import { useNow } from '../HomePage.tsx';
@@ -21,7 +21,7 @@ import { Group, Rows } from '../Page.tsx';
 import { AgentRow, TerminalRow, type RowPick } from '../rows.tsx';
 import { RowBatchActions, SelectingBar } from '../Selecting.tsx';
 import { UndoNotice } from '../Notices.tsx';
-import { MenuFrame } from './MenuLayer.tsx';
+import { MenuFrame } from './MenuFrame.tsx';
 
 /** What a chat's state is called on its row. */
 const chatStateText = (state: string | undefined): string | null =>
@@ -37,7 +37,7 @@ export function NotOpenPage() {
   const terminals = useMobileStore((s) => s.terminalRecords);
   const chats = useMobileStore((s) => s.chatStates);
   const connected = useMobileStore((s) => s.connectionStatus === 'connected');
-  const activeHubId = useMobileStore((s) => s.activeHubId);
+  const scope = useMobileStore(activeScope);
   const [state, setState] = useState<{ readonly loading: boolean; readonly error: string | null }>({ loading: true, error: null });
 
   const loadMachineChats = hub.loadMachineChats;
@@ -83,7 +83,7 @@ export function NotOpenPage() {
   return (
     <MenuFrame
       title={t('menu.notOpen')}
-      keepScroll={`notOpen:${activeHubId ?? ''}`}
+      keepScroll={`notOpen:${scope}`}
       actions={
         <IconButton
           icon={<RefreshCw className={state.loading ? 'spin' : undefined} aria-hidden />}

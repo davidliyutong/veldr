@@ -1,22 +1,22 @@
 // The terminal emulator in jsdom, for the tests of the phone's terminal: the
-// real libghostty-vt (web/src/vt/ghostty-vt.wasm), a cell whose size follows
+// real libghostty-vt (packages/terminal/src/vt/ghostty-vt.wasm), a cell whose size follows
 // the text's (jsdom has no fonts), a renderer that draws nothing (no WebGL),
 // layout read from the elements' own pixel sizes (jsdom lays nothing out),
 // ResizeObservers the test calls, and frames on timers. A test file mocks
 // the web UI's modules with these factories:
 //
-//   vi.mock('../../../web/src/vt/module.ts', async (a) => (await import('./vtStage.ts')).moduleMock(a));
-//   vi.mock('../../../web/src/vt/atlas.ts', async (a) => (await import('./vtStage.ts')).atlasMock(a));
-//   vi.mock('../../../web/src/vt/renderer.ts', async (a) => (await import('./vtStage.ts')).rendererMock(a));
+//   vi.mock('@workspace/terminal/vt/module', async (a) => (await import('./vtStage.ts')).moduleMock(a));
+//   vi.mock('@workspace/terminal/vt/atlas', async (a) => (await import('./vtStage.ts')).atlasMock(a));
+//   vi.mock('@workspace/terminal/vt/renderer', async (a) => (await import('./vtStage.ts')).rendererMock(a));
 //
 // then calls stage() in beforeEach and the returned undo in afterEach.
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { vi } from 'vitest';
-import type * as ModuleTypes from '../../../web/src/vt/module.ts';
+import type * as ModuleTypes from '@workspace/terminal/vt/module';
 
 // The tests run in mobile/ (pnpm -C mobile test); under jsdom a module's URL is no file's.
-const WASM = resolve(process.cwd(), '../web/src/vt/ghostty-vt.wasm');
+const WASM = resolve(process.cwd(), '../packages/terminal/src/vt/ghostty-vt.wasm');
 
 let loaded: ModuleTypes.Vt | undefined;
 

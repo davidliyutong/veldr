@@ -1,10 +1,10 @@
 // What the phone's states mean to the user: each is one of the UI kit's
-// (web/src/ui/status.ts), drawn in that state's tone everywhere, as in the
+// (packages/ui/src/ui/status.ts), drawn in that state's tone everywhere, as in the
 // desktop app (docs/features/52-ui-components.md#what-a-state-means).
 // An agent's state is not one of them: its dot is the desktop app's own
-// (web/src/components/StatusDot.tsx, ui/rows.tsx AgentDot), the accent for
+// (packages/session-views/src/components/StatusDot.tsx, ui/rows.tsx AgentDot), the accent for
 // one waiting for the user, working's and done's colors for the others.
-import type { Status } from '../../../web/src/ui/status.ts';
+import type { Status } from '@workspace/ui/status';
 import type { ConnectionStatus } from '../state/mobileStore.ts';
 
 /** The active Hub's connection: a revoked phone asks for the user. */

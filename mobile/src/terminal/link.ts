@@ -1,4 +1,4 @@
-// The terminal view's stream (web/src/vt/pane.ts TermLink) over the phone's
+// The terminal view's stream (packages/terminal/src/vt/pane.ts TermLink) over the phone's
 // operation set: an attach is `terminal.subscribe`, the output comes as the
 // operations' events (`terminal.attached`, then `terminal.output`), what was
 // drawn is acknowledged with `terminal.ack`, the emulator's own answers to the
@@ -10,9 +10,9 @@
 // A session that ends ends every stream as `disconnected`, as the Hub's
 // channel would; the view attaches again when one is back, or when the
 // machine's terminal core is ready again (onConnection).
-import type { AttachOptions, StreamHandler } from '../../../web/src/term/connection.ts';
-import { TermError } from '../../../web/src/term/protocol.ts';
-import type { TermLink } from '../../../web/src/vt/pane/types.ts';
+import type { AttachOptions, StreamHandler } from '@workspace/terminal/connection';
+import { TermError } from '@workspace/terminal/protocol';
+import type { TermLink } from '@workspace/terminal/vt/pane';
 import { terminalPayload, type MobileOpsClient, type MobileWireEvent } from '../ops/index.ts';
 
 /** What one write carries at most: a large paste goes in parts, each of
@@ -39,6 +39,7 @@ function quietly(run: () => { readonly promise: Promise<unknown> }): void {
 
 export class PhoneTermLink implements TermLink {
   private readonly ops: MobileOpsClient;
+  private lifetime = Symbol();
   private readonly streams = new Map<number, Bound>();
   /** Views whose attach has not been answered, by terminal. */
   private readonly pending = new Map<string, Bound>();
@@ -72,6 +73,7 @@ export class PhoneTermLink implements TermLink {
   }
 
   attach(o: AttachOptions, handler: StreamHandler): Promise<number> {
+    const lifetime = this.lifetime;
     const k = key(o.machine, o.terminal);
     const bound: Bound = { m: o.machine, terminal: o.terminal, handler };
     this.pending.set(k, bound);
@@ -91,11 +93,14 @@ export class PhoneTermLink implements TermLink {
     return reply.then(
       (r) => {
         if (this.pending.get(k) === bound) this.pending.delete(k);
+        if (lifetime !== this.lifetime) throw new TermError('disconnected');
         if (!r.ok) throw new TermError(r.error ?? 'unavailable');
         const s = (r.result as { stream?: unknown } | undefined)?.stream;
         if (typeof s !== 'number') throw new TermError('protocol');
         // Bound when the answer came (terminal.attached), unless it was not told.
-        if (!this.streams.has(s)) this.streams.set(s, bound);
+        const owner = this.streams.get(s);
+        if (owner && owner !== bound) throw new TermError('disconnected');
+        if (!owner) this.streams.set(s, bound);
         return s;
       },
       (err: unknown) => {
@@ -155,6 +160,7 @@ export class PhoneTermLink implements TermLink {
 
   /** Stops listening; the streams' views are disposed of by their owner. */
   dispose(): void {
+    this.lifetime = Symbol();
     for (const off of this.off.splice(0)) off();
     this.streams.clear();
     this.pending.clear();
@@ -203,6 +209,7 @@ export class PhoneTermLink implements TermLink {
 
   /** The session ended: every stream with it. */
   private lost(): void {
+    this.lifetime = Symbol();
     const ended = [...this.streams.values()];
     this.streams.clear();
     this.pending.clear();

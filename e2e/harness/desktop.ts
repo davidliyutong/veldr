@@ -34,10 +34,10 @@ import { createRequire } from 'node:module';
 import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import type { Readable } from 'node:stream';
-import { TestHome } from './home';
+import { TestHome } from './home.ts';
 import type { Instance } from './instance';
-import { paths, repoRoot } from './paths';
-import { waitFor } from './wait';
+import { paths, repoRoot } from './paths.ts';
+import { waitFor } from './wait.ts';
 
 export const desktopDir = join(repoRoot, 'desktop');
 const readyGatePath = join(repoRoot, 'e2e', 'harness', 'electron-ready-gate.cjs');
@@ -201,6 +201,14 @@ export function desktopUnavailable(): string | undefined {
 }
 
 export interface DesktopOptions {
+  /** POSIX test only. Playwright otherwise replaces stdin with /dev/null. */
+  layoutPipe?: 'stdio' | 'mcp';
+  layoutPaired?: boolean;
+  layoutCapture?: boolean;
+  layoutSidebar?: boolean;
+  layoutActivity?: boolean;
+  layoutPlugins?: boolean;
+  layoutPluginSwitch?: string;
   /** The instance's settings besides BASE_SETTINGS and English. */
   settings?: Record<string, unknown>;
   /** A directory with code-server-<version>-<os>-<arch>.tar.gz, which the
@@ -310,15 +318,24 @@ export class Desktop {
   readonly screenshotMode: boolean;
   private readonly targetsDir: string;
 
+  readonly home: TestHome;
+  readonly app: ElectronApplication;
+  private readonly log: string[];
+  private readonly privateDisplay?: PrivateDisplay;
+
   private constructor(
-    readonly home: TestHome,
-    readonly app: ElectronApplication,
+    home: TestHome,
+    app: ElectronApplication,
     win: Page,
-    private readonly log: string[],
+    log: string[],
     screenshotMode: boolean,
     targetsDir: string,
-    private readonly privateDisplay?: PrivateDisplay,
+    privateDisplay?: PrivateDisplay,
   ) {
+    this.home = home;
+    this.app = app;
+    this.log = log;
+    this.privateDisplay = privateDisplay;
     this.win = win;
     this.screenshotMode = screenshotMode;
     this.targetsDir = targetsDir;
@@ -356,8 +373,21 @@ export class Desktop {
           args.push('--password-store=gnome-libsecret');
         }
       }
+      let executablePath = bin;
+      if (o.layoutPipe) {
+        if (!bin || process.platform === 'win32') throw Error('layout input fixture unavailable');
+        executablePath = join(home.dir, 'launch-with-layout');
+        writeFileSync(executablePath, '#!/bin/sh\nexec "$E2E_LAYOUT_BIN" "$@" < ./layout-input\n', { mode: 0o700, flag: 'wx' });
+        args.push('--layout-' + o.layoutPipe);
+        if (o.layoutPaired) args.push('--layout-paired');
+        if (o.layoutCapture) args.push('--layout-capture');
+        if (o.layoutActivity) args.push('--layout-activity');
+        if (o.layoutPlugins) args.push('--layout-plugins');
+        if (o.layoutPluginSwitch) args.push('--layout-plugin-switch=' + o.layoutPluginSwitch);
+        if (o.layoutSidebar) args.push('--layout-show-sidebar');
+      }
       app = await electron.launch({
-        executablePath: bin,
+        executablePath,
         // The mock keychain: Chromium's own secrets never reach the user's.
         args,
         cwd: home.dir,
@@ -388,6 +418,7 @@ export class Desktop {
             ? { DBUS_SESSION_BUS_ADDRESS: process.env.E2E_DBUS_SESSION_BUS_ADDRESS }
             : {}),
           ...o.env,
+          E2E_LAYOUT_BIN: o.layoutPipe ? bin : undefined,
         }),
         timeout: 60_000,
       });
@@ -584,6 +615,7 @@ export class Desktop {
     if (this.activeHubId !== 'local') {
       await this.switchHub('local');
     }
+    await this.setKeybindings([]);
     await this.win.evaluate(async (isShot) => {
       const r = await fetch('/api/ui/settings');
       if (r.ok) {
@@ -608,19 +640,27 @@ export class Desktop {
         await setUi('window.material', 'opaque');
       }
 
-      const kbRes = await fetch('/api/keybindings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify([]),
-      });
-      if (!kbRes.ok) throw new Error(`PUT /api/keybindings: ${kbRes.status} ${await kbRes.text()}`);
-
-      const waRes = await fetch('/api/web-apps', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ version: 1, apps: [], profiles: [] }),
-      });
-      if (!waRes.ok) throw new Error(`PUT /api/web-apps: ${waRes.status} ${await waRes.text()}`);
+      const catalog = await fetch('/api/web-apps?cleanup=explicit', { cache: 'no-store' });
+      if (!catalog.ok) throw new Error(`GET /api/web-apps: ${catalog.status}`);
+      let state = (await catalog.json()) as { digest: string; rev: number; profiles: { id: string }[] };
+      do {
+        const waRes = await fetch('/api/web-apps', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            version: 1,
+            apps: [],
+            profiles: state.profiles.slice(1),
+            deleteProfile: state.profiles[0]?.id,
+            digest: state.digest,
+            rev: state.rev,
+          }),
+        });
+        if (!waRes.ok) throw new Error(`PUT /api/web-apps: ${waRes.status} ${await waRes.text()}`);
+        const next = (await waRes.json()) as typeof state;
+        if (next.profiles.length && next.profiles.length >= state.profiles.length) throw new Error('Web App profile reset failed');
+        state = next;
+      } while (state.profiles.length);
       const sh = (window as unknown as { desktopShell?: { profiles?: { sync(): Promise<unknown> } } }).desktopShell;
       await sh?.profiles?.sync();
 
@@ -636,7 +676,8 @@ export class Desktop {
 
   /** Replaces keybindings on the desktop's built-in local Hub via the active window. */
   async setKeybindings(rules: unknown[]): Promise<void> {
-    await this.api('PUT', '/api/keybindings', rules);
+    const { revision } = await this.api<{ revision: string }>('GET', '/api/keybindings');
+    await this.api('PUT', '/api/keybindings?expectedRevision=' + encodeURIComponent(revision), rules);
   }
 
   /** Opens a program window (`/m/<m>/gui/<id>`) from the active window through
@@ -657,6 +698,31 @@ export class Desktop {
     await expect(gui.locator('.gui-stage canvas').first()).toBeVisible({ timeout: 30_000 });
     await expect(gui.locator('.gui-overlay')).toHaveCount(0, { timeout: 30_000 });
     return gui;
+  }
+
+  /** Move the active tab out and back, checking the same guest in both windows. */
+  async roundTripNativeTab(viewId: number): Promise<void> {
+    const holdsGuest = async (page: Page) => {
+      const win = await this.app.browserWindow(page);
+      try {
+        return await win.evaluate(
+          (w, id) => w.contentView.children.some((child: { webContents?: { id: number } }) => child.webContents?.id === id),
+          viewId,
+        );
+      } finally {
+        await win.dispose();
+      }
+    };
+    await this.win.locator('.tab.active').click({ button: 'right' });
+    const [detached] = await Promise.all([
+      this.app.waitForEvent('window', { timeout: 15000 }),
+      this.win.getByRole('menuitem', { name: 'Move to New Window' }).click(),
+    ]);
+    await expect.poll(() => holdsGuest(detached), { timeout: 15000 }).toBe(true);
+    await detached.locator('.pane-header [data-action-more]').click();
+    await detached.getByRole('menuitem', { name: 'Move Back to Main Window' }).click();
+    await expect.poll(() => holdsGuest(this.win), { timeout: 15000 }).toBe(true);
+    await expect.poll(() => detached.isClosed()).toBe(true);
   }
 
   /** Captures visible child WebContentsViews (native browser / isolated VS Code)

@@ -6,6 +6,20 @@ import { dirname, isAbsolute, relative, resolve } from 'node:path';
 
 export const REPO_ROOT = resolve(import.meta.dir, '../..');
 
+/** A shared buffer preserves interleaved output when a check has one log. */
+export async function readOutput(stream: ReadableStream<Uint8Array>, tee?: NodeJS.WriteStream, combined?: string[]) {
+  const chunks = combined ?? [];
+  const emit = (chunk: string) => {
+    if (!chunk) return;
+    chunks.push(chunk);
+    tee?.write(chunk);
+  };
+  const decoder = new TextDecoder();
+  for await (const bytes of stream) emit(decoder.decode(bytes, { stream: true }));
+  emit(decoder.decode());
+  return combined ? '' : chunks.join('');
+}
+
 /** Reads the product slug dynamically from backend/shared/lib/brand.ts (AGENTS.md Rule 2). */
 export function readBrandSlug(root = REPO_ROOT): string {
   const src = readFileSync(resolve(root, 'backend/shared/lib/brand.ts'), 'utf8');
@@ -31,13 +45,20 @@ export function stripAnsi(text: string): string {
   return text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
 }
 
+export function desktopNameFromFile(file: string): string {
+  return file
+    .replaceAll('\\', '/')
+    .replace(/^(?:desktop\/)?src\//, '')
+    .replace(/\.test\.tsx?$/, '');
+}
+
 /** Normalizes any absolute or package-relative path to a repo-relative POSIX path when inside root. */
 export function toRepoRelPath(filePath: string, pkgDir: string, root = REPO_ROOT): string {
   if (!filePath) return '';
   const cleaned = filePath.replaceAll('\\', '/');
   // Map desktop/test.mjs temporary esbuild bundle path back to desktop/src/<name>.test.ts
-  const desktopTemp = cleaned.match(/desktop-tests-[^/]+\/([^/]+)\.test\.cjs$/);
-  if (desktopTemp) return `desktop/src/${desktopTemp[1]}.test.ts`;
+  const desktopTemp = cleaned.match(/desktop-tests-[^/]+\/(.+)\.test(?:\.(tsx?))?\.cjs$/);
+  if (desktopTemp) return `desktop/src/${desktopTemp[1]}.test.${desktopTemp[2] ?? 'ts'}`;
   if (!isAbsolute(filePath)) {
     const pkgRel = relative(root, pkgDir).replaceAll('\\', '/');
     if (pkgRel && !pkgRel.startsWith('..') && cleaned.startsWith(`${pkgRel}/`) && !existsSync(resolve(pkgDir, cleaned))) {

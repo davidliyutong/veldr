@@ -1,7 +1,7 @@
 // Preload of the main window and detached tab windows (sandboxed,
 // context-isolated), in each of their frames. Every frame of the app's origin
 // gets its channels to the hub (frames.ts); the top frame's page also gets the
-// narrow desktopShell bridge derived from web/src/host/contract.ts
+// narrow desktopShell bridge derived from packages/desktop-contract/src/contract.ts
 // (HOST_ENDPOINTS), filtered by window kind (main vs detached), hub mode
 // (local vs remote), and OS platform.
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron';
@@ -23,7 +23,7 @@ import {
   type HostMode,
   type HostWindow,
   type SendEndpointName,
-} from '../../web/src/host/contract';
+} from '@workspace/desktop-contract';
 import { setUpFrame } from './frames';
 import { materialsFor } from './material';
 import { APP_ORIGIN, isRemoteHubOrigin } from './origin';
@@ -127,9 +127,7 @@ const shared = {
       if (!valid) return false;
       return await invokeWith('windows.openTab', valid);
     },
-    focusMain() {
-      ipcRenderer.send(HOST_ENDPOINTS['windows.focusMain'].channel);
-    },
+    dock: () => invokeVoid('windows.dock'),
     async isOverMain(screenX: number, screenY: number) {
       return await invokeValidated('windows.isOverMain', { x: screenX, y: screenY });
     },
@@ -150,7 +148,6 @@ const shared = {
     stop: (viewId: string) => sendValidated('browser.stop', viewId),
     devtools: (viewId: string) => invokeValidated('browser.devtools', viewId),
     setShortcuts: (shortcuts: string[]) => sendValidated('browser.setShortcuts', shortcuts),
-    reparent: (args: EndpointParams<'browser.reparent'>) => invokeValidated('browser.reparent', args),
     destroy: (viewId: string) => sendValidated('browser.destroy', viewId),
     closePopup: (viewId: string) => sendValidated('browser.closePopup', viewId),
     focus: (viewId: string) => sendValidated('browser.focus', viewId),
@@ -164,8 +161,8 @@ const shared = {
     onFoundInPage: (fn: (result: EndpointParams<'browser.foundInPage'>) => void) => listenEndpoint('browser.foundInPage', fn),
   },
   profilesMain: {
-    deletePartition: (profileId: string) => invokeValidated('profiles.deletePartition', profileId),
-    clearData: (profileId: string) => invokeValidated('profiles.clearData', profileId),
+    deletePartition: (receipt: { profileId: string; removalId: string }) => invokeValidated('profiles.deletePartition', receipt),
+    clearData: (target: EndpointParams<'profiles.clearData'>) => invokeValidated('profiles.clearData', target),
     sync: () => invokeVoid('profiles.sync'),
     appIcons: () => invokeVoid('profiles.appIcons'),
     onAppIcon: (fn: (update: EndpointParams<'profiles.appIcon'>) => void) => listenEndpoint('profiles.appIcon', fn),
@@ -180,7 +177,6 @@ const shared = {
     place: (args: EndpointParams<'vscode.place'>) => sendValidated('vscode.place', args),
     destroy: (viewId: string) => sendValidated('vscode.destroy', viewId),
     focus: (viewId: string) => sendValidated('vscode.focus', viewId),
-    reparent: (args: EndpointParams<'vscode.reparent'>) => invokeValidated('vscode.reparent', args),
     onFocus: (fn: (focus: EndpointParams<'vscode.viewFocus'>) => void) => listenEndpoint('vscode.viewFocus', fn),
     onCrash: (fn: (crash: EndpointParams<'vscode.viewCrash'>) => void) => listenEndpoint('vscode.viewCrash', fn),
   },
@@ -237,10 +233,12 @@ const shared = {
   diagnosticsMain: {
     list: () => invokeVoid('diagnostics.list'),
     clear: () => invokeVoid('diagnostics.clear'),
+    onCleared: (fn: (through: number) => void) => listenEndpoint('diagnostics.cleared', fn),
     onEntry: (fn: (entry: EndpointParams<'diagnostics.entry'>) => void) => listenEndpoint('diagnostics.entry', fn),
   },
   diagnosticsDetached: {
     list: () => invokeVoid('diagnostics.list'),
+    onCleared: (fn: (through: number) => void) => listenEndpoint('diagnostics.cleared', fn),
     onEntry: (fn: (entry: EndpointParams<'diagnostics.entry'>) => void) => listenEndpoint('diagnostics.entry', fn),
   },
   forwards: {
@@ -280,6 +278,7 @@ export function desktopShellFor(
       detached: true,
       mode,
       onCommand: shared.onCommand,
+      setDisabledCommands: shared.setDisabledCommands,
       pathForFile: mode === 'local' ? shared.pathForFile : () => '',
       setUnsaved: shared.setUnsaved,
       onCloseRequest: shared.onCloseRequest,
@@ -292,7 +291,7 @@ export function desktopShellFor(
       downloads: shared.downloads,
       diagnostics: shared.diagnosticsDetached,
       materials,
-    };
+    } satisfies DetachedDesktopShell;
   }
 
   return {
@@ -311,6 +310,16 @@ export function desktopShellFor(
     ...(permits('hubs.list') && { hubs: shared.hubs }),
     ...(permits('forwards.list') && { forwards: shared.forwards }),
     downloads: shared.downloads,
+    ...(permits('inspection.offer') && {
+      inspection: {
+        allow: (scope: EndpointParams<'inspection.allow'>) => invokeValidated('inspection.allow', scope),
+        offer: () => invokeVoid('inspection.offer'),
+        next: (reply: EndpointParams<'inspection.next'>) => invokeValidated('inspection.next', reply),
+        claimAction: (id: number) =>
+          permits('inspection.claimAction') ? invokeValidated('inspection.claimAction', id) : Promise.resolve(false),
+        stop: () => ipcRenderer.send(HOST_ENDPOINTS['inspection.stop'].channel),
+      },
+    }),
     diagnostics: shared.diagnosticsMain,
     metrics: shared.metrics,
     notifications: shared.notifications,

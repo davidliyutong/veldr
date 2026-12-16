@@ -1,0 +1,267 @@
+// A visible layout is not necessarily a revision that can be edited or used
+// to forget local data. Only the current core's complete document can settle.
+import type { Layout } from '../core/layout';
+import type { RunningProgram } from '@workspace/terminal/protocol';
+
+/** An attached terminal pane can receive input. */
+export interface ResumeTarget {
+  readonly attached: boolean;
+  type(text: string): void;
+}
+
+type Pending = { afterRead?: (layout: Layout) => void };
+export type ResumeRequest = Pending & { pane: ResumeTarget; program: RunningProgram };
+
+type Reply = (ok: boolean) => void;
+type Writing = { kind: 'writing'; sent: Layout; waiters: Set<Reply> };
+type Write = { kind: 'saved' | 'refused' } | Writing;
+export type LayoutReply = { kind: 'saved'; version: unknown } | { kind: 'refused'; code?: string };
+type Live = { kind: 'ready' | 'refreshing'; layout: Layout; confirmed: Layout; version: number; write: Write };
+type Document =
+  { kind: 'waiting' | 'opening'; prior?: Retained } | { kind: 'partial'; layout: Layout; version: number } | Live | { kind: 'retired' };
+type Retained = { kind: 'offline' | 'hidden'; layout: Layout };
+export type LayoutEntry = Retained | LayoutSession;
+
+export function visibleLayout(entry?: LayoutEntry) {
+  if (entry?.kind === 'live') return entry.visible;
+  return entry?.kind === 'offline' ? entry.layout : undefined;
+}
+
+function waitForReply(waiters: Set<Reply>, signal?: AbortSignal, timeout?: number) {
+  return new Promise<boolean>((resolve) => {
+    const finish = (ok: boolean) => {
+      if (!waiters.delete(finish)) return;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+      resolve(ok);
+    };
+    const cancel = () => finish(false);
+    const timer = timeout ? setTimeout(cancel, timeout) : undefined;
+    waiters.add(finish);
+    signal?.addEventListener('abort', cancel, { once: true });
+  });
+}
+
+/** One core connection. A repeated snapshot can arrive while its previous
+ * write is still being acknowledged. Only a disconnect retires that write. */
+export class LayoutSession {
+  readonly kind = 'live';
+  readonly id = Symbol();
+  /** Old addresses awaiting replacement on this core alone. */
+  readonly restoring = new Map<string, Pending>();
+  /** Only the program started by this session can lose a placement race. */
+  readonly replacements = new Map<string, { old: string; current: () => boolean }>();
+  readonly resuming = new Map<string, ResumeRequest>();
+  /** Restart events can precede the layout and reuse a pid. */
+  readonly pendingRestarts = new Set<string>();
+  private doc: Document;
+  private announced = 0;
+  // A failed write belongs to its base revision. Even a partial read or
+  // another snapshot in this session cannot make that revision new again.
+  private failed?: { version: number; kind: 'rejected' | 'uncertain' };
+  private read?: { kind: 'reading' | 'failed' } | { kind: 'retry'; timer: ReturnType<typeof setTimeout> };
+  private readonly loads = new Set<Reply>();
+
+  constructor(prior?: Retained) {
+    this.doc = { kind: 'waiting', prior };
+  }
+
+  get visible(): Layout | undefined {
+    if (this.doc.kind === 'retired') return;
+    return 'layout' in this.doc ? this.doc.layout : visibleLayout(this.doc.prior);
+  }
+
+  // Neither a lossy projection nor an unacknowledged edit may seed a new core.
+  get previous() {
+    if (this.doc.kind === 'partial' || this.doc.kind === 'retired') return;
+    return 'confirmed' in this.doc ? this.doc.confirmed : this.doc.prior?.layout;
+  }
+
+  get awaitingSnapshot() {
+    return this.doc.kind === 'waiting';
+  }
+
+  get available() {
+    return this.doc.kind !== 'partial' && this.doc.kind !== 'retired' && this.read?.kind !== 'failed';
+  }
+
+  get ready() {
+    return this.doc.kind === 'ready';
+  }
+
+  /** Reading the same revision after a failed write can restore the view.
+   * It cannot authorize replaying automatic corrections or launches. */
+  recovery(version: number) {
+    return this.failed?.version === version ? this.failed.kind : 'fresh';
+  }
+
+  get canRestore() {
+    return this.doc.kind === 'ready' && this.recovery(this.doc.version) === 'fresh';
+  }
+
+  get refused() {
+    return !this.available || (this.doc.kind === 'ready' && this.doc.write.kind === 'refused');
+  }
+
+  get committed() {
+    const doc = this.doc;
+    if (doc.kind !== 'ready' || doc.write.kind !== 'saved' || doc.version < this.announced) return;
+    // Version zero can still be a fallback from a previous core.
+    if (doc.version || this.canRestore) return doc.version;
+  }
+
+  get writing() {
+    const d = this.doc;
+    return (d.kind === 'ready' || d.kind === 'refreshing') && d.write.kind === 'writing' ? d.write : undefined;
+  }
+
+  /** The first subscription and every subsequent refresh can have several
+   * callers. A disconnect cancels them even before the first snapshot. */
+  whenReady(signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted || !this.available) return Promise.resolve(false);
+    if (this.ready) return Promise.resolve(true);
+    return waitForReply(this.loads, signal, 30_000);
+  }
+
+  whenWritten(signal?: AbortSignal) {
+    if (signal?.aborted) return Promise.resolve(false);
+    const writing = this.writing;
+    return writing ? waitForReply(writing.waiters, signal) : Promise.resolve(this.ready && !this.refused);
+  }
+
+  /** Delegated reads are tied to this document through write batches and
+   * follow-up reads. No other machine's render can settle the request. */
+  async whenSynchronized(signal: AbortSignal): Promise<boolean> {
+    if (!('write' in this.doc)) return false;
+    while (!signal.aborted && !this.refused) {
+      if (this.committed !== undefined) return true;
+      if (this.writing) await this.whenWritten(signal);
+      else if (this.ready || !(await this.whenReady(signal))) return false;
+    }
+    return false;
+  }
+
+  private finishLoads(ok: boolean) {
+    for (const finish of this.loads) finish(ok);
+  }
+
+  /** A terminal can start or a session be confirmed during a snapshot
+   * refresh. Consume the result against the next complete document. */
+  withLayout(request: Pending, use: (layout: Layout) => void) {
+    if (this.doc.kind === 'ready') use(this.doc.layout);
+    else request.afterRead = use;
+  }
+
+  resumeDeferred() {
+    for (const request of [...this.restoring.values(), ...this.resuming.values()]) {
+      if (this.doc.kind !== 'ready') return;
+      const use = request.afterRead;
+      delete request.afterRead;
+      use?.(this.doc.layout);
+    }
+  }
+
+  refresh() {
+    if (this.doc.kind === 'waiting') this.doc.kind = 'opening';
+    if (this.doc.kind === 'ready') this.doc = { ...this.doc, kind: 'refreshing' };
+    this.cancelRead();
+  }
+
+  announce(version: number) {
+    if (!Number.isSafeInteger(version) || version <= this.announced || this.awaitingSnapshot) return false;
+    this.announced = version;
+    return !this.writing && (!('version' in this.doc) || version > this.doc.version);
+  }
+
+  /** A new request or local write makes all prior responses and retries stale. */
+  beginRead() {
+    if (this.writing || this.awaitingSnapshot || this.doc.kind === 'retired') return;
+    this.refresh();
+    const request = { kind: 'reading' as const };
+    this.read = request;
+    return () => request === this.read;
+  }
+
+  private cancelRead() {
+    if (this.read?.kind === 'retry') clearTimeout(this.read.timer);
+    this.read = undefined;
+  }
+
+  retry(tries: number, load: () => void) {
+    this.cancelRead();
+    if (tries > 6) {
+      this.read = { kind: 'failed' };
+      this.finishLoads(false);
+      return;
+    }
+    this.read = { kind: 'retry', timer: setTimeout(load, Math.min(8_000, 500 * 2 ** (tries - 1))) };
+  }
+
+  accepts(version: unknown): version is number {
+    return (
+      typeof version === 'number' &&
+      Number.isSafeInteger(version) &&
+      version >= this.announced &&
+      (!('version' in this.doc) || version >= this.doc.version)
+    );
+  }
+
+  receive(version: number, layout: Layout, kind: 'partial' | 'complete') {
+    this.cancelRead();
+    this.doc =
+      kind === 'partial' ? { kind, layout, version } : { kind: 'ready', layout, confirmed: layout, version, write: { kind: 'saved' } };
+    this.finishLoads(kind === 'complete');
+  }
+
+  /** Immutable edits replace the outgoing value. Queue only the newest
+   * layout and retain the same waiters until the whole batch finishes. */
+  change(layout: Layout) {
+    if (this.doc.kind !== 'ready') return;
+    this.doc.layout = layout;
+    if (this.doc.write.kind === 'writing') return;
+    this.cancelRead();
+    this.doc.write = { kind: 'writing', sent: layout, waiters: new Set() };
+    return { value: layout, version: this.doc.version };
+  }
+
+  reply(result: LayoutReply) {
+    const doc = this.doc;
+    if ((doc.kind !== 'ready' && doc.kind !== 'refreshing') || doc.write.kind !== 'writing') return;
+    const { sent, waiters } = doc.write;
+    const version = result.kind === 'saved' ? result.version : undefined;
+    const saved = this.accepts(version) && version > doc.version;
+    if (saved) {
+      this.failed = undefined;
+      doc.version = version;
+      doc.confirmed = sent;
+      if (doc.layout !== sent) {
+        doc.write.sent = doc.layout;
+        return { kind: 'again' as const, value: doc.layout, version: doc.version };
+      }
+    }
+    const conflict = result.kind === 'refused' && result.code === 'conflict';
+    if (!saved) {
+      const definite = conflict || (result.kind === 'refused' && result.code === 'refused');
+      this.failed = { version: doc.version, kind: definite ? 'rejected' : 'uncertain' };
+    }
+    doc.write = { kind: saved ? 'saved' : 'refused' };
+    const reload =
+      doc.kind === 'refreshing' ||
+      this.announced > doc.version ||
+      (!saved && (result.kind === 'saved' || conflict || this.replacements.size > 0));
+    if (reload) this.refresh();
+    return { kind: 'finished' as const, waiters, saved, reload };
+  }
+
+  retire() {
+    this.cancelRead();
+    const writing = this.writing;
+    this.doc = { kind: 'retired' };
+    this.restoring.clear();
+    this.replacements.clear();
+    this.resuming.clear();
+    this.pendingRestarts.clear();
+    this.finishLoads(false);
+    for (const finish of writing?.waiters ?? []) finish(false);
+  }
+}

@@ -7,7 +7,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { waitFor } from '#kernel/testing.ts';
-import { rig, testChat, type Rig } from '#features/chat/testing.ts';
+import { rig, testChat, type Rig } from '../../../plugins/chat/tests/fixtures/testing.ts';
 import { buildCollabChatBridge } from './collab-bridge.ts';
 
 const rigs: Rig[] = [];

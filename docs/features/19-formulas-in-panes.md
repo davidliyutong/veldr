@@ -16,4 +16,4 @@ Agents answer in markdown with LaTeX math, which Claude Code and Codex print as 
 
 ## Security
 
-Pane text is controlled by the programs in it. KaTeX parses it with `trust` off (no `\href`, `\url`, `\includegraphics`, classes or ids), `throwOnError` and bounded expansion (`web/src/terminal/mathRender.ts`); its HTML is the only markup inserted.
+Pane text is controlled by the programs in it. KaTeX parses it with `trust` off (no `\href`, `\url`, `\includegraphics`, classes or ids), `throwOnError` and bounded expansion (`packages/terminal/src/mathRender.ts`); its HTML is the only markup inserted.

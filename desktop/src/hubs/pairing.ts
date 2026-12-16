@@ -8,6 +8,7 @@ import {
   type HublinkSession,
   type Transport,
 } from '../../../backend/shared/proto/hublink/index';
+import { submitHublinkPairRequest } from '../../../backend/shared/proto/pairing/request';
 import {
   CONTRACT_LIMITS,
   type KnownHubAddress,
@@ -16,37 +17,42 @@ import {
   type PairOfferResult,
   type PairSshArgs,
   type PairSshResult,
-} from '../../../web/src/host/contract';
+} from '@workspace/desktop-contract';
 import { runOfferPairing } from '../hubPairing';
 import { isValidHubId } from '../policy';
-import { sendHublinkRequest, submitHublinkPairRequest } from '../remoteRouter';
+import { sendHublinkRequest } from '../remoteRouter';
 import type { DeviceIdentity, DeviceKeyStore } from './deviceKey';
 import { lookupHubIdOver, runSystemSshPair } from './dial';
-import type { HubsStore } from './persistence';
-import {
-  HubKeyMismatchError,
-  normalizePubkeyHex,
-  pubkeyHexToBytes,
-  type HubRuntime,
-  type RemoteHubManagerOptions,
-  type StoredHubRecord,
-} from './types';
+import { HubKeyMismatchError, normalizePubkeyHex, pubkeyHexToBytes, type RemoteHubManagerOptions, type StoredHubRecord } from './types';
 
 export interface HubPairingContext {
   readonly opts: RemoteHubManagerOptions;
   readonly deviceKeys: DeviceKeyStore;
-  readonly store: HubsStore;
+  readonly save: (record: StoredHubRecord, status?: 'pending_approval') => Promise<StoredHubRecord>;
   readonly clientHello: () => Hello;
-  readonly ensureRuntime: (hubId: string) => HubRuntime;
-  readonly emitStatus: (hubId: string, activeHubId?: string) => void;
-  readonly summaryOf: (rec: StoredHubRecord) => PairedHubSummary;
   readonly dialAddress: (
     address: KnownHubAddress,
     hubId: string,
     onStderr: (line: string) => void,
     opts?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
   ) => Promise<Transport>;
-  readonly connect: (hubId: string) => Promise<unknown>;
+  readonly connect: (hubId: string) => Promise<PairedHubSummary | undefined>;
+}
+
+async function saveSshPair(
+  ctx: HubPairingContext,
+  record: StoredHubRecord,
+  request?: { id: string; expiresAt: number },
+): Promise<PairSshResult> {
+  try {
+    await ctx.save(record, request ? 'pending_approval' : undefined);
+  } catch (err) {
+    if (err instanceof HubKeyMismatchError) return { ok: false, error: 'key_mismatch', message: err.message };
+    return { ok: false, error: 'save_failed', message: err instanceof Error ? err.message : String(err) };
+  }
+  if (request) return { ok: true, status: 'pending_approval', hubId: record.id, requestId: request.id, expiresAt: request.expiresAt };
+  const hub = await ctx.connect(record.id);
+  return hub ? { ok: true, status: 'paired', hub } : { ok: false, error: 'save_failed', message: 'The paired hub is gone.' };
 }
 
 let cachedMacComputerName: string | undefined;
@@ -188,7 +194,7 @@ export async function runSshPairing(ctx: HubPairingContext, args: PairSshArgs): 
       stderr: res.stderr || undefined,
     };
   }
-  const hubId = typeof reply.hubId === 'string' && isValidHubId(reply.hubId) ? reply.hubId : undefined;
+  const hubId = isValidHubId(reply.hubId) ? reply.hubId : undefined;
   const pubkey = normalizePubkeyHex(reply.pubkey);
   const deviceId = typeof reply.device?.id === 'string' && reply.device.id ? reply.device.id : undefined;
   if (!hubId || !pubkey) {
@@ -200,25 +206,14 @@ export async function runSshPairing(ctx: HubPairingContext, args: PairSshArgs): 
     };
   }
 
-  let saved: StoredHubRecord;
-  try {
-    saved = await ctx.store.upsert({
-      id: hubId,
-      name: displayName,
-      address,
-      pubkey,
-      notifications: true,
-      ...(deviceId ? { deviceId } : {}),
-    });
-  } catch (err) {
-    if (err instanceof HubKeyMismatchError) {
-      return { ok: false, error: 'key_mismatch', message: err.message };
-    }
-    return { ok: false, error: 'save_failed', message: err instanceof Error ? err.message : String(err) };
-  }
-
-  await ctx.connect(saved.id);
-  return { ok: true, status: 'paired', hub: ctx.summaryOf(ctx.store.get(saved.id) ?? saved) };
+  return saveSshPair(ctx, {
+    id: hubId,
+    name: displayName,
+    address,
+    pubkey,
+    notifications: true,
+    ...(deviceId ? { deviceId } : {}),
+  });
 }
 
 async function submitRestrictedPairRequest(
@@ -260,7 +255,7 @@ async function submitRestrictedPairRequest(
 
   try {
     if (session.mode === 'pairing') {
-      const submitted = await submitHublinkPairRequest(session, { deviceName, deviceClass: 'desktop' });
+      const submitted = await submitHublinkPairRequest(session, { deviceName });
       if (!submitted.ok) {
         return { ok: false, error: submitted.error, message: submitted.message };
       }
@@ -268,45 +263,14 @@ async function submitRestrictedPairRequest(
       if (!isValidHubId(hubId)) {
         return { ok: false, error: 'invalid_pair_reply', message: 'Invalid hubId in pair request reply' };
       }
-      try {
-        await ctx.store.upsert({
-          id: hubId,
-          name: displayName,
-          address,
-          pubkey: pinnedHex,
-          notifications: true,
-        });
-      } catch (err) {
-        if (err instanceof HubKeyMismatchError) return { ok: false, error: 'key_mismatch', message: err.message };
-        throw err;
-      }
-      const rt = ctx.ensureRuntime(hubId);
-      rt.state = 'pairing';
-      rt.errorCode = 'pending_approval';
-      rt.error = 'Awaiting administrator approval on remote Hub.';
-      ctx.emitStatus(hubId);
-      return {
-        ok: true,
-        status: 'pending_approval',
-        hubId,
-        requestId: submitted.request.id,
-        expiresAt: submitted.request.expiresAt,
-      };
+      return await saveSshPair(ctx, { id: hubId, name: displayName, address, pubkey: pinnedHex, notifications: true }, submitted.request);
     }
     // Already paired and approved on the remote Hub: its id from /api/devices.
     const hubId = await lookupHubIdOver(session);
     if (!hubId) {
       return { ok: false, error: 'already_paired', message: 'Device is already paired on this Hub.' };
     }
-    const saved = await ctx.store.upsert({
-      id: hubId,
-      name: displayName,
-      address,
-      pubkey: pinnedHex,
-      notifications: true,
-    });
-    await ctx.connect(saved.id);
-    return { ok: true, status: 'paired', hub: ctx.summaryOf(ctx.store.get(saved.id) ?? saved) };
+    return await saveSshPair(ctx, { id: hubId, name: displayName, address, pubkey: pinnedHex, notifications: true });
   } finally {
     session.close('pairing done');
   }
@@ -331,12 +295,8 @@ export async function runCodeOfferPairing(ctx: HubPairingContext, args: PairOffe
       handshakeTimeoutMs: ctx.opts.handshakeTimeoutMs,
       ...ctx.opts.pairTiming,
       dial: (address, o) => ctx.dialAddress(address, 'pairing', o.onStderr, { signal: o.signal, timeoutMs: o.timeoutMs }),
-      save: (record) => ctx.store.upsert(record),
-      connect: async (hubId) => {
-        await ctx.connect(hubId);
-        const rec = ctx.store.get(hubId);
-        return rec ? ctx.summaryOf(rec) : undefined;
-      },
+      save: ctx.save,
+      connect: ctx.connect,
       lookupHubId: lookupHubIdOver,
     },
   );

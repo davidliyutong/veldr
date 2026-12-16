@@ -27,7 +27,7 @@ if (!['arm64', 'x64'].includes(arch)) throw new Error(`Unsupported architecture:
 //     Windows and Linux) deploys the exact same verified Stage 1 binaries as
 //     the CLI;
 //   - licenses/: third-party notices extracted from Stage 1;
-//   - ui/: the built web UI without source maps (web/dist, or STAGE1_UI),
+//   - ui/: the built web UI without source maps (renderer/dist, or STAGE1_UI),
 //     packed into app.asar/ui, from where the shell serves its windows
 //     (src/uiAssets.ts); its licenses.md holds the notices of what the UI
 //     bundles.

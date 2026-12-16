@@ -1,0 +1,17 @@
+{
+  "id": "databases",
+  "order": 68,
+  "ui": "lazy",
+  "hub": "factory",
+  "operation": "databases",
+  "hubOrder": 66,
+  "machine": true,
+  "machineOrder": 165,
+  "shortcuts": [
+    {
+      "id": "databases.open",
+      "section": "tab",
+      "order": 60
+    }
+  ]
+}

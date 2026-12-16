@@ -1,10 +1,16 @@
 // Bounded in-memory diagnostic ring buffer for the Electron desktop shell.
-// Scrubbed on ingest through web/src/lib/redact (shared spec/redaction.json)
+// Scrubbed on ingest through @workspace/redaction (shared spec/redaction.json)
 // and exposed over HOST_ENDPOINTS so the Output panel can surface hub stderr,
 // hublink dial errors, forward errors, and renderer crashes even when the local
 // or remote hub is offline or crash-looping.
-import { CONTRACT_LIMITS, type ShellDiagnosticEntry, type ShellDiagnosticLevel } from '../../web/src/host/contract';
-import { defaultRedactor, type Redactor } from '../../web/src/lib/redact';
+import {
+  CONTRACT_LIMITS,
+  partitionEvidence,
+  type PartitionEvidence,
+  type ShellDiagnosticEntry,
+  type ShellDiagnosticLevel,
+} from '@workspace/desktop-contract';
+import { defaultRedactor, type Redactor } from '@workspace/redaction';
 
 export const DEFAULT_SHELL_MAX_ENTRIES = 1_000;
 export const DEFAULT_SHELL_MAX_BYTES = 2 * 1024 * 1024;
@@ -14,6 +20,7 @@ export interface ShellDiagnosticsOptions {
   readonly maxBytes?: number;
   readonly redactor?: Redactor;
   readonly now?: () => Date;
+  readonly tick?: () => number;
 }
 
 export interface ShellDiagnosticInput {
@@ -22,6 +29,7 @@ export interface ShellDiagnosticInput {
   readonly code?: string;
   readonly message: string;
   readonly detail?: string;
+  readonly partition?: PartitionEvidence;
 }
 
 interface StoredShellEntry {
@@ -40,7 +48,7 @@ export function inferShellLogLevel(line: string, fallback: ShellDiagnosticLevel 
 }
 
 function estimateBytes(e: ShellDiagnosticEntry): number {
-  let bytes = 80;
+  let bytes = 128 + (e.partition ? 128 : 0);
   bytes += Buffer.byteLength(e.channel, 'utf8');
   bytes += Buffer.byteLength(e.message, 'utf8');
   if (e.code) bytes += Buffer.byteLength(e.code, 'utf8');
@@ -58,11 +66,14 @@ export class ShellDiagnostics {
   private readonly partials = new Map<string, string>();
   private totalBytes = 0;
   private seq = 0;
+  private evicted = 0;
+  private readonly tick: () => number;
 
   constructor(opts: ShellDiagnosticsOptions = {}) {
     this.maxEntries = Math.max(1, opts.maxEntries ?? DEFAULT_SHELL_MAX_ENTRIES);
     this.maxBytes = Math.max(1024, opts.maxBytes ?? DEFAULT_SHELL_MAX_BYTES);
     this.redactor = opts.redactor ?? defaultRedactor;
+    this.tick = opts.tick ?? (() => performance.now());
     this.now = opts.now ?? (() => new Date());
   }
 
@@ -81,15 +92,21 @@ export class ShellDiagnostics {
 
   /** Records one redacted diagnostic entry into the bounded ring buffer. */
   record(input: ShellDiagnosticInput): ShellDiagnosticEntry {
-    const channel = input.channel.replace(CONTROL_CHARS, '').slice(0, CONTRACT_LIMITS.maxDiagnosticChannelLen) || 'shell';
+    const channel =
+      this.redactor.redactText(input.channel).replace(CONTROL_CHARS, '').slice(0, CONTRACT_LIMITS.maxDiagnosticChannelLen) || 'shell';
     const message = this.redactor.redactText(input.message, { maxBytes: CONTRACT_LIMITS.maxDiagnosticMessageLen });
     const detail =
       input.detail !== undefined && input.detail !== ''
         ? this.redactor.redactText(input.detail, { maxBytes: CONTRACT_LIMITS.maxDiagnosticDetailLen })
         : undefined;
-    const rawCode = input.code ? input.code.replace(CONTROL_CHARS, '').slice(0, CONTRACT_LIMITS.maxDiagnosticCodeLen) : '';
+    const rawCode = input.code
+      ? this.redactor.redactText(input.code).replace(CONTROL_CHARS, '').slice(0, CONTRACT_LIMITS.maxDiagnosticCodeLen)
+      : '';
     const code = rawCode || undefined;
+    const partition = channel === 'shell:hublink' ? partitionEvidence(input.partition) : undefined;
     const entry: ShellDiagnosticEntry = {
+      tickMs: Math.round(this.tick()),
+      ...(partition ? { partition } : {}),
       seq: ++this.seq,
       at: this.now().toISOString(),
       channel,
@@ -104,7 +121,9 @@ export class ShellDiagnostics {
     while (this.ring.length > this.maxEntries || (this.ring.length > 1 && this.totalBytes > this.maxBytes)) {
       const dropped = this.ring.shift()!;
       this.totalBytes -= dropped.bytes;
+      this.evicted++;
     }
+    entry.evicted = this.evicted;
     for (const fn of this.listeners) {
       try {
         fn(entry);
@@ -160,10 +179,12 @@ export class ShellDiagnostics {
   }
 
   /** Clears retained entries while keeping monotonic seq numbers. */
-  clear(): void {
+  clear(): number {
     this.ring.length = 0;
     this.partials.clear();
     this.totalBytes = 0;
+    this.evicted = 0;
+    return this.seq;
   }
 
   subscribe(fn: (entry: ShellDiagnosticEntry) => void): () => void {

@@ -5,7 +5,7 @@
 // top is a bar in the bars' grey (ui/appBar.css), so the bars the platform
 // paints above it take that grey and continue it; the splash takes the
 // page's background. Read by vite.config.ts when the app is built.
-import tokens from '../../../spec/tokens.json';
+import tokens from '../../../spec/tokens.json' with { type: 'json' };
 import { APP_NAME } from '../brand.ts';
 import { en } from '../i18n/en.ts';
 

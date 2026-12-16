@@ -1,20 +1,22 @@
+// @state browser-profiles | Local hub and profile | configuration or directory identity changes | synchronize with a verified profile list | require confirmed removal and matching partition | Hub profile manifest
+// @state-input web-profiles | Catalog changes invalidate permitted views and outstanding deletion receipts
 // Desktop Web Apps support:
 // 1. Profile partition whitelist synced from the built-in Hub's `/api/web-apps`,
 //    refusing unknown or deleted profiles, clearing partitions when a profile is
-//    deleted, and deleting orphaned `profile-*` directories on startup.
+//    explicitly deleted.
 // 2. Bounded local favicon cache (at most 64 icons, each at most 32 KiB) for
 //    native browser views' `page-favicon-updated` events.
 import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
-import { sniffWebAppIconMime } from '../../backend/kernel/webapps/icons';
-import { CONTRACT_LIMITS, type BrowserViewError, type ProfileSyncResult } from '../../web/src/host/contract';
+import { join, resolve } from 'node:path';
+import { capturePartition } from './partition';
+import { sniffWebAppIconMime } from '../../plugins/browser/shared/contract';
+import { CONTRACT_LIMITS, type BrowserViewError, type EndpointParams, type ProfileSyncResult } from '@workspace/desktop-contract';
 import {
   BROWSER_PARTITION,
   DEFAULT_BROWSER_USER_AGENT_MODE,
   isBrowserUserAgentMode,
   isValidProfileId,
-  PROFILE_DIR_PREFIX,
   profilePartition,
   safeWebUrl,
   type BrowserUserAgentMode,
@@ -39,65 +41,6 @@ export interface HubWebAppsLink {
   fetch(path: string, init?: RequestInit): Promise<{ ok: boolean; json(): Promise<unknown> }>;
 }
 
-export interface ProfilePartitionCleaner {
-  /** Destroys any live views using `profileId`, clears session storage/cache,
-   * and removes the partition directory on disk. */
-  clearProfilePartition(profileId: string): Promise<void>;
-}
-
-/** Removes `<userDataDir>/Partitions/profile-<id>` for any `profile-*` directory
- * that is not present in `allowedProfiles`. Never follows symlinks and verifies
- * strict containment inside `Partitions/`. Returns removed directory names. */
-export function cleanupOrphanedProfileDirs(
-  userDataDir: string,
-  allowedProfiles: ReadonlySet<string>,
-  platform: string = process.platform,
-): string[] {
-  if (!userDataDir) return [];
-  const partitionsDir = resolve(join(userDataDir, 'Partitions'));
-  let entries;
-  try {
-    entries = readdirSync(partitionsDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const caseInsensitive = platform === 'darwin' || platform === 'win32';
-  const allowedLower = caseInsensitive ? new Set([...allowedProfiles].map((id) => id.toLowerCase())) : undefined;
-  const removed: string[] = [];
-
-  for (const entry of entries) {
-    if (!entry.name.startsWith(PROFILE_DIR_PREFIX)) continue;
-    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-    const id = entry.name.slice(PROFILE_DIR_PREFIX.length);
-    const keep = allowedProfiles.has(id) || (allowedLower !== undefined && allowedLower.has(id.toLowerCase()));
-    if (keep) continue;
-    const full = resolve(partitionsDir, entry.name);
-    if (!full.startsWith(partitionsDir + sep)) continue;
-    try {
-      rmSync(full, { recursive: true, force: true });
-      removed.push(entry.name);
-    } catch {
-      // ignore locked/in-use files during startup sweep
-    }
-  }
-  return removed;
-}
-
-/** Removes `<userDataDir>/Partitions/profile-<profileId>` safely (no traversal,
- * no symlink traversal). */
-export function removeProfilePartitionDir(userDataDir: string, profileId: string): boolean {
-  if (!userDataDir || !isValidProfileId(profileId)) return false;
-  const partitionsDir = resolve(join(userDataDir, 'Partitions'));
-  const target = resolve(partitionsDir, `${PROFILE_DIR_PREFIX}${profileId}`);
-  if (!target.startsWith(partitionsDir + sep)) return false;
-  try {
-    rmSync(target, { recursive: true, force: true });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** Parses valid whitelisted profile IDs from a `GET /api/web-apps` payload. */
 export function parseWebAppsProfileIds(reply: unknown): string[] | undefined {
   if (typeof reply !== 'object' || reply === null) return undefined;
@@ -109,10 +52,9 @@ export function parseWebAppsProfileIds(reply: unknown): string[] | undefined {
     if (typeof item !== 'object' || item === null) return undefined;
     const id = (item as { id?: unknown }).id;
     if (typeof id !== 'string' || !isValidProfileId(id)) return undefined;
-    if (!seen.has(id)) {
-      seen.add(id);
-      out.push(id);
-    }
+    if (seen.has(id)) return undefined;
+    seen.add(id);
+    out.push(id);
   }
   return out;
 }
@@ -129,7 +71,7 @@ export interface SyncedWebApp {
 }
 
 /** Parses the apps of a `GET /api/web-apps` payload (as the built-in Hub
- * validated them: backend/kernel/webapps/store.ts), or undefined when one does
+ * validated them: plugins/browser/hub/webapps/store.ts), or undefined when one does
  * not read, so that a sync fails closed. */
 export function parseWebAppsApps(reply: unknown): SyncedWebApp[] | undefined {
   if (typeof reply !== 'object' || reply === null) return undefined;
@@ -179,6 +121,7 @@ export interface ProfileWhitelistOptions {
   hub: HubWebAppsLink;
   userDataDir: string;
   platform?: string;
+  onProfileDisabled?: (profileId: string) => void;
   onProfileRemoved?: (profileId: string) => Promise<void> | void;
   /** Called after each successful sync with the apps it read (user agents, icons). */
   onAppsSynced?: (apps: readonly SyncedWebApp[]) => void;
@@ -186,22 +129,28 @@ export interface ProfileWhitelistOptions {
 
 /** Authoritative main-process whitelist of browser identity profiles read from
  * the built-in Hub's `/api/web-apps`. Refuses views for unknown or deleted
- * profiles, cleans removed partitions immediately, and sweeps orphaned
- * `profile-*` directories once the initial sync succeeds. */
+ * profiles. Only an explicit committed deletion may clear site data. */
 export class ProfileWhitelist {
   private readonly allowed = new Set<string>();
   private readonly deleted = new Set<string>();
   private syncedApps: readonly SyncedWebApp[] = [];
   private userAgentModes = new Map<string, BrowserUserAgentMode>();
-  private synced = false;
-  private startupCleaned = false;
+  // Permission, revision and removal receipt come from one successful read.
+  private catalog?: {
+    digest?: string;
+    rev?: number;
+    removal?: { profileId: string; removalId: string };
+  };
+  private attemptedRemoval?: string;
+  private readonly clearing = new Set<string>();
   private syncing?: Promise<ProfileSyncResult>;
+  private refreshPending = false;
 
   constructor(private readonly o: ProfileWhitelistOptions) {}
 
-  /** Whether the whitelist has completed at least one successful sync. */
+  /** Whether the last whitelist refresh succeeded. */
   get isSynced(): boolean {
-    return this.synced;
+    return !!this.catalog;
   }
 
   /** Snapshot of currently allowed profile IDs. */
@@ -228,17 +177,35 @@ export class ProfileWhitelist {
     if (!profileId) return { ok: true, partition: BROWSER_PARTITION };
     const part = profilePartition(profileId);
     if (!part) return { ok: false, error: 'unknown_profile' };
-    if (this.allowed.has(profileId)) return { ok: true, partition: part, profile: profileId };
+    if (this.catalog && this.allowed.has(profileId) && !this.clearing.has(profileId))
+      return { ok: true, partition: part, profile: profileId };
     if (this.deleted.has(profileId)) return { ok: false, error: 'deleted_profile' };
     return { ok: false, error: 'unknown_profile' };
   }
 
   /** Fetches `/api/web-apps` from the built-in Hub, updates the whitelist,
-   * sweeps orphaned `profile-*` directories on first successful sync, and
-   * clears any partitions removed since the previous sync. */
+   * and disables views for profiles no longer listed. */
   sync(): Promise<ProfileSyncResult> {
-    if (this.syncing) return this.syncing;
-    const run = this.doSync().finally(() => {
+    if (this.syncing) {
+      this.refreshPending = true;
+      return this.syncing;
+    }
+    // A broadcast can arrive after the Hub read the first snapshot. Drain
+    // that invalidation before any caller acts on the result.
+    const refresh = async () => {
+      let result: ProfileSyncResult;
+      do {
+        this.refreshPending = false;
+        result = await this.doSync();
+        if (!result.ok && !this.refreshPending) {
+          const wasSynced = this.catalog;
+          this.catalog = undefined;
+          if (wasSynced) for (const id of this.allowed) this.o.onProfileDisabled?.(id);
+        }
+      } while (this.refreshPending);
+      return result;
+    };
+    const run = refresh().finally(() => {
       if (this.syncing === run) this.syncing = undefined;
     });
     this.syncing = run;
@@ -248,17 +215,35 @@ export class ProfileWhitelist {
   private async doSync(): Promise<ProfileSyncResult> {
     let ids: string[] | undefined;
     let apps: SyncedWebApp[] | undefined;
+    let catalog: typeof this.catalog;
     try {
-      const res = await this.o.hub.fetch('/api/web-apps', { signal: AbortSignal.timeout(5_000) });
+      const res = await this.o.hub.fetch('/api/web-apps?cleanup=explicit', { signal: AbortSignal.timeout(5_000) });
       if (!res.ok) return { ok: false, profiles: this.list() };
       const reply = await res.json();
+      if (!reply || typeof reply !== 'object' || !('version' in reply) || reply.version !== 1 || !('apps' in reply))
+        return { ok: false, profiles: this.list() };
+      catalog = {
+        digest: 'digest' in reply && typeof reply.digest === 'string' ? reply.digest : undefined,
+        rev: 'rev' in reply && typeof reply.rev === 'number' ? reply.rev : undefined,
+        removal:
+          'removedProfile' in reply &&
+          typeof reply.removedProfile === 'string' &&
+          'removalId' in reply &&
+          typeof reply.removalId === 'string' &&
+          /^[0-9a-f]{64}$/.test(reply.removalId)
+            ? { profileId: reply.removedProfile, removalId: reply.removalId }
+            : undefined,
+      };
       ids = parseWebAppsProfileIds(reply);
       apps = parseWebAppsApps(reply);
     } catch {
       return { ok: false, profiles: this.list() };
     }
-    if (!ids || !apps) return { ok: false, profiles: this.list() };
+    if (!ids || !apps || apps.some((a) => a.profile && !ids?.includes(a.profile))) return { ok: false, profiles: this.list() };
 
+    // A newer invalidation arrived before this reply. Avoid exposing stale
+    // permissions to onAppsSynced, even for the duration of the next fetch.
+    if (this.refreshPending) return { ok: true, profiles: this.list() };
     const next = new Set(ids);
     const removed: string[] = [];
     for (const prev of this.allowed) {
@@ -273,17 +258,10 @@ export class ProfileWhitelist {
     for (const id of removed) this.deleted.add(id);
     this.syncedApps = apps;
     this.userAgentModes = profileUserAgentModes(apps);
-    this.synced = true;
+    this.catalog = catalog;
     this.o.onAppsSynced?.(apps);
 
-    if (!this.startupCleaned) {
-      this.startupCleaned = true;
-      cleanupOrphanedProfileDirs(this.o.userDataDir, this.allowed, this.o.platform);
-    }
-    for (const id of removed) {
-      await this.o.onProfileRemoved?.(id);
-      removeProfilePartitionDir(this.o.userDataDir, id);
-    }
+    for (const id of removed) this.o.onProfileDisabled?.(id);
     return { ok: true, profiles: this.list() };
   }
 
@@ -291,30 +269,45 @@ export class ProfileWhitelist {
    * given its partition: the Default profile's (`''`, `persist:browser`) or
    * a profile the whitelist has after a refresh from `/api/web-apps`; any
    * other id clears nothing. */
-  async clearData(profileId: string, clear: (partition: string) => Promise<void>): Promise<boolean> {
-    if (profileId === '') {
-      await clear(BROWSER_PARTITION);
-      return true;
-    }
-    const part = profilePartition(profileId);
-    if (!part) return false;
-    const synced = await this.sync();
-    if (!synced.ok || !this.allowed.has(profileId)) return false;
-    await clear(part);
-    return true;
+  async clearData(target: EndpointParams<'profiles.clearData'>, clear: (partition: string) => Promise<boolean>): Promise<boolean> {
+    if (target === '') return clear(BROWSER_PARTITION);
+    // A remove and recreate can restore the exact same digest.
+    const part = profilePartition(target.profileId);
+    if (!part || !(await this.sync()).ok || this.syncing) return false;
+    if (this.catalog?.digest !== target.digest || this.catalog.rev !== target.rev || !this.resolve(target.profileId).ok) return false;
+    return clear(part);
   }
 
-  /** Refreshes the whitelist from `/api/web-apps` and clears/deletes the
-   * partition for `profileId` provided it is no longer in the active whitelist. */
-  async deletePartition(profileId: string): Promise<boolean> {
+  /** Confirm the explicit deletion and the partition identity around
+   * asynchronous session cleanup. */
+  async deletePartition(profileId: string, removalId: string): Promise<boolean> {
     if (!isValidProfileId(profileId)) return false;
-    const synced = await this.sync();
-    if (!synced.ok) return false;
-    if (this.allowed.has(profileId)) return false;
-    this.deleted.add(profileId);
-    await this.o.onProfileRemoved?.(profileId);
-    removeProfilePartitionDir(this.o.userDataDir, profileId);
-    return true;
+    if (this.clearing.has(profileId)) return false;
+    const partition = capturePartition(this.o.userDataDir, 'profile', profileId);
+    this.clearing.add(profileId);
+    try {
+      const confirmed = async () => {
+        if (this.syncing) await this.syncing;
+        const result = await this.sync();
+        return (
+          result.ok &&
+          this.catalog?.removal?.profileId === profileId &&
+          this.catalog.removal.removalId === removalId &&
+          !result.profiles.some((id) => id.toLowerCase() === profileId.toLowerCase())
+        );
+      };
+      if (!(await confirmed()) || this.attemptedRemoval === removalId) return false;
+      // The built-in hub exposes only its latest removal. Consume it before
+      // touching storage, even if a replacement made this attempt unsafe.
+      this.attemptedRemoval = removalId;
+      if (!partition?.current()) return false;
+      this.deleted.add(profileId);
+      await this.o.onProfileRemoved?.(profileId);
+      if (!(await confirmed())) return false;
+      return partition.remove();
+    } finally {
+      this.clearing.delete(profileId);
+    }
   }
 }
 

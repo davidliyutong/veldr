@@ -1,0 +1,31 @@
+/* A plugin as a settings row (PluginsPage.tsx PluginItem): its icon
+   before its name, its settings button and switch at the end. */
+.plugin-item .setting-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.plugin-item .plugin-icon {
+  width: 1.2rem;
+  height: 1.2rem;
+  flex: none;
+  color: var(--fg-dim);
+}
+.plugin-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.plugin-header.off .plugin-icon {
+  opacity: 0.6;
+}
+/* The Plugins page's filter. */
+.plugins-filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0;
+  color: var(--fg-dim);
+}

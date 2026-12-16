@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { decodeEndpointResult } from '../../web/src/host/contract';
-import { createRedactor } from '../../web/src/lib/redact';
+import { decodeEndpointResult } from '@workspace/desktop-contract';
+import { createRedactor } from '@workspace/redaction';
 import { channels } from './bridge';
 import { BrowserHost } from './browserHost';
 import { ShellDiagnostics, type ShellDiagnosticInput } from './diagnostics';
@@ -47,6 +47,22 @@ test('ShellDiagnostics bounds entries and bytes, buffers multiline chunks, and r
   off();
   diag.clear();
   assert.equal(diag.size, 0);
+});
+
+test('shell evidence preserves the clear boundary and only the declared partition fields', () => {
+  const diag = new ShellDiagnostics({ maxEntries: 1, tick: () => 9.7 });
+  const partition = { catalog: 'complete', outcome: 'removed', count: 1, path: 'private' } as const;
+  diag.record({ channel: 'shell:hublink', message: 'one', level: 'info' });
+  const event = diag.record({ channel: 'shell:hublink', message: 'two', level: 'info', partition });
+  assert.deepEqual(event.partition, { catalog: 'complete', outcome: 'removed', count: 1 });
+  assert.equal(event.tickMs, 10);
+  assert.equal(event.evicted, 1);
+  assert.equal(decodeEndpointResult('diagnostics.list', diag.list()).ok, true);
+  assert.equal(decodeEndpointResult('diagnostics.list', [{ ...event, partition: { ...partition, outcome: 'unknown' } }]).ok, false);
+  assert.equal(diag.clear(), 2);
+  const next = diag.record({ channel: 'shell:hub', message: 'three', level: 'info' });
+  assert.equal(next.evicted, 0);
+  assert.equal(next.seq, 3);
 });
 
 test('ShellDiagnostics strips control characters from channel and code so diagnostics.list IPC decode always succeeds', () => {
@@ -278,4 +294,16 @@ test('VscodeHost captures render-process-gone and did-fail-load, hides view, emi
   assert.equal(recorded.length, 2);
   assert.equal(recorded[1]!.level, 'warn');
   host.dispose();
+});
+
+test('scrubs registered values in the shell channel and error code before publication', () => {
+  const diagnostics = new ShellDiagnostics();
+  const secret = 'registered-probe-value-2345689';
+  const off = diagnostics.registerSecret(secret);
+  try {
+    const entry = diagnostics.record({ channel: 'shell:' + secret, code: secret, message: secret, level: 'warn' });
+    assert.ok(!JSON.stringify(entry).includes(secret));
+  } finally {
+    off();
+  }
 });

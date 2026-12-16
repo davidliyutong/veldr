@@ -93,8 +93,7 @@ export function translationKeys(i: RegistryInput): string[] {
   ]);
 }
 
-/** spec/generated/registry.json's content. */
-export function buildRegistry(i: RegistryInput): string {
+function registryDocument(i: RegistryInput) {
   const settings = new Settings('', { modules: i.modules });
   const keys = new Keybindings('', { commands: i.commands });
   const settingKeys = sorted(settings.defs().map((d) => d.key));
@@ -115,7 +114,13 @@ export function buildRegistry(i: RegistryInput): string {
     settingOwners: Object.fromEntries(settingKeys.map((k) => [k, settings.lookup(k)!.owner])),
     settings: Object.fromEntries(settingKeys.map((k) => [k, settings.lookup(k)!.default])),
   };
-  return JSON.stringify(doc, null, 2) + '\n';
+  return doc;
+}
+
+const serialize = (doc: unknown) => JSON.stringify(doc, null, 2) + '\n';
+
+export function buildRegistry(i: RegistryInput): string {
+  return serialize(registryDocument(i));
 }
 
 /** The values a setting takes, for the reference. */
@@ -214,7 +219,11 @@ export function updateRegistry(root: string, i: RegistryInput, check = false): s
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, want);
   };
-  update('spec/generated/registry.json', buildRegistry(i));
+  const doc = registryDocument(i);
+  update('spec/generated/registry.json', serialize(doc));
+  // Shared inputs must not depend on the desktop's commands or plugin catalogs.
+  const settings = Object.fromEntries(Object.entries(doc.settings).filter(([key]) => key.startsWith('terminal.')));
+  update('spec/generated/session.json', serialize({ agents: doc.agents, settings }));
   update('docs/reference.md', fillReference(readFileSync(join(root, 'docs/reference.md'), 'utf8'), i));
   return stale;
 }

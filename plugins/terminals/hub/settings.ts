@@ -1,0 +1,53 @@
+// The terminals feature's backend settings: whether new terminals on SSH
+// machines inherit SSH_CONNECTION/SSH_CLIENT (terminal.sshEnv) and which
+// terminal core a machine starts when none runs (machines.terminalCore).
+import { z } from '../../../backend/shared/vendor/zod.ts';
+import { bool, defineModule, enumOf } from '../../../backend/kernel/config/settings/index.ts';
+
+/** Read by the hub: whether the new terminals of an ssh machine get the
+ * variables of its ssh session (SSH_CONNECTION, SSH_CLIENT). */
+export const SSH_ENV = 'terminal.sshEnv';
+
+/** Which terminal core a machine starts when none runs (docs/features/21):
+ * auto is the node's own wherever its build has a pty-holder. A core that
+ * runs is kept whatever this says; stopping it ends its terminals. */
+export const TERMINAL_CORE = 'machines.terminalCore';
+export const TERMINAL_CORES = ['auto', 'internal'] as const;
+
+// Declared identically to UI's 'terminal' and features/machines' 'machines'
+// sections; Settings' definitions() deduplicates matching section records
+// (just as PURPOSES_SECTION is shared across providers, chat and ai).
+export const TERMINAL_SECTION = { id: 'terminal', order: 30, domain: 'terminal' } as const;
+export const MACHINES_SECTION = { id: 'machines', order: 95, domain: 'system' } as const;
+
+const core = enumOf(TERMINAL_CORES, {
+  owner: 'backend',
+  default: 'auto',
+  section: 'machines',
+  scope: 'machine',
+  order: 60,
+  effect: 'coreStart',
+  advanced: true,
+  usage:
+    'a running terminal service stays in use. Packaged builds start the built-in service when none runs. Automatic also supports development builds without a pty-holder',
+});
+
+export const settings = defineModule({
+  sections: [TERMINAL_SECTION, MACHINES_SECTION],
+  settings: {
+    [SSH_ENV]: bool({
+      owner: 'backend',
+      default: true,
+      scope: 'remote-machine',
+      section: 'terminal',
+      group: 'behavior',
+      order: 105,
+    }),
+    [TERMINAL_CORE]: {
+      ...core,
+      // Older files and clients can name the external core. Canonicalize
+      // at the boundary without rewriting unrelated JSONC or comments.
+      schema: z.preprocess((v) => (v === 'herdr-core' ? 'internal' : v), core.schema),
+    },
+  },
+});

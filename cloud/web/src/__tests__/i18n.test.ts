@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { ApiError } from '../api/client.ts';
 import { APP_NAME, APP_SLUG } from '../brand.ts';
 import { en, type MessageKey } from '../i18n/en.ts';
-import { detectLocale, formatErrorMessage, translate } from '../i18n/index.tsx';
+import { formatErrorMessage, translate } from '../i18n/index.tsx';
 import { zhCN } from '../i18n/zh-CN.ts';
 import { resolveSafeRedirect } from '../pages/Login.tsx';
 
@@ -29,11 +29,7 @@ describe('i18n parity and brand hygiene', () => {
     }
   });
 
-  it('detects locale and formats API errors in both languages', () => {
-    expect(detectLocale('zh-CN', ['en-US'])).toBe('zh-CN');
-    expect(detectLocale(null, ['zh-Hans-CN', 'en'])).toBe('zh-CN');
-    expect(detectLocale(null, ['fr-FR'])).toBe('en');
-
+  it('formats API errors in both languages', () => {
     expect(translate('en', 'setup.title', { name: 'Demo Cloud' })).toBe('Set up Demo Cloud');
     expect(translate('zh-CN', 'setup.title', { name: 'Demo Cloud' })).toBe('初始化 Demo Cloud');
 

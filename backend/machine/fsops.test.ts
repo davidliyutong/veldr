@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
-import yauzl from 'yauzl';
+import { zipEntries } from '#shared/testdata/zip.ts';
 import { ChunkReader, Op, type Stat } from '#shared/proto/agentproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
 import { archiveNames } from './fsops.ts';
@@ -17,32 +17,12 @@ afterEach(async () => {
 /** The entries of a zip: files and links by content ("-> target"),
  * directories as "/", and their modes. */
 async function readZip(b: Buffer): Promise<{ files: Record<string, string>; modes: Record<string, number> }> {
-  const zip = await new Promise<yauzl.ZipFile>((res, rej) => yauzl.fromBuffer(b, { lazyEntries: true }, (e, z) => (e ? rej(e) : res(z!))));
   const files: Record<string, string> = {};
   const modes: Record<string, number> = {};
-  await new Promise<void>((resolve, reject) => {
-    zip.on('end', resolve).on('error', reject);
-    zip.on('entry', (e: yauzl.Entry) => {
-      const mode = (e.externalFileAttributes >>> 16) & 0xffff;
-      modes[e.fileName] = mode;
-      if (e.fileName.endsWith('/')) {
-        files[e.fileName] = '/';
-        return zip.readEntry();
-      }
-      zip.openReadStream(e, (err, s) => {
-        if (err) return reject(err);
-        const parts: Buffer[] = [];
-        s!
-          .on('data', (d: Buffer) => parts.push(d))
-          .on('end', () => {
-            const c = Buffer.concat(parts).toString();
-            files[e.fileName] = (mode & 0o170000) === 0o120000 ? `-> ${c}` : c;
-            zip.readEntry();
-          });
-      });
-    });
-    zip.readEntry();
-  });
+  for (const { name, mode, body } of await zipEntries(b)) {
+    modes[name] = mode;
+    files[name] = name.endsWith('/') ? '/' : (mode & 0o170000) === 0o120000 ? `-> ${body}` : body;
+  }
   return { files, modes };
 }
 

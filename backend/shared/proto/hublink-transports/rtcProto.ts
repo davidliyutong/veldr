@@ -8,8 +8,9 @@
 //   [6..9]  sid    : uint32be  (session id; 0 for process-level control frames)
 //   [10..]  body   : Uint8Array (JSON for Cmd/Event, raw bytes for Data, uint64be for Pause/Drain, uint32be for Credit)
 
+import { LENGTH_PREFIX_BYTES, LengthPrefixedFrames } from '../lengthPrefix';
 export const RTC_PROTOCOL_VERSION = 1;
-export const RTC_LENGTH_PREFIX_SIZE = 4;
+export const RTC_LENGTH_PREFIX_SIZE = LENGTH_PREFIX_BYTES;
 export const RTC_HEADER_SIZE = 6;
 export const RTC_MAX_FRAME_PAYLOAD = 1 << 20; // 1 MiB
 export const RTC_CREDIT_BODY_SIZE = 4;
@@ -195,109 +196,40 @@ export function decodeBackpressureAmount(body: Uint8Array): number {
   return val > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(val);
 }
 
-/** Incrementally decodes binary stdio frames from arbitrary stream chunks. */
-export class RtcFrameDecoder {
-  private readonly chunks: Buffer[] = [];
-  private offset = 0;
-  private buffered = 0;
+export class RtcFrameDecoder extends LengthPrefixedFrames<RtcStdioFrame> {
   readonly maxPayload: number;
 
   constructor(maxPayload: number = RTC_MAX_FRAME_PAYLOAD) {
+    super();
     if (!Number.isInteger(maxPayload) || maxPayload <= 0 || maxPayload > RTC_MAX_FRAME_PAYLOAD) {
       throw new RangeError(`invalid maxPayload ${maxPayload}`);
     }
     this.maxPayload = maxPayload;
   }
 
-  get pendingBytes(): number {
-    return this.buffered;
-  }
-
-  push(chunk: Uint8Array, onFrame: (frame: RtcStdioFrame) => void): void {
-    if (chunk.byteLength === 0) return;
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    this.chunks.push(buf);
-    this.buffered += buf.length;
-
-    while (this.buffered >= RTC_LENGTH_PREFIX_SIZE) {
-      const totalLen = this.peekU32BE();
-      if (totalLen < RTC_HEADER_SIZE) {
-        throw new RtcFramingError('frame_too_short', `rtc stdio frame length ${totalLen} < header size ${RTC_HEADER_SIZE}`);
-      }
-      if (totalLen > RTC_HEADER_SIZE + this.maxPayload) {
-        throw new RtcFramingError('frame_too_large', `rtc stdio frame length ${totalLen} exceeds max ${RTC_HEADER_SIZE + this.maxPayload}`);
-      }
-      const wireLen = RTC_LENGTH_PREFIX_SIZE + totalLen;
-      if (this.buffered < wireLen) break;
-
-      this.consume(RTC_LENGTH_PREFIX_SIZE);
-      const raw = this.consume(totalLen);
-      const type = raw[0]!;
-      if (!isValidRtcFrameType(type)) {
-        throw new RtcFramingError('unknown_frame_type', `unknown rtc stdio frame type 0x${type.toString(16)}`);
-      }
-      const lane = raw[1]!;
-      if (
-        (type === RtcFrameType.Data || type === RtcFrameType.Pause || type === RtcFrameType.Drain || type === RtcFrameType.Credit) &&
-        !isValidRtcLaneId(lane)
-      ) {
-        throw new RtcFramingError('invalid_lane', `invalid rtc lane id ${lane}`);
-      }
-      const sid = raw.readUInt32BE(2);
-      const body = raw.subarray(RTC_HEADER_SIZE);
-      onFrame({ type, lane, sid, body });
+  protected checkLength(totalLen: number): void {
+    if (totalLen < RTC_HEADER_SIZE) {
+      throw new RtcFramingError('frame_too_short', `rtc stdio frame length ${totalLen} < header size ${RTC_HEADER_SIZE}`);
+    }
+    if (totalLen > RTC_HEADER_SIZE + this.maxPayload) {
+      throw new RtcFramingError('frame_too_large', `rtc stdio frame length ${totalLen} exceeds max ${RTC_HEADER_SIZE + this.maxPayload}`);
     }
   }
 
-  private peekU32BE(): number {
-    const first = this.chunks[0]!;
-    const avail = first.length - this.offset;
-    if (avail >= 4) {
-      return first.readUInt32BE(this.offset);
+  protected decode(raw: Buffer): RtcStdioFrame {
+    const type = raw[0]!;
+    if (!isValidRtcFrameType(type)) {
+      throw new RtcFramingError('unknown_frame_type', `unknown rtc stdio frame type 0x${type.toString(16)}`);
     }
-    const tmp = Buffer.allocUnsafe(4);
-    let copied = 0;
-    let idx = 0;
-    let pos = this.offset;
-    while (copied < 4) {
-      const c = this.chunks[idx]!;
-      const n = Math.min(4 - copied, c.length - pos);
-      c.copy(tmp, copied, pos, pos + n);
-      copied += n;
-      idx++;
-      pos = 0;
+    const lane = raw[1]!;
+    if (
+      (type === RtcFrameType.Data || type === RtcFrameType.Pause || type === RtcFrameType.Drain || type === RtcFrameType.Credit) &&
+      !isValidRtcLaneId(lane)
+    ) {
+      throw new RtcFramingError('invalid_lane', `invalid rtc lane id ${lane}`);
     }
-    return tmp.readUInt32BE(0);
-  }
-
-  private consume(n: number): Buffer {
-    if (n === 0) return Buffer.alloc(0);
-    const first = this.chunks[0]!;
-    const avail = first.length - this.offset;
-    if (avail >= n) {
-      const out = first.subarray(this.offset, this.offset + n);
-      this.offset += n;
-      this.buffered -= n;
-      if (this.offset === first.length) {
-        this.chunks.shift();
-        this.offset = 0;
-      }
-      return out;
-    }
-    const out = Buffer.allocUnsafe(n);
-    let copied = 0;
-    while (copied < n) {
-      const c = this.chunks[0]!;
-      const take = Math.min(n - copied, c.length - this.offset);
-      c.copy(out, copied, this.offset, this.offset + take);
-      copied += take;
-      this.offset += take;
-      this.buffered -= take;
-      if (this.offset === c.length) {
-        this.chunks.shift();
-        this.offset = 0;
-      }
-    }
-    return out;
+    const sid = raw.readUInt32BE(2);
+    const body = raw.subarray(RTC_HEADER_SIZE);
+    return { type, lane, sid, body };
   }
 }

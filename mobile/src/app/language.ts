@@ -1,12 +1,13 @@
 // The app's language: the phone's own messages (../i18n) and the shared UI
-// kit's small dictionary (web/src/i18n/kit, a chunk per language) are loaded
-// before the app paints; the desktop UI's full message catalog (web/src/i18n,
+// kit's small dictionary (packages/ui/src/i18n/kit, a chunk per language) are loaded
+// before the app paints; the shared session catalog (packages/session-i18n,
 // needed only by the lazy chat, terminal and preview views) loads on demand
 // when one of those views opens, and stays in sync on language changes after.
 // The choice is also kept in IndexedDB (storage/idb.ts `prefs`), where the
 // Service Worker, which cannot read the page's localStorage, finds the
 // language to word lock-screen notifications in (push/swHandler.ts).
-import { loadLocale as loadKitLocale } from '../../../web/src/i18n/kit.ts';
+import { installMessages } from '@workspace/session-i18n';
+import { loadLocale as loadKitLocale, type Locale, detectLocale } from '@workspace/ui/kit';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { MobileNamespaceStore } from '../storage/idb.ts';
 import { setAppearance, type LanguageChoice } from './appearance.ts';
@@ -18,13 +19,24 @@ export interface LanguagePrefs {
 
 let defaultPrefs: LanguagePrefs | undefined;
 let webLocaleLoaded = false;
+let switching: Promise<Locale> | undefined;
+let selection = 0;
 
-/** Loads the web UI's full message bundle for choice (used lazily by the
+/** Loads the shared session messages for choice (used lazily by the
  * chat, terminal and preview chunks) so startup carries only the kit's words. */
 export async function loadWebLocale(choice: string): Promise<void> {
   webLocaleLoaded = true;
-  const mod = await import('../../../web/src/i18n/index.ts');
-  await mod.loadLocale(choice).catch(() => undefined);
+  // Opening a lazy view must not start a second language selection.
+  const language = switching ? await switching : detectLocale(choice, []);
+  await prepareMessages(language);
+}
+
+async function prepareMessages(language: Locale) {
+  const messages =
+    language === 'zh-CN'
+      ? (await import('@workspace/session-i18n/zh-CN')).sharedZhCN
+      : (await import('@workspace/session-i18n/en')).sharedEn;
+  installMessages(language, messages);
 }
 
 /** Keeps choice for the Service Worker; a store that cannot is let be (the
@@ -41,12 +53,14 @@ function keepForServiceWorker(choice: LanguageChoice, prefs?: LanguagePrefs): vo
  * of it are there (and the web UI's too if a session view already loaded
  * them), and keeps it for the Service Worker. */
 export async function applyLanguage(choice: LanguageChoice, prefs?: LanguagePrefs): Promise<void> {
+  const token = ++selection;
+  const pending = loadKitLocale(choice, webLocaleLoaded ? prepareMessages : undefined);
+  switching = pending;
+  const next = await pending;
+  if (token !== selection) return;
+  switching = undefined;
+  useMobileStore.getState().setLocaleChoice(next);
   keepForServiceWorker(choice, prefs);
-  await Promise.all([
-    loadKitLocale(choice).catch(() => undefined),
-    webLocaleLoaded ? loadWebLocale(choice).catch(() => undefined) : Promise.resolve(),
-  ]);
-  useMobileStore.getState().setLocaleChoice(choice);
 }
 
 /** The user chose a language: kept on this phone and shown at once. */

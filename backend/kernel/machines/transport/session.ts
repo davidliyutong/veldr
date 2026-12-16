@@ -47,6 +47,10 @@ export class Session {
   readonly sendDatagram?: (data: Uint8Array) => boolean;
   readonly onDatagram?: (fn: (data: Uint8Array) => void) => () => void;
   private ended = false;
+  private readonly retirement = new AbortController();
+  /** Operations tied to the current peer must stop on replacement, even
+   * while ordinary streams on this session are allowed to drain. */
+  readonly retired = this.retirement.signal;
   private lostSuppressed = false;
   private reason: Error | null = null;
   private waiters: Array<() => void> = [];
@@ -79,6 +83,7 @@ export class Session {
    * the underlying transport drops while draining. */
   suppressLost(): void {
     this.lostSuppressed = true;
+    this.retirement.abort();
   }
 
   /** Ends the session once; before runs only for the call that ends it. */
@@ -86,6 +91,7 @@ export class Session {
     if (this.ended) return;
     this.ended = true;
     this.reason = err;
+    this.retirement.abort();
     if (before) await before();
     this.mux.close();
     this.closer?.();

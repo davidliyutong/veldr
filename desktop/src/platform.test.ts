@@ -65,8 +65,8 @@ test(
   },
 );
 
-test("the UI's files are in the app's asar, or the repository's web/dist in development", () => {
+test("the UI's files are in the app's asar, or the repository's renderer/dist in development", () => {
   assert.equal(uiDir('/App/Contents/Resources/app.asar', true), join('/App/Contents/Resources/app.asar', 'ui'));
   assert.equal(uiDir('/opt/app/resources/app.asar', true), join('/opt/app/resources/app.asar', 'ui'));
-  assert.equal(uiDir('/repo/desktop', false), join('/repo', 'web', 'dist'));
+  assert.equal(uiDir('/repo/desktop', false), join('/repo', 'renderer', 'dist'));
 });

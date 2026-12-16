@@ -1,3 +1,4 @@
+export { fillInput as setInputValue } from '@workspace/ui/testing/input';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
@@ -135,7 +136,9 @@ export async function until(check: () => boolean, maxTurns = 50): Promise<void> 
   for (let i = 0; i < maxTurns; i++) {
     if (check()) return;
     await act(async () => {
-      await Promise.resolve();
+      // Route imports are resolved by the module runner outside the
+      // simulated clock. Wait for them before observing the page.
+      await vi.dynamicImportSettled();
       if (vi.isFakeTimers()) {
         await vi.advanceTimersByTimeAsync(0);
       }
@@ -149,16 +152,6 @@ export async function until(check: () => boolean, maxTurns = 50): Promise<void> 
 export async function advanceTimers(ms: number): Promise<void> {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(ms);
-  });
-}
-
-export async function setInputValue(el: HTMLInputElement | HTMLSelectElement, value: string): Promise<void> {
-  const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
-  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-  await act(async () => {
-    setter?.call(el, value);
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
   });
 }
 

@@ -9,13 +9,25 @@ import {
   type BrowserUserAgentMode,
   type BrowserUserAgents,
 } from '../policy';
-import type { BrowserHostDeps, BrowserSessionLike, BrowserViewEntry, BrowserWebContentsLike } from './hostTypes';
+import type { BrowserHostDeps, BrowserSessionLike, BrowserViewEntry } from './hostTypes';
+
+// A failure can leave some sites signed in. Try both operations and report
+// success only when the whole session was cleared.
+export async function clearSiteData(session: Pick<BrowserSessionLike, 'clearStorageData' | 'clearCache'>): Promise<boolean> {
+  let cleared = true;
+  for (const operation of ['clearStorageData', 'clearCache'] as const) {
+    try {
+      await session[operation]();
+    } catch {
+      cleared = false;
+    }
+  }
+  return cleared;
+}
 
 export interface BrowserSessionPolicyCallbacks {
-  readonly lookupEntryByWebContents: (wc: BrowserWebContentsLike) => BrowserViewEntry | undefined;
   readonly listEntries: () => Iterable<BrowserViewEntry>;
-  readonly unfreezeEntry: (entry: BrowserViewEntry) => Promise<void>;
-  readonly sweepLifecycle: () => void;
+  readonly trackDownload: Parameters<BrowserSessionLike['onWillDownload']>[0];
 }
 
 /** Applies uniform guest permissions, session-pinned User-Agent, WebAuthn deny headers,
@@ -66,17 +78,7 @@ export class BrowserSessionPolicy {
       });
     }
 
-    ses.onWillDownload((item, wc) => {
-      const entry = this.callbacks.lookupEntryByWebContents(wc);
-      if (!entry) return;
-      entry.activeDownloads++;
-      if (entry.state === 'frozen') void this.callbacks.unfreezeEntry(entry);
-      item.once('done', () => {
-        entry.activeDownloads = Math.max(0, entry.activeDownloads - 1);
-        this.callbacks.sweepLifecycle();
-      });
-    });
-
+    ses.onWillDownload(this.callbacks.trackDownload);
     return ses;
   }
 
@@ -100,7 +102,7 @@ export class BrowserSessionPolicy {
       ses.setUserAgent(ua);
       for (const entry of this.callbacks.listEntries()) {
         if (entry.partition !== partition || entry.isPopup) continue;
-        const wc = entry.view?.webContents;
+        const wc = entry.life.view?.webContents;
         if (wc && !wc.isDestroyed()) wc.setUserAgent(ua);
       }
     }
@@ -110,17 +112,7 @@ export class BrowserSessionPolicy {
     const part = `persist:profile-${profileId}`;
     const ses = this.sessionsByPartition.get(part);
     this.sessionsByPartition.delete(part);
-    if (ses) {
-      try {
-        await ses.clearStorageData();
-      } catch {
-        // ignore if session already torn down
-      }
-      try {
-        await ses.clearCache();
-      } catch {
-        // ignore
-      }
-    }
+    // A removed partition is deleted from disk even if its session has gone.
+    if (ses) await clearSiteData(ses);
   }
 }

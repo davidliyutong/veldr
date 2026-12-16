@@ -11,7 +11,7 @@ import { createContext, useContext, useEffect, useSyncExternalStore, type ReactN
 export type Layout = 'wide' | 'narrow';
 
 /** The widest a narrow window is: the web UI's own narrow width
- * (web/src/styles/narrow.css), so the portal and the desktop app change
+ * (renderer/src/styles/narrow.css), so the portal and the desktop app change
  * their layout at the same width. */
 export const NARROW_MAX_PX = 760;
 /** The windows that get the wide layout. */

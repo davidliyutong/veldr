@@ -1,0 +1,22 @@
+{
+  "id": "whiteboard",
+  "order": 64,
+  "build": true,
+  "ui": "lazy",
+  "stateWorker": true,
+  "hub": "factory",
+  "operation": "whiteboard",
+  "hubOrder": 63,
+  "shortcuts": [
+    {
+      "id": "whiteboard.open",
+      "section": "tab",
+      "order": 50
+    },
+    {
+      "id": "view.panel.whiteboard",
+      "section": "view",
+      "order": 120
+    }
+  ]
+}

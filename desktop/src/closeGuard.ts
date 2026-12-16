@@ -16,7 +16,7 @@
 // stays (Cancel, a failed save, Show) cancels the whole switch, and every
 // window stays as it was.
 
-import { decodeEndpointParams, type CloseAnswer } from '../../web/src/host/contract';
+import { decodeEndpointParams, type CloseAnswer } from '@workspace/desktop-contract';
 
 /** How long the page has to say it shows the question. */
 export const ACK_MS = 3000;

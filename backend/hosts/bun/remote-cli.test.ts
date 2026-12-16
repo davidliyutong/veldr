@@ -1,40 +1,19 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { discard } from '#shared/lib/log.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION, type Hello } from '#shared/proto/hublink/hello.ts';
 import { openClientSession } from '#shared/proto/hublink/session.ts';
 import { byteStreamTransport } from '#shared/proto/hublink/framing.ts';
-import { Access } from '#kernel/access/index.ts';
-import { noAudit } from '#kernel/audit.ts';
-import { Keybindings } from '#kernel/config/keybindings/index.ts';
-import { hubModules } from '#kernel/config/registry.ts';
-import { Settings } from '#kernel/config/settings/index.ts';
-import { PairedDevices, ephemeralHubIdentity } from '#kernel/devices/index.ts';
-import { createHub } from '#kernel/hub.ts';
-import { Guard } from '#kernel/http/guard.ts';
-import { HublinkServer, sendHublinkRequest } from '#kernel/hublink/index.ts';
-import { Machines } from '#kernel/machines/manager.ts';
-import { Registry } from '#kernel/machines/registry.ts';
-import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
+import { sendHublinkRequest } from '#shared/proto/hublink/bridge.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
+import { local, testHublink } from '#kernel/hublink/testing.ts';
 import { EXIT_HUB_NOT_RUNNING, EXIT_OK, EXIT_UNSUPPORTED, EXIT_USAGE, devicesCommand, dialCommand, pairCommand } from './remote-cli.ts';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
-  while (cleanups.length > 0) {
-    const fn = cleanups.pop()!;
-    await fn();
-  }
+  while (cleanups.length) await cleanups.pop()!();
 });
-
-const tempDir = () => {
-  const d = mkdtempSync(join(tmpdir(), 'cli-hl-test-'));
-  cleanups.push(() => rmSync(d, { recursive: true, force: true }));
-  return d;
-};
 
 function makeBuffers() {
   const outChunks: Buffer[] = [];
@@ -52,39 +31,17 @@ function makeBuffers() {
 }
 
 async function startTestHub(sockPath: string) {
-  const access = new Access();
-  const identity = ephemeralHubIdentity();
-  const devices = new PairedDevices();
-  const features = describedFeatures();
-  const settings = new Settings('', { modules: hubModules(features) });
-  const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], logger: discard }),
-    audit: noAudit,
-    access,
-    logger: discard,
-    machines: new Machines({
-      specs: [{ id: 'local', label: 'Local', kind: 'local', enabled: true }],
-      registry: Registry.memory(),
-      logger: discard,
-      dial: () => Promise.reject(new Error('offline')),
-    }),
-    settings,
-    features,
-  });
-  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false });
-  const server = new HublinkServer({ hub, identity, devices, access, audit: noAudit, settings, logger: discard });
-  await server.listen(sockPath);
-  cleanups.push(async () => {
-    await server.close();
-    stopRoutes();
-  });
-  return { hub, access, identity, devices, server };
+  // Simultaneous pairings are listed by id when their timestamps tie.
+  const rig = testHublink({ now: () => 1700000000000, specs: [local] });
+  cleanups.push(rig.mount());
+  await rig.server.listen(sockPath);
+  return rig;
 }
 
 describe('remote CLI: dial, pair, devices', () => {
   test('returns exit code 3 and hub_not_running when no hub listens on client.sock', async () => {
     if (process.platform === 'win32') return;
-    const missing = join(tempDir(), 'missing.sock');
+    const missing = join(tempDir('cli-hl-test-'), 'missing.sock');
     const kp = generateX25519KeyPair();
     const pub = Buffer.from(kp.publicKey).toString('hex');
 
@@ -115,7 +72,7 @@ describe('remote CLI: dial, pair, devices', () => {
 
   test('pair (flags & stdin), devices list, dial Noise IK session, and devices revoke disconnect live session', async () => {
     if (process.platform === 'win32') return;
-    const sockPath = join(tempDir(), 'client.sock');
+    const sockPath = join(tempDir('cli-hl-test-'), 'client.sock');
     const rig = await startTestHub(sockPath);
 
     // 1. `pair` via flags
@@ -141,7 +98,8 @@ describe('remote CLI: dial, pair, devices', () => {
     const listIo = makeBuffers();
     expect(await devicesCommand(['list', '--json'], { ...listIo, socketPath: sockPath })).toBe(EXIT_OK);
     const listed = JSON.parse(listIo.out()) as { devices: Array<{ id: string }> };
-    expect(listed.devices.map((d) => d.id)).toEqual([paired1.device.id, paired2.device.id]);
+    expect(rig.devices.get(paired1.device.id)?.createdAt).toBe(rig.devices.get(paired2.device.id)?.createdAt);
+    expect(listed.devices.map((d) => d.id)).toEqual([paired1.device.id, paired2.device.id].sort());
 
     // 4. `dial` pipes stdio to client.sock with DIAL_RELAY_MAGIC and establishes a real Noise IK session!
     const toDial = new PassThrough();

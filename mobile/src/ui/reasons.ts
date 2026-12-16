@@ -1,7 +1,7 @@
 // Why a control of the phone cannot act now, as the kit says it
-// (web/src/ui/disabled.ts): in its hint (a long press), or under an item
+// (packages/ui/src/ui/disabled.ts): in its hint (a long press), or under an item
 // of a sheet.
-import type { DisabledReason } from '../../../web/src/ui/disabled.ts';
+import type { DisabledReason } from '@workspace/ui/disabled';
 import { t } from '../i18n/index.ts';
 
 /** The phone is not connected to its Hub: nothing it asks can be sent. */

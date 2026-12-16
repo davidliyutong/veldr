@@ -1,0 +1,10 @@
+{
+  "id": "providers",
+  "order": 0,
+  "ui": "core",
+  "publicContract": true,
+  "stateWorker": true,
+  "hub": "provided",
+  "operation": "ai",
+  "hubOrder": 3
+}

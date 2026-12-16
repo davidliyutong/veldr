@@ -19,9 +19,17 @@ test('caches fresh entries, evicts LRU, expires after TTL, and never caches erro
   expect(await cache.get('b', { signal: sig }, async () => `v${++calls}`)).toBe('v4');
   expect(calls).toBe(4);
 
-  // TTL expiry.
-  now += 500;
-  expect(await cache.get('b', { signal: sig }, async () => `v${++calls}`)).toBe('v5');
+  // A refresh leaves the last fresh value available until the exact TTL
+  // boundary. From there an ordinary reader must join the refresh.
+  const pending = Promise.withResolvers<string>();
+  const refresh = cache.get('b', { signal: sig, refresh: true }, () => pending.promise);
+  now += 499;
+  expect(await cache.get('b', { signal: sig }, async () => 'duplicate')).toBe('v4');
+  now++;
+  const expired = cache.get('b', { signal: sig }, async () => 'duplicate');
+  pending.resolve('v5');
+  expect(await Promise.all([refresh, expired])).toEqual(['v5', 'v5']);
+  expect(await cache.get('b', { signal: sig }, async () => 'unexpected')).toBe('v5');
 
   // Errors are never cached.
   await expect(
@@ -62,11 +70,12 @@ test('coalesces concurrent callers, isolates single-caller abort, and aborts ups
   release('done');
   expect(await p2).toBe('done');
 
-  // When all waiters abort, the shared upstream signal aborts too.
+  // On a cold key ordinary reads join even an explicit refresh. Its
+  // initiator can leave without cancelling the other waiter.
   cache.invalidate('k');
   const ac3 = new AbortController();
   const ac4 = new AbortController();
-  const p3 = cache.get('k', { signal: ac3.signal }, fetch);
+  const p3 = cache.get('k', { signal: ac3.signal, refresh: true }, fetch);
   const p4 = cache.get('k', { signal: ac4.signal }, fetch);
   const e3 = p3.catch((e) => e);
   const e4 = p4.catch((e) => e);
@@ -77,6 +86,7 @@ test('coalesces concurrent callers, isolates single-caller abort, and aborts ups
   expect(lastSignal!.aborted).toBe(true);
   expect((await e3).message).toBe('c3');
   expect((await e4).message).toBe('c4');
+  expect(await cache.get('k', { signal: new AbortController().signal }, async () => 'current')).toBe('current');
 });
 
 test('invalidatePrefix prevents an in-flight pre-write read from repopulating stale cache', async () => {
@@ -91,8 +101,12 @@ test('invalidatePrefix prevents an in-flight pre-write read from repopulating st
         finishFirst = resolve;
       }),
   );
-  // A write invalidates the machine's entries while p1 is still running.
+  // A write invalidates only this machine's entries while p1 is still running.
+  cache.put('m1\0other', 'old');
+  cache.put('m2\0other', 'kept');
   cache.invalidatePrefix('m1\0');
+  expect(await cache.get('m1\0other', { signal: sig }, async () => 'reloaded')).toBe('reloaded');
+  expect(await cache.get('m2\0other', { signal: sig }, async () => 'unexpected')).toBe('kept');
   // A new read starts fresh and populates the cache.
   expect(await cache.get('m1\0status', { signal: sig }, async () => 'fresh')).toBe('fresh');
   // The pre-write read resolves later but must not overwrite 'fresh'.
@@ -119,8 +133,8 @@ test('refresh: true flights are tracked by invalidate/invalidatePrefix/clear and
     else if (mode === 'invalidatePrefix') cache.invalidatePrefix('m1\0', { abort: true });
     else cache.clear({ abort: true });
     expect(seenSignal.aborted).toBe(true);
+    await expect(p).rejects.toMatchObject({ name: 'AbortError' });
     finish('stale-refresh');
-    expect(await p).toBe('stale-refresh');
     // Stale refresh must not have repopulated the cache.
     expect(await cache.get('m1\0k', { signal: sig }, async () => `after-${mode}`)).toBe(`after-${mode}`);
   }
@@ -247,4 +261,78 @@ test('reclaims byte budget on TTL expiry, invalidate, invalidatePrefix, and clea
   const weird = new CoalesceCache<string>({ ttlMs: 1000, maxEntries: 10, maxBytes: 10, sizeOf: () => Number.NaN });
   weird.put('a', 'hi');
   expect([weird.size, weird.bytes]).toEqual([1, 0]);
+});
+
+test('synchronous readers join the registered probe and an explicit write supersedes it', async () => {
+  const cache = new CoalesceCache<string>({ ttlMs: 5000, maxEntries: 1 });
+  const o = { signal: new AbortController().signal };
+  let nested!: Promise<string>;
+  const first = cache.get('k', o, async () => {
+    nested = cache.get('k', o, async () => 'duplicate');
+    cache.put('k', 'written');
+    return 'old';
+  });
+  expect(await Promise.all([first, nested])).toEqual(['old', 'old']);
+  expect(await cache.get('k', o, async () => 'miss')).toBe('written');
+});
+
+test('a teardown callback can start a replacement for another key in the same batch', async () => {
+  const cache = new CoalesceCache<string>({ ttlMs: 5000, maxEntries: 2 });
+  const o = { signal: new AbortController().signal };
+  let replacement!: Promise<string>;
+  const a = cache.get('m:a', o, async (signal) => {
+    signal.addEventListener('abort', () => {
+      replacement = cache.get('m:b', o, async () => 'new');
+    });
+    return 'a';
+  });
+  const b = cache.get('m:b', o, async () => 'b');
+  cache.invalidate('m:b');
+  cache.invalidatePrefix('m:', { abort: true });
+  expect(await Promise.allSettled([a, b])).toMatchObject([{ status: 'rejected' }, { status: 'rejected' }]);
+  expect(await replacement).toBe('new');
+  expect(await cache.get('m:b', o, async () => 'miss')).toBe('new');
+});
+
+test('shared deadline releases all waiters before an uncooperative probe returns', async () => {
+  const timer = new AbortController();
+  const cache = new CoalesceCache<string>({ ttlMs: 5000, maxEntries: 1, deadline: () => timer.signal });
+  const o = { signal: new AbortController().signal };
+  let release!: (s: string) => void;
+  const first = cache.get(
+    'k',
+    { ...o, timeoutMs: 500 },
+    () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  );
+  const second = cache.get('k', o, async () => 'duplicate');
+  const reason = new Error('deadline');
+  timer.abort(reason);
+  expect(await Promise.allSettled([first, second])).toEqual([
+    { status: 'rejected', reason },
+    { status: 'rejected', reason },
+  ]);
+  expect(await cache.get('k', o, async () => 'new')).toBe('new');
+  release('old');
+  await Promise.resolve();
+  expect(await cache.get('k', o, async () => 'miss')).toBe('new');
+});
+
+test('a failed size estimate leaves the key reusable and default accounting includes maps', async () => {
+  const cache = new CoalesceCache<string>({
+    ttlMs: 5000,
+    maxEntries: 1,
+    sizeOf(value) {
+      if (value === 'bad') throw new Error('size');
+      return value.length;
+    },
+  });
+  const o = { signal: new AbortController().signal };
+  await expect(cache.get('k', o, async () => 'bad')).rejects.toThrow('size');
+  expect(await cache.get('k', o, async () => 'ok')).toBe('ok');
+  const ports = new CoalesceCache<Map<number, string>>({ ttlMs: 5000, maxEntries: 1, maxBytes: 128 });
+  ports.put('k', new Map([[80, 'x'.repeat(100)]]));
+  expect(ports.size).toBe(0);
 });

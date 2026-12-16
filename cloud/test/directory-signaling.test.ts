@@ -1,7 +1,16 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { base64UrlEncode, randomBytes } from '../src/core/crypto';
 import { registerDevice, revokeDevice } from '../src/core/devices';
-import { getHubById, listPublishedDirectoryHubs, registerHub, setHubOfflineIfGeneration, setHubPublished } from '../src/core/directory';
+import {
+  heartbeatHub,
+  getHubById,
+  listOwnedHubs,
+  listPublishedDirectoryHubs,
+  MAX_HUBS_PER_ACCOUNT,
+  registerHub,
+  setHubOfflineIfGeneration,
+  setHubPublished,
+} from '../src/core/directory';
 import { applyLocalMigrations, loadInitialMigrationSql, pruneExpiredRecords } from '../src/db/migrations';
 import { BunSqliteAdapter } from '../src/db/sqlite';
 import {
@@ -16,6 +25,7 @@ import {
 } from '../src/core/signaling';
 import {
   DEFAULT_PRESENCE_CHECK_INTERVAL_MS,
+  DO_HEADER_ACCOUNT_ID,
   DO_HEADER_DEVICE_CLASS,
   DO_HEADER_DEVICE_ID,
   DO_HEADER_HUB_ID,
@@ -60,6 +70,15 @@ async function setupUserHubDevice(h: TestHarness) {
     deviceClass: 'desktop',
   });
   return { auth: { account: auth.user, token: auth.token }, hub, device };
+}
+
+function hubHeaders(hub: { hubId: string; accountId: string }, peer = 'hub:' + hub.hubId) {
+  return {
+    [DO_HEADER_HUB_ID]: hub.hubId,
+    [DO_HEADER_ACCOUNT_ID]: hub.accountId,
+    [DO_HEADER_ROLE]: 'hub',
+    [DO_HEADER_PEER_ID]: peer,
+  };
 }
 
 describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO', () => {
@@ -184,15 +203,19 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
 
   test('HubSignalingDO maintains presence across simulated hibernation, relays SDP+ICE, and kicks revoked devices', async () => {
     harness = await createTestHarness();
+    const { user } = await createTestUser(harness);
+    const hub = await registerHub(harness.ctx, {
+      accountId: user.id,
+      hubId: 'hub_alpha',
+      name: 'Alpha',
+      hubPubkey: base64UrlEncode(randomBytes(32)),
+      published: true,
+    });
     let now = 1_760_000_000_000;
     const doHarness = createMockSignalingDOHarness(() => now, createD1Shim(harness.db));
 
     // 1. Hub connects
-    const hubConn = await doHarness.connect({
-      [DO_HEADER_HUB_ID]: 'hub_alpha',
-      [DO_HEADER_ROLE]: 'hub',
-      [DO_HEADER_PEER_ID]: 'hub:hub_alpha',
-    });
+    const hubConn = await doHarness.connect(hubHeaders(hub));
     expect(hubConn.response.status).toBe(101);
     expect(hubConn.client.popJson()).toMatchObject({ type: 'welcome', role: 'hub', hubOnline: true });
 
@@ -371,7 +394,7 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
     const ws1Res = await handleWorkerFetch(
       new Request(`https://api.example.test/v1/signal/${hub.hubId}?ticket=${encodeURIComponent(hubTicket1)}`, {
         method: 'GET',
-        headers: { Upgrade: 'websocket' },
+        headers: { Upgrade: 'websocket', [DO_HEADER_ACCOUNT_ID]: 'untrusted', [DO_HEADER_HUB_ID]: 'unknown' },
       }),
       env,
       overrides,
@@ -397,17 +420,15 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
     });
     expect(await hubDO.state.storage.getAlarm()).toBeNull();
 
-    // Hub reconnects -> monotonic generation increments to 2, online = 1; abnormal webSocketError clears back to 0.
+    // A write may have reached D1 before a previous DO persisted its
+    // generation. Both stores must advance above that value.
+    await harness.db.run('UPDATE hub_directory SET generation = 7 WHERE hub_id = ?', [hub.hubId]);
     harness.clock.advance(5_000);
-    const conn2 = await hubDO.connect({
-      [DO_HEADER_HUB_ID]: hub.hubId,
-      [DO_HEADER_ROLE]: 'hub',
-      [DO_HEADER_PEER_ID]: `hub:${hub.hubId}`,
-    });
+    const conn2 = await hubDO.connect(hubHeaders(hub));
     expect(conn2.response.status).toBe(101);
     expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
     expect(await harness.db.first<{ generation: number }>('SELECT generation FROM hub_directory WHERE hub_id = ?', [hub.hubId])).toEqual({
-      generation: 2,
+      generation: 8,
     });
 
     const wokenDO2 = hubDO.simulateHibernation();
@@ -416,6 +437,29 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
     await wokenDO2.webSocketError(conn2.server as unknown as WebSocket, new Error('socket_reset'));
     expect((await getHubById(harness.db, hub.hubId))?.online).toBe(false);
     expect(await hubDO.state.storage.getAlarm()).toBeNull();
+  });
+
+  test('a stale upgrade cannot take a socket or publish presence after a directory change', async () => {
+    harness = await createTestHarness();
+    const { hub } = await setupUserHubDevice(harness);
+    const { ctx, db, clock } = harness;
+    const { state, doInstance } = createMockSignalingDOHarness(clock.now, createD1Shim(db));
+    const attempt = async (accountId = hub.accountId) => {
+      const response = await doInstance.fetch(
+        new Request('https://hub-signaling.internal/connect', {
+          headers: { Upgrade: 'websocket', ...hubHeaders({ ...hub, accountId }) },
+        }),
+      );
+      expect(response.status).toBe(403);
+      expect(state.getWebSockets()).toHaveLength(0);
+      expect(await state.storage.getAlarm()).toBeNull();
+      expect((await getHubById(db, hub.hubId))?.online).toBe(false);
+    };
+    await attempt();
+    await setHubPublished(ctx, { accountId: hub.accountId, hubId: hub.hubId, published: true });
+    await attempt('former-owner');
+    await db.run("UPDATE users SET status = 'disabled' WHERE id = ?", [hub.accountId]);
+    await attempt();
   });
 
   test('HubSignalingDO immediate reconnect stays online = 1 when old close arrives after new open', async () => {
@@ -436,21 +480,13 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
     clientConn.client.drainJson();
 
     // 1. Hub connects (generation 1).
-    const conn1 = await doHarness.connect({
-      [DO_HEADER_HUB_ID]: hub.hubId,
-      [DO_HEADER_ROLE]: 'hub',
-      [DO_HEADER_PEER_ID]: `hub:${hub.hubId}`,
-    });
+    const conn1 = await doHarness.connect(hubHeaders(hub));
     expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
     expect(clientConn.client.popJson()).toMatchObject({ type: 'presence', hubId: hub.hubId, online: true });
 
     // 2. Hub reconnects immediately while conn1 is superseded (generation 2).
     harness.clock.advance(1_000);
-    const conn2 = await doHarness.connect({
-      [DO_HEADER_HUB_ID]: hub.hubId,
-      [DO_HEADER_ROLE]: 'hub',
-      [DO_HEADER_PEER_ID]: `hub:${hub.hubId}`,
-    });
+    const conn2 = await doHarness.connect(hubHeaders(hub));
     expect(conn1.server.closed).toBe(true);
     expect(conn1.server.closeCode).toBe(4001);
     expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
@@ -470,11 +506,7 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
     // 3. conn2 drops silently BEFORE conn3 opens, then conn2's close arrives AFTER conn3 opened (generation 3).
     doHarness.dropSocketSilently(conn2.server);
     harness.clock.advance(1_000);
-    const conn3 = await doHarness.connect({
-      [DO_HEADER_HUB_ID]: hub.hubId,
-      [DO_HEADER_ROLE]: 'hub',
-      [DO_HEADER_PEER_ID]: `hub:${hub.hubId}`,
-    });
+    const conn3 = await doHarness.connect(hubHeaders(hub));
     clientConn.client.drainJson();
     expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
     expect(await harness.db.first<{ generation: number }>('SELECT generation FROM hub_directory WHERE hub_id = ?', [hub.hubId])).toEqual({
@@ -506,11 +538,7 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
     const doHarness = createMockSignalingDOHarness(harness.clock.now, createD1Shim(harness.db));
     const connectedAt = harness.clock.now();
 
-    const hubConn = await doHarness.connect({
-      [DO_HEADER_HUB_ID]: hub.hubId,
-      [DO_HEADER_ROLE]: 'hub',
-      [DO_HEADER_PEER_ID]: `hub:${hub.hubId}`,
-    });
+    const hubConn = await doHarness.connect(hubHeaders(hub));
     const clientConn = await doHarness.connect({
       [DO_HEADER_HUB_ID]: hub.hubId,
       [DO_HEADER_ROLE]: 'client',
@@ -581,11 +609,7 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
       return origGet<T>(key);
     };
 
-    const connectPromise = doHarness.connect({
-      [DO_HEADER_HUB_ID]: hub.hubId,
-      [DO_HEADER_ROLE]: 'hub',
-      [DO_HEADER_PEER_ID]: `hub:${hub.hubId}`,
-    });
+    const connectPromise = doHarness.connect(hubHeaders(hub));
     await connectPaused;
 
     const disconnectPromise = doHarness.doInstance.disconnectAll('account_disabled');
@@ -820,11 +844,7 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
     // 1. Connect hub ws1 (generation 1), then prevent its close() from immediately
     // removing it from getWebSockets('role:hub') — simulating a real CLOSING socket
     // waiting on a dead peer's close handshake when superseded.
-    const ws1 = await doHarness.connect({
-      [DO_HEADER_HUB_ID]: hub.hubId,
-      [DO_HEADER_ROLE]: 'hub',
-      [DO_HEADER_PEER_ID]: 'hub_peer_1',
-    });
+    const ws1 = await doHarness.connect(hubHeaders(hub, 'hub_peer_1'));
     const lingeringServer1 = ws1.server;
     const origClose1 = lingeringServer1.close.bind(lingeringServer1);
     lingeringServer1.close = (code?: number, reason?: string) => {
@@ -844,11 +864,7 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
     client.client.drainJson();
 
     // 2. Connect hub ws2 (generation 2): supersedes ws1 (ws1 lingers in getWebSockets('role:hub')).
-    const ws2 = await doHarness.connect({
-      [DO_HEADER_HUB_ID]: hub.hubId,
-      [DO_HEADER_ROLE]: 'hub',
-      [DO_HEADER_PEER_ID]: 'hub_peer_2',
-    });
+    const ws2 = await doHarness.connect(hubHeaders(hub, 'hub_peer_2'));
     expect(lingeringServer1.closeCode).toBe(4001);
     expect(doHarness.state.getWebSockets('role:hub')).toHaveLength(2);
     expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
@@ -885,11 +901,7 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
 
     // 4. Same guarantee for alarm() fallback: reconnect ws3 (generation 3), silently drop ws3
     // while ws1 still lingers, wake from hibernation, fire alarm -> marks offline!
-    const ws3 = await doHarness.connect({
-      [DO_HEADER_HUB_ID]: hub.hubId,
-      [DO_HEADER_ROLE]: 'hub',
-      [DO_HEADER_PEER_ID]: 'hub_peer_3',
-    });
+    const ws3 = await doHarness.connect(hubHeaders(hub, 'hub_peer_3'));
     expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
     client.client.drainJson();
 
@@ -925,4 +937,106 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
     expect(hbBody.hub.endpoints).toHaveLength(1);
     expect((await getHubById(harness.db, hub.hubId))?.online).toBe(false);
   });
+});
+
+async function interleave<T>(ctx: TestHarness['ctx'], change: (delayed: TestHarness['ctx']) => Promise<T>, during: () => Promise<unknown>) {
+  const gate = Promise.withResolvers<void>();
+  const read = Promise.withResolvers<void>();
+  const db = Object.create(ctx.db) as typeof ctx.db;
+  db.first = async <R>(...args: Parameters<typeof ctx.db.first>) => {
+    const result = await ctx.db.first<R>(...args);
+    read.resolve();
+    await gate.promise;
+    return result;
+  };
+  const pending = change({ ...ctx, db });
+  await read.promise;
+  try {
+    await during();
+  } finally {
+    gate.resolve();
+  }
+  return pending;
+}
+
+test('registration, publication and heartbeat preserve omitted fields and the newer observation time', async () => {
+  harness = await createTestHarness();
+  const { hub } = await setupUserHubDevice(harness);
+  const { ctx, clock } = harness;
+  const key = { accountId: hub.accountId, hubId: hub.hubId };
+  const endpoints = [{ kind: 'rtc' as const, priority: 10 }];
+  for (const reverse of [false, true]) {
+    await heartbeatHub(ctx, { ...key, version: null, endpoints: [] });
+    const a = { ...key, version: 'v2', online: true };
+    const b = { ...key, endpoints };
+    const last = await interleave(
+      ctx,
+      (c) => heartbeatHub(c, reverse ? b : a),
+      async () => {
+        clock.advance(100);
+        await heartbeatHub(ctx, reverse ? a : b);
+      },
+    );
+    expect(last).toMatchObject({ version: 'v2', endpoints, online: false, lastSeenAt: clock.now(), updatedAt: clock.now() });
+    expect(await getHubById(ctx.db, hub.hubId)).toEqual(last);
+  }
+
+  const published = await interleave(
+    ctx,
+    (c) => setHubPublished(c, { ...key, published: true }),
+    () => heartbeatHub(ctx, { ...key, endpoints: [], version: null }),
+  );
+  expect(published).toMatchObject({ published: true, endpoints: [], version: null, online: false });
+
+  const registration = { ...key, name: 'Renamed', hubPubkey: hub.hubPubkey };
+  const renamed = await interleave(
+    ctx,
+    (c) => registerHub(c, registration),
+    () => setHubPublished(ctx, { ...key, published: false, endpoints, version: 'v3' }),
+  );
+  expect(renamed).toMatchObject({ name: 'Renamed', published: false, endpoints, version: 'v3' });
+
+  await expect(
+    interleave(
+      ctx,
+      (c) => setHubPublished(c, { ...key, published: true }),
+      () => registerHub(ctx, { ...registration, hubPubkey: base64UrlEncode(randomBytes(32)) }),
+    ),
+  ).rejects.toMatchObject({ code: 'hub_not_found' });
+  expect((await getHubById(ctx.db, hub.hubId))?.published).toBe(false);
+});
+
+test('registering over HTTP distinguishes omission from clearing a version and endpoints', async () => {
+  harness = await createTestHarness();
+  const { auth, hub } = await setupUserHubDevice(harness);
+  const { env } = createMockWorkerEnv({ sqlite: harness.db, now: harness.clock.now });
+  const overrides = { now: harness.clock.now };
+  const put = async (patch: Record<string, unknown>) => {
+    const reply = await handleWorkerFetch(
+      new Request(`https://api.example.test/v1/hubs/${hub.hubId}`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${auth.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Rename', hubPubkey: hub.hubPubkey, ...patch }),
+      }),
+      env,
+      overrides,
+    );
+    expect(reply.status).toBe(200);
+    return ((await reply.json()) as { hub: typeof hub }).hub;
+  };
+  await put({ version: 'v1' });
+  expect(await put({})).toMatchObject({ version: 'v1', endpoints: hub.endpoints });
+  expect(await put({ version: null, endpoints: [] })).toMatchObject({ version: null, endpoints: [] });
+});
+
+test('concurrent first registrations cannot both take the last directory slot', async () => {
+  harness = await createTestHarness();
+  const { ctx } = harness;
+  const { user } = await createTestUser(harness);
+  const add = (hubId: string) => registerHub(ctx, { accountId: user.id, hubId, name: hubId, hubPubkey: base64UrlEncode(randomBytes(32)) });
+  for (let i = 1; i < MAX_HUBS_PER_ACCOUNT; i++) await add('hub-' + i);
+  const results = await Promise.allSettled([add('left'), add('right')]);
+  expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+  expect(results.find((r) => r.status === 'rejected')?.reason).toMatchObject({ code: 'hub_limit_reached' });
+  expect(await listOwnedHubs(ctx, user.id)).toHaveLength(MAX_HUBS_PER_ACCOUNT);
 });

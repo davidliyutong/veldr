@@ -3,6 +3,7 @@
 // OpenCode's read-only SQLite worker isolation.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { extended } from '#shared/testdata/extended.ts';
 import {
   appendFileSync,
   chmodSync,
@@ -21,8 +22,8 @@ import { join } from 'node:path';
 import { SessionFrom, TranscriptCode } from '#shared/proto/agentproto/index.ts';
 import { openCodeDbPaths } from './opencode.ts';
 import type { ProcEntry, ProcSource } from './procs.ts';
-import { Resolver, type Found } from './sessions.ts';
-import { tailOneTranscript, tailTranscripts } from './transcript.ts';
+import { Resolver } from './sessions.ts';
+import { tailOneTranscript, tailTranscripts } from '../../../plugins/agents/machine/transcript.ts';
 
 const dirs: string[] = [];
 const resolvers: Resolver[] = [];
@@ -104,7 +105,7 @@ describe('Kimi Code SessionDriver', () => {
     // 2. Open /proc FD is unambiguous even with peers.
     e.fds.set(100, [wire1]);
     const byFd = await e.r.resolveStatus('kimi', { pid: 100, argv: ['kimi'], cwd: e.work });
-    expect(byFd).toEqual({ status: 'resolved', found: { id: s1, source: SessionFrom.FD } });
+    expect(byFd).toEqual({ status: 'resolved', found: { id: s1, source: SessionFrom.FD, ownerPid: 100 } });
     e.fds.delete(100);
 
     // 3. Peers > 0 without argv/FD -> explicit ambiguous!
@@ -185,7 +186,7 @@ describe('Grok SessionDriver', () => {
     e.fds.set(200, [u1]);
     expect(await e.r.resolveStatus('grok', { pid: 200, argv: ['grok'], cwd: e.work })).toEqual({
       status: 'resolved',
-      found: { id: s1, source: SessionFrom.FD },
+      found: { id: s1, source: SessionFrom.FD, ownerPid: 200 },
     });
     e.fds.delete(200);
 
@@ -514,7 +515,7 @@ describe('Antigravity (agy) main transcript & strict ambiguity across Claude/Cod
     const s1 = sid(61);
     const s2 = sid(62);
 
-    // Codex: two rollouts in same cwd since start -> resolve() returns Guess, resolveStatus() returns ambiguous!
+    // Codex: two rollouts since start remain ambiguous.
     const d = new Date(e.now);
     const dated = join(
       e.home,
@@ -555,7 +556,7 @@ describe('Antigravity (agy) main transcript & strict ambiguity across Claude/Cod
     writeFileSync(recPath, JSON.stringify({ pid: 400, sessionId: s1, cwd: e.work, startedAt: e.now - 10_000 }));
     chmodSync(recPath, 0o600);
     const claudePid = await e.r.resolveStatus('claude', { pid: 400, argv: ['claude'], cwd: e.work });
-    expect(claudePid).toEqual({ status: 'resolved', found: { id: s1, source: SessionFrom.PID } as Found });
+    expect(claudePid).toEqual({ status: 'resolved', found: { id: s1, source: SessionFrom.PID } });
   });
 });
 
@@ -713,81 +714,102 @@ describe('tailTranscripts fs.watch directory wakeup & cleanup', () => {
     expect(openWatchers).toBe(0);
   });
 
-  test('wakes immediately on Antigravity promotion from transcript.jsonl to transcript_full.jsonl and watches .system_generated before logs exists', async () => {
-    const e = makeTempEnv();
-    const s1 = sid(91);
-    const convDir = join(e.home, '.gemini', 'antigravity', 'conversations');
-    const sysGenDir = join(e.home, '.gemini', 'antigravity', 'brain', s1, '.system_generated');
-    const logsDir = join(sysGenDir, 'logs');
-    mkdirSync(convDir, { recursive: true });
-    mkdirSync(logsDir, { recursive: true });
-    writeFileSync(join(convDir, `${s1}.db`), 'placeholder');
+  for (const native of [false, true]) {
+    const run = native ? extended : test;
+    run(
+      'wakes immediately on Antigravity promotion from transcript.jsonl to transcript_full.jsonl and watches .system_generated before logs exists (' +
+        (native ? 'fs.watch' : 'injected') +
+        ')',
+      async () => {
+        let notify: ((ev: string, fn: string) => void) | undefined;
+        const e = makeTempEnv();
+        const s1 = sid(91);
+        const convDir = join(e.home, '.gemini', 'antigravity', 'conversations');
+        const sysGenDir = join(e.home, '.gemini', 'antigravity', 'brain', s1, '.system_generated');
+        const logsDir = join(sysGenDir, 'logs');
+        mkdirSync(convDir, { recursive: true });
+        mkdirSync(logsDir, { recursive: true });
+        writeFileSync(join(convDir, `${s1}.db`), 'placeholder');
 
-    const compactPath = join(logsDir, 'transcript.jsonl');
-    writeFileSync(compactPath, JSON.stringify({ type: 'USER_INPUT', content: 'Start prompt' }) + '\n');
+        const compactPath = join(logsDir, 'transcript.jsonl');
+        writeFileSync(compactPath, JSON.stringify({ type: 'USER_INPUT', content: 'Start prompt' }) + '\n');
 
-    const init = await tailOneTranscript(e.r, { kind: 'agy', session: s1, from: 0, back: true });
-    expect(init.events.length).toBeGreaterThanOrEqual(1);
-    expect(JSON.stringify(init.events)).toContain('Start prompt');
+        const init = await tailOneTranscript(e.r, { kind: 'agy', session: s1, from: 0, back: true });
+        expect(init.events.length).toBeGreaterThanOrEqual(1);
+        expect(JSON.stringify(init.events)).toContain('Start prompt');
 
-    let openWatchers = 0;
-    const watchedDirs: string[] = [];
-    let watchReady = Promise.withResolvers<void>();
-    const trackedWatch = ((dir: string, opts: { persistent?: boolean }, cb: (ev: string, fn: string | null) => void) => {
-      watchedDirs.push(dir);
-      const real: FSWatcher = fsWatch(dir, opts, cb);
-      openWatchers++;
-      watchReady.resolve();
-      let closed = false;
-      const origClose = real.close.bind(real);
-      real.close = () => {
-        if (!closed) {
-          closed = true;
-          openWatchers--;
-        }
-        origClose();
-      };
-      return real;
-    }) as unknown as typeof fsWatch;
+        let openWatchers = 0;
+        const watchedDirs: string[] = [];
+        let watchReady = Promise.withResolvers<void>();
+        const trackedWatch = ((dir: string, opts: { persistent?: boolean }, cb: (ev: string, fn: string | null) => void) => {
+          watchedDirs.push(dir);
+          if (!native) notify = cb;
+          const real: FSWatcher = native
+            ? fsWatch(dir, opts, cb)
+            : ({
+                on() {
+                  return this;
+                },
+                close() {},
+              } as unknown as FSWatcher);
+          openWatchers++;
+          watchReady.resolve();
+          let closed = false;
+          const origClose = real.close.bind(real);
+          real.close = () => {
+            if (!closed) {
+              closed = true;
+              openWatchers--;
+            }
+            origClose();
+          };
+          return real;
+        }) as unknown as typeof fsWatch;
 
-    // 1. While tailing compact transcript.jsonl, creating transcript_full.jsonl (without modifying transcript.jsonl)
-    // must wake fs.watch immediately well before the 5000ms waitMs deadline.
-    const startedAt = Date.now();
-    const pending = tailTranscripts(e.r, [{ kind: 'agy', session: s1, from: init.next }], 5000, { watchDir: trackedWatch });
-    await watchReady.promise;
-    const fullPath = join(logsDir, 'transcript_full.jsonl');
-    writeFileSync(
-      fullPath,
-      JSON.stringify({ type: 'USER_INPUT', content: 'Start prompt' }) +
-        '\n' +
-        JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'Promoted untruncated response!' }) +
-        '\n',
+        // 1. While tailing compact transcript.jsonl, creating transcript_full.jsonl (without modifying transcript.jsonl)
+        // must wake fs.watch immediately well before the 5000ms waitMs deadline.
+        const startedAt = Date.now();
+        const pending = tailTranscripts(e.r, [{ kind: 'agy', session: s1, from: init.next }], 5000, { watchDir: trackedWatch });
+        await watchReady.promise;
+        const fullPath = join(logsDir, 'transcript_full.jsonl');
+        writeFileSync(
+          fullPath,
+          JSON.stringify({ type: 'USER_INPUT', content: 'Start prompt' }) +
+            '\n' +
+            JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'Promoted untruncated response!' }) +
+            '\n',
+        );
+        notify?.('rename', 'transcript_full.jsonl');
+        if (!native) expect(openWatchers).toBe(0);
+        const promoted = await pending;
+        if (native) expect(Date.now() - startedAt).toBeLessThan(1500);
+        expect(promoted[0]?.file).not.toBe(init.file);
+        expect(JSON.stringify(promoted[0]?.events)).toContain('Promoted untruncated response!');
+        expect(openWatchers).toBe(0);
+
+        // 2. When .system_generated exists without logs/, resolveWatchTargets watches .system_generated directly
+        // so creating logs/transcript_full.jsonl wakes immediately.
+        const s2 = sid(92);
+        const sysGen2 = join(e.home, '.gemini', 'antigravity', 'brain', s2, '.system_generated');
+        mkdirSync(sysGen2, { recursive: true });
+        writeFileSync(join(convDir, `${s2}.db`), 'placeholder');
+
+        watchedDirs.length = 0;
+        watchReady = Promise.withResolvers<void>();
+        const started2 = Date.now();
+        const pending2 = tailTranscripts(e.r, [{ kind: 'agy', session: s2, from: 0 }], 5000, { watchDir: trackedWatch });
+        await watchReady.promise;
+        expect(watchedDirs).toContain(realpathSync(sysGen2));
+        const logs2 = join(sysGen2, 'logs');
+        mkdirSync(logs2, { recursive: true });
+        writeFileSync(join(logs2, 'transcript_full.jsonl'), JSON.stringify({ type: 'USER_INPUT', content: 'Fresh logs dir' }) + '\n');
+        notify?.('rename', 'logs');
+        if (!native) expect(openWatchers).toBe(0);
+        const created = await pending2;
+        if (native) expect(Date.now() - started2).toBeLessThan(1500);
+        expect(JSON.stringify(created[0]?.events)).toContain('Fresh logs dir');
+        expect(openWatchers).toBe(0);
+      },
     );
-    const promoted = await pending;
-    expect(Date.now() - startedAt).toBeLessThan(1500);
-    expect(promoted[0]?.file).not.toBe(init.file);
-    expect(JSON.stringify(promoted[0]?.events)).toContain('Promoted untruncated response!');
-    expect(openWatchers).toBe(0);
-
-    // 2. When .system_generated exists without logs/, resolveWatchTargets watches .system_generated directly
-    // so creating logs/transcript_full.jsonl wakes immediately.
-    const s2 = sid(92);
-    const sysGen2 = join(e.home, '.gemini', 'antigravity', 'brain', s2, '.system_generated');
-    mkdirSync(sysGen2, { recursive: true });
-    writeFileSync(join(convDir, `${s2}.db`), 'placeholder');
-
-    watchedDirs.length = 0;
-    watchReady = Promise.withResolvers<void>();
-    const started2 = Date.now();
-    const pending2 = tailTranscripts(e.r, [{ kind: 'agy', session: s2, from: 0 }], 5000, { watchDir: trackedWatch });
-    await watchReady.promise;
-    expect(watchedDirs).toContain(realpathSync(sysGen2));
-    const logs2 = join(sysGen2, 'logs');
-    mkdirSync(logs2, { recursive: true });
-    writeFileSync(join(logs2, 'transcript_full.jsonl'), JSON.stringify({ type: 'USER_INPUT', content: 'Fresh logs dir' }) + '\n');
-    const created = await pending2;
-    expect(Date.now() - started2).toBeLessThan(1500);
-    expect(JSON.stringify(created[0]?.events)).toContain('Fresh logs dir');
-    expect(openWatchers).toBe(0);
-  });
+  }
 });

@@ -4,15 +4,7 @@ import { deliverPushJob } from './core/push';
 import { DEFAULT_CLOUDFLARE_STUN_URL, redeemSignalingTicket } from './core/signaling';
 import { D1SqlAdapter } from './db/d1';
 import { pruneExpiredRecords } from './db/retention';
-import {
-  DO_HEADER_DEVICE_CLASS,
-  DO_HEADER_DEVICE_ID,
-  DO_HEADER_HUB_ID,
-  DO_HEADER_LEASE_ID,
-  DO_HEADER_PEER_ID,
-  DO_HEADER_ROLE,
-  HubSignalingDO,
-} from './do/hubSignaling';
+import { HubSignalingDO, signalingUpgrade } from './do/hubSignaling';
 import { CloudError, type CloudConfig, type CloudServiceContext, type FetchLike, type PushRelayPayload, type VapidConfig } from './types';
 
 export { HubSignalingDO };
@@ -185,21 +177,7 @@ async function handleSignalingUpgrade(request: Request, env: WorkerEnv, serviceC
   const peer = await redeemSignalingTicket(serviceCtx, { hubId, ticket });
 
   const stub = env.HUB_SIGNALING.get(env.HUB_SIGNALING.idFromName(hubId));
-  const internalHeaders = new Headers();
-  internalHeaders.set('Upgrade', 'websocket');
-  internalHeaders.set(DO_HEADER_HUB_ID, peer.hubId);
-  internalHeaders.set(DO_HEADER_ROLE, peer.role);
-  internalHeaders.set(DO_HEADER_PEER_ID, peer.peerId);
-  if (peer.deviceId) internalHeaders.set(DO_HEADER_DEVICE_ID, peer.deviceId);
-  if (peer.deviceClass) internalHeaders.set(DO_HEADER_DEVICE_CLASS, peer.deviceClass);
-  if (peer.leaseId) internalHeaders.set(DO_HEADER_LEASE_ID, peer.leaseId);
-
-  return stub.fetch(
-    new Request('https://hub-signaling.internal/connect', {
-      method: 'GET',
-      headers: internalHeaders,
-    }),
-  );
+  return stub.fetch(signalingUpgrade(peer));
 }
 
 function isWorkerApiPath(pathname: string): boolean {

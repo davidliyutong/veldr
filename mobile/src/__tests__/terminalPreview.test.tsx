@@ -19,16 +19,18 @@
 //     outcome is kept in doubt and never sent again by itself;
 //   - the transcript's pages go in their own queue, end when the page is
 //     left, and go on from where they were after the session came back.
+import { fillInput } from '@workspace/ui/testing/input';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('../../../web/src/vt/module.ts', async (a) => (await import('./vtStage.ts')).moduleMock(a));
-vi.mock('../../../web/src/vt/atlas.ts', async (a) => (await import('./vtStage.ts')).atlasMock(a));
-vi.mock('../../../web/src/vt/renderer.ts', async (a) => (await import('./vtStage.ts')).rendererMock(a));
+vi.mock('@workspace/terminal/vt/module', async (a) => (await import('./vtStage.ts')).moduleMock(a));
+vi.mock('@workspace/terminal/vt/atlas', async (a) => (await import('./vtStage.ts')).atlasMock(a));
+vi.mock('@workspace/terminal/vt/renderer', async (a) => (await import('./vtStage.ts')).rendererMock(a));
 
-import { CurtainMode, previewKey, useTerminalPreviewState } from '../../../web/src/terminalPreview/state.ts';
-import { tooltipText } from '../../../web/src/__tests__/tooltipText.ts';
+import { CurtainMode, previewKey, useTerminalPreviewState } from '@workspace/session-views/terminalPreview/state';
+import { clientScope } from '@workspace/client-core/clientScope';
+import { tooltipText } from '@workspace/ui/testing';
 import { App } from '../App.tsx';
 // The page's chunks, loaded before the clock is the test's.
 import '../ui/TerminalPreview.tsx';
@@ -40,6 +42,7 @@ import { useMobileStore } from '../state/mobileStore.ts';
 import { MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
 import { createFakeLink, type FakeLink, type SentOp } from './fakeLink.ts';
 import { at, startAt } from './screens.ts';
+import { PAIRING } from './homeFixture.ts';
 import { stage, view } from './vtStage.ts';
 import { teardown } from './teardown.ts';
 
@@ -54,6 +57,7 @@ let container: HTMLDivElement | null = null;
 let unstage: () => void = () => {};
 let fake: FakeLink;
 let ops: MobileOpsClient;
+let store: MobileNamespaceStore;
 
 const record = (extra: Record<string, unknown> = {}) => ({
   address: T,
@@ -116,9 +120,6 @@ async function open(rec: Record<string, unknown> | null = record()): Promise<voi
   startAt(at({ page: 'terminal', machineId: M, terminal: T }));
   useMobileStore.setState({
     locale: 'en',
-    account: null,
-    pairings: [],
-    activeHubId: 'hub_preview',
     connectionStatus: 'disconnected',
     uncertainActions: [],
     machines: [{ id: M, label: 'workstation', kind: 'local', status: 'ready', info: { home: '/home/dev' } }],
@@ -129,14 +130,7 @@ async function open(rec: Record<string, unknown> | null = record()): Promise<voi
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root!.render(
-      <App
-        cloud={null}
-        store={new MobileNamespaceStore(new MemoryIndexedDbDriver())}
-        autoConnect={false}
-        onOpsClientReady={(c) => (client = c)}
-      />,
-    );
+    root!.render(<App cloud={null} store={store} autoConnect={false} onOpsClientReady={(c) => (client = c)} />);
   });
   ops = client!;
   fake = createFakeLink();
@@ -191,11 +185,7 @@ async function agentEvent(data: Record<string, unknown>): Promise<void> {
 
 async function typeInSendBar(text: string): Promise<void> {
   const input = $<HTMLTextAreaElement>('[data-send-bar="true"] textarea.conv-input')!;
-  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
-  await act(async () => {
-    setter.call(input, text);
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-  });
+  await fillInput(input, text);
   await act(async () => $<HTMLButtonElement>('[data-send-bar="true"] .conv-send')!.click());
 }
 
@@ -216,7 +206,10 @@ function landscape(on: boolean): void {
   });
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+  const pairing = await store.savePairing({ ...PAIRING, hubId: 'hub_preview' });
+  useMobileStore.setState({ account: null, pairings: [pairing], activeHubId: pairing.hubId, activePairingKey: pairing.nsKey });
   vi.useFakeTimers();
   unstage = stage();
   view.w = 390;
@@ -403,6 +396,7 @@ describe('Fit to phone in the bar', () => {
   it('shows while the terminal is larger than the screen, sizes it with one tap and gives it back with another', async () => {
     await open({ address: T, state: 'live', title: 'zsh', pid: 42, cols: 100, rows: 30 });
     await attachTerminal('$ ');
+    expect(clientScope()).not.toBe('');
     const fit = $<HTMLButtonElement>('[data-fit]')!;
     expect(fit).not.toBeNull();
     expect(fit.getAttribute('aria-pressed')).toBe('false');
@@ -518,7 +512,11 @@ describe('choosing the session', () => {
     const next = createFakeLink();
     fake = next;
     await act(async () => ops.attachLink(next.link));
-    await flush(2000);
+    const refreshed = await untilSent('agents.candidates');
+    expect($('.tp-picker-row')).toBeNull();
+    refreshed.resolve({ kind: 'claude', candidates: [{ id: S, reason: 'open' }] });
+    await flush(20);
+    expect([...container!.querySelectorAll<HTMLButtonElement>('.tp-picker-row')].map((r) => r.dataset.session)).toEqual([S]);
     expect(sent('agents.choose')).toEqual([]);
   });
 });

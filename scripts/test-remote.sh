@@ -82,13 +82,17 @@ if [[ "$(uname -s)" == Darwin ]]; then
 fi
 
 # Packages tracked + untracked non-ignored files only; `.env` is always excluded.
-git -C "$ROOT" ls-files -co --exclude-standard -z | tr '\0' '\n' > "$flist"
+git -C "$ROOT" ls-files -co --exclude-standard -z |
+  python3 -c 'import os, sys
+for path in sys.stdin.buffer.read().split(b"\0"):
+    if path and os.path.lexists(path):
+        sys.stdout.buffer.write(path + b"\0")' > "$flist"
 
 echo "==> remote $HOST: uploading working tree snapshot to ~/$rdir_rel"
 # Initialize a single-commit Git repository containing all uploaded snapshot
 # files so tools like `act` and `git ls-files` see a populated repository.
 # Note: commit history and remotes are intentionally absent from the snapshot.
-COPYFILE_DISABLE=1 "${tar_cmd[@]}" -C "$ROOT" -T "$flist" -cf - \
+COPYFILE_DISABLE=1 "${tar_cmd[@]}" -C "$ROOT" --null -T "$flist" -cf - \
   | "${ssh_cmd[@]}" "mkdir -p \"\$HOME/$rdir_rel\" && tar -xf - -C \"\$HOME/$rdir_rel\" && git -C \"\$HOME/$rdir_rel\" init -q && git -C \"\$HOME/$rdir_rel\" add -A && git -C \"\$HOME/$rdir_rel\" -c user.name=remote -c user.email=remote@local commit -q -m snapshot"
 
 if [[ ${#CUSTOM_CMD[@]} -gt 0 ]]; then

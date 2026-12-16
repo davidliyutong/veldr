@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "plugin-core-i18n",
-  "description": "Pre-existing references to <pluginId>.* i18n keys outside web/src/plugins/<pluginId>/ (backend/scripts/plugin-boundaries.ts). Shrink-only: entries may only be removed.",
+  "description": "Pre-existing references to <pluginId>.* i18n keys outside renderer/src/plugin-host/<pluginId>/ (backend/scripts/plugin-boundaries.ts). Shrink-only: entries may only be removed.",
   "owner": "backend/scripts/plugin-boundaries.ts",
   "entries": []
 }

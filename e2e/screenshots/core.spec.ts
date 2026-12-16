@@ -77,6 +77,89 @@ async function workspaceTerminal(
   });
 });
 
+(wants('diagnostics') ? test : test.skip)('diagnostic summary with log text excluded', async ({ app, instance, remoteClient, term }) => {
+  await workspaceTerminal(app, instance, term);
+  const tree = await explorer(app);
+  await tree.getByRole('treeitem', { name: 'train.py', exact: true }).dblclick();
+  await capture(
+    app,
+    remoteClient.desktop,
+    'diagnostics',
+    async () => {
+      await restoreEditor(app, 'train.py');
+      if (!(await app.locator('.output-panel').isVisible())) await app.getByRole('button', { name: /^(Output|输出)$/ }).click();
+      await expect(app.locator('.output-panel')).toBeVisible();
+      await app.getByRole('button', { name: /^(Review Diagnostics|预览诊断信息)/ }).click();
+      const preview = app.locator('.output-preview pre');
+      await expect(preview).toContainText('"format": 1');
+      await expect(preview).not.toContainText('"logs":');
+    },
+    true,
+    '.output-preview pre',
+  );
+});
+
+(wants('latex') ? test : test.skip)('LaTeX Studio screenshot', async ({ app, instance, remoteClient, term }) => {
+  await workspaceTerminal(app, instance, term);
+  writeFileSync(
+    join(instance.work, 'report.tex'),
+    String.raw`$\eta_t = \eta_0 \cdot \frac{1+\cos(\pi t / T)}{2}$
+
+\section{Learning rate schedule}
+A cosine schedule gradually lowers the learning rate.
+We compare the validation loss after each epoch with
+a baseline that keeps the learning rate constant.
+
+\subsection{Experimental setup}
+We train both models on the same data and fix the seed.
+
+\subsection{Validation}
+The last checkpoint is evaluated on the held-out split.
+\label{sec:validation}
+
+\section{Discussion}
+The training log reports the learning rate and the loss.
+
+\bibliography{references}
+`,
+  );
+  writeFileSync(join(instance.work, 'references.bib'), '@article{demo, title={Cosine schedules}}\\n');
+  const tree = await explorer(app);
+  await tree.getByRole('treeitem', { name: 'report.tex' }).dblclick();
+  await capture(
+    app,
+    remoteClient.desktop,
+    'latex',
+    async () => {
+      await restoreEditor(app, 'report.tex');
+      const panel = await showPanel(app, 'latex');
+      await expect(panel.locator('.katex')).toBeVisible();
+    },
+    true,
+    '.latex-panel .katex',
+  );
+});
+
+(wants('statistics') ? test : test.skip)('project statistics screenshot', async ({ app, instance, remoteClient, term }) => {
+  await workspaceTerminal(app, instance, term);
+  const tree = await explorer(app);
+  await tree.getByRole('treeitem', { name: 'train.py', exact: true }).dblclick();
+  await capture(
+    app,
+    remoteClient.desktop,
+    'statistics',
+    async () => {
+      await restoreEditor(app, 'train.py');
+      const panel = await showPanel(app, 'statistics');
+      await panel.locator('.statistics-input').fill(instance.work);
+      await panel.getByRole('button', { name: /^(Scan folder|扫描文件夹)$/ }).click();
+      await expect(panel.locator('.statistics-rows')).toBeVisible();
+    },
+    true,
+    '.statistics-chart',
+  );
+});
+
 (wants('search') ? test : test.skip)('project search screenshot', async ({ app, instance, remoteClient, term }) => {
   await workspaceTerminal(app, instance, term);
   await capture(app, remoteClient.desktop, 'search', async () => {

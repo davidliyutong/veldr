@@ -1,0 +1,17 @@
+{
+  "id": "terminals",
+  "order": 4,
+  "messageNamespaces": ["fda", "terms"],
+  "ui": "core",
+  "hub": "provided",
+  "operation": "terminal",
+  "hubOrder": 15,
+  "shortcuts": [
+    {
+      "id": "app.fullDiskAccess",
+      "section": "app",
+      "before": "app.undo",
+      "order": 2
+    }
+  ]
+}

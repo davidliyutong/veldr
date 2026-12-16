@@ -1,13 +1,12 @@
 // Verifies setting ownership, route/WS/event ownership matching, and split
 // config endpoints across the composed hub (PLAN.md §4.2, §13 Step 1).
+import { Access } from '#kernel/access/index.ts';
 import { describe, expect, test } from 'bun:test';
 import { discard } from '#shared/lib/log.ts';
-import { Access } from '#kernel/access/index.ts';
+import { testMachines, testPeer } from '#kernel/testing.ts';
 import { noAudit } from '#kernel/audit.ts';
 import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
-import { Machines } from '#kernel/machines/manager.ts';
-import { Registry } from '#kernel/machines/registry.ts';
 import {
   isShellAsset,
   matchRoute,
@@ -130,8 +129,8 @@ describe('route, WebSocket and /ws event ownership', () => {
     expect(routeOwner('POST', '/m/m1/code/remote/workbench')).toBe('backend');
     expect(routeOwner('POST', '/api/m/m1/p/git/commit')).toBe('backend');
     expect(routeOwner('PUT', '/api/m/m1/p/browser/forwards/3000')).toBe('backend');
-    expect(routeOwner('GET', '/api/access/capabilities')).toBe('backend');
-    expect(routeOwner('POST', '/api/access/users')).toBe('backend');
+    expect(routeOwner('GET', '/api/access')).toBe('backend');
+    expect(routeOwner('POST', '/api/access/pair-codes')).toBe('backend');
     expect(routeOwner('GET', '/api/p/vault')).toBe('backend');
 
     expect(routeOwner('GET', '/api/does-not-exist')).toBeUndefined();
@@ -210,105 +209,56 @@ describe('route, WebSocket and /ws event ownership', () => {
     expect(wsEventsByOwner('ui').length + wsEventsByOwner('backend').length).toBe(WS_EVENTS.length);
   });
 
-  test('composed hub serves split /api/ui/config, /api/backend/config, and legacy /api/config', async () => {
+  function config(options: Pick<Parameters<typeof hostRoutes>[1], 'hubName' | 'ambiguousDbs'>) {
     const features = describedFeatures();
     const settings = new Settings('', { modules: hubModules(features) });
     const hub = createHub({
       guard: new Guard({ allowedOrigins: [], logger: discard }),
       audit: noAudit,
-      access: new Access([{ subject: '*', tag: '*', level: 'view' }]),
       logger: discard,
-      machines: new Machines({
-        specs: [],
-        registry: Registry.memory(),
-        logger: discard,
-        dial: () => Promise.reject(new Error('no machines')),
-      }),
+      machines: testMachines([]),
       settings,
       features,
     });
-    // A host named in another script, with a control character to drop.
-    const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: false, hubName: () => ' 张三的MacBook Pro\n' });
-    try {
-      const call = async (path: string, desktop = false) => {
-        const res = await hub.fetch(new Request(`http://localhost:7780${path}`, { headers: { Host: 'localhost:7780' } }), {
-          desktop,
-          remote: desktop ? undefined : '127.0.0.1',
-        });
-        return { status: res.status, body: (await res.json()) as Record<string, unknown> };
-      };
+    const stop = hostRoutes(hub, { access: new Access(), settings, keybindings: new Keybindings(''), sshLogin: false, ...options });
+    const call = async (path: string, desktop = false) => {
+      const response = await hub.fetch(
+        new Request(`http://localhost:7780${path}`, { headers: { Host: 'localhost:7780' } }),
+        testPeer({ desktop }),
+      );
+      expect(response.status).toBe(200);
+      return (await response.json()) as Record<string, unknown>;
+    };
+    return { call, stop };
+  }
 
+  test('composed hub serves split /api/ui/config, /api/backend/config, and legacy /api/config', async () => {
+    // A host named in another script, with a control character to drop.
+    const { call, stop } = config({ hubName: () => ' 张三的MacBook Pro\n' });
+    try {
       const ui = await call('/api/ui/config', true);
-      expect(ui.status).toBe(200);
-      expect(Object.keys(ui.body).sort()).toEqual(['client', 'name', 'slug', 'version']);
-      expect(ui.body.client).toBe('desktop');
+      expect(Object.keys(ui).sort()).toEqual(['client', 'name', 'slug', 'version']);
+      expect(ui.client).toBe('desktop');
 
       const be = await call('/api/backend/config');
-      expect(be.status).toBe(200);
-      expect(Object.keys(be.body).sort()).toEqual(['capabilities', 'device_class', 'hub_name', 'level', 'ssh_login', 'user', 'version']);
-      expect(be.body.hub_name).toBe('张三的MacBook Pro');
-      expect(be.body.level).toBe('view');
-      expect(be.body.ssh_login).toBe(false);
+      expect(Object.keys(be).sort()).toEqual(['client', 'device_class', 'hub_name', 'ssh_login', 'user', 'version']);
+      expect(be.hub_name).toBe('张三的MacBook Pro');
+      expect(be.ssh_login).toBe(false);
 
       const legacy = await call('/api/config');
-      expect(legacy.status).toBe(200);
-      expect(Object.keys(legacy.body).sort()).toEqual([
-        'capabilities',
-        'client',
-        'device_class',
-        'level',
-        'name',
-        'slug',
-        'ssh_login',
-        'user',
-        'version',
-      ]);
-      expect(legacy.body.level).toBe('view');
-      expect(legacy.body.ssh_login).toBe(false);
-      expect(legacy.body.client).toBe('remote');
+      expect(Object.keys(legacy).sort()).toEqual(['client', 'device_class', 'name', 'slug', 'ssh_login', 'user', 'version']);
+      expect(legacy.ssh_login).toBe(false);
+      expect(legacy.client).toBe('remote');
     } finally {
       stop();
     }
   });
 
-  test('/api/backend/config exposes ambiguous_dbs (basenames only) strictly to admin peers', async () => {
-    const features = describedFeatures();
-    const settings = new Settings('', { modules: hubModules(features) });
-    const hub = createHub({
-      guard: new Guard({ allowedOrigins: [], logger: discard }),
-      audit: noAudit,
-      access: new Access([{ subject: '*', tag: '*', level: 'view' }]),
-      logger: discard,
-      machines: new Machines({
-        specs: [],
-        registry: Registry.memory(),
-        logger: discard,
-        dial: () => Promise.reject(new Error('no machines')),
-      }),
-      settings,
-      features,
-    });
-    const stop = hostRoutes(hub, {
-      settings,
-      keybindings: new Keybindings(''),
-      sshLogin: false,
-      ambiguousDbs: () => [{ chosen: 'hub-mac2-a1b2c3d4.db', others: ['hub-mac1-a1b2c3d4.db'] }],
-    });
+  test('/api/backend/config exposes ambiguous_dbs (basenames only)', async () => {
+    const expected = [{ chosen: 'hub-mac2-a1b2c3d4.db', others: ['hub-mac1-a1b2c3d4.db'] }];
+    const { call, stop } = config({ ambiguousDbs: () => expected });
     try {
-      const fetchCfg = async (desktop: boolean) => {
-        const res = await hub.fetch(new Request('http://localhost:7780/api/backend/config', { headers: { Host: 'localhost:7780' } }), {
-          desktop,
-          remote: desktop ? undefined : '127.0.0.1',
-        });
-        return (await res.json()) as Record<string, unknown>;
-      };
-      const viewer = await fetchCfg(false);
-      expect(viewer.level).toBe('view');
-      expect('ambiguous_dbs' in viewer).toBe(false);
-
-      const admin = await fetchCfg(true);
-      expect(admin.level).toBe('admin');
-      expect(admin.ambiguous_dbs).toEqual([{ chosen: 'hub-mac2-a1b2c3d4.db', others: ['hub-mac1-a1b2c3d4.db'] }]);
+      for (const desktop of [false, true]) expect((await call('/api/backend/config', desktop)).ambiguous_dbs).toEqual(expected);
     } finally {
       stop();
     }

@@ -7,6 +7,8 @@
 //     the Cloud the hub is configured with and signed in to (`POST /v1/push/relay`);
 //     it knows no Cloud address of its own, and sends nothing without one.
 
+import { mapLimit } from '../lib/wait.ts';
+import { cloudRequest } from '../lib/cloud-http.ts';
 import { AgentPushDeduplicator, type DedupSuppressReason, type HubAgentStatusEvent } from './dedup.ts';
 import { DEFAULT_HPKE_AEAD_ID, type HpkeAeadId } from './hpke.ts';
 import {
@@ -241,7 +243,7 @@ export class HubPushDispatcher {
     if (!relay) return { ...base, dispatched: false, suppressedReason: 'no_relay', deliveries: [] };
     const active = targets.filter((t) => t.routingId.trim() && t.pushPubkey.trim());
     if (active.length === 0) return { ...base, dispatched: false, suppressedReason: 'no_targets', deliveries: [] };
-    const deliveries = await this.deliverWithBoundedConcurrency(relay, active, decision.payload);
+    const deliveries = await mapLimit(active, this.maxConcurrency, (target) => this.deliverSingleTarget(relay, target, decision.payload));
     return { ...base, dispatched: deliveries.some((d) => d.status === 'accepted' || d.status === 'deduplicated'), deliveries };
   }
 
@@ -258,25 +260,6 @@ export class HubPushDispatcher {
       };
     }
     return this.deliver(decision, targets);
-  }
-
-  private async deliverWithBoundedConcurrency(
-    relay: PushRelay,
-    targets: readonly MobilePushTarget[],
-    payload: PushNotificationPayload,
-  ): Promise<DeviceDeliveryResult[]> {
-    const results: DeviceDeliveryResult[] = new Array(targets.length);
-    let nextIndex = 0;
-
-    const worker = async () => {
-      while (nextIndex < targets.length) {
-        const idx = nextIndex++;
-        results[idx] = await this.deliverSingleTarget(relay, targets[idx]!, payload);
-      }
-    };
-
-    await Promise.all(Array.from({ length: Math.min(this.maxConcurrency, targets.length) }, () => worker()));
-    return results;
   }
 
   private async deliverSingleTarget(
@@ -303,35 +286,42 @@ export class HubPushDispatcher {
     });
 
     const timeout = AbortSignal.timeout(this.timeoutMs);
-    let res: Response;
-    let bodyJson: Record<string, unknown> | null = null;
+    const signal = this.signal ? AbortSignal.any([timeout, this.signal]) : timeout;
+    let res: Awaited<ReturnType<typeof cloudRequest>>;
     try {
       // Strictly ONLY { routingId, eventId, ciphertext } is serialized on the wire.
-      res = await this.fetchImpl(relay.url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${relay.token}` },
-        body: JSON.stringify({
-          routingId: prepared.relayPayload.routingId,
-          eventId: prepared.relayPayload.eventId,
-          ciphertext: prepared.relayPayload.ciphertext,
-        }),
-        redirect: 'error',
-        signal: this.signal ? AbortSignal.any([timeout, this.signal]) : timeout,
-      });
-      try {
-        const parsed: unknown = await res.json();
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) bodyJson = parsed as Record<string, unknown>;
-      } catch {
-        // Non-JSON response handled via status code below.
-      }
+      res = await cloudRequest(
+        this.fetchImpl,
+        relay.url,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${relay.token}` },
+          body: JSON.stringify({
+            routingId: prepared.relayPayload.routingId,
+            eventId: prepared.relayPayload.eventId,
+            ciphertext: prepared.relayPayload.ciphertext,
+          }),
+        },
+        signal,
+        'relay',
+      );
     } catch {
       return result('failed', { errorCode: 'network_error' });
     }
 
-    if (res.status >= 200 && res.status < 300) {
+    const bodyJson = res.body;
+    if (res.ok) {
+      if (
+        (bodyJson.routingId !== undefined && bodyJson.routingId !== prepared.relayPayload.routingId) ||
+        (bodyJson.eventId !== undefined && bodyJson.eventId !== prepared.relayPayload.eventId) ||
+        (bodyJson.accepted !== undefined && bodyJson.accepted !== true)
+      )
+        return result('failed', { httpStatus: res.status, errorCode: 'invalid_reply' });
       return result(bodyJson?.deduplicated === true ? 'deduplicated' : 'accepted', { httpStatus: res.status });
     }
-    const errorCode = typeof bodyJson?.error === 'string' ? bodyJson.error : `http_${res.status}`;
+    // The device log accepts local codes only. Relay prose may contain secrets.
+    const errorCode =
+      bodyJson.error === 'device_revoked' || bodyJson.error === 'push_subscription_disabled' ? bodyJson.error : `http_${res.status}`;
     if (res.status === 403 && errorCode === 'device_revoked') {
       return result('revoked', { httpStatus: res.status, errorCode, shouldDisableTarget: true });
     }

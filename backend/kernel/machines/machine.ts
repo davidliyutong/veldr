@@ -5,7 +5,7 @@
 // it through an older build and this one is in place (Dialed.upgraded).
 import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import { Reader } from '#shared/lib/streamio.ts';
-import { retryDelay } from '#shared/lib/wait.ts';
+import { retryDelay, Wake } from '#shared/lib/wait.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { classifySystemError } from '#shared/lib/syserr.ts';
 import type { DiagnosticHub } from '../diagnostics/ring.ts';
@@ -95,44 +95,6 @@ export interface MachineDeps {
   diagnostics?: DiagnosticHub;
 }
 
-/** A wait that wake() or an abort ends early. */
-class Wait {
-  private wakeUp: (() => void) | null = null;
-  private woken = false;
-
-  /** Ends the current wait, or the next one if none runs. */
-  wake(): void {
-    if (this.wakeUp) this.wakeUp();
-    else this.woken = true;
-  }
-
-  /** Drops any wake queued before the next attempt began. */
-  clear(): void {
-    this.woken = false;
-  }
-
-  /** Resolves 'woken', 'timeout' or 'aborted'. */
-  until(ms: number, signal: AbortSignal): Promise<'woken' | 'timeout' | 'aborted'> {
-    if (signal.aborted) return Promise.resolve('aborted');
-    if (this.woken) {
-      this.woken = false;
-      return Promise.resolve('woken');
-    }
-    return new Promise((resolve) => {
-      const done = (why: 'woken' | 'timeout' | 'aborted') => {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onAbort);
-        this.wakeUp = null;
-        resolve(why);
-      };
-      const timer = ms === Infinity ? undefined : setTimeout(() => done('timeout'), ms);
-      const onAbort = () => done('aborted');
-      signal.addEventListener('abort', onAbort, { once: true });
-      this.wakeUp = () => done('woken');
-    });
-  }
-}
-
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export class Machine {
@@ -162,8 +124,8 @@ export class Machine {
   /** Last error/failure seen in the current retry sequence, kept if stopped mid-dial. */
   private lastError?: string;
   private lastFailure?: string;
-  private readonly retry = new Wait();
-  private readonly enable = new Wait();
+  private readonly retry = new Wake();
+  private readonly enable = new Wake();
   private readonly deps: MachineDeps;
   private readonly timing: Timing;
   /** Active handoff notifier while serve() runs, used by upgradeSession(). */

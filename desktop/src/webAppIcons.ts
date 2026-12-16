@@ -13,9 +13,9 @@
 // detected.
 import { Readable } from 'node:stream';
 import type { ClientRequest, ClientRequestConstructorOptions } from 'electron';
-import { MAX_WEB_APP_ICON_BYTES, sniffWebAppIconMime } from '../../backend/kernel/webapps/icons';
+import { MAX_WEB_APP_ICON_BYTES, sniffWebAppIconMime } from '../../plugins/browser/shared/contract';
 import { isNonPublicHost } from '../../backend/shared/lib/ip';
-import type { WebAppIconUpdate } from '../../web/src/host/contract';
+import type { WebAppIconUpdate } from '@workspace/desktop-contract';
 import { safeWebUrl } from './policy';
 import { readBoundedBytes, type FaviconCache, type SyncedWebApp } from './webApps';
 
@@ -453,7 +453,7 @@ export interface WebAppIconsOptions {
   now?: () => number;
 }
 
-const cacheKey = (app: SyncedWebApp) => `webapp:${app.id}\n${app.url}`;
+const cacheKey = (app: SyncedWebApp) => `webapp-v2:${app.profile ?? ''}\n${app.id}\n${app.url}`;
 
 /** The detected icons of the Web Apps whose icon is `auto`: one detection at a
  * time, each app at most once per WEB_APP_ICON_RETRY_MS when it finds nothing
@@ -536,7 +536,7 @@ export class WebAppIcons {
         app.url,
         fetcher,
         this.o.origin,
-        (bytes, type) => this.o.cache.put(key, type, bytes),
+        (bytes, type) => (this.apps.get(id) === app ? this.o.cache.put(key, type, bytes) : undefined),
         this.o.resize,
       ).catch(() => '');
       // The app may have changed while its icon was fetched.

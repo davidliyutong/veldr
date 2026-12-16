@@ -1,7 +1,8 @@
 // The channels between the shell and its app windows; every desktopShell
-// channel is derived from web/src/host/contract.ts (HOST_ENDPOINTS). The last
+// channel is derived from packages/desktop-contract/src/contract.ts (HOST_ENDPOINTS). The last
 // two are every app frame's hub channel shim (frames.ts).
-import { HOST_ENDPOINTS } from '../../web/src/host/contract';
+import { frameChannels } from '@workspace/desktop-contract/contract/channels';
+import { HOST_ENDPOINTS } from '@workspace/desktop-contract';
 
 export const channels = {
   /** shell → page: the command of a menu item chosen. */
@@ -47,7 +48,7 @@ export const channels = {
    * with this install's new unlock key, or null. */
   verifyEnroll: HOST_ENDPOINTS['vault.enroll'].channel,
   /** page → shell, answered: what the app's processes use now
-   * (ProcessUsage[] of web/src/host/contract.ts), for the settings' Performance page. */
+   * (ProcessUsage[] of packages/desktop-contract/src/contract.ts), for the settings' Performance page. */
   metrics: HOST_ENDPOINTS['metrics.sample'].channel,
   /** shell → page: Cmd or Alt let go in a browser view ('Meta' or 'Alt'),
    * whose keys the page does not get: the release a swipe/push-to-talk waits for. */
@@ -70,8 +71,6 @@ export const channels = {
   browserDevtools: HOST_ENDPOINTS['browser.devtools'].channel,
   /** page → shell: register up to 64 app shortcuts intercepted from browser views. */
   browserSetShortcuts: HOST_ENDPOINTS['browser.setShortcuts'].channel,
-  /** page → shell, answered: reparent an existing browser view to another window. */
-  browserReparent: HOST_ENDPOINTS['browser.reparent'].channel,
   /** page → shell: immediately destroy a browser view. */
   browserDestroy: HOST_ENDPOINTS['browser.destroy'].channel,
   /** page → shell: close a popup browser view and refocus its opener. */
@@ -112,8 +111,6 @@ export const channels = {
   vscodeDestroy: HOST_ENDPOINTS['vscode.destroy'].channel,
   /** page → shell: move keyboard focus into an isolated-origin VS Code view. */
   vscodeFocus: HOST_ENDPOINTS['vscode.focus'].channel,
-  /** page → shell, answered: reparent an isolated-origin VS Code view across windows. */
-  vscodeReparent: HOST_ENDPOINTS['vscode.reparent'].channel,
   /** shell → page: isolated-origin VS Code view received keyboard focus. */
   vscodeViewFocus: HOST_ENDPOINTS['vscode.viewFocus'].channel,
   /** shell → page: isolated-origin VS Code view renderer crashed or failed to load. */
@@ -137,8 +134,8 @@ export const channels = {
   notifyClickWanted: HOST_ENDPOINTS['notifications.clickWanted'].channel,
   /** page → shell, answered: open (or focus) a standalone detached tab window. */
   windowOpenTab: HOST_ENDPOINTS['windows.openTab'].channel,
-  /** detached page → shell: bring the main window forward (dock back). */
-  windowFocusMain: HOST_ENDPOINTS['windows.focusMain'].channel,
+  /** detached page → shell: move all native views back to the main window. */
+  windowDock: HOST_ENDPOINTS['windows.dock'].channel,
   /** detached page → shell, answered: whether a screen point lies over the main window. */
   windowIsOverMain: HOST_ENDPOINTS['windows.isOverMain'].channel,
   /** shell → page: desktop human presence snapshot (idleMs, focused, screenLocked). */
@@ -184,15 +181,18 @@ export const channels = {
   downloadsOpen: HOST_ENDPOINTS['downloads.open'].channel,
   /** page → shell, answered: resume an interrupted download in place. */
   downloadsResume: HOST_ENDPOINTS['downloads.resume'].channel,
+  /** Main window only, one native grant per launch. */
+  inspectionOffer: HOST_ENDPOINTS['inspection.offer'].channel,
+  inspectionAllow: HOST_ENDPOINTS['inspection.allow'].channel,
+  inspectionNext: HOST_ENDPOINTS['inspection.next'].channel,
+  inspectionClaimAction: HOST_ENDPOINTS['inspection.claimAction'].channel,
+  inspectionStop: HOST_ENDPOINTS['inspection.stop'].channel,
   /** page → shell, answered: snapshot of desktop shell diagnostic entries. */
   diagnosticsList: HOST_ENDPOINTS['diagnostics.list'].channel,
   /** main page → shell, answered: clear desktop shell diagnostic entries. */
   diagnosticsClear: HOST_ENDPOINTS['diagnostics.clear'].channel,
   /** shell → page: live desktop shell diagnostic entry. */
+  diagnosticsCleared: HOST_ENDPOINTS['diagnostics.cleared'].channel,
   diagnosticsEntry: HOST_ENDPOINTS['diagnostics.entry'].channel,
-  /** frame → shell, any frame of the app's, remote hub's, or VS Code's origin: a channel to
-   * the hub (id, path, WebSocket subprotocols; frames.ts). */
-  openChannel: 'desktop:open-channel',
-  /** shell → frame: the channel's id, with its MessagePort. */
-  channelPort: 'desktop:channel-port',
+  ...frameChannels,
 } as const;

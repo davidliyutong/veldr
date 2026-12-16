@@ -1,28 +1,23 @@
-// Temporary files the node writes outside its own directories: uploads
-// streamed beside the file they become (uploads.ts, fsops.ts,
-// files/machine/save.ts) and removed or renamed into place when the upload
-// ends. Each is noted in the host's directory while it exists
-// (<host>/pending/<random>.json for non-leased transient uploads;
-// <host>/pending/upload-<uploadId>.json for leased resumable uploads).
-//
-// Housekeeping (at the node's start, then daily) sweeps pending notes:
-//   - Transient notes (without leaseUntil): removed as soon as the writer
-//     process is gone, preventing orphaned files after crashes.
-//   - Leased resumable notes (with leaseUntil): kept across node restarts
-//     (even after the 15s idle exit of the writing node) while
-//     `now < leaseUntil` and the host's total staged bytes remain within
-//     `MAX_STAGED_UPLOAD_BYTES` (32 GiB; overflow evicts oldest `leaseUntil`
-//     first). Explicit cancel/abort or expiry deletes both the staged file
-//     and its note immediately.
+// @state upload-leases | Host and upload ID or transient note | lease expiry, writer exit or file replacement | match the note to the staged inode before resuming | remove only verified files when inactive | Pending directory and staging files
+// Transient uploads belong to their writer. Resumable ones also survive
+// writer exit until their lease expires or the host exceeds its quota.
+// A note records the open file's identity: an old name alone gives us
+// no authority to append, rename or delete, including after an upgrade.
 import { randomBytes } from 'node:crypto';
+import { fstatSync, renameSync, type BigIntStats } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
+import { z } from 'zod';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
+import { fileIdentity, isOwnPath, removeOwn } from './sys/file-identity.ts';
 import { startToken } from './sys/proc.ts';
 
 /** The notes' directory below the host's directory. */
 export const PENDING_DIR = 'pending';
+export const STAGING_DIR = 'staging';
+/** Private fallback uploads interrupted by process death. */
+export const STAGING_RETENTION_MS = 7 * 24 * 60 * 60_000;
 /** The name of an upload's temporary file starts so. */
 export const UPLOAD_TEMP_PREFIX = `.${SLUG}-upload-`;
 /** Valid uploadId format (URL-safe, no path separators). */
@@ -38,27 +33,35 @@ const BAD_NOTE_MS = 24 * 60 * 60_000;
 /** The most notes one sweep reads. */
 const MAX_NOTES = 4096;
 
-export type UploadConflictMode = 'overwrite' | 'rename' | 'skip' | 'fail';
-
-export interface PendingNote {
-  path: string;
-  pid: number;
-  start: string | null;
-  uploadId?: string;
-  leaseUntil?: number;
-  stagedBytes?: number;
-  sourceFingerprint?: string;
-  targetPath?: string;
-  totalBytes?: number;
-  mode?: UploadConflictMode;
-  mtimeMs?: number;
-}
+// The two wire shapes must remain disjoint: ignoring even one malformed
+// lease field could make a resumable upload look like a dead writer's file.
+const transient = z.strictObject({
+  path: z.string().min(1),
+  fileId: z.string().min(1),
+  private: z.literal(true).optional(),
+  pid: z.int().positive(),
+  start: z.string().nullable(),
+});
+const lease = transient.extend({
+  uploadId: z.string().regex(UPLOAD_ID_RE),
+  leaseUntil: z.int().nonnegative(),
+  stagedBytes: z.int().nonnegative(),
+  targetPath: z.string().min(1),
+  mode: z.enum(['overwrite', 'rename', 'skip', 'fail']),
+  totalBytes: z.int().nonnegative().optional(),
+  sourceFingerprint: z.string().optional(),
+  mtimeMs: z.number().optional(),
+});
+type TransientNote = z.infer<typeof transient>;
+export type LeaseNote = z.infer<typeof lease>;
+type PendingNote = TransientNote | LeaseNote;
+const isLease = (note: PendingNote): note is LeaseNote => 'uploadId' in note;
 
 export interface SweepPendingOptions {
   /** Override per-host staged resumable upload byte cap (default MAX_STAGED_UPLOAD_BYTES). */
   maxStagedBytes?: number;
   /** Upload IDs currently being streamed by this node (never evicted mid-write). */
-  activeUploadIds?: ReadonlySet<string>;
+  isUploadActive?: (uploadId: string) => boolean;
 }
 
 /** Deterministic note path for a leased resumable upload. */
@@ -67,91 +70,90 @@ export function leaseNotePath(host: string, uploadId: string): string {
   return posix.join(host, PENDING_DIR, `${LEASE_NOTE_PREFIX}${uploadId}.json`);
 }
 
-/** Atomically writes or updates a leased upload's note under `<host>/pending/`. */
-export async function writeLeaseNote(host: string, note: PendingNote & { uploadId: string; leaseUntil: number }): Promise<string> {
+async function writePending(host: string, note: PendingNote) {
   const dir = posix.join(host, PENDING_DIR);
-  const dest = leaseNotePath(host, note.uploadId);
-  const tmp = posix.join(dir, `.note-${randomBytes(6).toString('hex')}.tmp`);
+  const id = randomBytes(8).toString('hex');
+  const path = posix.join(dir, `.note-${id}.tmp`);
+  const destination = isLease(note) ? leaseNotePath(host, note.uploadId) : posix.join(dir, `${id}.json`);
   await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+  const handle = await fsp.open(path, 'wx', 0o600);
   try {
-    await fsp.writeFile(tmp, JSON.stringify(note), { mode: 0o600, flag: 'wx' });
-    await fsp.rename(tmp, dest);
+    await handle.writeFile(JSON.stringify(note));
+    const record = fstatSync(handle.fd, { bigint: true });
+    if (!isOwnPath(path, record)) throw new Error('upload note replaced');
+    renameSync(path, destination);
+    return { path: destination, record };
+  } catch (e) {
+    removeOwn(path, handle.fd);
+    throw e;
   } finally {
-    await fsp.rm(tmp, { force: true }).catch(() => {});
+    await handle.close().catch(() => {});
   }
-  return dest;
 }
 
-/** Parses and validates a pending note JSON string; null if corrupt or incomplete. */
-function parsePendingNote(raw: string): PendingNote | null {
+export async function writeLeaseNote(host: string, note: LeaseNote): Promise<void> {
+  await writePending(host, note);
+}
+
+// Bind each schema to its filename as well. Even a lease stripped of
+// every lease-specific field must not become a transient note.
+function parsePendingNote(name: string, raw: string): PendingNote | null {
   try {
-    const v = JSON.parse(raw) as Partial<PendingNote>;
-    if (typeof v.path !== 'string' || typeof v.pid !== 'number' || (typeof v.start !== 'string' && v.start !== null)) {
-      return null;
-    }
-    const note: PendingNote = { path: v.path, pid: v.pid, start: v.start };
-    if (typeof v.uploadId === 'string' && UPLOAD_ID_RE.test(v.uploadId)) note.uploadId = v.uploadId;
-    if (typeof v.leaseUntil === 'number' && Number.isFinite(v.leaseUntil)) note.leaseUntil = v.leaseUntil;
-    if (typeof v.stagedBytes === 'number' && Number.isFinite(v.stagedBytes) && v.stagedBytes >= 0) note.stagedBytes = v.stagedBytes;
-    if (typeof v.sourceFingerprint === 'string') note.sourceFingerprint = v.sourceFingerprint;
-    if (typeof v.targetPath === 'string') note.targetPath = v.targetPath;
-    if (typeof v.totalBytes === 'number' && Number.isFinite(v.totalBytes) && v.totalBytes >= 0) note.totalBytes = v.totalBytes;
-    if (v.mode === 'overwrite' || v.mode === 'rename' || v.mode === 'skip' || v.mode === 'fail') note.mode = v.mode;
-    if (typeof v.mtimeMs === 'number' && Number.isFinite(v.mtimeMs)) note.mtimeMs = v.mtimeMs;
-    return note;
+    const value: unknown = JSON.parse(raw);
+    if (/^[a-f0-9]{16}\.json$/.test(name)) return transient.safeParse(value).data ?? null;
+    const parsed = lease.safeParse(value).data;
+    return parsed && name === `${LEASE_NOTE_PREFIX}${parsed.uploadId}.json` ? parsed : null;
   } catch {
     return null;
   }
 }
 
 /** Reads a leased upload's note by uploadId; null when absent or invalid. */
-export async function readLeaseNote(host: string, uploadId: string): Promise<PendingNote | null> {
+export async function readLeaseNote(host: string, uploadId: string): Promise<LeaseNote | null> {
   if (!host || !UPLOAD_ID_RE.test(uploadId)) return null;
   const file = leaseNotePath(host, uploadId);
   try {
     const st = await fsp.lstat(file);
     if (!st.isFile()) return null;
-    const note = parsePendingNote(await fsp.readFile(file, 'utf8'));
-    if (!note || note.uploadId !== uploadId || typeof note.leaseUntil !== 'number') return null;
-    return note;
+    const note = parsePendingNote(posix.basename(file), await fsp.readFile(file, 'utf8'));
+    return note && isLease(note) ? note : null;
   } catch {
     return null;
   }
 }
 
-/** Removes a leased upload's note file. */
-export async function removeLeaseNote(host: string, uploadId: string): Promise<void> {
-  if (!host || !UPLOAD_ID_RE.test(uploadId)) return;
-  await fsp.rm(leaseNotePath(host, uploadId), { force: true }).catch(() => {});
+/** A late cleanup must not retire another upload under a reused id. */
+export async function removeLeaseNote(host: string, note: LeaseNote): Promise<void> {
+  const file = leaseNotePath(host, note.uploadId);
+  const id = await fsp.lstat(file, { bigint: true }).catch(() => null);
+  if (!id?.isFile()) return;
+  const current = await readLeaseNote(host, note.uploadId);
+  if (current?.path === note.path && current.fileId === note.fileId) removeOwn(file, id);
 }
 
-/** Notes path, a transient temporary file this process just created, in the
- * host directory host's notes; the function returned removes the note once
- * the file is gone or renamed into place. Without host, or when the note
- * cannot be written, nothing is noted: the upload goes on. */
-export async function notePending(host: string | undefined, path: string): Promise<() => Promise<void>> {
-  const none = async () => {};
-  if (!host) return none;
-  const dir = posix.join(host, PENDING_DIR);
-  const file = posix.join(dir, `${randomBytes(8).toString('hex')}.json`);
-  try {
-    await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
-    const note: PendingNote = { path, pid: process.pid, start: startToken(process.pid) };
-    await fsp.writeFile(file, JSON.stringify(note), { mode: 0o600, flag: 'wx' });
-  } catch {
-    return none;
-  }
-  return () => fsp.rm(file, { force: true }).catch(() => {});
+export function pendingUpload(path: string, fd: number): TransientNote {
+  return { path, fileId: fileIdentity(fstatSync(fd, { bigint: true })), pid: process.pid, start: startToken(process.pid) };
 }
 
-/** Whether path is a regular upload temporary file owned by this user. */
-export async function isOwnedUploadTemp(path: string, uid = process.getuid?.() ?? -1): Promise<{ ok: boolean; size: number }> {
-  if (!posix.isAbsolute(path) || !posix.basename(path).startsWith(UPLOAD_TEMP_PREFIX)) {
-    return { ok: false, size: 0 };
-  }
-  const fi = await fsp.lstat(path).catch(() => null);
-  if (!fi || !fi.isFile() || (uid >= 0 && fi.uid !== uid)) return { ok: false, size: 0 };
-  return { ok: true, size: fi.size };
+/** A transient note is best effort. Losing it never authorizes removal by name. */
+export async function notePending(host: string | undefined, note: TransientNote): Promise<(() => void) | undefined> {
+  if (!host) return;
+  const written = await writePending(host, note).catch(() => null);
+  if (written)
+    return () => {
+      removeOwn(written.path, written.record);
+    };
+}
+
+export function ownsUploadTemp(note: PendingNote, st: BigIntStats): boolean {
+  const uid = process.getuid?.();
+  return st.isFile() && st.nlink === 1n && (uid === undefined || st.uid === BigInt(uid)) && note.fileId === fileIdentity(st);
+}
+
+export async function uploadTemp(note: PendingNote): Promise<BigIntStats | null> {
+  if (!posix.isAbsolute(note.path) || !posix.basename(note.path).startsWith(UPLOAD_TEMP_PREFIX)) return null;
+  const st = await fsp.lstat(note.path, { bigint: true }).catch(() => null);
+  return st && ownsUploadTemp(note, st) ? st : null;
 }
 
 /** Whether the process a note names may still run: the same number,
@@ -180,87 +182,62 @@ export async function sweepPending(host: string, logger: Logger, now = Date.now(
   } catch {
     return;
   }
-  const uid = process.getuid?.() ?? -1;
   const maxStagedBytes = opts.maxStagedBytes ?? MAX_STAGED_UPLOAD_BYTES;
-  const active = opts.activeUploadIds;
+  const active = (note: PendingNote) => isLease(note) && opts.isUploadActive?.(note.uploadId);
 
-  const removeTemp = async (path: string, reason: string) => {
-    const check = await isOwnedUploadTemp(path, uid);
-    if (check.ok) {
-      await fsp.rm(path, { force: true });
-      logger(`removed ${path}, ${reason}`);
-    }
-  };
-
-  interface LiveLease {
+  interface Item {
     file: string;
+    record: BigIntStats;
     note: PendingNote;
+    staged: BigIntStats;
     leaseUntil: number;
-    bytes: number;
-    isActive: boolean;
   }
-  const leased: LiveLease[] = [];
+  const leased: Item[] = [];
+
+  // A lease renewal atomically replaces its record. Recheck that record
+  // after looking up the data file and again before evicting from a snapshot.
+  function remove(item: Item, reason: string) {
+    if (active(item.note) || !isOwnPath(item.file, item.record)) return false;
+    if (removeOwn(item.note.path, item.staged)) logger(`removed ${item.note.path}, ${reason}`);
+    else if (isOwnPath(item.note.path, item.staged)) return false;
+    removeOwn(item.file, item.record);
+    return true;
+  }
 
   for (const name of names) {
     const file = posix.join(dir, name);
     try {
-      const st = await fsp.lstat(file);
-      if (!st.isFile()) continue;
-      // Orphaned atomic-write temp note files.
-      if (name.startsWith('.note-')) {
-        if (now - st.mtimeMs > BAD_NOTE_MS) await fsp.rm(file, { force: true });
+      const record = await fsp.lstat(file, { bigint: true });
+      if (!record.isFile()) continue;
+      const note = name.startsWith('.note-') ? null : parsePendingNote(name, await fsp.readFile(file, 'utf8'));
+      if (!note) {
+        if (now - Number(record.mtimeMs) > BAD_NOTE_MS) removeOwn(file, record);
         continue;
       }
-      const n = parsePendingNote(await fsp.readFile(file, 'utf8'));
-      if (!n) {
-        if (now - st.mtimeMs > BAD_NOTE_MS) await fsp.rm(file, { force: true });
+      if (!isLease(note) && running(note)) continue;
+      const staged = await uploadTemp(note);
+      if (!staged) {
+        if (!active(note)) removeOwn(file, record);
         continue;
       }
-      if (typeof n.leaseUntil === 'number') {
-        const isActive = Boolean(n.uploadId && active?.has(n.uploadId));
-        if (!isActive && now >= n.leaseUntil) {
-          await removeTemp(n.path, 'an expired resumable upload temporary file');
-          await fsp.rm(file, { force: true });
-          continue;
-        }
-        const check = await isOwnedUploadTemp(n.path, uid);
-        if (!check.ok) {
-          // Staged file is already gone (or no longer ours): drop the stale note.
-          if (!isActive) await fsp.rm(file, { force: true });
-          continue;
-        }
-        leased.push({
-          file,
-          note: n,
-          leaseUntil: n.leaseUntil,
-          bytes: check.size || n.stagedBytes || 0,
-          isActive,
-        });
-        continue;
-      }
-      // Non-leased transient upload: keep while writer runs, delete once gone.
-      if (running(n)) continue;
-      await removeTemp(n.path, "an upload's temporary file a process that ended left");
-      await fsp.rm(file, { force: true });
+      const item = { file, record, note, staged, leaseUntil: isLease(note) ? note.leaseUntil : 0 };
+      if (!isLease(note)) {
+        if (!note.private || now - Number(staged.mtimeMs) >= STAGING_RETENTION_MS) remove(item, 'upload writer exited');
+      } else if (!active(note) && now >= note.leaseUntil) {
+        remove(item, 'expired resumable upload');
+      } else leased.push(item);
     } catch (e) {
       logger(`pending ${name}: ${(e as Error).message}`);
     }
   }
 
   // Enforce bounded per-host staged byte quota via oldest leaseUntil LRU eviction.
-  let totalBytes = leased.reduce((sum, item) => sum + item.bytes, 0);
+  let totalBytes = leased.reduce((sum, item) => sum + Number(item.staged.size), 0);
   if (totalBytes > maxStagedBytes) {
     leased.sort((a, b) => a.leaseUntil - b.leaseUntil);
     for (const item of leased) {
       if (totalBytes <= maxStagedBytes) break;
-      if (item.isActive) continue;
-      try {
-        await removeTemp(item.note.path, 'evicted resumable upload over staged quota');
-        await fsp.rm(item.file, { force: true });
-        totalBytes -= item.bytes;
-      } catch (e) {
-        logger(`pending quota evict ${item.note.uploadId ?? item.file}: ${(e as Error).message}`);
-      }
+      if (remove(item, 'evicted resumable upload over staged quota')) totalBytes -= Number(item.staged.size);
     }
   }
 }

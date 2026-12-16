@@ -12,7 +12,7 @@
 //      declaratively registered outbound events via `Pages.declareOutbound` and
 //      feature `protocol.ts` `WS_EVENTS`) is recorded in `WS_EVENTS`, with
 //      `/api/ui/ws` restricted to owner 'ui'.
-//   4. UI-side modules (`kernel/ownership.ts`, `kernel/ui/`, `kernel/webapps/`,
+//   4. UI-side modules (`kernel/ownership.ts`, `kernel/ui/`, `plugins/browser/hub/webapps/`,
 //      `kernel/config/ui/`, `kernel/config/keybindings/`) respect dependency
 //      direction: `ownership.ts` has zero imports, and no UI-side module
 //      imports backend internal modules directly.
@@ -20,21 +20,16 @@
 // Usage:
 //   cd backend && bun scripts/ownership.ts --write   # regenerate kernel/ownership.ts
 //   cd backend && bun scripts/ownership.ts           # verify (run in scripts/check.sh)
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { traverseFast } from '@babel/types';
+import { collectTsFiles, isBackendTest, parseSource, extractImports, literal, propertyName, REPO_BACKEND_ALIASES } from './import-graph.ts';
+import { withHubDescription, type HubDescription } from './describe-hub.ts';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, normalize, relative } from 'node:path';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
-import { discard } from '#shared/lib/log.ts';
-import { Access, OPERATIONS, type Operation } from '#kernel/access/index.ts';
-import { noAudit } from '#kernel/audit.ts';
-import { Keybindings } from '#kernel/config/keybindings/index.ts';
-import { hubModules } from '#kernel/config/registry.ts';
+import { OPERATIONS } from '#kernel/http/operations.ts';
 import { Settings, type Module } from '#kernel/config/settings/index.ts';
 import { UI } from '#kernel/config/ui/index.ts';
-import { createHub } from '#kernel/hub.ts';
 import type { DeclaredRoute } from '#kernel/http/app.ts';
-import { Guard } from '#kernel/http/guard.ts';
-import { Machines } from '#kernel/machines/manager.ts';
-import { Registry } from '#kernel/machines/registry.ts';
 import {
   matchRoute,
   ROUTE_OWNERSHIP,
@@ -44,7 +39,6 @@ import {
   type RouteOwnership,
   type WsEventOwnership,
 } from '#kernel/ownership.ts';
-import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
 
 export const OWNERSHIP_REL_PATH = 'backend/kernel/ownership.ts';
 
@@ -56,7 +50,7 @@ const VALID_OPERATIONS = new Set<string>(OPERATIONS);
 
 /** Backend internal prefixes that UI-side modules must never import. */
 export const FORBIDDEN_BACKEND_IMPORTS: readonly string[] = [
-  'backend/features/',
+  'plugins/',
   'backend/machine/',
   'backend/hosts/',
   'backend/shared/store/',
@@ -71,119 +65,42 @@ export const FORBIDDEN_BACKEND_IMPORTS: readonly string[] = [
   'backend/kernel/config/routes.ts',
 ];
 
-/** UI-side source roots under backend/ subject to dependency direction checks. */
+const WEB_APPS_ROOT = 'plugins/browser/hub/webapps';
+const WEB_APPS_CONTRACT = 'plugins/browser/shared/contract.ts';
+
+/** UI-side source roots subject to dependency direction checks. */
 export const UI_SIDE_PATHS: readonly string[] = [
   'backend/kernel/ownership.ts',
   'backend/kernel/ui',
-  'backend/kernel/webapps',
+  WEB_APPS_ROOT,
+  WEB_APPS_CONTRACT,
   'backend/kernel/config/ui',
   'backend/kernel/config/keybindings',
 ];
-
-const PACKAGE_ALIASES: Record<string, string> = {
-  '#shared/': 'backend/shared/',
-  '#kernel/': 'backend/kernel/',
-  '#machine/': 'backend/machine/',
-  '#features/': 'backend/features/',
-  '#hosts/': 'backend/hosts/',
-};
 
 export interface CollectedOwnership {
   readonly modules: readonly Module[];
   readonly routes: readonly RouteOwnership[];
   readonly wsEvents: readonly WsEventOwnership[];
-  readonly pluginOperations: Readonly<Record<string, Operation>>;
   readonly inboundByChannel: Record<EventChannel, readonly string[]>;
   readonly outboundByChannel: Record<EventChannel, readonly WsEventOwnership[]>;
   readonly featureInboundErrors: readonly string[];
 }
 
-/** Walks path (file or directory) and collects non-test .ts files. */
-function collectTsFiles(absPath: string): string[] {
-  let st;
-  try {
-    st = statSync(absPath);
-  } catch {
-    return [];
-  }
-  if (st.isFile()) return absPath.endsWith('.ts') && !absPath.endsWith('.test.ts') ? [absPath] : [];
-  const out: string[] = [];
-  for (const name of readdirSync(absPath)) {
-    if (name === 'node_modules' || name === 'testdata') continue;
-    const child = join(absPath, name);
-    const cst = statSync(child);
-    if (cst.isDirectory()) out.push(...collectTsFiles(child));
-    else if (name.endsWith('.ts') && !name.endsWith('.test.ts') && name !== 'testing.ts') out.push(child);
-  }
-  return out.sort();
-}
-
-/** Strips line and block comments while preserving string literals. */
-export function stripComments(src: string): string {
-  let out = '';
-  let i = 0;
-  while (i < src.length) {
-    const ch = src[i]!;
-    const next = src[i + 1];
-    if (ch === "'" || ch === '"' || ch === '`') {
-      const quote = ch;
-      out += ch;
-      i++;
-      while (i < src.length) {
-        const c = src[i]!;
-        out += c;
-        i++;
-        if (c === '\\' && i < src.length) {
-          out += src[i]!;
-          i++;
-        } else if (c === quote) {
-          break;
-        }
-      }
-      continue;
-    }
-    if (ch === '/' && next === '/') {
-      while (i < src.length && src[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
-        if (src[i] === '\n') out += '\n';
-        i++;
-      }
-      i += 2;
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-  return out;
-}
-
-/** Extracts all import/export-from/dynamic-import/require specifiers from TS source. */
-export function extractSpecifiers(src: string): string[] {
-  const clean = stripComments(src);
-  const out: string[] = [];
-  const patterns = [
-    /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g,
-    /\b(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
-  ];
-  for (const re of patterns) {
-    for (const m of clean.matchAll(re)) out.push(m[1]!);
-  }
-  return out;
+function productionSources(path: string) {
+  if (statSync(path, { throwIfNoEntry: false })?.isFile()) return [path];
+  return collectTsFiles(path, (file) => !isBackendTest(file)).map((file) => join(path, file));
 }
 
 /** Resolves a TS import specifier in relFile (repo-relative) to a repo-relative
- * path if it targets backend/, or returns undefined for external/node packages. */
+ * path if it targets backend/ or plugins/, or returns undefined for external/node packages. */
 export function resolveBackendImport(relFile: string, specifier: string): string | undefined {
-  for (const [alias, target] of Object.entries(PACKAGE_ALIASES)) {
+  for (const [alias, target] of Object.entries(REPO_BACKEND_ALIASES)) {
     if (specifier.startsWith(alias)) return normalize(target + specifier.slice(alias.length)).replaceAll('\\', '/');
   }
   if (specifier.startsWith('.')) {
     const resolved = normalize(join(dirname(relFile), specifier)).replaceAll('\\', '/');
-    return resolved.startsWith('backend/') ? resolved : undefined;
+    return resolved.startsWith('backend/') || resolved.startsWith('plugins/') ? resolved : undefined;
   }
   return undefined;
 }
@@ -197,15 +114,17 @@ export function isForbiddenBackendImport(resolvedPath: string): boolean {
 export function checkUiDependencyDirection(root: string): string[] {
   const errors: string[] = [];
   for (const rel of UI_SIDE_PATHS) {
-    for (const abs of collectTsFiles(join(root, rel))) {
+    for (const abs of productionSources(join(root, rel))) {
       const relFile = relative(root, abs).replaceAll('\\', '/');
-      const specifiers = extractSpecifiers(readFileSync(abs, 'utf8'));
-      if (relFile === OWNERSHIP_REL_PATH && specifiers.length > 0) {
-        errors.push(`${relFile}: ownership registry must have zero imports (found: ${specifiers.join(', ')})`);
+      const specifiers = extractImports(parseSource(readFileSync(abs, 'utf8'), relFile)).map((ref) => ref.specifier);
+      if ((relFile === OWNERSHIP_REL_PATH || relFile === WEB_APPS_CONTRACT) && specifiers.length > 0) {
+        errors.push(`${relFile}: must have zero imports (found: ${specifiers.join(', ')})`);
         continue;
       }
       for (const spec of specifiers) {
         const target = resolveBackendImport(relFile, spec);
+        // Keep the desktop catalog independent even of its package's forwarding service.
+        if (rel === WEB_APPS_ROOT && (target?.startsWith(WEB_APPS_ROOT + '/') || target === WEB_APPS_CONTRACT)) continue;
         if (target && isForbiddenBackendImport(target)) {
           errors.push(`${relFile}: UI-side module must not import backend internal module '${spec}' (${target})`);
         }
@@ -215,37 +134,35 @@ export function checkUiDependencyDirection(root: string): string[] {
   return errors;
 }
 
-/** Checks every setting has owner and ui => app, UI declares only owner 'ui',
- * and backend code never reads UI settings. */
+/** Settings validates ownership and scope at registration. Also check which
+ * modules may declare UI settings and that backend code never reads them. */
 export function checkSettingsOwnership(modules: readonly Module[], root?: string, uiModule: Module = UI): string[] {
   const errors: string[] = [];
-  for (const [key, def] of Object.entries(uiModule.settings)) {
+  if (!uiModule.settings || !Object.keys(uiModule.settings).length) errors.push('UI module is missing its settings');
+  for (const [key, def] of Object.entries(uiModule.settings ?? {})) {
     if (def.owner !== 'ui') {
       errors.push(`UI setting ${key}: kernel/config/ui may declare only owner 'ui' settings (got '${String(def.owner)}')`);
     }
   }
   const settings = new Settings('', { modules });
   const defs = settings.defs();
-  if (defs.length < 50) errors.push(`settings: expected at least 50 settings, found ${defs.length}`);
-  const uiKeys = new Set<string>();
-  for (const d of defs) {
-    if (!VALID_OWNERS.has(d.owner)) errors.push(`setting ${d.key}: invalid owner ${String(d.owner)}`);
-    if (d.owner === 'ui' && d.scope !== 'app') errors.push(`setting ${d.key}: owner 'ui' must have scope 'app' (got '${d.scope}')`);
-    if (d.scope !== 'app' && d.owner !== 'backend')
-      errors.push(`setting ${d.key}: scope '${d.scope}' must have owner 'backend' (got '${d.owner}')`);
-    if (d.owner === 'ui') uiKeys.add(d.key);
-  }
+  if (!defs.length) errors.push('No settings registered');
+  const uiKeys = new Set(defs.filter((d) => d.owner === 'ui').map((d) => d.key));
   if (root) {
-    const scanRoots = ['backend/features', 'backend/hosts/common/compose.ts', 'backend/kernel/hub.ts'];
-    const readRe = /\bsettings\.(?:get|bool|string|number)\(\s*['"]([^'"]+)['"]/g;
+    const scanRoots = ['plugins', 'backend/hosts/common/compose.ts', 'backend/kernel/hub.ts'];
+    const reads = new Set(['get', 'bool', 'string', 'number']);
     for (const rel of scanRoots) {
-      for (const abs of collectTsFiles(join(root, rel))) {
+      for (const abs of productionSources(join(root, rel))) {
         const relFile = relative(root, abs).replaceAll('\\', '/');
-        const clean = stripComments(readFileSync(abs, 'utf8'));
-        for (const m of clean.matchAll(readRe)) {
-          const key = m[1]!;
-          if (uiKeys.has(key)) errors.push(`${relFile}: backend code reads UI-owned setting '${key}'`);
-        }
+        if (/^plugins\/[^/]+\/ui\//.test(relFile)) continue;
+        traverseFast(parseSource(readFileSync(abs, 'utf8'), relFile), (node) => {
+          if (node.type !== 'CallExpression' && node.type !== 'OptionalCallExpression') return;
+          const fn = node.callee;
+          if (fn.type !== 'MemberExpression' && fn.type !== 'OptionalMemberExpression') return;
+          if (propertyName(fn.object) !== 'settings' || !reads.has(propertyName(fn) ?? '')) return;
+          const key = literal(node.arguments[0]);
+          if (key && uiKeys.has(key)) errors.push(`${relFile}:${fn.loc!.start.line}: backend code reads UI-owned setting '${key}'`);
+        });
       }
     }
   }
@@ -279,49 +196,25 @@ function toRouteOwnership(r: DeclaredRoute): RouteOwnership {
     owner: r.owner,
     operation: r.operation,
     ...(r.subOp ? { subOp: r.subOp } : {}),
-    ...(r.isBootstrapRead ? { isBootstrapRead: true } : {}),
-    ...(r.perMachinePlugin ? { perMachinePlugin: r.perMachinePlugin } : {}),
     ...(r.machineParam ? { machineParam: r.machineParam } : {}),
-    ...(r.pluginTag ? { pluginTag: r.pluginTag } : {}),
   };
 }
 
-/** Composes the hub in memory and extracts declarative routes, /ws events and
- * plugin operations directly from `defineFeature`, `ctx.meta`/`routeMeta` and
+/** Composes the hub in memory and extracts declarative routes and /ws events directly from `defineFeature`, `ctx.meta`/`routeMeta` and
  * `Pages` — zero source-text regex scraping. */
 export function collectOwnershipData(): CollectedOwnership {
-  const features = describedFeatures();
-  const modules = hubModules(features);
-  const settings = new Settings('', { modules });
-  const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], logger: discard }),
-    audit: noAudit,
-    access: new Access(),
-    logger: discard,
-    machines: new Machines({
-      specs: [],
-      registry: Registry.memory(),
-      logger: discard,
-      dial: () => Promise.reject(new Error('no machines')),
-    }),
-    settings,
-    features,
-  });
-  const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: true });
-  stop();
+  return withHubDescription(readOwnership);
+}
 
+function readOwnership({ hub, features, modules }: HubDescription): CollectedOwnership {
   const routes = hub.http.declaredRoutes().map(toRouteOwnership).sort(cmpRoute);
   const wsEvents = [...hub.uiPages.declaredEvents('/api/ui/ws'), ...hub.pages.declaredEvents('/ws')].sort(cmpWsEvent);
 
-  const pluginOpsEntries: Array<[string, Operation]> = [];
   for (const f of features) {
     if (!f.operation || !VALID_OPERATIONS.has(f.operation)) {
       throw new Error(`ownership: feature '${f.id}' is missing a valid declarative operation (got '${String(f.operation)}')`);
     }
-    pluginOpsEntries.push([f.id, f.operation]);
   }
-  pluginOpsEntries.sort(([a], [b]) => cmpStr(a, b));
-  const pluginOperations = Object.fromEntries(pluginOpsEntries) as Record<string, Operation>;
 
   // Verify feature-declared inbound /ws events match live Pages.on() registrations
   // (besides built-in 'ping' and 'active' owned by Pages itself).
@@ -348,7 +241,6 @@ export function collectOwnershipData(): CollectedOwnership {
     modules,
     routes,
     wsEvents,
-    pluginOperations,
     inboundByChannel: {
       '/ws': hub.pages.handledTypes(),
       '/api/ui/ws': hub.uiPages.handledTypes(),
@@ -365,10 +257,7 @@ function formatRouteCall(rule: RouteOwnership): string {
   const extras: string[] = [];
   if (rule.kind !== 'http') extras.push(`kind: '${rule.kind}'`);
   if (rule.subOp) extras.push(`subOp: '${rule.subOp}'`);
-  if (rule.isBootstrapRead) extras.push('isBootstrapRead: true');
-  if (rule.perMachinePlugin) extras.push(`perMachinePlugin: '${rule.perMachinePlugin}'`);
   if (rule.machineParam) extras.push(`machineParam: '${rule.machineParam}'`);
-  if (rule.pluginTag) extras.push(`pluginTag: '${rule.pluginTag}'`);
   const base = `'${rule.method}', '${rule.path}', '${rule.owner}', '${rule.operation}'`;
   return extras.length ? `  r(${base}, { ${extras.join(', ')} }),` : `  r(${base}),`;
 }
@@ -381,12 +270,8 @@ function formatEventCall(e: WsEventOwnership): string {
 
 /** Renders the zero-import `backend/kernel/ownership.ts` module from live
  * declarative feature & host route metadata. */
-export function renderOwnershipModule(data: Pick<CollectedOwnership, 'routes' | 'wsEvents' | 'pluginOperations'>): string {
+export function renderOwnershipModule(data: Pick<CollectedOwnership, 'routes' | 'wsEvents'>): string {
   const opUnion = OPERATIONS.map((op) => `'${op}'`).join('\n  | ');
-  const pluginOpsLines = Object.entries(data.pluginOperations)
-    .sort(([a], [b]) => cmpStr(a, b))
-    .map(([id, op]) => `  ${/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(id) ? id : `'${id}'`}: '${op}',`)
-    .join('\n');
   const routeLines = [...data.routes].sort(cmpRoute).map(formatRouteCall).join('\n');
   const eventLines = [...data.wsEvents].sort(cmpWsEvent).map(formatEventCall).join('\n');
 
@@ -394,14 +279,14 @@ export function renderOwnershipModule(data: Pick<CollectedOwnership, 'routes' | 
 // Do not edit by hand: declare route metadata in place via \`defineFeature\`,
 // \`ctx.route\`, \`ctx.meta\` or \`routeMeta\`, and /ws events in \`protocol.ts\`.
 //
-// Machine-readable ownership & access-target registry for the hub's two halves
+// Machine-readable ownership registry for the hub's two halves
 // (docs/architecture.md): every HTTP route, WebSocket endpoint, reverse-proxy
 // subtree, and /ws or /api/ui/ws event carries an explicit owner ('ui' | 'backend')
 // and backend operation category. The UI's static files are no route of the hub:
 // the desktop shell serves them from its own resources (isShellAsset).
 //
 // Zero imports: Electron's main process (desktop/src/remoteRouter.ts), the
-// access target classifier (kernel/access/target.ts), the backend API contract
+// backend API contract
 // snapshot generator (spec/hub-api/), and scripts/check.sh all import this
 // module directly without pulling in Hono, SQLite, or backend features.
 
@@ -411,7 +296,7 @@ export type Owner = 'ui' | 'backend';
 /** Endpoint transport kind: plain HTTP, WebSocket upgrade, or HTTP+WS proxy. */
 export type EndpointKind = 'http' | 'ws' | 'proxy';
 
-/** Backend operation category (mirrors kernel/access/types.ts Operation without imports). */
+/** Backend operation category (mirrors kernel/http/operations.ts Operation without imports). */
 export type RouteOperation =
   | ${opUnion};
 
@@ -424,10 +309,7 @@ export interface RouteOwnership {
   readonly owner: Owner;
   readonly operation: RouteOperation;
   readonly subOp?: string;
-  readonly isBootstrapRead?: boolean;
-  readonly perMachinePlugin?: string;
   readonly machineParam?: string;
-  readonly pluginTag?: string;
 }
 
 export type EventDirection = 'in' | 'out';
@@ -451,10 +333,7 @@ const r = (method: string, path: string, owner: Owner, operation: RouteOperation
   owner,
   operation,
   ...(extra?.subOp ? { subOp: extra.subOp } : {}),
-  ...(extra?.isBootstrapRead ? { isBootstrapRead: true } : {}),
-  ...(extra?.perMachinePlugin ? { perMachinePlugin: extra.perMachinePlugin } : {}),
   ...(extra?.machineParam ? { machineParam: extra.machineParam } : {}),
-  ...(extra?.pluginTag ? { pluginTag: extra.pluginTag } : {}),
 });
 
 const ev = (type: string, direction: EventDirection, owner: Owner, channel: EventChannel = '/ws'): WsEventOwnership => ({
@@ -463,11 +342,6 @@ const ev = (type: string, direction: EventDirection, owner: Owner, channel: Even
   owner,
   channel,
 });
-
-/** Default operation category of each registered feature/plugin (derived from \`defineFeature\`). */
-export const PLUGIN_OPERATIONS: Readonly<Record<string, RouteOperation>> = {
-${pluginOpsLines}
-};
 
 /** Every HTTP route, WebSocket endpoint and proxy subtree registered by the hub. */
 export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
@@ -777,9 +651,7 @@ if (import.meta.main) {
     }
     const outPath = join(REPO_ROOT, OWNERSHIP_REL_PATH);
     writeFileSync(outPath, renderOwnershipModule(data), 'utf8');
-    console.log(
-      `wrote ${OWNERSHIP_REL_PATH} (routes=${data.routes.length}, wsEvents=${data.wsEvents.length}, plugins=${Object.keys(data.pluginOperations).length})`,
-    );
+    console.log(`wrote ${OWNERSHIP_REL_PATH} (routes=${data.routes.length}, wsEvents=${data.wsEvents.length})`);
     process.exit(0);
   }
   const errors = runAllOwnershipChecks(REPO_ROOT);

@@ -29,9 +29,9 @@ export const paths = {
   /** The same hub built again as another, newer build: it takes the
    * nodes over from the first. */
   hubNewer: join(dir, 'hub-newer'),
-  /** The version of the newer build, which its nodes report
-   * (scripts/e2e.sh). */
-  newerVersion: 'dev-e2e-newer',
+  /** Ordered versions reported by the nodes and chat hosts (scripts/e2e.sh). */
+  initialVersion: '0.0.0-1-g0000001',
+  newerVersion: '0.0.0-2-g0000002',
   /** A directory with the fake coding agents (kimi: e2e/fakes/acp.ts;
    * codex: e2e/fakes/codex.ts; claude: e2e/fakes/claude.ts). */
   fakeBin: join(dir, 'fakebin'),

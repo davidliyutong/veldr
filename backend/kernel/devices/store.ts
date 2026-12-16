@@ -1,22 +1,13 @@
-// SQLite persistence for paired_devices (PLAN.md §6.3, §7), stored in the
-// shared hub database (`hub-<host>.db`, #shared/store/hubdb.ts) under feature
-// namespace "devices".
-//
-// Table schema:
-//   paired_devices (id, pubkey, name, user, device_class, created_at, last_seen,
-//                   push_pubkey, routing_id, push_enabled)
-//
-// The push columns are a phone's lock-screen notification target
-// (docs/features/53-mobile-pwa.md#notifications): the X25519 key its
-// notifications are encrypted to, from its Cloud pairing, and the Cloud's
-// opaque routing id of its Web Push subscription, which the phone itself
-// reports over its session.
-//
-// Retention: revoking a device deletes its row (its push target with it)
-// immediately; at most 32 paired devices per backend Hub.
+// @state paired-devices | Hub device ID and public key | pairing, push changes and revocation | load the registry and push targets together | commit registration or revocation before publishing it | Hub device registry
+// @state-input pairing-tables | Device records and push columns belong to the current database and schema
+// @state-input hub-access | Consume a matching pending request in the same transaction as registration
+import type { PairedDevice } from '../../../packages/hub-contract/src/remote.ts';
+export type { PairedDevice } from '../../../packages/hub-contract/src/remote.ts';
 import { randomBytes } from 'node:crypto';
-import { NewerError, openShared, type DB } from '#shared/store/index.ts';
-import { isDeviceClass, sanitizeDeviceName, validUserId, type DeviceClass } from '../access/index.ts';
+import { PairingTables } from './database.ts';
+import { consumePairRequest } from '../access/store.ts';
+import { isDeviceClass, OWNER_USER, type DeviceClass } from '../access/types.ts';
+import { sanitizeDeviceName } from '../access/pairingInput.ts';
 import { Fail } from '../fail.ts';
 import { normalizeX25519Pubkey } from './identity.ts';
 
@@ -51,25 +42,6 @@ export interface DevicePush {
   readonly enabled: boolean;
 }
 
-interface PushRow {
-  id: string;
-  push_pubkey: string;
-  routing_id: string | null;
-  push_enabled: number;
-}
-
-export interface PairedDevice {
-  readonly id: string;
-  /** Canonical 64-char lowercase hex X25519 static public key. */
-  readonly pubkey: string;
-  readonly name: string;
-  /** Mapped user id (e.g. 'owner' or a user in access_users). */
-  readonly user: string;
-  readonly deviceClass: DeviceClass;
-  readonly createdAt: number;
-  readonly lastSeen: number;
-}
-
 export interface RegisterDeviceInput {
   pubkey: string | Uint8Array;
   name: string;
@@ -85,6 +57,9 @@ interface DeviceRow {
   device_class: string;
   created_at: number;
   last_seen: number;
+  push_pubkey?: string | null;
+  routing_id?: string | null;
+  push_enabled?: number;
 }
 
 function mapDevice(r: DeviceRow): PairedDevice | null {
@@ -102,10 +77,6 @@ function mapDevice(r: DeviceRow): PairedDevice | null {
   };
 }
 
-function hasTable(db: DB, name: string): boolean {
-  return !!db.get<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", name);
-}
-
 /** Validates and normalizes input fields for pairing a device. */
 export function validateRegisterInput(input: RegisterDeviceInput): {
   pubkey: string;
@@ -117,170 +88,109 @@ export function validateRegisterInput(input: RegisterDeviceInput): {
   if (!pubkey) throw new Fail('invalid', 400, 'invalid X25519 device public key (expected 32 bytes as hex or base64)');
   const name = sanitizeDeviceName(input.name);
   if (!name) throw new Fail('invalid', 400, 'invalid device name');
-  const user = (input.user ?? 'owner').trim();
-  if (!validUserId(user)) throw new Fail('invalid', 400, 'invalid user id');
+  const user = (input.user ?? OWNER_USER).trim();
+  if (!user || user.length > 128 || user === '*' || /[\s\u0000-\u001f\u007f]/.test(user)) throw new Fail('invalid', 400, 'invalid user id');
   const deviceClass = input.deviceClass ?? 'desktop';
   if (!isDeviceClass(deviceClass)) throw new Fail('invalid', 400, 'invalid device class');
   return { pubkey, name, user, deviceClass };
 }
 
-export class PairedDevicesStore {
-  readonly path: string;
-  readonly readOnly: boolean;
-  /** The devices tables' version: a read-only database may hold them older than the code. */
-  private readonly version: number;
+type PairingIdentity = Pick<PairedDevice, 'id' | 'user' | 'createdAt'>;
 
-  private constructor(path: string, readOnly: boolean, version: number) {
-    this.path = path;
-    this.readOnly = readOnly;
-    this.version = version;
+/** Re-pairing can refresh metadata but must keep the original owner's data attached until revocation. */
+export function registeredDevice(
+  registration: ReturnType<typeof validateRegisterInput>,
+  existing: PairingIdentity | undefined,
+  now: number,
+  count: () => number,
+): PairedDevice {
+  if (existing) {
+    const { id, user, createdAt } = existing;
+    return { ...registration, id, user, createdAt, lastSeen: now };
+  }
+  if (count() >= MAX_PAIRED_DEVICES) throw new Fail('limit_exceeded', 400, `at most ${MAX_PAIRED_DEVICES} paired devices allowed`);
+  return { ...registration, id: randomBytes(8).toString('hex'), createdAt: now, lastSeen: now };
+}
+
+export class PairedDevicesStore extends PairingTables {
+  constructor(path: string) {
+    super(path, 'devices', MIGRATIONS);
   }
 
-  static open(path: string): PairedDevicesStore {
-    const db = openShared(path);
-    try {
-      let readOnly = db.readOnly;
-      let version: number;
-      try {
-        version = db.migrate('devices', MIGRATIONS);
-      } catch (e) {
-        if (e instanceof NewerError && e.version >= 1) {
-          readOnly = true;
-          version = e.version;
-        } else throw e;
+  /** Device records and their optional push targets come from one SQLite statement. */
+  load() {
+    return this.withDB(({ db, version }) => {
+      const columns = version >= PUSH_VERSION ? ', push_pubkey, routing_id, push_enabled' : '';
+      const rows = db.all<DeviceRow>(
+        `SELECT id, pubkey, name, user, device_class, created_at, last_seen${columns} FROM paired_devices ORDER BY created_at, id`,
+      );
+      const devices: PairedDevice[] = [];
+      const push = new Map<string, DevicePush>();
+      for (const row of rows) {
+        const device = mapDevice(row);
+        if (!device) continue;
+        devices.push(device);
+        if (row.push_pubkey != null)
+          push.set(device.id, {
+            pushPubkey: String(row.push_pubkey),
+            routingId: row.routing_id == null ? null : String(row.routing_id),
+            enabled: Number(row.push_enabled) === 1,
+          });
       }
-      return new PairedDevicesStore(path, readOnly, version);
-    } finally {
-      db.close();
-    }
-  }
-
-  private withDB<T>(fn: (db: DB) => T): T {
-    const db = openShared(this.path);
-    try {
-      return fn(db);
-    } finally {
-      db.close();
-    }
-  }
-
-  private requireWritable(): void {
-    if (this.readOnly) throw new Fail('database_read_only', 409, 'devices database was migrated by a newer version and is read-only');
-  }
-
-  list(): PairedDevice[] {
-    return this.withDB((db) => {
-      if (!hasTable(db, 'paired_devices')) return [];
-      return db
-        .all<DeviceRow>(
-          'SELECT id, pubkey, name, user, device_class, created_at, last_seen FROM paired_devices ORDER BY created_at ASC, id ASC',
-        )
-        .flatMap((r) => {
-          const d = mapDevice(r);
-          return d ? [d] : [];
-        });
+      return { devices, push };
     });
   }
 
-  /** Inserts a new paired device (enforcing MAX_PAIRED_DEVICES = 32) or updates
-   * an existing device matching the same X25519 pubkey in place. */
-  upsert(input: RegisterDeviceInput, now: number = Date.now()): PairedDevice {
-    this.requireWritable();
-    const { pubkey, name, user, deviceClass } = validateRegisterInput(input);
-    return this.withDB((db) =>
-      db.durable(() => {
-        const existing = db.get<DeviceRow>(
-          'SELECT id, pubkey, name, user, device_class, created_at, last_seen FROM paired_devices WHERE pubkey = ?',
-          pubkey,
-        );
-        if (existing) {
-          db.run(
-            'UPDATE paired_devices SET name = ?, user = ?, device_class = ?, last_seen = ? WHERE id = ?',
-            name,
-            user,
-            deviceClass,
-            now,
-            existing.id,
-          );
-          return {
-            id: String(existing.id),
-            pubkey,
-            name,
-            user,
-            deviceClass,
-            createdAt: Number(existing.created_at),
-            lastSeen: now,
-          };
-        }
-        const count = Number(db.get<{ n: number }>('SELECT COUNT(*) AS n FROM paired_devices')?.n ?? 0);
-        if (count >= MAX_PAIRED_DEVICES) {
-          throw new Fail('limit_exceeded', 400, `at most ${MAX_PAIRED_DEVICES} paired devices allowed`);
-        }
-        const id = randomBytes(8).toString('hex');
-        db.run(
-          'INSERT INTO paired_devices (id, pubkey, name, user, device_class, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          id,
-          pubkey,
-          name,
-          user,
-          deviceClass,
-          now,
-          now,
-        );
-        return { id, pubkey, name, user, deviceClass, createdAt: now, lastSeen: now };
-      }),
-    );
+  upsert(input: RegisterDeviceInput, now: number, pendingId?: string): PairedDevice {
+    const registration = validateRegisterInput(input);
+    return this.durable((db) => {
+      if (pendingId) consumePairRequest(db, pendingId, registration.pubkey);
+      const existing = db.get<PairingIdentity>(
+        'SELECT id, user, created_at AS createdAt FROM paired_devices WHERE pubkey = ?',
+        registration.pubkey,
+      );
+      const device = registeredDevice(registration, existing, now, () =>
+        Number(db.get<{ n: number }>('SELECT COUNT(*) AS n FROM paired_devices')?.n ?? 0),
+      );
+      db.run(
+        `INSERT INTO paired_devices (id, pubkey, name, user, device_class, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(pubkey) DO UPDATE SET name = excluded.name, device_class = excluded.device_class, last_seen = excluded.last_seen`,
+        device.id,
+        device.pubkey,
+        device.name,
+        device.user,
+        device.deviceClass,
+        device.createdAt,
+        device.lastSeen,
+      );
+      return device;
+    });
   }
 
   deleteById(id: string): boolean {
-    this.requireWritable();
-    return this.withDB((db) =>
-      db.durable(() => {
-        const res = db.run('DELETE FROM paired_devices WHERE id = ?', id);
-        return Number(res.changes) > 0;
-      }),
-    );
-  }
-
-  /** The push targets of the devices that have a push key. */
-  listPush(): Map<string, DevicePush> {
-    const out = new Map<string, DevicePush>();
-    if (this.version < PUSH_VERSION) return out;
-    this.withDB((db) => {
-      if (!hasTable(db, 'paired_devices')) return;
-      for (const r of db.all<PushRow>('SELECT id, push_pubkey, routing_id, push_enabled FROM paired_devices WHERE push_pubkey IS NOT NULL'))
-        out.set(String(r.id), {
-          pushPubkey: String(r.push_pubkey),
-          routingId: r.routing_id === null ? null : String(r.routing_id),
-          enabled: Number(r.push_enabled) === 1,
-        });
+    return this.durable((db) => {
+      const res = db.run('DELETE FROM paired_devices WHERE id = ?', id);
+      return Number(res.changes) > 0;
     });
-    return out;
   }
 
   /** Writes device id's push target (null: none). */
   setPush(id: string, push: DevicePush | null): void {
     // A writable database is migrated to the code's version, push columns included.
-    this.requireWritable();
-    this.withDB((db) =>
-      db.durable(() => {
-        db.run(
-          'UPDATE paired_devices SET push_pubkey = ?, routing_id = ?, push_enabled = ? WHERE id = ?',
-          push?.pushPubkey ?? null,
-          push?.routingId ?? null,
-          push?.enabled ? 1 : 0,
-          id,
-        );
-      }),
-    );
+    this.durable((db) => {
+      db.run(
+        'UPDATE paired_devices SET push_pubkey = ?, routing_id = ?, push_enabled = ? WHERE id = ?',
+        push?.pushPubkey ?? null,
+        push?.routingId ?? null,
+        push?.enabled ? 1 : 0,
+        id,
+      );
+    });
   }
 
   touchLastSeen(id: string, now: number = Date.now()): void {
-    if (this.readOnly) return;
-    this.withDB((db) => {
-      db.update(() => {
-        db.run('UPDATE paired_devices SET last_seen = ? WHERE id = ?', now, id);
-      });
-    });
+    this.withDB(({ db, writable }) => {
+      if (writable) db.run('UPDATE paired_devices SET last_seen = ? WHERE id = ?', now, id);
+    }, 'update');
   }
 }

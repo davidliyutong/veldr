@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { api, ApiError, onUnauthorized, type ServerInfo, type User } from '../api/index.ts';
 import { APP_NAME } from '../brand.ts';
 import { useI18n } from '../i18n/index.tsx';
-import { ErrorState, LoadingState } from '../../../../web/src/ui/States.tsx';
+import { ErrorState, LoadingState } from '@workspace/ui/States';
 
 export interface SessionContextValue {
   info: ServerInfo;

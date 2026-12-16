@@ -10,23 +10,14 @@
 //
 //   bun scripts/hub-api.ts --write      write spec/hub-api/snapshot.json
 //   bun scripts/hub-api.ts --check      verify snapshot sync & breaking-change API bump
+import { withHubDescription, type HubDescription } from './describe-hub.ts';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { discard } from '#shared/lib/log.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { Code as ChatProtoCode } from '#shared/proto/chatproto/index.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '#shared/proto/hublink/hello.ts';
-import { Access } from '#kernel/access/index.ts';
-import { noAudit } from '#kernel/audit.ts';
-import { Keybindings } from '#kernel/config/keybindings/index.ts';
-import { hubModules } from '#kernel/config/registry.ts';
-import { Settings } from '#kernel/config/settings/index.ts';
 import { KERNEL_ERROR_CODES } from '#kernel/error-codes.ts';
-import { createHub } from '#kernel/hub.ts';
-import { Guard } from '#kernel/http/guard.ts';
 import { FORWARD_CAPABILITY, HUBLINK_SERVER_CAPS } from '#kernel/hublink/index.ts';
-import { Machines } from '#kernel/machines/manager.ts';
-import { Registry } from '#kernel/machines/registry.ts';
 import { ROUTE_OWNERSHIP, type EndpointKind } from '#kernel/ownership.ts';
 import {
   COMMAND_OPS,
@@ -35,23 +26,22 @@ import {
   T as ChatOutboundT,
   chatState,
   clientMessage,
-} from '#features/chat/wire.ts';
+} from '../../plugins/chat/hub/wire.ts';
 import {
   CODEC_PREFERENCE,
   guiStatus,
   OUTBOUND_EVENTS as GUI_OUTBOUND_EVENTS,
   VIEWER_COMMANDS as GUI_VIEWER_COMMANDS,
   viewerCommand,
-} from '#features/gui/wire.ts';
-import { READ_METHODS, WRITE_METHODS } from '#features/terminals/allowlist.ts';
+} from '../../plugins/gui/hub/wire.ts';
+import { METHODS } from '../../plugins/terminals/hub/allowlist.ts';
+import { FrameKind as TermFrameKind } from '../../packages/hub-contract/src/terminal.ts';
 import {
-  FrameKind as TermFrameKind,
   INBOUND_FIELDS as TERM_INBOUND_FIELDS,
   INBOUND_TYPES as TERM_INBOUND_TYPES,
   OUTBOUND_TYPES as TERM_OUTBOUND_TYPES,
   TERM_ERROR_CODES,
-} from '#features/terminals/messages.ts';
-import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
+} from '../../plugins/terminals/hub/messages.ts';
 
 export const SNAPSHOT_REL_PATH = 'spec/hub-api/snapshot.json';
 
@@ -78,8 +68,7 @@ export interface HubApiSnapshot {
       readonly inboundTypes: readonly string[];
       readonly outboundTypes: readonly string[];
       readonly inboundFields: readonly string[];
-      readonly readMethods: readonly string[];
-      readonly writeMethods: readonly string[];
+      readonly methods: readonly string[];
       readonly binaryFrameKinds: Readonly<Record<string, number>>;
       readonly errorCodes: readonly string[];
     };
@@ -122,26 +111,10 @@ const sortUnique = (items: Iterable<string>): string[] => [...new Set(items)].so
 /** Builds the deterministic machine-readable backend API contract snapshot
  * directly from the live composed hub and declarative protocol definitions. */
 export function buildHubApiSnapshot(_root = REPO_ROOT): HubApiSnapshot {
-  const features = describedFeatures();
-  const modules = hubModules(features);
-  const settings = new Settings('', { modules });
-  const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], logger: discard }),
-    audit: noAudit,
-    access: new Access(),
-    logger: discard,
-    machines: new Machines({
-      specs: [],
-      registry: Registry.memory(),
-      logger: discard,
-      dial: () => Promise.reject(new Error('no machines')),
-    }),
-    settings,
-    features,
-  });
-  const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: true });
-  stop();
+  return withHubDescription(readApi);
+}
 
+function readApi({ hub, features }: HubDescription): HubApiSnapshot {
   const liveRoutes = hub.http.declaredRoutes();
   const liveMap = new Map(liveRoutes.map((r) => [`${r.method} ${r.path}`, r]));
   const ownershipMap = new Map(ROUTE_OWNERSHIP.map((r) => [`${r.method} ${r.path}`, r]));
@@ -188,8 +161,7 @@ export function buildHubApiSnapshot(_root = REPO_ROOT): HubApiSnapshot {
         inboundTypes: sortUnique(TERM_INBOUND_TYPES),
         outboundTypes: sortUnique(TERM_OUTBOUND_TYPES),
         inboundFields: sortUnique(TERM_INBOUND_FIELDS),
-        readMethods: [...READ_METHODS].sort(),
-        writeMethods: [...WRITE_METHODS].sort(),
+        methods: [...METHODS].sort(),
         binaryFrameKinds: Object.fromEntries(Object.entries(TermFrameKind).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
         errorCodes: sortUnique(TERM_ERROR_CODES),
       },
@@ -267,8 +239,7 @@ export function diffHubApiSnapshots(baseline: HubApiSnapshot, current: HubApiSna
   diffStringList('term inbound type', baseline.protocols.term.inboundTypes, current.protocols.term.inboundTypes, breaking, additive);
   diffStringList('term outbound type', baseline.protocols.term.outboundTypes, current.protocols.term.outboundTypes, breaking, additive);
   diffStringList('term inbound field', baseline.protocols.term.inboundFields, current.protocols.term.inboundFields, breaking, additive);
-  diffStringList('term read method', baseline.protocols.term.readMethods, current.protocols.term.readMethods, breaking, additive);
-  diffStringList('term write method', baseline.protocols.term.writeMethods, current.protocols.term.writeMethods, breaking, additive);
+  diffStringList('term method', baseline.protocols.term.methods, current.protocols.term.methods, breaking, additive);
   diffStringList('term error code', baseline.protocols.term.errorCodes, current.protocols.term.errorCodes, breaking, additive);
   for (const [k, v] of Object.entries(baseline.protocols.term.binaryFrameKinds)) {
     const nv = current.protocols.term.binaryFrameKinds[k];

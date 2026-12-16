@@ -41,17 +41,19 @@ describe.skipIf(!DirNames.supported)('directory names in batches', () => {
       expect(got.length).toBe(want.size);
       expect(new Set(got)).toEqual(want);
       expect(await f.read(7)).toBeNull();
-      f.close();
+      const closing = f.close();
+      expect(f.close()).toBe(closing);
+      await closing;
 
       const g = await r.open(join(h.home, 'two'));
       expect(await g.read(100)).toEqual(['x']);
       expect(await g.read(100)).toBeNull();
-      g.close();
+      await g.close();
       // An empty directory has no names.
       mkdirSync(join(h.home, 'empty'));
       const e = await r.open(join(h.home, 'empty'));
       expect(await e.read(1)).toBeNull();
-      e.close();
+      await e.close();
     } finally {
       await r.end();
     }
@@ -68,7 +70,7 @@ describe.skipIf(!DirNames.supported)('directory names in batches', () => {
       const f = await r.open(h.home);
       await r.end();
       await expect(f.read(1)).rejects.toMatchObject({ code: 'ECANCELED' });
-      f.close();
+      await f.close();
       await expect(r.open(h.home)).rejects.toMatchObject({ code: 'ECANCELED' });
     } finally {
       await r.end();
@@ -88,12 +90,12 @@ describe.skipIf(!DirNames.supported)('directory names in batches', () => {
       const f = await r.open(d);
       const got: DirEntry[] = [];
       for (let es = await f.entries(2); es; es = await f.entries(2)) got.push(...es);
-      f.close();
+      await f.close();
       expect(Object.fromEntries(got.map((e) => [e.name, e.kind]))).toEqual({ sub: 'dir', file: 'file', link: 'link', 's.sock': 'other' });
       await expect(r.open(join(d, 'link'))).rejects.toHaveProperty('code');
       const l = await r.open(join(d, 'link'), true);
       expect(await l.read(10)).toEqual(['in']);
-      l.close();
+      await l.close();
     } finally {
       srv.close();
       await r.end();
@@ -150,42 +152,81 @@ describe("the node's readers", () => {
     expect(pool.readers).toBe(1);
   });
 
-  test("a call that does not return fails the read in time and keeps its reader's place until it returns", async () => {
-    let letGo!: () => void;
-    const hung = new Promise<void>((r) => (letGo = r));
+  test('a failed start consumes no place and a closing folder cannot be reused', async () => {
+    const closing = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    const signal = new AbortController().signal;
+    let attempts = 0;
+    const pool = new DirPool({
+      size: 1,
+      waitMs: 0,
+      deadline: () => signal,
+      reader() {
+        if (++attempts === 1) throw new Error('start failed');
+        return {
+          open: async () => ({
+            entries: async () => null,
+            close: () => {
+              closing.resolve();
+              return closed.promise;
+            },
+          }),
+          end: async () => {},
+        };
+      },
+    });
+    await expect(pool.list('one', 1)).rejects.toThrow('start failed');
+    expect(pool.readers).toBe(0);
+    const first = pool.list('one', 1);
+    await closing.promise;
+    await expect(pool.list('two', 1)).rejects.toMatchObject({ code: 'EBUSY' });
+    closed.resolve();
+    await first;
+    expect(await pool.list('two', 1)).toEqual([]);
+    expect(attempts).toBe(2);
+  });
+
+  test("a timed-out read keeps its reader's place through a late call and a failed shutdown", async () => {
+    const reading = Promise.withResolvers<void>();
+    const hung = Promise.withResolvers<void>();
+    let deadline = new AbortController();
     const asked: number[] = [];
+    let starts = 0;
     const reader = (): Reader => {
-      let stuck = Promise.resolve();
+      starts++;
       return {
         open: async (p) => {
           const read = madeUp(asked);
           return {
             entries: async (n) => {
               if (p !== 'dead') return read(n);
-              stuck = hung;
-              await hung;
+              reading.resolve();
+              await hung.promise;
               return null;
             },
             close: () => {},
           };
         },
-        // Its thread ends once the call it is in returned.
-        end: () => stuck,
+        end: async () => {
+          throw new Error('shutdown failed');
+        },
       };
     };
-    const pool = new DirPool({ size: 1, waitMs: 50, reader });
+    const pool = new DirPool({ size: 1, reader, deadline: () => deadline.signal });
     // A folder of a million names, made up as they are read.
     expect(await pool.list('huge', 300)).toHaveLength(300);
     expect(asked).toEqual([256, 44]);
-    const t0 = performance.now();
-    await expect(pool.list('dead', 10)).rejects.toMatchObject({ code: 'ETIMEDOUT' });
-    expect(performance.now() - t0).toBeLessThan(5_000);
-    // Its place is held: another read waits for it, then is busy.
+    const stalled = pool.list('dead', 10);
+    await reading.promise;
+    deadline.abort();
+    await expect(stalled).rejects.toMatchObject({ code: 'ETIMEDOUT' });
     expect(pool.readers).toBe(1);
-    await expect(pool.list('huge', 1)).rejects.toMatchObject({ code: 'EBUSY' });
-    letGo();
-    await until(() => pool.readers === 0, 'the place free once the call returned');
-    expect(await pool.list('huge', 1)).toHaveLength(1);
+    deadline = new AbortController();
+    const next = pool.list('huge', 1);
+    expect(starts).toBe(1);
+    hung.resolve();
+    expect(await next).toHaveLength(1);
+    expect(starts).toBe(2);
   });
 
   extended('a reader unused for idleMs ends', async () => {

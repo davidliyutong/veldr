@@ -2,7 +2,7 @@
 // runtime (binaries, directories, protocol prefixes, storage keys) derives
 // from these constants. The desktop shell and its build scripts
 // (electron-builder.cjs, helper/build.mjs, scripts/desktop.sh) read this
-// file; web/src/brand.ts and the bridge extension's src/brand.ts copy them
+// file; packages/client-core/src/brand.ts and the bridge extension's src/brand.ts copy them
 // (brand.test.ts keeps them in sync), and scripts/rename.sh renames all
 // three.
 

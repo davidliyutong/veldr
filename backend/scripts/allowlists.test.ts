@@ -1,8 +1,17 @@
+import { extended } from '../shared/testdata/extended.ts';
 import { afterEach, describe, expect, it } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { auditAllAllowlists, formatAllowlistSummary, loadAllowlist, reconcileAllowlist, validateAllowlistObject } from './allowlists.ts';
+import {
+  addedExceptions,
+  auditAllAllowlists,
+  formatAllowlistSummary,
+  loadAllowlist,
+  reconcileAllowlist,
+  validateAllowlistObject,
+} from './allowlists.ts';
 
 describe('validateAllowlistObject', () => {
   it('accepts a valid sorted allowlist', () => {
@@ -103,4 +112,30 @@ describe('loadAllowlist & auditAllAllowlists', () => {
     expect(summary).toContain('TOTAL');
     expect(summary).toContain('1');
   });
+});
+
+extended('compares historical allowlists by name and key, refusing a missing base', () => {
+  const root = mkdtempSync(join(tmpdir(), 'allowlists-'));
+  try {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: root, stdio: 'pipe' });
+    git('init', '-q');
+    const dir = join(root, 'spec', 'allowlists');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(root, 'owner.ts'), '');
+    const save = (name: string, key: string) =>
+      writeFileSync(
+        join(dir, name + '.json'),
+        JSON.stringify({ schema: 1, name, owner: 'owner.ts', description: 'test', entries: [{ key }] }),
+      );
+    save('alpha', 'old');
+    git('add', '.');
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+    expect(addedExceptions(root, 'HEAD')).toEqual([]);
+    save('alpha', 'new');
+    save('beta', 'old');
+    expect(addedExceptions(root, 'HEAD')).toEqual(['spec/allowlists/alpha.json: new', 'spec/allowlists/beta.json: old']);
+    expect(() => addedExceptions(root, 'missing-base')).toThrow();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -161,10 +161,10 @@ describe('registry', () => {
     try {
       mkdirSync(join(root, 'docs'));
       writeFileSync(join(root, 'docs/reference.md'), doc);
-      const both = ['spec/generated/registry.json', 'docs/reference.md'];
-      expect(updateRegistry(root, input, true)).toEqual(both);
+      const outputs = ['spec/generated/registry.json', 'spec/generated/session.json', 'docs/reference.md'];
+      expect(updateRegistry(root, input, true)).toEqual(outputs);
       expect(readFileSync(join(root, 'docs/reference.md'), 'utf8')).toBe(doc);
-      expect(updateRegistry(root, input)).toEqual(both);
+      expect(updateRegistry(root, input)).toEqual(outputs);
       expect(updateRegistry(root, input, true)).toEqual([]);
       expect(readFileSync(join(root, 'spec/generated/registry.json'), 'utf8')).toBe(buildRegistry(input));
       expect(readFileSync(join(root, 'docs/reference.md'), 'utf8')).toBe(fillReference(doc, input));

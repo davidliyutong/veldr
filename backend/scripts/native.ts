@@ -50,6 +50,18 @@ export const NATIVE_MATRIX: readonly MatrixEntry[] = (Object.keys(NATIVE_PLATFOR
   NATIVE_PLATFORMS[helper].map((platform) => ({ helper, platform, file: nativeFile(helper, platform) })),
 );
 
+/** Verify the staged bytes actually reached the compiled POSIX binary.
+ * An input checksum alone cannot detect a missing compiler argument. */
+export function missingEmbeddedHelper(image: Buffer, platform: string, extra: Readonly<Record<string, Uint8Array>>): string | undefined {
+  const required = ['pty-holder.gz', 'quic.gz'];
+  if ('herdr-core.gz' in extra) required.push('herdr-core.gz');
+  if (platform.startsWith('linux-')) required.push('gui-helper.gz', 'gpupick.so');
+  return required.find((name) => {
+    const bytes = extra[name];
+    return !bytes?.length || !image.includes(bytes);
+  });
+}
+
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 const LINE = /^([0-9a-f]{64}) {2}([A-Za-z0-9._-]+)$/;
 

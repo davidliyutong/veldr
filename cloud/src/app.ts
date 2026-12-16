@@ -165,6 +165,12 @@ function asOptionalString(v: unknown): string | undefined {
   return typeof v === 'string' && v.trim().length > 0 ? v : undefined;
 }
 
+function hubMetadata(body: Record<string, unknown>) {
+  const { endpoints, version } = body;
+  if (version != null && typeof version !== 'string') throw new CloudError(400, 'invalid_version', 'Invalid hub version');
+  return { endpoints: endpoints as EndpointCandidate[] | undefined, version };
+}
+
 function asOptionalNumber(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
@@ -655,8 +661,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
       name: asString(body.name, 'name'),
       hubPubkey: asString(body.hubPubkey, 'hubPubkey'),
       published: typeof body.published === 'boolean' ? body.published : undefined,
-      endpoints: body.endpoints as EndpointCandidate[] | undefined,
-      version: asOptionalString(body.version) ?? null,
+      ...hubMetadata(body),
     });
     return c.json({ hub }, 201);
   });
@@ -670,8 +675,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
       name: asString(body.name, 'name'),
       hubPubkey: asString(body.hubPubkey, 'hubPubkey'),
       published: typeof body.published === 'boolean' ? body.published : undefined,
-      endpoints: body.endpoints as EndpointCandidate[] | undefined,
-      version: asOptionalString(body.version) ?? null,
+      ...hubMetadata(body),
     });
     return c.json({ hub });
   });
@@ -692,8 +696,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
       accountId: auth.user.id,
       hubId: c.req.param('hubId'),
       published: body.published,
-      endpoints: body.endpoints as EndpointCandidate[] | undefined,
-      version: body.version === undefined ? undefined : (asOptionalString(body.version) ?? null),
+      ...hubMetadata(body),
     });
     return c.json({ hub });
   });
@@ -705,8 +708,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
       accountId: auth.user.id,
       hubId: c.req.param('hubId'),
       online: typeof body.online === 'boolean' ? body.online : undefined,
-      endpoints: body.endpoints as EndpointCandidate[] | undefined,
-      version: body.version === undefined ? undefined : (asOptionalString(body.version) ?? null),
+      ...hubMetadata(body),
     });
     return c.json({ hub });
   });

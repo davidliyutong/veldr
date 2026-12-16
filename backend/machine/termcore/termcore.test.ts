@@ -1,3 +1,4 @@
+import screenVectors from '../../../spec/vectors/terminal-screen.json';
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync } from 'node:child_process';
@@ -841,53 +842,173 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     }
   });
 
-  // A kept terminal whose program ended while no node was there, its holder
-  // gone since (past its grace): the node coming back finishes it with the
-  // exit its holder left when the program exited with a code, and starts no
-  // new shell for it; one a signal ended (a shutdown) gets its new shell as
-  // before. The program ends only once the node has gone (a marker).
-  extended('9b. a kept program that ended while the node was away: an exit stays, a signal comes back', async () => {
-    for (const how of ['exit', 'signal'] as const) {
-      const dirs = nextDirs('ex');
-      const go = posix.join(dirs.home, 'go');
-      const argv = ['/bin/sh', '-c', `while [ ! -e '${go}' ]; do sleep 0.05; done; ${how === 'exit' ? 'exit 3' : 'kill -TERM $$'}`];
-      const core1 = new InternalCoreServer({ dirs, session: 'sess-exit', ptyHolderBin: holderBin, heartbeatMs: 0, exitGraceMs: 200 });
-      cleanupCores.push(core1);
-      await core1.start();
-      let kept: Terminal;
-      {
-        const { conn } = await dialCore(core1.socketPath);
-        try {
-          kept = await conn.call<Terminal>('terminal.run', { argv, cwd: dirs.home, keep: true });
-        } finally {
-          conn.close();
-        }
-      }
-      // The node goes (an upgrade), leaving the terminal to its holder.
-      await core1.stop({ killTerminals: false });
-      cleanupCores.pop();
-      // The program ends and its holder after it, while no node is there.
-      writeFileSync(go, '');
-      const sock = posix.join(dirs.run, 'pty', `${kept.address}.sock`);
-      await waitFor(() => !existsSync(sock), 10_000, 'the holder to go');
-      const record = posix.join(dirs.run, 'pty', `${kept.address}.exit`);
-      expect(readFileSync(record, 'utf8')).toBe(how === 'exit' ? `3 0 ${kept.pid}\n` : `-1 15 ${kept.pid}\n`);
-
-      const core2 = new InternalCoreServer({ dirs, session: 'sess-exit', ptyHolderBin: holderBin, heartbeatMs: 0 });
-      cleanupCores.push(core2);
-      await core2.start();
-      const { conn } = await dialCore(core2.socketPath);
+  extended(
+    'a kept program stays closed across failed exit writes and repeated adoptions',
+    async () => {
+      const dirs = nextDirs('intent');
+      const options = { dirs, session: 'sess-intent', ptyHolderBin: holderBin, heartbeatMs: 0, exitGraceMs: 100 };
+      const first = new InternalCoreServer(options);
+      cleanupCores.push(first);
+      await first.start();
+      const { conn } = await dialCore(first.socketPath);
+      const db = new DatabaseSync(first.dbPath);
       try {
-        const again = (await conn.call<{ terminals: Terminal[] }>('terminal.list')).terminals.find((t) => t.address === kept.address)!;
-        if (how === 'exit') expect([again.state, again.reason, again.exit_code, again.pid]).toEqual(['finished', 'exited', 3, kept.pid]);
-        else expect([again.state, again.pid === kept.pid]).toEqual(['live', false]);
+        const run = () => conn.call<Terminal>('terminal.run', { argv: ['/bin/sleep', '60'], cwd: dirs.home, keep: true });
+        const explicit = await run();
+        const signaled = await run();
+        const unrelated = await run();
+        const get = (terminal: string) => conn.call<Terminal>('terminal.get', { terminal });
+        // Refuse a stop that cannot be tied durably to this incarnation.
+        db.exec(
+          "CREATE TRIGGER refuse_intent BEFORE UPDATE ON terminals WHEN NEW.reason='stop_requested' BEGIN SELECT RAISE(ABORT,'read only'); END",
+        );
+        await expect(conn.call('terminal.kill', { terminal: explicit.address })).rejects.toThrow();
+        expect((await get(explicit.address)).state).toBe('live');
+        db.exec(
+          "DROP TRIGGER refuse_intent; CREATE TRIGGER refuse_finish BEFORE UPDATE ON terminals WHEN NEW.state='finished' BEGIN SELECT RAISE(ABORT,'disk full'); END",
+        );
+        await conn.call('terminal.kill', { terminal: explicit.address });
+        await conn.call('terminal.kill', { terminal: signaled.address, signal: 'SIGTERM' });
+        await conn.call('terminal.kill', { terminal: unrelated.address, signal: 'SIGWINCH' });
+        expect(await get(unrelated.address)).toMatchObject({ state: 'live', reason: null, signal: null });
+        process.kill(unrelated.pid!, 'SIGTERM');
+        for (const t of [explicit, signaled, unrelated]) await waitFor(async () => (await get(t.address)).state === 'finished');
+        expect((await get(unrelated.address)).reason).toBe('holder_lost');
+        const record = posix.join(first.ptyDir, signaled.address + '.exit');
+        await waitFor(() => [explicit, signaled, unrelated].every((t) => !existsSync(posix.join(first.ptyDir, t.address + '.sock'))));
+        expect(existsSync(record)).toBe(true);
+        conn.close();
+        await first.stop({ killTerminals: false });
+        cleanupCores.pop();
+        let replacement: number | undefined;
+        for (const failing of [true, false]) {
+          if (!failing) db.exec('DROP TRIGGER refuse_finish');
+          const next = new InternalCoreServer(options);
+          cleanupCores.push(next);
+          await next.start();
+          const adopted = await dialCore(next.socketPath);
+          try {
+            for (const t of [explicit, signaled])
+              expect(await adopted.conn.call('terminal.get', { terminal: t.address })).toMatchObject({
+                state: 'finished',
+                pid: t.pid,
+                reason: 'killed',
+              });
+            const live = await adopted.conn.call<Terminal>('terminal.get', { terminal: unrelated.address });
+            expect(live.state).toBe('live');
+            expect(live.pid).not.toBe(unrelated.pid);
+            if (failing) replacement = live.pid!;
+            else expect(live.pid).toBe(replacement);
+            expect(existsSync(record)).toBe(failing);
+          } finally {
+            adopted.conn.close();
+          }
+          if (failing) {
+            await next.stop({ killTerminals: false });
+            cleanupCores.pop();
+          }
+        }
       } finally {
         conn.close();
+        db.close();
       }
-      // Known now: what it left is gone.
-      expect(existsSync(record)).toBe(false);
-    }
-  });
+    },
+    20000,
+  );
+
+  extended(
+    'kept terminals use the same exit evidence online, during holder grace and after the holder exits',
+    async () => {
+      for (const delivery of ['online', 'grace', 'record'] as const) {
+        const dirs = nextDirs('ex');
+        const go = posix.join(dirs.home, 'go');
+        const start = async () => {
+          const core = new InternalCoreServer({
+            dirs,
+            session: 'sess-exit',
+            ptyHolderBin: holderBin,
+            heartbeatMs: 0,
+            exitGraceMs: delivery === 'record' ? 200 : 10_000,
+          });
+          cleanupCores.push(core);
+          await core.start();
+          const { conn } = await dialCore(core.socketPath);
+          return {
+            conn,
+            get: (terminal: string) => conn.call<Terminal>('terminal.get', { terminal }),
+            async stop(killTerminals = false) {
+              conn.close();
+              await core.stop({ killTerminals });
+              cleanupCores.pop();
+            },
+          };
+        };
+
+        // Only the child signals itself. A trap can turn TERM into a
+        // normal process exit. Neither 0 nor 143 identifies a shutdown.
+        const first = await start();
+        const subjects: { term: Terminal; code: number | null; sock: string; record: string }[] = [];
+        let explicit: Terminal | undefined;
+        try {
+          for (const [code, command] of [
+            [3, 'exit 3'],
+            [0, "trap 'exit 0' TERM; kill -TERM $$; exit 99"],
+            [143, "trap 'exit 143' TERM; kill -TERM $$; exit 99"],
+            [null, 'kill -TERM $$'],
+          ] as const) {
+            const argv = ['/bin/sh', '-c', `while [ ! -e '${go}' ]; do sleep 0.05; done; ${command}`];
+            const term = await first.conn.call<Terminal>('terminal.run', { argv, cwd: dirs.home, keep: true });
+            const sock = posix.join(dirs.run, 'pty', term.address + '.sock');
+            subjects.push({ term, code, sock, record: exitRecordPath(sock) });
+          }
+          if (delivery === 'online') {
+            explicit = await first.conn.call<Terminal>('terminal.run', { argv: ['/bin/sleep', '60'], cwd: dirs.home, keep: true });
+            await first.conn.call('terminal.kill', { terminal: explicit.address, signal: 'SIGTERM' });
+          } else await first.stop();
+        } finally {
+          writeFileSync(go, '');
+        }
+
+        let replacement: number | undefined;
+        const check = async (owner: typeof first, adopted: boolean) => {
+          if (explicit) expect(await owner.get(explicit.address)).toMatchObject({ state: 'finished', reason: 'killed', pid: explicit.pid });
+          for (const { term, code } of subjects) {
+            const actual = await owner.get(term.address);
+            if (code !== null) {
+              expect(actual).toMatchObject({ state: 'finished', reason: 'exited', exit_code: code, signal: null, pid: term.pid });
+            } else if (!adopted) {
+              expect(actual).toMatchObject({ state: 'finished', reason: 'holder_lost', signal: 15, pid: term.pid });
+            } else {
+              expect(actual).toMatchObject({ state: 'live', restored_shell: true });
+              expect(actual.pid).not.toBe(term.pid);
+              replacement ??= actual.pid!;
+              expect(actual.pid).toBe(replacement);
+            }
+          }
+        };
+        if (delivery === 'online') {
+          for (const term of [explicit!, ...subjects.map((s) => s.term)])
+            await waitFor(async () => (await first.get(term.address)).state === 'finished');
+          await check(first, false);
+          await first.stop();
+        } else {
+          await waitFor(() => subjects.every(({ record, sock }) => existsSync(record) && (delivery === 'grace' || !existsSync(sock))));
+          for (const { term, code, sock, record } of subjects) {
+            expect(existsSync(sock)).toBe(delivery === 'grace');
+            expect(readFileSync(record, 'utf8')).toBe(`${code === null ? '-1 15' : code + ' 0'} ${term.pid}\n`);
+          }
+        }
+
+        for (const last of [false, true]) {
+          const next = await start();
+          await check(next, true);
+          for (const { record } of subjects) expect(existsSync(record)).toBe(false);
+          await next.stop(last);
+        }
+      }
+    },
+    30_000,
+  );
 
   test("7. a run directory that is a link or not the user's: no core starts or stops in it", async () => {
     const dirs = nextDirs('ln');
@@ -1096,5 +1217,62 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     } finally {
       c3.close();
     }
+  });
+});
+
+describe('VtTracker visible text', () => {
+  for (const { input, text: expected, resize, resized, steps } of screenVectors) {
+    test(`visible cells ${JSON.stringify([input, steps])}`, () => {
+      for (const split of [true, false]) {
+        const vt = new VtTracker(10, 5);
+        const apply = (action: string | number) => {
+          if (typeof action === 'number') vt.resize(action, 5);
+          else {
+            const bytes = Buffer.from(action);
+            if (split) for (const byte of bytes) vt.feed(Uint8Array.of(byte));
+            else vt.feed(bytes);
+          }
+        };
+        apply(input);
+        expect(vt.screenText()).toBe(expected);
+        if (resize) {
+          apply(resize);
+          expect(vt.screenText()).toBe(resized);
+        }
+        for (const step of steps ?? []) {
+          apply(step.action);
+          expect(vt.screenText()).toBe(step.text);
+        }
+      }
+    });
+  }
+  test('history stays in order across ring wrap, row reuse, and scrollback clear', () => {
+    const vt = new VtTracker(12, 2);
+    const input = Array.from({ length: 2010 }, (_, i) => String(i));
+    vt.feed(Buffer.from(input.join('\r\n')));
+    expect(vt.readText(5000).split('\n')).toEqual(input.slice(-2002));
+    expect(vt.readText(2).split('\n')).toEqual(input.slice(-4));
+    vt.feed(Buffer.from('\x1b[3J'));
+    expect(vt.readText(5000)).toBe('2008\n2009');
+    vt.feed(Buffer.from('\r\n2010'));
+    expect(vt.readText(5000)).toBe('2008\n2009\n2010');
+  });
+
+  test('erase scrollback keeps visible cells and clears only the primary history', () => {
+    const vt = new VtTracker(10, 2);
+    vt.feed(Buffer.from('a\r\nb\r\nc'));
+    expect(vt.readText(1)).toBe('a\nb\nc');
+    vt.feed(Buffer.from('\x1b[3J'));
+    expect(vt.readText(1)).toBe('b\nc');
+  });
+  test('reflows soft wraps but keeps hard breaks', () => {
+    const vt = new VtTracker(10, 6);
+    vt.feed(Buffer.from('0123456789ABCDE\r\nnext'));
+    vt.resize(6, 6);
+    expect(vt.screenText()).toBe('012345\n6789AB\nCDE\nnext');
+    vt.resize(20, 6);
+    expect(vt.screenText()).toBe('0123456789ABCDE\nnext');
+    vt.feed(Buffer.from('!'));
+    expect(vt.screenText()).toBe('0123456789ABCDE\nnext!');
   });
 });

@@ -6,17 +6,12 @@
 // the executable from the hub's own copy, checked by its digest.
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
-import { NodeOp, VERSION, newer, readLine, writeLine, type NodeHello, type NodeInfo, type Reply } from '#shared/proto/agentproto/index.ts';
+import { VERSION, type NodeInfo } from '#shared/proto/agentproto/index.ts';
 import { AGENT_DIR, HUB_BIN } from '#shared/lib/brand.ts';
-import { dirsFor, makeDirs } from '#shared/host/hostdirs.ts';
-import { nodeReadyFail, startDetachedNode, type NodeReadyResult } from '#shared/host/nodestart.ts';
+import { connectNode, nodeDirs } from '#shared/host/nodedial.ts';
 import { withoutForeignRuntimeVars } from '#shared/lib/bunenv.ts';
 import type { Logger } from '#shared/lib/log.ts';
-import { failFromSystemError } from '#shared/lib/syserr.ts';
-import { Reader } from '#shared/lib/streamio.ts';
-import { pairDuplex } from '#shared/proto/yamux.ts';
 import { CLIENT_ID, Session } from './session.ts';
 import { archiveMember, nodeBuild, buildVersion, type BuildSource, type MachineBuild } from './builds.ts';
 import { installScript } from './ssh.ts';
@@ -25,16 +20,11 @@ import { installScript } from './ssh.ts';
  * machines only. */
 export const LOCAL_SUPPORTED = process.platform === 'linux' || process.platform === 'darwin';
 
-/** How long a client waits for a node it started. */
-export let nodeStartWaitMs = 15_000;
-
 /** This platform as machine builds are named (x64 is amd64). */
 export function localPlatform(): { os: string; arch: string } {
   const arch = process.arch === 'x64' ? 'amd64' : process.arch;
   return { os: process.platform, arch };
 }
-
-const nodeSocket = (run: string) => join(run, 'node.sock');
 
 /** Installs a build where an upload would put it, unless it is there; the
  * file to run and the node build it is. It is installed by the script an
@@ -95,39 +85,6 @@ export async function installLocal(builds: BuildSource, home: string, signal?: A
   };
 }
 
-/** Says hello on the node's socket; the connection and the node's build. */
-function dialNodeSocket(sock: string, hello: NodeHello): Promise<{ conn: Socket; node?: NodeInfo }> {
-  return new Promise((resolve, reject) => {
-    const c = connect(sock);
-    const timer = setTimeout(() => c.destroy(new Error('node: no answer')), 10_000);
-    c.once('error', (e) => {
-      clearTimeout(timer);
-      reject(e);
-    });
-    c.once('connect', async () => {
-      try {
-        await writeLine(c, hello);
-        const r = new Reader(c);
-        const rep = await readLine<Reply>(r);
-        clearTimeout(timer);
-        if (!rep.ok) {
-          c.destroy();
-          return reject(new Error(`node: ${rep.error ?? ''}`));
-        }
-        // The session's first bytes (a keepalive) may have come with the
-        // reply: they are read from what the Reader hands on.
-        const rest = r.release();
-        c.removeAllListeners('error');
-        resolve({ conn: rest === c ? c : (pairDuplex(rest, c) as Socket), node: rep.node });
-      } catch (e) {
-        clearTimeout(timer);
-        c.destroy();
-        reject(e);
-      }
-    });
-  });
-}
-
 /** Connects to the local machine's node of this build, starting it when
  * none answers, or taking over from an older one. */
 export async function dialNode(opts: {
@@ -138,84 +95,12 @@ export async function dialNode(opts: {
   signal?: AbortSignal;
 }): Promise<Session> {
   if (!LOCAL_SUPPORTED) throw new Error('the local machine needs Linux or macOS');
-  const dirs = dirsFor(opts.instance);
-  try {
-    makeDirs(dirs);
-  } catch (e) {
-    throw failFromSystemError(e, 'start_failed', 502);
-  }
-  const { exe, info: me } = await installLocal(opts.builds, dirs.home, opts.signal);
-  const sock = nodeSocket(dirs.run);
-  const hello: NodeHello = {
-    op: NodeOp.Serve,
-    node: me,
-    client: CLIENT_ID,
-    ...(opts.sshConnection ? { ssh_connection: opts.sshConnection } : {}),
-  };
-  // usable: this build's node, or a newer one.
-  const usable = (n?: NodeInfo) => !!n && (n.build === me.build || !newer(me, n));
-  const session = (c: Socket) => new Session(c, () => c.destroy());
-
-  let first: { conn: Socket; node?: NodeInfo } | null = null;
-  try {
-    first = await dialNodeSocket(sock, hello);
-  } catch {
-    // none answers
-  }
-  if (first && usable(first.node)) return session(first.conn);
-  if (first) {
-    first.conn.destroy();
-    if (first.node) opts.logger(`node: build ${me.build} (${me.version}) takes over from ${first.node.build} (${first.node.version})`);
-  }
-  // Nothing that would make the executable run other code (bunenv.ts).
-  const launched = startDetachedNode({
+  opts.signal?.throwIfAborted();
+  const dirs = nodeDirs(opts.instance);
+  const { exe, info } = await installLocal(opts.builds, dirs.home, opts.signal);
+  const conn = await connectNode(dirs, { ...opts, client: CLIENT_ID }, info, {
     command: [exe],
-    instance: opts.instance,
-    hostDir: dirs.host,
-    takeover: first !== null,
     env: withoutForeignRuntimeVars(process.env),
   });
-  let readyResult: NodeReadyResult | undefined;
-  const readyWait = launched.ready.then((r) => {
-    readyResult = r;
-  });
-  const throwIfReadyError = (): void => {
-    if (readyResult?.kind === 'error') {
-      throw nodeReadyFail(readyResult.code, readyResult.detail);
-    }
-  };
-
-  const deadline = Date.now() + nodeStartWaitMs;
-  let lastErr: unknown;
-  try {
-    for (;;) {
-      if (opts.signal?.aborted) throw opts.signal.reason;
-      throwIfReadyError();
-      try {
-        const c = await dialNodeSocket(sock, hello);
-        if (usable(c.node)) return session(c.conn);
-        c.conn.destroy(); // the old node, still giving way
-      } catch (e) {
-        lastErr = e;
-      }
-      throwIfReadyError();
-      if (Date.now() > deadline) {
-        // The node that would not give way still serves.
-        try {
-          return session((await dialNodeSocket(sock, hello)).conn);
-        } catch (e) {
-          throw new Error(`no node answers on ${sock}; see ${join(dirs.host, 'node.log')}: ${(e as Error).message ?? lastErr}`);
-        }
-      }
-      let sleepTimer: ReturnType<typeof setTimeout> | undefined;
-      const sleep = new Promise<void>((r) => {
-        sleepTimer = setTimeout(r, 50);
-      });
-      if (readyResult === undefined) await Promise.race([readyWait, sleep]);
-      else await sleep;
-      if (sleepTimer !== undefined) clearTimeout(sleepTimer);
-    }
-  } finally {
-    launched.dispose();
-  }
+  return new Session(conn, () => conn.destroy());
 }

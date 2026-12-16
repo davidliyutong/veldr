@@ -4,13 +4,21 @@ A **Search** panel in the right sidebar, as VS Code's search view, over the fold
 
 ## Context
 
-The files are on remote machines, so the search runs there and only its result crosses the ssh link. The walker runs in the node, which serves every hub's terminals on one thread. A search needs `operate`: a viewer only observes ([08](08-web-access-and-security.md)).
+The files are on remote machines, so the search runs there and only its result crosses the ssh link. The walker runs in the node, which serves every hub's terminals on one thread.
 
 ## Decisions
 
+Only the active panel plugin listens for file changes and owns the window’s ignore override. Deactivation drops transient results and preserves the query and history for the next activation.
+
+The common ignore reader preserves leading spaces, escaped trailing spaces and escaped leading comment and negation markers. A recursive wildcard crosses directory boundaries only as a complete component. The subset does not implement Git character classes or global exclude files.
+
+The fallback shares directory batches and binary detection with [statistics](54-project-statistics.md). Every examined name spends the traversal budget, including ignored names and links. Only accepted files spend its file budget. A timed-out directory or file operation keeps its place until cleanup so repeated timeouts on a stalled mount cannot accumulate workers.
+
+Find in Folder keeps the selected machine with the directory. Activity during a read leaves a pending refresh even if the read succeeds.
+
 ### ripgrep when the machine has it, a walker otherwise
 
-ripgrep runs when it is on the agent's `PATH` or shipped by a code-server the agent installed; otherwise a walker of our own gives the same result shape, saying so in the status line (it honors only the top-level `.gitignore`). Rejected: downloading ripgrep to machines (another pinned artifact per platform for a tool many machines have) and `grep -rn` or `git grep` (`grep` differs between GNU and BSD and has no structured output; `git grep` searches only repositories).
+ripgrep runs when it is on the agent's `PATH` or shipped by a code-server the agent installed; otherwise a walker of our own gives the same result shape, saying so in the status line (it shares the file finder’s subset of nested `.gitignore` rules, including negation inside traversed directories). Rejected: downloading ripgrep to machines (another pinned artifact per platform for a tool many machines have) and `grep -rn` or `git grep` (`grep` differs between GNU and BSD and has no structured output; `git grep` searches only repositories).
 
 ### No option from the request or the machine
 
@@ -36,6 +44,6 @@ Replacing across files, searching file names, indexing, several machines at once
 
 ## Invariants
 
-- A search reads what the agent's user can read and writes nothing; the route is not mutating, so nothing is audited but a refusal of the hub's state directory.
-- On the hub's own machine a search stays out of the hub's state directory as the file routes do: a folder there is refused below `admin`; a search above it always excludes the state directory (an administrator's, its secret files), ahead of the caller's own patterns, so the machine never reads it; a search where the hub cannot (the patterns leave no room, or a pattern cannot name the directory) is refused rather than filtered, as what the machine read would still show in whether it stopped early. The hub filters the answer again for hard links elsewhere.
+- The machine’s operating-system account sets the outer limit of what a search can read.
+- Exclude the hub’s local secrets before the walk. Filtering results alone would let a secret match affect the search budget. Refuse a search if the exclusions cannot be represented safely, and check results for hard links.
 - Match ranges are in UTF-16 code units, as Monaco counts them (`machine/excerpt.ts`).

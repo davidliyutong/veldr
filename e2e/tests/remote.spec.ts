@@ -38,7 +38,7 @@ test.use({
 });
 
 /** Opens a channel through the desktop app's `desktopChannels` IPC MessagePort
- * bridge (same path as `openChannel()` in `web/src/lib/transport.ts`) and waits
+ * bridge (same path as `openChannel()` in `renderer/src/host/transport.ts`) and waits
  * for either `{ t: 'open' }` or `{ t: 'close' }`. */
 async function probeDesktopChannel(page: Page, path: string): Promise<{ opened: boolean; closeCode?: number; closeReason?: string }> {
   return page.evaluate(

@@ -1,0 +1,17 @@
+{
+  "id": "monitor",
+  "order": 36,
+  "ui": "lazy",
+  "hub": "factory",
+  "operation": "monitor",
+  "hubOrder": 42,
+  "machine": true,
+  "machineOrder": 135,
+  "shortcuts": [
+    {
+      "id": "view.panel.monitor",
+      "section": "view",
+      "order": 40
+    }
+  ]
+}

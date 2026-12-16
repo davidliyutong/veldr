@@ -17,6 +17,23 @@ export const LAYOUT_DOCUMENT = 'layout';
 
 /** Wire feature id for chat panes in layout documents and `/ws` plugin envelopes. */
 export const CHAT_WIRE_PLUGIN = 'chat';
+export const TERMINAL_WIRE_PLUGIN = 'terminals';
+
+export function isTerminalPluginEnvelope(msg: unknown): msg is {
+  t: 'plugin';
+  plugin: typeof TERMINAL_WIRE_PLUGIN;
+  m: string;
+  data: Record<string, unknown>;
+} {
+  return (
+    isObject(msg) &&
+    msg.t === 'plugin' &&
+    msg.plugin === TERMINAL_WIRE_PLUGIN &&
+    typeof msg.m === 'string' &&
+    msg.m.length > 0 &&
+    isObject(msg.data)
+  );
+}
 
 /** Wire view kind for a chat pane inside a layout document. */
 export const CHAT_LAYOUT_VIEW_KIND = 'chat';
@@ -108,45 +125,53 @@ export function isChatPluginEnvelope(msg: unknown): msg is ChatPluginEnvelope {
  * value}) or its value. A document never written (value null) has no panes;
  * a value of no shape this reading knows (neither the version 2 workspaces
  * nor the version 1 tabs) is null. */
-export function layoutPlacements(doc: unknown): LayoutPlacements | null {
+export function layoutPlacements(doc: unknown, purpose: 'display' | 'migration' = 'display'): LayoutPlacements | null {
   const value = unwrapLayoutDoc(doc);
   const terminals = new Map<string, boolean>();
   const chats = new Map<string, boolean>();
   if (value === null || value === undefined) return { terminals, chats };
   if (!isObject(value)) return null;
+  // Migration must reserve every address in the saved bytes, even below
+  // a view field or in a duplicate workspace that a client skips.
+  const all = purpose === 'migration';
   const place = (into: Map<string, boolean>, key: string, shown: boolean) => into.set(key, (into.get(key) ?? false) || shown);
-  const walk = (node: unknown, shown: boolean, depth: number): void => {
-    if (!isObject(node) || depth > MAX_DEPTH) return;
-    if (typeof node.terminal === 'string' && node.terminal) return void place(terminals, node.terminal, shown);
+  const walk = (node: unknown, shown: boolean, depth: number): boolean => {
+    if (!isObject(node) || depth > MAX_DEPTH) return !all;
+    if (typeof node.terminal === 'string' && node.terminal) {
+      place(terminals, node.terminal, shown);
+      if (!all) return true;
+    }
     if (isObject(node.view)) {
       const chatView = parseChatLayoutView(node.view);
       if (chatView) place(chats, chatView.chatId, shown);
-      return;
+      if (!all) return true;
     }
-    if (Array.isArray(node.children)) for (const c of node.children) walk(c, shown, depth + 1);
+    if (!Array.isArray(node.children)) return !all || (node.children === undefined && node.split === undefined);
+    return node.children.every((child) => walk(child, shown, depth + 1));
   };
   const tabs = (list: unknown, workspaceMuted: boolean) => {
-    if (!Array.isArray(list)) return;
-    for (const tab of list) if (isObject(tab)) walk(tab.root, !workspaceMuted && tab.muted !== true, 0);
+    if (!Array.isArray(list)) return !all;
+    return list.every((tab) => (isObject(tab) ? walk(tab.root, !workspaceMuted && tab.muted !== true, 0) : !all));
   };
   if (Array.isArray(value.workspaces)) {
     // As the clients read it: a workspace whose id an earlier one has is none.
     const seen = new Set<string>();
     for (const ws of value.workspaces) {
-      if (!isObject(ws)) continue;
-      if (typeof ws.id === 'string' && ws.id) {
+      if (!isObject(ws)) {
+        if (all) return null;
+        continue;
+      }
+      if (!all && typeof ws.id === 'string' && ws.id) {
         if (seen.has(ws.id)) continue;
         seen.add(ws.id);
       }
-      tabs(ws.tabs, ws.muted === true);
+      if (!tabs(ws.tabs, ws.muted === true)) return null;
     }
+    // A newer writer can preserve a legacy tab list alongside workspaces.
+    if (all && Array.isArray(value.tabs) && !tabs(value.tabs, false)) return null;
     return { terminals, chats };
   }
-  if (Array.isArray(value.tabs)) {
-    tabs(value.tabs, false);
-    return { terminals, chats };
-  }
-  return null;
+  return Array.isArray(value.tabs) && tabs(value.tabs, false) ? { terminals, chats } : null;
 }
 
 /** Where a terminal (by its address) or a chat (by its id) is in a layout. */

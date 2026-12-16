@@ -1,13 +1,14 @@
 export {
   MOBILE_OP_SET_VERSION,
   MOBILE_OP_TABLE,
+  hasResendPayload,
   inferUncertainOp,
   inputSummary,
   terminalPayload,
   type EmptyParamOp,
   type HubOpDispatchContext,
   type MobileAgentsOp,
-  type MobileAllowedOp,
+  type MobileOpName,
   type MobileChatOp,
   type MobileHubOp,
   type MobileInboxOp,
@@ -20,16 +21,6 @@ export {
   type MobileTerminalOp,
   type TerminalDataPayload,
 } from './table.ts';
-
-export {
-  MOBILE_V1_ALLOWED_OPS,
-  MOBILE_V1_FORBIDDEN_DOMAINS,
-  MobileOpForbiddenError,
-  assertAllowedMobileOp,
-  isAllowedMobileOp,
-  mutatingCategoryOf,
-  queueKindOf,
-} from './allowlist.ts';
 
 export {
   BoundedQueue,

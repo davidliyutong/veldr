@@ -7,14 +7,12 @@ import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { generateHpkeKeyPair } from '#shared/push/index.ts';
 import { Access } from '#kernel/access/index.ts';
 import { PairedDevices } from '#kernel/devices/index.ts';
-import { Machines } from '#kernel/machines/manager.ts';
-import { Registry } from '#kernel/machines/registry.ts';
 import type { Spec } from '#kernel/machines/spec.ts';
-import { testHub, waitFor } from '#kernel/testing.ts';
+import { sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import type { FeatureDef } from '#kernel/feature.ts';
 import { payloads as payloadsOf } from '#kernel/payloads.ts';
-import { rig } from '#features/terminals/testing.ts';
+import { rig } from '../../../plugins/terminals/tests/fixtures/testing.ts';
 import { hubFeatures, phoneNotifications, selectSpecs } from '#hosts/common/compose.ts';
 
 describe('selectSpecs', () => {
@@ -44,72 +42,77 @@ describe('selectSpecs', () => {
 });
 
 describe('phoneNotifications', () => {
-  test("a chat note of a machine's agents reaches the relay, named by the chat state told before it", async () => {
+  type Options = Parameters<typeof phoneNotifications>[0];
+
+  async function phoneRelay() {
     const devices = new PairedDevices();
-    const phone = devices.register({
-      pubkey: Buffer.from(generateX25519KeyPair().publicKey).toString('hex'),
-      name: 'iPhone',
-      deviceClass: 'mobile',
-    });
+    const phone = devices.register({ pubkey: generateX25519KeyPair().publicKey, name: 'iPhone', deviceClass: 'mobile' });
     devices.setPushKey(phone.id, (await generateHpkeKeyPair()).publicKeyB64Url);
+    const sent: string[] = [];
+    const start = (options: Pick<Options, 'machines' | 'chat' | 'terminals' | 'now' | 'online'>) =>
+      phoneNotifications({
+        hubId: 'hub_1',
+        hubName: () => 'studio',
+        access: new Access({ devices }),
+        relay: () => ({ url: 'https://cloud.example.test/v1/push/relay', token: 't' }),
+        inUse: () => [],
+        logger: discard,
+        fetchImpl: async (_url, init) => {
+          sent.push((JSON.parse(String(init?.body)) as { eventId: string }).eventId);
+          return new Response('{}', { status: 202 });
+        },
+        ...options,
+      });
+    return { devices, phone, sent, start };
+  }
+
+  async function chatNotes(terminals?: Options['terminals']) {
+    const { devices, phone, sent, start } = await phoneRelay();
     devices.setPushRoute(phone.id, 'rt_1');
-    const machines = new Machines({
-      specs: [{ id: 'm1', label: 'GPU Box', kind: 'ssh', target: 'gpu', enabled: true }],
-      registry: Registry.memory(),
-      logger: discard,
-      dial: () => Promise.reject(new Error('offline')),
-    });
+    const machines = testMachines([sshSpec('m1', 'gpu', 'GPU Box')]);
     let statesListener: ((m: string, states: readonly { id: string; seq: number }[]) => void) | undefined;
-    const sent: Array<{ eventId: string }> = [];
-    const stop = phoneNotifications({
-      hubId: 'hub_1',
-      hubName: () => 'studio',
-      devices,
-      access: new Access(),
-      relay: () => ({ url: 'https://cloud.example.test/v1/push/relay', token: 't' }),
-      inUse: () => [],
+    const stop = start({
       machines,
+      terminals,
+      now: () => 1_700_000_000_000,
       chat: {
         onStates: (fn) => {
           statesListener = fn as typeof statesListener;
           return () => (statesListener = undefined);
         },
       },
-      logger: discard,
-      fetchImpl: async (_url, init) => {
-        sent.push(JSON.parse(String(init?.body)) as { eventId: string });
-        return new Response('{}', { status: 202 });
-      },
     });
+    return {
+      note(chat: string, seq: number, status: string) {
+        statesListener!('m1', [{ id: chat, seq }]);
+        machines.publishAgent({
+          m: 'm1',
+          data: { agent: 'claude', agent_status: status, chat, display_agent: 'Claude Code', terminal: '', title: 't' },
+        });
+      },
+      // Notifications leave in order, so all earlier decisions are final.
+      async sentUntil(n: number) {
+        await waitFor(`${n} notifications`, () => sent.length >= n);
+        return sent;
+      },
+      stop() {
+        stop();
+        expect(statesListener).toBeUndefined();
+      },
+    };
+  }
+
+  test("a chat note of a machine's agents reaches the relay, named by the chat state told before it", async () => {
+    const { note, sentUntil, stop } = await chatNotes();
     try {
-      statesListener!('m1', [{ id: 'c1', seq: 4 }]);
-      machines.publishAgent({
-        m: 'm1',
-        data: { agent: 'claude', agent_status: 'blocked', chat: 'c1', display_agent: 'Claude Code', terminal: '', title: 't' },
-      });
-      await waitFor('notification sent', () => sent.length > 0);
-      expect(sent.map((s) => s.eventId)).toEqual(['chat.hub_1.m1.c1.blocked.4']);
+      note('c1', 4, 'blocked');
+      expect(await sentUntil(1)).toEqual(['chat.hub_1.m1.c1.blocked.4']);
     } finally {
       stop();
     }
-    expect(statesListener).toBeUndefined();
   });
 
   test("no chat only in a muted workspace of the machine's layout, read from its terminal core until the layout changes", async () => {
-    const devices = new PairedDevices();
-    const phone = devices.register({
-      pubkey: Buffer.from(generateX25519KeyPair().publicKey).toString('hex'),
-      name: 'iPhone',
-      deviceClass: 'mobile',
-    });
-    devices.setPushKey(phone.id, (await generateHpkeKeyPair()).publicKeyB64Url);
-    devices.setPushRoute(phone.id, 'rt_1');
-    const machines = new Machines({
-      specs: [{ id: 'm1', label: 'GPU Box', kind: 'ssh', target: 'gpu', enabled: true }],
-      registry: Registry.memory(),
-      logger: discard,
-      dial: () => Promise.reject(new Error('offline')),
-    });
     const pane = (chat: string) => ({ view: { id: `v_${chat}`, plugin: 'chat', kind: 'chat', chat } });
     const layout = (muted: boolean) => ({
       version: 2,
@@ -122,48 +125,16 @@ describe('phoneNotifications', () => {
     let value: unknown = layout(true);
     const reads: string[] = [];
     let docListener: ((m: string, name?: string) => void) | undefined;
-    let statesListener: ((m: string, states: readonly { id: string; seq: number }[]) => void) | undefined;
-    const sent: string[] = [];
-    const stop = phoneNotifications({
-      hubId: 'hub_1',
-      hubName: () => 'studio',
-      devices,
-      access: new Access(),
-      relay: () => ({ url: 'https://cloud.example.test/v1/push/relay', token: 't' }),
-      inUse: () => [],
-      machines,
-      chat: {
-        onStates: (fn) => {
-          statesListener = fn as typeof statesListener;
-          return () => (statesListener = undefined);
-        },
+    const { note, sentUntil, stop } = await chatNotes({
+      readDoc: async (m, name) => {
+        reads.push(`${m}/${name}`);
+        return { doc: { name, version: reads.length, value }, watched: true };
       },
-      terminals: {
-        readDoc: async (m, name) => {
-          reads.push(`${m}/${name}`);
-          return { doc: { name, version: reads.length, value }, watched: true };
-        },
-        onDocChange: (fn) => {
-          docListener = fn;
-          return () => (docListener = undefined);
-        },
-      },
-      logger: discard,
-      now: () => 1_700_000_000_000,
-      fetchImpl: async (_url, init) => {
-        sent.push((JSON.parse(String(init?.body)) as { eventId: string }).eventId);
-        return new Response('{}', { status: 202 });
+      onDocChange: (fn) => {
+        docListener = fn;
+        return () => (docListener = undefined);
       },
     });
-    const note = (chat: string, seq: number, status: string) => {
-      statesListener!('m1', [{ id: chat, seq }]);
-      machines.publishAgent({ m: 'm1', data: { agent: 'claude', agent_status: status, chat, display_agent: 'Claude Code', terminal: '' } });
-    };
-    // The notifications leave in order: once the last is sent, those before it were decided.
-    const sentUntil = async (n: number) => {
-      await waitFor(`${n} notifications`, () => sent.length >= n);
-      return sent;
-    };
     try {
       note('c2', 5, 'blocked');
       note('c1', 4, 'blocked');
@@ -192,34 +163,12 @@ describe('phoneNotifications', () => {
   // the phone's push target is enabled, and lets it go when it is not; its
   // connection's end tells nobody that the agent left.
   test('a terminal agent no client follows reaches the phone, observed while its target is enabled', async () => {
+    const { devices, phone, sent, start } = await phoneRelay();
     const r = await rig({
       options: { timing: { idleMs: 5 } },
       sim: (s) => (s.onDetect = () => [{ terminal: 't1', agent: 'claude', status: 'working' }]),
     });
-    const devices = new PairedDevices();
-    const phone = devices.register({
-      pubkey: Buffer.from(generateX25519KeyPair().publicKey).toString('hex'),
-      name: 'iPhone',
-      deviceClass: 'mobile',
-    });
-    devices.setPushKey(phone.id, (await generateHpkeKeyPair()).publicKeyB64Url);
-    const sent: string[] = [];
-    const stop = phoneNotifications({
-      hubId: 'hub_1',
-      hubName: () => 'studio',
-      devices,
-      access: new Access(),
-      relay: () => ({ url: 'https://cloud.example.test/v1/push/relay', token: 't' }),
-      inUse: () => [],
-      online: () => [],
-      machines: r.machines,
-      terminals: r.feature,
-      logger: discard,
-      fetchImpl: async (_url, init) => {
-        sent.push((JSON.parse(String(init?.body)) as { eventId: string }).eventId);
-        return new Response('{}', { status: 202 });
-      },
-    });
+    const stop = start({ online: () => [], machines: r.machines, terminals: r.feature });
     try {
       // No target: the machine is not followed.
       await new Promise((r) => setTimeout(r, 0));
@@ -262,7 +211,7 @@ test('a headless hub has every feature, setting and route of the built-in one', 
       .hub.http.app.routes.map((r) => `${r.method} ${r.path}`)
       .sort(),
   });
-  const codeServer = { seedDirs: [], offline: false, idle: 0 };
+  const codeServer = { seedDirs: [], idle: 0 };
   const headless = hubFeatures({
     payloads,
     controlDir: '/nonexistent',

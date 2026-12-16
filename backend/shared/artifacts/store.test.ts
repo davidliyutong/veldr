@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync } from 'node:crypto';
+import { readFileSync, existsSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ArtifactStore, DEFAULT_RETENTION_MS, sha256Hex, sha512Sri, verifyArtifactDigest } from './store.ts';
-import type { DepsManifestV1 } from './manifest.ts';
+import { signManifestBytes, type DepsManifestV1 } from './manifest.ts';
 
 const dirs: string[] = [];
 function tempRoot(): string {
@@ -64,6 +65,10 @@ describe('ArtifactStore', () => {
     const sha256 = sha256Hex(good);
     const { path } = await store.put('ai-runtime', 'rt.tar.gz', good, { sha256 });
 
+    // A malformed expectation does not establish disk corruption.
+    expect(await store.get('ai-runtime', 'rt.tar.gz', { sha256: 'bad' })).toBeNull();
+    expect(existsSync(path)).toBe(true);
+
     // Tamper on disk
     writeFileSync(path, Buffer.from('corrupt-payload'));
     const readBack = await store.get('ai-runtime', 'rt.tar.gz', { sha256 });
@@ -89,6 +94,8 @@ describe('ArtifactStore', () => {
 
     // Advance 5 more days (15 days since creation, 5 days since touch)
     now += 5 * 24 * 60 * 60 * 1000;
+    const stale = await store.pruneUnused(DEFAULT_RETENTION_MS, new Set(), now, () => false);
+    expect(stale.removed).toEqual([]);
     const pruned = await store.pruneUnused(DEFAULT_RETENTION_MS, new Set(['claude-agent-sdk/old-pinned.tgz']), now);
 
     expect(pruned.removed).toEqual(['claude-agent-sdk/old-unused.tgz']);
@@ -100,7 +107,11 @@ describe('ArtifactStore', () => {
 
   test('persists manifest-cache.json with 0600 permissions and enforces monotonic lastSeq', () => {
     const root = tempRoot();
-    const store = new ArtifactStore({ rootDir: root });
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const pubkey = { id: 'test', pem: publicKey.export({ type: 'spki', format: 'pem' }).toString() };
+    const options = { rootDir: root, pubkeys: [pubkey] };
+    const store = new ArtifactStore(options);
     expect(store.readManifestCache()).toEqual({ version: 1, lastSeq: 0 });
 
     const manifest: DepsManifestV1 = {
@@ -110,26 +121,42 @@ describe('ArtifactStore', () => {
       publishedAt: '2026-12-01T00:00:00Z',
       artifacts: {},
     };
-    store.writeManifestCache({
-      version: 1,
-      lastSeq: 5,
-      channel: 'stable',
-      checkedAt: '2026-12-01T01:00:00Z',
-      keyId: 'release-2026-v1',
-      manifest,
-    });
-
+    const raw = Buffer.from(JSON.stringify(manifest, null, 3));
+    const signature = signManifestBytes(raw, pem);
+    store.acceptManifest(raw, signature);
     if (process.platform !== 'win32') {
       expect(statSync(store.manifestCachePath).mode & 0o777).toBe(0o600);
     }
 
-    const loaded = store.readManifestCache();
+    const loaded = new ArtifactStore(options).readManifestCache();
     expect(loaded.lastSeq).toBe(5);
     expect(loaded.channel).toBe('stable');
     expect(loaded.manifest?.seq).toBe(5);
 
-    // Anti-downgrade guard at store persistence layer
-    expect(() => store.writeManifestCache({ version: 1, lastSeq: 4 })).toThrow(/anti-downgrade/);
+    const retired = new ArtifactStore({ ...options, pubkeys: [{ ...pubkey, retired: true }] });
+    expect(retired.readManifestCache()).toEqual(expect.objectContaining({ issue: 'unverified', lastSeq: 5 }));
+    expect(retired.readManifestCache().manifest).toBeUndefined();
+    const older = Buffer.from(JSON.stringify({ ...manifest, seq: 4 }));
+    const attempt = () => store.acceptManifest(older, signManifestBytes(older, pem));
+    expect(attempt).toThrow(/older than last verified/);
+    const disk = JSON.parse(readFileSync(store.manifestCachePath, 'utf8'));
+    for (const broken of [
+      '{',
+      JSON.stringify({ ...disk, version: 2 }),
+      JSON.stringify({ ...disk, lastSeq: 4 }),
+      JSON.stringify({ ...disk, signature: signManifestBytes(older, pem) }),
+    ]) {
+      writeFileSync(store.manifestCachePath, broken);
+      const restart = new ArtifactStore(options);
+      expect(restart.readManifestCache().issue).toBe('invalid');
+      expect(() => restart.acceptManifest(raw, signature)).toThrow();
+      expect(readFileSync(store.manifestCachePath, 'utf8')).toBe(broken);
+    }
+    writeFileSync(store.manifestCachePath, JSON.stringify({ version: 1, lastSeq: 5, manifest }));
+    expect(store.readManifestCache()).toEqual({ version: 1, lastSeq: 5, issue: 'unverified' });
+    expect(attempt).toThrow(/older than last verified/);
+    store.acceptManifest(raw, signature);
+    expect(new ArtifactStore(options).readManifestCache().manifest).toEqual(manifest);
   });
 
   test('verifyArtifactDigest requires at least one valid digest', () => {
@@ -148,6 +175,13 @@ describe('ArtifactStore', () => {
       throw e;
     }
     const store = new ArtifactStore({ rootDir: linkRoot });
+    const real = new ArtifactStore({ rootDir: target });
+    const original = Buffer.from('keep');
+    await real.put('claude-agent-sdk', 'sdk.tgz', original, { sha256: sha256Hex(original) });
+    expect(await store.get('claude-agent-sdk', 'sdk.tgz', { sha256: sha256Hex(Buffer.from('bad')) })).toBeNull();
+    expect(await store.remove('claude-agent-sdk', 'sdk.tgz')).toBe(false);
+    expect((await store.pruneUnused(0, new Set(), Date.now() + 10000)).removed).toEqual([]);
+    expect(await real.has('claude-agent-sdk', 'sdk.tgz')).toBe(true);
     const bytes = Buffer.from('payload');
     await expect(store.put('claude-agent-sdk', 'sdk.tgz', bytes, { sha256: sha256Hex(bytes) })).rejects.toMatchObject({
       code: 'io',

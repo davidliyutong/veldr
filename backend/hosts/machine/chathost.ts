@@ -17,8 +17,8 @@ import { parseArgs } from 'node:util';
 import { HUB_BIN, SLUG } from '#shared/lib/brand.ts';
 import { chatSpec } from '#shared/agents/kinds.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
-import { RunningError, serveHost } from '#features/chat/machine/host/host.ts';
-import { LogFile, teeLogger } from '#features/chat/machine/host/log.ts';
+import { RunningError, serveHost } from '../../../plugins/chat/machine/host/host.ts';
+import { LogFile, teeLogger } from '../../../plugins/chat/machine/host/log.ts';
 import { collabMcpServer } from './collabmcp.ts';
 import { chatAdapters } from './features.ts';
 

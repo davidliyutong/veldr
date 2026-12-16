@@ -1,0 +1,8 @@
+{
+  "id": "deps",
+  "order": 2,
+  "ui": "core",
+  "hub": "provided",
+  "operation": "settings",
+  "hubOrder": 9
+}

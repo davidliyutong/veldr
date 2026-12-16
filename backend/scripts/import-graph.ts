@@ -1,18 +1,19 @@
-// Shared TypeScript/TSX lexer, import extractor, and reverse import graph.
+// Shared TypeScript/TSX parser, import extractor, and reverse import graph.
 //
 // Used by:
 // - backend/scripts/layers.ts (backend layer order)
 // - backend/scripts/plugin-boundaries.ts (web plugin import & string boundaries)
 // - backend/scripts/test-hygiene.ts (static standard-test hygiene checks)
 // - scripts/test-changed.ts (changed-file -> affected-test mapping)
+import { parse } from '@babel/parser';
+import manifest from '../package.json' with { type: 'json' };
+import { traverseFast, type File, type Node } from '@babel/types';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, posix, relative, resolve } from 'node:path';
 
-export interface Token {
-  kind: 'ident' | 'string' | 'template' | 'number' | 'punct' | 'other';
-  value: string;
-  line: number;
-}
+/** Backend tests and their helpers use the same paths in layer and package checks. */
+export const isBackendTest = (p: string): boolean =>
+  p.endsWith('.test.ts') || posix.basename(p) === 'testing.ts' || /(?:^|\/)(?:testdata|__tests__|tests)\//.test(p);
 
 export interface ImportRef {
   specifier: string;
@@ -28,6 +29,8 @@ export interface ImportRef {
 export interface ImportGraphOptions {
   /** Base directory to scan for `.ts`/`.tsx` files (absolute path). */
   rootDir: string;
+  sourceRoots?: readonly string[];
+  workspace?: ReadonlyMap<string, string>;
   /** Subpath import aliases mapping prefix -> replacement relative to `rootDir`,
    * e.g. `{ '#shared/': 'shared/' }`. */
   aliases?: Readonly<Record<string, string>>;
@@ -37,7 +40,7 @@ export interface ImportGraphOptions {
 }
 
 export interface ImportGraph {
-  /** Sorted POSIX relative paths from `rootDir`. */
+  /** Source files parsed. Data files can be leaf nodes in deps and importers. */
   files: string[];
   /** Forward edges: file -> resolved local target files (POSIX rel paths). */
   deps: Map<string, Set<string>>;
@@ -45,257 +48,88 @@ export interface ImportGraph {
   importers: Map<string, Set<string>>;
 }
 
-/** Package subpath aliases declared in `backend/package.json`. */
-export const BACKEND_ALIASES: Readonly<Record<string, string>> = {
-  '#shared/': 'shared/',
-  '#kernel/': 'kernel/',
-  '#machine/': 'machine/',
-  '#features/': 'features/',
-  '#hosts/': 'hosts/',
-};
+// Use the same subpath aliases as the resolver. The same sources are
+// checked from both the backend package and the repository root.
+function backendAliases(prefix: string) {
+  return Object.fromEntries(
+    Object.entries(manifest.imports).map(([key, target]) => {
+      if (!key.endsWith('/*') || !target.startsWith('./') || !target.endsWith('/*')) throw new Error('Unsupported backend alias ' + key);
+      return [key.slice(0, -1), prefix + target.slice(2, -1)];
+    }),
+  );
+}
+export const BACKEND_ALIASES = backendAliases('');
+export const REPO_BACKEND_ALIASES = backendAliases('backend/');
 
-const REGEX_AFTER_WORDS = new Set([
-  'return',
-  'case',
-  'throw',
-  'yield',
-  'await',
-  'typeof',
-  'void',
-  'delete',
-  'in',
-  'of',
-  'new',
-  'else',
-  'do',
-]);
-// Note: `<` is intentionally omitted so JSX closing tags (`</div>`) are never
-// misparsed as regex literals.
-const REGEX_AFTER_PUNCT = new Set([...'([{,;:=!?&|^~+-*%>']);
-
-/** Whether a `/` after `prev` can begin a regular expression literal. */
-function regexMayStart(prev: Token | undefined): boolean {
-  if (!prev) return true;
-  if (prev.kind === 'punct') return REGEX_AFTER_PUNCT.has(prev.value);
-  return prev.kind === 'ident' && REGEX_AFTER_WORDS.has(prev.value);
+/** The rule engine also scans small isolated code fragments. Filename-less
+ * snippets accept TSX. A named .ts file can contain angle-bracket casts. */
+export function parseSource(src: string, filename?: string) {
+  return parse(src, {
+    sourceType: 'module',
+    sourceFilename: filename,
+    plugins: ['typescript', ...(!filename || filename.endsWith('x') ? ['jsx' as const] : [])],
+    allowUndeclaredExports: true,
+    allowReturnOutsideFunction: true,
+    errorRecovery: true,
+    attachComment: false,
+  });
 }
 
-/** Lightweight JS/TS/TSX lexer that strips line and block comments, skips
- * regex literals, preserves exact 1-based line numbers, and emits identifiers,
- * decoded quoted strings, template literal text chunks (while tokenizing
- * `${...}` expressions inside them), numeric literals, and single-character
- * punctuation tokens. */
-export function tokenize(src: string): Token[] {
-  const out: Token[] = [];
-  const n = src.length;
-  let i = 0;
-  let line = 1;
-  // Open-brace depth for each active `${...}` interpolation.
-  const templates: number[] = [];
+export function literal(node: Node | undefined): string | undefined {
+  if (node?.type === 'StringLiteral') return node.value;
+  if (node?.type === 'TemplateLiteral' && !node.expressions.length) return node.quasis[0]?.value.cooked ?? undefined;
+  if (node?.type === 'TSAsExpression' || node?.type === 'TSSatisfiesExpression') return literal(node.expression);
+}
 
-  const readTemplateChunk = (startLine: number) => {
-    let text = '';
-    while (i < n) {
-      const c = src[i]!;
-      if (c === '\\') {
-        if (i + 1 < n) {
-          if (src[i + 1] === '\n') line++;
-          text += src[i + 1]!;
-          i += 2;
-        } else {
-          i++;
-        }
-      } else if (c === '`') {
-        out.push({ kind: 'template', value: text, line: startLine });
-        i++;
-        return;
-      } else if (c === '$' && src[i + 1] === '{') {
-        out.push({ kind: 'template', value: text, line: startLine });
-        i += 2;
-        templates.push(0);
-        return;
-      } else {
-        if (c === '\n') line++;
-        text += c;
-        i++;
-      }
-    }
-    if (text) out.push({ kind: 'template', value: text, line: startLine });
+export function propertyName(node: Node): string | undefined {
+  if (node.type === 'Identifier' || node.type === 'JSXIdentifier') return node.name;
+  if (node.type === 'MemberExpression' || node.type === 'OptionalMemberExpression')
+    return node.computed ? literal(node.property) : propertyName(node.property);
+  return literal(node);
+}
+
+export type SourceNode = Node;
+
+/** Type queries have their own node in the syntax tree. Inline type
+ * specifiers still evaluate the module with verbatimModuleSyntax. */
+export function extractImports(src: string | File, inspect?: (node: Node) => void, computed?: (line: number) => void): ImportRef[] {
+  const refs: ImportRef[] = [];
+  const add = (source: Node, typeOnly: boolean, dynamic: boolean) => {
+    const line = source.loc?.start.line ?? 1;
+    const specifier = literal(source);
+    if (specifier == null) computed?.(line);
+    else refs.push({ specifier, line, typeOnly, dynamic });
   };
-
-  while (i < n) {
-    const c = src[i]!;
-    const next = src[i + 1];
-    if (c === '\n') {
-      line++;
-      i++;
-    } else if (c === ' ' || c === '\t' || c === '\r' || c === '\f' || c === '\v') {
-      i++;
-    } else if (c === '/' && next === '/') {
-      i += 2;
-      while (i < n && src[i] !== '\n') i++;
-    } else if (c === '/' && next === '*') {
-      const end = src.indexOf('*/', i + 2);
-      const stop = end < 0 ? n : end + 2;
-      for (let k = i; k < stop; k++) if (src[k] === '\n') line++;
-      i = stop;
-    } else if (c === '/' && regexMayStart(out.at(-1))) {
-      const startLine = line;
-      let j = i + 1;
-      let inClass = false;
-      while (j < n && src[j] !== '\n' && src[j] !== '\r') {
-        const d = src[j]!;
-        if (d === '\\') j++;
-        else if (d === '[') inClass = true;
-        else if (d === ']') inClass = false;
-        else if (d === '/' && !inClass) break;
-        j++;
-      }
-      if (j < n && src[j] === '/') {
-        j++;
-        while (j < n && /[a-z]/i.test(src[j]!)) j++;
-        out.push({ kind: 'other', value: src.slice(i, j), line: startLine });
-        i = j;
-      } else {
-        out.push({ kind: 'punct', value: c, line: startLine });
-        i++;
-      }
-    } else if (c === "'" || c === '"') {
-      const startLine = line;
-      let value = '';
-      i++;
-      while (i < n && src[i] !== c && src[i] !== '\n') {
-        if (src[i] === '\\') {
-          if (i + 1 < n) {
-            if (src[i + 1] === '\n') line++;
-            value += src[i + 1]!;
-            i += 2;
-          } else {
-            i++;
-          }
-        } else {
-          value += src[i++]!;
-        }
-      }
-      if (src[i] === c) i++;
-      out.push({ kind: 'string', value, line: startLine });
-    } else if (c === '`') {
-      const startLine = line;
-      i++;
-      readTemplateChunk(startLine);
-    } else if (templates.length > 0 && (c === '{' || c === '}')) {
-      const depthIdx = templates.length - 1;
-      if (c === '{') {
-        templates[depthIdx]!++;
-        out.push({ kind: 'punct', value: c, line });
-        i++;
-      } else if (templates[depthIdx]! > 0) {
-        templates[depthIdx]!--;
-        out.push({ kind: 'punct', value: c, line });
-        i++;
-      } else {
-        templates.pop();
-        i++;
-        readTemplateChunk(line);
-      }
-    } else if (/[A-Za-z_$]/.test(c)) {
-      const start = i;
-      while (i < n && /[A-Za-z0-9_$]/.test(src[i]!)) i++;
-      out.push({ kind: 'ident', value: src.slice(start, i), line });
-    } else if (/\d/.test(c)) {
-      const start = i;
-      while (i < n && /[A-Za-z0-9_.]/.test(src[i]!)) i++;
-      out.push({ kind: 'number', value: src.slice(start, i), line });
-    } else {
-      out.push({ kind: 'punct', value: c, line });
-      i++;
+  traverseFast(typeof src === 'string' ? parseSource(src) : src, (node) => {
+    inspect?.(node);
+    switch (node.type) {
+      case 'ImportDeclaration':
+        add(node.source, node.importKind === 'type', false);
+        break;
+      case 'ExportNamedDeclaration':
+      case 'ExportAllDeclaration':
+        if (node.source) add(node.source, node.exportKind === 'type', false);
+        break;
+      case 'ImportExpression':
+        add(node.source, false, true);
+        break;
+      case 'TSImportType':
+        add(node.source, true, true);
+        break;
+      case 'TSImportEqualsDeclaration':
+        if (node.moduleReference.type === 'TSExternalModuleReference')
+          add(node.moduleReference.expression, node.importKind === 'type', false);
+        break;
+      case 'CallExpression':
+        if (node.callee.type === 'Identifier' && node.callee.name === 'require' && node.arguments.length === 1)
+          add(node.arguments[0]!, false, true);
+        break;
     }
-  }
-  return out;
+  });
+  return refs;
 }
 
-const isTok = (t: Token | undefined, kind: Token['kind'], value?: string): boolean =>
-  t !== undefined && t.kind === kind && (value === undefined || t.value === value);
-
-/** Tokens before `import('…')` that place it in a type expression. */
-const TYPE_PLACE = new Set([':', '<', '|', '&', 'as', 'typeof', 'keyof', 'extends']);
-
-/** Finds the string literal after `from` in an import/export clause starting at `start`,
- * or `= require('…')` for TypeScript `import x = require('…')`. */
-function clauseTarget(t: Token[], start: number): { token: Token; index: number; dynamic: boolean } | undefined {
-  let depth = 0;
-  for (let j = start; j < t.length; j++) {
-    const cur = t[j]!;
-    if (isTok(cur, 'punct', '{')) depth++;
-    else if (isTok(cur, 'punct', '}')) depth = Math.max(0, depth - 1);
-    else if (depth > 0) continue;
-    else if (isTok(cur, 'ident', 'from')) {
-      return isTok(t[j + 1], 'string') ? { token: t[j + 1]!, index: j + 1, dynamic: false } : undefined;
-    } else if (isTok(cur, 'ident', 'require')) {
-      if (isTok(t[j + 1], 'punct', '(') && isTok(t[j + 2], 'string')) {
-        return { token: t[j + 2]!, index: j + 2, dynamic: false };
-      }
-      return undefined;
-    } else if (isTok(cur, 'punct', ';') || (j > start && (isTok(cur, 'ident', 'import') || isTok(cur, 'ident', 'export')))) {
-      return undefined;
-    }
-  }
-  return undefined;
-}
-
-/** Extracts all static, type-only, side-effect, re-export, dynamic `import()`,
- * `import('…').Type`, and `require()` module specifiers from a TS/TSX source. */
-export function extractImports(src: string): ImportRef[] {
-  const t = tokenize(src);
-  const out: ImportRef[] = [];
-  for (let i = 0; i < t.length; i++) {
-    const tok = t[i]!;
-    if (tok.kind !== 'ident' || isTok(t[i - 1], 'punct', '.')) continue;
-
-    if (tok.value === 'require') {
-      if (isTok(t[i + 1], 'punct', '(') && isTok(t[i + 2], 'string') && isTok(t[i + 3], 'punct', ')')) {
-        out.push({ specifier: t[i + 2]!.value, line: t[i + 2]!.line, typeOnly: false, dynamic: true });
-        i += 3;
-      }
-      continue;
-    }
-
-    if (tok.value === 'import') {
-      const a = t[i + 1];
-      if (isTok(a, 'punct', '(')) {
-        const spec = t[i + 2];
-        if (!isTok(spec, 'string')) continue;
-        const prev = t[i - 1];
-        const aliased = isTok(prev, 'punct', '=') && isTok(t[i - 3], 'ident', 'type');
-        const typeOnly = aliased || (!!prev && TYPE_PLACE.has(prev.value));
-        out.push({ specifier: spec.value, line: spec.line, typeOnly, dynamic: true });
-        i += 2;
-      } else if (isTok(a, 'string')) {
-        out.push({ specifier: a.value, line: a.line, typeOnly: false, dynamic: false });
-        i += 1;
-      } else if (a && !isTok(a, 'punct', '.')) {
-        const b = t[i + 2];
-        const typeOnly = isTok(a, 'ident', 'type') && !isTok(b, 'ident', 'from') && !isTok(b, 'punct', ',') && !isTok(b, 'punct', '=');
-        const found = clauseTarget(t, i + 1);
-        if (!found) continue;
-        out.push({ specifier: found.token.value, line: found.token.line, typeOnly, dynamic: found.dynamic });
-        i = found.index;
-      }
-    } else if (tok.value === 'export') {
-      let j = i + 1;
-      const typeOnly = isTok(t[j], 'ident', 'type');
-      if (typeOnly) j++;
-      if (!isTok(t[j], 'punct', '*') && !isTok(t[j], 'punct', '{')) continue;
-      const found = clauseTarget(t, j);
-      if (!found) continue;
-      out.push({ specifier: found.token.value, line: found.token.line, typeOnly, dynamic: found.dynamic });
-      i = found.index;
-    }
-  }
-  return out;
-}
-
-/** Collects `.ts`/`.tsx` files under `dir` as POSIX paths relative to `rootDir`. */
+/** Collects TypeScript sources under `dir` as POSIX paths relative to `rootDir`. */
 export function collectTsFiles(rootDir: string, includeFile?: (relPath: string) => boolean): string[] {
   const absRoot = resolve(rootDir);
   const out: string[] = [];
@@ -311,7 +145,7 @@ export function collectTsFiles(rootDir: string, includeFile?: (relPath: string) 
       const full = join(dir, e.name);
       if (e.isDirectory()) {
         walk(full);
-      } else if (/\.(?:ts|tsx)$/.test(e.name) && !e.name.endsWith('.d.ts')) {
+      } else if (/\.(?:[cm]?ts|tsx)$/.test(e.name) && !/\.d\.[cm]?ts$/.test(e.name)) {
         const rel = relative(absRoot, full).replaceAll('\\', '/');
         if (!includeFile || includeFile(rel)) out.push(rel);
       }
@@ -370,69 +204,60 @@ export function resolveTsSpecifier(
   return undefined;
 }
 
-/** Builds forward and reverse TypeScript import graphs over all `.ts`/`.tsx` files
- * under `opts.rootDir`. */
-export function buildImportGraph(opts: ImportGraphOptions): ImportGraph {
+/**
+ * Builds a runtime-only TS/TSX import graph (skipping erased `import type` /
+ * `export type` edges) so changed-test selection matches what Bun and Vitest
+ * actually load at test runtime.
+ */
+export function buildRuntimeImportGraph(opts: ImportGraphOptions): ImportGraph {
   const absRoot = resolve(opts.rootDir);
-  const files = collectTsFiles(absRoot, opts.includeFile);
+  const workspace = opts.workspace;
+  const files = opts.sourceRoots
+    ? opts.sourceRoots
+        .flatMap((dir) => collectTsFiles(join(absRoot, dir)).map((file) => dir + '/' + file))
+        .filter((file) => !opts.includeFile || opts.includeFile(file))
+    : collectTsFiles(absRoot, opts.includeFile);
   const known = new Set(files);
   const deps = new Map<string, Set<string>>();
   const importers = new Map<string, Set<string>>();
-
   for (const f of files) {
     deps.set(f, new Set());
     importers.set(f, new Set());
   }
-
   for (const file of files) {
     const src = readFileSync(join(absRoot, file), 'utf8');
     const fileDeps = deps.get(file)!;
-    for (const ref of extractImports(src)) {
-      const target = resolveTsSpecifier(file, ref.specifier, known, opts.aliases);
-      if (!target || target === file) continue;
+    for (const ref of extractImports(parseSource(src, file))) {
+      if (ref.typeOnly) continue;
+      // Keep a literal JSON import as a leaf, even if its file was deleted.
+      // Resolve it lexically without reading data or walking fixture trees.
+      const data = /^(\.\.?\/[^?#]+\.json)(?:[?#].*)?$/.exec(ref.specifier)?.[1];
+      const target = data
+        ? posix.join(posix.dirname(file), data)
+        : (workspace?.get(ref.specifier) ?? resolveTsSpecifier(file, ref.specifier, known, opts.aliases));
+      if (!target || target === file || target.startsWith('../')) continue;
+      if (!known.has(target)) {
+        if (!data) continue;
+        known.add(target);
+        importers.set(target, new Set());
+        deps.set(target, new Set());
+      }
       fileDeps.add(target);
       importers.get(target)!.add(file);
     }
   }
-
   return { files, deps, importers };
-}
-
-/** Convenience wrapper building the import graph for `backend/` with its `#layer/*`
- * subpath aliases. */
-export function buildBackendImportGraph(backendDir: string): ImportGraph {
-  return buildImportGraph({
-    rootDir: backendDir,
-    aliases: BACKEND_ALIASES,
-  });
 }
 
 /** Returns every file in `graph` transitively affected by `changedFiles`
  * (each changed file itself, plus all direct and transitive importers). */
 export function affectedFiles(graph: ImportGraph, changedFiles: Iterable<string>): Set<string> {
-  const known = new Set(graph.files);
+  // Set iteration includes later insertions, so each importer is visited once.
   const visited = new Set<string>();
-  const queue: string[] = [];
-
   for (const raw of changedFiles) {
-    const norm = raw.replaceAll('\\', '/').replace(/^\.\//, '');
-    if (known.has(norm) && !visited.has(norm)) {
-      visited.add(norm);
-      queue.push(norm);
-    }
+    const path = raw.replaceAll('\\', '/').replace(/^\.\//, '');
+    if (graph.importers.has(path)) visited.add(path);
   }
-
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
-    const rev = graph.importers.get(cur);
-    if (!rev) continue;
-    for (const imp of rev) {
-      if (!visited.has(imp)) {
-        visited.add(imp);
-        queue.push(imp);
-      }
-    }
-  }
-
+  for (const file of visited) for (const importer of graph.importers.get(file) ?? []) visited.add(importer);
   return visited;
 }

@@ -7,7 +7,7 @@
 #   the display name in all tracked text files;
 # - moves extensions/<slug>-bridge;
 # - sets the display name in backend/shared/lib/brand.ts and its copy in
-#   web/src/brand.ts.
+#   packages/client-core/src/brand.ts.
 #
 # The renamed version starts with namespaces of its own
 # (docs/features/11-naming-and-renames.md).
@@ -65,7 +65,7 @@ done
 
 # Display name (only where it is defined).
 if [[ "$name" != "$new" ]]; then
-  perl -pi -e "s/^(export const APP_NAME = )'[^']*'/\$1'\$ENV{NEW_NAME}'/" web/src/brand.ts
+  perl -pi -e "s/^(export const APP_NAME = )'[^']*'/\$1'\$ENV{NEW_NAME}'/" packages/client-core/src/brand.ts
   perl -pi -e "s/^(export const NAME = )'[^']*'/\$1'\$ENV{NEW_NAME}'/" backend/shared/lib/brand.ts
 fi
 

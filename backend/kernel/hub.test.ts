@@ -121,17 +121,6 @@ describe('features', () => {
     expect(seen).toEqual(['/api/p/a/x']);
   });
 
-  test('enabledFor', () => {
-    let ctx!: FeatureContext;
-    const t = testHub({
-      features: [defineFeature({ id: 'vs', setup: (c) => void (ctx = c) })],
-      settings: { 'plugins.vs.enabled': true },
-    });
-    expect([ctx.enabledFor('desktop'), ctx.enabledFor('remote')]).toEqual([true, true]);
-    t.settings['plugins.vs.enabled'] = false;
-    expect([ctx.enabledFor('desktop'), ctx.enabledFor('remote')]).toEqual([false, false]);
-  });
-
   // Two features may not serve the same agent op.
   test('agent ops are served once', () => {
     const f = (id: string) => defineFeature({ id, setup: (ctx) => ctx.agentStream('x.op', () => {}) });
@@ -161,7 +150,7 @@ describe('mutating routes', () => {
         ctx.api.post('/crash', ctx.mutating('crash'), () => {
           throw new Error('boom');
         });
-        ctx.api.post('/w', ctx.writable, (c) => c.json({ ok: true }));
+        ctx.api.post('/w', (c) => c.json({ ok: true }));
       },
     });
 
@@ -200,38 +189,6 @@ describe('mutating routes', () => {
     expect((await t.request('PUT', '/api/m/local/things/n1', { body: '{"v":1}' })).status).toBe(200);
     const { time: _, ...rec } = t.audit.records()[0];
     expect(rec).toEqual({ remote: '127.0.0.1', event: 'thing.put', machine: 'local', name: 'n1', v: 1, status: 200 });
-  });
-
-  // For a viewer (a user below operate) both refuse, before the body is
-  // read, and nothing is audited, on the routes of an operation a viewer
-  // may use (the chats'). A route of another operation, or of none, access
-  // refuses a viewer before them, audited as denied.access.
-  test('a viewer', async () => {
-    const chat = defineFeature({
-      id: 'chat',
-      setup(ctx) {
-        ctx.machineApi.put('/things/:name', ctx.mutating('put'), jsonBody(z.object({ v: z.number() })), (c) => c.json({ ok: true }));
-        ctx.api.post('/w', ctx.writable, (c) => c.json({ ok: true }));
-      },
-    });
-    const t = testHub({ features: [chat], settings: { 'plugins.chat.enabled': true }, level: 'view' });
-    expect(await json(await t.request('PUT', '/api/m/local/p/chat/things/n1', { body: '{' }))).toEqual([
-      403,
-      { error: 'forbidden', message: 'not allowed' },
-    ]);
-    expect(await json(await t.request('POST', '/api/p/chat/w'))).toEqual([403, { error: 'forbidden', message: 'not allowed' }]);
-    expect(t.audit.lines).toEqual([]);
-
-    const other = testHub({ features: [feature({})], settings: { 'plugins.thing.enabled': true }, level: 'view' });
-    expect(await json(await other.request('PUT', '/api/m/local/things/n1', { body: '{' }))).toEqual([
-      403,
-      { error: 'forbidden', message: 'not allowed' },
-    ]);
-    expect(await json(await other.request('POST', '/api/p/thing/w'))).toEqual([403, { error: 'forbidden', message: 'not allowed' }]);
-    expect(other.audit.records().map((r) => [r.event, r.path])).toEqual([
-      ['denied.access', '/api/m/local/things/n1'],
-      ['denied.access', '/api/p/thing/w'],
-    ]);
   });
 
   // Who did it: authenticated Peer.user only (HTTP proxy headers are ignored).
@@ -319,11 +276,15 @@ describe('the rest of the context', () => {
     const t = testHub({ features: [f], machines: testMachines([localSpec()]) });
     const { a, b } = channelPair();
     const received: Message[] = [];
-    a.adopt((ch) => t.hub.pages.connect(ch, { client: 'remote', level: 'admin', who: {} }));
+    a.adopt((ch) => t.hub.pages.connect(ch, { client: 'remote', who: {} }));
     b.adopt(() => ({ message: (m) => void received.push(m) }));
+    expect(ctx.enabled()).toBe(false);
+    ctx.broadcast('disabled');
+    t.setSetting('plugins.p.enabled', true);
+    expect(ctx.enabled()).toBe(true);
     ctx.broadcast({ hello: 1 }, 'm1');
     ctx.broadcast('two');
-    await waitFor('broadcasts', () => received.length === 2);
+    await waitFor('broadcasts', () => received.length >= 2);
     expect(received.map((m) => JSON.parse(m as string))).toEqual([
       { t: 'plugin', plugin: 'p', m: 'm1', data: { hello: 1 } },
       { t: 'plugin', plugin: 'p', m: '', data: 'two' },
@@ -563,8 +524,8 @@ describe('/ws', () => {
     expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([426, 'upgrade_required']);
   });
 
-  test("adopts the channel as a page, compressed, with the client and the user's level", async () => {
-    const t = testHub({ features: [], level: 'view' });
+  test('adopts the channel as a page, compressed, with the client identity', async () => {
+    const t = testHub({ features: [] });
     const { a, b } = channelPair();
     const got: unknown[] = [];
     b.adopt(() => ({ message: (m) => void got.push(JSON.parse(m as string)) }));

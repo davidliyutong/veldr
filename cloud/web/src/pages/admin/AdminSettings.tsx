@@ -3,10 +3,10 @@
 // shown: it is kept unless a new one is typed, or cleared on Save when asked.
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { CircleCheck } from 'lucide-react';
-import { CopyButton } from '../../../../../web/src/ui/CopyButton.tsx';
-import { Section } from '../../../../../web/src/ui/Section.tsx';
-import { ErrorState, LoadingState } from '../../../../../web/src/ui/States.tsx';
-import { Switch } from '../../../../../web/src/ui/Switch.tsx';
+import { CopyButton } from '@workspace/ui/CopyButton';
+import { Section } from '@workspace/ui/Section';
+import { ErrorState, LoadingState } from '@workspace/ui/States';
+import { Switch } from '@workspace/ui/Switch';
 import { api, type AdminSettings, type AdminSettingsPatch } from '../../api/index.ts';
 import { ActionButton, Field, FormActions, FormGrid, PasswordInput, TextInput } from '../../components/fields.tsx';
 import { MfaNotice } from '../../components/MfaNotice.tsx';

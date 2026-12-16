@@ -1,6 +1,7 @@
 // Cloud JSON HTTP client (with timeouts and Fail mapping) and default `ws` WebSocket adapter.
 import { WebSocket as WsWebSocket, type RawData } from 'ws';
-import { PairingErrorCode } from '#shared/proto/hublink/pairing.ts';
+import { cloudRequest } from '#shared/lib/cloud-http.ts';
+import { PairingErrorCode } from '#shared/proto/pairing/request.ts';
 import { Fail } from '../../fail.ts';
 import { normalizeCloudUrl } from '../listen.ts';
 import { isRecord, type CloudFetch, type CloudWebSocketLike, type CloudWebSocketOptions } from './types.ts';
@@ -22,7 +23,8 @@ export function hubSignalingWsUrl(baseUrl: string, hubId: string): string {
 }
 
 export function defaultWebSocketFactory(url: string, options?: CloudWebSocketOptions): CloudWebSocketLike {
-  const ws = options?.headers ? new WsWebSocket(url, { headers: options.headers }) : new WsWebSocket(url);
+  // Leave room for the Cloud's envelope around a forwarded signaling frame.
+  const ws = new WsWebSocket(url, { headers: options?.headers, maxPayload: 256 << 10, handshakeTimeout: 15000, followRedirects: false });
   const adapter: CloudWebSocketLike = {
     get readyState() {
       return ws.readyState;
@@ -75,46 +77,33 @@ export class CloudHttpClient {
       payload = JSON.stringify(opts.body);
     }
 
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), this.timeoutMs);
-    (timer as { unref?: () => void }).unref?.();
-    const onExternalAbort = () => ac.abort();
-    opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
-
-    try {
-      const res = await this.fetchImpl(`${normalizeCloudUrl(baseUrl)}${path}`, {
+    const timeout = AbortSignal.timeout(this.timeoutMs);
+    const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+    if (!path.startsWith('/')) throw new Error('Invalid Cloud request path');
+    return cloudRequest(
+      this.fetchImpl,
+      normalizeCloudUrl(baseUrl) + path,
+      {
         method: opts.method,
         headers,
         ...(payload !== undefined ? { body: payload } : {}),
-        signal: ac.signal,
-      });
-      const text = await res.text();
-      let body: unknown = {};
-      if (text.trim()) {
-        try {
-          body = JSON.parse(text);
-        } catch {
-          body = {};
-        }
-      }
-      return { ok: res.ok, status: res.status, body };
-    } finally {
-      clearTimeout(timer);
-      opts.signal?.removeEventListener('abort', onExternalAbort);
-    }
+      },
+      signal,
+      'control',
+    );
   }
 
   async cloudJson<T = Record<string, unknown>>(baseUrl: string, path: string, opts: CloudRequestOptions): Promise<T> {
     let res: { ok: boolean; status: number; body: unknown };
     try {
       res = await this.rawFetchJson(baseUrl, path, opts);
-    } catch (e) {
-      throw new Fail('upstream_unreachable', 502, `cloud server unreachable: ${(e as Error).message}`);
+    } catch {
+      throw new Fail('upstream_unreachable', 502, 'cloud server unreachable');
     }
     if (res.ok) return res.body as T;
 
     const errCode = isRecord(res.body) && typeof res.body.error === 'string' ? res.body.error : `http_${res.status}`;
-    const errMsg = isRecord(res.body) && typeof res.body.message === 'string' ? res.body.message : `cloud HTTP ${res.status}`;
+    const errMsg = `cloud HTTP ${res.status}`;
     if (res.status === 401 || (res.status === 403 && errCode === 'account_disabled')) {
       throw new Fail('unauthenticated', 401, errMsg);
     }

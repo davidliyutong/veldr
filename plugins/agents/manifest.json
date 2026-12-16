@@ -1,0 +1,24 @@
+{
+  "id": "agents",
+  "order": 48,
+  "windowEntry": true,
+  "ui": "startup",
+  "hub": "factory",
+  "operation": "attention",
+  "hubOrder": 51,
+  "machine": true,
+  "machineOrder": 145,
+  "shortcuts": [
+    {
+      "id": "agents.preview.cycle",
+      "section": "pane",
+      "order": 10,
+      "defaults": [
+        {
+          "key": "cmd+shift+v",
+          "platforms": ["mac"]
+        }
+      ]
+    }
+  ]
+}

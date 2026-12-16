@@ -4,7 +4,7 @@
 //
 // and the same command without arguments when the executable is started by
 // the stable command's name or a platform's link (<data dir>/bin/<slug>-mcp,
-// #features/vault/machine/link.ts isMcpLink): the vault's MCP server on stdio, asking the
+// plugins/vault/machine/link.ts isMcpLink): the vault's MCP server on stdio, asking the
 // agent of that data directory (or of the instance) through its vault.sock.
 // It ends when its standard input closes or on SIGTERM, SIGINT or SIGHUP,
 // the commands it runs killed first. Status 2: a wrong command line; 1: no
@@ -13,8 +13,10 @@ import { parseArgs } from 'node:util';
 import { HUB_BIN, validInstance } from '#shared/lib/brand.ts';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { parentOf } from '#machine/sys/proc.ts';
-import { mcpSocketPath } from '#features/vault/machine/link.ts';
-import { dialSocket, serveMcp } from '#features/vault/machine/mcp.ts';
+import { dialMcpSocket } from '#machine/mcp.ts';
+import { mcpSocketPath } from '../../../plugins/vault/machine/link.ts';
+import { serveMcp } from '../../../plugins/vault/machine/mcp.ts';
+import { runMcp } from './mcpStdio.ts';
 
 const USAGE = `usage: ${HUB_BIN} mcp [--instance NAME] [--socket PATH]
 
@@ -60,18 +62,5 @@ export async function mcpCommand(argv0: string, argv: string[]): Promise<number>
       return 1;
     }
   }
-  const ac = new AbortController();
-  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.on(sig, () => ac.abort());
-  try {
-    await serveMcp(
-      { dial: dialSocket(path), client: parentName(), terminal: process.env.HC_TERMINAL_ID ?? '' },
-      process.stdin,
-      process.stdout,
-      ac.signal,
-    );
-    return 0;
-  } catch (e) {
-    process.stderr.write(`${(e as Error).message}\n`);
-    return 1;
-  }
+  return runMcp(serveMcp, { dial: dialMcpSocket(path), client: parentName(), terminal: process.env.HC_TERMINAL_ID ?? '' });
 }

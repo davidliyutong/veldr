@@ -16,6 +16,7 @@
 //   - `term` speaks `/api/v1/term` over hublink (`client.sock` + Noise IK).
 
 import { test as base, expect, type Page } from '@playwright/test';
+export type { Locator, Page } from '@playwright/test';
 import { writeFileSync } from 'node:fs';
 import { Desktop, desktopUnavailable, type DesktopOptions, type PairedRemote } from './desktop';
 import { processesOf } from './home';
@@ -66,7 +67,7 @@ interface WorkerFixtures {
 interface TestFixtures {
   instance: Instance;
   /** What the instance fixture launches with (test.use). */
-  instanceOptions: { settings?: Record<string, unknown>; codeServerSeed?: string; args?: readonly string[] };
+  instanceOptions: { settings?: Record<string, unknown>; codeServerSeed?: string; args?: readonly string[]; executable?: string };
   term: TermClient;
   /** Options controlling the Electron remote-mode `app` / `remoteClient` fixture. */
   appOptions: AppOptions;

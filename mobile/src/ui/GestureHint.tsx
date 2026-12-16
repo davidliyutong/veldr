@@ -3,10 +3,11 @@
 // two fingers zoom. Each shows until it is dismissed or its gesture is
 // used, once on this phone (localStorage).
 
+import { localPreferences } from '@workspace/client-core/preferences';
 import { X } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { create } from 'zustand';
-import { IconButton } from '../../../web/src/ui/IconButton.tsx';
+import { IconButton } from '@workspace/ui/IconButton';
 import { APP_SLUG } from '../brand.ts';
 import { t } from '../i18n/index.ts';
 
@@ -16,13 +17,12 @@ export type HintId = 'rowHold' | 'terminal';
 export const HINTS_KEY = `${APP_SLUG}.mobile.hintsSeen`;
 
 function readSeen(): Partial<Record<HintId, true>> {
-  try {
-    const raw = typeof localStorage === 'undefined' ? null : localStorage.getItem(HINTS_KEY);
-    const v: unknown = raw ? JSON.parse(raw) : {};
-    return v && typeof v === 'object' ? (v as Partial<Record<HintId, true>>) : {};
-  } catch {
-    return {};
-  }
+  const value = localPreferences.read(HINTS_KEY, {});
+  if (!value || typeof value !== 'object') return {};
+  return {
+    ...('rowHold' in value && value.rowHold === true ? { rowHold: true } : {}),
+    ...('terminal' in value && value.terminal === true ? { terminal: true } : {}),
+  };
 }
 
 const useSeen = create<Partial<Record<HintId, true>>>(() => readSeen());
@@ -32,11 +32,7 @@ const useSeen = create<Partial<Record<HintId, true>>>(() => readSeen());
 export function hintSeen(id: HintId): void {
   if (useSeen.getState()[id]) return;
   useSeen.setState({ [id]: true });
-  try {
-    if (typeof localStorage !== 'undefined') localStorage.setItem(HINTS_KEY, JSON.stringify(useSeen.getState()));
-  } catch {
-    // private window without storage: shown again next time
-  }
+  localPreferences.write(HINTS_KEY, useSeen.getState());
 }
 
 /** Reads the hints seen again (tests). */

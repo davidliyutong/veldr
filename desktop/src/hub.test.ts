@@ -16,7 +16,7 @@ import {
   serveHublinkRequest as serveRequest,
   type NodePort,
   type Port,
-} from '../../backend/kernel/hublink/bridge';
+} from '../../backend/shared/proto/hublink/bridge';
 import { SLUG } from '../../backend/shared/lib/brand';
 import {
   channelHead,
@@ -294,8 +294,7 @@ test('channels: a frame’s end goes to the hub once it serves; the shell’s ow
   const host = new HubHost({ spawner: s, start: START, lost: () => {} });
   await host.start();
   const got: unknown[] = [];
-  let resolveGot!: () => void;
-  const gotMessage = new Promise<void>((r) => (resolveGot = r));
+  const { promise: gotMessage, resolve: resolveGot } = Promise.withResolvers<void>();
   const ch = host.channel('/ws', {
     open: () => ch.send('ping'),
     message: (d) => {
@@ -371,8 +370,7 @@ test("a frame's channel: of the app's origin, a path of it, WebSocket subprotoco
 
 test('stdioChild triggers hub recovery when stdout closes while the child process is still alive', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  let resolveHangArrived!: () => void;
-  const hangArrived = new Promise<void>((r) => (resolveHangArrived = r));
+  const { promise: hangArrived, resolve: resolveHangArrived } = Promise.withResolvers<void>();
 
   class FakeProc extends EventEmitter {
     readonly stdin = new PassThrough();
@@ -495,6 +493,13 @@ test('HubHost.restart stops the old child before spawning a new one, skips crash
   assert.ok(events.indexOf('exit:2') < events.indexOf('fork:3'), events.join(', '));
   assert.ok(events.indexOf('exit:3') < events.indexOf('fork:4'), events.join(', '));
 
+  let staleCalls = 0;
+  const unsubscribe = host.onRpc(() => staleCalls++);
+  children[0].emit('message', { t: 'rpc', req: {} });
+  children[0].exit(1);
+  assert.equal(staleCalls, 0);
+  unsubscribe();
+
   // A syntax-error boot failure during restart rejects restart() without calling lost(), and a subsequent restart recovers.
   nextBehavior = 'failed';
   await assert.rejects(host.restart(), (e: unknown) => e instanceof DesktopError && e.key === 'desktop.hubFailed');
@@ -513,11 +518,13 @@ test('HubHost.restart stops the old child before spawning a new one, skips crash
   assert.deepEqual(await (await afterCrash).json(), { id: 7 });
 
   // Calling stop() while restart() is stopping the old child cancels the restart without spawning another child.
+  const old = children.at(-1)!;
   const beforeStopCount = children.length;
   const abortedRestart = host.restart();
   await host.stop();
   await assert.rejects(abortedRestart, (e: unknown) => e instanceof DesktopError && e.key === 'desktop.hubLost');
   assert.equal(children.length, beforeStopCount);
+  assert.equal(old.got.filter((m) => m.t === 'stop').length, 1);
 });
 
 test('HubHost.restart cancels a pending crash-backoff retry without forking a duplicate child', async (t) => {

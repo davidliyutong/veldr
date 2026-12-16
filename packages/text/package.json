@@ -1,0 +1,9 @@
+{
+  "name": "@workspace/text",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./fileLanguage": "./src/fileLanguage.ts",
+    "./diff": "./src/diff.ts"
+  }
+}

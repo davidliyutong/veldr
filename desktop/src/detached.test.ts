@@ -89,6 +89,16 @@ test('computes native menu disabled commands for detached windows independently 
   for (const cmd of ['tab.close', ...DETACHED_COMMANDS]) {
     assert.equal(detDisabled.has(cmd), false, cmd);
   }
+  const local = new Set(['find.open', 'pane.splitDown', 'app.settings', 'tab.close']);
+  const first = menuDisabledFor(all, mainDisabled, true, local);
+  assert.equal(first.has('find.open'), true);
+  assert.equal(first.has('pane.splitDown'), true);
+  assert.equal(first.has('pane.close'), false);
+  assert.equal(first.has('tab.close'), false);
+  assert.equal(first.has('app.settings'), false);
+  assert.equal(first.has('workspace.new'), true);
+  assert.equal(menuDisabledFor(all, mainDisabled, true, new Set()).has('find.open'), false);
+  assert.deepEqual(menuDisabledFor(all, mainDisabled, false, local), mainDisabled);
   // Main-only commands are disabled while a detached window has focus.
   for (const cmd of ['tab.new', 'tab.rename', 'tab.next', 'workspace.new', 'workspace.close', 'view.toggleSidebar', 'view.togglePanel']) {
     assert.equal(detDisabled.has(cmd), true, cmd);

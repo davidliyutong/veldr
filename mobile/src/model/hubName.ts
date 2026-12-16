@@ -6,7 +6,7 @@
 // key this phone pinned for it. Never the Hub's id or its key as they are
 // (a cloud pairing of an earlier release kept the Hub's 32 hex digits as
 // its name). The fingerprint is the one the Hub's own screen shows.
-import { keyFingerprint } from '../../../backend/shared/proto/hublink/pairing.ts';
+import { keyFingerprint } from '../../../backend/shared/proto/pairing/request.ts';
 import { cleanHubName } from '../../../backend/shared/proto/pairing/offer.ts';
 import { base64UrlDecode } from '../../../backend/shared/push/hpke.ts';
 import { t } from '../i18n/index.ts';

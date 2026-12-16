@@ -6,10 +6,10 @@
 // (FormGrid), one under another in the narrow one.
 import { useState, type InputHTMLAttributes, type ReactNode } from 'react';
 import { Eye, EyeOff, RefreshCw } from 'lucide-react';
-import { IconButton } from '../../../../web/src/ui/IconButton.tsx';
-import { Spinner } from '../../../../web/src/ui/Spinner.tsx';
-import { Tooltip } from '../../../../web/src/ui/Tooltip.tsx';
-import { disabledTriggerProps, type DisabledReason } from '../../../../web/src/ui/disabled.ts';
+import { IconButton } from '@workspace/ui/IconButton';
+import { Spinner } from '@workspace/ui/Spinner';
+import { Tooltip } from '@workspace/ui/Tooltip';
+import { disabledTriggerProps, type DisabledReason } from '@workspace/ui/disabled';
 import { useI18n } from '../i18n/index.tsx';
 
 export function Field({

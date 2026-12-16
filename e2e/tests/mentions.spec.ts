@@ -1,3 +1,4 @@
+// @covers-plugin chat git
 // `@` mentions (docs/features/52-ui-components.md, "Lists, dropdowns and
 // fields"): one source for a chat's composer and a commit message. In a
 // chat, a file stays `@path`, a terminal (named by its tab) brings the text

@@ -1,16 +1,17 @@
 // The portal's messages (en.ts, zh-CN.ts) and the language they are in. The
 // web UI's kit the portal draws with speaks its own small dictionary
-// (web/src/i18n/kit), whose bundle of the language shown is loaded before the
+// (packages/ui/src/i18n/kit), whose bundle of the language shown is loaded before the
 // portal shows it (main.tsx), and again when the user picks another, so the
 // kit's words and the portal's are always one language.
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { loadLocale as loadKitLocale, setLocale as setKitLocale } from '../../../../web/src/i18n/kit.ts';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { loadLocale as loadKitLocale, setLocale as setKitLocale } from '@workspace/ui/kit';
 import { ApiError } from '../api/client.ts';
 import { storage } from '../brand.ts';
 import { en, type MessageKey, type Messages } from './en.ts';
 import { zhCN } from './zh-CN.ts';
 
-export type Locale = 'en' | 'zh-CN';
+import { isLocale, systemLocale, formatMessage, type Locale } from '@workspace/ui/locale';
+export { systemLocale, localeName, locales as LOCALES, detectLocale, type Locale } from '@workspace/ui/locale';
 /** What the user chose: a language, or the browser's ('auto'). */
 export type LanguageChoice = 'auto' | Locale;
 
@@ -19,36 +20,10 @@ const dicts: Record<Locale, Messages> = {
   'zh-CN': zhCN,
 };
 
-/** The portal's languages, each named in itself and by its language tag
- * (to name it in another language). */
-export const LOCALES: readonly { readonly id: Locale; readonly label: string; readonly tag: string }[] = [
-  { id: 'en', label: 'English', tag: 'en' },
-  { id: 'zh-CN', label: '简体中文', tag: 'zh-Hans' },
-];
-
-export function detectLocale(saved: string | null, languages: readonly string[]): Locale {
-  if (saved && saved in dicts) return saved as Locale;
-  for (const l of languages) {
-    const lower = l.toLowerCase();
-    if (lower.startsWith('zh')) return 'zh-CN';
-    if (lower.startsWith('en')) return 'en';
-  }
-  return 'en';
-}
-
-function browserLanguages(): readonly string[] {
-  if (typeof navigator === 'undefined') return [];
-  if (navigator.languages && navigator.languages.length > 0) return navigator.languages;
-  return navigator.language ? [navigator.language] : [];
-}
-
-/** The language the browser asks for: what 'auto' follows. */
-export const systemLocale = (): Locale => detectLocale(null, browserLanguages());
-
 /** The choice this browser keeps ('auto' when it keeps none). */
 export function readLanguageChoice(): LanguageChoice {
   const saved = storage.get('locale');
-  return saved && saved in dicts ? (saved as Locale) : 'auto';
+  return isLocale(saved) ? saved : 'auto';
 }
 
 export const resolveLocale = (choice: LanguageChoice): Locale => (choice === 'auto' ? systemLocale() : choice);
@@ -57,29 +32,11 @@ export const resolveLocale = (choice: LanguageChoice): Locale => (choice === 'au
  * that language (main.tsx, before the first paint). */
 export async function bootLocale(): Promise<Locale> {
   const locale = resolveLocale(readLanguageChoice());
-  await loadKitLocale(locale).catch(() => undefined);
-  return locale;
+  return loadKitLocale(locale);
 }
 
 export function translate(locale: Locale, key: MessageKey, vars?: Record<string, string | number>): string {
-  let out = dicts[locale][key] ?? en[key];
-  if (vars) {
-    for (const [k, v] of Object.entries(vars)) {
-      out = out.split(`{${k}}`).join(String(v));
-    }
-  }
-  return out;
-}
-
-/** A language named in the given one ("Simplified Chinese" in English),
- * else in itself. */
-export function localeName(id: Locale, inLocale: Locale): string {
-  const l = LOCALES.find((x) => x.id === id)!;
-  try {
-    return new Intl.DisplayNames([inLocale], { type: 'language' }).of(l.tag) ?? l.label;
-  } catch {
-    return l.label;
-  }
+  return formatMessage(dicts[locale][key] ?? en[key], vars);
 }
 
 export function formatErrorMessage(locale: Locale, err: unknown): string {
@@ -114,7 +71,10 @@ interface I18nContextValue {
 const I18nContext = createContext<I18nContextValue | null>(null);
 
 export function I18nProvider({ children, initialLocale }: { children: ReactNode; initialLocale?: Locale }) {
-  const [choice, setChoice] = useState<LanguageChoice>(() => initialLocale ?? readLanguageChoice());
+  const [choice, setChoice] = useState<LanguageChoice>(() => {
+    const saved = readLanguageChoice();
+    return initialLocale && initialLocale !== resolveLocale(saved) ? initialLocale : saved;
+  });
   const locale = resolveLocale(choice);
   // The kit's words in the same language from the first render (they are
   // loaded by then: main.tsx, or the tests' synchronous messages).
@@ -126,8 +86,12 @@ export function I18nProvider({ children, initialLocale }: { children: ReactNode;
     }
   }, [locale]);
 
+  const selection = useRef(0);
   const setLanguage = useCallback(async (next: LanguageChoice) => {
-    await loadKitLocale(resolveLocale(next)).catch(() => undefined);
+    const token = ++selection.current;
+    const target = resolveLocale(next);
+    const loaded = await loadKitLocale(target);
+    if (token !== selection.current || loaded !== target) return;
     setChoice(next);
     if (next === 'auto') storage.remove('locale');
     else storage.set('locale', next);

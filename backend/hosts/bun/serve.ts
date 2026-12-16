@@ -136,7 +136,7 @@ export async function serve(argv: string[]): Promise<void> {
 
   const controlDir = process.platform === 'win32' ? '' : makeControlDir(instance);
   const hubSSH = hubSSHFor(nodeInstance, controlDir, logger);
-  const payloads = await openPayloads({ agentDir: f['agent-dir'], extDir: f['ext-dir'], logger });
+  const payloads = await openPayloads({ agentDir: f['agent-dir'], extDir: f['ext-dir'], offline: f.offline, logger });
   let codeServerIdle: number;
   try {
     codeServerIdle = parseDuration(f['code-server-idle']);
@@ -156,20 +156,18 @@ export async function serve(argv: string[]): Promise<void> {
       tarballURL: f['code-server-url'],
       extensionURL: f['extension-url'],
       seedDirs: f['seed-dir'],
-      offline: f.offline,
       idle: codeServerIdle,
     },
-    chatSdk: { seedDirs: f['seed-dir'], offline: f.offline, registry: f['npm-registry'] },
+    chatSdk: { seedDirs: f['seed-dir'], registry: f['npm-registry'] },
     ai: {
       subscriptions: createBunSubscriptionRunner({
         nodeInstance,
         logger,
         seedDirs: f['seed-dir'],
-        offline: f.offline,
+        offline: payloads.offline,
         registry: f['npm-registry'],
       }),
       seedDirs: f['seed-dir'],
-      offline: f.offline,
     },
   });
 

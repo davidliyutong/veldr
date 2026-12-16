@@ -12,19 +12,22 @@
 //   bun scripts/test-all.ts --preset cloud                      # make test-cloud
 //   bun scripts/test-all.ts --preset all --extended --retry 1   # CI Linux
 //   bun scripts/test-all.ts --suites backend:hub,web,desktop --extended --retry 1  # CI Windows
-//   bun scripts/test-all.ts --suites web --files web:src/__tests__/filesGone.test.ts --repeat 5 --fail-on-flaky
+//   bun scripts/test-all.ts --suites web --files web:plugins/files/ui/__tests__/filesGone.test.ts --repeat 5 --fail-on-flaky
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pluginTestFiles, pluginUiTestFiles } from '../backend/scripts/hubtests.ts';
 import { parseArgs } from 'node:util';
 import {
   REPO_ROOT,
   buildAnnotatedJUnitXml,
+  desktopNameFromFile,
   disambiguateTestCaseKeys,
   emitGitHubAnnotation,
   formatDuration,
   mdCell,
   parseJUnitXml,
+  readOutput,
   renderTable,
   resolveBackendParallel,
   stripAnsi,
@@ -47,8 +50,8 @@ interface SuiteSpec {
   dir: string; // repo-relative directory
   /** Optional default path argument for bun test (e.g. `test/` for cloud). */
   bunEntry?: string[];
-  /** Custom bun runner script for full-suite runs (e.g. `scripts/test-hub.ts`). */
-  bunScript?: string;
+  /** Custom bun runner script for full-suite runs (e.g. `scripts/test-backend.ts`). */
+  bunScript?: string[];
   supportsExtended: boolean;
 }
 
@@ -57,16 +60,17 @@ export const SUITES: Readonly<Record<SuiteId, SuiteSpec>> = {
     id: 'backend',
     kind: 'bun',
     dir: 'backend',
+    bunScript: ['scripts/test-backend.ts'],
     supportsExtended: true,
   },
   'backend:hub': {
     id: 'backend:hub',
     kind: 'bun',
     dir: 'backend',
-    bunScript: 'scripts/test-hub.ts',
+    bunScript: ['scripts/test-backend.ts', '--hub'],
     supportsExtended: true,
   },
-  web: { id: 'web', kind: 'vitest', dir: 'web', supportsExtended: true },
+  web: { id: 'web', kind: 'vitest', dir: 'renderer', supportsExtended: true },
   desktop: {
     id: 'desktop',
     kind: 'desktop',
@@ -97,7 +101,7 @@ export const SUITES: Readonly<Record<SuiteId, SuiteSpec>> = {
     id: 'scripts',
     kind: 'bun',
     dir: 'scripts',
-    bunEntry: ['runner.test.ts'],
+    bunEntry: ['runner.test.ts', 'dev.test.ts'],
     supportsExtended: false,
   },
 };
@@ -271,31 +275,6 @@ function resolveVitestCmd(pkgDir: string): string[] {
   return [pnpm, 'exec', 'vitest'];
 }
 
-function desktopNameFromFile(repoRelFile: string): string {
-  const base = basename(repoRelFile);
-  return base.replace(/\.test\.[cm]?[jt]sx?$/, '');
-}
-
-async function readStream(stream: ReadableStream<Uint8Array> | null, tee?: NodeJS.WriteStream): Promise<string> {
-  if (!stream) return '';
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let out = '';
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const chunk = decoder.decode(value, { stream: true });
-    out += chunk;
-    if (tee) tee.write(chunk);
-  }
-  const tail = decoder.decode();
-  if (tail) {
-    out += tail;
-    if (tee) tee.write(tail);
-  }
-  return out;
-}
-
 async function runAttempt(opts: {
   spec: SuiteSpec;
   root: string;
@@ -326,7 +305,7 @@ async function runAttempt(opts: {
       const pkgRel = files.map((f) => toPkgRelPath(f, pkgDir, root));
       cmd = [bunExe, 'test', ...parallelArgs, '--reporter=junit', `--reporter-outfile=${junitPath}`, ...pkgRel];
     } else if (spec.bunScript) {
-      cmd = [bunExe, spec.bunScript, ...parallelArgs, '--reporter=junit', `--reporter-outfile=${junitPath}`];
+      cmd = [bunExe, ...spec.bunScript, ...parallelArgs, '--reporter=junit', `--reporter-outfile=${junitPath}`];
     } else {
       cmd = [bunExe, 'test', ...parallelArgs, '--reporter=junit', `--reporter-outfile=${junitPath}`, ...(spec.bunEntry ?? [])];
     }
@@ -358,8 +337,8 @@ async function runAttempt(opts: {
     env,
   });
   const [stdout, stderr, exitCode] = await Promise.all([
-    readStream(proc.stdout, verbose ? process.stdout : undefined),
-    readStream(proc.stderr, verbose ? process.stderr : undefined),
+    readOutput(proc.stdout, verbose ? process.stdout : undefined),
+    readOutput(proc.stderr, verbose ? process.stderr : undefined),
     proc.exited,
   ]);
   const durationMs = performance.now() - started;
@@ -874,6 +853,7 @@ if (import.meta.main) {
     options: {
       preset: { type: 'string', default: 'default' },
       suites: { type: 'string' },
+      plugin: { type: 'string' },
       files: { type: 'string', multiple: true },
       extended: { type: 'boolean', default: false },
       retry: { type: 'string' },
@@ -898,6 +878,7 @@ if (import.meta.main) {
 Options:
   --preset <name>          Suite preset: default | cloud | all (default: default)
   --suites <list>          Comma-separated suites: backend,backend:hub,web,desktop,site,mobile,cloud,cloud-web,scripts
+  --plugin <id>            Select one plugin's backend and UI tests
   --files <suite:a,b>      Limit a suite to specific repo-relative test files (repeatable)
   --extended               Run with EXTENDED_TESTS=1
   --retry <n>              Retry failing test files up to n times and classify passes as FLAKY (default: 0)
@@ -931,6 +912,15 @@ Options:
   }
 
   const suiteFiles = parseSuiteFiles(values.files);
+  if (values.plugin !== undefined) {
+    if (values.files || values.suites || values.preset !== 'default') throw new Error('--plugin selects its own suites and files');
+    const server = pluginTestFiles(REPO_ROOT, values.plugin);
+    const ui = pluginUiTestFiles(REPO_ROOT, values.plugin);
+    if (server.length) suiteFiles.set('backend', server);
+    if (ui.length) suiteFiles.set('web', ui);
+    if (!suiteFiles.size) throw new Error('No tests found for plugin ' + values.plugin);
+    selectedSuites = [...suiteFiles.keys()];
+  }
   const extended = values.extended || process.env.EXTENDED_TESTS === '1';
   const repeat = values.repeat ? Math.max(1, Number.parseInt(values.repeat, 10) || 1) : 1;
   const retryRaw = values.retry ?? process.env.TEST_RETRY ?? '0';

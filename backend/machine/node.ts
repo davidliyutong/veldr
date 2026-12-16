@@ -24,7 +24,9 @@ import { Reader } from '#shared/lib/streamio.ts';
 import { NodeOp, readLine, writeLine, type NodeHello, type NodeInfo, type Reply } from '#shared/proto/agentproto/index.ts';
 import { pairDuplex } from '#shared/proto/yamux.ts';
 import { Agent } from './agent.ts';
-import { askTakeover, nodeSocket } from './dial.ts';
+import { holdNodeLease } from './corelease.ts';
+import { nodeSocket } from '#shared/host/nodedial.ts';
+import { askTakeover } from './dial.ts';
 import type { MachineSide } from './feature.ts';
 import { selfInfo } from './self.ts';
 import { inode, listenUnix } from './sockets.ts';
@@ -255,9 +257,11 @@ export async function runNode(o: NodeOptions): Promise<void> {
     setTimeout(stop, t.drainMaxMs).unref();
   };
 
+  let lease: number | undefined;
   let stopBuildWatch: () => void = () => {};
 
   try {
+    lease = holdNodeLease(dirs.run);
     // Holding the lock, what is at the path is a dead node's or the one a
     // node taking leave left for this one.
     ({ server, ino } = await listenUnix(sock, accept));
@@ -375,8 +379,12 @@ export async function runNode(o: NodeOptions): Promise<void> {
     stopBuildWatch();
     leave(true);
     o.signal?.removeEventListener('abort', stop);
-    await agent?.close();
-    await Promise.race([Promise.allSettled([...serving]), new Promise((r) => setTimeout(r, 5000))]);
+    try {
+      await agent?.close();
+      await Promise.race([Promise.allSettled([...serving]), new Promise((r) => setTimeout(r, 5000))]);
+    } finally {
+      if (lease !== undefined) closeSync(lease);
+    }
     log('stopped');
   }
 }

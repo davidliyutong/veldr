@@ -1,0 +1,12 @@
+{
+  "id": "provider-models",
+  "scope": "private",
+  "maintainer": "Provider registry maintainers",
+  "authority": "Models returned by the configured provider, merged with local manual and visible selections",
+  "comparison": "Refresh order and provider source identity, with model identifiers kept on the authorized hub",
+  "freshness": "Explicit discovery or connection test. Endpoint, capability or credential changes invalidate the previous source.",
+  "delivery": "Authorized provider routes and the existing scoped cache",
+  "fallback": "Use only a cache entry from the same source. Without one, retain manual and visible choices.",
+  "inputs": ["plugins/providers/hub/modelcache.ts", "plugins/providers/hub/clients.ts", "plugins/providers/hub/files.ts"],
+  "replay": ["plugins/providers/hub/__tests__/providers.test.ts"]
+}

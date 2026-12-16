@@ -12,16 +12,16 @@
 // Both offer the same commands (lib/commands.tsx).
 import type { ReactNode } from 'react';
 import { Ellipsis } from 'lucide-react';
-import { Table, type TableColumn } from '../../../../web/src/ui/Collection.tsx';
-import type { SortDescriptor } from '../../../../web/src/ui/collectionRows.ts';
-import { IconButton } from '../../../../web/src/ui/IconButton.tsx';
-import { List, ListRow } from '../../../../web/src/ui/ListRow.tsx';
-import { EmptyState, ErrorState, LoadingState } from '../../../../web/src/ui/States.tsx';
-import { StatusDot } from '../../../../web/src/ui/Badge.tsx';
-import type { Status } from '../../../../web/src/ui/status.ts';
-import { Tooltip } from '../../../../web/src/ui/Tooltip.tsx';
-import { disabledTriggerProps } from '../../../../web/src/ui/disabled.ts';
-import { useContextMenuTrigger } from '../../../../web/src/ui/useContextMenuTrigger.ts';
+import { Table, type TableColumn } from '@workspace/ui/Collection';
+import type { SortDescriptor } from '@workspace/ui/collectionRows';
+import { IconButton } from '@workspace/ui/IconButton';
+import { List, ListRow } from '@workspace/ui/ListRow';
+import { EmptyState, ErrorState, LoadingState } from '@workspace/ui/States';
+import { StatusDot } from '@workspace/ui/Badge';
+import type { Status } from '@workspace/ui/status';
+import { Tooltip } from '@workspace/ui/Tooltip';
+import { disabledTriggerProps } from '@workspace/ui/disabled';
+import { useContextMenuTrigger } from '@workspace/ui/useContextMenuTrigger';
 import { useI18n } from '../i18n/index.tsx';
 import { menuEntries, useActions, type Command, type CommandEntry } from '../lib/commands.tsx';
 import { useLayout } from '../lib/layout.tsx';

@@ -7,7 +7,6 @@ export { ERROR_CODE_HEADER, Fail, failOf, type FailBody, type FailOptions } from
 /** The machine has no agent session. */
 export const offline = () => new Fail('offline', 409, 'machine not connected');
 
-/** Refused: the user's level (access/) does not allow the request. */
 export const forbidden = () => new Fail('forbidden', 403, 'not allowed');
 
 /** A feature that is off for the requesting client. */

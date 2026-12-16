@@ -18,9 +18,9 @@ import {
 import { spawn } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { electronPort, type ElectronPort } from '../../../backend/kernel/hublink/bridge';
+import { electronPort, type ElectronPort } from '../../../backend/shared/proto/hublink/bridge';
 import { NAME, SLUG } from '../../../backend/shared/lib/brand';
-import type { OpenedFolders } from '../../../web/src/host/contract';
+import type { OpenedFolders } from '@workspace/desktop-contract';
 import { BrowserCdpController } from '../browserCdp';
 import { BrowserExtractor } from '../browserExtractor';
 import { BrowserHost, buildBrowserViewOptions } from '../browserHost';
@@ -30,6 +30,7 @@ import {
   resolveDevMode,
   viteAssets,
   watchBackendSources,
+  isPluginServerSource,
   type DebugPortDecision,
 } from '../devMode';
 import { DownloadRecords, fileDownloadsHost } from '../downloads';
@@ -79,6 +80,7 @@ import {
   runPowerShell,
   translateFor,
   viewBackground,
+  windowBackground,
 } from './prefs';
 import { ensureRemoteHubRouter, installWindowPermissions, openExternal } from './protocol';
 import {
@@ -88,13 +90,15 @@ import {
   broadcastHubStatus,
   broadcastPairProgress,
   broadcastPresence,
-  hasOpenTrackedWindow,
+  liveWindows,
+  advanceQuit,
   hubOfWindow,
   type MainState,
 } from './state';
-import { advanceQuit, type WindowController } from './windows';
+import type { WindowController } from './windows';
 
 function disposeRuntimeServices(state: MainState): void {
+  state.layoutScope?.close();
   state.stopDevWatch();
   state.stopFollowing();
   state.presence?.dispose();
@@ -134,14 +138,14 @@ export function registerAppLifecycle(state: MainState, windows: WindowController
   app.on('before-quit', (event) => {
     // Close tracked windows sequentially (dirty windows first) so cancelling quit
     // on any window with unsaved changes never destroys clean windows.
-    if (!state.stopped && !state.systemShutdown && hasOpenTrackedWindow(state)) {
+    if (!state.stopped && !state.systemShutdown && liveWindows(state).length) {
       event.preventDefault();
       if (state.quitAfterClose && state.quitTarget && !state.quitTarget.isDestroyed()) {
         state.quitTarget.close();
         return;
       }
       state.quitAfterClose = true;
-      advanceQuit(state);
+      advanceQuit(state, () => app.quit());
       return;
     }
     state.quitting = true;
@@ -246,9 +250,11 @@ export async function bootApp(
     state.systemShutdown = true;
   });
   powerMonitor.on('lock-screen', () => {
+    state.layoutScope?.session.stop();
     if (!state.quitting) state.presence?.onLockScreen();
   });
   powerMonitor.on('suspend', () => {
+    state.layoutScope?.session.stop();
     if (!state.quitting) state.presence?.onSuspend();
   });
   powerMonitor.on('unlock-screen', () => {
@@ -375,6 +381,14 @@ export async function bootApp(
     appVersion: app.getVersion(),
     platform,
     prepareKeychain,
+    onPartitionDecision: ({ catalog, outcome, count }) =>
+      state.diagnostics.record({
+        channel: 'shell:hublink',
+        level: outcome === 'removed' || outcome === 'directory_unverified' ? 'info' : 'warn',
+        code: 'partition_' + outcome,
+        partition: { catalog, outcome, count },
+        message: `Hub partition ${outcome}, catalog ${catalog}, count ${count}`,
+      }),
     clearHubSession: async (part) => {
       const hubSes = session.fromPartition(part);
       await hubSes.clearStorageData();
@@ -399,22 +413,25 @@ export async function bootApp(
       state.remoteBrowserLinks?.connect(hubId, sess);
     },
     onDisconnected: (hubId) => {
+      if (state.mainHubId === hubId && state.layoutScope?.paired) state.layoutScope.session.stop();
       state.remoteVault?.invalidate(hubId);
       state.remoteForwards?.onHubDisconnected(hubId);
       state.remoteBrowserLinks?.disconnect(hubId);
     },
     onRevoked: (hubId) => {
+      if (state.mainHubId === hubId && state.layoutScope?.paired) state.layoutScope.session.stop();
       state.remoteVault?.invalidate(hubId);
       state.remoteForwards?.onHubRevoked(hubId);
       state.remoteBrowserLinks?.disconnect(hubId);
     },
     onRemoved: async (hubId) => {
+      if (state.mainHubId === hubId && state.layoutScope?.paired) state.layoutScope.session.stop();
       state.remoteVault?.invalidate(hubId);
       state.downloads?.forgetHub(hubId);
       state.remoteForwards?.onHubRemoved(hubId);
       state.remoteBrowserLinks?.disconnect(hubId);
-      for (const entry of [...state.detachedWindows.values()]) {
-        if (entry.hubId === hubId && !entry.win.isDestroyed()) entry.win.destroy();
+      for (const entry of liveWindows(state)) {
+        if (entry.kind === 'detached' && entry.hubId === hubId) entry.win.destroy();
       }
       const switched = state.mainHubId === hubId && windows.switchMainWindowHub(DEFAULT_LOCAL_HUB_ID);
       if (switched) {
@@ -422,7 +439,9 @@ export async function bootApp(
         // finish before `removeHub()` clears and deletes `persist:hub-<hubId>`.
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
-      state.remoteRouters.delete(hubId);
+      // An unused pairing has no protocol to detach. Looking its session
+      // up would create a new partition during removal.
+      if (!state.remoteRouters.delete(hubId)) return;
       const hubSes = session.fromPartition(remoteHubPartition(hubId));
       if (state.configuredHubSessions.has(hubSes)) {
         try {
@@ -471,6 +490,7 @@ export async function bootApp(
     hub: host,
     userDataDir,
     platform,
+    onProfileDisabled: (id) => state.browserHost?.disableProfile(id),
     onProfileRemoved: (profileId) => state.browserHost?.clearProfile(profileId),
     onAppsSynced: (apps) => {
       state.browserHost?.applyUserAgentModes();
@@ -562,6 +582,8 @@ export async function bootApp(
   });
 
   const syncViewBackgrounds = () => {
+    const frame = windowBackground(state);
+    for (const { win } of liveWindows(state)) win.setBackgroundColor(frame);
     const bg = viewBackground();
     state.browserHost?.applyBackgroundColor(bg);
     state.vscodeHost?.applyBackgroundColor(bg);
@@ -617,8 +639,7 @@ export async function bootApp(
   await starting;
   state.serving = true;
   if (state.quitting || state.reportingError) return;
-  // Sync whitelisted profile partitions from the built-in Hub and sweep
-  // orphaned `profile-*` and `hub-*` directories on startup.
+  // Startup discovers registrations. Only explicit removals authorize cleanup.
   void profiles.sync();
   void hubsManager.start();
   if (debugPort.kind === 'enabled') {
@@ -628,10 +649,7 @@ export async function bootApp(
   if (devMode.watchBackendDir) {
     const restarter = createDevHubRestarter({
       hub: host,
-      getWindows: () => [
-        ...(state.mainWindow && !state.mainWindow.isDestroyed() ? [state.mainWindow] : []),
-        ...[...state.detachedWindows.values()].map((e) => e.win).filter((w) => !w.isDestroyed()),
-      ],
+      getWindows: () => liveWindows(state).map(({ win }) => win),
       onReattached: () => {
         state.stopFollowing();
         state.stopFollowing = followHub(host, state.keys, followCallbacks);
@@ -641,7 +659,16 @@ export async function bootApp(
     const unwatch = watchBackendSources(devMode.watchBackendDir, (file) => restarter.schedule(file), {
       log: (line) => process.stderr.write(line),
     });
+    const unwatchPackages = watchBackendSources(
+      join(devMode.watchBackendDir, '..', 'plugins'),
+      (file) => restarter.schedule('plugins/' + file),
+      {
+        accepts: isPluginServerSource,
+        log: (line) => process.stderr.write(line),
+      },
+    );
     state.stopDevWatch = () => {
+      unwatchPackages();
       unwatch();
       restarter.dispose();
     };

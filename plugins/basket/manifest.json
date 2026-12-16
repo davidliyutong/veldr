@@ -1,0 +1,33 @@
+{
+  "id": "basket",
+  "order": 1018,
+  "ui": "startup",
+  "shortcutSection": { "id": "agent", "order": 90 },
+  "shortcuts": [
+    {
+      "id": "view.panel.basket",
+      "section": "view",
+      "order": 140
+    },
+    {
+      "id": "agent.handTo",
+      "section": "agent",
+      "order": 10
+    },
+    {
+      "id": "basket.add",
+      "section": "agent",
+      "order": 20
+    },
+    {
+      "id": "basket.handTo",
+      "section": "agent",
+      "order": 30
+    },
+    {
+      "id": "basket.clear",
+      "section": "agent",
+      "order": 40
+    }
+  ]
+}

@@ -1,3 +1,4 @@
+// @covers-plugin agents chat
 import { randomUUID } from 'node:crypto';
 import { chmodSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -78,7 +79,7 @@ test('a coding agent in a terminal that waits for an answer draws attention, and
 });
 
 // With the key held, a swipe up over the sidebar goes from the workspace
-// shown on into the Agents section (web/src/swipe.ts): the agent picked is
+// shown on into the Agents section (renderer/src/swipe.ts): the agent picked is
 // only marked, through a pause too, until the key is released; then its
 // pane is shown, which marks its finished turn read.
 test('a swipe up over the sidebar previews an agent that finished, and the release shows it and marks it read', async ({
@@ -141,30 +142,33 @@ async function chatWaitingInBackground(app: Page, instance: Instance) {
   writeFileSync(join(instance.home, 'go'), '');
 }
 
-test('a chat that waits for an answer draws attention while it is not shown', async ({ app, instance }) => {
-  const { name } = await instance.api<{ name: string }>('GET', '/api/config');
-  await chatWaitingInBackground(app, instance);
+test.describe('with terminal agent detection disabled', () => {
+  test.use({ instanceOptions: { settings: { 'plugins.agents.enabled': false } } });
+  test('a chat that waits for an answer draws attention while it is not shown', async ({ app, instance }) => {
+    const { name } = await instance.api<{ name: string }>('GET', '/api/config');
+    await chatWaitingInBackground(app, instance);
 
-  // The sidebar's agents, the tab's and the workspace's dots, the title's
-  // count and a toast.
-  const inbox = app.getByRole('group', { name: 'Agents' });
-  await expect(inbox).toContainText('1 need you');
-  const item = inbox.getByRole('row').filter({ hasText: 'permission later.txt when go' });
-  await expect(item).toContainText('Needs input');
-  await expect(app.getByRole('tab', { name: /^Tab 1/ }).locator('.dot-blocked')).toBeVisible();
-  await expect(app.getByRole('treeitem', { selected: true }).locator('.dot-blocked')).toBeVisible();
-  await expect(app).toHaveTitle(`(1) ${name}`);
-  await expect(app.locator('[data-toasts]')).toContainText(`${AGENT} needs your input`);
+    // The sidebar's agents, the tab's and the workspace's dots, the title's
+    // count and a toast.
+    const inbox = app.getByRole('group', { name: 'Agents' });
+    await expect(inbox).toContainText('1 need you');
+    const item = inbox.getByRole('row').filter({ hasText: 'permission later.txt when go' });
+    await expect(item).toContainText('Needs input');
+    await expect(app.getByRole('tab', { name: /^Tab 1/ }).locator('.dot-blocked')).toBeVisible();
+    await expect(app.getByRole('treeitem', { selected: true }).locator('.dot-blocked')).toBeVisible();
+    await expect(app).toHaveTitle(`(1) ${name}`);
+    await expect(app.locator('[data-toasts]')).toContainText(`${AGENT} needs your input`);
 
-  // The inbox shows the chat, where the answer goes.
-  await item.click();
-  await expect(app.getByRole('tab', { name: /^Tab 1/ })).toHaveAttribute('aria-selected', 'true');
-  const pane = chatPane(app);
-  await log(pane).getByRole('button', { name: 'Approve once' }).click();
-  await expect(log(pane)).toContainText('Permission granted, wrote later.txt.');
-  // Nothing waits: the section is its title alone.
-  await expect(inbox).toHaveAttribute('data-idle', 'true');
-  await expect(app).toHaveTitle(name);
+    // The inbox shows the chat, where the answer goes.
+    await item.click();
+    await expect(app.getByRole('tab', { name: /^Tab 1/ })).toHaveAttribute('aria-selected', 'true');
+    const pane = chatPane(app);
+    await log(pane).getByRole('button', { name: 'Approve once' }).click();
+    await expect(log(pane)).toContainText('Permission granted, wrote later.txt.');
+    // Nothing waits: the section is its title alone.
+    await expect(inbox).toHaveAttribute('data-idle', 'true');
+    await expect(app).toHaveTitle(name);
+  });
 });
 
 test('a window in the background gets a desktop notification whose click shows the chat', async ({ app, instance, remoteClient }) => {

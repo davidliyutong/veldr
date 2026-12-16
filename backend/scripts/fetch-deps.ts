@@ -1,7 +1,7 @@
 // Fetches and verifies the pinned native submodule releases (deps.ts) into
-// dist/deps/ and web/src/vt/ (the helpers built from native/ are not
+// dist/deps/ and packages/terminal/src/vt/ (the helpers built from native/ are not
 // fetched: native/build.sh builds them, backend/scripts/native.ts checks them):
-//   - vt:         web/src/vt/{ghostty-vt.wasm,LICENSE}
+//   - vt:         packages/terminal/src/vt/{ghostty-vt.wasm,LICENSE}
 //   - encoder:    dist/deps/encoder/encoder-linux-{amd64,arm64}{,-musl}.gz
 //                 dist/deps/licenses/encoder/*
 //   - ai-runtime: dist/deps/ai-runtime/<platform>/* (plus .staged-<platform>.json beside it)
@@ -14,13 +14,11 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
-  closeSync,
   copyFileSync,
   existsSync,
   linkSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -28,7 +26,6 @@ import {
   renameSync,
   rmSync,
   writeFileSync,
-  writeSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -44,11 +41,11 @@ import {
   MAX_DEP_ARCHIVE,
   MAX_DEP_BINARY,
   MAX_DEP_LICENSE,
-  depUrlOf,
   type AiRuntimePlatform,
   type SubmoduleKind,
   type SubmoduleRelease,
 } from './deps.ts';
+import { archivePath, pinnedArchive, readArchive, type DownloadTransport } from './download.ts';
 import type { Artifact } from './hcdist.ts';
 
 const REPO = join(import.meta.dir, '..', '..');
@@ -106,7 +103,7 @@ export function resolveAiRuntimePlatforms(
   opts: { explicit?: boolean; hostPlatform?: NodeJS.Platform; hostArch?: string } = {},
 ): string[] {
   const available = Object.keys(rel.artifacts);
-  if (Array.isArray(spec)) {
+  if (spec !== undefined && typeof spec !== 'string') {
     for (const p of spec) {
       if (!(p in rel.artifacts)) throw new Error(`unknown ai-runtime platform "${p}" (expected ${available.join(', ')})`);
     }
@@ -145,73 +142,23 @@ export function resolveAiRuntimePlatforms(
   return out;
 }
 
-/** Streams a submodule release archive directly to disk while computing its
- * SHA-256 and enforcing maxBytes; never buffers the whole archive in memory. */
-export async function fetchDepArchiveToFile(
-  rel: SubmoduleRelease,
+/** Core submodules fit in memory for extraction, AI runtime archives stay on disk. */
+export function fetchDepArchiveToFile(
+  release: SubmoduleRelease,
   a: Artifact,
-  opts: {
-    cacheDir?: string;
-    maxBytes?: number;
-    timeoutMs?: number;
-    fetchFn?: typeof fetch;
-  } = {},
+  opts: { cacheDir?: string; maxBytes?: number; timeoutMs?: number; transport?: DownloadTransport } = {},
 ): Promise<string> {
-  const cacheDir = opts.cacheDir ?? CACHE_DIR;
-  const maxBytes = opts.maxBytes ?? MAX_DEP_ARCHIVE;
-  const timeoutMs = opts.timeoutMs ?? 15 * 60_000;
-  const fetchFn = opts.fetchFn ?? fetch;
-  const path = join(cacheDir, `${rel.repo}-v${rel.version}-${a.name}`);
-  if (existsSync(path)) {
-    if ((await sha256File(path)) === a.sha256) return path;
-  }
-  mkdirSync(cacheDir, { recursive: true });
-  const url = depUrlOf(rel, a);
-  const res = await fetchFn(url, { signal: AbortSignal.timeout(timeoutMs), redirect: 'follow' });
-  if (!res.ok || !res.body) throw new Error(`GET ${url}: ${res.status} ${res.statusText}`);
-  const cl = Number(res.headers.get('content-length') ?? '');
-  if (Number.isFinite(cl) && cl > maxBytes) {
-    await res.body.cancel().catch(() => {});
-    throw new Error(`GET ${url}: more than ${maxBytes} bytes`);
-  }
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  const hash = createHash('sha256');
-  let fd: number | undefined = openSync(tmp, 'w', 0o644);
-  let n = 0;
-  try {
-    for await (const rawChunk of res.body) {
-      const chunk = rawChunk instanceof Uint8Array ? rawChunk : Buffer.from(rawChunk);
-      n += chunk.byteLength;
-      if (n > maxBytes) throw new Error(`GET ${url}: more than ${maxBytes} bytes`);
-      hash.update(chunk);
-      let off = 0;
-      while (off < chunk.byteLength) {
-        off += writeSync(fd, chunk, off, chunk.byteLength - off);
-      }
-    }
-    closeSync(fd);
-    fd = undefined;
-    const got = hash.digest('hex');
-    if (got !== a.sha256) throw new Error(`${a.name}: sha256 ${got} does not match the pinned ${a.sha256}`);
-    chmodSync(tmp, 0o644);
-    renameSync(tmp, path);
-    return path;
-  } catch (err) {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // already closed
-      }
-    }
-    rmSync(tmp, { force: true });
-    throw err;
-  }
+  return pinnedArchive(a, {
+    release,
+    cacheDir: opts.cacheDir ?? CACHE_DIR,
+    maxBytes: opts.maxBytes ?? MAX_DEP_ARCHIVE,
+    timeoutMs: opts.timeoutMs ?? 15 * 60_000,
+    transport: opts.transport,
+  });
 }
 
-async function fetchDepArchive(rel: SubmoduleRelease, a: Artifact, cacheDir = CACHE_DIR, fetchFn?: typeof fetch): Promise<Buffer> {
-  const path = await fetchDepArchiveToFile(rel, a, { cacheDir, maxBytes: MAX_DEP_ARCHIVE, timeoutMs: 5 * 60_000, fetchFn });
-  return readFileSync(path);
+async function fetchDepArchive(rel: SubmoduleRelease, a: Artifact, cacheDir: string, transport?: DownloadTransport): Promise<Buffer> {
+  return readArchive(await fetchDepArchiveToFile(rel, a, { cacheDir, timeoutMs: 5 * 60_000, transport }), MAX_DEP_ARCHIVE);
 }
 
 /** Validates an archive member path before extraction. */
@@ -277,18 +224,6 @@ function unpackArchiveToDir(archivePath: string, destDir: string): void {
       return;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-    }
-    if (process.platform === 'win32') {
-      execFileSync(
-        'powershell',
-        [
-          '-NoProfile',
-          '-Command',
-          `Expand-Archive -LiteralPath '${archivePath.replaceAll("'", "''")}' -DestinationPath '${destDir.replaceAll("'", "''")}' -Force`,
-        ],
-        { stdio: ['ignore', 'pipe', 'pipe'] },
-      );
-      return;
     }
     execFileSync('python3', ['-c', 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])', archivePath, destDir], {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -423,7 +358,7 @@ export async function stageAiRuntime(
     quiet?: boolean;
     submodules?: Record<SubmoduleKind, SubmoduleRelease>;
     archivesOnly?: boolean;
-    fetchFn?: typeof fetch;
+    transport?: DownloadTransport;
     maxBytes?: number;
   } = {},
 ): Promise<void> {
@@ -441,25 +376,21 @@ export async function stageAiRuntime(
     if (!a) throw new Error(`unknown ai-runtime platform "${plat}"`);
     const ext = plat.startsWith('windows-') ? 'zip' : 'tar.gz';
 
+    const archiveDest = join(archivesDir, `${SLUG}-ai-runtime-${plat}.${ext}`);
     if (opts.archivesOnly) {
-      const archiveDest = join(archivesDir, `${SLUG}-ai-runtime-${plat}.${ext}`);
       if (existsSync(archiveDest) && (await sha256File(archiveDest)) === a.sha256) continue;
-      const cached = await fetchDepArchiveToFile(rel, a, {
-        cacheDir,
-        maxBytes: opts.maxBytes ?? MAX_AI_RUNTIME_ARCHIVE,
-        fetchFn: opts.fetchFn,
-      });
+    } else if (await verifyStagedAiRuntimeDir(aiDir, plat, rel, a)) continue;
+
+    const cached = await fetchDepArchiveToFile(rel, a, {
+      cacheDir,
+      maxBytes: opts.maxBytes ?? MAX_AI_RUNTIME_ARCHIVE,
+      transport: opts.transport,
+    });
+    if (opts.archivesOnly) {
       linkOrCopyAtomic(cached, archiveDest);
       if (!opts.quiet) console.log(`    ${rel.repo} ${rel.version} ${plat} (verified archive)`);
       continue;
     }
-
-    if (await verifyStagedAiRuntimeDir(aiDir, plat, rel, a)) continue;
-    const cached = await fetchDepArchiveToFile(rel, a, {
-      cacheDir,
-      maxBytes: opts.maxBytes ?? MAX_AI_RUNTIME_ARCHIVE,
-      fetchFn: opts.fetchFn,
-    });
 
     const entries = listArchiveEntries(cached);
     for (const e of entries) assertSafeArchiveEntry(e, a.name);
@@ -512,7 +443,7 @@ export async function stageDeps(
     aiRuntimePlatforms?: string | readonly string[];
     explicitAiRuntime?: boolean;
     archivesOnly?: boolean;
-    fetchFn?: typeof fetch;
+    transport?: DownloadTransport;
   } = {},
 ): Promise<void> {
   const root = opts.repoRoot ?? REPO;
@@ -525,10 +456,15 @@ export async function stageDeps(
     const encoder = submodules.encoder;
     const depsDir = join(root, 'dist', 'deps');
     const cacheDir = join(depsDir, 'cache');
-    const vtDir = join(root, 'web', 'src', 'vt');
+    const vtDir = join(root, 'packages', 'terminal', 'src', 'vt');
     const stampPath = join(depsDir, `.staged-${coreKinds.slice().sort().join('_')}.json`);
 
-    if (!stampValid(stampPath, coreKinds, root, submodules)) {
+    if (stampValid(stampPath, coreKinds, root, submodules)) {
+      // --check compares the staged module with the pinned archive, not the
+      // machine-generated stamp. A cache eviction must be repairable by make deps.
+      if (coreKinds.includes('vt'))
+        await fetchDepArchiveToFile(vt, vt.artifacts.wasm!, { cacheDir, timeoutMs: 5 * 60_000, transport: opts.transport });
+    } else {
       const { extract } = await import('./fetch-hc.ts');
       const recordedFiles: Record<string, string> = {};
       const record = (absPath: string, data: Uint8Array, mode = 0o644) => {
@@ -540,7 +476,7 @@ export async function stageDeps(
       for (const kind of coreKinds) {
         if (kind === 'vt') {
           const a = vt.artifacts.wasm!;
-          const archive = await fetchDepArchive(vt, a, cacheDir, opts.fetchFn);
+          const archive = await fetchDepArchive(vt, a, cacheDir, opts.transport);
           const wasm = await extract(a, archive, 'ghostty-vt.wasm', MAX_DEP_BINARY);
           const lic = await extract(a, archive, 'LICENSE', MAX_DEP_LICENSE);
           record(join(vtDir, 'ghostty-vt.wasm'), wasm);
@@ -550,7 +486,7 @@ export async function stageDeps(
           for (const [i, key] of ENCODER_PLATFORMS.entries()) {
             const a = encoder.artifacts[key];
             if (!a) throw new Error(`${encoder.repo} ${encoder.version}: no archive pinned for ${key}`);
-            const archive = await fetchDepArchive(encoder, a, cacheDir, opts.fetchFn);
+            const archive = await fetchDepArchive(encoder, a, cacheDir, opts.transport);
             const bin = await extract(a, archive, 'encoder', MAX_DEP_BINARY);
             const gz = gzipSync(bin, { level: 9 });
             record(join(depsDir, 'encoder', `encoder-${key}.gz`), gz);
@@ -581,7 +517,7 @@ export async function stageDeps(
       quiet: opts.quiet,
       submodules,
       archivesOnly: opts.archivesOnly,
-      fetchFn: opts.fetchFn,
+      transport: opts.transport,
     });
   }
 }
@@ -589,16 +525,14 @@ export async function stageDeps(
 /** Verifies pinned manifest definitions and ensures the staged vt Wasm and
  * any staged AI runtime directories/archives match their pinned submodule
  * releases. */
-export async function checkDeps(
-  opts: { repoRoot?: string; submodules?: Record<SubmoduleKind, SubmoduleRelease>; fetchFn?: typeof fetch } = {},
-): Promise<void> {
+export async function checkDeps(opts: { repoRoot?: string; submodules?: Record<SubmoduleKind, SubmoduleRelease> } = {}): Promise<void> {
   const root = opts.repoRoot ?? REPO;
   const submodules = opts.submodules ?? ALL_SUBMODULES;
   const vt = submodules.vt;
   const aiRuntime = submodules['ai-runtime'];
   const depsDir = join(root, 'dist', 'deps');
   const cacheDir = join(depsDir, 'cache');
-  const vtDir = join(root, 'web', 'src', 'vt');
+  const vtDir = join(root, 'packages', 'terminal', 'src', 'vt');
 
   const hex64 = /^[0-9a-f]{64}$/;
   for (const [kind, rel] of Object.entries(submodules)) {
@@ -616,14 +550,14 @@ export async function checkDeps(
     return readFileSync(fullPath);
   };
 
-  const wasmBuf = requireFile(join(vtDir, 'ghostty-vt.wasm'), 'web/src/vt/ghostty-vt.wasm');
-  const licBuf = requireFile(join(vtDir, 'LICENSE'), 'web/src/vt/LICENSE');
+  const wasmBuf = requireFile(join(vtDir, 'ghostty-vt.wasm'), 'packages/terminal/src/vt/ghostty-vt.wasm');
+  const licBuf = requireFile(join(vtDir, 'LICENSE'), 'packages/terminal/src/vt/LICENSE');
   const vtArt = vt.artifacts.wasm!;
-  const vtArchive = await fetchDepArchive(vt, vtArt, cacheDir, opts.fetchFn);
+  const vtArchive = readArchive(archivePath(cacheDir, vtArt, vt), MAX_DEP_ARCHIVE);
   const wantWasm = await extract(vtArt, vtArchive, 'ghostty-vt.wasm', MAX_DEP_BINARY);
   const wantLic = await extract(vtArt, vtArchive, 'LICENSE', MAX_DEP_LICENSE);
   if (sha256(wasmBuf) !== sha256(wantWasm) || sha256(licBuf) !== sha256(wantLic)) {
-    throw new Error(`web/src/vt/ghostty-vt.wasm does not match pinned ${vt.repo} v${vt.version}; run 'make deps'`);
+    throw new Error(`packages/terminal/src/vt/ghostty-vt.wasm does not match pinned ${vt.repo} v${vt.version}; run 'make deps'`);
   }
 
   // Verify any staged AI runtime platform directories on disk without forcing

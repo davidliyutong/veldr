@@ -9,6 +9,7 @@ import { SessionFrom } from '#shared/proto/agentproto/index.ts';
 import { resolvedRoot } from './claude.ts';
 import { LIMITS, Search, TIMING, clean, sameDir, uniq, type Found, type Info, type Proc, type ResolutionResult } from './common.ts';
 import { safeDbTarget, tableColumns, type SQLValue } from './sqlworker.ts';
+import { byStartTime } from './evidence.ts';
 import type { Resolver } from './sessions.ts';
 
 const MAX_RECENT_SESSIONS = 64;
@@ -143,9 +144,8 @@ export async function resolveOpenCodeStatus(r: Resolver, kind: string, p: Proc, 
   const since = start - TIMING.startSlackMs;
   const dbs = await openCodeDbPaths(r, p.pid, p.cwd);
   const seen = new Set<string>();
-  const fresh: Array<{ id: string; mod: number }> = [];
-  const allMatches: Array<{ id: string; mod: number }> = [];
-
+  const fresh: string[] = [];
+  const resumed = openCodeResumedArgv(p.argv);
   for (const dbPath of dbs) {
     if (signal.aborted) return { status: 'none', found: null };
     const rows = await queryOpenCodeSessions(r, dbPath, p.cwd, signal);
@@ -153,22 +153,11 @@ export async function resolveOpenCodeStatus(r: Resolver, kind: string, p: Proc, 
       if (seen.has(row.id)) continue;
       seen.add(row.id);
       const mod = Math.max(row.updatedMs, row.createdMs);
-      allMatches.push({ id: row.id, mod });
-      if (mod >= since) fresh.push({ id: row.id, mod });
+      if (mod >= since) fresh.push(row.id);
     }
   }
 
-  if (fresh.length === 1) return { status: 'resolved', found: { id: fresh[0]!.id, source: SessionFrom.Start } };
-  if (fresh.length > 1) return { status: 'ambiguous', found: null, reason: 'multiple_sessions', candidates: fresh.length };
-  if (openCodeResumedArgv(p.argv) && allMatches.length > 0) {
-    return { status: 'ambiguous', found: null, reason: 'multiple_sessions', candidates: allMatches.length };
-  }
-  return { status: 'none', found: null };
-}
-
-export async function resolveOpenCode(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<Found | null> {
-  const res = await resolveOpenCodeStatus(r, kind, p, signal);
-  return res.status === 'resolved' ? res.found : null;
+  return byStartTime(fresh, resumed ? seen.size : 0);
 }
 
 /** Cheap fingerprint of OpenCode's DB files (+ WAL). */

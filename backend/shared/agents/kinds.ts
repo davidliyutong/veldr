@@ -19,7 +19,7 @@
 // The ids are the detector's (features/agents/machine/detect/manifests), which the
 // settings' list of agents names too; the registry's JSON
 // (spec/generated/registry.json, key "agents") is what the web UI reads
-// (web/src/conversation/kinds.ts). A kind's JSON carries only its chat's
+// (packages/client-core/src/agents.ts). A kind's JSON carries only its chat's
 // adapter, permission modes and one-shot isolation tier (which the UI says
 // of an opt-in agent): the command, its environment, the session metadata
 // and the one-shot's minimum version are a ChatSpec of their own
@@ -44,11 +44,12 @@ export const Adapter = {
   Codex: 'codex',
   /** The Agent Client Protocol on stdio. */
   ACP: 'acp',
+  Pi: 'pi',
 } as const;
 export type AdapterName = (typeof Adapter)[keyof typeof Adapter];
 
 /** The chat host's adapters. */
-export const ADAPTERS: readonly AdapterName[] = Object.freeze([Adapter.Claude, Adapter.Codex, Adapter.ACP]);
+export const ADAPTERS: readonly AdapterName[] = Object.freeze(Object.values(Adapter));
 
 /** One kind of coding agent, as the registry's JSON writes it. */
 export interface Kind {
@@ -84,7 +85,7 @@ export interface Kind {
    * permission modes and, for an agent the hub's AI assistant runs one-shot,
    * the isolation tier of those runs (its chat spec's oneShot.isolation)
    * only; chatSpec has the rest, on the machine's and the hub's side. */
-  chat?: { adapter: AdapterName; modes: Mode[]; isolation?: OneShotIsolation };
+  chat?: { adapter: AdapterName; modes: Mode[]; isolation?: OneShotIsolation; privateSessions?: true };
 }
 
 /** How isolated the hub's AI assistant runs an agent for one-shot text
@@ -108,13 +109,17 @@ export interface OneShot {
   minVersion?: string;
 }
 
-/** How the chat host runs an agent headless. Only adapter, modes and the
+/** How the chat host runs an agent headless. Only adapter, modes, session sharing and the
  * one-shot's isolation leave the machine's side (a Kind's chat): the
  * command, its environment, the session metadata and the one-shot's minimum
  * version are in no kind's JSON. */
 export interface ChatSpec {
   /** The protocol the agent speaks (ADAPTERS). */
   adapter: AdapterName;
+  /** Whether the runtime can attach the built-in collaboration server. */
+  collaboration?: boolean;
+  /** The host owns a separate namespace, so a terminal cannot open the session. */
+  privateSessions?: true;
   /** The permission modes (chatproto MODES) a chat with the agent can start
    * in, as its adapter maps them to the agent's own: the choices of the
    * setting chat.permissionMode.<id>. */
@@ -135,6 +140,9 @@ export interface ChatSpec {
    * in the protocol), a JSON object; absent for none. */
   newSessionMeta?: Record<string, unknown>;
 }
+
+/** A runtime without a safe fallback when full access is revoked. */
+export const requiresFull = (spec: ChatSpec): boolean => spec.modes.length === 1 && spec.modes[0] === Mode.Full;
 
 /** An agent's command line, as tokens. */
 const argv = (s: string): string[] => s.split(/\s+/).filter((t) => t !== '');
@@ -158,6 +166,7 @@ function row(k: Kind, chat?: ChatSpec): Row {
   if (chat) {
     kind.chat = { adapter: chat.adapter, modes: [...chat.modes] };
     if (chat.oneShot) kind.chat.isolation = chat.oneShot.isolation;
+    if (chat.privateSessions) kind.chat.privateSessions = true;
   }
   return chat ? { kind, chat } : { kind };
 }
@@ -292,7 +301,26 @@ const rows: readonly Row[] = [
   row({ id: 'letta', title: 'Letta Code' }),
   row({ id: 'maki', title: 'Maki' }),
   row({ id: 'muse', title: 'Muse' }),
-  row({ id: 'pi', title: 'Pi' }),
+  row(
+    {
+      id: 'pi',
+      transcript: 'pi',
+      usageProvider: 'pi',
+      title: 'Pi',
+      start: argv('pi'),
+      newSession: argv('--session-id ' + PLACEHOLDER),
+      continueLatest: argv('pi --continue'),
+      resumeById: argv('pi --session ' + PLACEHOLDER),
+    },
+    {
+      adapter: Adapter.Pi,
+      argv: argv('pi'),
+      modes: [Mode.Full],
+      collaboration: true,
+      privateSessions: true,
+      oneShot: { isolation: 'strict', minVersion: '1.0.4' },
+    },
+  ),
   row({ id: 'qodercli', title: 'Qoder CLI' }),
 ];
 

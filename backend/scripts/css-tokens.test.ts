@@ -1,7 +1,7 @@
 // CSS custom property consistency checker (backend/scripts/css-tokens.ts):
 // comment/string stripping, declaration & var() parsing, allowlist handling,
 // failure reporting, the strict stylesheets of the Mobile PWA and the Cloud
-// Portal, and live verification against the repository's web/src,
+// Portal, and live verification against the repository's renderer/src,
 // mobile/src and cloud/web/src.
 import { afterAll, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -69,9 +69,9 @@ test('extractRefs captures nested var() fallbacks and line numbers', () => {
 
 test('scanCssTokens resolves cross-file definitions, runtime vars, and monaco vars', () => {
   const root = makeFixture({
-    'web/src/tokens.css': ':root { --ds-color-background: #0a0a0a; }\n',
-    'web/src/styles/base.css': ':root { --bg: var(--ds-color-background); }\n',
-    'web/src/components/pane.css': [
+    'packages/ui/src/tokens.css': ':root { --ds-color-background: #0a0a0a; }\n',
+    'renderer/src/styles/base.css': ':root { --bg: var(--ds-color-background); }\n',
+    'renderer/src/components/pane.css': [
       '.pane {',
       '  background: var(--term-bg, var(--bg));',
       '  left: var(--split-pos);',
@@ -86,8 +86,8 @@ test('scanCssTokens resolves cross-file definitions, runtime vars, and monaco va
 
 test('scanCssTokens catches undefined custom properties with and without fallbacks', () => {
   const root = makeFixture({
-    'web/src/styles/base.css': ':root { --error: #f85149; --warning: #cca700; }\n',
-    'web/src/components/bad.css': [
+    'renderer/src/styles/base.css': ':root { --error: #f85149; --warning: #cca700; }\n',
+    'renderer/src/components/bad.css': [
       '.bad {',
       '  color: var(--warn, #d29922);',
       '  border-color: var(--danger);',
@@ -97,10 +97,10 @@ test('scanCssTokens catches undefined custom properties with and without fallbac
   });
   const report = scanCssTokens(root);
   expect(report.violations).toEqual([
-    { file: 'web/src/components/bad.css', line: 2, name: '--warn', hasFallback: true },
-    { file: 'web/src/components/bad.css', line: 3, name: '--danger', hasFallback: false },
+    { file: 'renderer/src/components/bad.css', line: 2, name: '--warn', hasFallback: true },
+    { file: 'renderer/src/components/bad.css', line: 3, name: '--danger', hasFallback: false },
   ]);
-  expect(() => run(root)).toThrow(/web\/src\/components\/bad\.css:2: undefined CSS custom property --warn/);
+  expect(() => run(root)).toThrow(/renderer\/src\/components\/bad\.css:2: undefined CSS custom property --warn/);
 });
 
 test('isLiteralSize tells literal lengths from tokens, keywords and shapes', () => {
@@ -129,28 +129,28 @@ test('extractLiterals reports font sizes and radii outside the token files, with
     '}',
     '.b { border-radius: var(--radius); }',
   ].join('\n');
-  expect(extractLiterals(css, 'web/src/plugins/x/x.css')).toEqual([
-    { file: 'web/src/plugins/x/x.css', line: 2, property: 'font-size', value: '12.5px' },
-    { file: 'web/src/plugins/x/x.css', line: 3, property: 'border-top-left-radius', value: '3px' },
+  expect(extractLiterals(css, 'renderer/src/plugin-host/x/x.css')).toEqual([
+    { file: 'renderer/src/plugin-host/x/x.css', line: 2, property: 'font-size', value: '12.5px' },
+    { file: 'renderer/src/plugin-host/x/x.css', line: 3, property: 'border-top-left-radius', value: '3px' },
   ]);
-  expect(extractLiterals(':root { font-size: 13px; }', 'web/src/styles/base.css')).toEqual([]);
-  expect(extractLiterals('h1 { font-size: 1.85em; }', 'web/src/markdown/markdown.css')).toEqual([]);
-  expect(extractLiterals('h1 { border-radius: 0.2em; }', 'web/src/markdown/markdown.css')).toHaveLength(1);
+  expect(extractLiterals(':root { font-size: 13px; }', 'renderer/src/styles/base.css')).toEqual([]);
+  expect(extractLiterals('h1 { font-size: 1.85em; }', 'packages/session-views/src/markdown/markdown.css')).toEqual([]);
+  expect(extractLiterals('h1 { border-radius: 0.2em; }', 'packages/session-views/src/markdown/markdown.css')).toHaveLength(1);
 });
 
 test('run fails on a literal font size', () => {
-  const root = makeFixture({ 'web/src/components/odd.css': '.odd {\n  font-size: 9px;\n}\n' });
-  expect(() => run(root)).toThrow(/web\/src\/components\/odd\.css:2: literal font-size: 9px/);
+  const root = makeFixture({ 'renderer/src/components/odd.css': '.odd {\n  font-size: 9px;\n}\n' });
+  expect(() => run(root)).toThrow(/renderer\/src\/components\/odd\.css:2: literal font-size: 9px/);
 });
 
 test('stylesheets key on the appearance settings, never on the system’s reduced motion or contrast', () => {
   const css =
     '.a { color: red; }\n/* @media (prefers-reduced-motion: reduce) */\n@media (prefers-reduced-motion: reduce) {\n  .a { animation: none; }\n}\n@media screen and (prefers-contrast: more) {}\n@media (hover: hover) {}\n';
-  expect(extractSystemQueries(css, 'web/src/x.css').map((v) => [v.line, v.query])).toEqual([
+  expect(extractSystemQueries(css, 'renderer/src/x.css').map((v) => [v.line, v.query])).toEqual([
     [3, 'prefers-reduced-motion'],
     [6, 'prefers-contrast'],
   ]);
-  expect(extractSystemQueries(":root[data-motion='reduced'] .a { animation: none; }", 'web/src/x.css')).toEqual([]);
+  expect(extractSystemQueries(":root[data-motion='reduced'] .a { animation: none; }", 'renderer/src/x.css')).toEqual([]);
   const root = makeFixture({ 'mobile/src/odd.css': '\n@media (prefers-reduced-motion: reduce) {\n  .odd { animation: none; }\n}\n' });
   expect(() => run(root)).toThrow(/mobile\/src\/odd\.css:2: @media \(prefers-reduced-motion\) \(key on :root\[data-motion='reduced'\]/);
 });
@@ -201,8 +201,8 @@ test('extractStrict reports colors, shadows and backdrop filters of a stylesheet
 
 test('the Mobile PWA’s and the Cloud Portal’s stylesheets are strict, the web UI’s are not', () => {
   const root = makeFixture({
-    'web/src/tokens.css': ':root { --ds-color-background: #0a0a0a; }\n',
-    'web/src/components/menu.css': '.menu { box-shadow: 0 8px 24px #000; }\n',
+    'packages/ui/src/tokens.css': ':root { --ds-color-background: #0a0a0a; }\n',
+    'renderer/src/components/menu.css': '.menu { box-shadow: 0 8px 24px #000; }\n',
     'mobile/src/ui/home.css': '.home {\n  background: var(--ds-color-background);\n  color: white;\n}\n',
     'cloud/web/src/styles/portal.css': '.card {\n  box-shadow: 0 1px 2px var(--shadow);\n  font-size: 14px;\n}\n',
   });
@@ -214,7 +214,7 @@ test('the Mobile PWA’s and the Cloud Portal’s stylesheets are strict, the we
   expect(() => run(root)).toThrow(/mobile\/src\/ui\/home\.css:3: color of its own: color: white/);
 });
 
-test('repository web/src, mobile/src and cloud/web/src stylesheets pass the CSS token check', () => {
+test('repository renderer/src, mobile/src and cloud/web/src stylesheets pass the CSS token check', () => {
   const repoRoot = join(import.meta.dir, '..', '..');
   const report = run(repoRoot);
   expect(report.files).toBeGreaterThan(20);

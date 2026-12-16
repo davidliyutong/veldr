@@ -15,8 +15,10 @@
 //       * cookies, `localStorage`, `sessionStorage`, auth headers, bearer/API
 //         tokens, URL credentials, and sensitive query parameters.
 //   - Bounded output size and bounded execution timeout.
-import { defaultRedactor, stripSensitiveUrlParts, truncateUtf8 } from '../../web/src/lib/redact';
-import type { BrowserWebContentsLike, TrackedBrowserViewHandle, TrackedBrowserViewSummary } from './browserHost';
+import { defaultRedactor, stripSensitiveUrlParts, truncateUtf8 } from '@workspace/redaction';
+import type { TrackedBrowserViewHandle, TrackedBrowserViewSummary } from './browserHost';
+import { BrowserOperation } from './browser/operation';
+import { CdpOpError } from './browser/cdpTypes';
 import { safeWebUrl } from './policy';
 
 /** Non-zero isolated world ID dedicated to read-only browser extraction. */
@@ -445,46 +447,17 @@ export function sanitizeExtractedPayload(
   };
 }
 
-/** Runs the fixed extraction script inside an isolated world of `wc`.
- * Prefers `webContents.executeJavaScriptInIsolatedWorld`; if absent on an
- * adapter, falls back to an isolated CDP world (`Page.createIsolatedWorld` +
- * `Runtime.evaluate(contextId)`) and detaches immediately. NEVER uses main world 0. */
-async function evaluateReadOnlyInIsolatedWorld(wc: BrowserWebContentsLike): Promise<unknown> {
+/** Prefer the native isolated world. The fallback uses only this
+ * operation's debugger and never evaluates in the page's main world. */
+async function evaluateReadOnlyInIsolatedWorld(operation: BrowserOperation) {
+  const { wc } = operation;
   if (typeof wc.executeJavaScriptInIsolatedWorld === 'function') {
-    return wc.executeJavaScriptInIsolatedWorld(EXTRACTOR_ISOLATED_WORLD_ID, [{ code: READ_BROWSER_EXTRACTOR_SCRIPT }], false);
+    return operation.wait(
+      wc.executeJavaScriptInIsolatedWorld(EXTRACTOR_ISOLATED_WORLD_ID, [{ code: READ_BROWSER_EXTRACTOR_SCRIPT }], false),
+    );
   }
-  const weAttached = !wc.debugger.isAttached();
-  if (weAttached) wc.debugger.attach('1.3');
-  try {
-    const frameTree = (await wc.debugger.sendCommand('Page.getFrameTree')) as { frameTree?: { frame?: { id?: string } } } | undefined;
-    const frameId = frameTree?.frameTree?.frame?.id;
-    if (!frameId) throw new Error('missing main frame id');
-    const world = (await wc.debugger.sendCommand('Page.createIsolatedWorld', {
-      frameId,
-      worldName: 'collab-browser-extractor',
-      grantUniveralAccess: false,
-    })) as { executionContextId?: number } | undefined;
-    if (typeof world?.executionContextId !== 'number') throw new Error('isolated world creation failed');
-    const evalRes = (await wc.debugger.sendCommand('Runtime.evaluate', {
-      contextId: world.executionContextId,
-      expression: READ_BROWSER_EXTRACTOR_SCRIPT,
-      returnByValue: true,
-      awaitPromise: false,
-      userGesture: false,
-    })) as { result?: { value?: unknown }; exceptionDetails?: { text?: string } } | undefined;
-    if (evalRes?.exceptionDetails) {
-      throw new Error(evalRes.exceptionDetails.text || 'isolated extractor exception');
-    }
-    return evalRes?.result?.value;
-  } finally {
-    if (weAttached) {
-      try {
-        if (!wc.isDestroyed() && wc.debugger.isAttached()) wc.debugger.detach();
-      } catch {
-        // ignore
-      }
-    }
-  }
+  operation.attach();
+  return operation.evaluate('collab-browser-extractor', READ_BROWSER_EXTRACTOR_SCRIPT);
 }
 
 /** Desktop `read_browser` / `list_browser` isolated document extractor bound to `BrowserHost`. */
@@ -520,51 +493,27 @@ export class BrowserExtractor {
     if (!tracked) {
       return { status: 'unavailable', code: 'not_found', message: 'browser view is not tracked by BrowserHost' };
     }
-    if (tracked.state === 'frozen') {
-      await tracked.ensureUnfrozen();
-    }
-    const fresh = this.opts.host.getTrackedView(viewId);
-    const wc = fresh?.webContents;
-    if (!fresh || !wc || wc.isDestroyed()) {
-      return { status: 'unavailable', code: 'not_found', message: 'browser view has no live WebContents' };
-    }
-    const currentUrl = wc.getURL() || fresh.url;
-    if (!safeWebUrl(currentUrl, this.opts.origin)) {
-      return { status: 'unavailable', code: 'invalid_url', message: 'refused reading unsafe or Hub-origin view' };
-    }
-
     const timeoutMs = Math.min(MAX_EXTRACT_TIMEOUT_MS, Math.max(50, opts?.timeoutMs ?? this.defaultTimeoutMs));
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let onAbort: (() => void) | undefined;
+    let operation: BrowserOperation | undefined;
     try {
-      const raw = await new Promise<unknown>((resolve, reject) => {
-        if (opts?.signal?.aborted) {
-          reject(new Error('aborted'));
-          return;
-        }
-        // Keep the timeout timer ref'd until finally clears it so a hung
-        // extraction always rejects instead of letting the event loop exit.
-        timer = setTimeout(() => reject(Object.assign(new Error('browser extraction timed out'), { code: 'timeout' })), timeoutMs);
-        if (opts?.signal) {
-          onAbort = () => reject(new Error('aborted'));
-          opts.signal.addEventListener('abort', onAbort, { once: true });
-        }
-        evaluateReadOnlyInIsolatedWorld(wc).then(resolve, reject);
-      });
-      return sanitizeExtractedPayload(viewId, raw, currentUrl, wc.getTitle() || fresh.title, this.opts.origin);
-    } catch (e) {
-      const err = e as Error & { code?: string };
-      if (err.code === 'timeout') {
-        return { status: 'unavailable', code: 'timeout', message: 'browser extraction timed out' };
+      operation = new BrowserOperation(this.opts.host, tracked, timeoutMs, opts?.signal);
+      if (tracked.state === 'frozen') await operation.resume();
+      const fresh = operation.current();
+      const { wc } = operation;
+      const currentUrl = wc.getURL() || fresh.url;
+      if (!safeWebUrl(currentUrl, this.opts.origin)) {
+        return { status: 'unavailable', code: 'invalid_url', message: 'refused reading unsafe or Hub-origin view' };
       }
-      return {
-        status: 'unavailable',
-        code: 'extract_failed',
-        message: err.message || 'browser extraction failed',
-      };
+      const raw = await evaluateReadOnlyInIsolatedWorld(operation);
+      operation.current();
+      return sanitizeExtractedPayload(viewId, raw, currentUrl, wc.getTitle() || fresh.title, this.opts.origin);
+    } catch (error) {
+      if (error instanceof CdpOpError && (error.code === 'timeout' || error.code === 'not_found')) {
+        return { status: 'unavailable', code: error.code, message: error.message };
+      }
+      return { status: 'unavailable', code: 'extract_failed', message: 'browser extraction failed' };
     } finally {
-      clearTimeout(timer);
-      if (onAbort && opts?.signal) opts.signal.removeEventListener('abort', onAbort);
+      operation?.close();
     }
   }
 }

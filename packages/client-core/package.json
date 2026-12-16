@@ -1,0 +1,24 @@
+{
+  "name": "@workspace/client-core",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./bytes": "./src/bytes.ts",
+    "./cloudRequest": "./src/cloudRequest.ts",
+    "./apiError": "./src/apiError.ts",
+    "./clientScope": "./src/clientScope.ts",
+    "./focusTargets": "./src/focusTargets.ts",
+    "./viewHistory": "./src/viewHistory.ts",
+    "./preferences": "./src/preferences.ts",
+    "./retry": "./src/retry.ts",
+    "./sessionId": "./src/sessionId.ts",
+    "./clientCode": "./src/clientCode.ts",
+    "./brand": "./src/brand.ts",
+    "./webUrl": "./src/webUrl.ts",
+    "./paths": "./src/paths.ts",
+    "./fileUrl": "./src/fileUrl.ts",
+    "./textFind": "./src/textFind.ts",
+    "./domFind": "./src/domFind.ts",
+    "./agents": "./src/agents.ts"
+  }
+}

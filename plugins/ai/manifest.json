@@ -1,0 +1,26 @@
+{
+  "id": "ai",
+  "order": 60,
+  "ui": "lazy",
+  "providerOrder": 20,
+  "stateWorker": true,
+  "hub": "provided",
+  "operation": "ai",
+  "hubOrder": 60,
+  "shortcuts": [
+    {
+      "id": "ai.pushToTalk",
+      "section": "app",
+      "order": 10,
+      "before": "app.undo",
+      "when": "always",
+      "defaults": [
+        {
+          "key": "alt",
+          "platforms": []
+        }
+      ],
+      "gestures": true
+    }
+  ]
+}

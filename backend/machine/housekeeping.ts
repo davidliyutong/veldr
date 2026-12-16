@@ -110,7 +110,7 @@ export async function housekeepOnce(
   logger: Logger,
   now = new Date(),
   own = ownDirs(),
-  activeUploadIds?: ReadonlySet<string>,
+  isUploadActive?: (uploadId: string) => boolean,
 ): Promise<void> {
   for (const d of own) await touch(d, now);
   await touch(host, now);
@@ -123,7 +123,7 @@ export async function housekeepOnce(
   await pruneHosts(posix.join(base, HOSTS_DIR), posix.basename(host), now, logger);
   await pruneTermcoreDBs(base, hostid.id(), now, logger);
   // Uploads' temporary files a node that ended left beside their targets (respecting active leases).
-  await sweepPending(host, logger, now.getTime(), { activeUploadIds });
+  await sweepPending(host, logger, now.getTime(), { isUploadActive });
   await pruneStaged([posix.join(home, AGENT_DIR)], now.getTime() - STAGING_RETENTION_MS, logger, {
     nowMs: now.getTime(),
     partialCutoff: now.getTime() - PARTIAL_RETENTION_MS,
@@ -309,12 +309,12 @@ export async function housekeep(o: {
   logger: Logger;
   signal: AbortSignal;
   everyMs?: number;
-  activeUploadIds?: () => ReadonlySet<string>;
+  isUploadActive?: (uploadId: string) => boolean;
   extra?: Array<(now: Date) => void | Promise<void>>;
 }): Promise<void> {
   while (!o.signal.aborted) {
     const now = new Date();
-    await housekeepOnce(o.base, o.host, o.logger, now, ownDirs(), o.activeUploadIds?.());
+    await housekeepOnce(o.base, o.host, o.logger, now, ownDirs(), o.isUploadActive);
     if (o.run) await pruneTempSockets(o.run, now.getTime(), o.logger);
     for (const f of o.extra ?? [])
       try {

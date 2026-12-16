@@ -1,31 +1,10 @@
-// Which machines' terminal agents the hub observes for its remote devices
-// (docs/features/53-mobile-pwa.md#notifications). A coding agent CLI in a
-// terminal is detected only while something follows its machine's terminal
-// core (the terminals feature's backend, docs/features/25-agent-detection.md);
-// a desktop window follows the machines it shows, but a phone shows its home
-// list from /ws and its lock-screen notifications while it is not connected
-// at all. So the hub follows a machine itself while
-//   - a device of a user who may view the machine's terminals has an open
-//     hublink session (a phone's home list and its banners, a remote desktop
-//     app's notifications), or
-//   - a phone of a user who may view the machine's terminals as a mobile
-//     client has an enabled push target, and the hub's notifications can
-//     leave (a Cloud has the hub signed in);
-// and lets it go once neither holds. One observer per machine; what the
-// terminals feature does for it (a connection to a terminal core that runs,
-// never starting one, its retries) is that feature's.
+// A connected device or enabled push destination needs terminal agent updates
+// even when no desktop pane is watching. Observe only enabled machines.
 import type { Logger } from '#shared/lib/log.ts';
-import { Caller } from '../access/caller.ts';
 import type { Access } from '../access/index.ts';
-import type { DeviceClass } from '../access/types.ts';
 import type { Machines } from '../machines/manager.ts';
-import type { PairedDevices } from './index.ts';
-
-/** Optional fallback recheck interval (ms) when explicitly requested by tests. */
-export const AGENT_WATCH_RECHECK_MS = 30_000;
 
 export interface AgentWatchOptions {
-  readonly devices: PairedDevices;
   readonly access: Access;
   readonly machines: Machines;
   /** The ids of the paired devices with an open hublink session
@@ -41,14 +20,12 @@ export interface AgentWatchOptions {
    * called (the terminals feature's observe). */
   readonly observe: (machine: string) => () => void;
   readonly logger: Logger;
-  readonly recheckMs?: number;
 }
 
 export class AgentWatch {
   private readonly o: AgentWatchOptions;
   private readonly held = new Map<string, () => void>();
   private readonly stops: Array<() => void> = [];
-  private readonly timer?: ReturnType<typeof setInterval>;
   private closed = false;
   private updating = false;
   private again = false;
@@ -57,15 +34,13 @@ export class AgentWatch {
     this.o = o;
     const update = () => this.update();
     this.stops.push(
-      o.devices.onPushChange(update),
-      o.access.onChange(update),
+      o.access.devices.onPushChange(update),
+      o.access.onChange(({ kind }) => {
+        if (kind === 'remote') update();
+      }),
       o.machines.subscribe({ state: update }),
       o.onSessions?.(update) ?? (() => {}),
     );
-    if (o.recheckMs !== undefined && o.recheckMs > 0) {
-      this.timer = setInterval(update, o.recheckMs);
-      this.timer.unref?.();
-    }
     this.update();
   }
 
@@ -113,30 +88,24 @@ export class AgentWatch {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    if (this.timer !== undefined) clearInterval(this.timer);
     for (const stop of this.stops.splice(0)) stop();
     for (const release of this.held.values()) release();
     this.held.clear();
   }
 
-  /** The enabled machines whose terminals a user of a device that needs
-   * them may view, as that device's class. */
   private wanted(): Set<string> {
-    const { devices, access } = this.o;
-    const who = new Map<string, { user: string; deviceClass: DeviceClass }>();
-    const add = (user: string, deviceClass: DeviceClass) => who.set(`${user}\0${deviceClass}`, { user, deviceClass });
-    if (this.o.canNotify()) for (const t of devices.pushTargets()) add(t.device.user, 'mobile');
-    for (const id of this.o.online()) {
-      const d = devices.get(id);
-      if (d) add(d.user, d.deviceClass);
-    }
-    const out = new Set<string>();
-    if (who.size === 0) return out;
-    const callers = [...who.values()].map((w) => new Caller(access, { user: w.user }, 'remote', w.deviceClass));
-    for (const m of this.o.machines.list()) {
-      if (!m.spec().enabled) continue;
-      if (callers.some((c) => c.machineLevel(m.id, 'terminal') !== undefined)) out.add(m.id);
-    }
-    return out;
+    const {
+      access: { devices },
+      online,
+      canNotify,
+      machines,
+    } = this.o;
+    if (!online().some((id) => devices.get(id)) && !(canNotify() && devices.pushTargets().length)) return new Set();
+    return new Set(
+      machines
+        .list()
+        .filter((m) => m.spec().enabled)
+        .map((m) => m.id),
+    );
   }
 }

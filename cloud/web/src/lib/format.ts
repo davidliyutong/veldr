@@ -44,6 +44,14 @@ export function displayName(u: { username: string; display_name: string | null }
   return u.display_name || u.username;
 }
 
+export function initials(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return '?';
+  const first = (w: string) => Array.from(w)[0] ?? '';
+  const pick = words.length > 1 ? first(words[0]!) + first(words[1]!) : first(words[0]!);
+  return pick.toLocaleUpperCase();
+}
+
 export function shortenKey(key: string, head = 10, tail = 6): string {
   if (!key) return '—';
   if (key.length <= head + tail + 3) return key;

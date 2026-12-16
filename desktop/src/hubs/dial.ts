@@ -7,7 +7,7 @@ import { UNSET_FOREIGN_RUNTIME_VARS } from '../../../backend/shared/lib/bunenv';
 import { remoteSh, shQuote, sshControlArgs, type HublinkSession, type Transport } from '../../../backend/shared/proto/hublink/index';
 // The WSS client directly: the transports' barrel pulls in WebRTC.
 import { connectWssTransport, WssTransportError } from '../../../backend/shared/proto/hublink-transports/wss';
-import { isValidSpkiPin, isValidWssHubUrl, type KnownHubAddress } from '../../../web/src/host/contract';
+import { isValidSpkiPin, isValidWssHubUrl, type KnownHubAddress } from '@workspace/desktop-contract';
 import { isValidHubId } from '../policy';
 import { sendHublinkRequest } from '../remoteRouter';
 import type { FormattedRemoteAgentNotification, RemoteHubAgentEvent, SshPairCommandResult, SshPairRunner } from './types';
@@ -188,8 +188,7 @@ export function runSystemSshPair(opts: Parameters<SshPairRunner>[0]): Promise<Ss
   });
 }
 
-/** The hub's id over a normal session (`GET /api/devices`, an administrator's
- * route), or undefined when the session's user may not read it. */
+/** The hub's id over a normal session. */
 export async function lookupHubIdOver(session: HublinkSession): Promise<string | undefined> {
   const res = await sendHublinkRequest(
     session,
@@ -202,7 +201,7 @@ export async function lookupHubIdOver(session: HublinkSession): Promise<string |
 
 /** Formats a backend `/ws` `agent` `AgentStatusEvent` from a background remote
  * Hub into desktop notification options, or returns `undefined` for non-notifiable
- * states (`working`, `idle`, `unknown`). Matches `web/src/notify.ts`. */
+ * states (`working`, `idle`, `unknown`). Matches `renderer/src/notify.ts`. */
 export function formatRemoteAgentNotification(
   ev: RemoteHubAgentEvent,
   formatTitle: (status: 'blocked' | 'done', who: string) => string,
@@ -230,10 +229,9 @@ export function formatRemoteAgentNotification(
 }
 
 /** Matches exact or `goaway(code): ...`-prefixed revocation close reasons. */
-export function parseRevokedCloseReason(reason: string): 'device_revoked' | 'user_disabled' | undefined {
+export function parseRevokedCloseReason(reason: string): 'device_revoked' | undefined {
   const r = reason.trim();
   if (!r) return undefined;
   if (r === 'device_revoked' || /(?:^|[\s:(])device_revoked(?:$|[\s)])/.test(r)) return 'device_revoked';
-  if (r === 'user_disabled' || /(?:^|[\s:(])user_disabled(?:$|[\s)])/.test(r)) return 'user_disabled';
   return undefined;
 }

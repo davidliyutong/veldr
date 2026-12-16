@@ -1,4 +1,4 @@
-/* The portal's page, on the web UI's design tokens (web/src/tokens.css,
+/* The portal's page, on the web UI's design tokens (packages/ui/src/tokens.css,
    styles/vars.css), controls and kit (main.tsx imports them). Like the
    Mobile PWA's stylesheets, the portal's have no color, shadow or backdrop
    filter of their own (backend/scripts/css-tokens.ts checks it): the same

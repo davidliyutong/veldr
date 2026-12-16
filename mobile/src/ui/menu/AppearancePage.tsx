@@ -2,9 +2,9 @@
 // system's), the color theme, the language and the terminals' text size,
 // each applied at once and kept on this phone.
 import { Check } from 'lucide-react';
-import { ListRow } from '../../../../web/src/ui/ListRow.tsx';
-import { Segmented } from '../../../../web/src/ui/Segmented.tsx';
-import { colorThemes, DEFAULT_COLOR_THEME } from '../../../../web/src/themes.ts';
+import { ListRow } from '@workspace/ui/ListRow';
+import { Segmented } from '@workspace/ui/Segmented';
+import { colorThemes, DEFAULT_COLOR_THEME } from '@workspace/ui/themes';
 import {
   resolveTheme,
   setAppearance,
@@ -17,7 +17,7 @@ import { chooseLanguage } from '../../app/language.ts';
 import { navigate } from '../../app/navigation.ts';
 import { t } from '../../i18n/index.ts';
 import { Group, Rows } from '../Page.tsx';
-import { MenuFrame, MenuRow } from './MenuLayer.tsx';
+import { MenuFrame, MenuRow } from './MenuFrame.tsx';
 
 export const themeChoiceName = (c: ThemeChoice): string => t(`appearance.theme.${c}`);
 

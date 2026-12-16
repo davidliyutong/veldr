@@ -4,7 +4,8 @@
 // Single-pipe Transport (`control === events === bulk`) with binary ArrayBuffer
 // frames and `bufferedAmount` backpressure/drain handling.
 
-import { MIN_MAX_MESSAGE, MobileTransportError, type Lane, type Transport } from './transport.ts';
+import { sliceUtf8Head } from '@workspace/client-core/bytes';
+import { DEFAULT_PENDING_BYTES, LaneReceiver, MIN_MAX_MESSAGE, MobileTransportError, type Lane, type Transport } from './transport.ts';
 
 export interface BrowserWebSocketLike {
   readonly readyState: number;
@@ -22,6 +23,7 @@ export type WebSocketFactory = (url: string) => BrowserWebSocketLike;
 
 export interface BrowserWssConnectOptions {
   readonly url: string;
+  readonly signal?: AbortSignal;
   readonly maxMessage?: number;
   readonly handshakeTimeoutMs?: number;
   readonly highWaterMark?: number;
@@ -51,7 +53,23 @@ export function validateBrowserWssUrl(rawUrl: string): string {
   return parsed.toString();
 }
 
-function defaultWebSocketFactory(url: string): BrowserWebSocketLike {
+export function closeBrowserSocket(ws: BrowserWebSocketLike, reason: string) {
+  ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+  try {
+    // The close frame has room for 123 UTF-8 bytes after the status code.
+    if (ws.readyState <= WS_OPEN) ws.close(1000, sliceUtf8Head(reason, 120));
+  } catch {
+    // The socket may already be closing.
+  }
+}
+
+export function binaryFrame(data: unknown) {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+  return null;
+}
+
+export function defaultWebSocketFactory(url: string): BrowserWebSocketLike {
   if (typeof WebSocket === 'undefined') {
     throw new MobileTransportError('ws_unavailable', 'Browser WebSocket API is unavailable');
   }
@@ -71,60 +89,46 @@ export function connectBrowserWssTransport(opts: BrowserWssConnectOptions): Prom
   const factory = opts.createWebSocket ?? defaultWebSocketFactory;
 
   return new Promise<Transport>((resolve, reject) => {
-    let opened = false;
-    let closed = false;
-    let paused = false;
+    opts.signal?.throwIfAborted();
+    let phase: 'connecting' | 'open' | 'closed' = 'connecting';
     let drainTimer: ReturnType<typeof setInterval> | null = null;
-    let receiver: ((msg: Uint8Array) => void) | null = null;
-    const preQueue: Uint8Array[] = [];
+    const inbox = new LaneReceiver(() => finishClose('pre_handler_overflow'), Math.max(maxMessage * 16, DEFAULT_PENDING_BYTES));
     const drainListeners = new Set<() => void>();
     const closeListeners = new Set<(reason: string) => void>();
 
-    let ws: BrowserWebSocketLike;
+    let socket: BrowserWebSocketLike | undefined;
     try {
-      ws = factory(validatedUrl);
-      ws.binaryType = 'arraybuffer';
+      socket = factory(validatedUrl);
+      socket.binaryType = 'arraybuffer';
     } catch (err) {
+      if (socket) closeBrowserSocket(socket, 'connect_failed');
       reject(new MobileTransportError('connect_failed', err instanceof Error ? err.message : String(err)));
       return;
     }
 
-    const handshakeTimer =
-      timeoutMs > 0
-        ? setTimeout(() => {
-            if (!opened && !closed) {
-              closed = true;
-              try {
-                ws.close(1000, 'handshake_timeout');
-              } catch {
-                // ignore
-              }
-              reject(new MobileTransportError('handshake_timeout', `WSS connection timed out after ${timeoutMs}ms`));
-            }
-          }, timeoutMs)
-        : null;
-
-    const clearTimers = () => {
-      if (handshakeTimer !== null) clearTimeout(handshakeTimer);
-      if (drainTimer !== null) {
-        clearInterval(drainTimer);
-        drainTimer = null;
-      }
+    const ws = socket;
+    let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => finishClose('aborted', opts.signal?.reason);
+    const endHandshake = () => {
+      clearTimeout(handshakeTimer);
+      opts.signal?.removeEventListener('abort', onAbort);
+    };
+    const stopPolling = () => {
+      if (drainTimer !== null) clearInterval(drainTimer);
+      drainTimer = null;
     };
 
-    const finishClose = (reason: string) => {
-      if (closed) return;
-      closed = true;
-      clearTimers();
-      preQueue.length = 0;
+    const finishClose = (reason: string, failure?: unknown) => {
+      if (phase === 'closed') return;
+      const opening = phase === 'connecting';
+      phase = 'closed';
+      if (opening) endHandshake();
+      stopPolling();
+      inbox.close();
       drainListeners.clear();
-      try {
-        if (ws.readyState === WS_OPEN) ws.close(1000, reason.slice(0, 120));
-      } catch {
-        // ignore
-      }
-      if (!opened) {
-        reject(new MobileTransportError('connect_failed', `WSS connection closed before open: ${reason}`));
+      closeBrowserSocket(ws, reason);
+      if (opening) {
+        reject(failure ?? new MobileTransportError('connect_failed', `WSS connection closed before open: ${reason}`));
         return;
       }
       const list = [...closeListeners];
@@ -133,26 +137,20 @@ export function connectBrowserWssTransport(opts: BrowserWssConnectOptions): Prom
     };
 
     const pollDrain = () => {
-      if (closed || !paused) return;
-      if (ws.bufferedAmount <= lowWater) {
-        paused = false;
-        if (drainTimer !== null) {
-          clearInterval(drainTimer);
-          drainTimer = null;
-        }
+      if (drainTimer !== null && ws.bufferedAmount <= lowWater) {
+        stopPolling();
         for (const fn of [...drainListeners]) fn();
       }
     };
 
     const lane: Lane = {
       send(msg: Uint8Array): boolean {
-        if (closed || ws.readyState !== WS_OPEN) return false;
+        if (phase !== 'open' || ws.readyState !== WS_OPEN) return false;
         if (msg.byteLength > maxMessage) {
           throw new MobileTransportError('message_too_large', `Message ${msg.byteLength} exceeds maxMessage ${maxMessage}`);
         }
         ws.send(msg);
         if (ws.bufferedAmount >= highWater) {
-          paused = true;
           if (drainTimer === null) {
             drainTimer = setInterval(pollDrain, 16);
           }
@@ -161,14 +159,9 @@ export function connectBrowserWssTransport(opts: BrowserWssConnectOptions): Prom
         return true;
       },
       onDrain(fn: () => void): void {
-        drainListeners.add(fn);
+        if (phase !== 'closed') drainListeners.add(fn);
       },
-      onMessage(fn: (msg: Uint8Array) => void): void {
-        receiver = fn;
-        while (!closed && preQueue.length > 0 && receiver) {
-          receiver(preQueue.shift()!);
-        }
-      },
+      onMessage: inbox.onMessage,
     };
 
     const transport: Transport = {
@@ -179,7 +172,7 @@ export function connectBrowserWssTransport(opts: BrowserWssConnectOptions): Prom
         finishClose(reason);
       },
       onClose(fn) {
-        if (closed) {
+        if (phase === 'closed') {
           queueMicrotask(() => fn('closed'));
           return;
         }
@@ -188,20 +181,16 @@ export function connectBrowserWssTransport(opts: BrowserWssConnectOptions): Prom
     };
 
     ws.onopen = () => {
-      if (closed) return;
-      opened = true;
-      if (handshakeTimer !== null) clearTimeout(handshakeTimer);
+      if (phase !== 'connecting') return;
+      phase = 'open';
+      endHandshake();
       resolve(transport);
     };
 
     ws.onmessage = (ev) => {
-      if (closed) return;
-      let bytes: Uint8Array | null = null;
-      if (ev.data instanceof ArrayBuffer) {
-        bytes = new Uint8Array(ev.data);
-      } else if (ArrayBuffer.isView(ev.data)) {
-        bytes = new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength).slice();
-      } else {
+      if (phase === 'closed') return;
+      const bytes = binaryFrame(ev.data);
+      if (!bytes) {
         // Non-binary frames are protocol violations on hublink WSS.
         finishClose('unexpected_text_frame');
         return;
@@ -210,16 +199,24 @@ export function connectBrowserWssTransport(opts: BrowserWssConnectOptions): Prom
         finishClose('message_too_large');
         return;
       }
-      if (receiver) receiver(bytes);
-      else preQueue.push(bytes);
+      inbox.push(bytes);
     };
 
     ws.onerror = () => {
-      if (!opened) finishClose('tls_or_network_error');
+      if (phase === 'connecting') finishClose('tls_or_network_error');
     };
 
     ws.onclose = (ev) => {
       finishClose(ev?.reason || `ws_close_${ev?.code ?? 1006}`);
     };
+
+    if (opts.signal?.aborted) return onAbort();
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+    if (timeoutMs > 0)
+      handshakeTimer = setTimeout(
+        () =>
+          finishClose('handshake_timeout', new MobileTransportError('handshake_timeout', `WSS connection timed out after ${timeoutMs}ms`)),
+        timeoutMs,
+      );
   });
 }

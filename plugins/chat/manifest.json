@@ -1,0 +1,18 @@
+{
+  "id": "chat",
+  "order": 52,
+  "ui": "lazy",
+  "providerOrder": 0,
+  "hub": "provided",
+  "operation": "chat",
+  "hubOrder": 54,
+  "machine": true,
+  "machineOrder": 160,
+  "shortcuts": [
+    {
+      "id": "chat.new",
+      "section": "tab",
+      "order": 40
+    }
+  ]
+}

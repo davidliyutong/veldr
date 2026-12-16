@@ -14,12 +14,13 @@
 // (mode 0755; for the integration tests' HC_TEST_BIN), and stages nothing.
 // --version prints the pinned version.
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { Parser, type ReadEntry } from 'tar';
-import { EXECUTABLE, LICENSE, MAX_EXECUTABLE, MAX_NOTICE, NOTICES, VERSION, forPlatform, urlOf, type Artifact } from './hcdist.ts';
+import { pinnedArchive, readArchive, type DownloadTransport } from './download.ts';
+import { EXECUTABLE, LICENSE, MAX_EXECUTABLE, MAX_NOTICE, NOTICES, VERSION, forPlatform, type Artifact } from './hcdist.ts';
 
 const REPO = join(import.meta.dir, '..', '..');
 const CACHE_DIR = join(REPO, 'dist', 'hc');
@@ -95,28 +96,10 @@ function writeFile(path: string, data: Uint8Array, mode = 0o644): void {
   }
 }
 
-/** The archive of a, downloaded into the cache unless a verified copy is
- * there. */
-async function fetchArchive(a: Artifact): Promise<Buffer> {
-  const path = join(CACHE_DIR, a.name);
-  if (existsSync(path)) {
-    const b = readFileSync(path);
-    if (sha256(b) === a.sha256) return b;
-  }
-  const url = urlOf(a);
-  const res = await fetch(url, { signal: AbortSignal.timeout(5 * 60_000) });
-  if (!res.ok || !res.body) throw new Error(`GET ${url}: ${res.status} ${res.statusText}`);
-  const chunks: Uint8Array[] = [];
-  let n = 0;
-  for await (const c of res.body) {
-    n += c.length;
-    if (n > MAX_ARCHIVE) throw new Error(`GET ${url}: more than ${MAX_ARCHIVE} bytes`);
-    chunks.push(c);
-  }
-  const b = Buffer.concat(chunks);
-  verify(a, b);
-  writeFile(path, b);
-  return b;
+/** Keep the same on-disk cache as earlier builds. */
+export async function fetchArchive(a: Artifact, cacheDir = CACHE_DIR, transport?: DownloadTransport): Promise<Buffer> {
+  const path = await pinnedArchive(a, { cacheDir, maxBytes: MAX_ARCHIVE, timeoutMs: 5 * 60_000, transport });
+  return readArchive(path, MAX_ARCHIVE);
 }
 
 /** Writes the verified executable of one platform to path (mode 0755). */

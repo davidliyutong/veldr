@@ -1,0 +1,16 @@
+{
+  "id": "transfers",
+  "order": 4,
+  "ui": "startup",
+  "messageNamespaces": ["downloads"],
+  "hub": "provided",
+  "operation": "files",
+  "hubOrder": 30,
+  "shortcuts": [
+    {
+      "id": "transfers.show",
+      "section": "view",
+      "order": 130
+    }
+  ]
+}

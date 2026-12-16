@@ -5,7 +5,8 @@ import type { BigIntStats } from 'node:fs';
 import { posix } from 'node:path';
 import { byId } from '#shared/agents/kinds.ts';
 import { SessionFrom, type CandidateReason } from '#shared/proto/agentproto/index.ts';
-import type { FileId, Files } from './files.ts';
+import type { FileId } from '#shared/host/regular.ts';
+import type { Files } from './files.ts';
 
 /** The foreground program of a terminal, as the terminal core reports it. */
 export interface Proc {
@@ -14,37 +15,27 @@ export interface Proc {
   cwd: string;
 }
 
-/** A session and how it was found (agentproto's SessionFrom). */
-export interface Found {
+export type FileSession = {
   id: string;
-  source: string;
-}
+  source: typeof SessionFrom.FD | typeof SessionFrom.Recent;
+  ownerPid: number;
+};
 
+export type ResolvedSession =
+  | FileSession
+  | { id: string; source: typeof SessionFrom.Argv | typeof SessionFrom.PID | typeof SessionFrom.Start | typeof SessionFrom.Hook };
+
+export type Found = ResolvedSession | { id: string; source: typeof SessionFrom.User } | { id: ''; source: '' };
 export const NO_SESSION: Found = Object.freeze({ id: '', source: '' });
-
-/** Sources that identify the terminal's own session (never a guess): the
- * exact ones (agentproto's EXACT_SESSION_SOURCES) and the confident
- * heuristics (start, recent), which the page shows as correctable. */
-export const UNAMBIGUOUS_SOURCES: ReadonlySet<string> = new Set([
-  SessionFrom.Argv,
-  SessionFrom.PID,
-  SessionFrom.FD,
-  SessionFrom.Start,
-  SessionFrom.Hook,
-  SessionFrom.Recent,
-]);
-
-/** Whether source unambiguously identifies the terminal's session. */
-export const isUnambiguousSource = (source: string): boolean => UNAMBIGUOUS_SOURCES.has(source);
 
 /** Strict session resolution outcome: renders transcripts only on 'resolved',
  * offers the candidates on 'ambiguous', and waits on 'none'. seen, when a
  * driver tells it, holds the root sessions of the directory its heuristic
  * looked at (made or written since the process started): one that was not
  * there when the user chose a session is a session started since, which
- * ends that choice (features/agents/machine/choices.ts). */
+ * ends that choice (plugins/agents/machine/choices.ts). */
 export type ResolutionResult =
-  | { status: 'resolved'; found: Found; seen?: readonly string[] }
+  | { status: 'resolved'; found: ResolvedSession; seen?: readonly string[] }
   | { status: 'ambiguous'; found: null; reason: 'peers' | 'multiple_sessions'; candidates?: number; seen?: readonly string[] }
   | { status: 'none'; found: null; seen?: readonly string[] };
 
@@ -84,6 +75,7 @@ export const Format = {
   Agy: 'agy',
   Kimi: 'kimi',
   Grok: 'grok',
+  Pi: 'pi',
   OpenCode: 'opencode',
 } as const;
 export type Format = (typeof Format)[keyof typeof Format];

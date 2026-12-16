@@ -1,19 +1,19 @@
 // Public constants, options and internal session types for HublinkServer.
+import { SAVE_PRECONDITIONS_CAPABILITY } from '#shared/proto/hublink/hello.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import {
   DEFAULT_MAX_SESSION_REASSEMBLY_BYTES as MUX_DEFAULT_MAX_SESSION_REASSEMBLY_BYTES,
   DEFAULT_MAX_SESSION_RECV_BYTES as MUX_DEFAULT_MAX_SESSION_RECV_BYTES,
   DEFAULT_MAX_STREAM_RECV_BYTES as MUX_DEFAULT_MAX_STREAM_RECV_BYTES,
 } from '#shared/proto/hublink/mux.ts';
-import { PAIRING_CODE_CAPABILITY, type PairReplyError } from '#shared/proto/hublink/pairing.ts';
+import { PAIRING_CODE_CAPABILITY, type PairReplyError } from '#shared/proto/pairing/request.ts';
 import type { HublinkSession } from '#shared/proto/hublink/session.ts';
 import type { Transport, TransportKind } from '#shared/proto/hublink/transport.ts';
 import type { Access, PairCodeTransport } from '../../access/index.ts';
 import type { Audit } from '../../audit.ts';
-import type { Store as Settings } from '../../config/settings/index.ts';
-import type { HubIdentity, PairedDevice, PairedDevices } from '../../devices/index.ts';
+import type { HubIdentity, PairedDevice } from '../../devices/index.ts';
 import type { Hub } from '../../hub.ts';
-import { FORWARD_CAPABILITY, type ActiveForward, type ForwardDialer } from '../forward.ts';
+import { FORWARD_CAPABILITY } from '../forward.ts';
 
 export const PAIRING_REQUEST_CAPABILITY = 'pairing.request';
 export const VAULT_PROOF_CAPABILITY = 'vault.proof';
@@ -27,6 +27,7 @@ export const HUBLINK_SERVER_CAPS: readonly string[] = [
   PAIRING_CODE_CAPABILITY,
   VAULT_PROOF_CAPABILITY,
   BROWSER_CONTROL_CAPABILITY,
+  SAVE_PRECONDITIONS_CAPABILITY,
 ];
 
 export const DEFAULT_MAX_SESSIONS = 8;
@@ -69,7 +70,6 @@ export const HublinkCloseReason = {
   MaxPairingSessions: 'max_pairing_sessions',
   SshDisabled: 'ssh_disabled',
   DeviceRevoked: 'device_revoked',
-  UserDisabled: 'user_disabled',
   PairingTimeout: 'pairing_timeout',
   /** The device was paired with a code: its next handshake opens a normal session. */
   Paired: 'paired',
@@ -102,9 +102,17 @@ export type HandshakeBudget = (typeof HandshakeBudget)[keyof typeof HandshakeBud
 
 export const budgetOf = (entry: Entry): HandshakeBudget => (entry === 'network' ? HandshakeBudget.Network : HandshakeBudget.Socket);
 
-/** The transport a pairing code's claim came over, as administrators see it. */
 export const claimTransportOf = (kind: TransportKind): PairCodeTransport =>
   kind === 'wss' ? 'wss' : kind === 'memory' ? 'memory' : 'socket';
+
+export function decodeOpenObject(bytes: Uint8Array): Record<string, unknown> | undefined {
+  try {
+    const value = JSON.parse(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8'));
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  } catch {
+    // Callers choose the protocol error for the session kind.
+  }
+}
 
 /** A refused pair request: every reply on the pair stream names the hub
  * (its id, the pairing offer's `hub`), refusals too. */
@@ -121,10 +129,8 @@ export const remoteHost = (remote: string | undefined): string => (remote ? remo
 export interface HublinkServerOptions {
   readonly hub: Hub;
   readonly identity: HubIdentity;
-  readonly devices: PairedDevices;
   readonly access: Access;
   readonly audit: Audit;
-  readonly settings?: Settings;
   readonly logger: Logger;
   readonly build?: string;
   /** Allow unknown devices to submit a pending pair request without a code
@@ -162,28 +168,31 @@ export interface HublinkServerOptions {
   readonly probeMisses?: number;
   /** How long a replacing session has to answer its confirmation PING in ms. Default: 10000. */
   readonly replaceConfirmMs?: number;
-  /** Dials machine loopback TCP ports for `forward` streams. */
-  readonly dialForward?: ForwardDialer;
 }
 
-export interface ActiveSession {
+interface SessionBase {
   readonly session: HublinkSession;
   readonly entry: Entry;
-  readonly device?: PairedDevice;
-  readonly peerPubkeyHex: string;
   readonly abort: AbortController;
   readonly remote?: string;
-  readonly forwards: Set<ActiveForward>;
+  stopProbe?: () => void;
+}
+
+// Pairing never upgrades an open session. A new Noise handshake binds the device.
+export interface PairingSession extends SessionBase {
+  readonly device: null;
+  readonly peerPubkeyHex: string;
+  pairingTimer?: ReturnType<typeof setTimeout>;
+  codeAttempted: boolean;
+}
+
+export interface DeviceSession extends SessionBase {
+  readonly device: PairedDevice;
   activeRequests: number;
   activeChannels: number;
   activeForwards: number;
-  pairingTimer?: ReturnType<typeof setTimeout>;
-  /** Stops the session's liveness probes. */
-  stopProbe?: () => void;
-  /** A pair request with a code was made on this session (one is taken). */
-  codeAttempted?: boolean;
-  /** Whether the client shows its app (`PUT /api/push/presence`, Peer.presence);
-   * a session starts shown. */
+  /** A mobile session starts in the foreground until it reports otherwise. */
   foreground: boolean;
-  closed: boolean;
 }
+
+export type ActiveSession = PairingSession | DeviceSession;

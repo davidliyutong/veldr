@@ -7,7 +7,7 @@ import {
   decodeNotificationTarget,
   type DesktopNotificationOptions,
   type NotificationTarget,
-} from '../../web/src/host/contract';
+} from '@workspace/desktop-contract';
 
 export const MAX_NOTIFY_TITLE = CONTRACT_LIMITS.maxNotifyTitle;
 export const MAX_NOTIFY_BODY = CONTRACT_LIMITS.maxNotifyBody;

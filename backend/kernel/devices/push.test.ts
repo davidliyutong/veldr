@@ -9,7 +9,6 @@
 import { describe, expect, test } from 'bun:test';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { generateHpkeKeyPair, openPushNotification, type HpkeGeneratedKeyPair, type PushNotificationPayload } from '#shared/push/index.ts';
-import { Access } from '../access/index.ts';
 import { PairedDevices } from './index.ts';
 import { HubPushNotifier } from './push.ts';
 
@@ -21,7 +20,7 @@ interface Sent {
   body: { routingId: string; eventId: string; ciphertext: string };
 }
 
-async function rig(opts: { grants?: ConstructorParameters<typeof Access>[0]; layout?: unknown; presence?: boolean } = {}) {
+async function rig(opts: { layout?: unknown; presence?: boolean } = {}) {
   let now = 1_700_000_000_000;
   const sent: Sent[] = [];
   let reply: (body: Sent['body']) => Response | Promise<Response> = () => new Response(JSON.stringify({ accepted: true }), { status: 202 });
@@ -32,7 +31,6 @@ async function rig(opts: { grants?: ConstructorParameters<typeof Access>[0]; lay
   const layout = { doc: { name: 'layout', version: 1, value: opts.layout } as unknown, fail: null as Error | null, reads: 0 };
   let changed: ((m?: string) => void) | undefined;
   const logs: string[] = [];
-  const access = new Access(opts.grants ?? [{ subject: 'owner', tag: '*', level: 'operate' }]);
   const devices = new PairedDevices();
   const phoneKeys: HpkeGeneratedKeyPair = await generateHpkeKeyPair();
   const phone = devices.register({
@@ -47,7 +45,6 @@ async function rig(opts: { grants?: ConstructorParameters<typeof Access>[0]; lay
     hubId: 'hub_1',
     hubName: () => 'studio',
     devices,
-    access,
     relay: () => state.relay,
     inUse: () => state.inUse,
     ...(opts.presence === false
@@ -111,7 +108,6 @@ async function rig(opts: { grants?: ConstructorParameters<typeof Access>[0]; lay
   return {
     notifier,
     devices,
-    access,
     phone,
     addPhone,
     sent,
@@ -258,13 +254,8 @@ describe('HubPushNotifier', () => {
     expect(new Set(r.sent.map((s) => s.body.eventId)).size).toBe(3);
   });
 
-  test('sends nothing without a signed-in Cloud, to a revoked phone, to one in use, or about machines its user may not view', async () => {
-    const r = await rig({ grants: [{ subject: 'owner', tag: 'machine:m2', level: 'view' }] });
-    r.chatNote('c1', 'blocked');
-    await r.notifier.idle();
-    expect(r.sent).toHaveLength(0);
-
-    r.access.setGrant({ subject: 'owner', tag: '*', level: 'view' });
+  test('sends nothing without a signed-in Cloud, to a revoked phone or to one in use', async () => {
+    const r = await rig();
     r.state.relay = null;
     r.chatNote('c2', 'blocked');
     await r.notifier.idle();
@@ -517,7 +508,7 @@ describe('HubPushNotifier and a phone in use', () => {
     expect(r.devices.get(ipad.id)).toBeDefined();
   });
 
-  test('what was held is told only where the layout, the mutes and the grants still let it', async () => {
+  test('what was held is told only where the layout and the mutes still let it', async () => {
     const r = await rig({ layout: layoutOf() });
     r.use(true);
     r.notifier.chatStates('m1', [
@@ -537,19 +528,6 @@ describe('HubPushNotifier and a phone in use', () => {
     await r.notifier.idle();
     expect(ids(r)).toEqual(['chat.hub_1.m1.c1.blocked.1', expect.stringMatching(/^term\.hub_1\.m1\._1\.blocked\./)]);
 
-    // The user loses the machine meanwhile: a block in no pane, told otherwise, is not.
-    r.use(true);
-    r.notifier.chatStates('m1', [{ id: 'c7', seq: 7, status: 'blocked' }]);
-    r.chatNote('c7', 'blocked');
-    await r.notifier.idle();
-    r.access.setGrant({ subject: 'owner', tag: 'machine:m2', level: 'view' });
-    r.access.deleteGrant('owner', '*');
-    r.use(false);
-    await r.notifier.idle();
-    expect(r.sent).toHaveLength(2);
-
-    // With the grant back, the same kind of block is told.
-    r.access.setGrant({ subject: 'owner', tag: '*', level: 'view' });
     r.use(true);
     r.notifier.chatStates('m1', [{ id: 'c6', seq: 6, status: 'blocked' }]);
     r.chatNote('c6', 'blocked');

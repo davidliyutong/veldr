@@ -27,13 +27,13 @@ jobs:
           fetch-depth: 0
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          package_json_file: web/package.json
+          package_json_file: renderer/package.json
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: pnpm
           cache-dependency-path: |
-            web/pnpm-lock.yaml
+            renderer/pnpm-lock.yaml
             desktop/pnpm-lock.yaml
             e2e/pnpm-lock.yaml
             backend/pnpm-lock.yaml
@@ -59,6 +59,8 @@ jobs:
           VERSION: ${{ github.ref_name }}
           WITH_WINDOWS: 1
           SKIP_AI_RUNTIME: 1
+      - name: Run the packaged Linux node and terminal
+        run: bash e2e/machines/payloads/machine-node/archive.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archives
@@ -76,8 +78,8 @@ jobs:
         with:
           name: ui
           path: |
-            web/dist
-            !web/dist/**/*.map
+            renderer/dist
+            !renderer/dist/**/*.map
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

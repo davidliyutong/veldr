@@ -1,9 +1,8 @@
 import { afterEach, describe, expect, jest, test } from 'bun:test';
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { PassThrough } from 'node:stream';
-import { discard } from '#shared/lib/log.ts';
 import { UNIX_PATH_BYTES } from '#shared/host/hostdirs.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { CancelCode } from '#shared/proto/hublink/frame.ts';
@@ -15,58 +14,41 @@ import {
   PAIRING_CODE_CAPABILITY,
   PairingErrorCode,
   keyFingerprint,
+  submitHublinkPairRequest,
   submitPairCode,
   type PairReplyPending,
   type PairRequestMessage,
-} from '#shared/proto/hublink/pairing.ts';
+} from '#shared/proto/pairing/request.ts';
 import { openClientSession, type HublinkSession } from '#shared/proto/hublink/session.ts';
 import { connectSocket } from '#shared/proto/hublink/socket.ts';
 import type { Transport } from '#shared/proto/hublink/transport.ts';
-import { Access, DEFAULT_GRANTS, DEFAULT_MAX_PAIRING_SESSIONS, MAX_PENDING_PAIR_REQUESTS, PAIR_CODE_APPROVAL_MS } from '../access/index.ts';
-import { auditLog } from '../audit.ts';
-import { Keybindings } from '../config/keybindings/index.ts';
-import { hubModules } from '../config/registry.ts';
-import { Settings } from '../config/settings/index.ts';
-import { PairedDevices, ephemeralHubIdentity } from '../devices/index.ts';
-import { createHub } from '../hub.ts';
-import { Guard } from '../http/guard.ts';
-import { Machines } from '../machines/manager.ts';
-import { Registry } from '../machines/registry.ts';
+import { DEFAULT_MAX_PAIRING_SESSIONS, MAX_PENDING_PAIR_REQUESTS, PAIR_CODE_APPROVAL_MS } from '../access/index.ts';
 import { waitFor } from '../testing.ts';
-import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
 import {
   AUX_CHUNK,
-  DEFAULT_MAX_SESSIONS,
-  FORWARD_CAPABILITY,
-  HublinkCloseReason,
-  HublinkServer,
   MAX_BODY_CHUNK,
   bridgeRequest,
-  callSocketOwner,
-  clientSocketPathForBase,
   openHublinkChannel,
   openHublinkForward,
   sendHublinkRequest,
   serveHublinkRequest,
-  submitHublinkPairRequest,
+} from '#shared/proto/hublink/bridge.ts';
+import {
+  DEFAULT_MAX_SESSIONS,
+  FORWARD_CAPABILITY,
+  HublinkCloseReason,
+  callSocketOwner,
+  clientSocketPathForBase,
   type ForwardDialer,
   type HublinkServerOptions,
 } from './index.ts';
+import { gpu, local, testHublink } from './testing.ts';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   jest.useRealTimers();
-  while (cleanups.length > 0) {
-    const fn = cleanups.pop()!;
-    await fn();
-  }
+  while (cleanups.length) await cleanups.pop()!();
 });
-
-const tempDir = () => {
-  const d = mkdtempSync(join(tmpdir(), 'hl-test-'));
-  cleanups.push(() => rmSync(d, { recursive: true, force: true }));
-  return d;
-};
 
 const memoryTransportPair = () => {
   const { client, server } = createMemoryTransportPair();
@@ -82,68 +64,21 @@ const clientHello = (build = 'desktop-test-1'): Hello => ({
 
 function makeTestRig(
   opts: {
-    access?: Access;
-    dialForward?: ForwardDialer;
+    now?: () => number;
     serverOpts?: Partial<HublinkServerOptions>;
-    specs?: Array<{ id: string; label: string; kind: 'local' | 'ssh'; target?: string; enabled: boolean }>;
-    beforeRoutes?: (hub: ReturnType<typeof createHub>) => void;
+    dialForward?: ForwardDialer;
+    beforeRoutes?: (hub: ReturnType<typeof testHublink>['hub']) => void;
   } = {},
 ) {
-  const records: Array<Record<string, unknown>> = [];
-  const audit = auditLog((line) => records.push(JSON.parse(line) as Record<string, unknown>));
-  const access = opts.access ?? new Access();
-  const identity = ephemeralHubIdentity();
-  const devices = new PairedDevices();
-  const features = describedFeatures();
-  const settings = new Settings('', { modules: hubModules(features) });
-  const specs = opts.specs ?? [
-    { id: 'local', label: 'Local', kind: 'local', enabled: true },
-    { id: 'm1', label: 'GPU Box', kind: 'ssh', target: 'gpu.example', enabled: true },
-  ];
-  const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], logger: discard }),
-    audit,
-    access,
-    logger: discard,
-    machines: new Machines({
-      specs,
-      registry: Registry.memory(),
-      logger: discard,
-      dial: () => Promise.reject(new Error('offline')),
-    }),
-    settings,
-    features,
-  });
-  opts.beforeRoutes?.(hub);
-  const stopRoutes = hostRoutes(hub, {
-    settings,
-    keybindings: new Keybindings(''),
-    identity,
-    devices,
-    online: () => server.onlineDeviceIds(),
-    sshLogin: false,
-  });
-  const server: HublinkServer = new HublinkServer({
-    hub,
-    identity,
-    devices,
-    access,
-    audit,
-    settings,
-    logger: discard,
-    dialForward: opts.dialForward,
-    ...opts.serverOpts,
-  });
-  cleanups.push(async () => {
-    await server.close();
-    stopRoutes();
-  });
-  return { hub, access, identity, devices, server, records, settings };
+  const rig = testHublink({ now: opts.now, serverOpts: opts.serverOpts, dialForward: opts.dialForward, specs: [local, gpu] });
+  opts.beforeRoutes?.(rig.hub);
+  cleanups.push(rig.mount());
+  return rig;
 }
 
 describe.skipIf(process.platform === 'win32')('client.sock, socket-owner scope, and dial isolation', () => {
   test.skipIf(process.platform === 'win32')('client.sock uses Doc 40 short runtime path with 0600 permissions', async () => {
-    const base = join(tempDir(), '.veldr-test');
+    const base = join(tempDir('hl-test-'), '.veldr-test');
     const sockPath = clientSocketPathForBase(base);
     expect(Buffer.byteLength(sockPath)).toBeLessThanOrEqual(UNIX_PATH_BYTES);
 
@@ -153,39 +88,32 @@ describe.skipIf(process.platform === 'win32')('client.sock, socket-owner scope, 
   });
 
   test.skipIf(process.platform === 'win32')('direct socket-owner allows pair and devices ONLY; rejects other ops', async () => {
-    const sockPath = join(tempDir(), 'client.sock');
+    const sockPath = join(tempDir('hl-test-'), 'client.sock');
     const rig = makeTestRig();
     await rig.server.listen(sockPath);
 
     const kp = generateX25519KeyPair();
     const pubHex = Buffer.from(kp.publicKey).toString('hex');
 
-    // Pair via socket-owner succeeds and returns hubId + backend pubkey.
-    const pairRes = await callSocketOwner(sockPath, { op: 'pair', pubkey: pubHex, name: 'Work MacBook' });
-    expect(pairRes.ok).toBe(true);
-    if (!pairRes.ok) throw new Error('expected ok');
-    expect(pairRes.hubId).toBe(rig.identity.hubId);
-    expect(pairRes.pubkey).toBe(rig.identity.publicKeyHex);
-    expect(pairRes.device?.user).toBe('owner');
-    expect(pairRes.device?.deviceClass).toBe('desktop');
+    const pair = await callSocketOwner(sockPath, { op: 'pair', pubkey: pubHex, name: 'Work MacBook' });
+    if (!pair.ok) throw new Error(pair.message);
+    expect(pair).toMatchObject({
+      hubId: rig.identity.hubId,
+      pubkey: rig.identity.publicKeyHex,
+      device: { user: 'owner', deviceClass: 'desktop' },
+    });
+    expect(await callSocketOwner(sockPath, { op: 'devices', action: 'list' })).toMatchObject({ ok: true, devices: [pair.device] });
 
-    // Devices list works.
-    const listRes = await callSocketOwner(sockPath, { op: 'devices', action: 'list' });
-    expect(listRes.ok).toBe(true);
-    if (listRes.ok) expect(listRes.devices?.map((d) => d.id)).toEqual([pairRes.device!.id]);
-
-    // Any op outside pair/devices is strictly forbidden.
-    for (const badOp of ['http', 'exec', 'vault', 'access', 'terminal', 'forward']) {
-      const denied = await callSocketOwner(sockPath, { op: badOp });
-      expect(denied.ok).toBe(false);
-      if (!denied.ok) expect(denied.error).toBe('forbidden');
+    for (const op of ['http', 'exec', 'vault', 'access', 'terminal', 'forward']) {
+      // @ts-expect-error Exercise rejection of commands outside the typed protocol.
+      expect(await callSocketOwner(sockPath, { op })).toMatchObject({ ok: false, error: 'forbidden' });
     }
-    expect(rig.records.some((r) => r.event === 'denied.socket_owner' && r.op === 'vault')).toBe(true);
+    expect(rig.records().some((r) => r.event === 'denied.socket_owner' && r.op === 'vault')).toBe(true);
   });
 
   test('relayed connection (DIAL_RELAY_MAGIC) NEVER gets socket-owner', async () => {
     if (process.platform === 'win32') return;
-    const sockPath = join(tempDir(), 'client.sock');
+    const sockPath = join(tempDir('hl-test-'), 'client.sock');
     const rig = makeTestRig();
     await rig.server.listen(sockPath);
 
@@ -202,22 +130,21 @@ describe.skipIf(process.platform === 'win32')('client.sock, socket-owner scope, 
     expect(rig.devices.list()).toHaveLength(0);
   });
 
-  test('owner recovery via client.sock restores admin even when grants were removed and owner disabled', async () => {
-    if (process.platform === 'win32') return;
-    const sockPath = join(tempDir(), 'client.sock');
-    const access = new Access([]); // no wildcard admin grant!
-    access.createUser({ id: 'owner', name: 'Owner', disabled: true });
-    const rig = makeTestRig({ access });
+  test.each([false, true])("client.sock re-pairing preserves the user's identity through Noise (relayed: %s)", async (relayed) => {
+    const sockPath = join(tempDir('hl-test-'), 'client.sock');
+    const rig = makeTestRig();
     await rig.server.listen(sockPath);
 
     const kp = generateX25519KeyPair();
     const pubHex = Buffer.from(kp.publicKey).toString('hex');
+    const previous = rig.devices.register({ pubkey: pubHex, name: 'Old Mac', user: 'legacy' });
     const pairRes = await callSocketOwner(sockPath, { op: 'pair', pubkey: pubHex, name: 'Recovery Mac' });
-    expect(pairRes.ok).toBe(true);
+    expect(pairRes).toMatchObject({ ok: true, device: { id: previous.id, user: 'legacy', name: 'Recovery Mac' } });
 
-    // Connect over relayed client.sock (as `<slug> dial` does) and confirm admin access is restored.
-    const t = await connectSocket(sockPath, { relayed: true });
+    const t = await connectSocket(sockPath, { relayed });
+    const closed = Promise.withResolvers<string>();
     const session = await openClientSession(t, {
+      mux: { onClose: closed.resolve },
       hello: clientHello('desktop-recovery'),
       staticKeyPair: kp,
       serverStaticPubKey: rig.identity.staticKeyPair.publicKey,
@@ -230,21 +157,16 @@ describe.skipIf(process.platform === 'win32')('client.sock, socket-owner scope, 
       headers: { Host: `${rig.identity.hubId}.hub.localhost` },
     });
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { devices: Array<{ name: string }> };
-    expect(body.devices.map((d) => d.name)).toEqual(['Recovery Mac']);
+    expect(await res.json()).toMatchObject({ devices: [{ id: previous.id, user: 'legacy', name: 'Recovery Mac' }] });
+    expect(rig.devices.revoke(previous.id).disconnected).toBe(1);
+    expect(rig.server.activeSessionCount).toBe(0);
+    expect(await closed.promise).toBe('goaway(0): device_revoked');
   });
 });
 
 describe('Hublink sessions: auth mapping, device class, revocation, limits, and audit', () => {
-  test('routes HTTP and /ws through Hub guards with mapped user, ignores spoofed user header, enforces sameHost=false & deviceClass', async () => {
-    const access = new Access([
-      { subject: 'viewer', tag: '*', level: 'view' },
-      // Port forwarding is no operation of a viewer: operate on that plugin
-      // alone, to see sameHost below.
-      { subject: 'viewer', tag: 'plugin:browser', level: 'operate' },
-      { subject: 'mobileop', tag: '*', level: 'operate' },
-    ]);
-    const rig = makeTestRig({ access });
+  test('routes HTTP and /ws through Hub guards with mapped user, ignores spoofed user header, enforces sameHost=false', async () => {
+    const rig = makeTestRig();
 
     const viewerKp = generateX25519KeyPair();
     const viewerDev = rig.devices.register({ pubkey: viewerKp.publicKey, name: 'Viewer Laptop', user: 'viewer', deviceClass: 'desktop' });
@@ -273,9 +195,9 @@ describe('Hublink sessions: auth mapping, device class, revocation, limits, and 
       headers: { Host: host, Origin: `https://${host}`, 'Remote-User': 'admin' },
     });
     expect(cfgRes.status).toBe(200);
-    const cfg = (await cfgRes.json()) as { user: string; level: string; device_class: string };
+    const cfg = (await cfgRes.json()) as { user: string; device_class: string };
     expect(cfg.user).toBe('viewer');
-    expect(cfg.level).toBe('view');
+    expect(cfg).not.toHaveProperty('level');
     expect(cfg.device_class).toBe('desktop');
 
     // Foreign Origin is still rejected by Guard.
@@ -286,25 +208,12 @@ describe('Hublink sessions: auth mapping, device class, revocation, limits, and 
     });
     expect(badOrigin.status).toBe(403);
 
-    // The hub serves no UI files: the desktop shell has them. A paired
-    // session gets no page, whatever the path; a viewer is refused a GUI
-    // window's page before (no operation of a viewer).
+    // The desktop shell serves UI files.
     for (const path of ['/', '/index.html', '/assets/app.js', '/licenses.md']) {
       const page = await sendHublinkRequest(sess1, { method: 'GET', url: `https://${host}${path}`, headers: { Host: host } });
       expect(page.status, path).toBe(404);
       expect(((await page.json()) as { error: string }).error, path).toBe('not_found');
     }
-    const guiPage = await sendHublinkRequest(sess1, { method: 'GET', url: `https://${host}/m/m1/gui/1`, headers: { Host: host } });
-    expect([guiPage.status, ((await guiPage.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
-
-    // Mutating route rejected for viewer.
-    const mutRes = await sendHublinkRequest(sess1, {
-      method: 'PUT',
-      url: `https://${host}/api/m/m1/label`,
-      headers: { Host: host, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ label: 'Hacked' }),
-    });
-    expect(mutRes.status).toBe(403);
 
     // sameHost is always false on remote hublink sessions (local loopback forward refused).
     const fwRes = await sendHublinkRequest(sess1, {
@@ -344,7 +253,6 @@ describe('Hublink sessions: auth mapping, device class, revocation, limits, and 
     expect(wsOpened).toBe(true);
     expect(wsPong).toBe(true);
 
-    // Mobile device session: allowed bootstrap/chat/terminal, denied files & vault.
     const [c2, s2] = memoryTransportPair();
     const accept2 = rig.server.acceptTransport(s2, { relayed: true });
     const sess2 = await openClientSession(c2, {
@@ -361,13 +269,12 @@ describe('Hublink sessions: auth mapping, device class, revocation, limits, and 
       headers: { Host: host },
     });
     expect(mOk.status).toBe(200);
-    const mDenied = await sendHublinkRequest(sess2, {
+    const mobileDevices = await sendHublinkRequest(sess2, {
       method: 'GET',
-      url: `https://${host}/api/p/vault`,
+      url: 'https://' + host + '/api/devices',
       headers: { Host: host },
     });
-    expect(mDenied.status).toBe(403);
-    expect(((await mDenied.json()) as { error: string }).error).toBe('device_class_denied');
+    expect(mobileDevices.status).toBe(200);
 
     // Revoking viewerDev disconnects sess1 and its /ws channel immediately!
     const sess1Closed = new Promise<void>((r) => c1.onClose(() => r()));
@@ -390,34 +297,10 @@ describe('Hublink sessions: auth mapping, device class, revocation, limits, and 
     ).rejects.toMatchObject({ code: 'device_revoked' });
 
     // Audit records include session_open and session_close with subject, device, transport, build.
-    const openedAudit = rig.records.find((r) => r.event === 'hublink.session_open' && r.device === viewerDev.id);
-    const closedAudit = rig.records.find((r) => r.event === 'hublink.session_close' && r.device === viewerDev.id);
+    const openedAudit = rig.records().find((r) => r.event === 'hublink.session_open' && r.device === viewerDev.id);
+    const closedAudit = rig.records().find((r) => r.event === 'hublink.session_close' && r.device === viewerDev.id);
     expect(openedAudit).toMatchObject({ subject: 'viewer', device: viewerDev.id, transport: 'memory', build: 'desktop-1.2.3' });
     expect(closedAudit).toMatchObject({ subject: 'viewer', device: viewerDev.id, transport: 'memory', build: 'desktop-1.2.3' });
-  });
-
-  test('disabling a user immediately disconnects active hublink sessions', async () => {
-    const access = new Access([{ subject: 'bob', tag: '*', level: 'operate' }]);
-    access.createUser({ id: 'bob', name: 'Bob', defaultLevel: 'operate' });
-    const rig = makeTestRig({ access });
-    const kp = generateX25519KeyPair();
-    rig.devices.register({ pubkey: kp.publicKey, name: 'Bob Laptop', user: 'bob' });
-
-    const [c, s] = memoryTransportPair();
-    const accept = rig.server.acceptTransport(s, { relayed: true });
-    const sess = await openClientSession(c, {
-      hello: clientHello(),
-      staticKeyPair: kp,
-      serverStaticPubKey: rig.identity.staticKeyPair.publicKey,
-    });
-    await accept;
-    expect(rig.server.activeSessionCount).toBe(1);
-
-    const closed = new Promise<void>((r) => c.onClose(() => r()));
-    access.updateUser('bob', { disabled: true });
-    await closed;
-    expect(rig.server.activeSessionCount).toBe(0);
-    sess.close();
   });
 
   test('enforces max 8 concurrent hublink sessions and per-session stream limits', async () => {
@@ -517,14 +400,10 @@ describe('Hublink sessions: auth mapping, device class, revocation, limits, and 
   });
 });
 
-describe('P6 restricted SSH unknown-device pairing-only mode', () => {
+describe('Pairing sessions for unknown devices', () => {
   test('unknown device enters pairing mode, cannot call normal routes/channels/forwards, submits request, and works once approved', async () => {
-    const access = new Access([
-      { subject: 'admin', tag: '*', level: 'admin' },
-      { subject: 'alice', tag: 'machine:m1', level: 'operate' },
-    ]);
-    access.createUser({ id: 'alice', name: 'Alice' });
-    const rig = makeTestRig({ access });
+    const rig = makeTestRig();
+    const { access } = rig;
 
     const aliceKp = generateX25519KeyPair();
     const [c1, s1] = memoryTransportPair();
@@ -569,11 +448,9 @@ describe('P6 restricted SSH unknown-device pairing-only mode', () => {
     expect(access.listPendingPairRequests()).toHaveLength(1);
     pairingSess.close();
 
-    // Admin approves the pending pairing request mapped to alice.
-    await access.approvePairRequest(pr.request.id, 'alice');
+    access.approvePairRequest(pr.request.id);
     expect(access.listPendingPairRequests()).toHaveLength(0);
 
-    // Alice reconnects and now enters normal mode mapped to user 'alice'!
     const [c2, s2] = memoryTransportPair();
     const acc2 = rig.server.acceptTransport(s2, { relayed: true });
     const normalSess = await openClientSession(c2, {
@@ -588,15 +465,11 @@ describe('P6 restricted SSH unknown-device pairing-only mode', () => {
     const host = `${rig.identity.hubId}.hub.veldr.localhost`;
     const capsRes = await sendHublinkRequest(normalSess, {
       method: 'GET',
-      url: `https://${host}/api/access/capabilities`,
+      url: `https://${host}/api/backend/config`,
       headers: { Host: host },
     });
     expect(capsRes.status).toBe(200);
-    const caps = (await capsRes.json()) as { user: string; machines: Record<string, { canOperate: boolean }> };
-    expect(caps.user).toBe('alice');
-    expect(caps.machines.m1?.canOperate).toBe(true);
-    // A machine it holds no level on is none it knows of.
-    expect(caps.machines.local).toBeUndefined();
+    expect(await capsRes.json()).toMatchObject({ user: 'owner', device_class: 'desktop', client: 'remote' });
   });
 
   test('enforces 16 pending pair request cap across unknown devices', async () => {
@@ -783,7 +656,7 @@ describe('Hublink policy: relays, pairing by transport, the pairing session cap,
   test.skipIf(process.platform === 'win32')(
     'stopListening removes client.sock and refuses new connections while open sessions go on',
     async () => {
-      const sockPath = join(tempDir(), 'client.sock');
+      const sockPath = join(tempDir('hl-test-'), 'client.sock');
       const rig = makeTestRig();
       const kp = generateX25519KeyPair();
       rig.devices.register({ pubkey: kp.publicKey, name: 'Desk', user: 'owner' });
@@ -821,21 +694,25 @@ describe('pairing codes over a hublink session', () => {
   /** A rig whose Access runs on a clock the test moves, with pairing codes on. */
   function codeRig(serverOpts: Partial<HublinkServerOptions> = {}) {
     const clock = { now: 1_800_000_000_000 };
-    const rig = makeTestRig({ access: new Access(DEFAULT_GRANTS, { now: () => clock.now }), serverOpts });
+    const rig = makeTestRig({ now: () => clock.now, serverOpts });
     rig.server.setPolicy({ pairingCode: true });
     return { ...rig, clock };
   }
 
-  test('a claim shows the administrator only an address the hub observed, never one the device names', async () => {
+  test('a claim shows only the address observed by the hub', async () => {
     const rig = codeRig();
-    const relayed = rig.access.issuePairCode({ user: 'owner', deviceClass: 'mobile', issuer: 'admin' });
+    const relayed = rig.access.issuePairCode({ deviceClass: 'mobile', issuer: 'admin' });
     const sess = await dial(rig, generateX25519KeyPair(), 'relay').opening;
     expect(sess.mode).toBe('pairing');
     const claimed = new Promise<void>((resolve) => {
-      void submitPairCode(sess, { ...pairRequest(relayed.secret), remote: '10.0.0.5:22 (the admin laptop)' } as PairRequestMessage, {
-        timeoutMs: 5000,
-        onPending: () => resolve(),
-      }).catch(() => undefined);
+      void submitPairCode(
+        sess,
+        { ...pairRequest(relayed.secret), remote: '10.0.0.5:22 (the admin laptop)' },
+        {
+          timeoutMs: 5000,
+          onPending: () => resolve(),
+        },
+      ).catch(() => undefined);
     });
     await claimed;
     const claim = rig.access.pairCodes.get(relayed.view.id)!.claim!;
@@ -843,9 +720,9 @@ describe('pairing codes over a hublink session', () => {
     expect(claim.remote).toBeUndefined();
   });
 
-  test('a device presents a code, waits pending, and is paired when the administrator approves', async () => {
+  test('a device that presents a code waits for approval before pairing', async () => {
     const rig = codeRig();
-    const { view, secret } = rig.access.issuePairCode({ user: 'owner', deviceClass: 'mobile', issuer: 'admin' });
+    const { view, secret } = rig.access.issuePairCode({ deviceClass: 'mobile', issuer: 'admin' });
     const kp = generateX25519KeyPair();
     const d = dial(rig, kp, 'wss');
     const sess = await d.opening;
@@ -856,7 +733,6 @@ describe('pairing codes over a hublink session', () => {
       timeoutMs: 5000,
       onPending: (p) => {
         pending.push(p);
-        // The administrator compares the fingerprint, then approves.
         const claimed = rig.access.pairCodes.get(view.id)!;
         expect(claimed.state).toBe('claimed');
         expect(claimed.claim?.fingerprint).toBe(keyFingerprint(kp.publicKey));
@@ -880,20 +756,18 @@ describe('pairing codes over a hublink session', () => {
       device: { id: device.id, user: 'owner', deviceClass: 'mobile' },
     });
     expect(device).toMatchObject({ user: 'owner', deviceClass: 'mobile', name: 'New device' });
-    // The owner user, missing in a new database, was created on approval.
-    expect(rig.access.getUser('owner')).toBeDefined();
     expect(await d.closed).toBe(HublinkCloseReason.Paired);
 
     // Its next handshake opens a normal session.
     expect((await dial(rig, kp, 'wss').opening).mode).toBe('normal');
-    const events = rig.records.map((r) => r.event);
+    const events = rig.records().map((r) => r.event);
     expect(events).toContain('pairing.code_claim');
-    expect(rig.records.find((r) => r.event === 'device.pair')).toMatchObject({ device: device.id, via: 'pair_code', code_id: view.id });
+    expect(rig.records().find((r) => r.event === 'device.pair')).toMatchObject({ device: device.id, via: 'pair_code', code_id: view.id });
   });
 
   test('a wrong code is refused and closes the session; one code per session', async () => {
     const rig = codeRig();
-    rig.access.issuePairCode({ user: 'owner', deviceClass: 'desktop', issuer: 'admin' });
+    rig.access.issuePairCode({ deviceClass: 'desktop', issuer: 'admin' });
     const d = dial(rig, generateX25519KeyPair(), 'relay');
     const sess = await d.opening;
     const [first, second] = await Promise.all([
@@ -904,7 +778,7 @@ describe('pairing codes over a hublink session', () => {
     expect(first).toMatchObject({ ok: false, error: PairingErrorCode.CodeInvalid, hubId: rig.identity.hubId });
     expect(second).toMatchObject({ ok: false, error: PairingErrorCode.CodeAttempts, hubId: rig.identity.hubId });
     expect(await d.closed).toBe(HublinkCloseReason.PairingDone);
-    expect(rig.records.find((r) => r.event === 'pairing.code_fail')).toMatchObject({
+    expect(rig.records().find((r) => r.event === 'pairing.code_fail')).toMatchObject({
       error: PairingErrorCode.CodeInvalid,
       transport: 'memory',
     });
@@ -913,7 +787,7 @@ describe('pairing codes over a hublink session', () => {
 
   test('a device whose transport dropped resumes its claim: the same request and decideBy; approved offline, it opens a normal session', async () => {
     const rig = codeRig();
-    const { view, secret } = rig.access.issuePairCode({ user: 'owner', deviceClass: 'mobile', issuer: 'admin' });
+    const { view, secret } = rig.access.issuePairCode({ deviceClass: 'mobile', issuer: 'admin' });
     const kp = generateX25519KeyPair();
     const first = await dial(rig, kp, 'wss').opening;
     let seen!: (p: PairReplyPending) => void;
@@ -932,14 +806,14 @@ describe('pairing codes over a hublink session', () => {
     await reply.catch(() => undefined);
 
     // Approved while the device is away: its next handshake is a normal session.
-    await rig.access.approvePairCode(view.id);
+    rig.access.approvePairCode(view.id);
     expect((await dial(rig, kp, 'wss').opening).mode).toBe('normal');
   });
 
   test('a rejected claim answers pairing_rejected, a lapsed one pairing_code_expired', async () => {
     const rig = codeRig();
-    const a = rig.access.issuePairCode({ user: 'owner', deviceClass: 'mobile', issuer: 'one' });
-    const b = rig.access.issuePairCode({ user: 'owner', deviceClass: 'mobile', issuer: 'two' });
+    const a = rig.access.issuePairCode({ deviceClass: 'mobile', issuer: 'one' });
+    const b = rig.access.issuePairCode({ deviceClass: 'mobile', issuer: 'two' });
 
     const first = await dial(rig, generateX25519KeyPair(), 'wss').opening;
     const rejected = submitPairCode(first, pairRequest(a.secret), {
@@ -968,7 +842,7 @@ describe('pairing codes over a hublink session', () => {
 
   test("the pairing-only idle timeout gives way to the claim's decideBy while the device waits", async () => {
     const rig = codeRig({ pairingIdleMs: 250 });
-    const { view, secret } = rig.access.issuePairCode({ user: 'owner', deviceClass: 'mobile', issuer: 'admin' });
+    const { view, secret } = rig.access.issuePairCode({ deviceClass: 'mobile', issuer: 'admin' });
     // Without a claim the idle timeout ends a pairing-only session.
     jest.useFakeTimers();
     const idle = dial(rig, generateX25519KeyPair(), 'wss');
@@ -985,7 +859,7 @@ describe('pairing codes over a hublink session', () => {
     jest.advanceTimersByTime(750);
     expect(rig.server.activeSessionCount).toBe(1);
     jest.useRealTimers();
-    await rig.access.approvePairCode(view.id);
+    rig.access.approvePairCode(view.id);
     expect(await reply).toMatchObject({ ok: true, status: 'approved' });
   });
 
@@ -999,11 +873,7 @@ describe('pairing codes over a hublink session', () => {
 });
 
 describe('Remote port forwarding over bulk-lane forward stream', () => {
-  test('pipes data bidirectionally for user with operate grant and enforces view/mobile refusal & live teardown', async () => {
-    const access = new Access([
-      { subject: 'op', tag: 'machine:m1', level: 'operate' },
-      { subject: 'viewer', tag: 'machine:m1', level: 'view' },
-    ]);
+  test('a paired phone can forward bytes in both directions until revoked', async () => {
     let dialCalls = 0;
     let lastSignal: AbortSignal | undefined;
     const dialForward: ForwardDialer = async (machine, port, signal) => {
@@ -1020,49 +890,9 @@ describe('Remote port forwarding over bulk-lane forward stream', () => {
       };
     };
 
-    const rig = makeTestRig({ access, dialForward });
+    const rig = makeTestRig({ dialForward });
     const opKp = generateX25519KeyPair();
-    const opDev = rig.devices.register({ pubkey: opKp.publicKey, name: 'Op Mac', user: 'op', deviceClass: 'desktop' });
-    const viewKp = generateX25519KeyPair();
-    rig.devices.register({ pubkey: viewKp.publicKey, name: 'View Mac', user: 'viewer', deviceClass: 'desktop' });
-    const mobKp = generateX25519KeyPair();
-    rig.devices.register({ pubkey: mobKp.publicKey, name: 'Op Mobile', user: 'op', deviceClass: 'mobile' });
-
-    // 1. Viewer denied (insufficient_level) and dialForward NOT called.
-    const [cv, sv] = memoryTransportPair();
-    const accV = rig.server.acceptTransport(sv, { relayed: true });
-    const sessV = await openClientSession(cv, {
-      hello: clientHello(),
-      staticKeyPair: viewKp,
-      serverStaticPubKey: rig.identity.staticKeyPair.publicKey,
-    });
-    await accV;
-    cleanups.push(() => sessV.close());
-
-    const fwV = openHublinkForward(sessV, 'm1', 5173);
-    const vCancel = await new Promise<{ code: number; reason: string }>((r) => fwV.onCancel((code, reason) => r({ code, reason })));
-    expect(vCancel.code).toBe(CancelCode.REFUSED);
-    expect(vCancel.reason).toBe('insufficient_level');
-    expect(dialCalls).toBe(0);
-
-    // 2. Mobile denied (device_class_denied) and dialForward NOT called.
-    const [cm, sm] = memoryTransportPair();
-    const accM = rig.server.acceptTransport(sm, { relayed: true });
-    const sessM = await openClientSession(cm, {
-      hello: clientHello(),
-      staticKeyPair: mobKp,
-      serverStaticPubKey: rig.identity.staticKeyPair.publicKey,
-    });
-    await accM;
-    cleanups.push(() => sessM.close());
-
-    const fwM = openHublinkForward(sessM, 'm1', 5173);
-    const mCancel = await new Promise<{ code: number; reason: string }>((r) => fwM.onCancel((code, reason) => r({ code, reason })));
-    expect(mCancel.code).toBe(CancelCode.REFUSED);
-    expect(mCancel.reason).toBe('device_class_denied');
-    expect(dialCalls).toBe(0);
-
-    // 3. Operator on desktop succeeds on bulk lane and echoes bytes.
+    const opDev = rig.devices.register({ pubkey: opKp.publicKey, name: 'Phone', user: 'viewer', deviceClass: 'mobile' });
     const [co, so] = memoryTransportPair();
     const accO = rig.server.acceptTransport(so, { relayed: true });
     const sessO = await openClientSession(co, {
@@ -1096,12 +926,13 @@ describe('Remote port forwarding over bulk-lane forward stream', () => {
     expect(lastSignal?.aborted).toBe(true);
   });
 
-  test('enforces live maxConcurrentForwards cap while tunnels remain open and frees slots on close', async () => {
-    const access = new Access([{ subject: 'op', tag: 'machine:m1', level: 'operate' }]);
+  test('enforces live maxConcurrentForwards cap and stops active and dialing tunnels when disabled', async () => {
     let dialCalls = 0;
     let closedCount = 0;
-    const dialForward: ForwardDialer = async () => {
+    const dial = Promise.withResolvers<void>();
+    const dialForward: ForwardDialer = async (_, port) => {
       dialCalls++;
+      if (port === 5176) await dial.promise;
       const echo = new PassThrough();
       return {
         readable: echo,
@@ -1113,7 +944,7 @@ describe('Remote port forwarding over bulk-lane forward stream', () => {
       };
     };
 
-    const rig = makeTestRig({ access, dialForward, serverOpts: { maxConcurrentForwards: 2 } });
+    const rig = makeTestRig({ dialForward, serverOpts: { maxConcurrentForwards: 2 } });
     const kp = generateX25519KeyPair();
     rig.devices.register({ pubkey: kp.publicKey, name: 'Op Mac', user: 'op', deviceClass: 'desktop' });
 
@@ -1158,11 +989,12 @@ describe('Remote port forwarding over bulk-lane forward stream', () => {
     fw1.cancel(CancelCode.CANCELLED, 'client done');
     await waitFor('fw1 closed', () => closedCount === 1);
     const fw4 = openHublinkForward(sess, 'm1', 5176);
-    await echoOnce(fw4, 'four');
-    expect(dialCalls).toBe(3);
-
-    fw2.cancel(CancelCode.CANCELLED, 'done');
-    fw4.cancel(CancelCode.CANCELLED, 'done');
+    await waitFor('fw4 dialing', () => dialCalls === 3);
+    const stopped = [fw2, fw4].map((stream) => new Promise<string>((resolve) => stream.onCancel((_, reason) => resolve(reason))));
+    rig.settings.set('plugins.browser.enabled', '', false);
+    dial.resolve();
+    expect(await Promise.all(stopped)).toEqual(['plugin_disabled', 'plugin_disabled']);
+    await waitFor('late dial closed', () => closedCount === 3);
   });
 
   test('sequential HTTP requests past maxConcurrentStreams (1024) retire hublink streams back to 0', async () => {

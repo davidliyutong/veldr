@@ -1,0 +1,125 @@
+import { sha256Hex } from '@workspace/client-core/bytes';
+import { gitIndexCopyUri, indexBaseline, saveIndexCopy } from './indexCopy';
+import { saveReceipts, type Submission, type Observation } from '@host/saveReceipts';
+import { workingCopies, type WorkingCopy } from '@host/documents';
+import { t } from '@host/i18n';
+import { isUnconfirmedWrite } from '@host/http';
+import { useStore } from '@host/windowState';
+import { gitApi, writeIndexWithRetry, type WriteIndexResult } from './api';
+import { baseName, join } from './ops';
+import { refresh } from './state';
+
+type Pending = Submission & { repo: string; mode?: string };
+type Match = Pick<WriteIndexResult, 'oid' | 'mode'> & { text: string };
+const validOid = (oid?: string): oid is string => typeof oid === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid);
+
+function validSync(res: WriteIndexResult, size: number) {
+  switch (res.worktreeSync) {
+    case 'synced_equal':
+    case 'synced_merged': {
+      const stat = res.worktreeStat;
+      return (
+        !!stat &&
+        Number.isSafeInteger(stat.mtime) &&
+        Number.isSafeInteger(stat.size) &&
+        stat.size >= 0 &&
+        (res.worktreeSync === 'synced_merged' || stat.size === size)
+      );
+    }
+    case 'index_only_overlap':
+    case 'index_only_missing':
+    case 'index_only_changed':
+      return true;
+    default:
+      return false;
+  }
+}
+
+async function observe(p: Pending, signal: AbortSignal): Promise<Observation<Match>> {
+  const response = await gitApi.verifyIndex(p.m, p.repo, p.path, signal);
+  if (response?.verifiedIndex !== true || !response.blob) return { kind: 'unknown' };
+  const { exists, binary, tooLarge, submodule, size, oid, mode, text } = response.blob;
+  if (exists === false) return { kind: 'different' };
+  if (exists !== true || !validOid(oid) || typeof text !== 'string' || !Number.isSafeInteger(size)) return { kind: 'unknown' };
+  if (binary || tooLarge || submodule || size !== p.size || (mode !== '100644' && mode !== '100755') || mode !== p.mode)
+    return { kind: 'different' };
+  // Clean filters can transform the submitted bytes. Only accept an exact match.
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.length !== size || (await sha256Hex(bytes)) !== p.hash) return { kind: 'different' };
+  return { kind: 'match', text, mode, oid };
+}
+
+function accept(copy: WorkingCopy, p: Pending, { text, mode, oid }: Match) {
+  const { m, repo, path, size, at } = p;
+  saveIndexCopy(copy, { raw: text, savedAt: at, indexMeta: { exists: true, mode, oid, size } });
+  // Index replacement precedes the optional working tree merge.
+  workingCopies.notifyExternalFileSync({ kind: 'changed', m, path: join(repo, path) });
+  void refresh(m, repo, { fresh: true });
+  useStore.getState().toast(t('git.diff.worktreeSync.unconfirmed', { name: baseName(path) }), undefined, undefined, 'warning');
+}
+
+const receipts = saveReceipts(observe, accept, indexBaseline);
+export const recoverIndex = receipts.recover;
+
+export async function saveIndex(copy: WorkingCopy, m: string, repo: string, path: string, text: string, at: number, force: boolean) {
+  if (copy.uri !== gitIndexCopyUri(m, repo, path)) return;
+  const claim = receipts.claim(copy, m, path);
+  if (!claim) return;
+  const current = () => claim.current() && claim.connected();
+  const warn = () => {
+    useStore.getState().toast(t('git.diff.indexUnconfirmed', { name: baseName(path) }), undefined, undefined, 'warning');
+  };
+  try {
+    if (!force) {
+      const prior = await receipts.check(copy);
+      if (!current()) return;
+      if (prior?.result.kind === 'unknown') {
+        warn();
+        return;
+      }
+      if (prior?.result.kind === 'match') {
+        receipts.forget(copy);
+        accept(copy, prior.p, prior.result);
+        return;
+      }
+    }
+    const baseline = indexBaseline(copy);
+    if (!baseline || copy.model?.getAlternativeVersionId() !== at) return;
+    const { oid, mode } = baseline;
+    const expectedMode = !force && (mode === '100644' || mode === '100755') ? mode : undefined;
+    const bytes = new TextEncoder().encode(text);
+    let res: WriteIndexResult | undefined;
+    try {
+      res = await writeIndexWithRetry(
+        m,
+        repo,
+        path,
+        { text, force, expectedOid: force ? undefined : oid, expectedMode },
+        { current: () => current() && copy.model?.getAlternativeVersionId() === at },
+      );
+    } catch (err) {
+      if (!isUnconfirmedWrite(err)) throw err;
+    }
+    if (!claim.current()) return;
+    if (
+      current() &&
+      res &&
+      validOid(res.oid) &&
+      (res.mode === '100644' || res.mode === '100755') &&
+      (!expectedMode || res.mode === expectedMode) &&
+      validSync(res, bytes.length)
+    ) {
+      receipts.forget(copy);
+      saveIndexCopy(copy, { raw: text, savedAt: at, indexMeta: { exists: true, oid: res.oid, mode: res.mode, size: bytes.length } });
+      return res;
+    }
+    receipts.remember(copy, { m, repo, path, at, mode, size: bytes.length, hash: await sha256Hex(bytes), current: claim.current });
+    const found = current() ? await receipts.check(copy) : undefined;
+    if (current() && found?.result.kind === 'match') {
+      receipts.forget(copy);
+      accept(copy, found.p, found.result);
+    } else if (claim.current()) warn();
+  } finally {
+    claim.release();
+  }
+}

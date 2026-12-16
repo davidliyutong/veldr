@@ -4,6 +4,8 @@ The `monitor` plugin shows which machine is busy, short of memory or holding a G
 
 ## Decisions
 
+Both throughput traces use the same peak for the visible time window. The kit converts samples to line coordinates only, so a quiet direction cannot appear as busy as the other because it was scaled independently.
+
 ### Polled only while shown
 
 The card, the overlay and the Task Manager poll while open; the status bar item samples a lighter summary less often and pauses while the window is unfocused; nothing runs on a machine while nothing shows it. Rejected: always-on streaming from every machine, which spends ssh bandwidth and CPU on idle machines.
@@ -30,7 +32,7 @@ CPU, memory, the busiest GPU, disk I/O and network throughput sit in the header'
 
 ### Removable storage is on demand and machine-managed
 
-Listing and mounting, unmounting or safely ejecting external USB, SD/MMC or Thunderbolt volumes runs strictly on demand when the Task Manager's removable-storage drawer opens, never inside the 2 s metrics poll (spawning `diskutil` or `lsblk` every 2 s adds measurable overhead). On Linux, `lsblk`'s supported columns are probed once and cached to accommodate older `util-linux` releases (`MOUNTPOINTS` requires 2.37, `PATH`/`FSUSED`/`FSAVAIL` require 2.33, `--json` requires 2.27), falling back directly to `/sys/block/*` plus `/proc/self/mountinfo` when `--json` is absent; mutations invoke fixed-path `udisksctl` with `--no-user-interaction` and closed stdin because SSH nodes run in an inactive `systemd-logind` seat where an interactive prompt would hang `pkttyagent`, surfacing polkit refusals explicitly as `polkit_denied`. On macOS, fixed-path `/usr/sbin/diskutil` inspects external physical disks (and APFS containers backed by them) while excluding internal and synthetic OS containers. Rejected: exposing volume mutations under the `monitor` operation category — a grant intended for reading metrics or signalling user processes must not allow unmounting or ejecting a shared host's disks, so `/api/m/:id/p/monitor/volumes/*` maps to the `machines` operation category without the `plugin:monitor` tag.
+Inspect removable volumes on demand. Running disk utilities in the metrics loop is expensive. Linux nodes use noninteractive udisksctl because SSH sessions cannot answer a polkit prompt. macOS enumerates external physical disks and their APFS containers, excluding synthetic system volumes.
 
 ### Ending the product's own processes always asks
 
@@ -47,7 +49,7 @@ Stored history and alerting.
 ## Invariants
 
 - The machine sends only `TERM`, `KILL`, `INT`, `HUP`, `STOP` or `CONT`, never to a pid at or below 1 or to the agent itself, and runs no shell (`machine/signal.ts`).
-- The signal route is mutating: refused below `operate` and audited with pid and signal.
-- Removable-volume routes live under `/api/m/:id/p/monitor/volumes/...` in the `machines` operation category (never `monitor`, never reachable by mobile clients or plugin-only `monitor` grants), require `operate` and audit the device id and action.
+- Audit signals by process and signal, and volume operations by device and action. The operating system decides whether the operation is allowed.
+
 - Before running `mount`, `unmount` or `eject`, the node re-scans removable external volumes live, invokes fixed-path `udisksctl` (`--no-user-interaction`, `stdin: 'ignore'`) or `/usr/sbin/diskutil` with no shell, and refuses any device not on the freshly verified removable list or carrying (or sharing a whole disk with) a protected system or node-data mount point (`machine/volumes.ts`).
 - The ⌘-hover card finds the sidebar's machine rows by `[data-machine-head]` in `[data-machine]`, so the sidebar imports nothing from the plugin.

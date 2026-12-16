@@ -21,7 +21,7 @@ import { posix } from 'node:path';
 import type { FileHandle } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { SessionFrom } from '#shared/proto/agentproto/index.ts';
-import { sessionCandidates } from './candidates.ts';
+import { sessionCandidates } from '../../../plugins/agents/machine/candidates.ts';
 import { ReadOnlySQLiteWorker } from './sqlworker.ts';
 import {
   CLAUDE_MAX_NAME,
@@ -38,19 +38,21 @@ import {
   decodeSessionMeta,
   rolloutId,
   uuidTime,
-  type Found,
+  NO_SESSION,
   type Proc,
 } from './sessions.ts';
 import { DirPool } from '#machine/sys/dirnames.ts';
 import { Files, type DirEnt } from './files.ts';
 import { parseStat, procfs } from './procs.ts';
 import { Resolver } from './sessions.ts';
+import { claudeMatch } from './claude.ts';
 import { FakeProcfs, TestEnv, local, mkfifo, sid, tempDir, within } from './testing.ts';
 
 const cwd = '/home/dev/project';
 const MIN = 60_000;
 const HOUR = 60 * MIN;
-const found = (id: string, source: string): Found => ({ id, source });
+const found = <S extends string>(id: string, source: S) => ({ id, source });
+const claudeEvidence = (r: Resolver, p: Proc) => claudeMatch(r, 'claude', p, new AbortController().signal);
 
 const envs: Array<TestEnv | FakeProcfs> = [];
 const newEnv = () => {
@@ -136,11 +138,11 @@ describe('Claude Code', () => {
     const start = e.now - 5 * MIN;
     e.procs.set(100, { ppid: 1, pgid: 100, start });
     const p: Proc = { pid: 100, argv: ['claude'], cwd };
-    expect(await e.r.resolve('claude', p)).toBeNull();
-    const before = await e.r.stamp('claude', p, found('', ''));
+    expect(await e.identified('claude', p)).toBeNull();
+    const before = await e.r.stamp('claude', p, NO_SESSION);
     e.record('', 100, sid(1), cwd, start + 800);
-    expect(await e.r.stamp('claude', p, found('', ''))).not.toBe(before);
-    const f = (await e.r.resolve('claude', p))!;
+    expect(await e.r.stamp('claude', p, NO_SESSION)).not.toBe(before);
+    const f = (await e.identified('claude', p))!;
     expect(f).toEqual(found(sid(1), SessionFrom.PID));
     const stamp = await e.r.stamp('claude', p, f);
     expect(await e.r.stamp('claude', p, f)).toBe(stamp);
@@ -150,14 +152,14 @@ describe('Claude Code', () => {
     const later = (Date.now() + MIN) / 1000;
     utimesSync(rec, later, later);
     expect(await e.r.stamp('claude', p, f)).not.toBe(stamp);
-    expect(await e.r.resolve('claude', p)).toEqual(found(sid(2), SessionFrom.PID));
+    expect(await e.identified('claude', p)).toEqual(found(sid(2), SessionFrom.PID));
 
     // The command line's session is the initial answer; the record wins
     // when it names another one.
-    expect(await e.r.resolve('claude', { ...p, argv: ['claude', '--session-id', sid(2)] })).toEqual(found(sid(2), SessionFrom.Argv));
-    expect(await e.r.resolve('claude', { ...p, argv: ['claude', '--session-id', sid(1)] })).toEqual(found(sid(2), SessionFrom.PID));
+    expect(await e.identified('claude', { ...p, argv: ['claude', '--session-id', sid(2)] })).toEqual(found(sid(2), SessionFrom.Argv));
+    expect(await e.identified('claude', { ...p, argv: ['claude', '--session-id', sid(1)] })).toEqual(found(sid(2), SessionFrom.PID));
     unlinkSync(rec);
-    expect(await e.r.resolve('claude', { ...p, argv: ['claude', '--session-id', sid(1)] })).toEqual(found(sid(1), SessionFrom.Argv));
+    expect(await e.identified('claude', { ...p, argv: ['claude', '--session-id', sid(1)] })).toEqual(found(sid(1), SessionFrom.Argv));
   });
 
   test('records not believed', async () => {
@@ -178,13 +180,13 @@ describe('Claude Code', () => {
       const e = newEnv();
       e.procs.set(100, { ppid: 1, pgid: 100, start });
       write(e);
-      expect([name, await e.r.resolve('claude', { pid: 100, argv: [], cwd })]).toEqual([name, null]);
+      expect([name, await e.identified('claude', { pid: 100, argv: [], cwd })]).toEqual([name, null]);
     }
     // Without a start time to compare (the process is gone), the record is
     // believed.
     const e = newEnv();
     e.record('', 100, sid(1), cwd, start - 3 * HOUR);
-    expect((await e.r.resolve('claude', { pid: 100, argv: [], cwd }))?.id).toBe(sid(1));
+    expect((await e.identified('claude', { pid: 100, argv: [], cwd }))?.id).toBe(sid(1));
   });
 
   test('startedAt must agree with the process’s start', async () => {
@@ -205,15 +207,15 @@ describe('Claude Code', () => {
       `,"startedAt":${e.now - 48 * HOUR}`,
     ]) {
       e.write('.claude/sessions/100.json', `{"pid":100,"sessionId":"${sid(7)}"${at}}`);
-      expect([at, await e.r.resolve('claude', p)]).toEqual([at, null]);
+      expect([at, await e.identified('claude', p)]).toEqual([at, null]);
     }
     e.write('.claude/sessions/100.json', `{"pid":100,"sessionId":"${sid(7)}","startedAt":${start + 1000}}`);
-    expect(await e.r.resolve('claude', p)).toEqual(found(sid(7), SessionFrom.PID));
+    expect(await e.identified('claude', p)).toEqual(found(sid(7), SessionFrom.PID));
     // Without a start time to compare (the process is gone), the record is
     // believed, also without startedAt.
     e.procs.delete(100);
     e.write('.claude/sessions/100.json', `{"pid":100,"sessionId":"${sid(7)}"}`);
-    expect((await e.r.resolve('claude', p))?.id).toBe(sid(7));
+    expect((await e.identified('claude', p))?.id).toBe(sid(7));
   });
 
   test('a record is believed only as the user’s own file in a directory no one else writes', async () => {
@@ -222,7 +224,7 @@ describe('Claude Code', () => {
     e.procs.set(100, { ppid: 1, pgid: 100, start });
     const p: Proc = { pid: 100, argv: [], cwd: '/w' };
     const dir = posix.dirname(e.record('', 100, sid(1), '/w', start));
-    const believed = async () => (await e.r.resolve('claude', p))?.source === SessionFrom.PID;
+    const believed = async () => (await e.identified('claude', p))?.source === SessionFrom.PID;
     expect(await believed()).toBe(true);
     e.uid++;
     e.renew();
@@ -270,9 +272,9 @@ describe('Claude Code', () => {
     const p: Proc = { pid: 100, argv: ['/bin/sh', '/usr/local/bin/claude'], cwd };
     e.record('', 103, sid(3), cwd, start);
     e.record('', 105, sid(5), cwd, start);
-    expect(await e.r.resolve('claude', p)).toBeNull();
+    expect(await e.identified('claude', p)).toBeNull();
     e.record('', 102, sid(2), cwd, start);
-    const f = (await e.r.resolve('claude', p))!;
+    const f = (await e.identified('claude', p))!;
     expect(f).toEqual(found(sid(2), SessionFrom.PID));
     // The stamp watches the descendant's record.
     const stamp = await e.r.stamp('claude', p, f);
@@ -304,9 +306,9 @@ describe('Claude Code', () => {
     mkfifo(posix.join(dir, '300.json'));
     e.record('', 200, sid(2), '/other', start);
     e.claudeTranscript('', cwd, sid(1), start, e.now);
-    expect(await within(5000, e.r.resolve('claude', { pid: 100, argv: [], cwd }))).toEqual(found(sid(1), SessionFrom.Guess));
-    await within(5000, e.r.resolve('claude', { pid: 300, argv: [], cwd }));
-    await within(5000, e.r.stamp('claude', { pid: 300, argv: [], cwd }, found('', '')));
+    expect(await within(5000, claudeEvidence(e.r, { pid: 100, argv: [], cwd }))).toEqual(found(sid(1), SessionFrom.Guess));
+    await within(5000, e.identified('claude', { pid: 300, argv: [], cwd }));
+    await within(5000, e.r.stamp('claude', { pid: 300, argv: [], cwd }, NO_SESSION));
     await within(5000, e.r.locate('claude', sid(1)));
     const opened = e.take();
     for (const want of [posix.join(dir, '200.json'), posix.join(dir, '300.json'), dir]) expect(opened).toContain(want);
@@ -328,20 +330,20 @@ describe('Claude Code', () => {
       e.claudeTranscript('', cwd, sid(1), start, start + MIN);
       e.claudeTranscript('', cwd, sid(2), start, start + 2 * MIN);
       e.claudeTranscript('', cwd, sid(3), start, start - HOUR);
-      expect(await e.r.resolve('claude', p)).toEqual(guess(sid(2)));
+      expect(await claudeEvidence(e.r, p)).toEqual(guess(sid(2)));
     });
     test('none with another terminal there', async () => {
       const e = setup();
       e.peers = 1;
       e.claudeTranscript('', cwd, sid(1), start, start + MIN);
-      expect(await e.r.resolve('claude', p)).toBeNull();
+      expect(await e.identified('claude', p)).toBeNull();
     });
     test('older than the process, within the slack', async () => {
       const e = setup();
       e.claudeTranscript('', cwd, sid(1), start, start - 3000);
-      expect(await e.r.resolve('claude', p)).toBeNull();
+      expect(await e.identified('claude', p)).toBeNull();
       e.claudeTranscript('', cwd, sid(1), start, start - 1000);
-      expect(await e.r.resolve('claude', p)).toEqual(guess(sid(1)));
+      expect(await claudeEvidence(e.r, p)).toEqual(guess(sid(1)));
     });
     test('not one another running process’s record claims', async () => {
       const e = setup();
@@ -352,16 +354,16 @@ describe('Claude Code', () => {
       e.record('', 50, sid(9), cwd, start - HOUR);
       e.claudeTranscript('', cwd, sid(9), start, start + 3 * MIN);
       e.claudeTranscript('', cwd, sid(1), start, start + MIN);
-      expect(await e.r.resolve('claude', p)).toEqual(guess(sid(1)));
+      expect(await claudeEvidence(e.r, p)).toEqual(guess(sid(1)));
       // A record of a process that is gone claims nothing.
       e.procs.delete(50);
-      expect(await e.r.resolve('claude', p)).toEqual(guess(sid(9)));
+      expect(await claudeEvidence(e.r, p)).toEqual(guess(sid(9)));
     });
     test('the same escaped name of another directory', async () => {
       const e = setup();
       e.claudeTranscript('', '/home/dev-project', sid(1), start, start + MIN);
       expect(claudeEscape('/home/dev-project')).toBe(claudeEscape(cwd));
-      expect(await e.r.resolve('claude', p)).toBeNull();
+      expect(await e.identified('claude', p)).toBeNull();
     });
     test('a long directory', async () => {
       const e = setup();
@@ -372,22 +374,21 @@ describe('Claude Code', () => {
       e.claudeTranscriptIn('', esc.slice(0, CLAUDE_MAX_NAME) + '-abc123', long + 'x', sid(2), start, start + 2 * MIN);
       e.claudeTranscriptIn('', esc.slice(0, CLAUDE_MAX_NAME) + '-1x9z', long, sid(1), start, start + MIN);
       e.claudeTranscriptIn('', esc.slice(0, CLAUDE_MAX_NAME - 1), long, sid(3), start, start + 3 * MIN);
-      expect(await e.r.resolve('claude', { pid: 100, argv: [], cwd: long })).toEqual(guess(sid(1)));
+      expect(await claudeEvidence(e.r, { pid: 100, argv: [], cwd: long })).toEqual(guess(sid(1)));
     });
     test('not a transcript’s name', async () => {
       const e = setup();
       const f = e.claudeTranscript('', cwd, sid(1), start, start + MIN);
       renameSync(f, posix.join(posix.dirname(f), 'notes.jsonl'));
-      expect(await e.r.resolve('claude', p)).toBeNull();
+      expect(await e.identified('claude', p)).toBeNull();
     });
     test('the stamp', async () => {
       const e = setup();
-      const s0 = await e.r.stamp('claude', p, found('', ''));
+      const s0 = await e.r.stamp('claude', p, NO_SESSION);
       e.claudeTranscript('', cwd, sid(1), start, start + MIN);
-      const s1 = await e.r.stamp('claude', p, found('', ''));
+      const s1 = await e.r.stamp('claude', p, NO_SESSION);
       expect(s1).not.toBe(s0);
-      const f = (await e.r.resolve('claude', p))!;
-      expect(await e.r.stamp('claude', p, f)).toBe(s1);
+      expect(await e.r.resolveStatus('claude', p)).toEqual({ status: 'ambiguous', found: null, reason: 'multiple_sessions' });
     });
     test('symlinked working directory matches real path', async () => {
       const e = setup();
@@ -397,7 +398,7 @@ describe('Claude Code', () => {
       mkdirSync(real, { recursive: true });
       symlinkSync(real, link);
       e.claudeTranscript('', real, sid(1), start, start + MIN);
-      expect(await e.r.resolve('claude', { pid: 100, argv: ['claude'], cwd: link })).toEqual(guess(sid(1)));
+      expect(await claudeEvidence(e.r, { pid: 100, argv: ['claude'], cwd: link })).toEqual(guess(sid(1)));
     });
   });
 
@@ -425,15 +426,15 @@ describe('Claude Code', () => {
     fs.add(100, 1, 100, 'bash', start, ['PATH=/bin']);
     fs.add(101, 100, 100, '2.1.330', start + 300, ['PATH=/bin', `CLAUDE_CONFIG_DIR=${cfg}`]);
     e.record(cfg, 101, sid(1), cwd, start + 1000);
-    expect(await e.r.resolve('claude', { pid: 100, argv: ['bash', './claude'], cwd })).toEqual(found(sid(1), SessionFrom.PID));
+    expect(await e.identified('claude', { pid: 100, argv: ['bash', './claude'], cwd })).toEqual(found(sid(1), SessionFrom.PID));
     // The start time read from /proc rejects a record of a reused pid.
     e.record(cfg, 101, sid(1), cwd, start - 10 * MIN);
-    expect(await e.r.resolve('claude', { pid: 100, argv: [], cwd })).toBeNull();
+    expect(await e.identified('claude', { pid: 100, argv: [], cwd })).toBeNull();
     fs.add(200, 1, 200, '2.1.330', start, ['CLAUDE_CODE_CHILD_SESSION=1']);
     e.claudeTranscript('', cwd, sid(2), start, start + MIN);
-    expect(await e.r.resolve('claude', { pid: 200, argv: [], cwd })).toBeNull();
+    expect(await e.identified('claude', { pid: 200, argv: [], cwd })).toBeNull();
     fs.add(300, 1, 300, '2.1.330', start, [`HOME=${e.home}`]);
-    expect(await e.r.resolve('claude', { pid: 300, argv: [], cwd })).toEqual(found(sid(2), SessionFrom.Guess));
+    expect(await claudeEvidence(e.r, { pid: 300, argv: [], cwd })).toEqual(found(sid(2), SessionFrom.Guess));
   });
 
   // A process's own CLAUDE_CONFIG_DIR is searched for its record only when
@@ -449,18 +450,18 @@ describe('Claude Code', () => {
     e.record(planted, 100, sid(9), '/w', start);
     e.write(posix.join('.claude/projects/other', `${sid(9)}.jsonl`), '{}\n');
     const p: Proc = { pid: 100, argv: [], cwd: '/w' };
-    expect((await e.r.resolve('claude', p))?.id).toBe(sid(9));
+    expect((await e.identified('claude', p))?.id).toBe(sid(9));
     // Writable by others: nothing in it is believed (and no guess is made
     // from its transcripts).
     e.claudeTranscript(planted, '/w', sid(8), start, e.now);
     for (const mode of [0o777, 0o757, 0o1777]) {
       chmodSync(planted, mode);
-      expect([mode, await e.r.resolve('claude', p)]).toEqual([mode, null]);
+      expect([mode, await e.identified('claude', p)]).toEqual([mode, null]);
     }
     chmodSync(planted, 0o700);
     e.uid++;
     e.renew();
-    expect(await e.r.resolve('claude', p)).toBeNull();
+    expect(await e.identified('claude', p)).toBeNull();
     e.uid--;
     e.renew();
     // One the agent searches too is the user's whatever its mode.
@@ -488,8 +489,8 @@ test('kinds without sessions', async () => {
   e.procs.set(100, { ppid: 1, pgid: 100, start: e.now });
   e.record('', 100, sid(1), cwd, e.now);
   for (const k of ['gemini', 'qwen', '', 'nope', 'Claude']) {
-    expect(await e.r.resolve(k, { pid: 100, argv: ['claude', '--session-id', sid(1)], cwd })).toBeNull();
-    expect(await e.r.stamp(k, { pid: 100, argv: [], cwd: '' }, found('', ''))).toBe('');
+    expect(await e.identified(k, { pid: 100, argv: ['claude', '--session-id', sid(1)], cwd })).toBeNull();
+    expect(await e.r.stamp(k, { pid: 100, argv: [], cwd: '' }, NO_SESSION)).toBe('');
   }
 });
 
@@ -505,52 +506,52 @@ describe('Codex', () => {
   test('the command line', async () => {
     const e = setup();
     e.rollout('', sid(2), cwd, start + 10_000, start + MIN);
-    expect(await e.r.resolve('codex', { ...p, argv: ['codex', 'resume', sid(1)] })).toEqual(found(sid(1), SessionFrom.Argv));
+    expect(await e.identified('codex', { ...p, argv: ['codex', 'resume', sid(1)] })).toEqual(found(sid(1), SessionFrom.Argv));
   });
   test('no file yet', async () => {
     const e = setup();
     e.rollout('', sid(9), cwd, start - HOUR, start - HOUR);
     e.rollout('', sid(8), '/other', start + 1000, start + MIN);
-    expect(await e.r.resolve('codex', p)).toBeNull();
+    expect(await e.identified('codex', p)).toBeNull();
   });
   test('exactly one since the start', async () => {
     const e = setup();
     e.rollout('', sid(9), cwd, start - HOUR, start + MIN);
     e.rollout('', sid(1), cwd, start + 20_000, start + MIN);
-    expect(await e.r.resolve('codex', p)).toEqual(found(sid(1), SessionFrom.Start));
+    expect(await e.identified('codex', p)).toEqual(found(sid(1), SessionFrom.Start));
     e.peers = 1;
-    expect(await e.r.resolve('codex', p)).toBeNull();
+    expect(await e.identified('codex', p)).toBeNull();
   });
-  test('two: the newest is a guess', async () => {
+  test('two rollouts remain ambiguous, newest first', async () => {
     const e = setup();
     e.rollout('', sid(1), cwd, start + 20_000, start + 3 * MIN);
     e.rollout('', sid(2), cwd, start + 40_000, start + 2 * MIN);
-    expect(await e.r.resolve('codex', p)).toEqual(found(sid(1), SessionFrom.Guess));
+    expect(await e.r.resolveStatus('codex', p)).toMatchObject({ status: 'ambiguous', found: null, seen: [sid(1), sid(2)] });
     e.peers = 1;
-    expect(await e.r.resolve('codex', p)).toBeNull();
+    expect(await e.identified('codex', p)).toBeNull();
   });
   test('a subagent’s thread is not a session', async () => {
     const e = setup();
     e.rollout('', sid(1), cwd, start + 20_000, start + MIN);
     e.subRollout('', sid(2), sid(1), cwd, start + 40_000, start + 2 * MIN);
-    expect(await e.r.resolve('codex', p)).toEqual(found(sid(1), SessionFrom.Start));
+    expect(await e.identified('codex', p)).toEqual(found(sid(1), SessionFrom.Start));
   });
   test('made just before the process', async () => {
     const e = setup();
     e.rollout('', sid(1), cwd, start - 1500, start + MIN);
     e.rollout('', sid(2), cwd, start - 3000, start + MIN);
-    expect(await e.r.resolve('codex', p)).toEqual(found(sid(1), SessionFrom.Start));
+    expect(await e.identified('codex', p)).toEqual(found(sid(1), SessionFrom.Start));
   });
   test('a large session_meta', async () => {
     const e = setup();
     e.rollout('', sid(1), cwd, start + 1000, start + MIN, 200 << 10);
-    expect(await e.r.resolve('codex', p)).toEqual(found(sid(1), SessionFrom.Start));
+    expect(await e.identified('codex', p)).toEqual(found(sid(1), SessionFrom.Start));
   });
   test('a name and a session_meta that disagree', async () => {
     const e = setup();
     const f = e.rollout('', sid(1), cwd, start + 1000, start + MIN);
     renameSync(f, f.replace(sid(1), sid(2)));
-    expect(await e.r.resolve('codex', p)).toBeNull();
+    expect(await e.identified('codex', p)).toBeNull();
   });
   test('a day after the start, in CODEX_HOME', async () => {
     const e = setup();
@@ -558,14 +559,14 @@ describe('Codex', () => {
     e.vars.set('CODEX_HOME', home);
     e.procs.set(100, { ppid: 1, pgid: 100, start: start - 3 * 24 * HOUR });
     e.rollout(home, sid(1), cwd, start - 24 * HOUR, start + MIN);
-    expect(await e.r.resolve('codex', p)).toEqual(found(sid(1), SessionFrom.Start));
+    expect(await e.identified('codex', p)).toEqual(found(sid(1), SessionFrom.Start));
   });
   test('not a regular file', async () => {
     const e = setup();
     const f = e.rollout('', sid(1), cwd, start + 1000, start + MIN);
     unlinkSync(f);
     symlinkSync(posix.join(e.home, 'elsewhere.jsonl'), f);
-    expect(await e.r.resolve('codex', p)).toBeNull();
+    expect(await e.identified('codex', p)).toBeNull();
   });
 
   test('symlinked working directory and codex resume --last fallback', async () => {
@@ -576,11 +577,11 @@ describe('Codex', () => {
     mkdirSync(real, { recursive: true });
     symlinkSync(real, link);
     e.rollout('', sid(1), real, start + 10_000, start + MIN);
-    expect(await e.r.resolve('codex', { pid: 100, argv: ['codex'], cwd: link })).toEqual(found(sid(1), SessionFrom.Start));
+    expect(await e.identified('codex', { pid: 100, argv: ['codex'], cwd: link })).toEqual(found(sid(1), SessionFrom.Start));
     // codex resume --last updates an older rollout created before process start.
     const e2 = setup();
     e2.rollout('', sid(2), real, start - 2 * HOUR, start + MIN);
-    expect(await e2.r.resolve('codex', { pid: 100, argv: ['codex', 'resume', '--last'], cwd: link })).toEqual(
+    expect(await e2.identified('codex', { pid: 100, argv: ['codex', 'resume', '--last'], cwd: link })).toEqual(
       found(sid(2), SessionFrom.Start),
     );
   });
@@ -595,20 +596,15 @@ describe('Codex', () => {
 
   test('the stamp', async () => {
     const e = setup();
-    const s0 = await e.r.stamp('codex', p, found('', ''));
-    expect(await e.r.stamp('codex', p, found('', ''))).toBe(s0);
+    const s0 = await e.r.stamp('codex', p, NO_SESSION);
+    expect(await e.r.stamp('codex', p, NO_SESSION)).toBe(s0);
     const f = e.rollout('', sid(1), cwd, start + 1000, start + MIN);
-    const s1 = await e.r.stamp('codex', p, found('', ''));
+    const s1 = await e.r.stamp('codex', p, NO_SESSION);
     expect(s1).not.toBe(s0);
-    const got = (await e.r.resolve('codex', p))!;
-    // A rollout written to again: the answer of start does not change, a
-    // guess may.
+    const got = (await e.identified('codex', p))!;
+    // Rewriting the same rollout leaves the start evidence unchanged.
     utimesSync(f, (start + 2 * MIN) / 1000, (start + 2 * MIN) / 1000);
     expect(await e.r.stamp('codex', p, got)).toBe(s1);
-    const g = found(sid(1), SessionFrom.Guess);
-    const sg = await e.r.stamp('codex', p, g);
-    utimesSync(f, (start + 3 * MIN) / 1000, (start + 3 * MIN) / 1000);
-    expect(await e.r.stamp('codex', p, g)).not.toBe(sg);
     e.rollout('', sid(2), cwd, start + MIN, start + MIN);
     expect(await e.r.stamp('codex', p, got)).not.toBe(s1);
   });
@@ -625,23 +621,27 @@ describe('Codex', () => {
     // sessions directory.
     fs.add(100, 1, 100, 'node', t, ['PATH=/bin'], { '0': '/dev/pts/3', '20': outside });
     fs.add(101, 100, 100, 'codex', t, ['PATH=/bin'], { '0': '/dev/pts/3', '1': '/dev/pts/3', '31': rollout });
-    expect(await e.r.resolve('codex', { pid: 100, argv: ['node', 'codex'], cwd })).toEqual(found(sid(1), SessionFrom.FD));
+    expect(await e.identified('codex', { pid: 100, argv: ['node', 'codex'], cwd })).toEqual({
+      id: sid(1),
+      source: SessionFrom.FD,
+      ownerPid: 101,
+    });
     // A process's own CODEX_HOME.
     const home = posix.join(e.tempDir(), 'ch');
     const r2 = e.rollout(home, sid(3), cwd, t - HOUR, t);
     fs.add(200, 1, 200, 'codex', t, [`CODEX_HOME=${home}`], { '7': r2 });
-    expect(await e.r.resolve('codex', { pid: 200, argv: [], cwd })).toEqual(found(sid(3), SessionFrom.FD));
+    expect(await e.identified('codex', { pid: 200, argv: [], cwd })).toEqual({ id: sid(3), source: SessionFrom.FD, ownerPid: 200 });
     fs.add(300, 1, 300, 'codex', t, [], { '7': r2 });
-    expect(await e.r.resolve('codex', { pid: 300, argv: [], cwd: '/nowhere' })).toBeNull();
+    expect(await e.identified('codex', { pid: 300, argv: [], cwd: '/nowhere' })).toBeNull();
     // A subagent's rollout open stands for its session; the session's own,
     // open too, is the answer.
     const sub = e.subRollout('', sid(5), sid(4), cwd, t - HOUR, t);
     fs.add(400, 1, 400, 'codex', t, ['PATH=/bin'], { '8': sub });
-    expect(await e.r.resolve('codex', { pid: 400, argv: [], cwd })).toEqual(found(sid(4), SessionFrom.FD));
+    expect(await e.identified('codex', { pid: 400, argv: [], cwd })).toEqual({ id: sid(4), source: SessionFrom.FD, ownerPid: 400 });
     const own = e.rollout('', sid(6), cwd, t - HOUR, t);
     const sub2 = e.subRollout('', sid(7), sid(6), cwd, t - HOUR, t);
     fs.add(500, 1, 500, 'codex', t, ['PATH=/bin'], { '8': sub2, '9': own });
-    expect(await e.r.resolve('codex', { pid: 500, argv: [], cwd })).toEqual(found(sid(6), SessionFrom.FD));
+    expect(await e.identified('codex', { pid: 500, argv: [], cwd })).toEqual({ id: sid(6), source: SessionFrom.FD, ownerPid: 500 });
   });
 
   // Codex 0.173 run in the terminal (its app-server daemon off) holds a
@@ -658,37 +658,39 @@ describe('Codex', () => {
     const at = (pid: number): Proc => ({ pid, argv: ['codex'], cwd });
     // Before the first prompt: the lock alone.
     fs.add(100, 1, 100, 'codex', t, ['PATH=/bin'], { '43': lock(sid(1), t) });
-    expect(await e.r.resolve('codex', at(100))).toEqual(found(sid(1), SessionFrom.FD));
+    expect(await e.identified('codex', at(100))).toEqual({ id: sid(1), source: SessionFrom.FD, ownerPid: 100 });
     // After /new: the first thread's rollout and lock, and the new
     // thread's lock, made last.
     const first = e.rollout('', sid(2), cwd, t, t + 10_000);
     fs.add(200, 1, 200, 'codex', t, ['PATH=/bin'], { '39': first, '43': lock(sid(2), t), '47': lock(sid(3), t + 20_000) });
-    expect(await e.r.resolve('codex', at(200))).toEqual(found(sid(3), SessionFrom.Recent));
-    expect(await e.r.resolveStatus('codex', at(200))).toEqual({ status: 'resolved', found: found(sid(3), SessionFrom.Recent) });
+    expect(await e.r.resolveStatus('codex', at(200))).toEqual({
+      status: 'resolved',
+      found: { id: sid(3), source: SessionFrom.Recent, ownerPid: 200 },
+    });
     // The first thread written again (resumed): the most recent.
-    const recent = found(sid(3), SessionFrom.Recent);
+    const recent = { id: sid(3), source: SessionFrom.Recent, ownerPid: 200 } as const;
     const s0 = await e.r.stamp('codex', at(200), recent);
     utimesSync(first, (t + 30_000) / 1000, (t + 30_000) / 1000);
     expect(await e.r.stamp('codex', at(200), recent)).not.toBe(s0);
-    expect(await e.r.resolve('codex', at(200))).toEqual(found(sid(2), SessionFrom.Recent));
+    expect(await e.identified('codex', at(200))).toEqual({ id: sid(2), source: SessionFrom.Recent, ownerPid: 200 });
     // A subagent's lock and rollout are its session's.
     const sub = e.subRollout('', sid(5), sid(4), cwd, t, t + 5000);
     fs.add(300, 1, 300, 'codex', t, [], { '7': lock(sid(4), t), '8': sub, '9': lock(sid(5), t + 50_000) });
-    expect(await e.r.resolve('codex', at(300))).toEqual(found(sid(4), SessionFrom.FD));
+    expect(await e.identified('codex', at(300))).toEqual({ id: sid(4), source: SessionFrom.FD, ownerPid: 300 });
     // Other locks are no thread's.
     fs.add(400, 1, 400, 'codex', t, [], {
       '3': e.write('.codex/tmp/arg0/codex-arg0x/.lock', '', t),
       '4': e.write(`elsewhere/${sid(6)}.lock`, '', t),
       '5': e.write('.codex/thread-writer-locks/.coordination.lock', '', t),
     });
-    expect(await e.r.resolve('codex', { pid: 400, argv: ['codex'], cwd: '/nowhere' })).toBeNull();
+    expect(await e.identified('codex', { pid: 400, argv: ['codex'], cwd: '/nowhere' })).toBeNull();
     // The stamp follows a new thread's lock.
-    const fd = found(sid(1), SessionFrom.FD);
+    const fd = { id: sid(1), source: SessionFrom.FD, ownerPid: 100 } as const;
     const s1 = await e.r.stamp('codex', at(100), fd);
     expect(await e.r.stamp('codex', at(100), fd)).toBe(s1);
     symlinkSync(lock(sid(7), t + MIN), posix.join(fs.root, '100', 'fd', '48'));
     expect(await e.r.stamp('codex', at(100), fd)).not.toBe(s1);
-    expect(await e.r.resolve('codex', at(100))).toEqual(found(sid(7), SessionFrom.Recent));
+    expect(await e.identified('codex', at(100))).toEqual({ id: sid(7), source: SessionFrom.Recent, ownerPid: 100 });
   });
 
   // What a heuristic answer looked at goes with it (a session started
@@ -756,21 +758,21 @@ describe('Codex', () => {
     fs.add(200, 1, 200, 'codex', t, [`CODEX_HOME=${planted}`]);
     const byFD: Proc = { pid: 100, argv: [], cwd };
     const byStart: Proc = { pid: 200, argv: [], cwd };
-    expect(await e.r.resolve('codex', byFD)).toEqual(found(sid(9), SessionFrom.FD));
-    expect(await e.r.resolve('codex', byStart)).toEqual(found(sid(9), SessionFrom.Start));
+    expect(await e.identified('codex', byFD)).toEqual({ id: sid(9), source: SessionFrom.FD, ownerPid: 100 });
+    expect(await e.identified('codex', byStart)).toEqual(found(sid(9), SessionFrom.Start));
     for (const mode of [0o777, 0o757, 0o1777]) {
       chmodSync(planted, mode);
-      for (const q of [byFD, byStart]) expect([mode, q.pid, await e.r.resolve('codex', q)]).toEqual([mode, q.pid, null]);
+      for (const q of [byFD, byStart]) expect([mode, q.pid, await e.identified('codex', q)]).toEqual([mode, q.pid, null]);
     }
     chmodSync(planted, 0o700);
     e.uid++;
     e.renew();
-    expect(await e.r.resolve('codex', byFD)).toBeNull();
+    expect(await e.identified('codex', byFD)).toBeNull();
     e.uid--;
     e.renew();
     e.vars.set('CODEX_HOME', planted);
     chmodSync(planted, 0o777);
-    expect((await e.r.resolve('codex', byFD))?.id).toBe(sid(9));
+    expect((await e.identified('codex', byFD))?.id).toBe(sid(9));
     chmodSync(planted, 0o700);
   });
 
@@ -1529,7 +1531,7 @@ describe('Antigravity (agy)', () => {
     const sSub = sid(3);
 
     // Argv wins immediately.
-    expect(await e.r.resolve('agy', { pid: 100, argv: ['agy', '--resume', s1], cwd })).toEqual(found(s1, SessionFrom.Argv));
+    expect(await e.identified('agy', { pid: 100, argv: ['agy', '--resume', s1], cwd })).toEqual(found(s1, SessionFrom.Argv));
 
     // conversation_summaries.db: single fresh root session -> SessionFrom.Start; subagents & killed skipped.
     const db1 = writeConvDb(e, s1, start + 1000);
@@ -1539,9 +1541,9 @@ describe('Antigravity (agy)', () => {
       { id: sSub, workspaces: [`file://${cwd}`], parent: s1, depth: 1, modified: new Date(start + 2000).toISOString() },
       { id: sid(9), workspaces: [`file://${cwd}`], killed: 1, modified: new Date(start + 3000).toISOString() },
     ]);
-    const stampBefore = await e.r.stamp('agy', { pid: 100, argv: ['agy'], cwd }, found('', ''));
+    const stampBefore = await e.r.stamp('agy', { pid: 100, argv: ['agy'], cwd }, NO_SESSION);
     expect(stampBefore).not.toBe('');
-    expect(await e.r.resolve('agy', { pid: 100, argv: ['agy'], cwd })).toEqual(found(s1, SessionFrom.Start));
+    expect(await e.identified('agy', { pid: 100, argv: ['agy'], cwd })).toEqual(found(s1, SessionFrom.Start));
 
     // locate & describe work for agy via conversation_summaries.db (even with empty trajectory_metadata_blob).
     const located = await e.r.locate('agy', s1);
@@ -1550,14 +1552,18 @@ describe('Antigravity (agy)', () => {
     expect(info.cwd).toBe(cwd);
     expect(info.started).toBeGreaterThan(0);
 
-    // Older session before start: ignored for plain `agy`, matched as Guess for `agy --continue`.
+    // Older session before start: ignored for plain `agy`, ambiguous for `agy --continue`.
     const oldTime = start - 2 * HOUR;
     const e2 = newEnv();
     e2.procs.set(100, { ppid: 1, pgid: 100, start });
     writeConvDb(e2, s2, oldTime);
     writeSummaries(e2, [{ id: s2, workspaces: [`file://${cwd}`], modified: new Date(oldTime).toISOString() }]);
-    expect(await e2.r.resolve('agy', { pid: 100, argv: ['agy'], cwd })).toBeNull();
-    expect(await e2.r.resolve('agy', { pid: 100, argv: ['agy', '--continue'], cwd })).toEqual(found(s2, SessionFrom.Guess));
+    expect(await e2.identified('agy', { pid: 100, argv: ['agy'], cwd })).toBeNull();
+    expect(await e2.r.resolveStatus('agy', { pid: 100, argv: ['agy', '--continue'], cwd })).toMatchObject({
+      status: 'ambiguous',
+      found: null,
+      seen: [s2],
+    });
 
     // Open FD on Linux (/proc/<pid>/fd) maps a subagent DB back to its root parent conversation.
     const pf = newProcfs(start - HOUR);
@@ -1570,7 +1576,7 @@ describe('Antigravity (agy)', () => {
       { id: sSub, workspaces: [`file://${cwd}`], parent: s1, depth: 1, modified: new Date(start).toISOString() },
     ]);
     pf.add(200, 1, 200, 'agy', start, [], { '5': `${subDb}-wal` });
-    expect(await e3.r.resolve('agy', { pid: 200, argv: ['agy'], cwd })).toEqual(found(s1, SessionFrom.FD));
+    expect(await e3.identified('agy', { pid: 200, argv: ['agy'], cwd })).toEqual({ id: s1, source: SessionFrom.FD, ownerPid: 200 });
 
     // A symlinked conversation_summaries.db file itself is refused by safeOpenDb.
     const e4 = newEnv();
@@ -1580,7 +1586,7 @@ describe('Antigravity (agy)', () => {
     const agyDir = posix.join(e4.home, '.gemini/antigravity-cli');
     mkdirSync(agyDir, { recursive: true, mode: 0o700 });
     symlinkSync(posix.join(outsideDir, 'conversation_summaries.db'), posix.join(agyDir, 'conversation_summaries.db'));
-    expect(await e4.r.resolve('agy', { pid: 100, argv: ['agy'], cwd })).toBeNull();
+    expect(await e4.identified('agy', { pid: 100, argv: ['agy'], cwd })).toBeNull();
   });
 
   // Antigravity CLI 1.5 holds <agy dir>/presence/<id>.lock open for the
@@ -1612,10 +1618,10 @@ describe('Antigravity (agy)', () => {
     pf.add(200, 1, 200, 'agy', start, [], { '142': lock(s2, start + 14_000) });
     const at = (pid: number): Proc => ({ pid, argv: ['agy', '--dangerously-skip-permissions'], cwd: '/elsewhere' });
     // Two locks held (a switch): the most recently locked.
-    expect(await e.r.resolve('agy', at(100))).toEqual(found(s1, SessionFrom.Recent));
+    expect(await e.identified('agy', at(100))).toEqual({ id: s1, source: SessionFrom.Recent, ownerPid: 100 });
     // One: the session, before its first prompt wrote anything else.
-    expect(await e.r.resolve('agy', at(200))).toEqual(found(s2, SessionFrom.FD));
-    const fd = found(s2, SessionFrom.FD);
+    expect(await e.identified('agy', at(200))).toEqual({ id: s2, source: SessionFrom.FD, ownerPid: 200 });
+    const fd = { id: s2, source: SessionFrom.FD, ownerPid: 200 } as const;
     const st = await e.r.stamp('agy', at(200), fd);
     symlinkSync(lock(sid(24), start + MIN), posix.join(pf.root, '200', 'fd', '150'));
     expect(await e.r.stamp('agy', at(200), fd)).not.toBe(st);
@@ -1664,14 +1670,14 @@ describe('Antigravity (agy)', () => {
     const target = posix.join(e.tempDir(), 'real-claude');
     e.record(target, 100, sid(5), cwd, startT);
     symlinkSync(target, posix.join(e.home, '.claude'));
-    expect(await e.r.resolve('claude', { pid: 100, argv: ['claude'], cwd })).toEqual(found(sid(5), SessionFrom.PID));
+    expect(await e.identified('claude', { pid: 100, argv: ['claude'], cwd })).toEqual(found(sid(5), SessionFrom.PID));
 
     // Replacing the record file itself with a symlink must still be refused.
     const recPath = posix.join(target, 'sessions', '100.json');
     const outside = e.write(posix.join(e.tempDir(), 'outside.json'), readFileSync(recPath, 'utf8'));
     unlinkSync(recPath);
     symlinkSync(outside, recPath);
-    expect(await e.r.resolve('claude', { pid: 100, argv: ['claude'], cwd })).toBeNull();
+    expect(await e.identified('claude', { pid: 100, argv: ['claude'], cwd })).toBeNull();
   });
 
   test('Antigravity deduplicates open .db/-wal/-shm FDs and isolates SQLite reads in ReadOnlySQLiteWorker', async () => {
@@ -1697,7 +1703,7 @@ describe('Antigravity (agy)', () => {
       '3': childDb,
       '4': `${childDb}-wal`,
     });
-    expect(await e.r.resolve('agy', { pid: 300, argv: ['agy'], cwd })).toEqual(found(sParent, SessionFrom.FD));
+    expect(await e.identified('agy', { pid: 300, argv: ['agy'], cwd })).toEqual({ id: sParent, source: SessionFrom.FD, ownerPid: 300 });
     expect((await e.r.locate('agy', sParent)).path).toBe(parentDb);
     // Worker closes cleanly without hanging.
     e.r.close();

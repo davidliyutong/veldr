@@ -1,3 +1,4 @@
+// @covers-plugin browser machines
 // Kept port-forwards lifecycle & Desktop SSH askpass / saved login secrets:
 //   1. Kept remote forwards (`remote-forwards.json`) across BOTH a real
 //      hublink disconnect/reconnect (`remoteHub.stopHub(false)` + `again()`)
@@ -28,6 +29,7 @@ import { createServer as createTcpServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { Page } from '@playwright/test';
+import type { SecretStatus } from '../../plugins/machines/shared/contract';
 import { Desktop, desktopUnavailable } from '../harness/desktop';
 import { expect, test } from '../harness/fixtures';
 import { Instance } from '../harness/instance';
@@ -634,9 +636,9 @@ async function fetchRefused(url: string): Promise<boolean> {
       await waitStatus('ready');
 
       // Verify saved-secret API metadata (never leaking the plaintext password).
-      type SecretResp = { saved: { kind: string; updated: string } | null; secrets: Array<{ kind: string }>; vault: string };
-      const secretBefore = await desktop.api<SecretResp>('GET', `/api/m/${encodeURIComponent(sshId)}/auth/secret`);
-      expect(secretBefore.saved?.kind).toBe('password');
+      const status = () => desktop.api<SecretStatus>('GET', `/api/m/${encodeURIComponent(sshId)}/auth/secret`);
+      const secretBefore = await status();
+      expect(secretBefore.secrets.map((entry) => entry.kind)).toEqual(['password']);
       expect(secretBefore.vault).toBe('unlocked');
       expect(JSON.stringify(secretBefore)).not.toContain(password);
 
@@ -680,8 +682,7 @@ async function fetchRefused(url: string): Promise<boolean> {
       await expect(confirmForget).toHaveCount(0);
       await expect(secretRow).toHaveAttribute('data-saved', '');
 
-      const secretAfter = await desktop.api<SecretResp>('GET', `/api/m/${encodeURIComponent(sshId)}/auth/secret`);
-      expect(secretAfter.saved).toBeNull();
+      expect((await status()).secrets).toEqual([]);
     } finally {
       await pwdHost.remove();
     }

@@ -1,0 +1,10 @@
+{
+  "id": "gui",
+  "order": 12,
+  "ui": "lazy",
+  "hub": "provided",
+  "operation": "gui",
+  "hubOrder": 18,
+  "machine": "options",
+  "machineOrder": 180
+}

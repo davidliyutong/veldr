@@ -1,3 +1,5 @@
+// @state server-settings | Hub file and machine override | Local writes or external JSONC changes | Reread and verify against declarations | Preserve unknown keys and refuse ambiguous edits | Editable settings file and flags
+// @state-input host-file-versions | Rebase on external edits and refuse a change during publication
 // The one settings system of the hub and of its clients (the web UI, also
 // inside the desktop app), modeled on VS Code's: typed definitions
 // (define.ts), a hand-editable JSONC file on the hub host, layered values
@@ -15,24 +17,28 @@
 // file that is not JSON keeps the values read before and refuses changes
 // until it is fixed. A change applies to the file as it is then, and
 // watch reads what the other hubs change.
+import { randomUUID } from 'node:crypto';
 import type { Node } from 'jsonc-parser';
 import { getNodeValue, parseTree } from 'jsonc-parser';
+import type {
+  SettingDefinition as DefJSON,
+  SettingHints,
+  SettingState as Value,
+  Source,
+} from '../../../../packages/hub-contract/src/settings.ts';
 import { watchFile } from '#shared/host/userfile.ts';
 import { ConfigFail, detailed, saveFailed } from '../fail.ts';
+import type { GlobalChange } from './changes.ts';
 import { members, parseText, removeValue, setValue, UserFile } from '../jsonc.ts';
 import {
+  settingTarget,
   validate,
-  type Control,
   type Defs,
-  type Effect,
-  type Entity,
   type Module,
   type Requirement,
-  type Scope,
   type Section,
   type Setting,
   type SettingOwner,
-  type SettingType,
   type SettingValue,
   type ValueOf,
 } from './define.ts';
@@ -40,73 +46,20 @@ import {
 /** A setting with its key. */
 export type Def = Setting & { readonly key: string };
 
-/** Where a setting's current value comes from. */
-export type Source = 'default' | 'global' | 'machine' | 'flag';
+export type { SettingDefinition as DefJSON, SettingState as Value, Source } from '../../../../packages/hub-contract/src/settings.ts';
 
 /** Something wrong in the settings file: a key no definition has
  * ("unknown"), a value that does not validate ("invalid"), a per-machine
  * value of a setting without them ("scope") or a file that is not a JSON
  * object ("parse", without a key). */
-export interface Problem {
-  key?: string;
-  machine?: string;
-  code: string;
-  detail?: string;
-}
+export type Problem =
+  | { code: 'unknown'; key: string; machine?: string; token: string; detail?: never }
+  | { code: 'invalid' | 'scope' | 'parse'; key?: string; machine?: string; detail?: string; token?: never };
 
 /** A setting whose value changed, globally (machine "") or for one machine. */
 export interface Change {
   key: string;
   machine: string;
-}
-
-/** A definition as the API lists it (web/src/settings.ts SettingDef). */
-export interface DefJSON {
-  key: string;
-  type: SettingType;
-  default: SettingValue;
-  enum?: string[];
-  min?: number;
-  max?: number;
-  integer?: boolean;
-  step?: number;
-  item?: SettingType;
-  length?: number;
-  options?: string[];
-  owner: SettingOwner;
-  multiline?: boolean;
-  scope: Scope;
-  section: string;
-  group?: string;
-  order: number;
-  flag?: string;
-  /** Only an administrator of the hub may change it. */
-  admin?: boolean;
-  /** What it needs of other settings to matter (define.ts Requirement). */
-  requires?: Requirement[];
-  /** When a change applies, if not at once. */
-  effect?: Effect;
-  advanced?: boolean;
-  /** The member of a family it is about. */
-  entity?: Entity;
-  /** An enum's vocabulary, control, whether its options grow (also a
-   * string's), what its "inherit" follows and what its values need. */
-  vocab?: string;
-  control?: Control;
-  growing?: boolean;
-  inheritsFrom?: string;
-  optionRequires?: Record<string, Requirement[]>;
-  /** A number setting its value may not exceed. */
-  atMost?: string;
-}
-
-/** A setting's state for the API: its global value and source, machines'
- * own values, and whether a flag fixes it. */
-export interface Value {
-  value: SettingValue;
-  source: Source;
-  machines?: Record<string, SettingValue>;
-  locked?: boolean;
 }
 
 /** Every setting's value and the file's problems: what the API returns and
@@ -147,6 +100,20 @@ type KeysOf<S extends Defs, T> = {
 // "[machine:<id>]" holds a machine's own values in the file.
 const machineKey = (id: string) => `[machine:${id}]`;
 const machineOf = (key: string): string | undefined => /^\[machine:(.+)\]$/s.exec(key)?.[1];
+
+// Reading keeps the last member of a name. A JSONC edit would target
+// the first one, so refuse ambiguous paths before modifying the file.
+function editableMember(parent: Node | undefined, key: string) {
+  if (parent?.type !== 'object') return;
+  let result: Node | undefined;
+  for (const property of parent.children ?? []) {
+    const [name, value] = property.children ?? [];
+    if (name?.value !== key) continue;
+    if (result) throw new ConfigFail('conflict', 409, 'ambiguous settings entry');
+    result = value;
+  }
+  return result;
+}
 
 /** Bounds machine ids taken from requests. */
 const validMachine = (id: string) => id !== '' && Buffer.byteLength(id) <= 256 && !/[\0\n\r[\]]/.test(id);
@@ -196,9 +163,7 @@ function definitions(modules: readonly Module[]): { sections: Section[]; defs: D
   for (const m of modules) {
     for (const [key, s] of Object.entries(m.settings ?? {})) {
       if (keys.has(key) || key === '' || key.startsWith('[')) throw new Error(`settings: invalid or duplicate key ${key}`);
-      if (s.owner !== 'ui' && s.owner !== 'backend') throw new Error(`settings: ${key}: missing or invalid owner ${String(s.owner)}`);
-      if (s.owner === 'ui' && s.scope !== 'app')
-        throw new Error(`settings: ${key}: UI-owned setting must have scope 'app' (got ${s.scope})`);
+      settingTarget(s.owner, s.scope);
       if (index(s.section) < 0) throw new Error(`settings: ${key} is in unknown section ${s.section}`);
       const r = validate(s, s.default);
       if (!r.ok) throw new Error(`settings: ${key}: default ${JSON.stringify(s.default)}: ${r.why}`);
@@ -287,12 +252,7 @@ function fromFlag(d: Def, text: string): SettingValue {
 
 /** What the UIs need to render a setting beyond its type and place
  * (define.ts): only what is set. */
-export function hintsOf(
-  d: Def,
-): Pick<
-  DefJSON,
-  'requires' | 'effect' | 'advanced' | 'entity' | 'vocab' | 'control' | 'growing' | 'inheritsFrom' | 'optionRequires' | 'atMost'
-> {
+export function hintsOf(d: Def): SettingHints {
   const copy = (rs: readonly Requirement[]) => rs.map((r) => ({ key: r.key, values: r.values.map((v) => clone(v)) }));
   return {
     ...(d.requires?.length ? { requires: copy(d.requires) } : {}),
@@ -399,14 +359,12 @@ export class Settings<S extends Defs = Defs> {
       ...(d.item ? { item: d.item } : {}),
       ...(d.length ? { length: d.length } : {}),
       ...(d.options?.length ? { options: [...d.options] } : {}),
-      owner: d.owner,
+      ...settingTarget(d.owner, d.scope),
       ...(d.multiline ? { multiline: true } : {}),
-      scope: d.scope,
       section: d.section,
       ...(d.group ? { group: d.group } : {}),
       order: d.order,
       ...(d.flag ? { flag: d.flag } : {}),
-      ...(d.admin ? { admin: true } : {}),
       ...hintsOf(d),
     }));
     const list = owner ? this.#defsJSON.filter((d) => d.owner === owner) : this.#defsJSON;
@@ -434,12 +392,13 @@ export class Settings<S extends Defs = Defs> {
   }
 
   /** Runs fn, and tells the subscribers what it changed. */
-  #changing(fn: () => void): void {
+  #changing(fn: () => void, writing = false): void {
     const before = this.#effective();
     const problems = JSON.stringify(this.#problems);
     try {
       fn();
-    } catch {
+    } catch (error) {
+      if (writing) throw saveFailed(error);
       return;
     }
     const changes = diff(before, this.#effective());
@@ -523,7 +482,6 @@ export class Settings<S extends Defs = Defs> {
     if (machine && (d.scope === 'app' || !validMachine(machine))) throw detailed('scope', 400, `setting has no per-machine values: ${key}`);
     const r = validate(d, value);
     if (!r.ok) throw detailed('invalid', 400, `invalid value: ${key}: ${r.why}`);
-    this.#bounded(d, machine, r.value);
     this.#change(d, machine, r.value);
   }
 
@@ -532,10 +490,68 @@ export class Settings<S extends Defs = Defs> {
   reset(key: string, machine: string): void {
     const d = this.#known(key);
     if (machine && !validMachine(machine)) throw detailed('scope', 400, `setting has no per-machine values: ${key}`);
-    // What it falls back to must keep the limits too.
-    const back = machine ? this.#valueFor(d, '')[0] : (this.#flags.get(d.key) ?? d.default);
-    this.#bounded(d, machine, back);
     this.#change(d, machine, undefined);
+  }
+
+  /** An explicit value and an equal default are distinct decisions. A
+   * request to keep the current state must not pin a default to disk. */
+  compareGlobal({ key, source, expected, value, overrides }: GlobalChange) {
+    const d = this.#known(key);
+    if (d.scope === 'app' ? overrides !== undefined : !overrides)
+      throw new ConfigFail('scope', 400, 'unexpected or missing machine overrides');
+    const next = value === null ? undefined : validate(d, value);
+    if (next && !next.ok) throw detailed('invalid', 400, `invalid value: ${key}: ${next.why}`);
+    this.#change(d, '', next?.value, () => {
+      const [current, origin] = this.#valueFor(d, '');
+      if (origin !== source || !same(current, expected) || this.#problems.some((p) => !p.machine && p.key === key))
+        throw new ConfigFail('conflict', 409, 'global setting changed');
+      if (overrides && !this.#sameOverrides(key, overrides)) throw new ConfigFail('conflict', 409, 'machine overrides changed');
+      return next ? !same(current, next.value) : origin === 'global';
+    });
+  }
+
+  #sameOverrides(key: string, expected: Record<string, SettingValue>) {
+    if (this.#problems.some((p) => p.key === key && p.machine)) return false;
+    let count = 0;
+    for (const [id, values] of this.#values.machines) {
+      const own = values.get(key);
+      if (own === undefined) continue;
+      if (!Object.hasOwn(expected, id) || !same(own, expected[id]!)) return false;
+      count++;
+    }
+    return count === Object.keys(expected).length;
+  }
+
+  /** Compare stored overrides, including absence, rather than an effective
+   * value that may be inherited. No await separates refresh, check and save. */
+  compareMachine(
+    key: string,
+    machine: string,
+    expected: SettingValue | null,
+    value: SettingValue | null,
+    from?: string,
+    inherited?: SettingValue,
+  ) {
+    const d = this.#known(key);
+    if (d.scope === 'app' || !validMachine(machine) || (from !== undefined && (!validMachine(from) || from === machine || value === null)))
+      throw new ConfigFail('scope', 400, 'invalid machine override');
+    const next = value === null ? undefined : validate(d, value);
+    if (next && !next.ok) throw detailed('invalid', 400, `invalid value: ${key}: ${next.why}`);
+    this.#change(d, machine, next?.value, () => {
+      const matches = (id: string, want: SettingValue | null) => {
+        const own = this.#values.machines.get(id)?.get(key);
+        if (this.#problems.some((p) => p.machine === id && p.key === key)) return false;
+        return want === null ? own === undefined : own !== undefined && same(own, want);
+      };
+      if (
+        !matches(machine, expected) ||
+        (from !== undefined && !matches(from, value)) ||
+        // Removing an override also depends on the value it will expose.
+        (inherited !== undefined && ((expected !== null && value !== null) || !same(this.#valueFor(d, '')[0], inherited)))
+      )
+        throw new ConfigFail('conflict', 409, 'machine override changed');
+      return expected === null || value === null ? expected !== value : !same(expected, value);
+    });
   }
 
   /** Refuses value of d for machine ("" for the global value, which every
@@ -547,16 +563,17 @@ export class Settings<S extends Defs = Defs> {
     // The machines the value applies to: one, or all those without their own.
     const own = (m: string) => this.#values.machines.get(m)?.has(d.key) ?? false;
     const machines = machine ? [machine] : ['', ...[...this.#values.machines.keys()].filter((m) => !own(m))];
+    const invalid = (reason: string) => {
+      throw detailed('invalid', 400, `invalid value: ${d.key}: ${reason}`);
+    };
     for (const m of machines) {
       if (d.atMost) {
         const limit = this.#valueFor(this.#known(d.atMost), m)[0];
-        if (typeof limit === 'number' && value > limit)
-          throw detailed('invalid', 400, `invalid value: ${d.key}: must be at most ${d.atMost} (${limit})`);
+        if (typeof limit === 'number' && value > limit) invalid(`must be at most ${d.atMost} (${limit})`);
       }
       for (const below of this.#atMostOf.get(d.key) ?? []) {
         const v = this.#valueFor(below, m)[0];
-        if (typeof v === 'number' && value < v)
-          throw detailed('invalid', 400, `invalid value: ${d.key}: must be at least ${below.key} (${v})`);
+        if (typeof v === 'number' && value < v) invalid(`must be at least ${below.key} (${v})`);
       }
     }
   }
@@ -568,9 +585,9 @@ export class Settings<S extends Defs = Defs> {
   moveMachine(from: string, to: string): number {
     if (!validMachine(from) || !validMachine(to) || from === to) return 0;
     this.#fresh();
-    const top = members(parseTree(this.#text));
-    const entry = top?.get(machineKey(from));
-    if (!entry || entry.type !== 'object' || !entry.children?.length || top?.has(machineKey(to))) return 0;
+    const tree = parseTree(this.#text);
+    const entry = editableMember(tree, machineKey(from));
+    if (!entry || entry.type !== 'object' || !entry.children?.length || members(tree)?.has(machineKey(to))) return 0;
     const own = getNodeValue(entry) as Record<string, SettingValue>;
     let text = removeValue(this.#text, [machineKey(from)]);
     text = setValue(text, [machineKey(to)], own, machineSlot(machineKey(to)));
@@ -578,18 +595,28 @@ export class Settings<S extends Defs = Defs> {
     return Object.keys(own).length;
   }
 
-  /** Removes from the file the keys no setting has (globally and in
-   * machines' entries; a machine's entry left empty goes too) and returns
-   * how many. Throws as set. */
-  removeUnknown(): number {
-    this.#fresh();
-    const ignored = this.#problems.filter((p) => p.code === 'unknown' && p.key !== undefined);
+  removeUnknown(entries?: readonly string[]): number {
+    this.#fresh(true);
+    const ignored = this.#problems.filter((p) => p.code === 'unknown');
+    if (entries) {
+      const expected = new Set(entries);
+      if (entries.length !== expected.size) throw new ConfigFail('invalid', 400, 'duplicate settings entry');
+      if (expected.size !== ignored.length || ignored.some((p) => !expected.has(p.token)))
+        throw new ConfigFail('conflict', 409, 'unknown settings changed');
+    }
     if (ignored.length === 0) return 0;
+    const tree = parseTree(this.#text);
+    const machines = new Map<string, Node | undefined>();
     let text = this.#text;
-    for (const p of ignored) text = removeValue(text, p.machine ? [machineKey(p.machine), p.key!] : [p.key!]);
-    for (const m of new Set(ignored.flatMap((p) => (p.machine ? [machineKey(p.machine)] : [])))) {
-      const entry = members(parseTree(text))?.get(m);
-      if (entry?.type === 'object' && !entry.children?.length) text = removeValue(text, [m]);
+    for (const { key, machine } of ignored) {
+      const block = machine && machineKey(machine);
+      if (block && !machines.has(block)) machines.set(block, editableMember(tree, block));
+      editableMember(block ? machines.get(block) : tree, key);
+      text = removeValue(text, block ? [block, key] : [key]);
+    }
+    const remaining = members(parseTree(text));
+    for (const block of machines.keys()) {
+      if (members(remaining?.get(block))?.size === 0) text = removeValue(text, [block]);
     }
     this.#save(text, []);
     return ignored.length;
@@ -664,6 +691,9 @@ export class Settings<S extends Defs = Defs> {
    * or, when edited while good (again), after one more look. */
   #read(again = false): void {
     const text = this.#file.read();
+    // Re-reading the same bytes, including an editor's save without a
+    // change, must preserve the random tokens already shown to clients.
+    if (text === this.#text && !this.#broken && this.#unsure === undefined) return;
     const parsed = parseText(text);
     const top = parsed.error === undefined && parsed.tree !== undefined ? members(parsed.tree) : undefined;
     if (parsed.error !== undefined || (parsed.tree !== undefined && !top)) {
@@ -701,7 +731,7 @@ export class Settings<S extends Defs = Defs> {
       if (id === undefined) {
         const d = this.#byKey.get(k);
         if (!d) {
-          problems.push({ key: k, code: 'unknown' });
+          problems.push({ key: k, code: 'unknown', token: randomUUID() });
           continue;
         }
         const r = value(d, node);
@@ -718,7 +748,7 @@ export class Settings<S extends Defs = Defs> {
       for (const key of [...own.keys()].sort(byName)) {
         const d = this.#byKey.get(key);
         if (!d) {
-          problems.push({ key, machine: id, code: 'unknown' });
+          problems.push({ key, machine: id, code: 'unknown', token: randomUUID() });
         } else if (d.scope === 'app') {
           problems.push({ key, machine: id, code: 'scope' });
         } else {
@@ -739,9 +769,13 @@ export class Settings<S extends Defs = Defs> {
   }
 
   /** Saves value (undefined removes it) and notifies the subscribers. */
-  #change(d: Def, machine: string, value: SettingValue | undefined): void {
+  #change(d: Def, machine: string, value: SettingValue | undefined, check?: () => boolean): void {
     if (this.#flags.has(d.key)) throw new ConfigFail('locked', 409, `setting is fixed by a command-line flag: --${d.flag}`);
-    this.#fresh();
+    this.#fresh(!!check);
+    if (check && !check()) return;
+    if (!machine) editableMember(parseTree(this.#text), d.key);
+    // Bounds and inherited values also depend on external edits just read.
+    this.#bounded(d, machine, value ?? (machine ? this.#valueFor(d, '')[0] : d.default));
     const text = machine
       ? this.#machineEdit(d.key, machine, value)
       : value === undefined
@@ -752,17 +786,9 @@ export class Settings<S extends Defs = Defs> {
 
   /** Reads edits made by hand since the last read, so a change keeps
    * them; refuses a file that is not a JSON object. */
-  #fresh(): void {
-    if (this.#file.changed()) {
-      const before = this.#effective();
-      try {
-        this.#read();
-      } catch (e) {
-        throw saveFailed(e);
-      }
-      const changes = diff(before, this.#effective());
-      if (changes.length > 0) this.#notify(changes);
-    }
+  #fresh(compareContents = false): void {
+    // A conditional decision also checks the current values and their origin.
+    if ((compareContents && this.path) || this.#file.changed()) this.#changing(() => this.#read(), true);
     if (this.#broken || this.#unsure !== undefined) throw new ConfigFail('file', 409, 'the settings file has errors');
   }
 
@@ -771,13 +797,9 @@ export class Settings<S extends Defs = Defs> {
   #save(text: string, made: Change[]): void {
     const before = this.#effective();
     if (text !== this.#text) {
-      try {
-        this.#file.write(text);
-      } catch (e) {
-        throw saveFailed(e);
-      }
+      this.#file.write(text);
+      this.#apply(text, members(parseTree(text)) ?? new Map());
     }
-    this.#apply(text, members(parseTree(text)) ?? new Map());
     const changes = diff(before, this.#effective());
     for (const m of made) if (!changes.some((c) => c.key === m.key && c.machine === m.machine)) changes.push(m);
     this.#notify(changes);
@@ -787,7 +809,8 @@ export class Settings<S extends Defs = Defs> {
    * the machine's entry goes with its last value). */
   #machineEdit(key: string, machine: string, value: SettingValue | undefined): string {
     const mk = machineKey(machine);
-    const entry = members(parseTree(this.#text))?.get(mk);
+    const entry = editableMember(parseTree(this.#text), mk);
+    editableMember(entry, key);
     if (entry && entry.type !== 'object' && entry.type !== 'null') throw new ConfigFail('file', 409, 'the settings file has errors');
     const own = members(entry) ?? new Map<string, Node>();
     const left = [...own.keys()].filter((k) => k !== key).length + (value === undefined ? 0 : 1);

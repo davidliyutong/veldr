@@ -6,7 +6,8 @@
 // approval answers. The state's sequence number is the chat's when its
 // status changed: the permission the agent asks with it is stored after it,
 // and a state of the same status tells no later number.
-import { pendingPermission } from '../model/approvals.ts';
+import { permissionHintOf, PermissionHistory } from '../model/approvals.ts';
+import type { PendingApprovalHint } from '../model/workspaces.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
 import { sessionKey, useMobileStore } from '../state/mobileStore.ts';
 
@@ -14,8 +15,11 @@ import { sessionKey, useMobileStore } from '../state/mobileStore.ts';
 export const PROBE_EVENTS = 40;
 
 export class PendingApprovalProbe {
+  // A replay can arrive through a second subscription after an answer.
+  // Retain only versions here. The visible prompt belongs to the store.
+  private readonly history = new PermissionHistory(() => true);
   /** The sequence number each chat was read up to. */
-  private readonly asked = new Map<string, number>();
+  private readonly asked = new Map<string, { seq: number }>();
 
   constructor(private readonly ops: () => MobileOpsClient | null) {}
 
@@ -26,10 +30,11 @@ export class PendingApprovalProbe {
     if (!(seq > 0)) return;
     const key = sessionKey(machineId, chatId);
     if (useMobileStore.getState().pendingApprovals[key]) return;
-    if ((this.asked.get(key) ?? 0) >= seq) return;
+    if ((this.asked.get(key)?.seq ?? 0) >= seq) return;
     const ops = this.ops();
     if (!ops?.connected) return;
-    this.asked.set(key, seq);
+    const request = { seq };
+    this.asked.set(key, request);
     let promise;
     try {
       promise = ops.call('chat.read', { machineId, chatId, before: Number.MAX_SAFE_INTEGER, limit: PROBE_EVENTS }).promise;
@@ -39,16 +44,61 @@ export class PendingApprovalProbe {
     }
     void promise.then(
       (reply) => {
-        if (!reply.ok) return;
+        if (this.asked.get(key) !== request || this.ops() !== ops || !ops.connected) return;
+        if (!reply.ok) {
+          this.asked.delete(key);
+          return;
+        }
         const events = (reply.result as { events?: unknown } | undefined)?.events;
-        const hint = pendingPermission(Array.isArray(events) ? events : []);
+        if (!Array.isArray(events)) return;
+        // Reduce the page before publishing. A read can include several
+        // requests and their answers, and overlap live delivery.
         const cur = useMobileStore.getState();
-        if (hint && !cur.pendingApprovals[key]) cur.setPendingApproval(machineId, chatId, hint);
+        const visible = cur.pendingApprovals[key];
+        const open = new Map<string, PendingApprovalHint>();
+        if (visible) open.set(visible.approvalId, visible);
+        for (const ev of events) {
+          if (!ev || typeof ev !== 'object' || (ev.t !== 'permission' && ev.t !== 'permission_done')) continue;
+          if (!this.history.observe(machineId, chatId, ev)) continue;
+          if (ev.t === 'permission_done') open.delete(ev.id);
+          else {
+            const hint = permissionHintOf(ev);
+            if (hint && (!hint.seq || hint.seq >= seq)) {
+              open.delete(hint.approvalId);
+              open.set(hint.approvalId, hint);
+            }
+          }
+        }
+        const hint = [...open.values()].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0)).at(-1);
+        if (hint !== visible) cur.setPendingApproval(machineId, chatId, hint ?? null);
       },
       () => {
-        if (this.asked.get(key) === seq) this.asked.delete(key);
+        if (this.asked.get(key) === request) this.asked.delete(key);
       },
     );
+  }
+
+  observe(machineId: string, chatId: string, ev: Record<string, unknown>) {
+    if (!this.history.observe(machineId, chatId, ev)) return;
+    const key = sessionKey(machineId, chatId);
+    const store = useMobileStore.getState();
+    const cur = store.pendingApprovals[key];
+    if (ev.t === 'reset') {
+      this.settled(machineId, chatId);
+      if (cur) store.setPendingApproval(machineId, chatId, null);
+      return;
+    }
+    const request = this.asked.get(key);
+    const seq = typeof ev.seq === 'number' ? ev.seq : 0;
+    if (seq && seq < Math.max(cur?.seq ?? 0, request?.seq ?? 0)) return;
+    const hint = permissionHintOf(ev);
+    if (hint) store.setPendingApproval(machineId, chatId, hint);
+    else if (!cur || cur.approvalId === ev.id) {
+      // Sequenced completions invalidate only their own request. A page
+      // in flight can still contain a different outstanding permission.
+      if (request && !seq) this.asked.set(key, { seq: request.seq });
+      if (cur) store.setPendingApproval(machineId, chatId, null);
+    }
   }
 
   /** The chat no longer waits: it is read again when it waits anew. */
@@ -56,7 +106,14 @@ export class PendingApprovalProbe {
     this.asked.delete(sessionKey(machineId, chatId));
   }
 
+  forgetMachine(machine: string): void {
+    this.history.forgetMachine(machine);
+    const prefix = sessionKey(machine, '');
+    for (const key of this.asked.keys()) if (key.startsWith(prefix)) this.asked.delete(key);
+  }
+
   reset(): void {
     this.asked.clear();
+    this.history.clear();
   }
 }

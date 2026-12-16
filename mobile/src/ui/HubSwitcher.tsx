@@ -1,9 +1,10 @@
 // The Hub switcher (the home list's Hub name): the Hubs paired on this
 // phone, the active one picked; another connects to it and shows its home
 // list. Pairing another and managing them are the menu's.
+import { activeNamespace } from '../state/pairing.ts';
 import { Plus, Server, Settings2 } from 'lucide-react';
-import { StatusDot } from '../../../web/src/ui/Badge.tsx';
-import { ListRow } from '../../../web/src/ui/ListRow.tsx';
+import { StatusDot } from '@workspace/ui/Badge';
+import { ListRow } from '@workspace/ui/ListRow';
 import { useApp } from '../app/context.ts';
 import { writeLastChosenHubId } from '../app/helpers.ts';
 import { navigate, navigateBack } from '../app/navigation.ts';
@@ -18,7 +19,7 @@ import { Group, Page, Rows } from './Page.tsx';
 export function HubSwitcher() {
   const { hub } = useApp();
   const pairings = useMobileStore((s) => s.pairings);
-  const activeHubId = useMobileStore((s) => s.activeHubId);
+  const selected = useMobileStore(activeNamespace);
   const status = useMobileStore((s) => s.connectionStatus);
   const setActiveHub = useMobileStore((s) => s.setActiveHub);
   return (
@@ -26,7 +27,7 @@ export function HubSwitcher() {
       <Group title={t('hubs.title')}>
         <Rows label={t('hubs.title')}>
           {pairings.map((p) => {
-            const active = p.hubId === activeHubId;
+            const active = p === selected;
             const s = active ? status : 'disconnected';
             return (
               <ListRow
@@ -47,7 +48,7 @@ export function HubSwitcher() {
                   .join(' · ')}
                 selected={active}
                 onOpen={() => {
-                  writeLastChosenHubId(p.hubId);
+                  writeLastChosenHubId(p.hubId, p.nsKey);
                   // Another Hub: the switch itself goes back to its home list
                   // (app/navigation.ts); it connects when it can (a Hub of the
                   // Cloud needs the account signed in).
@@ -55,7 +56,7 @@ export function HubSwitcher() {
                     hub.disconnectActiveHub(false);
                     hub.ops.dropQueued('hub_changed');
                     hub.ops.replaceUncertainActions([]);
-                    setActiveHub(p.hubId);
+                    setActiveHub(p.hubId, p.nsKey);
                     void hub.connectToHub(p);
                     return;
                   }

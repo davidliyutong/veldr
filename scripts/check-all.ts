@@ -7,9 +7,9 @@
 //   bun scripts/check-all.ts
 //   bun scripts/check-all.ts --concurrency 4 --json dist/check-report.json
 //   bun scripts/check-all.ts --only web,backend
-import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
   REPO_ROOT,
@@ -17,6 +17,7 @@ import {
   formatDuration,
   mdCell,
   readBrandSlug,
+  readOutput,
   renderTable,
   stripAnsi,
   truncateLines,
@@ -48,29 +49,10 @@ export interface CheckReport {
   steps: CheckStepResult[];
 }
 
-function collectRootScriptTs(root: string): string[] {
-  const scriptsDir = resolve(root, 'scripts');
-  const backendDir = resolve(root, 'backend');
-  const out: string[] = [];
-  const walk = (dir: string) => {
-    for (const e of readdirSync(dir, { withFileTypes: true })) {
-      if (e.name === 'node_modules' || e.name === '__pycache__') continue;
-      const full = join(dir, e.name);
-      if (e.isDirectory()) walk(full);
-      else if (e.name.endsWith('.ts') && !e.name.endsWith('.d.ts')) {
-        out.push(relative(backendDir, full).replaceAll('\\', '/'));
-      }
-    }
-  };
-  walk(scriptsDir);
-  return out.sort();
-}
-
 function defaultSteps(root: string): CheckStep[] {
   const slug = readBrandSlug(root);
   const extDir = `extensions/${slug}-bridge`;
   const pnpm = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
-  const rootScripts = collectRootScriptTs(root);
 
   const pkgStep = (pkg: string, script: string, id = `${pkg}:${script}`): CheckStep => ({
     id,
@@ -87,9 +69,23 @@ function defaultSteps(root: string): CheckStep[] {
       cwd: root,
       stream: true,
     },
-    pkgStep('web', 'typecheck'),
-    pkgStep('web', 'format:check'),
-    pkgStep('web', 'cycles'),
+    // These packages have no npm dependencies. Use the shared compiler
+    // without inheriting a renderer's tsconfig or ambient types.
+    ...['client-core', 'input', 'hub-contract', 'redaction', 'text'].map((name) => ({
+      id: name + ':typecheck',
+      label: 'packages/' + name + ' typecheck',
+      cmd: [pnpm, '-C', 'packages/ui', 'exec', 'tsc', '--noEmit', '-p', '../' + name],
+      cwd: root,
+    })),
+    pkgStep('packages/desktop-contract', 'typecheck', 'desktop-contract:typecheck'),
+    pkgStep('packages/terminal', 'typecheck', 'terminal:typecheck'),
+    pkgStep('packages/conversation', 'typecheck', 'conversation:typecheck'),
+    pkgStep('packages/session-i18n', 'typecheck', 'session-i18n:typecheck'),
+    pkgStep('packages/session-views', 'typecheck', 'session-views:typecheck'),
+    pkgStep('packages/ui', 'typecheck', 'ui:typecheck'),
+    pkgStep('renderer', 'typecheck', 'web:typecheck'),
+    pkgStep('renderer', 'format:check', 'web:format:check'),
+    pkgStep('renderer', 'cycles', 'web:cycles'),
     pkgStep(extDir, 'typecheck', 'extension:typecheck'),
     pkgStep(extDir, 'format:check', 'extension:format:check'),
     pkgStep('desktop', 'typecheck'),
@@ -108,69 +104,21 @@ function defaultSteps(root: string): CheckStep[] {
     pkgStep('mobile', 'format:check'),
   ];
 
-  if (rootScripts.length > 0) {
-    steps.push(
-      {
-        id: 'scripts:typecheck',
-        label: 'scripts typecheck',
-        cmd: [
-          pnpm,
-          '-C',
-          'backend',
-          'exec',
-          'tsc',
-          '--noEmit',
-          '--target',
-          'ES2023',
-          '--lib',
-          'ES2023',
-          '--module',
-          'ESNext',
-          '--moduleResolution',
-          'Bundler',
-          '--allowImportingTsExtensions',
-          '--strict',
-          '--noUnusedLocals',
-          '--noUnusedParameters',
-          '--noFallthroughCasesInSwitch',
-          '--skipLibCheck',
-          '--resolveJsonModule',
-          '--verbatimModuleSyntax',
-          '--erasableSyntaxOnly',
-          '--types',
-          'bun',
-          ...rootScripts,
-        ],
-        cwd: root,
-      },
-      {
-        id: 'scripts:format:check',
-        label: 'scripts format:check',
-        cmd: [pnpm, '-C', 'backend', 'exec', 'prettier', '--config', '.prettierrc.json', '--check', ...rootScripts],
-        cwd: root,
-      },
-    );
-  }
-
+  steps.push(
+    {
+      id: 'scripts:typecheck',
+      label: 'scripts typecheck',
+      cmd: [pnpm, '-C', 'backend', 'exec', 'tsc', '-p', 'tsconfig.scripts.json'],
+      cwd: root,
+    },
+    {
+      id: 'scripts:format:check',
+      label: 'scripts format:check',
+      cmd: [pnpm, '-C', 'backend', 'exec', 'prettier', '--config', '.prettierrc.json', '--check', '../scripts/**/*.{ts,mts}'],
+      cwd: root,
+    },
+  );
   return steps;
-}
-
-async function readStream(stream: ReadableStream<Uint8Array> | null, sink: string[], teeTo?: NodeJS.WriteStream): Promise<void> {
-  if (!stream) return;
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const chunk = decoder.decode(value, { stream: true });
-    sink.push(chunk);
-    if (teeTo) teeTo.write(chunk);
-  }
-  const tail = decoder.decode();
-  if (tail) {
-    sink.push(tail);
-    if (teeTo) teeTo.write(tail);
-  }
 }
 
 async function runStep(step: CheckStep, quiet: boolean): Promise<CheckStepResult> {
@@ -185,8 +133,8 @@ async function runStep(step: CheckStep, quiet: boolean): Promise<CheckStepResult
   const teeStderr = step.stream && !quiet ? process.stderr : undefined;
   const chunks: string[] = [];
   const [, , exitCode] = await Promise.all([
-    readStream(proc.stdout, chunks, teeStdout),
-    readStream(proc.stderr, chunks, teeStderr),
+    readOutput(proc.stdout, teeStdout, chunks),
+    readOutput(proc.stderr, teeStderr, chunks),
     proc.exited,
   ]);
   const durationMs = performance.now() - started;

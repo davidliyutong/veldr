@@ -72,6 +72,8 @@ export interface Terminal {
   cols: number;
   rows: number;
   created_ms: number;
+  /** A new shell took the place of the previous program at this address. */
+  restored_shell?: true;
   finished_ms?: number | null;
   pid?: number | null;
   parent?: string | null;

@@ -1,6 +1,6 @@
 // The UI's static files, which the shell serves itself to its windows: the
-// built web UI (web/dist) from its own resources (app.asar/ui packaged,
-// <repo>/web/dist unpackaged; platform.ts uiDir), for every request of a
+// built web UI (renderer/dist) from its own resources (app.asar/ui packaged,
+// <repo>/renderer/dist unpackaged; platform.ts uiDir), for every request of a
 // window's origin that is no route of a hub (isShellAsset of
 // backend/kernel/ownership.ts; protocol.ts). The hubs carry no UI: a
 // remote hub's windows get the same files at their own origin.

@@ -2,14 +2,14 @@
 // (docs/features/52-ui-components.md#the-cloud-portal): their stylesheets
 // in the web UI's order, never its base.css (which keeps the page from
 // scrolling), then the portal's own, which have no color of their own.
-import '../../../web/src/tokens.css';
-import '../../../web/src/styles/vars.css';
-import '../../../web/src/styles/controls.css';
-import '../../../web/src/ui/ui.css';
-import '../../../web/src/styles/menu.css';
-import '../../../web/src/styles/overlays.css';
-import '../../../web/src/styles/dialogs.css';
-import '../../../web/src/styles/picker.css';
+import '@workspace/ui/tokens.css';
+import '@workspace/ui/styles/vars.css';
+import '@workspace/ui/styles/controls.css';
+import '@workspace/ui/styles/ui.css';
+import '@workspace/ui/styles/menu.css';
+import '@workspace/ui/styles/overlays.css';
+import '@workspace/ui/styles/dialogs.css';
+import '@workspace/ui/styles/picker.css';
 import './styles/base.css';
 import './styles/portal.css';
 import { StrictMode } from 'react';
@@ -24,10 +24,10 @@ async function bootstrap(): Promise<void> {
   // them), and the kit's messages in the language shown.
   document.documentElement.dataset.theme = resolveTheme(readThemeChoice());
   document.documentElement.dataset.layout = currentLayout();
-  await bootLocale();
+  const locale = await bootLocale();
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
-      <App />
+      <App bootLanguage={locale} />
     </StrictMode>,
   );
 }

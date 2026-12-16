@@ -3,24 +3,22 @@
 //   - Safe 200 OK fallback on If-Range mismatch
 //   - Self-healing when a pre-existing .part is corrupted
 //   - SHA-512 SRI verification & mismatch cleanup
-//   - Strict URL / SSRF / manual-redirect refusal
+//   - Manual redirect refusal
 //   - Tarball refusal() traversal & escaping symlink guards
 //   - pruneArtifactCache 24h .part retention without following symlinks
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import {
   ArtifactChecksumError,
   DEFAULT_CACHE_RETENTION_MS,
   DEFAULT_PART_RETENTION_MS,
-  assertPublicDns,
   downloadArtifactResumable,
   pruneArtifactCache,
   refusal,
-  strictUrlRefusal,
 } from './downloader.ts';
 
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
@@ -98,6 +96,87 @@ describe('shared/artifacts/downloader', () => {
 
   afterAll(async () => {
     await new Promise<void>((resolve) => srv.close(() => resolve()));
+  });
+
+  test('one transfer lifetime covers a late response and a stalled body without publishing either', async () => {
+    const dest = join(tempDir('dl-lifetime-'), 'artifact');
+    const opts = { url: 'https://example.org/data', dest, maxBytes: 32, removePartOnAbort: true };
+    writeFileSync(dest, 'previous');
+    const reason = new Error('transfer ended');
+
+    const headers = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const late = Promise.withResolvers<Response>();
+    const discarded = Promise.withResolvers<void>();
+    const pending = downloadArtifactResumable({
+      ...opts,
+      signal: headers.signal,
+      fetch: () => {
+        started.resolve();
+        return late.promise;
+      },
+    });
+    await started.promise;
+    headers.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    late.resolve(
+      new Response(
+        new ReadableStream({
+          cancel() {
+            discarded.resolve();
+          },
+        }),
+      ),
+    );
+    await discarded.promise;
+
+    const reading = new AbortController();
+    const waiting = Promise.withResolvers<void>();
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          waiting.resolve();
+        },
+        cancel() {
+          cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const transfer = downloadArtifactResumable({ ...opts, signal: reading.signal, fetch: async () => new Response(stream) });
+    await waiting.promise;
+    // Even old partials and their metadata belong to the live writer.
+    await pruneArtifactCache(dirname(dest), { nowMs: Date.now() + DEFAULT_CACHE_RETENTION_MS + 60_000 });
+    expect(existsSync(dest + '.part')).toBe(true);
+    expect(existsSync(dest + '.part.json')).toBe(true);
+    reading.abort(reason);
+    await expect(transfer).rejects.toBe(reason);
+    expect(cancelled).toBe(true);
+    expect(readFileSync(dest, 'utf8')).toBe('previous');
+    expect(existsSync(dest + '.part')).toBe(false);
+    expect(existsSync(dest + '.part.json')).toBe(false);
+  });
+
+  test('download failures keep the HTTP status without echoing upstream credentials', async () => {
+    const dest = join(tempDir('dl-errors-'), 'artifact');
+    const opts = { url: 'https://example.org/data?key=private', dest, maxBytes: 32 };
+    await expect(
+      downloadArtifactResumable({
+        ...opts,
+        fetch: async () => {
+          throw new Error('private');
+        },
+      }),
+    ).rejects.toMatchObject({
+      message: 'GET https://example.org/data failed',
+    });
+    await expect(
+      downloadArtifactResumable({ ...opts, fetch: async () => new Response(null, { status: 503, statusText: 'private' }) }),
+    ).rejects.toMatchObject({
+      message: 'GET https://example.org/data: 503',
+      httpStatus: 503,
+    });
   });
 
   test('resumes interrupted download via Range + strong If-Range and verifies SHA-256', async () => {
@@ -264,31 +343,9 @@ describe('shared/artifacts/downloader', () => {
       redirect: 'manual',
     }).catch((e) => e);
     expect(redirErr.code).toBe('redirect_refused');
-
-    // strictUrl: true defaults redirect to 'manual' even when redirect is omitted, blocking redirects to private/metadata IPs.
-    let seenRedirect: string | undefined;
-    const strictErr = await downloadArtifactResumable({
-      url: 'https://releases.example.com/app.tgz',
-      dest: join(dir, 'strict-redir.tgz'),
-      maxBytes: 1 << 20,
-      strictUrl: true,
-      lookup: async () => [{ address: '93.184.216.34' }],
-      fetch: async (_url, init) => {
-        seenRedirect = init?.redirect;
-        return new Response(null, { status: 302, headers: { Location: 'http://169.254.169.254/latest/meta-data/' } });
-      },
-    }).catch((e) => e);
-    expect(seenRedirect).toBe('manual');
-    expect(strictErr.code).toBe('redirect_refused');
   });
 
-  test('URL/SSRF guards, tarball refusal() and pruneArtifactCache respect bounds and never follow symlinks', async () => {
-    expect(strictUrlRefusal('http://example.com/a.json')).toContain('https');
-    expect(strictUrlRefusal('https://user:pass@example.com/a.json')).toContain('credentials');
-    expect(strictUrlRefusal('https://169.254.169.254/latest/meta-data')).toContain('private');
-    expect(strictUrlRefusal('https://example.com/a.json')).toBeUndefined();
-    await expect(assertPublicDns('evil.example', async () => [{ address: '127.0.0.1' }])).rejects.toThrow();
-
+  test('tarball refusal() and pruneArtifactCache respect bounds and never follow symlinks', async () => {
     expect(refusal('/etc/passwd', 'File')).toContain('absolute');
     expect(refusal('pkg/../../escape', 'File')).toContain('..');
     expect(refusal('pkg/link', 'SymbolicLink', '../../outside')).toContain('leaving');
@@ -343,6 +400,20 @@ describe('shared/artifacts/downloader', () => {
     // Symlink target outside cache is untouched.
     expect(readFileSync(outside, 'utf8')).toBe('keep me');
     expect(mkdirSync).toBeDefined();
+  });
+
+  test('neither a transfer nor a sweep can claim a directory at the partial file path', async () => {
+    const dir = tempDir('dl-foreign-');
+    const dest = join(dir, 'asset');
+    const part = dest + '.part';
+    mkdirSync(part);
+    const file = join(part, 'keep');
+    writeFileSync(file, 'unrelated');
+    await expect(
+      downloadArtifactResumable({ url: 'https://example.org/data', dest, maxBytes: 32, fetch: async () => new Response('payload') }),
+    ).rejects.toMatchObject({ code: 'io' });
+    await pruneArtifactCache(dir, { nowMs: Date.now() + DEFAULT_CACHE_RETENTION_MS + 1 });
+    expect(readFileSync(file, 'utf8')).toBe('unrelated');
   });
 
   test('savePartMeta unlinks temporary sidecar file on rename error', async () => {

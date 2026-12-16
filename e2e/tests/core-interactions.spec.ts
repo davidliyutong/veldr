@@ -12,10 +12,10 @@
 // - Ports panel inline "Forward a Port" row validates, creates a real working
 //   port forward, and cleans up cleanly on Stop Forwarding.
 // - Row context menus & jumpable links across AI Providers, Remote Devices
-//   (user link -> Users & Access), and Variable Vault Access Log (variable link
+//   and Variable Vault Access Log (variable link
 //   -> Variables tab, machine filter).
 // - Pane header path menu (pathMenu.ts: Reveal in Explorer, Copy Path) and
-//   real hover gesture hints on Explorer rows, workspaces, and tabs.
+//   full paths for clipped Explorer names.
 // - "Don't ask again" (askAgain.ts): turns off layout.confirmBulkClose, links
 //   back to its Settings row from the toast, and skips the next prompt.
 // - Cross-machine multi-select workspaces across local + Docker SSH machine:
@@ -32,8 +32,8 @@ import type { Locator, Page } from '@playwright/test';
 import { expect, test } from '../harness/fixtures';
 import type { Instance } from '../harness/instance';
 import { ALIAS } from '../harness/sshd';
-import { TermClient } from '../harness/term';
-import { cdInTerminal, explorer, mod, newTerminalTab, showPanel, terminalOfPane } from '../harness/ui';
+import { leafTerminals, TermClient } from '../harness/term';
+import { cdInTerminal, clickBarAction, explorer, mod, newTerminalTab, showPanel, terminalOfPane } from '../harness/ui';
 import { waitFor } from '../harness/wait';
 
 const tabsOf = (page: Page) => page.getByRole('tablist', { name: 'Tabs' }).getByRole('tab');
@@ -68,18 +68,6 @@ async function holdControl(page: Page, loc: Locator, whileHolding: () => Promise
   } finally {
     await page.mouse.up();
   }
-}
-
-/** Clicks an action in a SelectionBar — directly if shown, or via its
- * overflow "More Actions" menu when the bar is narrow (e.g. inside the sidebar). */
-async function clickBarAction(page: Page, bar: Locator, label: string) {
-  const direct = bar.getByRole('button', { name: label, exact: true });
-  if ((await direct.count()) > 0 && (await direct.first().isVisible())) {
-    await direct.first().click();
-    return;
-  }
-  await bar.locator('[data-action-more]').click();
-  await page.getByRole('menuitem', { name: label, exact: true }).click();
 }
 
 /** The SSH machine of the hub, once its state is `status`. */
@@ -336,7 +324,7 @@ test('row context menus and jumpable links across AI Providers, Remote Devices, 
   await app.getByRole('menuitem', { name: 'Open', exact: true }).click();
   await expect(settings.locator('.provider-page-head')).toContainText('Kimi Code');
 
-  // 2. Settings › Remote Access › Devices: row context menu & jumpable user link.
+  // 2. Settings › Remote Access › Devices: row context menu.
   await settings
     .locator('.settings-nav button')
     .filter({ hasText: /^Remote Access$/ })
@@ -351,16 +339,6 @@ test('row context menus and jumpable links across AI Providers, Remote Devices, 
   await expect(app.getByRole('menuitem', { name: 'Copy Device ID', exact: true })).toBeVisible();
   await expect(app.getByRole('menuitem', { name: 'Revoke…', exact: true })).toBeVisible();
   await app.keyboard.press('Escape');
-
-  // Click the jumpable user link in the device row -> jumps to Users & Access › Users.
-  const userLink = deviceRow.locator('button.link.access-who-name');
-  await expect(userLink).toBeVisible();
-  const linkedUser = (await userLink.textContent())?.trim() ?? '';
-  expect(linkedUser.length).toBeGreaterThan(0);
-  await userLink.click();
-  await expect(settings.getByRole('tab', { name: 'Users & Access' })).toHaveAttribute('aria-selected', 'true');
-  await expect(settings.getByRole('tab', { name: /^Users$/ })).toHaveAttribute('aria-selected', 'true');
-  await expect(settings).toContainText(linkedUser);
 
   // 3. Variable Vault › Access log: row context menu & jumpable variable link.
   const vault = await showPanel(app, 'Variable Vault');
@@ -404,9 +382,11 @@ test('row context menus and jumpable links across AI Providers, Remote Devices, 
   await expect(vault.locator('[role="row"][data-sel-id="LINK_VAR"]')).toBeVisible();
 });
 
-test('pane header path menu reveals folder in Explorer and shell gesture hints appear on hover', async ({ app, instance, term }) => {
+test('pane header path menu reveals folder in Explorer and only clipped names need a path hint', async ({ app, instance, term }) => {
   const demoDir = join(instance.work, 'path-demo');
-  mkdirSync(join(demoDir, 'sub'), { recursive: true });
+  mkdirSync(demoDir, { recursive: true });
+  const longName = 'wide-name-'.repeat(12) + '.txt';
+  writeFileSync(join(demoDir, longName), '');
   writeFileSync(join(demoDir, 'inside.txt'), 'hello path menu\n');
 
   await newTerminalTab(app);
@@ -422,49 +402,23 @@ test('pane header path menu reveals folder in Explorer and shell gesture hints a
 
   // Right-clicking the pane path opens the path's own menu (not the pane's menu).
   await paneCwd.click({ button: 'right' });
-  await expect(app.getByRole('menuitem', { name: 'Reveal in Explorer', exact: true })).toBeVisible();
   await expect(app.getByRole('menuitem', { name: 'Copy Path', exact: true })).toBeVisible();
   await expect(app.getByRole('menuitem', { name: 'Split Right', exact: true })).toHaveCount(0);
-
-  // Reveal in Explorer opens the Explorer panel with path-demo revealed and selected.
-  await app.getByRole('menuitem', { name: 'Reveal in Explorer', exact: true }).click();
+  await app.getByRole('menuitem', { name: 'Open Folder in Explorer', exact: true }).click();
   const tree = app.locator('aside.panel[data-panel="files"]').getByRole('tree', { name: 'Explorer' });
   await expect(tree).toBeVisible();
-  const demoFolderRow = tree.getByRole('treeitem', { name: 'path-demo' });
-  await expect(demoFolderRow).toBeVisible();
-  await expect(demoFolderRow).toHaveAttribute('aria-selected', 'true');
+  await expect(tree.getByRole('treeitem', { name: 'path-demo' })).toHaveCount(0);
+  await tree.getByRole('treeitem', { name: longName }).locator('.tree-label').hover();
+  await expect(app.getByRole('tooltip')).toHaveText(join(demoDir, longName));
+  await tree.getByRole('treeitem', { name: 'inside.txt' }).locator('.tree-label').hover();
+  await expect(app.getByRole('tooltip')).toHaveCount(0);
 
-  // Expand path-demo to inspect its child file and subfolder gesture hints.
-  await demoFolderRow.click();
-  await expect(tree.getByRole('treeitem', { name: 'inside.txt' })).toBeVisible();
-  await expect(tree.getByRole('treeitem', { name: 'sub' })).toBeVisible();
-
-  // Gesture hints (tooltips) on File Explorer file row, folder row, workspace row, and tab.
-  const tooltip = app.getByRole('tooltip');
-
-  await tree.getByRole('treeitem', { name: 'inside.txt' }).hover();
-  await expect(tooltip).toBeVisible();
-  await expect(tooltip).toContainText('double-click to open');
-  await expect(tooltip).toContainText('drag to move');
-  await expect(tooltip).toContainText('select several');
-
-  await tree.getByRole('treeitem', { name: 'sub' }).hover();
-  await expect(tooltip).toBeVisible();
-  await expect(tooltip).toContainText('drag to move');
-  await expect(tooltip).toContainText('select several');
-  await expect(tooltip).not.toContainText('double-click to open');
-
-  await app.locator('.ws-item .ws-name').first().hover();
-  await expect(tooltip).toBeVisible();
-  await expect(tooltip).toContainText('Double-click to rename');
-  await expect(tooltip).toContainText('drag to reorder');
-  await expect(tooltip).toContainText('select several');
-
-  await tabsOf(app).first().hover();
-  await expect(tooltip).toBeVisible();
-  await expect(tooltip).toContainText('double-click to rename');
-  await expect(tooltip).toContainText('middle-click to close');
-  await expect(tooltip).toContainText('select several');
+  await app.locator('.pane:has(> .pane-header.focused) .term-host').click({ button: 'right' });
+  await app.getByRole('menuitem', { name: 'New Workspace Here', exact: true }).click();
+  await expect.poll(async () => (await term.layout()).workspaces?.[1]?.cwd).toBe(demoDir);
+  const next = await terminalOfPane(term, 2);
+  expect(next).not.toBe(addr);
+  await expect(paneCwd).toHaveAttribute('data-path', demoDir);
 });
 
 test('cross-machine multi-select workspaces mute together and close with one confirmation and one Undo', async ({
@@ -971,4 +925,64 @@ test.describe('UI settings: hold-to-confirm reduced-motion countdown and Don’t
     await expect(app.getByRole('dialog')).toHaveCount(0);
     await expect(wsRows).toHaveCount(0);
   });
+});
+
+test('another desktop adding a tab invalidates an outstanding workspace close', async ({ app, instance, term, desktop }) => {
+  test.setTimeout(150_000);
+  await newTerminalTab(app);
+  const first = await terminalOfPane(term, 1);
+  await app.locator('.sidebar-head [data-head-action="workspace.new"]').click();
+  const create = app.getByRole('dialog', { name: /^New workspace/ });
+  await create.getByRole('button', { name: 'Create', exact: true }).click();
+  await expect(create).toHaveCount(0);
+  const second = await terminalOfPane(term, 2);
+
+  const { win: other } = await desktop.connectRemote(instance);
+  const rows = '.ws-item[data-m="local"]';
+  await expect(other.locator(rows)).toHaveCount(2);
+  await expect(tabsOf(other)).toHaveCount(1);
+  await app.locator(rows).nth(1).click();
+  await app
+    .locator(rows)
+    .first()
+    .click({ modifiers: [mod] });
+  const selection = app.locator('.sidebar-selection');
+  await expect(selection.locator('.ui-selection-count')).toHaveText('2 selected');
+  await clickBarAction(app, selection, 'Close 2 Workspaces');
+  const question = app.getByRole('dialog', { name: 'Close 2 workspaces?' });
+  await expect(question).toContainText('2 terminals');
+
+  // Wait for the actual update behind the modal before answering the older question.
+  await newTerminalTab(other);
+  const added = await terminalOfPane(term, 3);
+  await expect(app.locator('.tab[role="tab"]')).toHaveCount(2);
+  await question.getByRole('button', { name: 'Close 2 Workspaces', exact: true }).click();
+  await expect(question).toHaveCount(0);
+
+  // A subsequent change made by the answering client reaches the other
+  // desktop only after it has processed the confirmation and kept the tabs.
+  await expect(tabsOf(app)).toHaveCount(2);
+  await expect(tabsOf(other).last()).toHaveAttribute('aria-selected', 'true');
+  await tabsOf(app).first().click();
+  await expect(tabsOf(other).first()).toHaveAttribute('aria-selected', 'true');
+  // Keep typing in the original tab while the other client changes its index.
+  const original = await tabsOf(app).first().getAttribute('data-tab-pane');
+  expect(original).toBeTruthy();
+  await tabsOf(app).first().dblclick();
+  await tabsOf(app).first().locator('input').fill('build log');
+  await tabsOf(other).first().click({ button: 'right' });
+  await other.getByRole('menuitem', { name: 'Move Right', exact: true }).click();
+  const moved = tabsOf(app).last();
+  await expect(moved).toHaveAttribute('data-tab-pane', original!);
+  await expect(moved.locator('input')).toHaveValue('build log');
+  await moved.locator('input').press('Enter');
+  await expect(tabsOf(other).last()).toContainText('build log');
+
+  const layout = await term.layout();
+  expect(layout.workspaces).toHaveLength(2);
+  const placed = layout.workspaces!.flatMap((w) => w.tabs?.flatMap((t) => leafTerminals(t.root)) ?? []);
+  expect(placed.sort()).toEqual([first, second, added].sort());
+  const live = await term.live();
+  expect(live.map((t) => t.address).sort()).toEqual(placed);
+  for (const record of live) expect((record.labels as Record<string, unknown> | undefined)?.closing).toBeFalsy();
 });

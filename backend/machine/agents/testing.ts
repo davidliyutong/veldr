@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, 
 import { posix } from 'node:path';
 import { Files } from './files.ts';
 import { procfs, type ProcSource } from './procs.ts';
-import { Resolver, claudeEscape } from './sessions.ts';
+import { Resolver, claudeEscape, type Proc } from './sessions.ts';
 
 /** A session id made from n. */
 export const sid = (n: number): string => `${n.toString(16).padStart(8, '0')}-abcd-4ef0-8abc-${n.toString(16).padStart(12, '0')}`;
@@ -44,6 +44,10 @@ export class TestEnv {
   procRoot = '';
   private readonly dirs: string[] = [this.home];
   private cached?: Resolver;
+
+  async identified(kind: string, p: Proc) {
+    return (await this.r.resolveStatus(kind, p)).found;
+  }
 
   /** The Resolver; made again after uid, gid or procRoot changed. */
   get r(): Resolver {

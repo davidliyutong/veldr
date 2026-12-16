@@ -1,7 +1,7 @@
 // Session permissions, remote hub protocol routing, web-contents navigation guards,
 // and renderer MessagePort channel dispatch for the desktop main process.
 import { app, ipcMain, MessageChannelMain, session, shell, systemPreferences, type Session } from 'electron';
-import { electronPort, refuseChannel, type ElectronPort } from '../../../backend/kernel/hublink/bridge';
+import { electronPort, refuseChannel, type ElectronPort } from '../../../backend/shared/proto/hublink/bridge';
 import { channels } from '../bridge';
 import { channelHead, isChannelId } from '../hub';
 import { parseRemoteHubOrigin, remoteHubOrigin, remoteHubPartition } from '../origin';
@@ -39,7 +39,7 @@ export function installWindowPermissions(ses: Session, winOrigin: string, platfo
 }
 
 export function ensureRemoteHubRouter(state: MainState, hubId: string): RemoteWindowRouter | undefined {
-  if (!state.hub || !state.remoteHubs || !state.assets || hubId === DEFAULT_LOCAL_HUB_ID) return undefined;
+  if (!state.hub || !state.assets || !state.remoteHubs?.store.connectionRecord(hubId)) return undefined;
   let router = state.remoteRouters.get(hubId);
   if (!router) {
     router = new RemoteWindowRouter({
@@ -88,6 +88,8 @@ export function installWebContentsGuard(state: MainState): void {
       // The app's other windows (program windows, standalone windows): its
       // session, and the channels to the hub in each frame.
       if (isInternal(url, info.origin)) {
+        const remote = parseRemoteHubOrigin(info.origin);
+        if (remote && !state.remoteHubs?.store.connectionRecord(remote.hubId)) return { action: 'deny' };
         return {
           action: 'allow',
           overrideBrowserWindowOptions: { webPreferences: appWindowPreferences(state.framePreloadPath, info.partition) },
@@ -114,7 +116,9 @@ export function registerOpenChannelIpc(state: MainState): void {
       if (remoteParsed) {
         const remoteOrigin = remoteHubOrigin(remoteParsed.hubId);
         const remoteHead = windowChannelHead(frame.origin, remoteOrigin, path, protocols);
-        const router = remoteHead ? ensureRemoteHubRouter(state, remoteParsed.hubId) : undefined;
+        // The window already owns its session. An IPC message cannot create
+        // a partition, and a stale catalog need not retire a live router.
+        const router = state.remoteRouters.get(remoteParsed.hubId);
         if (remoteHead && router) void router.connectChannel(remoteHead, port1);
         else refuseChannel(electronPort(port1), 'refused');
       } else {
@@ -122,7 +126,7 @@ export function registerOpenChannelIpc(state: MainState): void {
         if (codeResolved && codeResolved.hubId === DEFAULT_LOCAL_HUB_ID && state.hub) {
           void state.hub.connect(codeResolved.head, port1);
         } else if (codeResolved) {
-          const router = ensureRemoteHubRouter(state, codeResolved.hubId);
+          const router = state.remoteRouters.get(codeResolved.hubId);
           if (router) void router.dispatchBackendChannel(codeResolved.head, port1);
           else refuseChannel(electronPort(port1), 'refused');
         } else {

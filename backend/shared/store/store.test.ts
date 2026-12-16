@@ -1,4 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from 'bun:test';
+import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -138,6 +139,23 @@ test('connections of one process', () => {
   expect(runs(dbs[0])).toEqual([1, 2]);
   for (let j = 0; j < 20; j++) for (const [i, db] of dbs.entries()) db.run('INSERT INTO chats (id) VALUES (?)', `${i}-${j}`);
   expect(dbs[1].get<{ n: number }>('SELECT count(*) AS n FROM chats')!.n).toBe(80);
+});
+
+test('a snapshot reads both tables at one version while another connection commits', () => {
+  const path = join(temp(), 'snapshot.db');
+  const reader = openT(path, v1);
+  const writer = new DatabaseSync(path);
+  try {
+    writer.exec('PRAGMA busy_timeout = 0');
+    reader.snapshot((tx) => {
+      expect(tx.all('SELECT * FROM chats')).toEqual([]);
+      writer.exec("BEGIN IMMEDIATE; INSERT INTO chats VALUES ('new'); INSERT INTO events VALUES ('new', 1); COMMIT");
+      expect(tx.all('SELECT * FROM events')).toEqual([]);
+    });
+    expect(reader.all('SELECT chat FROM events')).toEqual([{ chat: 'new' }]);
+  } finally {
+    writer.close();
+  }
 });
 
 // update commits, rolls back what a failing function did, refuses an async

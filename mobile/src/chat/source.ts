@@ -1,5 +1,8 @@
+// @state mobile-chat-cache | Client, machine and chat | hub removal | read the current event baseline | drop cached sources for this hub | Chat host events
+// @state-input client-scope | Forget only entries for the removed account and hub
+// @state-input detached-chat-snapshots | Restore the scoped window or request a fresh history
 // A chat's source on the phone: the shared chat source core
-// (web/src/conversation/chatSourceCore.ts ChatSourceCore) on the phone's chat
+// (packages/conversation/src/chatSourceCore.ts ChatSourceCore) on the phone's chat
 // connection (connection.ts) and operations. It loads a chat as the desktop
 // app does: cold, its last INITIAL_TAIL_EVENTS stored events, replayed into
 // the view at once; older ones a page at a time as the user scrolls up
@@ -12,13 +15,14 @@
 // removed forgets its), so that coming back attaches after the last of them
 // rather than loading the chat again.
 import { useEffect, useState } from 'react';
-import type { Event, EventsPage } from '../../../web/src/conversation/chatProtocol.ts';
-import { ChatSourceCore, CommandError, type ChatSourceHost, type DetachedSnapshot } from '../../../web/src/conversation/chatSourceCore.ts';
-import type { ChatSource, WindowState } from '../../../web/src/conversation/source.ts';
-import type { SourceEvent } from '../../../web/src/conversation/model.ts';
-import { inClientScope, onForgetClientScope, scopedKey } from '../../../web/src/lib/clientScope.ts';
+import type { Event, EventsPage } from '@workspace/conversation/chatProtocol';
+import { ChatSourceCore, CommandError, type ChatSourceHost } from '@workspace/conversation/chatSourceCore';
+import { DetachedSnapshots } from '@workspace/conversation/detachedSnapshots';
+import type { ChatSource, WindowState } from '@workspace/conversation/source';
+import type { SourceEvent } from '@workspace/conversation/model';
+import { clientScopeSignal, inClientScope, onForgetClientScope, scopedKey } from '@workspace/client-core/clientScope';
 import type { MobileOpsClient } from '../ops/index.ts';
-import { observesOnly, sessionKey, useMobileStore } from '../state/mobileStore.ts';
+import { sessionKey, useMobileStore } from '../state/mobileStore.ts';
 import { MobileChatConnection } from './connection.ts';
 
 /** Chats whose events are kept once their page is left, and their bytes. */
@@ -37,45 +41,23 @@ export function chatConnectionOf(ops: MobileOpsClient): MobileChatConnection {
   return conn;
 }
 
-const cache = new Map<string, DetachedSnapshot>();
-let cacheBytes = 0;
-
-function dropCached(k: string): DetachedSnapshot | undefined {
-  const snap = cache.get(k);
-  if (!snap) return undefined;
-  cache.delete(k);
-  cacheBytes = Math.max(0, cacheBytes - snap.approxBytes);
-  return snap;
-}
-
-function keepCached(k: string, snap: DetachedSnapshot | undefined): void {
-  if (!snap || snap.approxBytes > CACHE_MAX_BYTES) return;
-  dropCached(k);
-  cache.set(k, snap);
-  cacheBytes += snap.approxBytes;
-  while (cache.size > CACHE_MAX || cacheBytes > CACHE_MAX_BYTES) {
-    const oldest = cache.keys().next().value;
-    if (oldest === undefined) break;
-    dropCached(oldest);
-  }
-}
+const cache = new DetachedSnapshots(CACHE_MAX, CACHE_MAX_BYTES);
 
 /** Forgets every chat kept (tests). */
 export function clearChatCache(): void {
   cache.clear();
-  cacheBytes = 0;
 }
 
 // The chats kept of a hub removed go with it.
-onForgetClientScope((scope) => {
-  for (const k of [...cache.keys()]) if (inClientScope(k, scope)) dropCached(k);
-});
+onForgetClientScope((scope) => cache.clear((key) => inClientScope(key, scope)));
 
 /** The phone's answers to a chat source on ops. */
 export function phoneSourceHost(ops: MobileOpsClient): ChatSourceHost {
+  const visit = clientScopeSignal();
   return {
     conn: chatConnectionOf(ops),
     async events(m, chat, q): Promise<EventsPage> {
+      if (visit.aborted) throw new CommandError('ended');
       let promise;
       try {
         promise = ops.call('chat.read', {
@@ -88,6 +70,7 @@ export function phoneSourceHost(ops: MobileOpsClient): ChatSourceHost {
         throw new CommandError('busy', e instanceof Error ? e.message : String(e));
       }
       const reply = await promise;
+      if (visit.aborted) throw new CommandError('ended');
       if (!reply.ok) throw new CommandError(reply.error ?? 'failed');
       const r = isObject(reply.result) ? reply.result : {};
       return {
@@ -98,7 +81,7 @@ export function phoneSourceHost(ops: MobileOpsClient): ChatSourceHost {
         hasLater: r.hasLater === true,
       };
     },
-    viewOnly: (m) => observesOnly(useMobileStore.getState().levels, m),
+    viewOnly: (m, chat) => visit.aborted || !!useMobileStore.getState().chatStates[m]?.[chat]?.handedOverTo,
     knownSeq: (m, chat) => useMobileStore.getState().chatStates[m]?.[chat]?.seq ?? 0,
     machine: (m) => {
       const st = useMobileStore.getState().machines.find((x) => x.id === m);
@@ -106,7 +89,9 @@ export function phoneSourceHost(ops: MobileOpsClient): ChatSourceHost {
     },
     // The page tells the hub's connection in its notices, not the chat's link.
     setLive: () => {},
-    forget: (m, chat) => void dropCached(cacheKey(m, chat)),
+    forget: (m, chat) => {
+      if (!visit.aborted) cache.take(cacheKey(m, chat));
+    },
   };
 }
 
@@ -116,7 +101,7 @@ export function phoneSourceHost(ops: MobileOpsClient): ChatSourceHost {
 export interface PhoneChatSource extends ChatSource {
   /** Ends the source; its events are kept for a return. */
   close(): void;
-  /** The highest stored sequence number given so far. */
+  /** The highest stored sequence shown since the last reset. */
   lastSeq(): number;
 }
 
@@ -124,17 +109,29 @@ export interface PhoneChatSource extends ChatSource {
 const cacheKey = (m: string, chat: string) => scopedKey(sessionKey(m, chat));
 
 export function openChatSource(ops: MobileOpsClient, m: string, chat: string): PhoneChatSource {
+  const visit = clientScopeSignal();
   const k = cacheKey(m, chat);
-  const core = new ChatSourceCore(m, chat, phoneSourceHost(ops), dropCached(k));
+  const core = new ChatSourceCore(m, chat, phoneSourceHost(ops), cache.take(k));
   let last = 0;
   const offSeq = core.subscribe((ev: SourceEvent) => {
-    const s = (ev as { seq?: unknown; live?: unknown }).seq;
-    if (typeof s === 'number' && (ev as { live?: unknown }).live !== true && s > last) last = s;
+    if (ev.t === 'reset') last = 0;
+    else if ('seq' in ev && typeof ev.seq === 'number' && !ev.live && ev.seq > last) last = ev.seq;
   });
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    visit.removeEventListener('abort', close);
+    offSeq();
+    cache.save(k, core.snapshotForCache());
+    core.stop();
+  };
+  visit.addEventListener('abort', close, { once: true });
   return {
     // The composer's draft and input history, and the reading position, are
     // kept by it: in the hub's scope (state/mobileStore.ts).
-    id: scopedKey(chat),
+    id: core.id,
+    m,
     get viewOnly() {
       return core.viewOnly;
     },
@@ -153,23 +150,21 @@ export function openChatSource(ops: MobileOpsClient, m: string, chat: string): P
     compact: (instructions) => core.compact(instructions),
     stopTask: (taskId) => core.stopTask(taskId),
     lastSeq: () => last,
-    close() {
-      offSeq();
-      keepCached(k, core.snapshotForCache());
-      core.stop();
-    },
+    close,
   };
 }
 
 /** The source of the chat a page shows, while it shows it (undefined until
  * it is opened). */
 export function useChatSource(ops: MobileOpsClient, m: string, chat: string): PhoneChatSource | undefined {
-  const k = sessionKey(m, chat);
-  const [held, setHeld] = useState<{ k: string; ops: MobileOpsClient; source: PhoneChatSource }>();
+  const visit = useMobileStore(() => clientScopeSignal());
+  const k = cacheKey(m, chat);
+  const [held, setHeld] = useState<{ visit: AbortSignal; k: string; ops: MobileOpsClient; source: PhoneChatSource }>();
   useEffect(() => {
+    if (visit.aborted) return;
     const source = openChatSource(ops, m, chat);
-    setHeld({ k, ops, source });
+    setHeld({ visit, k, ops, source });
     return () => source.close();
-  }, [ops, m, chat, k]);
-  return held && held.k === k && held.ops === ops ? held.source : undefined;
+  }, [ops, m, chat, k, visit]);
+  return held && held.visit === visit && held.k === k && held.ops === ops ? held.source : undefined;
 }

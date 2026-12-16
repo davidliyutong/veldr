@@ -7,194 +7,84 @@
 // once, archiving with one Undo. A terminal ended from the phone: its row's
 // sheet or its page's, asked first.
 import { act } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
+import { appFixture } from './appFixture.tsx';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The terminal page's emulator in jsdom (vtStage.ts).
-vi.mock('../../../web/src/vt/module.ts', async (a) => (await import('./vtStage.ts')).moduleMock(a));
-vi.mock('../../../web/src/vt/atlas.ts', async (a) => (await import('./vtStage.ts')).atlasMock(a));
-vi.mock('../../../web/src/vt/renderer.ts', async (a) => (await import('./vtStage.ts')).rendererMock(a));
+vi.mock('@workspace/terminal/vt/module', async (a) => (await import('./vtStage.ts')).moduleMock(a));
+vi.mock('@workspace/terminal/vt/atlas', async (a) => (await import('./vtStage.ts')).atlasMock(a));
+vi.mock('@workspace/terminal/vt/renderer', async (a) => (await import('./vtStage.ts')).rendererMock(a));
 
-import { App } from '../App.tsx';
-import { batchTargets, endGuard, nameList, outcomeText, stopGuard } from '../app/batch.ts';
+import { IN_PANE as DONE, WAITING, CLOSED, state, mountHomeList, sessionSheet } from './homeFixture.ts';
+import { batchTargets, endGuard, nameList, outcomeText, runOnRows, stopGuard } from '../app/batch.ts';
 import { layerUnderSheet, readEntry } from '../app/nav.ts';
 import { navigate } from '../app/navigation.ts';
 import { useSelectMode } from '../app/selectMode.ts';
 import { t } from '../i18n/index.ts';
-import { parseHubLayout, type WorkspaceAgentItem, type WorkspaceTerminalItem } from '../model/workspaces.ts';
-import type { MobileOpsClient } from '../ops/index.ts';
+import type { WorkspaceAgentItem, WorkspaceTerminalItem } from '../model/workspaces.ts';
+import { MobileOpsClient } from '../ops/index.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
-import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore, type HubPairingRecord } from '../storage/index.ts';
-import { createFakeLink, type FakeLink } from './fakeLink.ts';
-import { button, hold, holdRow, row, startAt, until, useFakeClock } from './screens.ts';
+import { createFakeLink } from './fakeLink.ts';
+import { button, hold, holdRow, row, until, useFakeClock } from './screens.ts';
 
-const DONE = 'c00000000000000a1';
-const WAITING = 'c00000000000000b2';
-const CLOSED = 'c00000000000000c3';
 const ASLEEP = 'c00000000000000d4';
-
-const layout = parseHubLayout({
-  version: 2,
-  workspaces: [
-    {
-      id: 'ws1',
-      name: 'app',
-      cwd: '/w/app',
-      tabs: [
-        { root: { view: { id: 'v1', plugin: 'chat', kind: 'chat', chat: DONE, agent: 'claude' } } },
-        {
-          root: {
-            split: 'horizontal',
-            children: [{ view: { id: 'v2', plugin: 'chat', kind: 'chat', chat: WAITING, agent: 'codex' } }, { terminal: 't1' }],
-          },
-        },
-      ],
-    },
-  ],
-});
-
-const state = (id: string, title: string, st: string, status: string, extra = {}) => ({
-  id,
-  kind: 'claude',
-  title,
-  cwd: '/w/app',
-  state: st,
-  status,
-  updated: new Date(Date.now() - 60_000).toISOString(),
-  seq: 9,
-  ...extra,
-});
-
-const PAIRING: Omit<HubPairingRecord, 'nsKey'> = {
-  accountId: LOCAL_ACCOUNT_ID,
-  hubId: 'hub_sel',
-  hubName: 'Home Hub',
-  hubPubkey: 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8',
-  deviceId: 'd1',
-  deviceName: 'Phone',
-  directEndpoints: [{ kind: 'wss', url: 'wss://home.test/hublink', priority: 0 }],
-  pushRoutingId: null,
-  pushPubkey: null,
-  pairedAt: 1,
-  revoked: false,
-};
-
-let root: Root | null = null;
-let container: HTMLDivElement | null = null;
+const app = appFixture();
 afterEach(() => {
-  if (root) act(() => root!.unmount());
-  root = null;
-  container?.remove();
-  container = null;
+  app.unmount();
   useSelectMode.setState({ list: null, selection: { selection: [] } });
 });
 
-async function mount(): Promise<{ fake: FakeLink; ops: MobileOpsClient }> {
-  const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
-  const pairing = await store.savePairing(PAIRING);
-  useMobileStore.getState().resetNamespaceData();
-  startAt();
-  useMobileStore.setState({
-    locale: 'en',
-    account: null,
-    pairings: [pairing],
-    activeHubId: 'hub_sel',
-    connectionStatus: 'disconnected',
-    uncertainActions: [],
-    statusMessage: null,
-    undoNotice: null,
-    machines: [{ id: 'm1', label: 'Studio', kind: 'local', status: 'ready' }],
-    layouts: { m1: layout },
-    terminalRecords: {
-      m1: {
-        t1: { address: 't1', state: 'live', title: 'zsh', cwd: '/w/app' },
-        t2: { address: 't2', state: 'live', title: 'codex', cwd: '/w/app', agent: 'codex', agent_status: 'working' },
-      },
-    },
-    chatStates: {
-      m1: {
-        [DONE]: state(DONE, 'Ship the release', 'idle', 'done', { unread: true }),
-        [WAITING]: state(WAITING, 'Clean the build', 'waiting', 'blocked'),
-        [CLOSED]: state(CLOSED, 'An old thread', 'closed', 'idle'),
-        [ASLEEP]: state(ASLEEP, 'Draft the notes', 'idle', 'idle'),
-      },
-    },
-    pendingApprovals: {
-      [`m1:${WAITING}`]: {
-        approvalId: 'p7',
-        title: 'Bash',
-        detail: 'rm -rf build',
-        options: [
-          { optionId: 'o_allow', kind: 'allow_once' },
-          { optionId: 'o_reject', kind: 'reject_once' },
-        ],
-      },
-    },
-  });
-  let ops: MobileOpsClient | null = null;
-  container = document.createElement('div');
-  document.body.appendChild(container);
-  root = createRoot(container);
-  await act(async () => {
-    root!.render(<App cloud={null} store={store} autoConnect={false} onOpsClientReady={(c) => (ops = c)} />);
-  });
-  const fake = createFakeLink();
-  act(() => {
-    ops!.attachLink(fake.link);
-    useMobileStore.getState().setConnection({ status: 'connected' });
-  });
-  return { fake, ops: ops! };
+function mount() {
+  return mountHomeList(app, 'hub_sel', { extraChats: { [ASLEEP]: state(ASLEEP, 'Draft the notes', 'idle', 'idle') } });
 }
 
-const sheet = () => container!.querySelector('.m-sheet') as HTMLElement;
-const sheetAction = async (id: string) =>
-  act(async () => (sheet().querySelector(`[data-action="${id}"] .ui-row-main`) as HTMLButtonElement).click());
+const { sheet, sheetAction, actions } = sessionSheet(app);
 const tap = async (el: HTMLElement) => act(async () => (el.querySelector('.ui-row-main') as HTMLButtonElement).click());
-const foot = () => container!.querySelector('.m-select-foot') as HTMLElement | null;
+const foot = () => app.container.querySelector('.m-select-foot') as HTMLElement | null;
 const footAction = (id: string) => foot()!.querySelector(`[data-action="${id}"]`) as HTMLButtonElement | null;
-const barTitle = () => container!.querySelector('.m-page .m-bar-heading')!.textContent;
+const barTitle = () => app.container.querySelector('.m-page .m-bar-heading')!.textContent;
 
 describe('rows selected together', () => {
   beforeEach(() => useFakeClock());
 
   it('start from a row’s sheet, a tap checking a row and opening nothing; the bar counts, selects all and cancels', async () => {
     await mount();
-    await holdRow(row(container!, `chat:m1:${DONE}`)!);
-    expect(Array.from(sheet().querySelectorAll('[data-action]')).map((a) => a.getAttribute('data-action'))).toContain('select');
+    await holdRow(row(app.container, `chat:m1:${DONE}`)!);
+    expect(actions()).toContain('select');
     await sheetAction('select');
-    await until(() => container!.querySelector('.m-sheet') === null);
+    await until(() => app.container.querySelector('.m-sheet') === null);
     // The home list selecting: its row checked, the others not; a listbox of options.
-    const done = row(container!, `chat:m1:${DONE}`)!;
+    const done = row(app.container, `chat:m1:${DONE}`)!;
     expect(done.getAttribute('role')).toBe('option');
     expect(done.getAttribute('aria-selected')).toBe('true');
-    expect(row(container!, 'term:m1:t1')!.getAttribute('aria-selected')).toBe('false');
+    expect(row(app.container, 'term:m1:t1')!.getAttribute('aria-selected')).toBe('false');
     expect(barTitle()).toBe(t('select.count', { count: 1 }));
     // A tap checks a row and opens nothing.
-    await tap(row(container!, 'term:m1:t1')!);
-    expect(row(container!, 'term:m1:t1')!.getAttribute('aria-selected')).toBe('true');
+    await tap(row(app.container, 'term:m1:t1')!);
+    expect(row(app.container, 'term:m1:t1')!.getAttribute('aria-selected')).toBe('true');
     expect(useMobileStore.getState().nav).toEqual([{ page: 'home' }]);
     expect(barTitle()).toBe(t('select.count', { count: 2 }));
     // What needs the user is not among them, and answers nothing meanwhile.
-    const waiting = row(container!, `attention:chat:m1:${WAITING}`)!;
+    const waiting = row(app.container, `attention:chat:m1:${WAITING}`)!;
     expect(waiting.textContent).toContain('rm -rf build');
     expect(waiting.querySelector('[data-action="approve"]')).toBeNull();
     expect(waiting.querySelector('.ui-row-main')).toBeNull();
     // Select all: every row of the workspaces; again: none.
-    await act(async () => (container!.querySelector('[data-select="all"]') as HTMLButtonElement).click());
+    await act(async () => (app.container.querySelector('[data-select="all"]') as HTMLButtonElement).click());
     expect(barTitle()).toBe(t('select.count', { count: 3 }));
     expect(foot()!.textContent).toContain(t('select.markSeen', { count: 1 }));
     expect(foot()!.textContent).toContain(t('select.stopAgents', { count: 2 }));
     expect(foot()!.textContent).toContain(t('select.endTerminals', { count: 1 }));
     // Nothing to archive on the home list: its chats are in panes.
     expect(footAction('archive')).toBeNull();
-    await act(async () => (container!.querySelector('[data-select="all"]') as HTMLButtonElement).click());
+    await act(async () => (app.container.querySelector('[data-select="all"]') as HTMLButtonElement).click());
     expect(barTitle()).toBe(t('select.title'));
     expect(foot()!.textContent).toBe(t('select.hint'));
     // Cancel: the list as it was.
-    await act(async () => (container!.querySelector('[data-select="cancel"]') as HTMLButtonElement).click());
+    await act(async () => (app.container.querySelector('[data-select="cancel"]') as HTMLButtonElement).click());
     expect(foot()).toBeNull();
-    expect(row(container!, `chat:m1:${DONE}`)!.getAttribute('role')).toBe('listitem');
-    expect(row(container!, `attention:chat:m1:${WAITING}`)!.querySelector('[data-action="approve"]')).not.toBeNull();
+    expect(row(app.container, `chat:m1:${DONE}`)!.getAttribute('role')).toBe('listitem');
+    expect(row(app.container, `attention:chat:m1:${WAITING}`)!.querySelector('[data-action="approve"]')).not.toBeNull();
   });
 
   it('drop a row that leaves the list, and end when the list is left', async () => {
@@ -214,9 +104,9 @@ describe('rows selected together', () => {
 
   it('exits selection mode on browser Back without leaving the Home or Uncertain page', async () => {
     await mount();
-    await holdRow(row(container!, `chat:m1:${DONE}`)!);
+    await holdRow(row(app.container, `chat:m1:${DONE}`)!);
     await sheetAction('select');
-    await until(() => container!.querySelector('.m-sheet') === null && useSelectMode.getState().list === 'home');
+    await until(() => app.container.querySelector('.m-sheet') === null && useSelectMode.getState().list === 'home');
     expect(foot()).not.toBeNull();
 
     // Browser Back exits selection and stays on HomePage.
@@ -224,7 +114,7 @@ describe('rows selected together', () => {
     await until(() => useSelectMode.getState().list === null);
     expect(useMobileStore.getState().nav).toEqual([{ page: 'home' }]);
     expect(foot()).toBeNull();
-    expect(container!.querySelector('.m-home')).not.toBeNull();
+    expect(app.container.querySelector('.m-home')).not.toBeNull();
 
     // Same on UncertainPage: Back exits selection and keeps UncertainPage open.
     act(() => {
@@ -243,12 +133,32 @@ describe('rows selected together', () => {
       });
       navigate({ page: 'uncertain' });
     });
-    await until(() => row(container!, 'uncertain:u1') !== null);
-    await holdRow(row(container!, 'uncertain:u1')!);
+    await until(() => row(app.container, 'uncertain:u1') !== null);
+    await holdRow(row(app.container, 'uncertain:u1')!);
     await until(() => useSelectMode.getState().list === 'uncertain');
     act(() => window.history.back());
     await until(() => useSelectMode.getState().list === null);
     expect(useMobileStore.getState().nav.at(-1)).toEqual({ page: 'uncertain' });
+  });
+
+  it('does not send outstanding batch rows after a reconnect', async () => {
+    const ops = new MobileOpsClient();
+    const first = createFakeLink();
+    const next = createFakeLink();
+    ops.attachLink(first.link);
+    const rows = ['a', 'b', 'c', 'd'].map((terminal) => ({ machineId: 'm1', terminal }));
+    const task = runOnRows(ops, rows, (row) => {
+      const request = ops.call('terminal.kill', row);
+      if (row.terminal === 'd') next.sent.at(-1)?.resolve({});
+      return request;
+    });
+    expect(first.sent).toHaveLength(3);
+    ops.attachLink(next.link);
+    const res = await task;
+    expect(next.sent).toHaveLength(0);
+    expect(first.sent).toHaveLength(3);
+    ops.detachLink();
+    expect(res.done.some((x) => x.terminal === 'd')).toBe(false);
   });
 
   it('mark seen at once, stop agents asked first while one works naming them, and end terminals only when held', async () => {
@@ -273,8 +183,8 @@ describe('rows selected together', () => {
       closes[0]!.resolve({});
       closes[1]!.refuse('forbidden');
     });
-    await until(() => container!.querySelector('[data-notice="done"]') !== null);
-    expect(container!.querySelector('[data-notice="done"]')!.textContent).toBe(
+    await until(() => app.container.querySelector('[data-notice="done"]') !== null);
+    expect(app.container.querySelector('[data-notice="done"]')!.textContent).toBe(
       `${t('row.stopped', { title: 'Clean the build' })} · ${t('select.failed', { count: 1, reason: t('error.forbidden') })}`,
     );
 
@@ -299,7 +209,7 @@ describe('rows selected together', () => {
     const kill = fake.sent.find((s) => s.op === 'terminal.kill')!;
     expect(kill.params).toEqual({ machineId: 'm1', terminal: 't1' });
     await act(async () => kill.resolve({}));
-    await until(() => container!.querySelector('[data-notice="done"]')?.textContent === t('row.ended', { title: 'zsh' }));
+    await until(() => app.container.querySelector('[data-notice="done"]')?.textContent === t('row.ended', { title: 'zsh' }));
   });
 
   it('in Chats not open: archived together with one Undo, the page kept under the sheet', async () => {
@@ -310,12 +220,12 @@ describe('rows selected together', () => {
         .find((s) => s.op === 'chat.list')!
         .resolve({ chats: [state(CLOSED, 'An old thread', 'closed', 'idle'), state(ASLEEP, 'Draft the notes', 'idle', 'idle')] }),
     );
-    const layer = () => container!.querySelector('.m-layer') as HTMLElement;
+    const layer = () => app.container.querySelector('.m-layer') as HTMLElement;
     await holdRow(row(layer(), `chat:m1:${CLOSED}`)!);
     // The page stays under the sheet: not read again when the sheet goes.
-    expect(container!.querySelectorAll('.m-layer').length).toBe(1);
+    expect(app.container.querySelectorAll('.m-layer').length).toBe(1);
     await sheetAction('select');
-    await until(() => container!.querySelector('.m-sheet') === null);
+    await until(() => app.container.querySelector('.m-sheet') === null);
     expect(fake.sent.filter((s) => s.op === 'chat.list')).toHaveLength(1);
     await tap(row(layer(), `chat:m1:${ASLEEP}`)!);
     expect(footAction('archive')!.textContent).toBe(t('select.archive', { count: 2 }));
@@ -349,7 +259,7 @@ describe('rows selected together', () => {
     await until(() => useMobileStore.getState().uncertainActions.length === 3);
     const ids = useMobileStore.getState().uncertainActions.map((a) => a.id);
     act(() => navigate({ page: 'uncertain' }));
-    const layer = () => container!.querySelector('.m-layer') as HTMLElement;
+    const layer = () => app.container.querySelector('.m-layer') as HTMLElement;
     await holdRow(row(layer(), `uncertain:${ids[0]}`)!);
     expect(useSelectMode.getState()).toMatchObject({ list: 'uncertain', selection: { selection: [ids[0]] } });
     // Held, it opened nothing.
@@ -375,11 +285,29 @@ describe('rows selected together', () => {
 describe('a terminal ended from the phone', () => {
   beforeEach(() => useFakeClock());
 
+  const askToEnd = async () => {
+    await holdRow(row(app.container, 'term:m1:t1')!);
+    await sheetAction('end');
+    return document.querySelector<HTMLElement>('[data-dialog="end-terminal"]')!;
+  };
+
+  it('discards a destructive confirmation when the program or connection changes at the same address', async () => {
+    const { ops, fake } = await mount();
+    expect(await askToEnd()).toBeTruthy();
+    act(() => useMobileStore.getState().setMachineTerminals('m1', [{ address: 't1', state: 'live', pid: 4321, title: 'zsh' }]));
+    expect(document.querySelector('[data-dialog="end-terminal"]')).toBeNull();
+    expect(fake.sent.some((s) => s.op === 'terminal.kill')).toBe(false);
+    await sheetAction('end');
+    expect(document.querySelector('[data-dialog="end-terminal"]')).toBeTruthy();
+    const second = createFakeLink();
+    await act(async () => ops.attachLink(second.link));
+    expect(document.querySelector('[data-dialog="end-terminal"]')).toBeNull();
+    expect(second.sent.some((s) => s.op === 'terminal.kill')).toBe(false);
+  });
+
   it('from its row’s sheet: asked first, the keyboard on Cancel, then terminal.kill', async () => {
     const { fake } = await mount();
-    await holdRow(row(container!, 'term:m1:t1')!);
-    await sheetAction('end');
-    const ask = document.querySelector('[data-dialog="end-terminal"]') as HTMLElement;
+    const ask = await askToEnd();
     expect(ask.textContent).toContain(t('row.endTerminalTitle', { title: 'zsh' }));
     expect(ask.textContent).not.toContain(t('row.endTerminalAgent'));
     expect(document.activeElement?.textContent).toBe(t('dialog.cancel'));
@@ -391,8 +319,8 @@ describe('a terminal ended from the phone', () => {
     await act(async () => (document.querySelector('[data-dialog="end-terminal"] button.danger') as HTMLButtonElement).click());
     const kill = fake.sent.find((s) => s.op === 'terminal.kill')!;
     expect(kill.params).toEqual({ machineId: 'm1', terminal: 't1' });
-    await until(() => container!.querySelector('.m-sheet') === null);
-    // Refused (a viewer's grant): said in the list.
+    await until(() => app.container.querySelector('.m-sheet') === null);
+    // Refused: said in the list.
     await act(async () => kill.refuse('forbidden'));
     await until(() => useMobileStore.getState().nav.length === 1);
   });
@@ -401,7 +329,7 @@ describe('a terminal ended from the phone', () => {
     const { fake } = await mount();
     act(() => navigate({ page: 'terminal', machineId: 'm1', terminal: 't2' }));
     act(() => navigate({ page: 'sessionMenu' }));
-    await until(() => container!.querySelector('.m-sheet [data-action="end"]') !== null);
+    await until(() => app.container.querySelector('.m-sheet [data-action="end"]') !== null);
     await sheetAction('end');
     const ask = document.querySelector('[data-dialog="end-terminal"]') as HTMLElement;
     expect(ask.textContent).toContain(t('row.endTerminalAgent'));
@@ -409,7 +337,7 @@ describe('a terminal ended from the phone', () => {
     expect(fake.sent.filter((s) => s.op === 'terminal.kill').map((s) => s.params)).toEqual([{ machineId: 'm1', terminal: 't2' }]);
     // The sheet leaves; the terminal's page stays, to say how it ended.
     await until(() => useMobileStore.getState().nav.at(-1)?.page === 'terminal');
-    await until(() => container!.querySelector('.ui-loading') === null);
+    await until(() => app.container.querySelector('.ui-loading') === null);
   });
 });
 

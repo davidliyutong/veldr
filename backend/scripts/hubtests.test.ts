@@ -29,9 +29,9 @@ describe('the hub-side tests', () => {
     const files = hubTestFiles(ROOT);
     expect(files).toContain('kernel/config/settings/settings.test.ts');
     expect(files).toContain('kernel/machines/machine.test.ts');
-    expect(files).toContain('features/vault/store.test.ts');
+    expect(files).toContain('../plugins/vault/hub/__tests__/store.test.ts');
     expect(files.some((f) => f.startsWith('machine/'))).toBe(false);
-    expect(files.some((f) => f.startsWith('features/') && (f.includes('/machine/') || f.endsWith('/machine.test.ts')))).toBe(false);
+    expect(files.some((f) => f.startsWith('../plugins/') && !f.includes('/hub/__tests__/'))).toBe(false);
   });
 
   test('assert POSIX modes only off Windows', () => {

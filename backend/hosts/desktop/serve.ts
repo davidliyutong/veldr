@@ -1,10 +1,10 @@
-// The hub process's side of the desktop bridge (kernel/hublink/bridge.ts +
+// The hub process's side of the desktop bridge (shared/proto/hublink/bridge.ts +
 // control.ts): it starts the hub when the main process says so, answers each
 // request and adopts each channel the main process hands it, and stops the hub
 // when told (or when its stdin pipe closes). Nothing here listens on TCP: the
 // app's windows reach the hub only through its main process.
 import type { Hub } from '#kernel/hub.ts';
-import { serveHublinkChannel, serveHublinkRequest, type Port } from '#kernel/hublink/bridge.ts';
+import { serveHublinkChannel, serveHublinkRequest, type Port } from '#shared/proto/hublink/bridge.ts';
 import type { Composed } from '#hosts/common/compose.ts';
 import type { DesktopControlChannel, DesktopRpcEvent, DesktopRpcRequest, DesktopRpcResponse, FromHub, HubStart, ToHub } from './control.ts';
 

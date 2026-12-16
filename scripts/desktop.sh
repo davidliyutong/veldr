@@ -23,9 +23,9 @@
 #
 # Stage 2 CI inputs:
 #   STAGE1_ARCHIVES=<dir>   directory holding Stage 1's 6 *.tar.gz + SHA256SUMS
-#   STAGE1_UI=<dir>         the built web UI (default web/dist, which
+#   STAGE1_UI=<dir>         the built web UI (default renderer/dist, which
 #                           scripts/build.sh builds; required beside
-#                           STAGE1_ARCHIVES when web/dist is not built)
+#                           STAGE1_ARCHIVES when renderer/dist is not built)
 #   STAGE1_HUB_EXE=<file>   explicit Stage 1 hub binary (required when os=win
 #                           and STAGE1_ARCHIVES is used)
 #   STAGE1_AI_RUNTIME=<dir> explicit Hub-only local AI runtime directory
@@ -92,13 +92,13 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     echo "STAGE1_HUB_EXE is required when STAGE1_ARCHIVES is set for Windows." >&2
     exit 2
   fi
-  ui_dir=${STAGE1_UI:-web/dist}
+  ui_dir=${STAGE1_UI:-renderer/dist}
   if [[ -n "${STAGE1_UI:-}" && ! -f "$STAGE1_UI/index.html" ]]; then
     echo "STAGE1_UI has no index.html: $STAGE1_UI" >&2
     exit 2
   fi
   if [[ -n "${STAGE1_ARCHIVES:-}" && ! -f "$ui_dir/index.html" ]]; then
-    echo "STAGE1_ARCHIVES is set but there is no built web UI: set STAGE1_UI or build web/dist (pnpm -C web build)." >&2
+    echo "STAGE1_ARCHIVES is set but there is no built web UI: set STAGE1_UI or build renderer/dist (pnpm -C renderer build)." >&2
     exit 2
   fi
   archives_dir=${STAGE1_ARCHIVES:-}
@@ -108,7 +108,7 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     archives_dir=dist/release
   fi
   if [[ ! -f "$ui_dir/index.html" ]]; then
-    echo "$ui_dir has no index.html; build the web UI (pnpm -C web build)." >&2
+    echo "$ui_dir has no index.html; build the web UI (pnpm -C renderer build)." >&2
     exit 2
   fi
 
@@ -238,6 +238,7 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
   # The shell's bundle takes the hub's shared modules (hublink's transports
   # among them), which resolve their packages from backend/node_modules.
   pnpm -C backend install --frozen-lockfile
+  bash scripts/install-client-packages.sh desktop
   pnpm -C desktop install --frozen-lockfile
   pnpm -C desktop build
 fi

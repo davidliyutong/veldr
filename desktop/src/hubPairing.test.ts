@@ -1,50 +1,48 @@
 // Pairing by code (hubPairing.ts) and dialing a hub's WSS endpoint (hubs.ts
 // dialWss): against an in-process hub that answers pair requests with the
-// pairing contract's framing (backend/shared/proto/hublink/pairing.ts), over
+// pairing contract's framing (backend/shared/proto/pairing/request.ts), over
 // memory transports and over a real WSS endpoint on 127.0.0.1; and against
 // the hub itself (its access store's pairing codes, paired devices and
-// hublink server), whose administrator issues and approves the code.
+// hublink server), whose owner issues and approves the code.
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
   acceptServerSession,
   createMemoryTransportPair,
-  encodePairMessage,
   generateX25519KeyPair,
   HUBLINK_API_VERSION,
   HUBLINK_PROTO_VERSION,
-  keyFingerprint,
-  PAIRING_CODE_CAPABILITY,
-  PairingErrorCode,
   type HublinkSession,
   type MuxStream,
-  type PairReply,
   type Transport,
   type X25519KeyPair,
 } from '../../backend/shared/proto/hublink/index';
-import { describedFeatures, hostRoutes } from '../../backend/hosts/common/compose';
-import { Access } from '../../backend/kernel/access/index';
-import { auditLog } from '../../backend/kernel/audit';
-import { Keybindings } from '../../backend/kernel/config/keybindings/index';
-import { hubModules } from '../../backend/kernel/config/registry';
-import { Settings } from '../../backend/kernel/config/settings/index';
-import { ephemeralHubIdentity, PairedDevices } from '../../backend/kernel/devices/index';
-import { createHub } from '../../backend/kernel/hub';
-import { Guard } from '../../backend/kernel/http/guard';
-import { HublinkServer } from '../../backend/kernel/hublink/server';
-import { Machines } from '../../backend/kernel/machines/manager';
-import { Registry } from '../../backend/kernel/machines/registry';
-import { discard } from '../../backend/shared/lib/log';
-import { normalizePairingCode } from '../../backend/shared/proto/hublink/pairing';
+import {
+  encodePairMessage,
+  keyFingerprint,
+  PAIRING_CODE_CAPABILITY,
+  PairingErrorCode,
+  type PairReply,
+  normalizePairingCode,
+} from '../../backend/shared/proto/pairing/request';
+import { testHublink } from '../../backend/kernel/hublink/testing';
 import { generateSelfSignedCert } from '../../backend/shared/proto/hublink-transports/cert';
 import { WssEndpointServer } from '../../backend/shared/proto/hublink-transports/wss';
 import { encodePairingOffer, type PairingOffer } from '../../backend/shared/proto/pairing/offer';
-import type { HubPairProgress, KnownHubAddress } from '../../web/src/host/contract';
-import { planOfferPairing } from './hubPairing';
-import { CLIENT_HUBLINK_CAPS, dialWss, HubDialError, HubsStore, RemoteHubManager, type RemoteHubManagerOptions } from './hubs';
+import type { HubPairProgress, KnownHubAddress } from '@workspace/desktop-contract';
+import { planOfferPairing, runOfferPairing, type OfferPairingArgs, type OfferPairingDeps } from './hubPairing';
+import {
+  CLIENT_HUBLINK_CAPS,
+  dialWss,
+  HubDialError,
+  HubsStore,
+  RemoteHubManager,
+  type RemoteHubManagerOptions,
+  type StoredHubRecord,
+} from './hubs';
 import { remoteHubOrigin } from './origin';
 import { sendHublinkRequest } from './remoteRouter';
 import type { SafeStorage } from './unlockStore';
@@ -63,6 +61,12 @@ function fakeSafeStorage(): SafeStorage {
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
 const pinOf = (byte: number) => `sha256/${Buffer.alloc(32, byte).toString('base64')}`;
+const hello = (caps: string[]) => ({
+  proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
+  api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
+  caps,
+  build: 'code-hub-1.0',
+});
 
 /** A hub that takes pairing codes, speaking the contract's framing: pending
  * replies on the request stream while the test decides, then the final
@@ -72,10 +76,7 @@ interface CodeHub {
   readonly paired: Set<string>;
   readonly requests: Array<{ code?: string; deviceName?: string; deviceClass?: string; pubkey: string }>;
   readonly sessions: HublinkSession[];
-  /** Streams cancelled by the device. */
-  readonly cancelled: string[];
-  /** Resolves once at least `count` pairing request streams have been cancelled. */
-  waitCancelled(count?: number): Promise<void>;
+  readonly cancelled: Promise<string>;
   accept(transport: Transport): Promise<void>;
   /** Answers every waiting device. */
   decide(outcome: 'approve' | 'reject'): void;
@@ -90,8 +91,7 @@ function createCodeHub(opts: { caps?: string[]; decideByMs?: number } = {}): Cod
   const waiters = new Map<string, { stream: MuxStream; session: HublinkSession }>();
   const requests: CodeHub['requests'] = [];
   const sessions: HublinkSession[] = [];
-  const cancelled: string[] = [];
-  const cancelWaiters = new Set<() => void>();
+  const cancelled = Promise.withResolvers<string>();
   const send = (stream: MuxStream, reply: PairReply, fin: boolean) =>
     stream.trySend(encodePairMessage(reply), fin ? { fin: true } : undefined);
 
@@ -100,27 +100,11 @@ function createCodeHub(opts: { caps?: string[]; decideByMs?: number } = {}): Cod
     paired,
     requests,
     sessions,
-    cancelled,
-    waitCancelled(count = 1) {
-      if (cancelled.length >= count) return Promise.resolve();
-      return new Promise<void>((resolve) => {
-        const check = () => {
-          if (cancelled.length < count) return;
-          cancelWaiters.delete(check);
-          resolve();
-        };
-        cancelWaiters.add(check);
-      });
-    },
+    cancelled: cancelled.promise,
     async accept(transport) {
       let peer = '';
       const session: HublinkSession = await acceptServerSession(transport, {
-        hello: {
-          proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
-          api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
-          caps: opts.caps ?? ['forward.stream', 'pairing.request', PAIRING_CODE_CAPABILITY],
-          build: 'code-hub-1.0',
-        },
+        hello: hello(opts.caps ?? ['forward.stream', 'pairing.request', PAIRING_CODE_CAPABILITY]),
         staticKeyPair: keyPair,
         lookupDevice: (pub) => {
           peer = hex(pub);
@@ -146,10 +130,7 @@ function createCodeHub(opts: { caps?: string[]; decideByMs?: number } = {}): Cod
               claim = { id: `pr-${claims.size + 1}`, decideBy: Date.now() + (opts.decideByMs ?? 300_000) };
               claims.set(peer, claim);
             }
-            stream.onCancel(() => {
-              cancelled.push(peer);
-              for (const fn of [...cancelWaiters]) fn();
-            });
+            stream.onCancel(() => cancelled.resolve(peer));
             waiters.set(peer, { stream, session });
             send(
               stream,
@@ -227,6 +208,12 @@ function progressLog() {
   };
 }
 
+function dialMemory(hub: CodeHub) {
+  const { client, server } = createMemoryTransportPair();
+  void hub.accept(server).catch(() => {});
+  return client;
+}
+
 async function withManager(
   hub: CodeHub,
   fn: (ctx: { mgr: RemoteHubManager; progress: ReturnType<typeof progressLog>; dialed: KnownHubAddress[]; dir: string }) => Promise<void>,
@@ -245,9 +232,7 @@ async function withManager(
     onPairProgress: (p) => progress.push(p),
     dialTransport: (address) => {
       dialed.push(address);
-      const { client, server } = createMemoryTransportPair();
-      void hub.accept(server).catch(() => {});
-      return client;
+      return dialMemory(hub);
     },
     ...extra,
   });
@@ -315,7 +300,65 @@ test('pairing by code with a device the hub knows already stores and connects wi
     assert.equal(hub.requests.length, 0);
     assert.deepEqual(mgr.store.get(HUB_ID)?.address, { kind: 'ssh', target: 'dev@lab' });
     assert.equal(mgr.snapshot(HUB_ID).state, 'connected');
+
+    // An external replacement blocks use of the cached catalog even if
+    // its old bytes reappear. The already authenticated session survives.
+    const session = mgr.snapshot(HUB_ID).session!;
+    const original = await readFile(mgr.store.file);
+    const removal = mgr.store.prepareRemoval(HUB_ID)!;
+    await writeFile(mgr.store.file, '{"version":1,"hubs":[]}');
+    await assert.rejects(mgr.setNotifications(HUB_ID, false));
+    await writeFile(mgr.store.file, original);
+    assert.equal(removal.current(), false);
+    assert.equal((await mgr.listSnapshot(HUB_ID)).catalogError, true);
+    assert.equal(await mgr.removeHub(HUB_ID), false);
+    assert.equal(await mgr.reconnect(HUB_ID), false);
+    await assert.rejects(mgr.store.patchMetadata(HUB_ID, { notifications: false }));
+    assert.equal(mgr.snapshot(HUB_ID).session, session);
+    assert.equal(session.mux.closed, false);
+    await mgr.store.load();
+    assert.equal(mgr.store.connectionRecord(HUB_ID)?.notifications, true);
   });
+});
+
+test('a delayed SSH reply respects a later removal, code pairing or notification change', async () => {
+  for (const action of ['remove', 'pair', 'mute']) {
+    const hub = createCodeHub();
+    const pubkey = hex(hub.keyPair.publicKey);
+    const { promise: reply, resolve: release } = Promise.withResolvers<void>();
+    await withManager(
+      hub,
+      async ({ mgr }) => {
+        const device = await mgr.deviceKeys.loadOrCreate();
+        hub.paired.add(device!.publicKeyHex);
+        await mgr.store.upsert({ id: HUB_ID, name: 'Lab', address: { kind: 'ssh', target: 'lab' }, pubkey, notifications: true });
+        const delayed = mgr.pairSsh({ target: 'slow' });
+        if (action === 'remove') assert.equal(await mgr.removeHub(HUB_ID), true);
+        if (action === 'pair') {
+          const result = await mgr.pairOffer({ offer: offerFor(hub, { ssh: { host: 'new' } }) });
+          assert.equal(result.ok, true);
+        }
+        if (action === 'mute') assert.equal(await mgr.setNotifications(HUB_ID, false), true);
+        release();
+        const result = await delayed;
+        const stored = mgr.store.get(HUB_ID);
+        if (action === 'mute') {
+          assert.ok(result.ok);
+          assert.equal(stored?.notifications, false);
+          assert.deepEqual(stored?.address, { kind: 'ssh', target: 'slow' });
+        } else {
+          assert.equal(!result.ok && result.error, 'save_failed');
+          assert.deepEqual(stored?.address, action === 'remove' ? undefined : { kind: 'ssh', target: 'new' });
+        }
+      },
+      {
+        runSshPair: async () => {
+          await reply;
+          return { code: 0, stderr: '', stdout: JSON.stringify({ hubId: HUB_ID, pubkey }) };
+        },
+      },
+    );
+  }
 });
 
 test('pairing by code refuses a hub that does not take codes', async () => {
@@ -329,6 +372,111 @@ test('pairing by code refuses a hub that does not take codes', async () => {
   });
 });
 
+function pairedDevice() {
+  const hub = createCodeHub();
+  const keyPair = generateX25519KeyPair();
+  hub.paired.add(hex(keyPair.publicKey));
+  const saved: StoredHubRecord[] = [];
+  const deps: OfferPairingDeps = {
+    keyPair,
+    hello: hello([...CLIENT_HUBLINK_CAPS]),
+    defaultDeviceName: 'Test Desktop',
+    dial: async () => dialMemory(hub),
+    lookupHubId: async () => HUB_ID,
+    save: async (record) => {
+      saved.push(record);
+      return record;
+    },
+    connect: async () => ({ ...saved[0], notifications: true, supportedAddress: true, state: 'connected' }),
+  };
+  const offer = offerFor(hub, { wss: endpoints, ssh: { host: 'lab' } });
+  const run = (overrides: Partial<OfferPairingDeps>, args: OfferPairingArgs = { offer }) =>
+    runOfferPairing(args, { ...deps, ...overrides });
+  return { hub, saved, run };
+}
+
+const endpoints = [{ url: 'wss://first.test/hublink' }, { url: 'wss://second.test/hublink' }];
+
+test('cancelling ignores unresponsive dials and closes their late transports without falling back', async () => {
+  const { hub, run } = pairedDevice();
+  for (const wss of [endpoints, undefined]) {
+    const stop = new AbortController();
+    const gate = Promise.withResolvers<void>();
+    const closed: Promise<void>[] = [];
+    const offer = offerFor(hub, { wss, ssh: { host: 'lab' } });
+    const result = run(
+      {
+        dial: async () => {
+          const { client } = createMemoryTransportPair();
+          closed.push(new Promise<void>((resolve) => client.onClose(() => resolve())));
+          await gate.promise;
+          return client;
+        },
+      },
+      { offer, signal: stop.signal },
+    );
+    stop.abort();
+    assert.deepEqual(await result, { ok: false, error: 'cancelled' });
+    assert.equal(closed.length, wss?.length ?? 1);
+    gate.resolve();
+    await Promise.all(closed);
+  }
+});
+
+test('the first of simultaneous WSS dials wins and the other transport closes', async () => {
+  const { hub, run } = pairedDevice();
+  const { client } = createMemoryTransportPair();
+  let closed = false;
+  client.onClose(() => {
+    closed = true;
+  });
+  const result = await run({
+    dial: async (address) => (address.kind === 'wss' && address.url === endpoints[0].url ? dialMemory(hub) : client),
+  });
+  assert.deepEqual(result.ok && result.hub.address, { kind: 'wss', ...endpoints[0] });
+  assert.ok(closed);
+});
+
+test('a pin failure outranks failed SSH fallback', async () => {
+  const { run } = pairedDevice();
+  const attempts: string[] = [];
+  const failed = await run({
+    dial: async (address) => {
+      attempts.push(address.kind);
+      if (address.kind === 'wss' && address.url === endpoints[1].url) throw new HubDialError('tls_pin_mismatch', 'bad pin');
+      throw new Error('offline');
+    },
+  });
+  assert.deepEqual(attempts, ['wss', 'wss', 'ssh']);
+  assert.equal(!failed.ok && failed.error, 'tls_pin_mismatch');
+});
+
+test('a failed or cancelled bare-code hub lookup closes the normal session and cannot save', async () => {
+  const { hub, run, saved } = pairedDevice();
+  for (const cancel of [true, false]) {
+    const stop = new AbortController();
+    const started = Promise.withResolvers<HublinkSession>();
+    const lookup = Promise.withResolvers<string>();
+    const result = run(
+      {
+        lookupHubId: (session) => {
+          started.resolve(session);
+          return lookup.promise;
+        },
+      },
+      { offer: CODE, sshTarget: 'lab', hubKey: hex(hub.keyPair.publicKey), signal: stop.signal },
+    );
+    const session = await started.promise;
+    if (cancel) stop.abort();
+    else lookup.reject(new Error('lookup failed'));
+    const reply = await result;
+    assert.equal(!reply.ok && reply.error, cancel ? 'cancelled' : 'failed');
+    assert.equal(session.mux.closed, true);
+    lookup.resolve(HUB_ID);
+    assert.equal(saved.length, 0);
+  }
+});
+
 test('cancelling a pairing by code ends the wait and the request stream', async () => {
   const hub = createCodeHub();
   await withManager(hub, async ({ mgr, progress }) => {
@@ -338,8 +486,7 @@ test('cancelling a pairing by code ends the wait and the request stream', async 
     assert.equal(mgr.cancelPair(), true);
     assert.deepEqual(await result, { ok: false, error: 'cancelled' });
     assert.equal(progress.events.at(-1)?.stage, 'cancelled');
-    await hub.waitCancelled(1);
-    assert.equal(hub.cancelled.length, 1);
+    assert.equal(await hub.cancelled, hub.requests[0].pubkey);
     assert.equal(mgr.store.get(HUB_ID), undefined);
   });
 });
@@ -459,39 +606,25 @@ test('planOfferPairing takes the SSH target from the offer or the arguments and 
  * hub with remote.pairing.code on takes them. The app reaches it over memory
  * transports (kind `memory`, a network transport to the hub). */
 function realHub() {
-  const audit: Array<Record<string, unknown>> = [];
-  const access = new Access();
-  const identity = ephemeralHubIdentity();
-  const devices = new PairedDevices();
-  const features = describedFeatures();
-  const settings = new Settings('', { modules: hubModules(features) });
-  const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], logger: discard }),
-    audit: auditLog((line) => audit.push(JSON.parse(line) as Record<string, unknown>)),
-    access,
-    logger: discard,
-    machines: new Machines({ specs: [], registry: Registry.memory(), logger: discard, dial: () => Promise.reject(new Error('offline')) }),
-    settings,
-    features,
-  });
-  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false });
-  const server = new HublinkServer({ hub, identity, devices, access, audit: hub.http.options.audit, settings, logger: discard });
+  const rig = testHublink();
+  const { access, identity, devices, server, records } = rig;
+  const close = rig.mount();
   server.setPolicy({ pairingCode: true });
   return {
     access,
     identity,
     devices,
     server,
-    audit,
+    records,
     /** The app's dialer: each connection a memory transport to the hublink server. */
     dial: () => {
       const { client, server: hubSide } = createMemoryTransportPair();
       void server.acceptTransport(hubSide);
       return client;
     },
-    /** An administrator issues a desktop code (as POST /api/access/pair-codes does) and its offer's text. */
+    /** The owner issues a desktop code (as POST /api/access/pair-codes does) and its offer's text. */
     issue(extra: Partial<PairingOffer> = {}) {
-      const { view, secret } = access.issuePairCode({ user: 'owner', deviceClass: 'desktop', issuer: 'admin' });
+      const { view, secret } = access.issuePairCode({ deviceClass: 'desktop', issuer: 'owner' });
       const offer = encodePairingOffer({
         v: 2,
         t: 'hublink-pair',
@@ -506,10 +639,7 @@ function realHub() {
       });
       return { id: view.id, offer };
     },
-    async close() {
-      await server.close();
-      stopRoutes();
-    },
+    close,
   };
 }
 
@@ -526,7 +656,7 @@ test('pairing by code with the hub itself: the claim it shows, the approval, the
         const result = mgr.pairOffer({ offer, deviceName: 'Lab Mac' });
         const w = await waiting;
 
-        // The administrator sees the claim: the device's name and the fingerprint the app shows.
+        // The owner sees the claim: the device's name and the fingerprint the app shows.
         const claimed = real.access.pairCodes.get(id)!;
         assert.equal(claimed.state, 'claimed');
         assert.equal(claimed.claim?.deviceName, 'Lab Mac');
@@ -539,9 +669,9 @@ test('pairing by code with the hub itself: the claim it shows, the approval, the
           fingerprint: claimed.claim?.fingerprint,
           requestId: id,
         });
-        assert.ok(real.audit.some((a) => a.event === 'pairing.code_claim' && a.code_id === id));
+        assert.ok(real.records().some((a) => a.event === 'pairing.code_claim' && a.code_id === id));
 
-        const { approved } = await real.access.approvePairCode(id);
+        const { approved } = real.access.approvePairCode(id);
         const res = await result;
         assert.equal(res.ok, true);
         assert.equal(real.access.pairCodes.get(id)?.state, 'approved');
@@ -558,13 +688,10 @@ test('pairing by code with the hub itself: the claim it shows, the approval, the
         assert.equal(snap.state, 'connected');
         assert.equal(snap.session?.mode, 'normal');
         assert.deepEqual(real.server.onlineDeviceIds(), [approved.deviceId]);
-        // As its user, owner, whom the approval made and the default grant makes an administrator.
-        const users = await sendHublinkRequest(snap.session!, new Request(`${remoteHubOrigin(hubId)}/api/access/users`));
-        assert.equal(users.status, 200);
-        assert.deepEqual(
-          ((await users.json()) as { users: Array<{ id: string }> }).users.map((u) => u.id),
-          ['owner'],
-        );
+        const config = await sendHublinkRequest(snap.session!, new Request(`${remoteHubOrigin(hubId)}/api/config`));
+        assert.equal(config.status, 200);
+        const { user, client, device_class } = await config.json();
+        assert.deepEqual({ user, client, device_class }, { user: 'owner', client: 'remote', device_class: 'desktop' });
       },
       { dialTransport: real.dial },
     );

@@ -1,9 +1,10 @@
 // L0 byte-stream framing helper for stream-oriented transports (stdio, socket, ssh).
 //
 // Wire format: [u32be length][message bytes (length bytes)]
-import { MIN_MAX_MESSAGE, type Lane, type Transport, type TransportKind } from './transport';
+import { LENGTH_PREFIX_BYTES, LengthPrefixedFrames } from '../lengthPrefix';
+import { DEFAULT_PENDING_BYTES, LaneReceiver, MIN_MAX_MESSAGE, type Lane, type Transport, type TransportKind } from './transport';
 
-export const LENGTH_PREFIX_BYTES = 4;
+export { LENGTH_PREFIX_BYTES };
 
 export class FramingError extends Error {
   readonly code: string;
@@ -28,83 +29,25 @@ export function encodeLengthPrefixed(msg: Uint8Array, maxMessage?: number): Uint
   return out;
 }
 
-/** Accumulates incoming byte-stream chunks and extracts u32be length-prefixed
- * messages without quadratic concatenation on small reads. */
-export class ByteStreamFramer {
+export class ByteStreamFramer extends LengthPrefixedFrames<Uint8Array> {
   readonly maxMessage: number;
-  private readonly chunks: Buffer[] = [];
-  private buffered = 0;
 
   constructor(maxMessage: number) {
+    super();
     if (!Number.isInteger(maxMessage) || maxMessage < MIN_MAX_MESSAGE) {
       throw new RangeError(`maxMessage must be an integer >= ${MIN_MAX_MESSAGE}, got ${maxMessage}`);
     }
     this.maxMessage = maxMessage;
   }
 
-  get pendingBytes(): number {
-    return this.buffered;
-  }
-
-  /** Pushes a raw byte chunk and invokes onMessage for every complete message.
-   * Throws FramingError if a message length exceeds maxMessage. */
-  push(chunk: Uint8Array, onMessage: (msg: Uint8Array) => void): void {
-    if (chunk.byteLength === 0) return;
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    this.chunks.push(buf);
-    this.buffered += buf.length;
-    while (this.buffered >= LENGTH_PREFIX_BYTES) {
-      const len = this.peekLength();
-      if (len > this.maxMessage) {
-        throw new FramingError('frame_too_large', `transport frame length ${len} exceeds maxMessage ${this.maxMessage}`);
-      }
-      if (this.buffered < LENGTH_PREFIX_BYTES + len) return;
-      this.consume(LENGTH_PREFIX_BYTES);
-      const payload = this.consume(len);
-      onMessage(new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength));
+  protected checkLength(size: number): void {
+    if (size > this.maxMessage) {
+      throw new FramingError('frame_too_large', `transport frame length ${size} exceeds maxMessage ${this.maxMessage}`);
     }
   }
 
-  private peekLength(): number {
-    const first = this.chunks[0]!;
-    if (first.length >= LENGTH_PREFIX_BYTES) return first.readUInt32BE(0);
-    const hdr = Buffer.allocUnsafe(LENGTH_PREFIX_BYTES);
-    let copied = 0;
-    for (const c of this.chunks) {
-      const take = Math.min(c.length, LENGTH_PREFIX_BYTES - copied);
-      c.copy(hdr, copied, 0, take);
-      copied += take;
-      if (copied === LENGTH_PREFIX_BYTES) break;
-    }
-    return hdr.readUInt32BE(0);
-  }
-
-  private consume(n: number): Buffer {
-    if (n === 0) return Buffer.alloc(0);
-    const first = this.chunks[0]!;
-    if (first.length === n) {
-      this.chunks.shift();
-      this.buffered -= n;
-      return first;
-    }
-    if (first.length > n) {
-      const slice = first.subarray(0, n);
-      this.chunks[0] = first.subarray(n);
-      this.buffered -= n;
-      return slice;
-    }
-    const out = Buffer.allocUnsafe(n);
-    let copied = 0;
-    while (copied < n) {
-      const c = this.chunks[0]!;
-      const take = Math.min(c.length, n - copied);
-      c.copy(out, copied, 0, take);
-      copied += take;
-      if (take === c.length) this.chunks.shift();
-      else this.chunks[0] = c.subarray(take);
-    }
-    this.buffered -= n;
-    return out;
+  protected decode(body: Buffer): Uint8Array {
+    return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
   }
 }
 
@@ -137,43 +80,22 @@ export interface ByteStreamTransportOptions {
 export function byteStreamTransport(
   readable: NodeJS.ReadableStream,
   writable: NodeJS.WritableStream,
-  opts: ByteStreamTransportOptions,
+  { kind, maxMessage = MIN_MAX_MESSAGE, initialBytes, onDestroy, endWritableOnClose }: ByteStreamTransportOptions,
 ): Transport {
-  const maxMessage = opts.maxMessage ?? MIN_MAX_MESSAGE;
-  if (!Number.isInteger(maxMessage) || maxMessage < MIN_MAX_MESSAGE) {
-    throw new RangeError(`maxMessage must be an integer >= ${MIN_MAX_MESSAGE}, got ${maxMessage}`);
-  }
-  const framer = new ByteStreamFramer(maxMessage);
+  let framer: ByteStreamFramer | undefined = new ByteStreamFramer(maxMessage);
   const drainListeners = new Set<() => void>();
   const closeListeners = new Set<(reason: string) => void>();
   let messageHandler: ((msg: Uint8Array) => void) | undefined;
-  const preHandlerQueue: Uint8Array[] = [];
-  let preHandlerBytes = 0;
-  let pausedForHandler = false;
+  const chunks = new LaneReceiver(() => finish('pre_handler_overflow'), Math.max(DEFAULT_PENDING_BYTES, maxMessage + LENGTH_PREFIX_BYTES));
   let needsDrain = false;
-  let closed = false;
   let closeReason = '';
 
-  const deliver = (msg: Uint8Array) => {
-    if (closed) return;
-    if (messageHandler) {
-      messageHandler(msg);
-      return;
-    }
-    preHandlerQueue.push(msg);
-    preHandlerBytes += msg.byteLength;
-    if (preHandlerBytes >= maxMessage && !pausedForHandler) {
-      pausedForHandler = true;
-      readable.pause();
-    }
-  };
-
   const finish = (reason: string) => {
-    if (closed) return;
-    closed = true;
+    if (!framer) return;
     closeReason = reason;
-    preHandlerQueue.length = 0;
-    preHandlerBytes = 0;
+    framer = undefined;
+    messageHandler = undefined;
+    chunks.close();
     drainListeners.clear();
     readable.off('data', onData);
     readable.off('end', onEnd);
@@ -182,7 +104,7 @@ export function byteStreamTransport(
     writable.off('drain', onWritableDrain);
     writable.off('close', onWriteClose);
     writable.off('error', onWriteError);
-    if (opts.endWritableOnClose) {
+    if (endWritableOnClose && !writableClosed(writable)) {
       try {
         writable.end();
       } catch {
@@ -190,7 +112,7 @@ export function byteStreamTransport(
       }
     }
     try {
-      opts.onDestroy?.(reason);
+      onDestroy?.(reason);
     } catch {
       // best effort cleanup
     }
@@ -199,14 +121,18 @@ export function byteStreamTransport(
     for (const fn of listeners) fn(reason);
   };
 
-  const onData = (chunk: Buffer | Uint8Array | string) => {
-    if (closed) return;
-    const buf = Buffer.isBuffer(chunk) ? chunk : typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk);
+  const decode = (chunk: Uint8Array) => {
     try {
-      framer.push(buf, deliver);
+      framer?.push(chunk, (msg) => messageHandler?.(msg));
     } catch (e) {
       finish(e instanceof Error ? e.message : String(e));
     }
+  };
+  const onData = (chunk: Uint8Array | string) => {
+    // Keep the first read intact until a receiver exists. Listening for EOF
+    // still matters to callers waiting only for a refused connection to close.
+    if (!messageHandler) readable.pause();
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
   };
 
   const onEnd = () => finish('eof');
@@ -215,72 +141,63 @@ export function byteStreamTransport(
   const onWriteClose = () => finish('closed');
   const onWriteError = (err: Error) => finish(err?.message || 'write error');
   const onWritableDrain = () => {
-    if (closed || !needsDrain) return;
+    if (!framer || !needsDrain) return;
     needsDrain = false;
     for (const fn of [...drainListeners]) {
-      if (closed) break;
+      if (!framer) break;
       fn();
     }
   };
 
-  readable.on('data', onData);
-  readable.on('end', onEnd);
-  readable.on('close', onReadClose);
-  readable.on('error', onReadError);
-  writable.on('drain', onWritableDrain);
-  writable.on('close', onWriteClose);
-  writable.on('error', onWriteError);
-
-  if (opts.initialBytes && opts.initialBytes.byteLength > 0) {
-    onData(opts.initialBytes);
-  }
-
   if (readableClosed(readable) || writableClosed(writable)) {
-    closed = true;
-    closeReason = 'stream closed';
+    finish('stream closed');
+  } else {
+    readable.on('end', onEnd);
+    readable.on('close', onReadClose);
+    readable.on('error', onReadError);
+    writable.on('drain', onWritableDrain);
+    writable.on('close', onWriteClose);
+    writable.on('error', onWriteError);
+    if (initialBytes?.byteLength) onData(initialBytes);
+    initialBytes = undefined;
+    if (framer) readable.on('data', onData);
   }
 
   const lane: Lane = {
     send(msg: Uint8Array): boolean {
-      if (closed) return false;
+      if (!framer) return false;
       const framed = encodeLengthPrefixed(msg, maxMessage);
       try {
         const ok = writable.write(framed);
         if (!ok) needsDrain = true;
-        return ok && !closed;
+        return ok && !!framer;
       } catch (e) {
         finish(e instanceof Error ? e.message : String(e));
         return false;
       }
     },
     onDrain(fn: () => void): void {
-      if (closed) return;
-      drainListeners.add(fn);
+      if (framer) drainListeners.add(fn);
     },
     onMessage(fn: (msg: Uint8Array) => void): void {
+      if (!framer) return;
+      const first = !messageHandler;
       messageHandler = fn;
-      if (closed) return;
-      while (preHandlerQueue.length > 0 && !closed && messageHandler) {
-        const next = preHandlerQueue.shift()!;
-        preHandlerBytes -= next.byteLength;
-        messageHandler(next);
-      }
-      if (pausedForHandler && !closed && preHandlerBytes < maxMessage) {
-        pausedForHandler = false;
-        readable.resume();
-      }
+      if (!first) return;
+      chunks.onMessage(decode);
+      if (framer && readable.isPaused()) readable.resume();
     },
   };
 
   return {
-    kind: opts.kind,
+    kind,
     maxMessage,
     lanes: { control: lane, events: lane, bulk: lane },
     close(reason = 'closed') {
       finish(reason);
     },
     onClose(fn: (reason: string) => void) {
-      if (closed) {
+      if (!framer) {
         queueMicrotask(() => fn(closeReason));
         return;
       }

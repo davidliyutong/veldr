@@ -17,7 +17,7 @@ import { connectSocket } from '#shared/proto/hublink/socket.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { RemoteKey } from '#kernel/config/remote.ts';
 import { settingFlags } from '#kernel/config/settings/index.ts';
-import { sendHublinkRequest } from '#kernel/hublink/bridge.ts';
+import { sendHublinkRequest } from '#shared/proto/hublink/bridge.ts';
 import type { RemoteStatus } from '#kernel/hublink/remote-types.ts';
 import { callSocketOwner } from '#kernel/hublink/socket-owner.ts';
 import { describedFeatures } from '#hosts/common/compose.ts';

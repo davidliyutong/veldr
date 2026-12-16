@@ -14,14 +14,14 @@
 #
 #   scripts/build.sh                       # all 6 POSIX platforms (+ windows/amd64 on Windows or WITH_WINDOWS=1)
 #   TARGETS="darwin/arm64" scripts/build.sh
-#   SKIP_WEB=1 scripts/build.sh            # reuse web/dist
+#   SKIP_WEB=1 scripts/build.sh            # reuse renderer/dist
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 source scripts/version.sh
 SLUG=$(sed -n "s/^export const SLUG = '\(.*\)';$/\1/p" backend/shared/lib/brand.ts)
-HC_PLATFORMS=${HC_PLATFORMS:-"linux/amd64 linux/arm64 darwin/amd64 darwin/arm64"}
-DEFAULT_TARGETS="linux/amd64 linux/arm64 linux/amd64-musl linux/arm64-musl darwin/amd64 darwin/arm64"
+HC_PLATFORMS=${HC_PLATFORMS:-$(bun backend/scripts/targets.ts --hc)}
+DEFAULT_TARGETS=$(bun backend/scripts/targets.ts --machines)
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) DEFAULT_TARGETS="$DEFAULT_TARGETS windows/amd64" ;;
 esac
@@ -32,19 +32,8 @@ TARGETS=${TARGETS:-"$DEFAULT_TARGETS"}
 PAYLOAD=dist/payload
 RELEASE_URL=${RELEASE_URL:-}
 
-bun_target() {
-  case "$1" in
-    linux/amd64) echo bun-linux-x64-baseline ;;
-    linux/arm64) echo bun-linux-arm64 ;;
-    darwin/amd64) echo bun-darwin-x64 ;;
-    darwin/arm64) echo bun-darwin-arm64 ;;
-    linux/amd64-musl) echo bun-linux-x64-musl-baseline ;;
-    linux/arm64-musl) echo bun-linux-arm64-musl ;;
-    windows/amd64) echo bun-windows-x64-baseline ;;
-    *) echo "unsupported hub platform: $1" >&2; return 1 ;;
-  esac
-}
-for p in $TARGETS; do bun_target "$p" >/dev/null; done
+# shellcheck disable=SC2086
+bun backend/scripts/targets.ts --check $TARGETS
 
 echo "==> native submodules (vt, encoder)"
 bun backend/scripts/fetch-deps.ts
@@ -54,8 +43,9 @@ if [[ -z "${SKIP_NATIVE:-}" ]]; then
 fi
 
 if [[ -z "${SKIP_WEB:-}" ]]; then
-  echo "==> web"
-  (cd web && pnpm install --frozen-lockfile >/dev/null && pnpm run build >/dev/null)
+  echo "==> renderer"
+  bash scripts/install-client-packages.sh >/dev/null
+  (cd renderer && pnpm install --frozen-lockfile >/dev/null && pnpm run build >/dev/null)
 fi
 
 mkdir -p "$PAYLOAD/ext"
@@ -70,9 +60,11 @@ if [[ -z "${SKIP_EXT:-}" && -d "extensions/${SLUG}-bridge" ]]; then
 fi
 
 echo "==> herdr-core for the executables"
-mkdir -p dist/machines-hc
+# A partial build must never inherit digests from a previous staging directory.
+hc_dir=$(mktemp -d)
+trap 'rm -rf "$hc_dir"' EXIT
 # shellcheck disable=SC2086
-bun backend/scripts/fetch-hc.ts --out dist/machines-hc $HC_PLATFORMS
+bun backend/scripts/fetch-hc.ts --out "$hc_dir" $HC_PLATFORMS
 
 echo "==> ${SLUG} (${TARGETS})"
 (cd backend && pnpm install --frozen-lockfile >/dev/null)
@@ -81,8 +73,9 @@ for p in $TARGETS; do
   exe=
   [[ $os == windows ]] && exe=.exe
   out=dist/${SLUG}-$os-$arch$exe
-  bun backend/scripts/build.ts --out "$out" --target "$(bun_target "$p")" --version "$VERSION" \
-    --hc dist/machines-hc --release-url "$RELEASE_URL" --ext "$PAYLOAD/ext" \
+  target=$(bun backend/scripts/targets.ts "$os-$arch")
+  bun backend/scripts/build.ts --out "$out" --target "$target" --version "$VERSION" \
+    --hc "$hc_dir" --release-url "$RELEASE_URL" --ext "$PAYLOAD/ext" \
     --encoder dist/deps/encoder --native dist/native >/dev/null
   echo "    $out $(du -h "$out" | cut -f1)"
 done

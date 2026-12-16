@@ -13,9 +13,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // The terminal page's emulator in jsdom (vtStage.ts).
-vi.mock('../../../web/src/vt/module.ts', async (a) => (await import('./vtStage.ts')).moduleMock(a));
-vi.mock('../../../web/src/vt/atlas.ts', async (a) => (await import('./vtStage.ts')).atlasMock(a));
-vi.mock('../../../web/src/vt/renderer.ts', async (a) => (await import('./vtStage.ts')).rendererMock(a));
+vi.mock('@workspace/terminal/vt/module', async (a) => (await import('./vtStage.ts')).moduleMock(a));
+vi.mock('@workspace/terminal/vt/atlas', async (a) => (await import('./vtStage.ts')).atlasMock(a));
+vi.mock('@workspace/terminal/vt/renderer', async (a) => (await import('./vtStage.ts')).rendererMock(a));
 
 import tokens from '../../../spec/tokens.json';
 import { App } from '../App.tsx';
@@ -111,7 +111,7 @@ describe('the stylesheets of the screen’s edges', () => {
     expect(bar.padding).toBe('var(--safe-top) var(--safe-right) 0 var(--safe-left)');
     for (const k of ['opacity', 'backdrop-filter', '-webkit-backdrop-filter', 'filter']) expect(bar[k]).toBeUndefined();
     // --bg-1 is the bars' token, which the status bar takes too.
-    expect(declarations(readFileSync(resolve(MOBILE, '../web/src/styles/vars.css'), 'utf8'), ':root')['--bg-1']).toBe(
+    expect(declarations(readFileSync(resolve(MOBILE, '../packages/ui/src/styles/vars.css'), 'utf8'), ':root')['--bg-1']).toBe(
       'var(--ds-color-sidebar)',
     );
   });

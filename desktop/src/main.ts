@@ -5,6 +5,7 @@ import { app, Notification } from 'electron';
 import { join } from 'node:path';
 import { NAME, SLUG } from '../../backend/shared/lib/brand';
 import { enforceDebugPort } from './devMode';
+import { launchLayout } from './inspection';
 import { FolderQueue } from './folders';
 import { DesktopError, ENV_PREFIX, hubInstance } from './hub';
 import { ElectronAdapters } from './main/adapters';
@@ -107,6 +108,9 @@ if (debugPort.kind === 'rejected') {
 } else if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
+  state.layoutScope = launchLayout(process.argv.slice(leadingArgs), (message) => {
+    state.diagnostics.record({ channel: 'shell:layout', level: 'info', message });
+  });
   void app
     .whenReady()
     .then(() => bootApp(state, windows, debugPort, onFail))

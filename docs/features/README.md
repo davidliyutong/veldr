@@ -11,7 +11,7 @@ The [screenshot gallery](../../README.md#screenshots) shows every user-facing fe
 | 05 | [VS Code panes](05-vscode-panes.md) | code-server per machine as a pane behind the hub's proxy. |
 | 06 | [Quick Look and files](06-quick-look-and-files.md) | Paths in terminals, media preview, uploads and downloads. |
 | 07 | [Agent-native workflow](07-agent-native-workflow.md) | The attention list, notifications and sending work to agents. |
-| 08 | [Remote access, users and authorization](08-web-access-and-security.md) | Who may reach a hub and what each user and device may do there. |
+| 08 | [Remote access and pairing](08-web-access-and-security.md) | Device trust, revocation and local desktop consent. |
 | 09 | [Air-gapped installs](09-air-gapped-installs.md) | Installing without internet access: seeds, mirrors, pinned digests. |
 | 10 | [Remote resource lifecycle](10-remote-resource-lifecycle.md) | An owner and an end for everything started on machines. |
 | 11 | [Naming and renames](11-naming-and-renames.md) | Product names in one place; a renamed version keeps namespaces of its own. |
@@ -52,6 +52,9 @@ The [screenshot gallery](../../README.md#screenshots) shows every user-facing fe
 | 51 | [Whiteboard](51-whiteboard.md) | Excalidraw boards the hub keeps, in tabs. |
 | 52 | [UI components and interaction rules](52-ui-components.md) | The UI kit and what each state means. |
 | 53 | [Mobile PWA](53-mobile-pwa.md) | The phone's client of a hub, with lock-screen notifications through the Cloud. |
+| 54 | [Project statistics](54-project-statistics.md) | On-demand counts of saved files and lines by language on a machine. |
+| 55 | [LaTeX Studio](55-latex-studio.md) | Live formula previews, structural hints and local citations in the editor. |
+| 56 | [Diagnostic evidence](56-diagnostic-evidence.md) | Redacted previews, local event ordering and synthetic replay. |
 
 ## Writing a feature document
 

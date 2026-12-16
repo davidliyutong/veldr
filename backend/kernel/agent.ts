@@ -37,6 +37,7 @@ function failOf(e: unknown): Fail {
 }
 
 export interface CallOptions {
+  taskTrace?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
@@ -56,6 +57,7 @@ export async function open<P extends Protocol, K extends keyof P['actions'] & st
 ): Promise<{ result: ResultOf<P['actions'][K]>; conn: AgentStream }> {
   const def: Action = proto.actions[action];
   const h: Header = { op: Op.Plugin, plugin: proto.id, action };
+  if (opts.taskTrace) h.task_trace = opts.taskTrace;
   let body: Uint8Array | undefined;
   const encoded = Buffer.from(JSON.stringify(def.params.parse(params)));
   if (encoded.length > MAX_BODY) throw new Fail('too_large', 400, `params of ${encoded.length} bytes`);

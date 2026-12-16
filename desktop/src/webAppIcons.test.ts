@@ -3,9 +3,9 @@
 // app is detected again.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MAX_WEB_APP_ICON_BYTES } from '../../backend/kernel/webapps/icons';
+import { MAX_WEB_APP_ICON_BYTES } from '../../plugins/browser/shared/contract';
 import ipHostVectors from '../../spec/vectors/ip-hosts.json';
-import type { WebAppIconUpdate } from '../../web/src/host/contract';
+import type { WebAppIconUpdate } from '@workspace/desktop-contract';
 import { APP_ORIGIN } from './origin';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
@@ -557,4 +557,13 @@ test('WebAppIcons keeps its icons within the cache bound of 64', async () => {
   f.icons.sync(many);
   await f.icons.idle();
   assert.equal(f.cache.size, MAX_FAVICON_ICONS);
+});
+
+test('a new default profile cannot reuse the previous profile icon', async () => {
+  const f = iconsFixture();
+  for (const profile of ['work', 'personal']) {
+    f.icons.sync([app('chat', { profile })]);
+    await f.icons.idle();
+  }
+  assert.deepEqual(f.profilesAsked, ['work', 'personal']);
 });

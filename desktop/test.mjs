@@ -1,55 +1,22 @@
 import { build } from 'esbuild';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
-// The tests, built and run from one list: none is built without running.
-const tests = [
-  'browserCdp',
-  'browserHost',
-  'closeGuard',
-  'contextMenu',
-  'csp',
-  'detached',
-  'devMode',
-  'diagnostics',
-  'downloads',
-  'hub',
-  'hubBridge',
-  'hublink',
-  'hubPairing',
-  'hubs',
-  'hubSwitch',
-  'enclave',
-  'folders',
-  'follow',
-  'frames',
-  'haptics',
-  'keychain',
-  'menu',
-  'notifications',
-  'platform',
-  'policy',
-  'preload',
-  'privacy',
-  'protocol',
-  'relay',
-  'remoteForwards',
-  'remoteRouter',
-  'screenshotMode',
-  'startup',
-  'titlebar',
-  'uiAssets',
-  'unattended',
-  'unlockStore',
-  'verify',
-  'vscodeHost',
-  'webAppIcons',
-  'webApps',
-  'windowsHello',
-];
+// Use the same relative source names for discovery, building and reporting.
+// Do not follow links or flatten identically named suites under subdirectories.
+async function discover(dir = 'src', prefix = '') {
+  const found = [];
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const file = prefix + entry.name;
+    if (entry.isDirectory()) found.push(...(await discover(join(dir, entry.name), file + '/')));
+    else if (entry.isFile() && /\.test\.tsx?$/.test(file)) found.push({ file, name: file.replace(/\.test\.tsx?$/, '') });
+  }
+  return found;
+}
+const tests = (await discover()).sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
 // One group at a time: pnpm test -- hub runs the files whose name holds hub.
 // Pass --exact for exact stem matching (used by scripts/test-all.ts and test-changed.ts).
 const rawArgs = process.argv.slice(2);
@@ -59,7 +26,14 @@ for (const arg of rawArgs) {
   if (arg === '--exact') exact = true;
   else if (arg !== '--') filter.push(arg);
 }
-const selected = filter.length ? tests.filter((name) => (exact ? filter.includes(name) : filter.some((f) => name.includes(f)))) : tests;
+const selected = filter.length ? tests.filter(({ name }) => (exact ? filter.includes(name) : filter.some((f) => name.includes(f)))) : tests;
+if (exact) {
+  const missing = filter.filter((name) => !selected.some((t) => t.name === name));
+  if (missing.length) {
+    console.error('desktop/test.mjs: unknown exact test names: ' + missing.join(', '));
+    process.exit(1);
+  }
+}
 if (selected.length === 0) {
   console.error(`desktop/test.mjs: no tests matched ${exact ? 'exact ' : ''}filter: ${filter.join(', ')}`);
   process.exit(1);
@@ -67,7 +41,7 @@ if (selected.length === 0) {
 const dir = await mkdtemp(join(tmpdir(), 'desktop-tests-'));
 try {
   await build({
-    entryPoints: selected.map((name) => `src/${name}.test.ts`),
+    entryPoints: Object.fromEntries(selected.map(({ file }) => [file, 'src/' + file])),
     inject: ['src/testConsoleGuard.ts'],
     outdir: dir,
     bundle: true,
@@ -94,7 +68,7 @@ try {
       `--test-reporter-destination=${junitOut}`,
     );
   }
-  nodeArgs.push(...selected.map((name) => join(dir, `${name}.test.cjs`)));
+  nodeArgs.push(...selected.map(({ file }) => join(dir, file + '.cjs')));
   const result = spawnSync(process.execPath, nodeArgs, { stdio: 'inherit' });
   process.exitCode = result.status ?? 1;
 } finally {

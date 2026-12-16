@@ -1,29 +1,10 @@
-// Pairing the phone with a Hub directly, by the one-time code of a pairing
-// offer over the Hub's WSS endpoint, with no cloud account
-// (docs/features/46-remote-mode.md, "The mobile PWA").
-//
-// Flow:
-//   1. The offer (`backend/shared/proto/pairing/offer.ts`, shown by the Hub
-//      as a QR code and as text to copy) names the Hub, the static key the phone pins,
-//      the code with its expiry and the Hub's WSS URLs.
-//   2. The phone's non-extractable X25519 key of the local namespace
-//      (LOCAL_ACCOUNT_ID) comes from IndexedDB, made once.
-//   3. The hublink session runs over WSS with the offer's key pinned. A
-//      browser checks TLS against the system's trust only: an endpoint with
-//      an SPKI pin (the Hub's self-signed certificate) is of no use to it.
-//   4. A `normal` session: the Hub knows the phone already. A `pairing` one:
-//      the phone sends the code (`submitPairCode`) and waits while the Hub's
-//      administrator compares the key fingerprints both screens show and
-//      decides; a connection lost while waiting is opened again, and the
-//      code sent again resumes the wait, until the Hub's deadline.
-//   5. Approved: the phone reconnects, checks that the session is `normal`
-//      and saves the pairing with the endpoint it reached.
-//
-// The key the phone pinned for a Hub is kept for good: an offer naming a
-// Hub the phone is paired with under another key fails before connecting
-// (and again before saving) with `hub_pubkey_mismatch`; pairing it anew
-// takes removing the Hub first.
+// Browsers need a system-trusted WSS certificate. A pinned Noise key
+// still identifies the hub and can change only after removing the pairing.
+// Approval requires reconnecting in a fresh normal session.
 
+import { waitForResource } from '../../../backend/shared/lib/wait.ts';
+import { PairingClaim, RECONNECT_MAX_DELAY_MS } from '../../../backend/shared/proto/pairing/claim.ts';
+export { RECONNECT_MAX_DELAY_MS };
 import {
   PAIRING_CODE_CAPABILITY,
   PAIR_REQUEST_TYPE,
@@ -32,10 +13,7 @@ import {
   PairStreamErrorCode,
   PairingErrorCode,
   keyFingerprint,
-  submitPairCode,
-  type PairReply,
-  type PairReplyApproved,
-} from '../../../backend/shared/proto/hublink/pairing.ts';
+} from '../../../backend/shared/proto/pairing/request.ts';
 import {
   PairingOfferError,
   PairingOfferErrorCode,
@@ -94,17 +72,12 @@ export class DirectPairingError extends Error {
 
 export const DirectPairingStage = {
   Connecting: 'connecting',
-  /** The Hub took the code; its administrator decides by `decideBy`. */
   Waiting: 'waiting',
-  Approved: 'approved',
-  Rejected: 'rejected',
-  Expired: 'expired',
-  Error: 'error',
 } as const;
 export type DirectPairingStage = (typeof DirectPairingStage)[keyof typeof DirectPairingStage];
 
 export type DirectPairingProgress =
-  | { readonly stage: typeof DirectPairingStage.Connecting; readonly fingerprint: string }
+  | { readonly stage: typeof DirectPairingStage.Connecting }
   | {
       readonly stage: typeof DirectPairingStage.Waiting;
       /** This phone's key fingerprint, which the Hub's screen shows too. */
@@ -116,15 +89,10 @@ export type DirectPairingProgress =
       readonly hubId: string;
       /** The Hub's key the offer pins (base64url). */
       readonly hubPubkey: string;
-    }
-  | { readonly stage: typeof DirectPairingStage.Approved; readonly pairing: HubPairingRecord }
-  | {
-      readonly stage: typeof DirectPairingStage.Rejected | typeof DirectPairingStage.Expired | typeof DirectPairingStage.Error;
-      readonly code: string;
     };
 
 /** Opens the L0 transport to a WSS URL. */
-export type ConnectWss = (url: string) => Promise<Transport>;
+export type ConnectWss = (url: string, signal?: AbortSignal) => Promise<Transport>;
 
 export interface PairWithOfferOptions {
   readonly offer: PairingOffer;
@@ -145,8 +113,6 @@ export interface PairWithOfferOptions {
 export const DEFAULT_DEVICE_NAME = 'Mobile PWA';
 /** Longest device name sent (the Hub takes up to 128). */
 export const MAX_DEVICE_NAME = 64;
-const RECONNECT_BASE_DELAY_MS = 1_000;
-export const RECONNECT_MAX_DELAY_MS = 8_000;
 /** How long the phone tries to reach the Hub again after it approved. */
 export const APPROVED_RECONNECT_MS = 30_000;
 
@@ -157,45 +123,6 @@ const abortError = () => new DirectPairingError(DirectPairingErrorCode.Aborted, 
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw abortError();
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(abortError());
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(abortError());
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-/** p, or the abort error as soon as signal aborts; what p yields after that goes to late. */
-function untilAborted<T>(p: Promise<T>, signal: AbortSignal | undefined, late: (value: T) => void): Promise<T> {
-  if (!signal) return p;
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(abortError());
-    if (signal.aborted) onAbort();
-    else signal.addEventListener('abort', onAbort, { once: true });
-    p.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        if (signal.aborted) late(value);
-        else resolve(value);
-      },
-      (err: unknown) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
 }
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -265,13 +192,19 @@ async function openSession(urls: readonly string[], ctx: SessionContext): Promis
     throwIfAborted(ctx.signal);
     let l0: Transport;
     try {
-      l0 = await untilAborted(ctx.connect(url), ctx.signal, (late) => late.close('pairing_aborted'));
+      const dial = () => ctx.connect(url, ctx.signal);
+      l0 = ctx.signal ? await waitForResource(dial, ctx.signal, (late) => late.close('pairing_aborted')) : await dial();
     } catch (err) {
+      throwIfAborted(ctx.signal);
       if (err instanceof DirectPairingError) throw err;
       last = err;
       continue;
     }
     const onAbort = () => l0.close('pairing_aborted');
+    if (ctx.signal?.aborted) {
+      onAbort();
+      throwIfAborted(ctx.signal);
+    }
     ctx.signal?.addEventListener('abort', onAbort, { once: true });
     try {
       const session = await openMobileHublinkSession(l0, { staticKeyPair: ctx.keyPair, pinnedHubPubkey: ctx.hubKey });
@@ -291,17 +224,6 @@ async function openSession(urls: readonly string[], ctx: SessionContext): Promis
   throw new DirectPairingError(code, `could not reach the Hub: ${messageOf(last)}`, { cause: last, retryable: true });
 }
 
-/** The stage that ends a pairing that failed with code. */
-function finalStage(
-  code: string,
-): typeof DirectPairingStage.Rejected | typeof DirectPairingStage.Expired | typeof DirectPairingStage.Error {
-  if (code === PairingErrorCode.Rejected) return DirectPairingStage.Rejected;
-  if (code === PairingErrorCode.CodeExpired || code === PairingOfferErrorCode.Expired || code === DirectPairingErrorCode.Timeout) {
-    return DirectPairingStage.Expired;
-  }
-  return DirectPairingStage.Error;
-}
-
 function toDirectPairingError(err: unknown): DirectPairingError {
   if (err instanceof DirectPairingError) return err;
   if (err instanceof PairStreamError) {
@@ -312,8 +234,9 @@ function toDirectPairingError(err: unknown): DirectPairingError {
         return new DirectPairingError(DirectPairingErrorCode.Timeout, err.message, { cause: err });
       case PairStreamErrorCode.BadReply:
         return new DirectPairingError(DirectPairingErrorCode.BadReply, err.message, { cause: err });
-      default:
-        return new DirectPairingError(DirectPairingErrorCode.Unreachable, err.message, { cause: err });
+      case PairStreamErrorCode.Cancelled:
+      case PairStreamErrorCode.NoReply:
+        return new DirectPairingError(DirectPairingErrorCode.Unreachable, err.message, { cause: err, retryable: true });
     }
   }
   if (err instanceof PairingOfferError || err instanceof MobileNoiseError) {
@@ -322,24 +245,17 @@ function toDirectPairingError(err: unknown): DirectPairingError {
   return new DirectPairingError(DirectPairingErrorCode.Failed, messageOf(err), { cause: err });
 }
 
-/** Pairs this phone with the offer's Hub by its code and saves the pairing
- * in the local namespace. Reports each stage on onProgress; a failure is
- * reported as the stage `rejected`, `expired` or `error` (an abort is not)
- * and rejects with DirectPairingError. */
 export async function pairWithOffer(opts: PairWithOfferOptions): Promise<HubPairingRecord> {
   try {
     return await runPairing(opts);
   } catch (err) {
-    const failure = toDirectPairingError(err);
-    if (failure.code !== DirectPairingErrorCode.Aborted) opts.onProgress?.({ stage: finalStage(failure.code), code: failure.code });
-    throw failure;
+    throw toDirectPairingError(err);
   }
 }
 
 async function runPairing(opts: PairWithOfferOptions): Promise<HubPairingRecord> {
   const { offer, store, signal } = opts;
   const now = opts.now ?? Date.now;
-  const report = (progress: DirectPairingProgress) => opts.onProgress?.(progress);
 
   throwIfAborted(signal);
   if (offer.exp <= now()) throw new DirectPairingError(PairingOfferErrorCode.Expired, 'the pairing offer has expired');
@@ -347,104 +263,71 @@ async function runPairing(opts: PairWithOfferOptions): Promise<HubPairingRecord>
     throw new DirectPairingError(PairingErrorCode.DeviceClassMismatch, `the code pairs a ${offer.cls} device, not a phone`);
   }
   const urls = trustedWssUrls(offer);
-  await pinnedPairing(store, offer);
+  const previous = await pinnedPairing(store, offer);
   throwIfAborted(signal);
 
-  const keys = await ensureAccountDeviceKeys(store, LOCAL_ACCOUNT_ID, now());
+  const keys = await ensureAccountDeviceKeys(store, LOCAL_ACCOUNT_ID, now(), signal);
   throwIfAborted(signal);
   const fingerprint = keyFingerprint(keys.noisePublicKeyRaw);
   const hubName = offer.name ?? '';
   const deviceName = opts.deviceName.trim().slice(0, MAX_DEVICE_NAME) || DEFAULT_DEVICE_NAME;
   const ctx: SessionContext = {
-    connect: opts.connect ?? ((url) => connectBrowserWssTransport({ url })),
+    connect: opts.connect ?? ((url, signal) => connectBrowserWssTransport({ url, signal })),
     signal,
     keyPair: { privateKey: keys.noisePrivateKey, publicKey: keys.noisePublicKeyRaw },
     hubKey: offer.key,
   };
-  const baseDelay = opts.reconnectDelayMs ?? RECONNECT_BASE_DELAY_MS;
-
-  // Until when a lost connection is opened again: never before the Hub took
-  // the code (an unreachable Hub fails at once), until its deadline while
-  // its administrator decides, a while once it approved.
-  const retry = { until: null as number | null, failures: 0 };
-  const backOff = async () => {
-    await sleep(Math.min(baseDelay * 2 ** retry.failures, RECONNECT_MAX_DELAY_MS), signal);
-    retry.failures++;
-  };
-  let approved: PairReplyApproved['device'] | null = null;
-
-  report({ stage: DirectPairingStage.Connecting, fingerprint });
+  const claim = new PairingClaim(now, signal, opts.reconnectDelayMs);
+  opts.onProgress?.({ stage: DirectPairingStage.Connecting });
   for (;;) {
-    let opened: OpenedSession;
     try {
-      opened = await openSession(urls, ctx);
-    } catch (err) {
-      const again = err instanceof DirectPairingError && err.retryable && retry.until !== null && now() < retry.until;
-      if (!again) throw err;
-      await backOff();
-      continue;
-    }
-
-    const { session, url } = opened;
-    try {
-      throwIfAborted(signal);
-      if (session.noise.mode === 'normal') {
-        // Paired: before this offer, just now, or while the phone was away.
-        const pairing = await savePairing(store, offer, url, urls, deviceName, approved?.id, now());
-        report({ stage: DirectPairingStage.Approved, pairing });
-        return pairing;
-      }
-      if (approved) {
-        throw new DirectPairingError(DirectPairingErrorCode.NotConfirmed, 'the Hub approved the pairing, yet does not know the phone');
-      }
-      if (!session.noise.caps.includes(PAIRING_CODE_CAPABILITY)) {
-        throw new DirectPairingError(PairingErrorCode.CodeUnsupported, 'this Hub does not take pairing codes');
-      }
-
-      let reply: PairReply;
+      const { session, url } = await openSession(urls, ctx);
       try {
-        reply = await submitPairCode(
+        throwIfAborted(signal);
+        if (session.noise.mode === 'normal') {
+          const deviceId = claim.confirming?.deviceId;
+          return await savePairing(store, offer, url, urls, deviceName, deviceId, now(), {
+            previous,
+            devicePublicKey: keys.noisePublicKeyB64Url,
+            signal,
+          });
+        }
+        if (claim.confirming) {
+          throw new DirectPairingError(DirectPairingErrorCode.NotConfirmed, 'the Hub approved the pairing, yet does not know the phone');
+        }
+        if (!session.noise.caps.includes(PAIRING_CODE_CAPABILITY)) {
+          throw new DirectPairingError(PairingErrorCode.CodeUnsupported, 'this Hub does not take pairing codes');
+        }
+
+        const reply = await claim.submit(
           session.mux,
           { t: PAIR_REQUEST_TYPE, deviceName, deviceClass: 'mobile', code: offer.code },
-          {
-            signal,
-            ...(opts.replyTimeoutMs !== undefined ? { timeoutMs: opts.replyTimeoutMs } : {}),
-            onPending: (pending) => {
-              retry.until = pending.request.decideBy;
-              retry.failures = 0;
-              report({
-                stage: DirectPairingStage.Waiting,
-                fingerprint,
-                decideBy: pending.request.decideBy,
-                hubName,
-                hubId: offer.hub,
-                hubPubkey: offer.key,
-              });
-            },
+          (_, decideBy) => {
+            opts.onProgress?.({
+              stage: DirectPairingStage.Waiting,
+              fingerprint,
+              decideBy,
+              hubName,
+              hubId: offer.hub,
+              hubPubkey: offer.key,
+            });
           },
+          opts.replyTimeoutMs,
         );
-      } catch (err) {
-        const dropped =
-          err instanceof PairStreamError && (err.code === PairStreamErrorCode.Cancelled || err.code === PairStreamErrorCode.NoReply);
-        if (dropped && retry.until !== null && now() < retry.until) {
-          await backOff();
-          continue;
+        if (!reply.ok) throw new DirectPairingError(reply.error, reply.message ?? reply.error);
+        if (reply.hubId !== offer.hub) throw new DirectPairingError(DirectPairingErrorCode.HubMismatch, 'another Hub answered the pairing');
+        if (reply.status !== PairReplyStatus.Approved) {
+          throw new DirectPairingError(DirectPairingErrorCode.BadReply, 'the Hub queued a request instead of taking the code');
         }
-        throw err;
+        claim.confirm(reply, APPROVED_RECONNECT_MS);
+      } finally {
+        session.close('pairing_done');
       }
-
-      if (!reply.ok) throw new DirectPairingError(reply.error, reply.message ?? reply.error);
-      if (reply.hubId !== offer.hub) throw new DirectPairingError(DirectPairingErrorCode.HubMismatch, 'another Hub answered the pairing');
-      if (!('status' in reply) || reply.status !== PairReplyStatus.Approved) {
-        throw new DirectPairingError(DirectPairingErrorCode.BadReply, 'the Hub queued a request instead of taking the code');
-      }
-      // The Hub ends the pairing session after its final reply; the phone's
-      // next handshake opens a normal one.
-      approved = reply.device;
-      retry.until = now() + APPROVED_RECONNECT_MS;
-      retry.failures = 0;
-    } finally {
-      session.close('pairing_done');
+    } catch (err) {
+      const failure = toDirectPairingError(err);
+      if (failure.retryable && (await claim.retry())) continue;
+      throwIfAborted(signal);
+      throw failure;
     }
   }
 }
@@ -471,24 +354,27 @@ async function savePairing(
   deviceName: string,
   deviceId: string | undefined,
   now: number,
+  attempt: import('../storage/idb.ts').PairingAttempt,
 ): Promise<HubPairingRecord> {
   // Again: another pairing may have been saved while this one waited.
   const existing = await pinnedPairing(store, offer);
   // The endpoint that answered first, then the offer's other trusted ones.
   const ordered = [reached, ...urls.filter((u) => u !== reached)];
-  return store.savePairing({
-    accountId: LOCAL_ACCOUNT_ID,
-    hubId: offer.hub,
-    // The offer's name, else the one the Hub told before; never its id.
-    hubName: offer.name ?? (existing && existing.hubName !== existing.hubId ? existing.hubName : ''),
-    ...(existing?.customName ? { customName: existing.customName } : {}),
-    hubPubkey: offer.key,
-    deviceId: deviceId ?? existing?.deviceId ?? '',
-    deviceName,
-    directEndpoints: ordered.map((url, priority): DirectEndpointRecord => ({ kind: 'wss', url, priority })),
-    pushRoutingId: existing?.pushRoutingId ?? null,
-    pushPubkey: existing?.pushPubkey ?? null,
-    pairedAt: now,
-    revoked: false,
-  });
+  return store.savePairing(
+    {
+      accountId: LOCAL_ACCOUNT_ID,
+      hubId: offer.hub,
+      // The offer's name, else the one the Hub told before; never its id.
+      hubName: offer.name ?? '',
+      hubPubkey: offer.key,
+      deviceId: deviceId ?? existing?.deviceId ?? '',
+      deviceName,
+      directEndpoints: ordered.map((url, priority): DirectEndpointRecord => ({ kind: 'wss', url, priority })),
+      pushRoutingId: existing?.pushRoutingId ?? null,
+      pushPubkey: existing?.pushPubkey ?? null,
+      pairedAt: now,
+      revoked: false,
+    },
+    attempt,
+  );
 }

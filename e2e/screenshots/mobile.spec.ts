@@ -61,9 +61,9 @@ async function publishWss(instance: Instance): Promise<Cert> {
 }
 
 /** Pairs the phone by a one-time code: its pairing text pasted, the claim
- * approved by the hub's administrator. */
+ * approved from the desktop. */
 async function pair(phone: Phone, instance: Instance) {
-  // The hub's name as its administrator gives it: without one the hub names
+  // The hub's name as configured: without one the hub names
   // itself after this machine, and the phone shows what the hub says.
   await instance.api('PUT', '/api/settings', { key: 'remote.name', value: 'Lab Hub' });
   const issued = await instance.api<{ code: { id: string }; offer: string }>('POST', '/api/access/pair-codes', { deviceClass: 'mobile' });

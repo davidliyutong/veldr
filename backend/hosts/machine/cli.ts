@@ -1,26 +1,29 @@
 // The machine side's commands of the command line (hosts/bun/main.ts): the
 // node of a machine and its clients:
 //
-//	<slug> node [dial | stop] [--instance NAME] [--client ID] [--takeover] [--terminal-core]
+//	<slug> node [dial | stop | migrate-terminal-core] [--instance NAME] [--client ID] [--takeover] [--terminal-core]
 //
 // A machine runs them from the executable the hub deployed
 // (~/.<slug>/agent/<version>/<slug>), the same program as the hub's.
+import { closeSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { HUB_BIN } from '#shared/lib/brand.ts';
-import { dirsFor } from '#shared/host/hostdirs.ts';
+import { dirsFor, makeRun } from '#shared/host/hostdirs.ts';
 import { stderrLogger } from '#shared/lib/log.ts';
 import { dialNode, stopNodes } from '#machine/dial.ts';
 import { TerminalCore } from '#machine/core.ts';
+import { holdNodeLease } from '#machine/corelease.ts';
+import { migrateTerminalCore } from '#machine/coremigration.ts';
 import { runNode } from '#machine/node.ts';
 import { buildFile, compiled } from '#machine/self.ts';
 import { machineFeatures } from './features.ts';
 
-const USAGE = `usage: ${HUB_BIN} node [dial | stop] [--instance NAME] [--client ID] [--takeover] [--terminal-core]\n`;
+const USAGE = `usage: ${HUB_BIN} node [dial | stop | migrate-terminal-core] [--instance NAME] [--client ID] [--takeover] [--terminal-core]\n`;
 
-/** `node [dial | stop] …`: argv after `node`; the exit status. */
+/** `node [dial | stop | migrate-terminal-core] …`: argv after `node`; the exit status. */
 export async function nodeCommand(argv: string[]): Promise<number> {
   let sub = '';
-  if (argv[0] === 'dial' || argv[0] === 'stop') [sub, ...argv] = argv;
+  if (argv[0] === 'dial' || argv[0] === 'stop' || argv[0] === 'migrate-terminal-core') [sub, ...argv] = argv;
   let flags;
   try {
     flags = parseArgs({
@@ -43,12 +46,33 @@ export async function nodeCommand(argv: string[]): Promise<number> {
   switch (sub) {
     case 'dial':
       return dial(instance, flags.client ?? '', logger);
+    case 'migrate-terminal-core': {
+      if (flags.client || flags.takeover || flags['terminal-core']) {
+        process.stderr.write(USAGE);
+        return 2;
+      }
+      try {
+        await migrateTerminalCore(instance, dirsFor(instance), { logger });
+        process.stdout.write('imported the layout and stopped the drained terminal core\n');
+        return 0;
+      } catch (e) {
+        logger((e as Error).message);
+        return 1;
+      }
+    }
     case 'stop': {
       try {
         const n = await stopNodes(instance);
         process.stdout.write(`stopped ${n} node(s)\n`);
         if (flags['terminal-core']) {
-          if (await new TerminalCore(instance, dirsFor(instance), { logger }).stop()) process.stdout.write('stopped the terminal core\n');
+          const dirs = dirsFor(instance);
+          makeRun(dirs.run);
+          const lease = holdNodeLease(dirs.run);
+          try {
+            if (await new TerminalCore(instance, dirs, { logger }).stop()) process.stdout.write('stopped the terminal core\n');
+          } finally {
+            closeSync(lease);
+          }
         }
         return 0;
       } catch (e) {
@@ -86,7 +110,7 @@ async function dial(instance: string, client: string, logger: ReturnType<typeof 
   for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.on(sig, () => ac.abort());
   let conn;
   try {
-    conn = await dialNode({ instance, client, sshConn: process.env.SSH_CONNECTION ?? '', logger, signal: ac.signal });
+    conn = await dialNode({ instance, client, sshConnection: process.env.SSH_CONNECTION, logger, signal: ac.signal });
   } catch (e) {
     logger((e as Error).message);
     return 1;

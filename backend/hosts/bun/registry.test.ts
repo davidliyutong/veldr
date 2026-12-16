@@ -2,7 +2,7 @@
 // what the clients read before a hub and the reference's tables are its,
 // byte for byte, and its settings follow the features' order.
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { buildRegistry, fillReference, registryInput, translationKeys } from '#kernel/config/registry.ts';
@@ -10,7 +10,8 @@ import { Settings } from '#kernel/config/settings/index.ts';
 import { describedFeatures } from '#hosts/common/compose.ts';
 
 const read = (rel: string) => readFileSync(join(REPO_ROOT, rel), 'utf8');
-const input = registryInput(describedFeatures());
+const features = describedFeatures();
+const input = registryInput(features);
 
 describe("the composed hub's registry", () => {
   test('spec/generated/registry.json', () => {
@@ -41,7 +42,21 @@ describe("the composed hub's registry", () => {
       .defs()
       .filter((d) => d.section === 'plugins')
       .map((d) => d.key);
-    expect(switches).toEqual([
+    expect(switches).toEqual(features.filter((f) => f.toggle === undefined).map((f) => 'plugins.' + f.id + '.enabled'));
+    const manifests = readdirSync(join(REPO_ROOT, 'plugins'), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map(
+        (entry) =>
+          JSON.parse(read('plugins/' + entry.name + '/manifest.json')) as { id: string; operation?: string; panel?: string; hub?: string },
+      );
+    expect(features.map((f) => f.id).sort()).toEqual(
+      manifests
+        .filter((m) => m.operation)
+        .map((m) => m.id)
+        .sort(),
+    );
+    for (const m of manifests) if (m.panel && m.operation && !m.hub) expect(switches).toContain('plugins.' + m.id + '.enabled');
+    const established = [
       'plugins.vscode.enabled',
       ...[
         'browser',
@@ -59,7 +74,8 @@ describe("the composed hub's registry", () => {
         'databases',
         'collab',
       ].map((id) => `plugins.${id}.enabled`),
-    ]);
+    ];
+    expect(switches.filter((key) => established.includes(key))).toEqual(established);
   });
 
   // A feature's section names a feature of the hub (one with a switch),

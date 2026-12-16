@@ -1,8 +1,9 @@
+import { uiResolve, uiRuntime } from '@workspace/ui/vite';
+import { clientBoundaries } from '../scripts/client-boundaries.mts';
 import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
-import { katexWoff2, monacoWithoutMaps } from '../web/vitePlugins.ts';
+import { katexWoff2, monacoWithoutMaps } from '@workspace/terminal/vite';
 import { fillIndexHtml, webManifest } from './src/app/manifest.ts';
 
 /** The installed app's manifest, and index.html's name, description and
@@ -25,39 +26,21 @@ function mobilePwaManifest(): Plugin {
   };
 }
 
-// The web UI's modules the app draws with (its conversation view, ../web/src)
-// share the app's React and stores: one copy of each, whichever directory
-// imports it.
-const SHARED_PACKAGES = ['react', 'react-dom', 'zustand', 'lucide-react'];
-
-// The web UI's and kit's messages load only the active language, as the web
-// UI's own build does (../web/vite.config.ts dynamicLocale); tests keep the
-// synchronous entries.
-function webLocale(): Plugin {
-  const entry = fileURLToPath(new URL('../web/src/i18n/index.ts', import.meta.url));
-  const renderer = fileURLToPath(new URL('../web/src/i18n/renderer.ts', import.meta.url));
-  const kitEntry = fileURLToPath(new URL('../web/src/i18n/kit.ts', import.meta.url));
-  const kitRenderer = fileURLToPath(new URL('../web/src/i18n/kit.renderer.ts', import.meta.url));
-  return {
-    name: 'web-locale',
-    enforce: 'pre',
-    async resolveId(source, importer, options) {
-      const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
-      if (resolved?.id === entry) return renderer;
-      if (resolved?.id === kitEntry) return kitRenderer;
-      return null;
-    },
-  };
-}
-
 const cloudDevTarget = process.env.CLOUD_DEV_URL || 'http://127.0.0.1:8787';
 
 export default defineConfig({
   // As the web UI's build: KaTeX's fonts as woff2 only, and no source maps
   // for chunks made only of packages' code (the code grammars, KaTeX,
   // Mermaid), which would be most of the app's size.
-  plugins: [webLocale(), react(), mobilePwaManifest(), katexWoff2(), monacoWithoutMaps()],
-  resolve: { dedupe: SHARED_PACKAGES },
+  plugins: [
+    clientBoundaries(resolve(import.meta.dirname, '..'), 'mobile'),
+    uiRuntime(),
+    react(),
+    mobilePwaManifest(),
+    katexWoff2(),
+    monacoWithoutMaps(),
+  ],
+  resolve: uiResolve(import.meta.dirname),
   server: {
     host: '127.0.0.1',
     port: 5175,

@@ -20,18 +20,11 @@ import {
   type Proc,
   type ResolutionResult,
 } from './common.ts';
+import { byStartTime, heldLog, sessionHomes, stampHeldLog } from './evidence.ts';
 import type { Resolver } from './sessions.ts';
 
 const MAX_GROK_PROJECTS = 256;
 const MAX_FIRST_LINE = 64 << 10;
-
-const fileOwners = new WeakMap<Found, number>();
-
-function fromFile(id: string, pid: number): Found {
-  const found = { id, source: SessionFrom.FD };
-  fileOwners.set(found, pid);
-  return found;
-}
 
 /** The session id named on Grok's command line (--resume, -r, --session); "" for none. */
 export function grokArgv(argv: readonly string[]): string {
@@ -55,27 +48,6 @@ export function grokResumedArgv(argv: readonly string[]): boolean {
     if (a === '--continue' || a === '-c' || a === '--resume' || a === '-r') return true;
   }
   return false;
-}
-
-/** Grok homes a process may write in: its own $GROK_HOME when trusted,
- * plus the user's own Grok homes. */
-async function grokHomesOf(r: Resolver, pid: number, cwd: string): Promise<string[]> {
-  const env = pid > 0 ? await r.procs.environ(pid) : null;
-  const own = env ? r.expand(env.get('GROK_HOME') ?? '', cwd) : '';
-  if (own !== '' && !(await r.trustedDir(own, r.grokHomes()))) return [];
-  return uniq(own, ...r.grokHomes());
-}
-
-/** The sessions directories of Grok homes, raw and resolved through links. */
-async function grokSessionRoots(r: Resolver, homes: readonly string[]): Promise<string[]> {
-  const out: string[] = [];
-  for (const h of homes) {
-    const d = posix.join(h, 'sessions');
-    out.push(d);
-    const real = await r.files.realpath(d);
-    if (real) out.push(posix.normalize(real));
-  }
-  return uniq(...out);
 }
 
 /** Extracts the session UUID from an open updates.jsonl path inside one of
@@ -111,27 +83,10 @@ export async function resolveGrokStatus(r: Resolver, kind: string, p: Proc, sign
   const argv = grokArgv(p.argv);
   if (argv) return { status: 'resolved', found: { id: argv, source: SessionFrom.Argv } };
   if (p.pid <= 0) return { status: 'none', found: null };
-  const homes = await grokHomesOf(r, p.pid, p.cwd);
-  if (r.procs.readsFiles) {
-    const roots = await grokSessionRoots(r, homes);
-    const fromFD = async (pid: number): Promise<Found | null> => {
-      if (signal.aborted) return null;
-      for (const target of (await r.procs.fds(pid)) ?? []) {
-        const id = openGrokUpdates(target, roots);
-        if (id) return fromFile(id, pid);
-      }
-      return null;
-    };
-    const direct = await fromFD(p.pid);
-    if (direct) return { status: 'resolved', found: direct };
-    if (signal.aborted) return { status: 'none', found: null };
-    for (const c of await r.candidates(p.pid)) {
-      if (signal.aborted) return { status: 'none', found: null };
-      if (c === p.pid) continue;
-      const found = await fromFD(c);
-      if (found) return { status: 'resolved', found };
-    }
-  }
+  const homes = await sessionHomes(r, p, 'GROK_HOME', r.grokHomes());
+  const held = await heldLog(r, homes, p.pid, signal, openGrokUpdates);
+  if (signal.aborted) return { status: 'none', found: null };
+  if (held) return { status: 'resolved', found: held };
   if (p.cwd === '') return { status: 'none', found: null };
   const start = await r.startOf(p.pid);
   if (start === null) return { status: 'none', found: null };
@@ -140,9 +95,8 @@ export async function resolveGrokStatus(r: Resolver, kind: string, p: Proc, sign
   const since = start - TIMING.startSlackMs;
   const encodedDirs = await grokEncodedDirs(r, p.cwd);
   const seen = new Set<string>();
-  const fresh: Array<{ id: string; mod: number }> = [];
-  const allMatches: Array<{ id: string; mod: number }> = [];
-
+  const fresh: string[] = [];
+  const resumed = grokResumedArgv(p.argv);
   for (const h of homes) {
     if (signal.aborted) return { status: 'none', found: null };
     const root = await resolvedRoot(r, posix.join(h, 'sessions'));
@@ -156,37 +110,19 @@ export async function resolveGrokStatus(r: Resolver, kind: string, p: Proc, sign
         if (!st) continue;
         const mod = mtimeOf(st);
         seen.add(e.name);
-        allMatches.push({ id: e.name, mod });
-        if (mod >= since) fresh.push({ id: e.name, mod });
+        if (mod >= since) fresh.push(e.name);
       }
     }
   }
 
-  if (fresh.length === 1) return { status: 'resolved', found: { id: fresh[0]!.id, source: SessionFrom.Start } };
-  if (fresh.length > 1) return { status: 'ambiguous', found: null, reason: 'multiple_sessions', candidates: fresh.length };
-  if (grokResumedArgv(p.argv) && allMatches.length > 0) {
-    return { status: 'ambiguous', found: null, reason: 'multiple_sessions', candidates: allMatches.length };
-  }
-  return { status: 'none', found: null };
+  return byStartTime(fresh, resumed ? seen.size : 0);
 }
 
-export async function resolveGrok(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<Found | null> {
-  const res = await resolveGrokStatus(r, kind, p, signal);
-  return res.status === 'resolved' ? res.found : null;
-}
-
-/** Cheap fingerprint of what resolveGrok reads. */
+/** Cheap fingerprint of the session files. */
 export async function grokStamp(r: Resolver, p: Proc, last: Found, out: string[]): Promise<void> {
   if (last.source === SessionFrom.Argv) return;
-  const homes = await grokHomesOf(r, p.pid, p.cwd);
-  if (last.source === SessionFrom.FD && r.procs.readsFiles) {
-    const roots = await grokSessionRoots(r, homes);
-    const fds = (await r.procs.fds(fileOwners.get(last) ?? p.pid))?.filter((path) => !!openGrokUpdates(path, roots));
-    if (fds?.length) {
-      out.push(...fds.sort());
-      return;
-    }
-  }
+  const homes = await sessionHomes(r, p, 'GROK_HOME', r.grokHomes());
+  if (await stampHeldLog(r, homes, last, openGrokUpdates, out)) return;
   const encodedDirs = p.cwd ? await grokEncodedDirs(r, p.cwd) : [];
   for (const h of homes) {
     const sessionsDir = posix.join(h, 'sessions');

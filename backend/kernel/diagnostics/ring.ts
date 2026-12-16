@@ -157,15 +157,24 @@ export class DiagnosticHub {
       input.detail !== undefined && input.detail !== ''
         ? this.redactor.redactText(input.detail, { maxBytes: this.maxDetailBytes })
         : undefined;
+    // These two fields determine read access. Never turn a redacted or
+    // shortened machine ID into another machine's log.
+    const field = (s: string) => this.redactor.redactText(s, { maxBytes: 256 }).replace(/[\r\n]/g, ' ');
+    const channel = field(input.channel);
+    const machineId = input.machineId ? field(input.machineId) : undefined;
+    const changed =
+      channel !== input.channel ||
+      machineId !== (input.machineId || undefined) ||
+      (channel.startsWith('machine:') && machineId !== undefined && channel.slice(8) !== machineId);
     const entry: DiagnosticEntry = {
       seq: ++this.seq,
-      at: input.at ?? this.now().toISOString(),
+      at: input.at ? field(input.at) : this.now().toISOString(),
       source: input.source,
-      channel: input.channel,
+      channel: changed ? 'hub' : channel,
       level: input.level,
-      ...(input.machineId ? { machineId: input.machineId } : {}),
-      ...(input.pluginId ? { pluginId: input.pluginId } : {}),
-      ...(input.code ? { code: input.code } : {}),
+      ...(!changed && machineId ? { machineId } : {}),
+      ...(input.pluginId ? { pluginId: field(input.pluginId) } : {}),
+      ...(input.code ? { code: field(input.code) } : {}),
       message,
       ...(detail ? { detail } : {}),
     };
@@ -198,7 +207,6 @@ export class DiagnosticHub {
     this.totalBytes = 0;
   }
 
-  /** Queries retained entries matching the caller's authorization filter and criteria. */
   query(opts: DiagnosticQuery = {}): DiagnosticQueryResult {
     const filter = opts.filter ?? (() => true);
     const since = typeof opts.since === 'number' && Number.isFinite(opts.since) ? Math.max(0, Math.trunc(opts.since)) : 0;
@@ -249,8 +257,6 @@ export class DiagnosticHub {
     };
   }
 
-  /** Wraps an Audit sink so security-relevant events are also mirrored (redacted,
-   * admin-only) into the 'audit' diagnostic channel. */
   wrapAudit(audit: Audit): Audit {
     return {
       log: (who, event, fields) => {

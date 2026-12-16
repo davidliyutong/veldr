@@ -2,16 +2,12 @@
 // middleware works out from it for the handlers (Hono's bindings and
 // variables).
 import type { Context } from 'hono';
-import type { DeviceClass, Level } from '../access/index.ts';
+import type { DeviceClass } from '../access/index.ts';
 import type { AuditFields, Who } from '../audit.ts';
 import type { ChannelOpen } from '../channel.ts';
 import type { Machine } from '../machines/machine.ts';
 
-/** The kind of client reaching the hub: `'desktop'` is strictly the built-in
- * desktop app hub's own windows (always `admin`, in-process stdio bridge);
- * `'remote'` is every other caller, the paired devices arriving over
- * authenticated hublink sessions, whose grants come from
- * `backend/kernel/access`. */
+/** Desktop uses the built-in stdio bridge. Remote devices arrive over authenticated hublink. */
 export type Client = 'desktop' | 'remote';
 
 /** What the host knows of a request's connection. */
@@ -49,13 +45,6 @@ export interface Vars {
   client: Client;
   /** Caller device class ('desktop' for built-in desktop windows). */
   deviceClass: DeviceClass;
-  /** The user's effective level (../access) on the request's target resource. */
-  level: Level;
-  /** The user's untagged global hub level (undefined for tag-only users on
-   * discovery bootstrap reads). */
-  hubLevel: Level | undefined;
-  /** Resource tags evaluated for this request. */
-  resourceTags: readonly string[];
   /** True for the built-in desktop hub's own windows only (they run on the
    * hub's host); false for every other caller, hublink sessions included. */
   sameHost: boolean;

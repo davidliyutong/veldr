@@ -1,20 +1,11 @@
-// Remote port forwarding over hublink `forward` streams on the `bulk` lane
-// (PLAN.md §6.7, capability `forward.stream`):
-//
-//   - Client opens a `forward` stream (bulk <-> bulk) with JSON OPEN payload
-//     `{ m: <machineId>, port: <1..65535> }` (optional `t: 'forward'`).
-//   - Backend checks the paired device's mapped user has `operate` level on
-//     machine `m` (plus plugin `browser` tags and `'forward'` device class
-//     operation, rejecting mobile clients and view-only users).
-//   - Backend dials `port` on machine `m`'s loopback via Node (injected
-//     ForwardDialer) and pipes raw bytes bidirectionally over the `bulk` stream.
+// Hublink owns stream flow control. The plugin that dials the target
+// owns the connection, including cancellation on disable.
 import type { Readable, Writable } from 'node:stream';
 import { z } from 'zod';
 import { CancelCode } from '#shared/proto/hublink/frame.ts';
 import type { MuxStream } from '#shared/proto/hublink/mux.ts';
-import type { Access } from '../access/index.ts';
 import type { Audit } from '../audit.ts';
-import type { Store as Settings } from '../config/settings/index.ts';
+import type { FeatureContext } from '../feature.ts';
 import type { PairedDevice } from '../devices/index.ts';
 import { failOf } from '../fail.ts';
 import type { Machine } from '../machines/machine.ts';
@@ -55,31 +46,17 @@ export function parseForwardOpen(payload: Uint8Array): ForwardOpenParams | null 
   return r.success ? { m: r.data.m, port: r.data.port } : null;
 }
 
+export interface ForwardProvider extends Pick<FeatureContext, 'enabled' | 'onEnabledChange'> {
+  readonly owner: string;
+  readonly dial: ForwardDialer;
+}
+
 export interface ServeForwardDeps {
   readonly device: PairedDevice;
-  readonly access: Access;
   readonly audit: Audit;
   readonly machines: Machines;
-  readonly settings?: Settings;
-  readonly dialForward?: ForwardDialer;
+  readonly provider?: ForwardProvider;
   readonly sessionSignal: AbortSignal;
-  readonly onTrack?: (entry: ActiveForward) => () => void;
-}
-
-export interface ActiveForward {
-  readonly machineId: string;
-  readonly user: string;
-  readonly deviceClass: PairedDevice['deviceClass'];
-  close(reason: string): void;
-}
-
-function browserEnabled(settings?: Settings): boolean {
-  if (!settings) return true;
-  try {
-    return settings.bool('plugins.browser.enabled' as never);
-  } catch {
-    return true;
-  }
 }
 
 /** Handles one inbound `forward` stream on an authenticated hublink session. */
@@ -96,36 +73,9 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
   }
 
   const who = { user: deps.device.user };
-  const resourceTags = [...new Set([...deps.access.tagsFor('machine', target.m), ...deps.access.tagsFor('plugin', 'browser')])];
-  const decision = deps.access.evaluate({
-    user: who,
-    client: 'remote',
-    deviceClass: deps.device.deviceClass,
-    resourceTags,
-    requiredLevel: 'operate',
-    operation: 'forward',
-  });
-  if (!decision.allowed) {
-    const event = decision.reason === 'device_class_denied' ? 'denied.device_class' : 'denied.access';
-    deps.audit.log(who, event, {
-      forward: true,
-      machine: target.m,
-      port: target.port,
-      device: deps.device.id,
-      device_class: deps.device.deviceClass,
-      reason: decision.reason,
-    });
-    stream.cancel(CancelCode.REFUSED, decision.reason ?? 'forbidden');
-    return;
-  }
-
-  if (!browserEnabled(deps.settings)) {
-    stream.cancel(CancelCode.REFUSED, 'plugin_disabled');
-    return;
-  }
-
-  if (!deps.dialForward) {
-    stream.cancel(CancelCode.REFUSED, 'forward_unavailable');
+  const { provider } = deps;
+  if (!provider || !provider.enabled()) {
+    stream.cancel(CancelCode.REFUSED, provider ? 'plugin_disabled' : 'forward_unavailable');
     return;
   }
 
@@ -138,19 +88,15 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
   // Pause inbound stream data until the target loopback connection opens.
   stream.pause();
   const abort = new AbortController();
-  let closed = false;
+  let stopWatching: (() => void) | undefined;
   let remoteConn: ForwardTargetStream | undefined;
-  let resolveDone!: () => void;
-  const done = new Promise<void>((resolve) => {
-    resolveDone = resolve;
-  });
+  const done = new Promise<void>((resolve) => abort.signal.addEventListener('abort', () => resolve(), { once: true }));
 
   const cleanup = (cancelStream: boolean, code: (typeof CancelCode)[keyof typeof CancelCode] = CancelCode.CANCELLED, reason = '') => {
-    if (closed) return;
-    closed = true;
+    if (abort.signal.aborted) return;
+    stopWatching?.();
     deps.sessionSignal.removeEventListener('abort', onSessionAbort);
     abort.abort();
-    untrack?.();
     try {
       remoteConn?.close();
     } catch {
@@ -159,7 +105,6 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
     if (cancelStream && !stream.closed) {
       stream.cancel(code, reason);
     }
-    resolveDone();
   };
 
   const onSessionAbort = () => cleanup(true, CancelCode.CANCELLED, 'session closed');
@@ -169,20 +114,21 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
   }
   deps.sessionSignal.addEventListener('abort', onSessionAbort, { once: true });
 
-  const untrack = deps.onTrack?.({
-    machineId: target.m,
-    user: deps.device.user,
-    deviceClass: deps.device.deviceClass,
-    close: (reason) => cleanup(true, CancelCode.REFUSED, reason),
+  stopWatching = provider.onEnabledChange((enabled) => {
+    if (!enabled) cleanup(true, CancelCode.REFUSED, 'plugin_disabled');
   });
-
   stream.onCancel(() => cleanup(false));
 
   try {
-    remoteConn = await deps.dialForward(machine, target.port, abort.signal);
+    remoteConn = await provider.dial(machine, target.port, abort.signal);
+    if (abort.signal.aborted) {
+      remoteConn.close();
+      return;
+    }
   } catch (err) {
+    if (abort.signal.aborted) return;
     const f = failOf(err);
-    deps.audit.log(who, 'browser.forward', {
+    deps.audit.log(who, provider.owner + '.forward', {
       machine: target.m,
       port: target.port,
       device: deps.device.id,
@@ -194,12 +140,12 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
     return;
   }
 
-  if (closed || abort.signal.aborted || stream.closed) {
+  if (stream.closed) {
     cleanup(true, CancelCode.CANCELLED, 'aborted');
     return;
   }
 
-  deps.audit.log(who, 'browser.forward', {
+  deps.audit.log(who, provider.owner + '.forward', {
     machine: target.m,
     port: target.port,
     device: deps.device.id,
@@ -217,13 +163,13 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
 
   // Hublink stream -> machine loopback socket
   stream.onMessage((chunk) => {
-    if (closed || chunk.byteLength === 0) return;
+    if (abort.signal.aborted || chunk.byteLength === 0) return;
     try {
       const ok = conn.writable.write(chunk);
       if (!ok) {
         stream.pause();
         conn.writable.once('drain', () => {
-          if (!closed) stream.resume();
+          if (!abort.signal.aborted) stream.resume();
         });
       }
     } catch {
@@ -247,21 +193,21 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
   const pumpOutbound = async () => {
     try {
       for await (const raw of conn.readable) {
-        if (closed) break;
+        if (abort.signal.aborted) break;
         const buf = raw instanceof Uint8Array ? raw : Buffer.from(String(raw));
         for (let off = 0; off < buf.byteLength; off += MAX_CHUNK_BYTES) {
-          if (closed) break;
+          if (abort.signal.aborted) break;
           const slice = buf.subarray(off, Math.min(off + MAX_CHUNK_BYTES, buf.byteLength));
           await stream.send(slice);
         }
       }
-      if (!closed) {
+      if (!abort.signal.aborted) {
         localEnded = true;
         stream.end();
         maybeFinish();
       }
     } catch {
-      if (!closed) cleanup(true, CancelCode.CANCELLED, 'target read error');
+      if (!abort.signal.aborted) cleanup(true, CancelCode.CANCELLED, 'target read error');
     }
   };
 

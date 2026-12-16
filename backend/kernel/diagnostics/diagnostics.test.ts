@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { defaultRedactor } from '#shared/lib/redact.ts';
 import { Op, writeLine } from '#shared/proto/agentproto/index.ts';
-import { Access, type Grant } from '../access/index.ts';
 import { createHub } from '../hub.ts';
 import { Fail } from '../fail.ts';
 import { Guard } from '../http/guard.ts';
@@ -25,6 +24,28 @@ import {
 import { DiagnosticHub, diagnosticRoutes, MAX_REMOTE_LOG_BYTES } from './index.ts';
 
 describe('DiagnosticHub ring buffer', () => {
+  test('metadata is scrubbed without redirecting a machine entry to a different machine', () => {
+    const hub = new DiagnosticHub();
+    const secret = 'registered-probe-value-2345689';
+    const off = defaultRedactor.register(secret);
+    try {
+      const entry = hub.record({
+        source: 'machine',
+        channel: 'machine:' + secret,
+        machineId: secret,
+        pluginId: secret,
+        code: secret,
+        at: secret,
+        level: 'info',
+        message: 'known',
+      });
+      expect(JSON.stringify(entry)).not.toContain(secret);
+      expect(entry.channel.startsWith('machine:')).toBe(false);
+      expect(entry.machineId).toBeUndefined();
+    } finally {
+      off();
+    }
+  });
   test('enforces both maxEntries and maxBytes eviction while scrubbing secrets and preserving newlines', () => {
     const hub = new DiagnosticHub({ maxEntries: 5, maxBytes: 2048 });
     const secret = 'sk-proj-secretvalue1234567890abcdef';
@@ -103,24 +124,8 @@ describe('DiagnosticHub ring buffer', () => {
   });
 });
 
-describe('Diagnostic HTTP routes & multi-user authorization (SECURITY.md)', () => {
-  async function makeAuthRig() {
-    const access = new Access(
-      [
-        { subject: 'admin', tag: '*', level: 'admin' },
-        { subject: 'op-all', tag: '*', level: 'operate' },
-        { subject: 'viewer', tag: '*', level: 'view' },
-        { subject: 'gpu-op', tag: 'gpu', level: 'operate' },
-        { subject: 'gpu-view', tag: 'gpu', level: 'view' },
-      ] satisfies Grant[],
-      {
-        resourceTags: [
-          { kind: 'machine', resourceId: 'gpu-1', tag: 'gpu', createdAt: 0 },
-          { kind: 'machine', resourceId: 'cpu-1', tag: 'cpu', createdAt: 0 },
-        ],
-      },
-    );
-
+describe('Diagnostic HTTP routes', () => {
+  async function makeRig() {
     const hubSecret = 'custom-unprefixed-hub-secret-987654321';
     const unregister = defaultRedactor.register(hubSecret, 'test-hub');
 
@@ -152,18 +157,17 @@ describe('Diagnostic HTTP routes & multi-user authorization (SECURITY.md)', () =
     const hub = createHub({
       guard: new Guard({ allowedOrigins: [TEST_ORIGIN] }),
       audit: memoryAudit().audit,
-      access,
       logger: () => {},
       machines,
       settings: fakeSettings(),
       features: [],
       diagnostics,
     });
-    diagnosticRoutes(hub.http, { diagnostics, access, machines });
+    diagnosticRoutes(hub.http, { diagnostics, machines });
 
     // Seed global, audit, and per-machine diagnostic entries.
     diagnostics.record({ source: 'hub', channel: 'hub', level: 'error', message: 'hub internal 500' });
-    diagnostics.record({ source: 'audit', channel: 'audit', level: 'info', message: 'access.grant user=admin' });
+    diagnostics.record({ source: 'audit', channel: 'audit', level: 'info', message: 'device.revoke' });
     diagnostics.record({ source: 'feature', channel: 'feature:providers', level: 'warn', message: 'provider rate limit' });
     diagnostics.record({ source: 'machine', channel: 'machine:gpu-1', machineId: 'gpu-1', level: 'error', message: 'gpu-1 disk full' });
     diagnostics.record({ source: 'machine', channel: 'machine:cpu-1', machineId: 'cpu-1', level: 'error', message: 'cpu-1 ssh timeout' });
@@ -202,54 +206,22 @@ describe('Diagnostic HTTP routes & multi-user authorization (SECURITY.md)', () =
     };
   }
 
-  test('enforces admin-only global channels, operate/admin-only machine logs, tag scoping, and mobile denial', async () => {
-    const r = await makeAuthRig();
+  test('filters by machine, redacts machine logs and audits clearing the ring', async () => {
+    const r = await makeRig();
     try {
-      // 1. Admin sees global hub, audit, feature, and all machine channels.
-      const adminAll = await r.req('GET', '/api/diagnostics', { user: 'admin' });
-      expect(adminAll.status).toBe(200);
-      const adminBody = (await adminAll.json()) as { entries: Array<{ channel: string }>; channels: string[] };
-      expect(adminBody.channels).toEqual(expect.arrayContaining(['hub', 'audit', 'feature:providers', 'machine:gpu-1', 'machine:cpu-1']));
+      const all = await r.req('GET', '/api/diagnostics', { deviceClass: 'mobile' });
+      expect(all.status).toBe(200);
+      const body = (await all.json()) as { entries: Array<{ channel: string }>; channels: string[] };
+      expect(body.channels).toEqual(expect.arrayContaining(['hub', 'audit', 'feature:providers', 'machine:gpu-1', 'machine:cpu-1']));
 
-      // 2. Non-admin with global operate CANNOT see hub/audit/global feature channels.
-      const opAll = await r.req('GET', '/api/diagnostics', { user: 'op-all' });
-      expect(opAll.status).toBe(200);
-      const opBody = (await opAll.json()) as { entries: Array<{ channel: string }>; channels: string[] };
-      expect(opBody.channels).toEqual(['machine:cpu-1', 'machine:gpu-1']);
-      expect(opBody.entries.every((e) => e.channel.startsWith('machine:'))).toBe(true);
-      expect((await r.req('GET', '/api/diagnostics?channel=hub', { user: 'op-all' })).status).toBe(403);
-      expect((await r.req('GET', '/api/diagnostics?channel=audit', { user: 'op-all' })).status).toBe(403);
-      expect((await r.req('DELETE', '/api/diagnostics', { user: 'op-all' })).status).toBe(403);
-
-      // 3. View-only user CANNOT read global diagnostics, machine diagnostics, or remote logs.
-      expect((await r.req('GET', '/api/diagnostics', { user: 'viewer' })).status).toBe(403);
-      expect((await r.req('GET', '/api/m/gpu-1/diagnostics', { user: 'viewer' })).status).toBe(403);
-      expect((await r.req('GET', '/api/m/gpu-1/diagnostics/logs', { user: 'viewer' })).status).toBe(403);
-      expect((await r.req('GET', '/api/m/gpu-1/diagnostics', { user: 'gpu-view' })).status).toBe(403);
-      expect((await r.req('GET', '/api/m/gpu-1/diagnostics/logs', { user: 'gpu-view' })).status).toBe(403);
-
-      // 4. Mobile device (even admin!) is refused with 403 device_class_denied on all diagnostics routes.
-      for (const path of ['/api/diagnostics', '/api/m/gpu-1/diagnostics', '/api/m/gpu-1/diagnostics/logs']) {
-        const res = await r.req('GET', path, { user: 'admin', deviceClass: 'mobile' });
-        expect(res.status).toBe(403);
-        const body = (await res.json()) as { error: string };
-        expect(body.error).toBe('device_class_denied');
-      }
-
-      // 5. Tag-scoped user (gpu-op: operate on tag 'gpu' only) can read gpu-1 diagnostics & logs,
-      //    but NOT cpu-1 or global hub/audit channels.
-      expect((await r.req('GET', '/api/diagnostics', { user: 'gpu-op' })).status).toBe(403);
-      expect((await r.req('GET', '/api/m/cpu-1/diagnostics', { user: 'gpu-op' })).status).toBe(403);
-      expect((await r.req('GET', '/api/m/cpu-1/diagnostics/logs', { user: 'gpu-op' })).status).toBe(403);
-
-      const gpuDiag = await r.req('GET', '/api/m/gpu-1/diagnostics', { user: 'gpu-op' });
+      const gpuDiag = await r.req('GET', '/api/m/gpu-1/diagnostics');
       expect(gpuDiag.status).toBe(200);
       const gpuDiagBody = (await gpuDiag.json()) as { entries: Array<{ message: string; channel: string }> };
       expect(gpuDiagBody.entries.map((e) => e.channel)).toEqual(['machine:gpu-1']);
       expect(gpuDiagBody.entries[0]!.message).toContain('gpu-1 disk full');
 
       // Double redaction: hub-registered secret returned from remote agent is scrubbed before response.
-      const gpuLogs = await r.req('GET', `/api/m/gpu-1/diagnostics/logs?max_bytes=${MAX_REMOTE_LOG_BYTES * 4}`, { user: 'gpu-op' });
+      const gpuLogs = await r.req('GET', `/api/m/gpu-1/diagnostics/logs?max_bytes=${MAX_REMOTE_LOG_BYTES * 4}`);
       expect(gpuLogs.status).toBe(200);
       const logBody = (await gpuLogs.json()) as { sources: string[]; name: string; text: string };
       expect(logBody.sources).toEqual(['chat-host.log', 'node.log']);
@@ -257,8 +229,7 @@ describe('Diagnostic HTTP routes & multi-user authorization (SECURITY.md)', () =
       expect(logBody.text).not.toContain(r.hubSecret);
       expect(logBody.text).toContain('[key]');
 
-      // 6. Admin can clear diagnostics (all prior entries gone; only the clear audit record remains).
-      const del = await r.req('DELETE', '/api/diagnostics', { user: 'admin' });
+      const del = await r.req('DELETE', '/api/diagnostics', { deviceClass: 'mobile' });
       expect(del.status).toBe(200);
       const afterClear = r.diagnostics.query().entries;
       expect(afterClear.filter((e) => e.channel !== 'audit')).toEqual([]);
@@ -269,22 +240,13 @@ describe('Diagnostic HTTP routes & multi-user authorization (SECURITY.md)', () =
   });
 
   test('Http.onError records 5xx and 4xx Fails into DiagnosticHub and passes checkGuarded', async () => {
-    const build = (level: 'admin' | 'view') => {
-      const tc = testHub({ features: [], level, machines: testMachines([sshSpec('m1')]) });
-      diagnosticRoutes(tc.hub.http, {
-        diagnostics: tc.hub.diagnostics,
-        access: tc.hub.http.options.access,
-        machines: tc.hub.machines,
-      });
-      return tc;
-    };
-    const rw = build('admin');
-    const viewer = build('view');
-    const { problems } = await checkGuarded(rw, viewer, { machine: 'm1' });
+    const rw = testHub({ features: [], machines: testMachines([sshSpec('m1')]) });
+    diagnosticRoutes(rw.hub.http, { diagnostics: rw.hub.diagnostics, machines: rw.hub.machines });
+    const { problems } = await checkGuarded(rw, { machine: 'm1' });
     expect(problems).toEqual([]);
 
     // Verify app.onError records 502 Fails on a fresh hub before matcher freeze.
-    const tcErr = testHub({ features: [], level: 'admin', machines: testMachines([sshSpec('m1')]) });
+    const tcErr = testHub({ features: [], machines: testMachines([sshSpec('m1')]) });
     tcErr.hub.http.app.get('/api/test-fail-502', () => {
       throw new Fail('upstream_down', 502, 'remote failed', { detail: 'Bearer tok_secret1234567890' });
     });

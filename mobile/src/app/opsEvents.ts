@@ -1,11 +1,13 @@
 // MobileOpsClient factory and live agent-transition notification dispatcher.
+import { activeNamespace } from '../state/pairing.ts';
+import { readChatBatch, seq } from '@workspace/conversation/wire';
+import type { ChatBatch } from '@workspace/conversation/chatRevisions';
+import { TERMINAL_WIRE_PLUGIN } from '../../../backend/shared/push/layout.ts';
 import { t } from '../i18n/index.ts';
-import { permissionHintOf } from '../model/approvals.ts';
 import {
   displayAgentName,
+  chatStatus,
   normalizeAgentStatus,
-  parseChatState,
-  parseHubLayout,
   sessionMuted,
   type AgentStatus,
   type HubChatState,
@@ -14,10 +16,10 @@ import {
 } from '../model/workspaces.ts';
 import { MobileOpsClient, NO_CORE } from '../ops/index.ts';
 import { sessionNotificationTag, showLocalNotification } from '../push/localNotify.ts';
-import { sessionKey, useMobileStore } from '../state/mobileStore.ts';
-import type { MobileNamespaceStore } from '../storage/index.ts';
+import { useMobileStore } from '../state/mobileStore.ts';
+import { samePairing, type HubPairingRecord, type MobileNamespaceStore } from '../storage/index.ts';
 import type { PendingApprovalProbe } from './approvalProbe.ts';
-import { activeNamespace, persistUncertainActions } from './helpers.ts';
+import { persistUncertainActions } from './helpers.ts';
 import { basePage } from './nav.ts';
 
 export interface AgentTransitionInput {
@@ -65,10 +67,13 @@ export function noteTerminalAgents(deps: AgentStatusDeps, machineId: string, rec
 
 export interface OpsClientFactoryDeps extends AgentStatusDeps {
   readonly storage: MobileNamespaceStore;
-  readonly getOps: () => MobileOpsClient | null;
+  readonly reviewOwner: () => HubPairingRecord | null;
+  readonly onReviewStorageError: () => void;
+  readonly updateMachines: (update: HubMachineState[] | HubMachineState) => void;
+  readonly acceptInbox: (machine: string, batch: ChatBatch<HubChatState> | { rev: number }) => ChatBatch<HubChatState> | undefined;
   readonly approvalProbe: PendingApprovalProbe;
   readonly layoutReloadTimers: Map<string, ReturnType<typeof setTimeout>>;
-  readonly syncMachine: (machineId: string) => void;
+  readonly reloadLayout: (machineId: string) => void;
   /** Reads a machine's layout again soon: an event told of a session the
    * phone does not know there (hubController.ts markLayoutStale). */
   readonly markLayoutStale: (machineId: string) => void;
@@ -148,13 +153,21 @@ export function dispatchAgentTransitionNotification(
  * output is its view's: terminal/link.ts). */
 export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClient {
   return new MobileOpsClient({
+    onReviewStorageError: deps.onReviewStorageError,
+    async reserveReview(item) {
+      const owner = activeNamespace(useMobileStore.getState());
+      if (!owner) return;
+      return deps.storage.reserveReview(owner, item);
+    },
+    persistReviews(items, previous) {
+      const ns = deps.reviewOwner();
+      return ns ? persistUncertainActions(deps.storage, ns, items, previous) : Promise.resolve(new Set<string>());
+    },
     onUncertainChange(items) {
-      const store = useMobileStore.getState();
-      store.setUncertainActions(items);
-      const ns = activeNamespace(store);
-      if (ns) {
-        persistUncertainActions(deps.storage, ns.accountId, ns.hubId, items);
-      }
+      const owner = deps.reviewOwner();
+      const active = activeNamespace(useMobileStore.getState());
+      if (owner && (!active || !samePairing(active, owner))) return;
+      useMobileStore.getState().setUncertainActions(items);
     },
     onEvent(ev) {
       const store = useMobileStore.getState();
@@ -172,15 +185,8 @@ export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClie
         readonly m?: unknown;
         readonly data: Readonly<Record<string, unknown>>;
       };
-      const plugin =
-        typeof ev.data.plugin === 'string'
-          ? ev.data.plugin
-          : typeof rawEv.plugin === 'string'
-            ? rawEv.plugin
-            : rawEv.event === 'terminals'
-              ? 'terminals'
-              : '';
-      if (plugin === 'terminals') {
+      const plugin = typeof ev.data.plugin === 'string' ? ev.data.plugin : typeof rawEv.plugin === 'string' ? rawEv.plugin : rawEv.event;
+      if (plugin === TERMINAL_WIRE_PLUGIN) {
         const machineId =
           typeof ev.data.machineId === 'string'
             ? ev.data.machineId
@@ -199,49 +205,45 @@ export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClie
       }
 
       if (ev.event === 'machines.update') {
-        // A machine with no terminal core whose core the Hub is connected to
-        // now (someone started one): its layout is read again.
-        const coreBack = (m: HubMachineState) => {
-          if (m.status === 'ready' && m.hc?.state === 'ready' && store.coreless[m.id]) deps.markLayoutStale(m.id);
-        };
         if (ev.data.full === true && Array.isArray(ev.data.list)) {
-          const list = ev.data.list as HubMachineState[];
-          store.setMachines(list);
-          for (const m of list) {
-            if (m.status === 'ready') deps.syncMachine(m.id);
-            coreBack(m);
-          }
+          deps.updateMachines(ev.data.list as HubMachineState[]);
         } else if (ev.data.state && typeof ev.data.state === 'object') {
           const st = ev.data.state as HubMachineState;
-          if (typeof st.id === 'string' && st.id) {
-            store.upsertMachine(st);
-            if (st.status === 'ready') deps.syncMachine(st.id);
-            coreBack(st);
-          }
+          if (typeof st.id === 'string' && st.id) deps.updateMachines(st);
         }
         return;
       }
 
       if (ev.event === 'inbox.update') {
         const machineId = typeof ev.data.machineId === 'string' ? ev.data.machineId : '';
-        if (!machineId || !Array.isArray(ev.data.states)) return;
-        const parsed = (ev.data.states as unknown[]).map(parseChatState).filter((s): s is HubChatState => s !== null);
+        if (!machineId || (ev.data.t === undefined ? !('states' in ev.data) : ev.data.t !== 'states')) return;
+        const accepted = deps.acceptInbox(machineId, readChatBatch(ev.data) ?? { rev: seq(ev.data.rev) });
+        if (!accepted) return;
+        const { states: parsed, full } = accepted;
         // A chat the phone did not know: one may have opened in a pane.
         const known = store.chatStates[machineId] ?? {};
         if (parsed.some((st) => !known[st.id] && st.state !== 'deleted' && !st.archived)) deps.markLayoutStale(machineId);
-        store.applyMachineChatStates(machineId, parsed, ev.data.full === true);
+        store.applyMachineChatStates(machineId, parsed, full);
+        if (full) {
+          const current = useMobileStore.getState().chatStates[machineId];
+          for (const id of Object.keys(known))
+            if (!current?.[id]) {
+              deps.approvalProbe.settled(machineId, id);
+              deps.knownAgentStatus.delete(`chat:${machineId}:${id}`);
+            }
+        }
 
         for (const st of parsed) {
           const key = `chat:${machineId}:${st.id}`;
           if (st.state === 'deleted' || st.archived) {
+            deps.approvalProbe.settled(machineId, st.id);
             deps.knownAgentStatus.delete(key);
             continue;
           }
-          const nextStatus = normalizeAgentStatus(st.status, st.state, st.unread);
+          const nextStatus = chatStatus(st);
           const prevStatus = deps.knownAgentStatus.get(key);
           deps.knownAgentStatus.set(key, nextStatus);
           if (nextStatus !== 'blocked') {
-            store.setPendingApproval(machineId, st.id, null);
             deps.approvalProbe.settled(machineId, st.id);
           } else {
             deps.approvalProbe.probe(machineId, st.id, st.seq);
@@ -332,21 +334,7 @@ export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClie
               machineId,
               setTimeout(() => {
                 deps.layoutReloadTimers.delete(machineId);
-                const ops = deps.getOps();
-                if (!ops?.connected) return;
-                void ops
-                  .call('terminal.layout', { machineId })
-                  .promise.then((reply) => {
-                    const st = useMobileStore.getState();
-                    if (reply.ok) {
-                      st.setMachineCore(machineId, true);
-                      st.setMachineLayout(machineId, parseHubLayout(reply.result));
-                    } else if (reply.error === NO_CORE) {
-                      st.setMachineCore(machineId, false);
-                      st.setMachineLayout(machineId, []);
-                    }
-                  })
-                  .catch(() => {});
+                deps.reloadLayout(machineId);
               }, 250),
             );
           }
@@ -359,13 +347,7 @@ export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClie
       if (ev.event === 'chat.event' && typeof ev.data.chatId === 'string' && ev.data.ev && typeof ev.data.ev === 'object') {
         const machineId = typeof ev.data.machineId === 'string' ? ev.data.machineId : '';
         if (!machineId) return;
-        const rawEv = ev.data.ev as Record<string, unknown>;
-        const hint = permissionHintOf(rawEv);
-        if (hint) store.setPendingApproval(machineId, ev.data.chatId, hint);
-        else if (rawEv.t === 'permission_done') {
-          const cur = store.pendingApprovals[sessionKey(machineId, ev.data.chatId)];
-          if (!cur || cur.approvalId === rawEv.id) store.setPendingApproval(machineId, ev.data.chatId, null);
-        }
+        deps.approvalProbe.observe(machineId, ev.data.chatId, ev.data.ev as Record<string, unknown>);
       }
     },
   });

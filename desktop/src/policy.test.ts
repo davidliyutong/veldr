@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { NAME, SLUG } from '../../backend/shared/lib/brand';
-import { CONTRACT_LIMITS, HOST_ENDPOINT_LIST, HOST_ENDPOINTS, type HostMode, type HostPlatform } from '../../web/src/host/contract';
+import { CONTRACT_LIMITS, HOST_ENDPOINT_LIST, HOST_ENDPOINTS, type HostMode, type HostPlatform } from '@workspace/desktop-contract';
 import { channels } from './bridge';
 import {
   createIpcRouter,
@@ -48,7 +48,6 @@ import {
   withWebAuthnDenied,
 } from './policy';
 import * as policy from './policy';
-import { WEB_APP_USER_AGENTS } from '../../backend/kernel/webapps/icons';
 import appAddress from '../../spec/vectors/app-address.json';
 
 const origin = APP_ORIGIN;
@@ -209,7 +208,7 @@ test('browserUserAgent: standard strips Electron/ and the app name, embedded kee
   );
   assert.deepEqual(browserUserAgents(base, NAME, SLUG), { standard, embedded });
   assert.equal(DEFAULT_BROWSER_USER_AGENT_MODE, 'standard');
-  assert.deepEqual([...BROWSER_USER_AGENT_MODES], [...WEB_APP_USER_AGENTS], 'the modes are the Web App definition’s');
+  assert.deepEqual([...BROWSER_USER_AGENT_MODES], ['standard', 'embedded']);
   assert.equal(isBrowserUserAgentMode('embedded'), true);
   assert.equal(isBrowserUserAgentMode('google'), false);
   // There is no rule per address any more (the accounts.google.com exception is gone).
@@ -470,9 +469,12 @@ test('IPC validation checks sender top-level frame, window allowlist, mode, and 
     code: 'invalid_sender',
   });
 
+  // Each app page reports only its own list. Both use the same schema.
+  assert.equal(validateIpcCall(channels.menuState, 'send', f.detachedEvent, [['pane.zoom']], f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.menuState, 'send', f.detachedEvent, [['not valid']], f.policy).ok, false);
+
   // Main-only endpoints reject detached windows.
   for (const [ch, kind, args] of [
-    [channels.menuState, 'send', [['tab.close']]],
     [channels.foldersWanted, 'send', [true]],
     [channels.openFullDiskAccess, 'send', []],
     [channels.haptic, 'send', []],
@@ -630,6 +632,14 @@ test('IPC validation enforces parameter limits and rejects extra arguments and u
   );
   assert.equal(validateIpcCall(channels.windowIsOverMain, 'call', f.detachedEvent, [{ x: 1, y: 2, z: 3 }], f.policy).ok, false);
 
+  const viewId = 'local|v1';
+  assert.equal(validateIpcCall(channels.windowDock, 'call', f.mainEvent, [], f.policy).ok, false);
+  assert.equal(validateIpcCall(channels.windowDock, 'call', f.detachedEvent, [], f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.windowDock, 'call', f.detachedEvent, [{ viewId }], f.policy).ok, false);
+  const page = { viewId, url: 'https://example.org', adopt: true };
+  assert.equal(validateIpcCall(channels.browserCreate, 'call', f.mainEvent, [page], f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.browserCreate, 'call', f.mainEvent, [{ ...page, adopt: 'true' }], f.policy).ok, false);
+
   // Step 2 endpoints: shortcuts cap (64), view placement bounds, profiles.deletePartition main-only, vscode.open validation.
   assert.equal(validateIpcCall(channels.browserSetShortcuts, 'send', f.mainEvent, [Array(64).fill('cmd+l')], f.policy).ok, true);
   assert.equal(validateIpcCall(channels.browserSetShortcuts, 'send', f.mainEvent, [Array(65).fill('cmd+l')], f.policy).ok, false);
@@ -655,11 +665,21 @@ test('IPC validation enforces parameter limits and rejects extra arguments and u
     ).ok,
     false,
   );
-  assert.deepEqual(validateIpcCall(channels.profilesDeletePartition, 'call', f.detachedEvent, ['work'], f.policy), {
+  const clear = { profileId: 'work', digest: 'a'.repeat(64), rev: 0 };
+  for (const target of ['', clear]) {
+    assert.equal(validateIpcCall(channels.profilesClearData, 'call', f.mainEvent, [target], f.policy).ok, true);
+    assert.equal(validateIpcCall(channels.profilesClearData, 'call', f.detachedEvent, [target], f.policy).ok, false);
+  }
+  for (const target of ['work', { ...clear, digest: 'bad' }, { ...clear, rev: -1 }])
+    assert.equal(validateIpcCall(channels.profilesClearData, 'call', f.mainEvent, [target], f.policy).ok, false);
+  const removal = { profileId: 'work', removalId: 'a'.repeat(64) };
+  assert.deepEqual(validateIpcCall(channels.profilesDeletePartition, 'call', f.detachedEvent, [removal], f.policy), {
     ok: false,
     code: 'window_not_allowed',
   });
-  assert.equal(validateIpcCall(channels.profilesDeletePartition, 'call', f.mainEvent, ['work'], f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.profilesDeletePartition, 'call', f.mainEvent, [removal], f.policy).ok, true);
+  for (const invalid of ['work', { ...removal, removalId: 'bad' }, { ...removal, profileId: '../work' }, { ...removal, extra: true }])
+    assert.equal(validateIpcCall(channels.profilesDeletePartition, 'call', f.mainEvent, [invalid], f.policy).ok, false);
   assert.equal(validateIpcCall(channels.profilesDeletePartition, 'call', f.mainEvent, ['../escape'], f.policy).ok, false);
   assert.equal(
     validateIpcCall(channels.vscodeOpen, 'call', f.mainEvent, [{ viewId: 'local|c1', machineId: 'local', folder: '/tmp' }], f.policy).ok,

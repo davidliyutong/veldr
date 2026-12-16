@@ -4,7 +4,7 @@ import type { BrowserWindow, ContextMenuParams, Session, WebContents, WebContent
 import type { BrowserHostWindowLike, BrowserSessionLike, BrowserWebContentsLike, BrowserWebContentsViewLike } from '../browserHost';
 import type { VscodeHostWindowLike, VscodeSessionLike, VscodeWebContentsLike, VscodeWebContentsViewLike } from '../vscodeHost';
 import { BrowserVibrancy } from '../browser/vibrancy';
-import { MAIN_WINDOW_ID, type MainState } from './state';
+import type { MainState } from './state';
 
 export class ElectronAdapters {
   readonly browserVibrancy = new BrowserVibrancy();
@@ -52,12 +52,8 @@ export class ElectronAdapters {
   }
 
   getHostWindow(state: MainState, windowId: string): (BrowserHostWindowLike & VscodeHostWindowLike) | undefined {
-    if (windowId === MAIN_WINDOW_ID) {
-      return state.mainWindow && !state.mainWindow.isDestroyed() ? this.adaptHostWindow(MAIN_WINDOW_ID, state.mainWindow) : undefined;
-    }
-    if (!windowId.startsWith('detached:')) return undefined;
-    const entry = state.detachedWindows.get(windowId.slice('detached:'.length));
-    return entry && !entry.win.isDestroyed() ? this.adaptHostWindow(windowId, entry.win) : undefined;
+    const win = state.windows.get(windowId)?.win;
+    return win && !win.isDestroyed() ? this.adaptHostWindow(windowId, win) : undefined;
   }
 
   lookupBrowserContents(wc: WebContents): BrowserWebContentsLike | undefined {

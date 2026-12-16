@@ -5,41 +5,18 @@
 //
 //   bun scripts/reference.ts            fails, listing what is missing
 //   bun scripts/reference.ts --list     prints the flags and routes
+import { withHubDescription } from './describe-hub.ts';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
-import { discard } from '#shared/lib/log.ts';
-import { noAudit } from '#kernel/audit.ts';
-import { Keybindings } from '#kernel/config/keybindings/index.ts';
-import { hubModules } from '#kernel/config/registry.ts';
-import { Settings, settingFlags } from '#kernel/config/settings/index.ts';
-import { createHub } from '#kernel/hub.ts';
-import { Guard } from '#kernel/http/guard.ts';
-import { Machines } from '#kernel/machines/manager.ts';
-import { Registry } from '#kernel/machines/registry.ts';
-import { FETCH_ASSETS_OPTIONS } from '#features/vscode/fetchassets.ts';
-import { Access } from '#kernel/access/index.ts';
-import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
+import { settingFlags } from '#kernel/config/settings/index.ts';
+import { FETCH_ASSETS_OPTIONS } from '../../plugins/vscode/hub/fetchassets.ts';
 import { OPTIONS } from '#hosts/bun/serve.ts';
 
-const features = describedFeatures();
-const modules = hubModules(features);
-const settings = new Settings('', { modules });
-const hub = createHub({
-  guard: new Guard({ allowedOrigins: [], logger: discard }),
-  audit: noAudit,
-  access: new Access(),
-  logger: discard,
-  machines: new Machines({
-    specs: [],
-    registry: Registry.memory(),
-    logger: discard,
-    dial: () => Promise.reject(new Error('no machines')),
-  }),
-  settings,
-  features,
-});
-hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: true })();
+const { modules, registered } = withHubDescription(({ hub, modules }) => ({
+  modules,
+  registered: hub.http.app.routes.map(({ method, path }) => ({ method, path })),
+}));
 
 const flags = [...new Set([...Object.keys(OPTIONS), ...settingFlags(modules).map((f) => f.name), ...Object.keys(FETCH_ASSETS_OPTIONS)])]
   .filter((f) => f !== 'help')
@@ -50,7 +27,7 @@ const flags = [...new Set([...Object.keys(OPTIONS), ...settingFlags(modules).map
 // every request) as its prefix with a trailing slash and no method.
 const routes = [
   ...new Set(
-    hub.http.app.routes.map(({ method, path }) => {
+    registered.map(({ method, path }) => {
       const doc = path.replace(/:([A-Za-z_]+)/g, '{$1}');
       if (doc.endsWith('/*')) return doc.slice(0, -1);
       return method === 'ALL' ? doc : `${method} ${doc}`;

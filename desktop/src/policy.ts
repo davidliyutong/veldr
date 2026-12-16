@@ -1,5 +1,11 @@
 import type { ConfigureHostResolverOptions, WebPreferences } from 'electron';
-import { APP_HOST } from './origin';
+import {
+  ID_RE as PROFILE_ID_RE,
+  WEB_APP_USER_AGENTS as BROWSER_USER_AGENT_MODES,
+  DEFAULT_WEB_APP_USER_AGENT as DEFAULT_BROWSER_USER_AGENT_MODE,
+  type WebAppUserAgent as BrowserUserAgentMode,
+} from '../../plugins/browser/shared/contract';
+import { APP_HOST, DNS_LABEL_RE, HUB_PARTITION_PREFIX } from './origin';
 
 // Only the owned hub may be shown in native windows. External HTTP(S) links
 // leave the app; file:, javascript:, custom schemes and credential URLs do not.
@@ -56,7 +62,7 @@ export interface PermissionDetails {
 }
 
 // Clipboard reads match what the browser UI grants VS Code panes' frames
-// (allow="clipboard-read" in web/src/plugins/vscode/CodeLayer.tsx), where a browser
+// (allow="clipboard-read" in plugins/vscode/ui/CodeLayer.tsx), where a browser
 // asks once; the desktop app has no prompt, so it grants them to the hub.
 // fileSystem is the File System Access API: VS Code's Download… saves
 // folders and files over 32 MB into a folder the user picks in the native
@@ -120,22 +126,8 @@ export const webPreferences = {
  * browser views and isolated VS Code views each live in their own partitions. */
 export const APP_PARTITION = 'persist:app';
 
-/** Prefix for remote hub window partitions (`persist:hub-<hubId>`). */
-export const HUB_PARTITION_PREFIX = 'persist:hub-';
-
-/** On-disk partition directory prefix under `<userData>/Partitions/`. */
-export const HUB_DIR_PREFIX = 'hub-';
-
-/** Strict DNS-label hub identifier matching backend/kernel/devices/identity.ts. */
-export const HUB_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-
-export function isValidHubId(id: string): boolean {
-  return typeof id === 'string' && HUB_ID_RE.test(id);
-}
-
-/** Returns `persist:hub-<id>` for a valid hub id, or undefined otherwise. */
-export function hubPartition(id: string): string | undefined {
-  return isValidHubId(id) ? `${HUB_PARTITION_PREFIX}${id}` : undefined;
+export function isValidHubId(id: unknown): id is string {
+  return typeof id === 'string' && DNS_LABEL_RE.test(id);
 }
 
 /** Whether `partition` is a syntactically valid remote hub partition. */
@@ -182,8 +174,7 @@ export const PROFILE_PARTITION_PREFIX = 'persist:profile-';
 /** On-disk partition directory prefix under `<userData>/Partitions/`. */
 export const PROFILE_DIR_PREFIX = 'profile-';
 
-/** Strict partition-safe profile id matching backend/kernel/webapps/store.ts. */
-export const PROFILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+export { PROFILE_ID_RE };
 
 /** Strict isolated VS Code partition name (`persist:code-<hubLabel>_<machineLabel>`). */
 const CODE_PARTITION_RE = /^persist:code-[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?_[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -261,8 +252,8 @@ const normalizeHost = (host: string) => host.toLowerCase().replace(/\.+$/, '');
  * or a name below it, under any scheme and port (including trailing-dot
  * spellings); a URL or origin that does not read counts as the app's, so that
  * nothing is taken for another page by mistake. The same rule as the UI's
- * (web/src/lib/webUrl.ts isOwnAddress) and the hub's
- * (backend/kernel/webapps/url.ts isHubAddress), run against
+ * (renderer/src/lib/webUrl.ts isOwnAddress) and the hub's
+ * (plugins/browser/hub/webapps/url.ts isHubAddress), run against
  * spec/vectors/app-address.json. */
 export function leadsToHub(url: string, origin: string): boolean {
   try {
@@ -321,14 +312,12 @@ export function allowGuestPermission(permission: string): boolean {
 }
 
 /** The user agents a browser session may have (WEB_APP_USER_AGENTS of
- * backend/kernel/webapps/icons.ts): `standard` is Chromium's without
+ * plugins/browser/shared/contract.ts): `standard` is Chromium's without
  * `Electron/…` and the app's name, what every partition has unless a Web App's
  * own profile asks for `embedded`, which keeps `Electron/…` (never the app's
  * name). A session has one of them for every page, frame, redirect and
  * request: none is chosen per address. */
-export const BROWSER_USER_AGENT_MODES = ['standard', 'embedded'] as const;
-export type BrowserUserAgentMode = (typeof BROWSER_USER_AGENT_MODES)[number];
-export const DEFAULT_BROWSER_USER_AGENT_MODE: BrowserUserAgentMode = 'standard';
+export { BROWSER_USER_AGENT_MODES, DEFAULT_BROWSER_USER_AGENT_MODE, type BrowserUserAgentMode };
 
 export function isBrowserUserAgentMode(v: unknown): v is BrowserUserAgentMode {
   return typeof v === 'string' && (BROWSER_USER_AGENT_MODES as readonly string[]).includes(v);

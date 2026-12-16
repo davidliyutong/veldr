@@ -156,6 +156,7 @@ export interface EffectiveDepStatusMap {
   readonly 'model-catalog': {
     readonly version: string;
     readonly sha256: string;
+    readonly contentSha256: string;
     readonly source: PinSource;
   };
 }
@@ -180,10 +181,8 @@ export interface DependencyResolveContext {
   readonly loadCachedCatalog?: (version: string, expectedSha256?: string) => readonly CatalogModel[] | undefined;
 }
 
-export interface DependencyDoctorContext {
-  readonly manifest?: DepsManifestV1;
+export interface DependencyDoctorContext extends DependencyResolveContext {
   readonly manifestActive: boolean;
-  readonly override?: DepOverrideRecord;
   readonly machineSdks: readonly CachedMachineSdkStatus[];
 }
 
@@ -198,7 +197,6 @@ export interface DependencyDescriptor<TPin = unknown, TId extends ManagedDepId =
   readonly validateCompat: (input: SetOverrideInput, meta: OverrideMeta) => DepOverrideSnapshot;
   readonly resolve: (ctx: DependencyResolveContext) => EffectivePin<TPin>;
   readonly statusView: (eff: EffectivePin<TPin>) => TStatus;
-  readonly versionOf: (eff: EffectivePin<TPin>) => string;
   readonly doctor: (ctx: DependencyDoctorContext) => ManagedDepDoctorItem;
   readonly keepArtifacts?: (pin: TPin) => readonly string[];
 }
@@ -248,11 +246,16 @@ export function summarizeSubscriptionGates(
   return parts.length > 0 ? parts.join(', ') : 'default';
 }
 
-/** Compiled model-catalog version identifier derived deterministically from RUNTIME_ABI_VERSION and catalog entries. */
+// Hash the parsed schema in its declared field order. A file pin may instead
+// identify the exact bytes on disk, including whitespace and object key order.
+function catalogContentSha256(models: readonly CatalogModel[]): string {
+  return createHash('sha256').update(JSON.stringify(models)).digest('hex');
+}
+
+const compiledCatalogSha256 = catalogContentSha256(validateCatalogModels(MODEL_CATALOG));
+
 export function compiledModelCatalogVersion(): { version: string; sha256: string } {
-  const h = createHash('sha256')
-    .update(JSON.stringify(MODEL_CATALOG.map((m) => ({ id: m.id, version: m.version, abi: m.abi }))))
-    .digest('hex');
+  const h = compiledCatalogSha256;
   return { version: `abi-${RUNTIME_ABI_VERSION}-${h.slice(0, 8)}`, sha256: h };
 }
 
@@ -425,7 +428,6 @@ export const claudeSdkDescriptor: DependencyDescriptor<NpmTarball, 'claude-agent
       source,
     };
   },
-  versionOf: ({ pin }) => pin.version,
   doctor({ manifest, manifestActive, override, machineSdks }) {
     return buildDoctorItem({
       id: 'claude-agent-sdk',
@@ -490,7 +492,6 @@ export const subscriptionGatesDescriptor: DependencyDescriptor<
       source,
     };
   },
-  versionOf: ({ pin }) => summarizeSubscriptionGates(pin),
   doctor({ manifest, manifestActive, override }) {
     const mergedManifestGates = (() => {
       const mg = manifest?.artifacts['subscription-gates'];
@@ -580,7 +581,6 @@ export const codeServerDescriptor: DependencyDescriptor<EffectiveCodeServerPin, 
   statusView({ pin, source }) {
     return { version: pin.version, source };
   },
-  versionOf: ({ pin }) => pin.version,
   doctor({ manifest, manifestActive, override }) {
     return buildDoctorItem({
       id: 'code-server',
@@ -650,7 +650,6 @@ export const aiRuntimeDescriptor: DependencyDescriptor<AiRuntimeRelease, 'ai-run
   statusView({ pin, source }) {
     return { version: pin.version, source };
   },
-  versionOf: ({ pin }) => pin.version,
   doctor({ manifest, manifestActive, override }) {
     return buildDoctorItem({
       id: 'ai-runtime',
@@ -697,37 +696,32 @@ export const modelCatalogDescriptor: DependencyDescriptor<
     };
   },
   resolve({ manifest, override, loadCachedCatalog }) {
-    const compiled = compiledModelCatalogVersion();
-    if (override) {
-      const models = override.models ?? loadCachedCatalog?.(override.version, override.sha256) ?? MODEL_CATALOG;
-      const sha256 =
-        override.sha256 ??
-        (override.models
-          ? createHash('sha256')
-              .update(JSON.stringify(override.models.map((x) => ({ id: x.id, version: x.version, abi: x.abi }))))
-              .digest('hex')
-          : compiled.sha256);
-      return { source: 'override', pin: { version: override.version, sha256, models, source: 'override' } };
+    const selected = override ?? manifest?.artifacts['model-catalog'];
+    if (selected) {
+      const models = selected.models ?? (selected.sha256 ? loadCachedCatalog?.(selected.version, selected.sha256) : undefined);
+      if (models) {
+        const source = override ? 'override' : 'manifest';
+        const sha256 = selected.sha256 ?? catalogContentSha256(models);
+        return { source, pin: { version: selected.version, sha256, models, source } };
+      }
     }
-    const m = manifest?.artifacts['model-catalog'];
-    if (m) {
-      const models = m.models ?? loadCachedCatalog?.(m.version, m.sha256) ?? MODEL_CATALOG;
-      return { source: 'manifest', pin: { version: m.version, sha256: m.sha256, models, source: 'manifest' } };
-    }
-    return { source: 'compiled', pin: { version: compiled.version, sha256: compiled.sha256, models: MODEL_CATALOG, source: 'compiled' } };
+    return { source: 'compiled', pin: modelCatalogDescriptor.bundled() };
   },
   statusView({ pin, source }) {
-    return { version: pin.version, sha256: pin.sha256, source };
+    const contentSha256 = source === 'compiled' ? compiledCatalogSha256 : catalogContentSha256(pin.models);
+    return { version: pin.version, sha256: pin.sha256, contentSha256, source };
   },
-  versionOf: ({ pin }) => pin.version,
-  doctor({ manifest, manifestActive, override }) {
-    return buildDoctorItem({
+  doctor({ manifest, manifestActive, override, loadCachedCatalog }) {
+    const item = buildDoctorItem({
       id: 'model-catalog',
       compiledVersion: compiledModelCatalogVersion().version,
       manifestVersion: manifest?.artifacts['model-catalog']?.version ?? null,
       override,
       manifestActive,
     });
+    if (item.source === 'compiled') return item;
+    const { source } = modelCatalogDescriptor.resolve({ manifest: manifestActive ? manifest : undefined, override, loadCachedCatalog });
+    return source === 'compiled' ? { ...item, source, status: 'degraded', effectiveVersion: item.compiledVersion } : item;
   },
   keepArtifacts: (pin) => [`model-catalog/${pin.version}.json`],
 };

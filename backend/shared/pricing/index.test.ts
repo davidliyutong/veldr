@@ -6,6 +6,8 @@ const ANTHROPIC_MODELS = ['claude-haiku-4-5', 'claude-sonnet-4-5', 'claude-opus-
 import {
   antigravityTableForModel,
   estimateAiCostMicros,
+  aiCost,
+  PRICE_VERSION,
   lookupContextWindow,
   lookupModelPrice,
   lookupModelPriceEntry,
@@ -13,7 +15,7 @@ import {
 } from './index.ts';
 
 describe('shared pricing table lookup', () => {
-  test('matches longest model prefix for versioned model names', () => {
+  test('matches the base model for dated releases', () => {
     const mini = lookupModelPriceEntry('codex', 'gpt-4.1-mini-2025-04-14');
     expect(mini.key).toBe('gpt-4.1-mini');
     expect(mini.price?.tiers[0]?.input).toBe(0.4);
@@ -24,6 +26,10 @@ describe('shared pricing table lookup', () => {
     expect(haiku.price?.tiers[0]?.input).toBe(1.0);
     expect(haiku.price?.tiers[0]?.output).toBe(5.0);
 
+    // A recognized date is insufficient where the same family changed rates.
+    expect(aiCost('openai', 'gpt-3.5-turbo-0613', 100, 100).costUsdMicros).toBe(350);
+    expect(aiCost('openai', 'gpt-3.5-turbo-0125', 100, 100).costUsdMicros).toBe(200);
+    expect(aiCost('openai', 'gpt-3.5-turbo-0301', 100, 100).costStatus).toBe('missing_price');
     expect(lookupModelPrice('codex', 'nonexistent-model')).toBeUndefined();
     expect(lookupModelPrice('unknown-provider', 'gpt-5')).toBeUndefined();
   });
@@ -55,7 +61,10 @@ describe('shared pricing table lookup', () => {
     expect(estimateAiCostMicros('sub_claude', 'claude-opus-4-6', 1000, 100)).toBe(7500);
     expect(estimateAiCostMicros('sub_codex', 'gpt-5-mini', 1000, 100)).toBe(450);
     expect(estimateAiCostMicros('sub_kimi', 'kimi-k2.5', 1000, 100)).toBe(900);
-    expect(estimateAiCostMicros('sub_grok', 'grok-4.6', 1000, 100)).toBe(2600);
+    expect(estimateAiCostMicros('sub_grok', 'grok-4.6', 199999, 100)).toBe(400598);
+    expect(estimateAiCostMicros('sub_grok', 'grok-4.6', 200000, 100)).toBe(801200);
+    expect(estimateAiCostMicros('sub_grok', 'grok-4.7-fast', 199999, 100)).toBe(801196);
+    expect(estimateAiCostMicros('sub_grok', 'grok-4.7-fast', 200000, 100)).toBe(1201800);
 
     expect(antigravityTableForModel('gemini-2.5-pro')).toBe('antigravity');
     expect(antigravityTableForModel('claude-opus-4-6')).toBe('claude');
@@ -71,9 +80,35 @@ describe('shared pricing table lookup', () => {
     expect(estimateAiCostMicros('openai', 'gpt-4.1-mini', 0, 0)).toBe(0);
   });
 
-  test('looks up context windows by longest prefix', () => {
+  test('looks up context windows for recognized model names', () => {
     expect(lookupContextWindow('codex', 'gpt-4.1-mini-2025-04-14')).toBe(1_047_576);
     expect(lookupContextWindow('claude', 'claude-opus-4-6-20260101')).toBe(1_000_000);
     expect(lookupContextWindow('codex', 'unknown')).toBe(0);
   });
+});
+
+test('known zero, absent counts, unknown models and local calls have distinct coverage', () => {
+  expect(PRICE_VERSION).toMatch(/^[a-f0-9]{64}$/);
+  expect(aiCost('openai', 'gpt-5', 0, 0)).toEqual({ costStatus: 'estimated', costUsdMicros: 0, priceVersion: PRICE_VERSION });
+  expect(aiCost('openai', 'gpt-5', 100).costStatus).toBe('missing_tokens');
+  expect(aiCost('openai', 'gpt-5-unknown', 100, 200).costStatus).toBe('missing_price');
+  expect(aiCost('local_llama', 'local', 100, 200).costStatus).toBe('not_applicable');
+});
+
+test('only calendar dates qualify a release for inherited prices', () => {
+  for (const suffix of ['0000', '2025', '1331', '20260229', '2026-00-01', '2026-06-31']) {
+    expect(lookupModelPrice('codex', 'gpt-5-' + suffix)).toBeUndefined();
+  }
+  for (const suffix of ['0709', '20240229', '2026-12-01']) {
+    expect(lookupModelPriceEntry('codex', 'gpt-5-' + suffix).key).toBe('gpt-5');
+  }
+});
+
+test('pricing reports why a model did or did not qualify without granting an unverified prefix', () => {
+  expect(lookupModelPriceEntry('codex', 'gpt-5').basis).toBe('exact');
+  expect(lookupModelPriceEntry('codex', 'gpt-5-20260101').basis).toBe('dated');
+  expect(lookupModelPriceEntry('kimi', 'kimi-k3-256k').basis).toBe('alias');
+  expect(lookupModelPriceEntry('codex', 'gpt-5.99')).toEqual({ key: '', basis: 'prefix-conflict' });
+  expect(lookupModelPriceEntry('codex', 'gpt-10').basis).toBe('missing');
+  expect(lookupModelPriceEntry('other', 'gpt-5').basis).toBe('unknown-provider');
 });

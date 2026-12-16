@@ -42,6 +42,8 @@ import {
   downloadArtifactResumable,
   pruneArtifactCache,
 } from '#shared/artifacts/downloader.ts';
+import { discardResponse, receiveResponse, readResponseBody } from '#shared/lib/response-body.ts';
+import { shownURL, redactURLs } from '#shared/lib/urls.ts';
 import { waitForResult } from '#shared/lib/wait.ts';
 import { archiveMember, archiveName, bareName, type BuildDigests, type BuildPayload } from './builds.ts';
 import { DeployCode, Unsupported } from './errors.ts';
@@ -86,7 +88,7 @@ export function parseSums(text: string): Map<string, string> {
 const errorText = (e: unknown): string => {
   const x = e as { message?: string; cause?: { message?: string; code?: unknown } };
   const cause = x?.cause?.message ?? (typeof x?.cause?.code === 'string' ? x.cause.code : '');
-  return [x?.message ?? String(e), cause].filter(Boolean).join(': ');
+  return redactURLs([x?.message ?? String(e), cause].filter(Boolean).join(': '));
 };
 
 /** The codes of a fetch that reached nothing (Bun puts them on the error,
@@ -205,27 +207,23 @@ async function gunzipDigest(gz: Buffer): Promise<string> {
   return h.digest('hex');
 }
 
-/** Downloads url, at most max bytes within timeoutMs, hashing it as it
- * comes, with o.fetch (the global fetch by default). The proxy is the
- * environment's (shared/lib/proxy.ts). */
-export async function download(
-  url: string,
-  max: number,
-  timeoutMs: number,
-  o: { signal?: AbortSignal; fetch?: typeof fetch } = {},
-): Promise<{ bytes: Buffer; digest: string }> {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  const { signal } = o;
-  const res = await (o.fetch ?? fetch)(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: 'follow' });
-  if (!res.ok || !res.body) {
-    await res.body?.cancel().catch(() => {});
-    throw new Error(`${url}: ${res.status}`);
+// A manifest must be complete. Once headers arrive we have reached
+// the host, so a body failure cannot authorize retry through a machine.
+async function releaseManifest(url: string, send: typeof fetch): Promise<string> {
+  const signal = AbortSignal.timeout(SUMS_TIMEOUT_MS);
+  const response = await receiveResponse(() => send(url, { signal, redirect: 'follow', credentials: 'omit' }), signal);
+  if (response.status !== 200 || !response.body) {
+    discardResponse(response);
+    throw new Error(shownURL(url) + ' returned HTTP ' + response.status);
   }
-  if (Number(res.headers.get('content-length') ?? 0) > max) {
-    await res.body.cancel().catch(() => {});
-    throw new Error(`${url} is larger than ${max} bytes`);
+  const tooLarge = new Error(shownURL(url) + ' exceeds the release manifest limit');
+  try {
+    const bytes = await readResponseBody(response, MAX_SUMS, () => tooLarge, signal);
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch (error) {
+    if (error === tooLarge) throw error;
+    throw new Error('Incomplete or invalid release manifest');
   }
-  return collect(res.body as unknown as AsyncIterable<Uint8Array>, max, url);
 }
 
 /** Applies the cache's retention: unused cached archives/manifests go after
@@ -262,6 +260,8 @@ export interface ReleaseOptions {
   /** The release's download URL (…/releases/download/<tag>); absent for a
    * build of no release. */
   url?: string;
+  /** Disable direct, SSH-forwarded and machine-side release downloads together. */
+  offline?: boolean;
   /** The operator's directory (--agent-dir). */
   dir?: string;
   /** The build's own SHA256SUMS, carried by a desktop app built from a
@@ -304,9 +304,14 @@ export class Release {
     return join(this.o.cacheDir, `${SUMS}-${this.o.version.replace(/[^A-Za-z0-9._-]/g, '_')}`);
   }
 
-  /** The URL of a file of the release. */
+  private unavailableSource() {
+    return this.o.offline ? 'the hub is offline' : 'this build has no release to download it from';
+  }
+
+  /** The same source decision governs the digest lookup, the archive
+   * fetch and the URL offered to a machine for its own download. */
   url(name: string): string | undefined {
-    return this.o.url ? `${this.o.url.replace(/\/$/, '')}/${name}` : undefined;
+    return !this.o.offline && this.o.url ? `${this.o.url.replace(/\/$/, '')}/${name}` : undefined;
   }
 
   /** Refuses a manifest of another build: its line of this hub's own
@@ -382,14 +387,14 @@ export class Release {
     }
     const url = this.url(SUMS);
     if (!url) {
-      reasons.push('this build has no release to download it from');
+      reasons.push(this.unavailableSource());
       return null;
     }
     // The hub's own fetch, not again for a while once the release was
     // unreachable.
     if (this.now() - this.unreachableAt >= FETCH_RETRY_MS) {
       try {
-        const text = (await download(url, MAX_SUMS, SUMS_TIMEOUT_MS, { fetch: this.o.fetch })).bytes.toString('utf8');
+        const text = await releaseManifest(url, this.o.fetch ?? fetch);
         const m = await this.parse(text, url, `the release's ${SUMS}`, reasons);
         if (m) await this.keep(cached, text);
         return m;
@@ -413,13 +418,13 @@ export class Release {
     const url = this.url(SUMS)!;
     const reasons: string[] = [];
     try {
-      const text = (
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(
         await tunnelGet(url, tunnel, {
           max: MAX_SUMS,
           timeoutMs: 60_000,
           ...(this.o.tunnelCA ? { ca: this.o.tunnelCA } : {}),
-        })
-      ).toString('utf8');
+        }),
+      );
       const m = await this.parse(text, `${url} (through the machine)`, `the release's ${SUMS} through the machine`, reasons);
       if (m) await this.keep(this.cacheSums(), text);
       return { m, reasons };
@@ -547,7 +552,7 @@ export class Release {
       }
     const url = this.url(archiveName(key));
     if (!url || !d.archive) {
-      reasons.push(url ? `${SUMS} names no ${archiveName(key)}` : 'this build has no release to download it from');
+      reasons.push(url ? `${SUMS} names no ${archiveName(key)}` : this.unavailableSource());
       throw new Unsupported(
         DeployCode.BuildUnavailable,
         `no machine build for ${key} (${reasons.join('; ')}); put ${archiveName(key)} of the release into the hub's --agent-dir`,

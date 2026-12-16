@@ -1,6 +1,6 @@
 // The failures of a change of the settings or keybindings. Their answer
 // carries the reason as detail too, which the web UI shows after the
-// code's translation (web/src/settings.ts, web/src/keybindings.ts): it
+// code's translation (renderer/src/settings.ts, renderer/src/keybindings.ts): it
 // names the user's own file, value or rule.
 import { Fail } from '../fail.ts';
 

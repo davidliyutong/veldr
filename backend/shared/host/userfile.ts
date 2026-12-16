@@ -1,3 +1,4 @@
+// @state host-file-versions | Hub namespace and file path | replacement, local save or external edit | read one descriptor and its version | discard observations with the store or watcher | Files edited on the hub host
 // Reads and writes the hand-editable JSON files of the hub host
 // (settings, keybindings, machines, the vault): atomic, durable
 // replacement with private permissions, and a signature that tells whether
@@ -5,41 +6,78 @@
 import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { openRegularSync, sameFile, type FileId } from './regular.ts';
 
-/** The version of a file: its modification time (nanoseconds since the
- * epoch) and size, or that it does not exist. */
-export interface Sig {
-  exists: boolean;
-  mtimeNs: bigint;
-  size: number;
+export const missing = Object.freeze({ exists: false } as const);
+type FileSig = FileId & { readonly exists: true; readonly mtimeNs: bigint; readonly ctimeNs: bigint; readonly size: number };
+export type Sig = typeof missing | FileSig;
+
+function signature({ dev, ino, mtimeNs, ctimeNs, size }: fs.BigIntStats): FileSig {
+  return { exists: true, dev, ino, mtimeNs, ctimeNs, size: Number(size) };
 }
 
-const missing: Sig = { exists: false, mtimeNs: 0n, size: 0 };
-
-/** Whether a and b are the same version of a file. */
 export function sameSig(a: Sig, b: Sig): boolean {
-  return a.exists === b.exists && a.mtimeNs === b.mtimeNs && a.size === b.size;
+  if (!a.exists || !b.exists) return a.exists === b.exists;
+  return sameFile(a, b) && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && a.size === b.size;
 }
 
-/** The file's signature; a file that cannot be read counts as missing. */
+/** Only an absent file can authorize creation. Other failures are unknown. */
 export function stat(path: string): Sig {
   try {
-    const st = fs.statSync(path, { bigint: true });
-    return { exists: true, mtimeNs: st.mtimeNs, size: Number(st.size) };
-  } catch {
-    return { ...missing };
+    return signature(fs.statSync(path, { bigint: true }));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return missing;
+    throw e;
   }
 }
 
-/** The file's content and signature; a missing file is null content
- * without an error. */
-export function read(path: string): { data: Buffer | null; sig: Sig } {
-  const sig = stat(path);
+// A failed probe calls for a fresh read. Only a successful read can
+// establish a baseline for the next write.
+export function changedOnDisk(path: string, sig: Sig | undefined): boolean {
+  if (!path) return false;
+  if (!sig) return true;
+  const current = sample(path);
+  return !current || !sameSig(current, sig);
+}
+
+/** Ordinary configuration may be a symlink. A private record requires the
+ * final path component itself to be a regular file. */
+export function read(path: string, opts?: { private?: boolean; uid?: number }): { data: Buffer | null; sig: Sig } {
+  const file = openRegularSync(path, { bigint: true, noFollow: opts?.private, uid: opts?.uid });
+  if (!file) return { data: null, sig: missing };
+  const { fd } = file;
   try {
-    return { data: fs.readFileSync(path), sig };
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { data: null, sig: { ...missing } };
-    throw e;
+    let st = file.stat;
+    if (opts?.private && process.platform !== 'win32' && st.mode & 0o077n) {
+      fs.fchmodSync(fd, 0o600);
+      st = fs.fstatSync(fd, { bigint: true });
+    }
+    const sig = signature(st);
+    const data = fs.readFileSync(fd);
+    if (data.length !== sig.size || !sameSig(sig, signature(fs.fstatSync(fd, { bigint: true }))))
+      throw new Error('file changed during read');
+    return { data, sig };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Missing is distinct from invalid JSON, including a persisted null.
+ * Parse errors must not echo key material. */
+export function readPrivateJson(path: string, version?: (sig: Sig) => void): unknown {
+  let file;
+  try {
+    file = read(path, { private: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ELOOP') throw new Error(`${path}: not a regular file`);
+    throw error;
+  }
+  version?.(file.sig);
+  if (file.data === null) return undefined;
+  try {
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(file.data));
+  } catch {
+    throw new Error(`${path}: invalid JSON`);
   }
 }
 
@@ -55,7 +93,7 @@ export const hooks = {
   },
 };
 
-/** Replaces the file atomically (mode 0600) and returns its new
+/** Publishes the file atomically (permissions 0600) and returns its new
  * signature. The new content is flushed to disk before it replaces the
  * old file (a failure leaves the old file), and the directory after, so a
  * crash or a power loss leaves the old file or the new one, never an empty
@@ -64,35 +102,69 @@ export const hooks = {
  * link) and belongs to this user is made 0700 when others may access it.
  * The directory is the namespace's data directory (~/.veldr[-<instance>]),
  * which holds nothing for other users. */
-export function write(path: string, data: string | Uint8Array): Sig {
+export function write(
+  path: string,
+  data: string | Uint8Array,
+  opts?: {
+    /** Default replace. Create requires hard links and fails with EEXIST if the name is taken. */
+    mode?: 'create' | 'replace';
+    /** A shared profile directory may also hold files managed by Electron. */
+    preserveDirectoryMode?: boolean;
+    /** Revalidate the source after staging, before either kind of publication. */
+    beforeCommit?: (staged: FileId) => void;
+    /** Check the observed version after beforeCommit. Another process
+     * can still replace an existing file between this check and rename. */
+    expected?: Sig;
+    changed?: () => Error;
+  },
+): FileSig {
   const dir = dirname(path);
+  const changed = opts?.changed ?? (() => new Error('file changed'));
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  makePrivate(dir);
+  if (!opts?.preserveDirectoryMode) makePrivate(dir);
   const { fd, tmp } = createTemp(dir, '.' + basename(path) + '-');
+  let staged: FileId | undefined;
   try {
     try {
+      staged = fs.fstatSync(fd, { bigint: true });
       fs.writeFileSync(fd, data);
       hooks.syncFile(fd, tmp);
     } finally {
       fs.closeSync(fd);
     }
-    fs.renameSync(tmp, path);
+    opts?.beforeCommit?.(staged);
+    if (!sameFile(staged, fs.lstatSync(tmp, { bigint: true }))) throw new Error('staged file changed');
+    const expected = opts?.expected;
+    if (expected && !sameSig(expected, stat(path))) throw changed();
+    // Validation cannot reserve an absent name.
+    if (opts?.mode === 'create' || expected?.exists === false) {
+      try {
+        fs.linkSync(tmp, path);
+      } catch (e) {
+        if (expected && (e as NodeJS.ErrnoException).code === 'EEXIST') throw changed();
+        throw e;
+      }
+    } else fs.renameSync(tmp, path);
   } finally {
     try {
-      fs.unlinkSync(tmp);
+      if (!staged || sameFile(staged, fs.lstatSync(tmp, { bigint: true }))) fs.unlinkSync(tmp);
     } catch {
       // renamed, or never written
     }
   }
-  // The file is replaced: a failure to flush its directory's entry is not
-  // one of the write (callers would take the old content for the current
-  // one), only of its durability.
+  // Rename and removing the staging link can change ctime. Capture the
+  // installed version before a slow directory flush can hide a later edit.
   try {
-    hooks.syncDir(dir);
-  } catch {
-    // only durability
+    const published = stat(path);
+    if (!published.exists || !sameFile(staged, published)) throw changed();
+    return published;
+  } finally {
+    try {
+      hooks.syncDir(dir);
+    } catch {
+      // A failed directory flush affects durability. Publication already succeeded.
+    }
   }
-  return stat(path);
 }
 
 /** A new file of this user only (0600) in dir, named prefix and a random
@@ -165,6 +237,15 @@ const DEFAULT_DEBOUNCE_MS = 75;
 const DEFAULT_FALLBACK_POLL_MS = 2000;
 const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
 
+// Sampling is only a hint. Let each store handle an unreadable source.
+function sample(path: string): Sig | undefined {
+  try {
+    return stat(path);
+  } catch {
+    return undefined;
+  }
+}
+
 /** Watches paths for external edits (including atomic-rename saves) by
  * watching each unique parent directory with fs.watch({ persistent: false })
  * and coalescing bursts via debounceMs. Automatically falls back to poll()
@@ -208,7 +289,7 @@ export function watchFiles(signal: AbortSignal, paths: readonly string[], check:
     let settled = false;
     let polling = false;
     let retryWatchOnDir = false;
-    let lastSigs: Sig[] = targets.map(stat);
+    let lastSigs = targets.map(sample);
 
     const clearDebounce = () => {
       if (debounceTimer !== undefined) {
@@ -236,7 +317,7 @@ export function watchFiles(signal: AbortSignal, paths: readonly string[], check:
 
     const runCheck = () => {
       if (settled || signal.aborted) return;
-      lastSigs = targets.map(stat);
+      lastSigs = targets.map(sample);
       check();
     };
 
@@ -250,8 +331,7 @@ export function watchFiles(signal: AbortSignal, paths: readonly string[], check:
       settleTimer = setTimeout(() => {
         settleTimer = undefined;
         if (settled || signal.aborted || polling || debounceTimer !== undefined) return;
-        const drifted = targets.some((p, i) => !sameSig(stat(p), lastSigs[i]!));
-        if (drifted) runCheck();
+        if (targets.some((p, i) => changedOnDisk(p, lastSigs[i]))) runCheck();
       }, settleMs);
       settleTimer.unref?.();
     };
@@ -330,7 +410,7 @@ export function watchFiles(signal: AbortSignal, paths: readonly string[], check:
         if (settled || signal.aborted) return;
         runCheck();
         if (settled || signal.aborted || !retryWatchOnDir) return;
-        lastSigs = targets.map(stat);
+        lastSigs = targets.map(sample);
         const res = tryAttachWatchers();
         if (res === 'ok') {
           polling = false;

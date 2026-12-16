@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { NAME, SLUG } from '#shared/lib/brand.ts';
 import { ConfigFail, detailed } from '../config/fail.ts';
 import { SECTIONS, type Keybindings } from '../config/keybindings/index.ts';
+import { change, globalChange } from '../config/settings/changes.ts';
 import type { Settings } from '../config/settings/index.ts';
 import { Fail } from '../fail.ts';
 import { jsonBody, routeMeta, type Http } from '../http/app.ts';
@@ -27,24 +28,20 @@ export interface UiRoutesDeps {
   legacyPages?: Pages;
 }
 
-const change = z
-  .object({ key: z.string().default(''), value: z.unknown(), machine: z.string().default('') })
-  .refine((b) => b.value !== undefined, { message: 'no value', path: ['value'] });
-
 /** Registers all UI-owned host endpoints and pushes UI setting and
  * keybinding changes to uiPages (/api/ui/ws); returns what stops the pushes. */
 export function uiRoutes(http: Http, { settings, keybindings, version, uiPages, legacyPages }: UiRoutesDeps): () => void {
   const { app } = http;
 
   /** Ensures key exists, belongs to the UI half, and carries no machine scope. */
-  const requireUiSetting = (key: string, machine: string) => {
+  const requireUiSetting = (key: string, machine = '') => {
     const d = settings.lookup(key);
     if (!d) throw new ConfigFail('unknown', 404, `unknown setting: ${key}`);
     if (d.owner !== 'ui') throw detailed('owner', 400, `setting belongs to backend: ${key}`);
     if (machine) throw detailed('scope', 400, `setting has no per-machine values: ${key}`);
   };
 
-  const uiRead = routeMeta({ owner: 'ui', operation: 'hub', isBootstrapRead: true });
+  const uiRead = routeMeta({ owner: 'ui', operation: 'hub' });
   const uiWrite = routeMeta({ owner: 'ui', operation: 'settings' });
 
   // UI-side build & client identity (never backend authorization or ssh_login).
@@ -63,7 +60,6 @@ export function uiRoutes(http: Http, { settings, keybindings, version, uiPages, 
       sections: settings.sections('ui'),
       definitions: settings.definitions('ui'),
       ...settings.state('ui'),
-      level: c.var.level,
       file: settings.path,
       client: c.var.client,
     }),
@@ -77,6 +73,21 @@ export function uiRoutes(http: Http, { settings, keybindings, version, uiPages, 
     return c.json(settings.state('ui'));
   });
 
+  app.put(
+    '/api/ui/settings/global',
+    uiWrite,
+    http.mutating('settings.global'),
+    jsonBody(globalChange, { code: 'invalid', limit: 128 << 10 }),
+    (c) => {
+      const edit = c.req.valid('json');
+      const { key } = edit;
+      Object.assign(c.var.audit, { key });
+      requireUiSetting(key);
+      settings.compareGlobal(edit);
+      return c.json({ ...settings.state('ui'), applied: { key, scope: 'global' } });
+    },
+  );
+
   app.delete('/api/ui/settings', uiWrite, http.mutating('settings.reset'), (c) => {
     const key = c.req.query('key') ?? '';
     const machine = c.req.query('machine') ?? '';
@@ -87,7 +98,9 @@ export function uiRoutes(http: Http, { settings, keybindings, version, uiPages, 
   });
 
   app.delete('/api/ui/settings/unknown', uiWrite, http.mutating('settings.remove_unknown'), (c) => {
-    c.var.audit.removed = settings.removeUnknown();
+    // An older split client also sends this request to its local UI hub.
+    // All unknown keys belong to the backend, never to the UI snapshot.
+    c.var.audit.removed = 0;
     return c.json(settings.state('ui'));
   });
 
@@ -99,7 +112,6 @@ export function uiRoutes(http: Http, { settings, keybindings, version, uiPages, 
       commands: keybindings.commands(),
       defaults: keybindings.allDefaults(),
       ...keybindings.state(),
-      level: c.var.level,
       file: keybindings.path,
     }),
   );
@@ -113,15 +125,15 @@ export function uiRoutes(http: Http, { settings, keybindings, version, uiPages, 
     (c) => {
       const user = c.req.valid('json');
       Object.assign(c.var.audit, { rules: user.length });
-      keybindings.setUser(user);
+      keybindings.setUser(user, c.req.query('expectedRevision') ?? '');
       return c.json(keybindings.state());
     },
   );
 
   // The UI-side event channel: carries UI settings and keybindings only.
-  app.get('/api/ui/ws', routeMeta({ owner: 'ui', kind: 'ws', operation: 'hub', isBootstrapRead: true }), (c) => {
+  app.get('/api/ui/ws', routeMeta({ owner: 'ui', kind: 'ws', operation: 'hub' }), (c) => {
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
-    return c.env.upgrade((ch) => uiPages.connect(ch, { client: c.var.client, level: c.var.level, who: c.var.who }), { compress: true });
+    return c.env.upgrade((ch) => uiPages.connect(ch, { client: c.var.client, who: c.var.who }), { compress: true });
   });
 
   uiPages.declareOutbound('ui.settings', 'ui');

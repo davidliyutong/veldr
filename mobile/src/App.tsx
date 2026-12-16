@@ -4,12 +4,12 @@
 // entered as an entry of the browser's history (app/nav.ts); the shell is the
 // visual viewport (app/viewport.ts), drawn with the web UI's design tokens,
 // controls and kit (docs/features/53-mobile-pwa.md).
-import '../../web/src/tokens.css';
-import '../../web/src/styles/vars.css';
-import '../../web/src/styles/controls.css';
-import '../../web/src/ui/ui.css';
-import '../../web/src/styles/overlays.css';
-import '../../web/src/styles/dialogs.css';
+import '@workspace/ui/tokens.css';
+import '@workspace/ui/styles/vars.css';
+import '@workspace/ui/styles/controls.css';
+import '@workspace/ui/styles/ui.css';
+import '@workspace/ui/styles/overlays.css';
+import '@workspace/ui/styles/dialogs.css';
 import './styles/base.css';
 import './styles/dialog.css';
 import { useEffect, useLayoutEffect, useMemo } from 'react';
@@ -21,11 +21,11 @@ import { basePage, layerUnderSheet, overlay, type NavEntry } from './app/nav.ts'
 import { navigateBack, useNavHistory } from './app/navigation.ts';
 import { useViewport } from './app/viewport.ts';
 import { t } from './i18n/index.ts';
-import { UiProvider } from '../../web/src/ui/UiProvider.tsx';
+import { UiProvider } from '@workspace/ui/UiProvider';
 import { buildAttentionInbox, buildWorkspaces, terminalDisplayName, type MobileWorkspace } from './model/workspaces.ts';
 import type { MobileOpsClient } from './ops/index.ts';
 import { updateAppBadge } from './push/localNotify.ts';
-import { useMobileStore, type AttentionInboxItem } from './state/mobileStore.ts';
+import { activeScope, useMobileStore, type AttentionInboxItem } from './state/mobileStore.ts';
 import type { MobileNamespaceStore } from './storage/index.ts';
 import { HomePage } from './ui/HomePage.tsx';
 import { HubSwitcher } from './ui/HubSwitcher.tsx';
@@ -78,7 +78,7 @@ function Layer({
   const termRec = useMobileStore((s) => (page.page === 'terminal' ? s.terminalRecords[page.machineId]?.[page.terminal] : undefined));
   switch (entry.page) {
     case 'menu':
-      return <MenuLayer menu={entry.menu} hubId={entry.hubId} />;
+      return <MenuLayer menu={entry.menu} hubId={entry.hubId} pairingKey={entry.pairingKey} />;
     case 'hubSwitcher':
       return <HubSwitcher />;
     case 'uncertain':
@@ -120,6 +120,7 @@ export function App({
 
   const locale = useMobileStore((s) => s.locale);
   const nav = useMobileStore((s) => s.nav);
+  const scope = useMobileStore(activeScope);
   const activeHubId = useMobileStore((s) => s.activeHubId);
   const machines = useMobileStore((s) => s.machines);
   const layouts = useMobileStore((s) => s.layouts);
@@ -148,10 +149,9 @@ export function App({
     pairingPollIntervalMs,
     navigate,
     ops: hub.ops,
-    prepareCloudSignIn: hub.prepareCloudSignIn,
     setMfaPending: hub.setMfaPending,
     setCloudAuthState: hub.setCloudAuthState,
-    setDirectoryHubs: hub.setDirectoryHubs,
+    refreshDirectoryHubs: hub.refreshDirectoryHubs,
     setNotifyPerm: hub.setNotifyPerm,
     loadPairings: hub.loadPairings,
     disconnectActiveHub: hub.disconnectActiveHub,
@@ -203,7 +203,6 @@ export function App({
   const page = basePage(nav);
   const layer = overlay(nav);
   const under = layerUnderSheet(nav);
-  // A session's menu over no session (a reload left it alone) has nothing to show.
   useEffect(() => {
     if (layer?.page === 'sessionMenu' && !layer.target && page.page === 'home') navigateBack();
   }, [layer, page.page]);
@@ -214,11 +213,16 @@ export function App({
         <div className="m-shell" data-locale={locale} data-page={page.page}>
           {page.page === 'home' && <HomePage workspaces={workspaces} machines={machines} attention={attention} />}
           {page.page === 'chat' && (
-            <ChatSession key={`${page.machineId}:${page.chatId}`} machineId={page.machineId} chatId={page.chatId} workspaces={workspaces} />
+            <ChatSession
+              key={JSON.stringify([scope, page.machineId, page.chatId])}
+              machineId={page.machineId}
+              chatId={page.chatId}
+              workspaces={workspaces}
+            />
           )}
           {page.page === 'terminal' && (
             <TerminalSession
-              key={`${page.machineId}:${page.terminal}`}
+              key={JSON.stringify([scope, page.machineId, page.terminal])}
               machineId={page.machineId}
               terminal={page.terminal}
               workspaces={workspaces}

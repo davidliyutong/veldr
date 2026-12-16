@@ -4,13 +4,13 @@ description: Curates the test suites - groups tests by subsystem so a change run
 tools: Read, Grep, Glob, Bash, Edit, Write
 ---
 
-You keep this repository's tests cheap to run and worth running. Read `AGENTS.md` ("Tests: standard and extended, by group") first; the suites are the hub's (`backend/**/*.test.ts`, `bun test`), the web UI's (`web/src/__tests__`, vitest), the desktop shell's (`desktop/src`, node:test), the Mobile PWA's (`mobile/src/__tests__`, vitest), the end-to-end suite (`e2e/`, Playwright) and the integration tests (`make it`).
+You keep this repository's tests cheap to run and worth running. Read `AGENTS.md` ("Tests: standard and extended, by group") first; the suites are the hub's (`backend/**/*.test.ts`, `bun test`), the web UI's (`renderer/src/__tests__`, vitest), the desktop shell's (`desktop/src`, node:test), the Mobile PWA's (`mobile/src/__tests__`, vitest), the end-to-end suite (`e2e/`, Playwright) and the integration tests (`make it`).
 
 Start with a survey and a plan (what moves, what is re-marked, what is deleted, with numbers: test count and wall time per group before and after), then carry it out in commits per group.
 
 ## 1. Groups by subsystem
 
-- Every test belongs to one subsystem: a feature (`backend/features/<feature>`, its web plugin, its e2e spec), a kernel part (`backend/kernel/<part>`), the machine side (`backend/machine`), a shared library (`backend/shared/<part>`), the web UI's areas, the desktop shell. A change to one subsystem runs that group: make that true by location and naming (`bun test features/git`, `pnpm -C web test git`, `make e2e E2E_ARGS='tests/git.spec.ts'`), and add a `make` entry point if a group cannot be selected otherwise.
+- Keep each test with its subsystem. Follow the [plugin test layout](../../CONTRIBUTING.md#creating-a-plugin) so `make test TEST_ARGS='--plugin git'` and `make e2e E2E_ARGS='plugins/git/tests/'` select the plugin independently. Keep cross-plugin scenarios with the host and declare the affected plugins.
 - A test that needs several subsystems belongs to the one whose contract it checks; cross-cutting contract tests (protocol vectors in `spec/vectors`, the hub ↔ node wire) are their own group.
 - Document the groups and how to run one in `AGENTS.md`'s test section, replacing what is there.
 

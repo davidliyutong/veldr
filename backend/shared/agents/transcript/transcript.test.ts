@@ -10,7 +10,7 @@ import { SLUG } from '#shared/lib/brand.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { Transcript, TranscriptLimits, noticeMethod, type TranscriptEvent } from '#shared/proto/agentproto/index.ts';
 import { extended, extendedDescribe } from '#shared/testdata/extended.ts';
-import { MAX_LINE, claudeFrame, eachClaude, type Frame, type Limits, type ReadAt } from './index.ts';
+import { MAX_LINE, claudeFrame, eachClaude, tailJsonlTranscript, type Frame, type Limits, type ReadAt } from './index.ts';
 
 const DIR = join(REPO_ROOT, 'spec/vectors/transcript');
 
@@ -64,7 +64,7 @@ async function readAll(data: Uint8Array, lim: Limits = {}): Promise<{ events: Tr
   return { events: events.filter((_, i) => !dropped.has(i)), unknown, title };
 }
 
-const plain = (evs: TranscriptEvent[]) => evs.map(({ at: _, ...rest }) => JSON.parse(JSON.stringify(rest)));
+const plain = (evs: TranscriptEvent[]) => evs.map(({ at: _, seq: _seq, ...rest }) => JSON.parse(JSON.stringify(rest)));
 
 /** v with the keys of its objects in order, as the vectors have them. */
 const sortKeys = (v: unknown): unknown =>
@@ -85,8 +85,9 @@ describe('vectors', () => {
     const v = JSON.parse(readFileSync(join(DIR, file), 'utf8')) as Vector;
     test(file, async () => {
       expect(v.note).not.toBe('');
-      expect(v.kind).toBe('claude');
-      const got = await readAll(content(v.lines));
+      expect(['claude', 'pi']).toContain(v.kind);
+      const data = content(v.lines);
+      const got = v.kind === 'pi' ? await tailJsonlTranscript('pi', bytes(data), data.length, 0, false) : await readAll(data);
       if (process.env.UPDATE_TESTDATA === '1') {
         const { note, kind, lines } = v;
         const out = {
@@ -105,6 +106,18 @@ describe('vectors', () => {
       // No base64 of an image is forwarded.
       expect(JSON.stringify(got)).not.toMatch(/iVBORw0KGgo|;base64,/);
     });
+    if (v.kind === 'pi') {
+      test('Pi forward and backward page boundaries retain branch changes', async () => {
+        const data = content(v.lines);
+        for (let i = 1; i < v.lines.length; i++) {
+          const from = content(v.lines.slice(0, i)).length;
+          const head = await tailJsonlTranscript('pi', bytes(data), data.length, from, true);
+          const tail = await tailJsonlTranscript('pi', bytes(data), data.length, from, false);
+          expect(plain([...head.events, ...tail.events])).toEqual(v.events);
+        }
+      });
+      continue;
+    }
     // Read from each line's start, and from inside each line, a vector
     // gives the Frames of the lines from there on, the same as each line on
     // its own. Small vectors check every line in standard; large vectors

@@ -4,7 +4,7 @@ The map of the components and the protocols between them, and the rules that kee
 
 ```
 desktop app (Electron) ──stdio mux───────────────▶ hub: `veldr desktop` (in the app) or `veldr serve` (headless)
-remote desktop app ──────hublink over SSH or WSS──▶   ├─ kernel: guards, access, paired devices, event channels, machines
+remote desktop app ──────hublink over SSH or WSS──▶   ├─ kernel: guards, pairing, event channels, machines
 Mobile PWA ──────────────hublink over WSS/WebRTC──▶   ├─ features' hub sides, settings, keybindings
   │                                                    ├─ Cloud connector (optional) ──signaling, push──▶ Cloud Worker
   └─ sign-in ──▶ Cloud Worker (optional)               └─ one session per machine: ssh or the local socket, yamux (QUIC optional)
@@ -19,87 +19,104 @@ Mobile PWA ──────────────hublink over WSS/WebRTC─�
 
 ## Product model
 
-- **Hub.** The server: one process that holds the configuration and the users' access and serves all its clients at once, as a game server holds its world for every player. It runs inside the desktop app (`veldr desktop`, over the app's stdio) or headless (`veldr serve`, listening only on `<run>/client.sock`, mode 0600). Nothing listens on TCP until an administrator publishes the hub through the `remote.*` settings (SSH relay, a WSS endpoint, the Cloud), no Cloud address is built in, and no hub serves a browser UI ([46](features/46-remote-mode.md)). A namespace has one hub on a host: the hub holds a lock beside its files while it runs (`backend/kernel/config/hublock.ts`), so the desktop app and `veldr` without `--instance`, which share the default namespace, do not run at once. A headless hub is the built-in one without windows: both compose the same features, settings and routes (`hubFeatures` in `backend/hosts/common/compose.ts`, held by `compose.test.ts`) and differ only in how they are published by default (a headless hub always binds `client.sock`, and its `remote.ssh` is on under `auto`); a resource only the desktop app carries (the WebRTC helper, the AI runtime) has a headless way (the release archive, a download).
-- **Clients.** The Electron desktop app reaches its built-in hub over stdio and other hubs over hublink, through SSH or a hub's WSS endpoint. The Mobile PWA is static files on any HTTPS origin, told the Cloud's address (or none) by its `/config.json`, and reaches hubs over hublink through WebRTC signaled by the Cloud or through direct WSS. Every client of a hub shows and types into the same terminals, layouts and chats.
-- **Cloud (optional).** A self-hostable Cloudflare Worker (`cloud/`): accounts and sign-in, the directory of published hubs, WebRTC signaling and TURN credentials, and the relay of the push notifications a hub encrypts to its phones ([53](features/53-mobile-pwa.md#notifications)). It is not trusted with content: hublink's Noise IK runs end to end between client and hub, and a device paired through the Cloud is paired only once the hub's administrator confirms its key's fingerprint.
-- **Users.** Several users work in one hub at once, each identified by the paired device of its Noise IK session. What a user may do is given by the hub's tag-based grants (a level, `view`, `operate` or `admin`, for a user or everyone, on the resources with a tag or on all), combined with rules per device class. Grants live in the hub's database, never on its command line or in a header; a new database grants everyone `admin`, and the desktop app's own windows are always `admin` ([08](features/08-web-access-and-security.md)).
-- **Nodes.** Every machine, the hub's host included, runs a node (`veldr node`), a stateless worker: configuration and the users' state are the hubs'. Several hubs share a node, as tmux clients share a server, and the machine's terminals outlive the node in their terminal core. A hub reaches its own host's node over the node's unix socket and other machines' over ssh (`node dial`), with the same multiplexed protocol. Nodes run on Linux and macOS only; a hub on Windows reaches SSH machines only ([39](features/39-nodes.md), [42](features/42-typescript-backend.md)).
-- **State.** The hub's state is on its host, in its namespace's data directory (`~/.veldr[-<instance>]`). What people edit by hand or back up is JSON (settings, keybindings, the machines list, the vault, the AI providers with their keys apart); everything else is in SQLite ([38](features/38-sqlite-state.md)). Hand edits of the settings and keybindings apply at once; the machines list and the vault are read at start, and a change through the hub is refused, not written over, when the file was edited meanwhile. A home several hosts share keeps each host's sockets, locks and executables apart ([40](features/40-shared-homes.md)).
+A hub owns the shared workspace and its [state](features/38-sqlite-state.md). Desktop and headless deployments use the same hub. Only one hub can own a namespace on a host. The built-in desktop reaches it over stdio. The headless service starts with a private socket. TCP publication requires explicit configuration.
+
+A [node](features/39-nodes.md) runs on each machine, including the hub host. Several hubs can use a node. Terminals outlive the connection, node and hub. An observed machine or terminal list cannot authorize a later operation or reserve a resource.
+
+Each [paired device](features/08-web-access-and-security.md) has full control of the hub. The hub binds data and session lifetimes to the original identity. The optional [Cloud](features/53-mobile-pwa.md) handles discovery, pairing, signaling and encrypted push delivery. The hub confirms each pairing and authenticates every subsequent session.
 
 ## Code layout
 
-- `backend/`: the hub and the machine side in TypeScript, one Bun executable per platform; a machine gets its platform's (the machine build) from the hub's release, checked against its `SHA256SUMS`, or the hub uploads it ([42](features/42-typescript-backend.md)). Its layers and their import rules are in [its README](../backend/README.md).
-- `web/`: the UI (React), the desktop app's renderer.
-- `desktop/`: the Electron shell and its packaging ([16](features/16-desktop-packaging.md)).
-- `mobile/`: the Mobile PWA ([53](features/53-mobile-pwa.md)).
-- `cloud/`: the optional Cloud Worker, its account portal (`cloud/web`, drawn with the UI's design tokens and kit from `web/src`, [52](features/52-ui-components.md#the-cloud-portal)) and a local server for development and tests (`cloud/local`).
-- `native/`: helpers of our own whose protocols change with the hub ([its README](../native/README.md)).
-- `extensions/veldr-bridge`: the VS Code extension installed into code-server ([05](features/05-vscode-panes.md)).
-- `spec/`: data several packages share: design tokens, the generated settings registry, the backend API snapshot, the pinned Codex schema, test vectors.
-- `site/`: the website's Worker, which serves the installer.
-- `scripts/`: builds, packaging and the repository checks; `e2e/`: end-to-end tests, test machines and the documentation screenshots.
+The [backend](../backend/README.md) composes the hub and node. Each [plugin](features/27-plugins.md) owns its implementations, contract, translations and tests under `plugins/<id>/`. Hosts inject shared resources. Test discovery follows package ownership while retaining backend preload and platform selection. Adding an ordinary feature should require no hand-edited list in another package.
 
-The packages meet at named modules only (`scripts/check.sh` and `backend/scripts/plugin-boundaries.ts`): the renderer imports nothing of the hub, the shell or the Mobile PWA (`spec/`'s JSON aside); the hub imports nothing of the renderer or the shell; the shell takes from the renderer only the host contract, `commands/keys`, `lib/portSocket`, `lib/redact` and `i18n/shell`; the Mobile PWA may import shared renderer modules (UI kit, terminal emulation, shared `terminalPreview`, conversation protocol and source core, general `lib/` utilities), never the shell's, `web/src/host/**`, `web/src/plugins/**`, `lib/portSocket`, or `lib/transport`.
+The Electron shell in `desktop/` and React application in `renderer/` are siblings. The renderer assembles windows over the plugin host, workbench, state and core. State can emit a terminal launch without importing a plugin. The vault owns its warning subscription for one activation. Terminal startup always sends the workspace even when no subscriber is present.
+
+Pairing, authentication and revocation use one device registry. The hub and settings page share the [pairing states](../packages/hub-contract/src/pairing.ts) so a successful decision always carries a registered device ID.
+
+Work on one resource can share a [serial queue](../backend/shared/lib/wait.ts). Cancelling a waiter must leave later work behind its predecessor. Once a task starts, it owns the resource until cleanup finishes.
+
+The hub's editable stores share [file version checks](../backend/shared/host/userfile.ts). Each store decides whether to reload, merge or refuse an edit. Read failures never establish that a file is absent. Rechecking the version before replacement catches changes during staging but cannot lock out an unrelated editor.
+
+Shared packages expose named entry points. The hub and clients share [setting definitions](../packages/hub-contract/src/settings.ts), [terminal frames, addresses and file targets](../packages/hub-contract/src/terminal.ts) and the [chat protocol](../packages/hub-contract/src/chat.ts). The [page contract](../packages/hub-contract/src/chatPage.ts) selects the commands a client may send, so adding a host operation does not expose it to a page. The editor, chat and AI use [one line comparison](../packages/text/src/diff.ts) so summaries agree with the patches they describe. Each caller budgets its own input and work. The phone and Cloud Portal consume the [UI kit](features/52-ui-components.md) without desktop state or IPC. The phone also uses shared terminal and conversation views. [View history](../packages/client-core/src/viewHistory.ts) bounds retained positions across clients. Each view owns its storage format so updating a shared cache does not invalidate existing positions. Clients inject file picking, navigation and other host actions. Build checks follow resolved imports, including lazy imports, because source paths alone cannot catch aliases or generated edges.
+
+The shell stages renderer assets. Native helper protocols live with [native code](../native/README.md). The [VS Code bridge](features/05-vscode-panes.md) runs inside code-server. Shared protocol samples and generated registries live under `spec/`. The [developer inventory](reference.md#developer-inventory) resolves a declaration to its owner.
 
 ## The hub's two halves
 
-Every route, WebSocket endpoint, event type and setting belongs to the UI half (`ui`: local UI preferences, keybindings, Web Apps, the UI's event channel) or the backend half (`backend`: machines, terminals, chats, files, authorization, everything users share). The split serves remote mode: a desktop window of a remote hub takes its UI half from the app's built-in hub and its backend half from the remote hub over hublink, so preferences stay the user's own and only the backend half is a contract across releases ([46](features/46-remote-mode.md)).
+A remote desktop window keeps its [UI preferences and shortcuts](features/13-settings-and-appearance.md) on the built-in hub. The selected hub supplies machines, terminals, files and chats. Every route, event and setting must therefore have one owner. Only that owner can confirm a plugin switch. Cleanup of unknown entries belongs to the hub whose file the user reviewed. Backend requests cannot acquire local authority through a UI route. Window assets always come from the installed app.
 
-- Route ownership, access-target categories, `/ws` events and error codes are declared in place on `defineFeature`, route registrations (`ctx.route`, `ctx.meta`, `routeMeta`) and each feature's `protocol.ts`. `make tokens` evaluates the composed hub directly (no source-text scraping) to generate the zero-import `backend/kernel/ownership.ts` table (imported by the desktop shell and `backend/kernel/access/target.ts`) and `spec/hub-api/snapshot.json`.
-- UI-half modules import no backend internals, and every UI setting is `scope: 'app'`; `backend/scripts/ownership.ts` (`make check`) checks both, that `ownership.ts` stays zero-import and in sync with live declarations, and that every live endpoint, event and setting is classified.
-- Managed external dependencies (`claude-agent-sdk`, `code-server`, `ai-runtime`, `model-catalog`, `subscription-gates`) share pure pin tables (`backend/shared/artifacts/pins/`) and a unified `DependencyDescriptor<TPin>` registry (`backend/shared/artifacts/descriptors.ts`) so `features/deps` needs no cross-feature imports (`spec/allowlists/backend-layers.json` stays empty).
-- The UI's static files belong to neither half: the desktop shell carries them and serves them to its windows; no hub serves them.
+The host derives route ownership from declarations. Plugins share a single registration and activation lifecycle. A disabled plugin can still need a cleanup operation to [release resources](features/10-remote-resource-lifecycle.md).
+
+The hub manages [verified dependencies](features/09-air-gapped-installs.md). Plugins own their cache keys and cancellation. A shared read must match the host, identity and input revision. Only the last consumer may cancel shared underlying work.
 
 ## Desktop app
 
-The shell runs the hub executable as a child process (`veldr desktop`, instance `desktop`, which is the default namespace) and speaks to it over a multiplex on its stdio; nothing listens. Both the desktop stdio multiplex and remote hublink share one HTTP/channel stream bridge (`backend/kernel/hublink/bridge`) and one `bulk` stream classifier (`classifyHttpStreamKind`), and the shell drives HTTP requests directly on that stream port rather than bouncing them through an extra `MessageChannelMain` (kept only for WebSocket ports handed across IPC to a renderer). Its windows load `https://<slug>.localhost/`, which the app's session intercepts: a secure context, the same at every launch, whose UI files the shell answers itself and whose other requests and WebSockets it hands to the hub with the requesting frame's Origin, so the hub's guard refuses a page of another origin ([16](features/16-desktop-packaging.md)).
+The shell runs the hub executable as a child process (`veldr desktop`, instance `desktop`, which is the default namespace) and speaks to it over a multiplex on its stdio; nothing listens. Both the desktop stdio multiplex and remote hublink share one HTTP/channel stream bridge (`backend/shared/proto/hublink/bridge`) and one `bulk` stream classifier (`classifyHttpStreamKind`), and the shell drives HTTP requests directly on that stream port rather than bouncing them through an extra `MessageChannelMain` (kept only for WebSocket ports handed across IPC to a renderer). Its windows load `https://<slug>.localhost/`, which the app's session intercepts: a secure context, the same at every launch, whose UI files the shell answers itself and whose other requests and WebSockets it hands to the hub with the requesting frame's Origin, so the hub's guard refuses a page of another origin ([16](features/16-desktop-packaging.md)).
 
-The renderer is sandboxed, without Node APIs, and reaches the shell only through one typed contract, `HOST_ENDPOINTS` of `web/src/host/contract.ts` (no imports). The main process checks every call against it (the sending frame, the window kind, the hub mode, the platform, the parameters' schemas and limits) and refuses any channel it does not list (`desktop/src/ipcContract.ts`). Besides the contract, only `web/src/host/desktop/` touches `desktopShell` (`scripts/check.sh`); the UI decides what to show from `hostCaps()`, never from platform globals. The shell keeps its own bounded redacted diagnostic ring (`desktop/src/diagnostics.ts`) exposed over `HOST_ENDPOINTS` (`diagnostics.*`) alongside the hub's (`backend/kernel/diagnostics/`), so shell, hublink, forward and sub-renderer (`VscodeHost`, `BrowserHost`) crash diagnostics remain inspectable in the Output dock even while a hub is unreachable.
+The sandboxed renderer reaches the shell through the typed IPC contract in `packages/desktop-contract`. Runtime schemas determine the payload types. The main process independently checks the frame, channel, window, mode, platform and arguments. Only the shell's [pairing catalog](features/46-remote-mode.md#desktop-client) can authorize a remote partition. The shell checks view identity on open and acknowledges a detached window’s return only after transferring its browser and editor views together. The renderer reads capabilities through its desktop adapter. Local diagnostics remain available when the hub is unreachable.
 
 ## Hublink
 
 The protocol between clients and hubs, in three layers ([46](features/46-remote-mode.md)):
 
 - **L0, transports**: `client.sock`, which `veldr dial` relays over SSH, marking the connection so a relayed client never gets the socket owner's rights; the WSS endpoint; WebRTC DataChannels, run by the `veldr-rtc` helper ([native/rtc](../native/rtc/README.md)).
-- **L1, multiplexer**: bounded streams with flow credit on three lanes (`control`, `events`, `bulk`), so transfers do not hold up input and output. Every module above L0 depends only on the `Transport` interface (`scripts/check.sh`), and the multiplexer uses no Node API: the Mobile PWA runs it in the browser.
+- **L1, multiplexer**: bounded streams with flow credit on three lanes (`control`, `events`, `bulk`), so transfers do not hold up input and output. The Mobile PWA runs the multiplexer in a browser. [Layer checks](../backend/scripts/layers.ts) keep concrete transports and native helper framing below the `Transport` interface.
 - **L2, session**: Noise IK authenticates the device against the hub's paired devices and pins the hub's static key; the hello negotiates the protocol, the API version and capabilities.
 
-A session carries the hub's HTTP routes and WebSockets through the same router and guards as a local request, as the peer's user and device class. An unknown device can only ask to be paired: by a request over SSH, a one-time code, or the Cloud's QR pairing, each approved by an administrator.
+The [pairing protocol](../backend/shared/proto/pairing/request.ts) runs over a request stream. An unknown key can only request pairing. Approval registers the key. Only a new handshake can open a workspace session, so pending requests never inherit workspace access.
+
+Paired sessions share the HTTP and WebSocket router used by the built-in desktop. Hub API 2 removes user and resource grants. The Noise handshake and wire framing remain at protocol version 1.
 
 ## Hub ↔ node protocol
 
-Each machine connection is one multiplexed session (yamux over the ssh session's stdio, or over the local node's unix socket), on which the hub and the node open `agentproto` streams: a JSON header line, a JSON reply line, then the op's bytes. The hub's ops reach the node's machinery (files, the terminal core, code-server, program windows) and each feature's machine side (the `plugin` op); the node opens streams towards its hubs for what programs on the machine ask (the vault, `veldr open`, the VS Code bridge, agent collaboration). yamux streams cannot be half-closed, so uploads that expect a reply use `ChunkWriter` framing.
+Local sockets and SSH carry the same [multiplexed session](features/02-multi-machine-transport.md). Each operation starts with an agent protocol header and reply. A stream then carries the operation’s data. A machine can also open streams to its hubs. Use explicit framing when the uploader needs a response because yamux has no half-close.
 
-A resumed machine-to-machine copy uses an optional prefix digest in the opening replies for both streams. The hub compares the SHA-256 digests before bridging any data. A missing digest from an earlier node requires a fresh copy. Each node hashes locally on the descriptor it will keep using, so verification costs disk reads without retransmitting the prefix.
+A machine may upgrade to authenticated QUIC. Failure leaves the SSH transport available. A stable machine ID can span transport replacement, so work tied to a session must check its lifetime even if the machine remains ready.
 
-Growing a yamux stream's window gives its peer more credit (used on bulk file transfers), and yamux keepalive treats any inbound frame as proof of liveness so bulk traffic queued ahead of a ping does not drop a slow SSH link. Writes are split at the frame limit shared by both peers so earlier releases can read them.
+Bulk traffic must not starve control messages. Flow credit bounds in-flight bytes. For a resumed copy, both nodes hash the prefix on the descriptors they will keep using. Resume only if both digests agree.
 
-An SSH machine's session may move to QUIC over UDP once the machine is ready (`machines.transport`), for streams that do not block each other: the node opens a one-time listener that only the hub's pinned key and token can use, and the session moves without dropping a stream. Any failure leaves the machine on yamux, silently ([02](features/02-multi-machine-transport.md)). Both the QUIC helper and the WebRTC helper use per-stream / per-lane byte credit across their shared stdio pipes so one stalled transfer never blocks sibling streams, datagrams, or cancellations.
+A [SQLite edit](features/50-database-viewer.md) names the file observed by the pane. The path and file identity travel together so a node that only accepts a bare path rejects the edit.
 
 ## Event channels
 
-Every page holds `/ws`, the backend half's event channel; the desktop shell holds `/api/ui/ws`, the UI half's (settings, keybindings, Web Apps). Each event type has an owner in `backend/kernel/ownership.ts`. A message about a machine or a plugin reaches a page only when its user may read it as a request would be let through.
+The backend publishes workspace events on `/ws`. The local shell follows UI events on `/api/ui/ws`. Revoking a device closes its sessions and releases subscriptions.
 
-The server never sends user-facing text: it sends codes, which the UI translates ([12](features/12-internationalization.md)).
+The desktop event, settings, chat and terminal channels share a connection lifecycle. Each attempt owns its callbacks. Disconnecting may schedule a retry. Explicit shutdown cancels it and discards queued commands. A reconnect invalidates pending reads even when a machine ID is reused.
+
+Reconcile snapshots with events by revision. On a gap, request a fresh snapshot. The desktop and phone share this rule for [chat](features/37-agent-chats.md).
+
+Capture the target, revision and session when the user confirms a write. Recheck them after asynchronous work. A lost acknowledgement can follow a successful commit. Reconcile from durable state before another decision. The [editor](features/28-file-explorer.md#an-interrupted-save) and [Git](features/31-git.md) share that working-copy lifetime.
+
+## Renderer and plugin lifetimes
+
+A window owns the plugin registry. Each activation owns its subscriptions, pending work and service publications. Retire the old activation before calling cleanup. Loading a replacement with the same ID cannot revive the previous instance. A listener waiting for a service follows the current publication. An action already confirmed against the previous provider cannot transfer to the replacement.
+
+The desktop renderer, session views and shared controls read one [active language](features/13-settings-and-appearance.md#appearance) per window. Each client loads only the catalogs it needs.
+
+[Plugin settings](features/13-settings-and-appearance.md#the-settings-tab) and search use the current catalog without forcing lazy modules to load. Menus, shortcuts and inspection resolve operations against the same live scope. The [desktop inspector](reference.md#local-layout-inspection) binds reads to the visible workspace and requires separate consent for pane activity and changes.
 
 ## Terminals
 
-A machine's terminals live in its terminal core on `<run>/hc.sock`, which speaks the hc protocol ([21](features/21-terminal-core.md)). By default it is the node's own: the node serves the protocol, and one detached `pty-holder` per terminal ([native/pty-holder](../native/pty-holder/README.md)) holds its PTY and process group, so terminals outlive the node and the next node adopts them. herdr-core is a fallback that a future release removes. Whichever core answers on the socket is adopted, since starting the other over it would leave its terminals unreachable; with none, live `pty-holder`s make it the node's own, else `machines.terminalCore` chooses.
+The [terminal core](features/21-terminal-core.md) owns the machine’s terminals on `<run>/hc.sock`. In the built-in core, a holder owns each PTY. Record explicit termination before stopping a kept program so adoption cannot accidentally restart it. A status snapshot cannot establish that a service is safe to stop.
 
-Clients that draw terminals themselves use the WebSocket `/api/v1/term` ([22](features/22-terminal-protocol.md)): JSON for calls and events, binary frames for each terminal's bytes, with credit the client returns as it draws them, which bounds what is on its way.
-
-- A channel that outlives the request that opened it (`/api/v1/term`, the chat WebSocket, `/ws`) acts with its user's level on the machine each message names, asked then and again whenever the grants change (`backend/kernel/access/caller.ts`); a grant taken away also ends what the channel holds.
-- The product's own terminals (the chat host's) are left out of everything clients see by their reserved name and label together (`hidden` of `backend/shared/proto/agentproto/hidden.ts`), never by the label alone, which any program can set.
+The [terminal protocol](features/22-terminal-protocol.md) carries control messages and binary terminal data. Clients return credit as output is drawn. Desktop and mobile use the same [emulator](features/26-web-terminals.md) and input encoding. Background readers must avoid history requests that can scroll a live alternate screen.
 
 ## Chats
 
-A machine's chat host (`veldr chat-host`) runs coding agents headless and keeps their conversations ([37](features/37-agent-chats.md)). It is a hidden terminal of the terminal core, so it lives as the user's terminals do while nodes, ssh sessions and hubs come and go; nothing on the machine listens for the hub. A page has one WebSocket to its hub (`/api/p/chat/ws`); the hub opens a `plugin` stream per connection to the host's `chat.sock` and speaks `chatproto` to it; the host drives each agent through its adapter: Claude Code through Anthropic's Agent SDK, which machines fetch on use and no executable carries, Codex's app-server, and ACP agents.
+The [chat host](features/37-agent-chats.md) runs coding agents headless in a hidden terminal, keeping sessions alive across connection and node replacement. Recognition requires both reserved name and label. A program can set its own label. Terminal listings, agent detection and history use the same exclusion rule.
 
-The hub decides whether a chat has been handed over from a single durable link. For a collaboration session the link belongs to the transaction that moves pending messages and worker ownership. Standalone chats use the hub's chat handover store. A failure to notify a worker after commit cannot undo that transfer ([47](features/47-agent-collab.md#session-supersession-and-handover)).
+Node generations serialize host transitions through the instance runtime lock. During handover, only the hub publishes a successor. If the acknowledgement is lost, it consults durable state before deciding whether to continue.
+
+## Diagnostic evidence
+
+The window records local faults before the [Output plugin](features/56-diagnostic-evidence.md) starts. The plugin owns its subscriptions and remote reads. Changing sessions discards pending requests, cached remote entries and the preview together.
+
+The hub, node, shell and renderer have independent clocks. Only the initiating window can associate a matching observation with one of its actions. Keep correlation outside the feature payload so it cannot change the request or identify a user. The hub, shell and renderer share the [same redaction rules](../packages/redaction/src/index.ts).
 
 ## Compatibility across releases
 
-- Hub and node ship together, and there is no version negotiation, but a hub meets nodes of other releases: an earlier node until one of its build takes over, and a node several hubs of different builds share. `agentproto` grows only by added ops, actions and fields, never reused, and a hub treats the refusal of something new as "not served here" and falls back (watches poll, the session stays on yamux).
-- hublink connects clients and hubs of different releases: each protocol version's framing, Noise IK handshake and hello codecs are frozen once released, and new functionality is a hello capability. The backend half's API is versioned (`HUBLINK_API_VERSION`): `spec/hub-api/snapshot.json` records it, and `make check` requires a version bump for a breaking removal or change.
-- A newer node adopts the terminals an older one left: the `pty-holder`'s wire protocol (`native/pty-holder/protocol.h`, its HELLO `v`), the exit record it leaves beside its socket (`PTY_HOLDER_EXIT_SUFFIX`, its line's format) and the node's terminal core's database migrations (`backend/machine/termcore/store.ts`) are contracts across releases.
-- A chat host makes way only for a node of a newer build, never an older one, so hubs of different builds on one machine do not take turns.
+The [terminal core](features/21-terminal-core.md#removing-herdr-core) must recognize and adopt a running herdr-core without disrupting its terminals. A valid live session takes precedence over starting a different implementation.
+
+Other components can require a coordinated upgrade. A mismatch must never weaken authentication or turn a conditional write into an unchecked one. If a peer cannot enforce a precondition, refuse the operation. The files plugin owns saves from both the text editor and Git working-tree views. When a save loses its acknowledgement, [the working copy](features/28-file-explorer.md#an-interrupted-save) owns reconciliation.
+
+Upgrades must protect existing data and active work. Terminal adoption depends on the holder identity, exit record and database migrations. A busy chat host can defer replacement until it signals idle.

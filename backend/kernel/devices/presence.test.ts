@@ -4,7 +4,6 @@
 import { describe, expect, test } from 'bun:test';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { generateHpkeKeyPair } from '#shared/push/index.ts';
-import { Access } from '../access/index.ts';
 import { channelPair, type Message } from '../channel.ts';
 import { Pages, type Page } from '../pages.ts';
 import { memoryAudit, waitFor } from '../testing.ts';
@@ -67,7 +66,6 @@ function fakeClock(start = 1_700_000_000_000) {
 async function createRig(opts: { users?: string[] } = {}) {
   const clock = fakeClock();
   const users = opts.users ?? ['owner'];
-  const access = new Access(users.map((u) => ({ subject: u, tag: '*', level: 'operate' as const })));
   const devices = new PairedDevices({ now: clock.now });
   const phones = new Map<string, ReturnType<PairedDevices['register']>>();
   for (const user of users) {
@@ -92,7 +90,6 @@ async function createRig(opts: { users?: string[] } = {}) {
     hubId: 'hub_1',
     hubName: () => 'studio',
     devices,
-    access,
     relay: () => RELAY,
     inUse: () => [],
     presence,
@@ -115,7 +112,7 @@ async function createRig(opts: { users?: string[] } = {}) {
   const termNote = (terminal: string, status: string) => {
     notifier.agent({ m: 'm1', data: { agent: 'codex', agent_status: status, display_agent: 'codex', terminal, title: 'zsh' } });
   };
-  return { clock, access, devices, phones, presence, notifier, sent, chatNote, termNote };
+  return { clock, devices, phones, presence, notifier, sent, chatNote, termNote };
 }
 
 describe('PresenceArbitrator helpers', () => {
@@ -510,8 +507,8 @@ describe('PresenceArbitrator & HubPushNotifier', () => {
       return { send: (m: object) => b.send(JSON.stringify(m)), close: () => b.close(), page: () => page! };
     };
 
-    const desk = connectPage({ client: 'desktop', level: 'admin', who: {}, deviceClass: 'desktop' });
-    const mobile = connectPage({ client: 'remote', level: 'operate', who: { user: 'owner' }, deviceClass: 'mobile' });
+    const desk = connectPage({ client: 'desktop', who: {}, deviceClass: 'desktop' });
+    const mobile = connectPage({ client: 'remote', who: { user: 'owner' }, deviceClass: 'mobile' });
 
     desk.send({ t: 'active', idle: 0, focused: true, screenLocked: false, mobilePolicy: 'suppress_when_desktop_active' });
     mobile.send({ t: 'active', idle: 0, focused: true });

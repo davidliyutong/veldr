@@ -1,34 +1,49 @@
 # 50 · Database viewer
 
-The `databases` plugin (off by default) shows tables and rows of PostgreSQL, MySQL and MongoDB servers the hub host reaches, and of SQLite files on any machine, in a pane beside the terminals, and changes one row at a time without overwriting a change made meanwhile.
-
 ## Context
 
-The programs people and coding agents run keep their state in databases: SQLite files on the machines (an application's `*.db`, a browser's `History`, an agent's own store) and database servers. Looking at a row otherwise takes a client installed somewhere and credentials typed again in a terminal. Routes: [reference](../reference.md#database-viewer).
+The [viewer](../reference.md#database-viewer) opens PostgreSQL, MySQL and MongoDB connections from the hub and SQLite files on their own machines. This keeps server credentials off machines and avoids copying an entire live database over SSH. Synchronous SQLite work on a large table or a stalled mount can still delay other requests on that node.
 
 ## Decisions
 
-- **Servers are opened by the hub, never from the machines.** Each machine would otherwise get the decrypted credentials; on the hub host they are decrypted only where they are used. Sessions are reused per connection and bounded in number and idle time (`sessions.ts`).
-- **Credentials sealed on the hub host and bound to their server.** Passwords, MongoDB's auth source and a TLS certificate authority are sealed (AES-256-GCM, HKDF from the hub's `databases.key`) with the connection's id, engine, host, port, database and user as associated data (`crypto.ts`), in a file of their own beside the metadata. An edit that moves a connection to another engine, host or port without a new password clears it (`store.ts`), so a password never follows a connection to another server. Rejected: the settings file (plain JSON people edit and back up) and the vault ([30](30-variable-vault.md), environment variables for agents behind the user's passphrase).
-- **The layout holds no secret.** A pane's leaf is a saved connection's id or `{source: 'sqlite', path}` and nothing else, since every client of the machine shares the layout. The table, page, filters and sort are kept per window, not in the layout.
-- **SQLite files are read where they are, by the node** (`node:sqlite`, `machine.ts`): copying a database to the hub would move it whole over ssh, be stale at once and need an upload back. `node:sqlite` is synchronous, so a page of a very large table or a file on a stuck mount holds the node's thread until it returns.
-- **Read-only unless asked, on both sides.** A SQLite file opens read-only; the pane's Enable Editing sends `allowWrite` with each change, and the hub and the node each refuse a change without it. The switch belongs to the pane and is not kept, because changing a file is a choice made each time: a restored pane, or one shown to another client, starts read-only. A connection can be read-only too (enforced by its driver), views are read-only, and a `view`-level user changes nothing.
-- **A SQLite file is told by its header, not its name.** Names miss databases (`History`, `Cookies`, `*.vscdb`) and take other `.db` files (Berkeley DB, `Thumbs.db`) for SQLite; the node checks SQLite's 16-byte signature before opening. The explorer's menu, built before any byte is read, offers the viewer for `*.db`, `*.sqlite` and `*.sqlite3` as a hint. The editor pane, which holds the bytes already (or asks the file route for the first 16 of a file too large to edit), offers to turn itself into the viewer of that file in place, rather than open a new tab and leave an editor that shows nothing. Rejected: the hub marking SQLite files in the file route's answers, which would inspect every file the editor, previews and downloads read.
-- **Rows are addressed by a key the database keeps unique and never NULL.** For SQLite: a primary key whose columns are NOT NULL, the rowid's alias, else the rowid (`drivers/sqlite.ts`). A table without one is not edited row by row.
-- **Changes never overwrite a change made meanwhile, even on truncated large cells.** Row queries cap each cell preview (`MAX_CELL_PREVIEW_BYTES = 64 KiB`) and total page payload (`16 MiB`) so a page of multi-megabyte `BLOB`/`TEXT` columns cannot exhaust hub or node memory; oversized cells return `{ truncated: true, byteLength, sha256, preview }` and can be loaded or exported individually via the `/cell` endpoint under separate caps. A save or delete sends non-truncated columns as read and truncated columns as `{ truncated: true, sha256, byteLength }`: within the same transaction, the driver re-reads the row by unique key, verifies every truncated column's SHA-256 digest and byte length before executing the write, and rolls back with `409 conflict` (carrying the current row) on any mismatch or if a key matches several rows. In the row editor, truncated cells stay read-only until the user loads the full value; rows whose primary key column itself is truncated cannot be edited or deleted. A delete of several rows is one transaction, all or none. MongoDB has no transaction outside a replica set, so its driver checks every document first and then deletes with the same checks in one `deleteMany` (`drivers/mongodb.ts`); a document changed between the two stays, and the count says so. The refusal is the kit's one-line notice with Reload Latest Row ([52](52-ui-components.md#feedback)), the row as it is now in a block under it, where the edit can be compared with it before reloading: a notice is one line and a row's values are many. Not the kit's conflict notice: it offers Use Mine, which the check exists to refuse, and speaks of another client's edit of the same field rather than another session's write to the database.
-- **The database's own messages reach the user as they are.** The plugin's failures are codes translated in the UI (AGENTS.md rule 3); what the engine says (a broken constraint, a query it cannot run, a refused sign-in) is external text, passed on sanitized (no user part of a URI, bounded length) as the error's `detail`.
-- **The pane's actions are its header's; its filters one line under it.** The table shown sits beside the pane's title and what acts on it (the sidebar, Enable Editing, Add Row, Refresh, Disconnect) folds into the header's "⋯" as the pane narrows, rather than a toolbar of its own repeating the title. The filters stay one line that never wraps: the conditions that do not fit go behind "+N conditions", whose menu removes them, so the grid never moves down as filters are added.
-- **The sidebar stays at the pane's left and is hidden from the header.** A narrow pane used to stack it above the grid, which then lost the height that matters; whether to give it the width is the user's choice, kept by the browser.
-- **The grid is a table of its own, not the kit's `Table`.** Its columns are the data's, dozens of them as wide as their values and scrolled sideways under row numbers that stay in view, where the kit's rows share the width among columns of set widths; each cell has its own menu (copy it, filter by it) where the kit's rows have one; and a plain click on a cell leaves its text to select while a double click edits the row, where the kit's click opens it. It keeps the kit's selection model and marquee, and one `TooltipTargets` shows every cut value whole ([52](52-ui-components.md)).
-- **The connection and the row stay dialogs.** A connection has many fields and a secret; a row has a field per column. A connection says under each field what must be filled once it was left empty or Save was pressed; a column's NULL is a switch, since it applies to the field at once.
-- **Non-goals:** a SQL console (statements of the user's own would bypass the read-only default, the parameters and the bounds; terminals have each engine's client), schema changes, bulk edits, imports and exports, other engines, connections made from the machines.
+### Connections and editing
 
-## Invariants
+Store credentials separately from connection metadata. Derive a key per entry from the hub's private database key and bind the encrypted credentials to the connection ID, engine, address, database and user. Changing engine, host or port clears an existing password unless the user supplies a replacement. Keep credentials out of summaries, settings and [layouts](22-terminal-protocol.md#the-layout-document).
 
-- Every value is bound as a parameter and every identifier checked against the introspected schema (`query.ts`, the drivers).
-- Credentials never appear in a layout, a setting or a route's answer; a connection's summary says only whether a password is set.
-- A node of an earlier release does not delete several SQLite rows at once or fetch single cells on demand: the hub answers `outdated` until a node of this build takes over.
+Treat the connection list and sealed credentials as one snapshot. A partial or invalid reload leaves the last complete list available for display only. Saving from an incomplete list could erase another connection or its credentials.
+
+A pane stores only a connection ID or SQLite path in the layout. Keep queries and selection local to the window. Restore a query only after the schema confirms its target. SQLite paths can repeat across machines, so a path alone cannot identify a saved query. A reconnect or identity change invalidates pending reads. Refreshing connection metadata cannot resubmit a query or edit.
+
+Bound [sessions](../deployment.md#remote-resources) by count and idle time. Testing a connection needs a fresh driver to check the saved settings. It shares the same limit until it closes. Changing a connection retires its pool, including a pool still opening. Requests already executing finish on their original driver.
+
+Check a SQLite file's signature because filenames can misidentify databases. Recheck the node's path and header even after the [editor](28-file-explorer.md) has recognized a file. Converting an editor pane requires the same document through plugin loading and any layout retry.
+
+SQLite opens read-only. Enabling edits belongs to one pane and file. Check that choice at both hub and node on each write. A reused or restored pane starts fresh. A replacement at the same path might contain identical rows. Require the file identity observed by the editing pane so a refresh in another window cannot authorize a stale write. Nodes unable to verify that identity support browsing only. Views and connections configured read-only reject writes. Use a read-only database account for an independent restriction.
+
+### Exact values and bounded reads
+
+Use structured queries with bound values and schema-checked identifiers. A SQL console would bypass those limits. Keep the original value when filtering by a cell. Formatting can make a string look like a number or JSON object. Preserve strings in mixed MongoDB columns and reject numeric inputs that cannot round-trip. Carry large SQLite and MySQL integers as decimal strings, including inserted keys.
+
+Bound both cell previews and total page size. An oversized cell needs a separately bounded read before editing. Verify its digest against the preview. A truncated key prevents editing or deleting the row. If an older node lacks individual cell reads or batch deletion, require an upgrade.
+
+A wide, horizontally scrolling grid needs selectable cell text and cell-specific actions. Preserve the [shared selection model](52-ui-components.md#selection) while allowing columns to exceed the viewport.
+
+### Concurrent changes
+
+Require a unique, non-null row identity for updates and deletes. SQLite can use an eligible primary key or the rowid. Include generated columns in original values but never assign them.
+
+Compare the original row again at the database, including byte length and SHA-256 for truncated cells. A conflict must let the user compare and reload the current row without forcing an overwrite. A delete confirmation expires with its query page or connection, even if the same keys reappear.
+
+PostgreSQL and MySQL can match different strings under the column collation. Compare exact values under a row lock inside the write transaction. SQLite also checks for ambiguous or differently cased matches. Keep ordinary browsing under the database's comparison rules.
+
+MySQL can accept rollback after changing a nontransactional table. Pin the target's definition inside the write transaction before checking its engine and keys. Require transaction support for writes. Triggers affecting other tables can still leave side effects.
+
+Use simple collation for MongoDB key lookups and mutation predicates. Distinguish missing fields from nulls and scalars from array members. Require a new field to remain absent. Bound the expanded BSON predicate before deleting any rows because a short digest can stand for a large value.
+
+### Batch deletion
+
+Use a transaction for SQL batches and one snapshot transaction on MongoDB replica sets and routers. Never retry an uncertain commit as independent writes. Standalone MongoDB checks the selection before a conditional deletion, but a concurrent change can reduce the number deleted. Report the actual count.
 
 ## Security
 
-Guardrails (`operate` for every change, audit without values, credentials refused to the file routes, the node's path guard and header check): [SECURITY.md](../../SECURITY.md#database-viewer-pluginsdatabasesenabled-default-off). The UI's detection only proposes the viewer; the head of a file is read through the file route and its guards.
+Keep cell values out of audit events. Protect both the encrypted credentials and the local key when backing up hub data. Bound and sanitize engine errors before display. See [database security](../../SECURITY.md#database-viewer-pluginsdatabasesenabled-default-off) for credential protection and recovery after interrupted writes.

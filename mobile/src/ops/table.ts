@@ -1,16 +1,4 @@
-// Single declarative Mobile v1 Operation Table (PLAN.md §8.4).
-//
-// Every permitted mobile operation is declared ONCE here with its:
-//   - TypeScript parameter contract (`MobileOpParams`)
-//   - Bounded queue assignment (`control` | `terminal` | `poll`)
-//   - Non-idempotent reconnect-safety category (`approval` | `chat` | `terminal` | `session`)
-//   - Default target id & uncertain-action summary derivation
-//   - Hub wire transport dispatch (HTTP route, `/ws`, `/api/p/chat/ws`, `/api/v1/term`)
-//
-// `allowlist.ts`, `client.ts`, `hubLink.ts` and `chat/connection.ts` all derive
-// their allowlist, queue routing, quarantine rules, types, and dispatch directly
-// from this table.
-
+// Each supported operation declares its parameters, queue and recovery policy here.
 import type { UncertainActionRecord } from '../storage/idb.ts';
 import { HubOpError } from './hubTypes.ts';
 
@@ -586,31 +574,50 @@ const _MOBILE_OP_TABLE = {
   }),
 } satisfies Record<keyof MobileOpParams, MobileOpSpec>;
 
-export type MobileAllowedOp = keyof typeof _MOBILE_OP_TABLE;
-export const MOBILE_OP_TABLE: Readonly<Record<MobileAllowedOp, MobileOpSpec>> = _MOBILE_OP_TABLE;
-export type MobileHubOp = Extract<MobileAllowedOp, `hub.${string}`>;
-export type MobileMachineOp = Extract<MobileAllowedOp, `machines.${string}`>;
-export type MobileInboxOp = Extract<MobileAllowedOp, `inbox.${string}`>;
-export type MobileChatOp = Extract<MobileAllowedOp, `chat.${string}`>;
-export type MobileTerminalOp = Extract<MobileAllowedOp, `terminal.${string}`>;
-export type MobilePushOp = Extract<MobileAllowedOp, `push.${string}`>;
-export type MobileAgentsOp = Extract<MobileAllowedOp, `agents.${string}`>;
+export type MobileOpName = keyof typeof _MOBILE_OP_TABLE;
+export const MOBILE_OP_TABLE: Readonly<Record<MobileOpName, MobileOpSpec>> = _MOBILE_OP_TABLE;
+export function isMobileOp(op: string): op is MobileOpName {
+  return Object.hasOwn(MOBILE_OP_TABLE, op);
+}
+export function queueKindOf(op: MobileOpName): MobileQueueKind {
+  return MOBILE_OP_TABLE[op].queue ?? 'control';
+}
+export type MobileHubOp = Extract<MobileOpName, `hub.${string}`>;
+export type MobileMachineOp = Extract<MobileOpName, `machines.${string}`>;
+export type MobileInboxOp = Extract<MobileOpName, `inbox.${string}`>;
+export type MobileChatOp = Extract<MobileOpName, `chat.${string}`>;
+export type MobileTerminalOp = Extract<MobileOpName, `terminal.${string}`>;
+export type MobilePushOp = Extract<MobileOpName, `push.${string}`>;
+export type MobileAgentsOp = Extract<MobileOpName, `agents.${string}`>;
 
 /** Operations whose parameter object may be omitted (accepts `{}`). */
 export type EmptyParamOp = {
-  [K in MobileAllowedOp]: Record<string, never> extends MobileOpParams[K] ? K : never;
-}[MobileAllowedOp];
+  [K in MobileOpName]: Record<string, never> extends MobileOpParams[K] ? K : never;
+}[MobileOpName];
 
 // Compile-time bijection guard: every MobileOpParams key is in MOBILE_OP_TABLE and vice versa.
-type _ExactOpsDiff = Exclude<keyof MobileOpParams, MobileAllowedOp> | Exclude<MobileAllowedOp, keyof MobileOpParams>;
+type _ExactOpsDiff = Exclude<keyof MobileOpParams, MobileOpName> | Exclude<MobileOpName, keyof MobileOpParams>;
 const _assertExactOps: [_ExactOpsDiff] extends [never] ? true : never = true;
 void _assertExactOps;
 
-/** Recovers the mobile operation name for a persisted uncertain action record. */
-export function inferUncertainOp(item: UncertainActionRecord): MobileAllowedOp {
-  if (item.kind === 'chat') return 'chat.send';
-  if (item.kind === 'terminal') return 'terminal.input';
-  if (item.kind === 'session') return 'agents.choose';
-  if (typeof item.payload.questionId === 'string') return 'chat.answer';
-  return item.payload.decision === 'deny' ? 'chat.deny' : 'chat.approve';
+export function hasResendPayload(item: UncertainActionRecord): boolean {
+  return inferUncertainOp(item) !== undefined;
+}
+
+/** Only a complete, unambiguous review can authorize a retry. Never
+ * infer approval from a missing decision on a legacy or damaged row. */
+export function inferUncertainOp(item: UncertainActionRecord): MobileOpName | undefined {
+  const p = item.payload;
+  if (item.reviewOnly || !p) return;
+  if (item.kind === 'chat') return typeof p.text === 'string' ? 'chat.send' : undefined;
+  if (item.kind === 'terminal') return typeof p.data === 'string' || typeof p.bytes === 'string' ? 'terminal.input' : undefined;
+  if (item.kind === 'session') return typeof p.session === 'string' ? 'agents.choose' : undefined;
+  if (item.kind !== 'approval') return;
+  if (typeof p.questionId === 'string' && p.questionId && p.approvalId === undefined && p.decision === undefined) {
+    if (p.cancelled === true || (p.answers && typeof p.answers === 'object' && !Array.isArray(p.answers))) return 'chat.answer';
+    return;
+  }
+  if (p.questionId !== undefined || typeof p.approvalId !== 'string' || !p.approvalId) return;
+  if (p.decision === 'deny') return 'chat.deny';
+  if (p.decision === 'approve' && !p.cancelled) return 'chat.approve';
 }

@@ -5,7 +5,7 @@
 import type { ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { ChevronLeft } from 'lucide-react';
-import { IconButton } from '../../../../web/src/ui/IconButton.tsx';
+import { IconButton } from '@workspace/ui/IconButton';
 import { useI18n } from '../i18n/index.tsx';
 import { useLayout } from '../lib/layout.tsx';
 import { HOME } from './nav.ts';

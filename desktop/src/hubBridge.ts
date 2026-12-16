@@ -24,15 +24,8 @@ import {
 } from './browserCdp';
 import type { BrowserExtractor } from './browserExtractor';
 
-export const BROWSER_RPC_METHODS = {
-  list: 'browser.list',
-  read: 'browser.read',
-  act: 'browser.act',
-  takeover: 'browser.takeover',
-  reauthorize: 'browser.reauthorize',
-  takeoverStatus: 'browser.takeoverStatus',
-  cancel: 'browser.cancel',
-} as const;
+import { BROWSER_RPC_METHODS } from './browserRpcMethods';
+export { BROWSER_RPC_METHODS };
 
 export const BROWSER_TAKEOVER_EVENT = 'browser.takeover';
 const MAX_INFLIGHT_RPCS = 32;

@@ -4,8 +4,7 @@
 // PWA's own client code (mobile/src: its WebCrypto device keys, WSS
 // transport, Noise IK, hublink multiplexer and operations), run in Node: it
 // lists the local machine's terminals, attaches one, types a command and
-// reads its output from a real terminal core; the Hub refuses it a route
-// outside the mobile operation set.
+// reads its output from a real terminal core, then lists the same machine’s files.
 
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -87,13 +86,11 @@ test('a phone paired as mobile works a terminal of the hub through its WSS endpo
     // The desktop sees what the phone typed.
     await term.waitScreen(shell.address, /mobile-42/);
 
-    // A route outside the mobile operation set: refused by the hub.
     const files = await hublinkRequest(session.mux, hubHost(instance.hubId, paths.slug), {
       method: 'GET',
       path: '/api/m/local/list?path=/',
     });
-    expect(files.status).toBe(403);
-    expect((files.json() as { error?: string }).error).toBe('device_class_denied');
+    expect(files.status).toBe(200);
 
     expect(ops.getUncertainActions()).toEqual([]);
     expect(session.closed).toBe(false);

@@ -17,12 +17,15 @@ import {
   lanesForKind,
 } from './frame';
 import { createMemoryTransportPair } from './memory';
+import { MAX_PENDING_MESSAGES } from './transport';
 import {
   DEFAULT_MAX_SESSION_REASSEMBLY_BYTES,
   DEFAULT_MAX_SESSION_RECV_BYTES,
   DEFAULT_MAX_STREAM_RECV_BYTES,
   Multiplexer,
+  type MuxOptions,
   type MuxStream,
+  type OpenStreamOptions,
 } from './mux';
 
 const seqBytes = (len: number, seed = 1) => Uint8Array.from({ length: len }, (_, i) => (i * 13 + seed) & 0xff);
@@ -59,18 +62,93 @@ describe('L1 frame codec & fragmentation', () => {
   });
 });
 
+type Limits = Omit<MuxOptions, 'role' | 'onStream'>;
+
+function manualStreams(options: Limits = {}) {
+  const { client, server, link } = createMemoryTransportPair({ manualDelivery: true });
+  let accepted!: MuxStream;
+  const sMux = new Multiplexer(server, { role: 'responder', ...options, onStream: (stream) => (accepted = stream) });
+  const { initialStreamWindow, maxFrameBytes } = options;
+  const cMux = new Multiplexer(client, { role: 'initiator', initialStreamWindow, maxFrameBytes });
+  function open(opts?: OpenStreamOptions) {
+    const stream = cMux.openStream(opts);
+    link.flushAll();
+    expect(accepted.id).toBe(stream.id);
+    return { stream, peer: accepted };
+  }
+  return { open, client, server, link, sMux };
+}
+
+function cancellations(...streams: MuxStream[]) {
+  const seen: number[][] = [];
+  for (const stream of streams) stream.onCancel((code) => seen.push([stream.id, code]));
+  return seen;
+}
+
+function channelReplies(limits: Limits = {}) {
+  const { client, server } = createMemoryTransportPair();
+  const received: number[] = [];
+  const sMux = new Multiplexer(server, {
+    role: 'responder',
+    ...limits,
+    onStream(stream) {
+      stream.onMessage((m) => {
+        received.push(m.byteLength);
+        void stream.send(Buffer.from(String(m.byteLength)), { fin: true });
+      });
+    },
+  });
+  const { initialStreamWindow, maxFrameBytes } = limits;
+  const cMux = new Multiplexer(client, { role: 'initiator', initialStreamWindow, maxFrameBytes });
+  const open = () => cMux.openStream({ kind: 'channel' });
+  async function transfer(size: number) {
+    const stream = open();
+    const reply = Promise.withResolvers<string>();
+    stream.onMessage((m) => reply.resolve(Buffer.from(m).toString()));
+    stream.onCancel((code, reason) => reply.reject(new Error(`unexpected cancel (${code}): ${reason}`)));
+    const [result] = await Promise.all([reply.promise, stream.send(seqBytes(size), { fin: true })]);
+    expect(result).toBe(String(size));
+    expect(received).toEqual([size]);
+  }
+  return { sMux, open, transfer, received };
+}
+
 describe('L1 Multiplexer', () => {
+  test('delivers late FIN and cancellation once, suppressing a queued FIN on cancel', async () => {
+    const { open, sMux } = manualStreams({ maxFrameBytes: 128, initialStreamWindow: 8 });
+    const calls: string[] = [];
+    const payload = seqBytes(260);
+    const late = open({ payload, fin: true }).peer;
+    expect(late.openPayload).toEqual(payload);
+    late.onMessage(() => {}); // The bridge registers the message handler first.
+    late.onEnd(() => calls.push('replaced'));
+    late.onEnd(() => calls.push('end'));
+
+    const cancelled = open({ fin: true }).peer;
+    cancelled.onEnd(() => calls.push('cancelled end'));
+    cancelled.cancel(CancelCode.REFUSED, 'first');
+    cancelled.cancel();
+    cancelled.onCancel(() => calls.push('replaced'));
+    cancelled.onCancel((code, reason) => calls.push(`${code} ${reason}`));
+    expect(calls).toEqual([]);
+    await Promise.resolve();
+    expect(calls).toEqual(['end', `${CancelCode.REFUSED} first`]);
+    late.onEnd(() => calls.push('again'));
+    cancelled.onCancel(() => calls.push('again'));
+    await Promise.resolve();
+    expect(calls).toHaveLength(2);
+    sMux.close();
+  });
+
   test('fragments and reassembles multi-frame messages and rejects > maxMessageBytes', async () => {
     const { client, server, link } = createMemoryTransportPair();
     const serverGot: Uint8Array[] = [];
     const clientGot: Uint8Array[] = [];
 
+    const limits = { maxFrameBytes: 1024, maxMessageBytes: 100_000, maxStreamRecvBytes: 200_000, maxSessionReassemblyBytes: 200_000 };
     const sMux = new Multiplexer(server, {
       role: 'responder',
-      maxFrameBytes: 1024,
-      maxMessageBytes: 100_000,
-      maxStreamRecvBytes: 200_000,
-      maxSessionReassemblyBytes: 200_000,
+      ...limits,
       onStream(st) {
         st.onMessage((m) => {
           serverGot.push(m);
@@ -78,14 +156,7 @@ describe('L1 Multiplexer', () => {
         });
       },
     });
-    const cMux = new Multiplexer(client, {
-      role: 'initiator',
-      maxFrameBytes: 1024,
-      maxMessageBytes: 100_000,
-      maxStreamRecvBytes: 200_000,
-      maxSessionReassemblyBytes: 200_000,
-    });
-
+    const cMux = new Multiplexer(client, { role: 'initiator', ...limits });
     const stream = cMux.openStream({ kind: 'upload' });
     const clientReceived = Promise.withResolvers<void>();
     stream.onMessage((m) => {
@@ -116,53 +187,34 @@ describe('L1 Multiplexer', () => {
   });
 
   test('enforces bounded session reassembly buffer and cancels offending stream with OVERFLOW', () => {
-    const { client, server, link } = createMemoryTransportPair({ manualDelivery: true });
-    const serverStreams = new Map<number, MuxStream>();
-    const serverCancels: Array<[number, number]> = [];
-    const clientCancels: Array<[number, number]> = [];
-
-    const sMux = new Multiplexer(server, {
-      role: 'responder',
+    const { client, open, sMux, link } = manualStreams({
       maxFrameBytes: 512,
       maxSessionReassemblyBytes: 1000,
       maxStreamRecvBytes: 5000,
       maxSessionRecvBytes: 10_000,
-      onStream(st) {
-        serverStreams.set(st.id, st);
-        st.onCancel((code) => serverCancels.push([st.id, code]));
-      },
     });
-    const cMux = new Multiplexer(client, { role: 'initiator', maxFrameBytes: 512 });
+    const a = open();
+    const b = open();
+    const serverCancels = cancellations(a.peer, b.peer);
+    const clientCancels = cancellations(a.stream, b.stream);
+    expect(sMux.stats().openStreams).toBe(2);
 
-    const s1 = cMux.openStream({ kind: 'request' });
-    const s2 = cMux.openStream({ kind: 'request' });
-    s1.onCancel((code) => clientCancels.push([s1.id, code]));
-    s2.onCancel((code) => clientCancels.push([s2.id, code]));
-    link.flushAll();
-    expect(serverStreams.size).toBe(2);
-
-    // Inject raw partial fragments (MORE=1) on s1 (600B) then s2 (600B -> exceeds 1000B session reassembly cap!)
-    client.lanes.control.send(encodeFrame(FrameType.DATA, FrameFlag.MORE, s1.id, 0, new Uint8Array(600)));
-    link.flushAll();
+    function fragment(stream: MuxStream, flags: number, bytes: number) {
+      client.lanes.control.send(encodeFrame(FrameType.DATA, flags, stream.id, 0, new Uint8Array(bytes)));
+      link.flushAll();
+    }
+    fragment(a.stream, FrameFlag.MORE, 600);
+    expect(sMux.stats().sessionReassemblyBytes).toBe(600);
+    fragment(b.stream, FrameFlag.MORE, 600);
+    expect(serverCancels).toEqual([[b.stream.id, CancelCode.OVERFLOW]]);
+    expect(clientCancels).toEqual(serverCancels);
     expect(sMux.stats().sessionReassemblyBytes).toBe(600);
 
-    client.lanes.control.send(encodeFrame(FrameType.DATA, FrameFlag.MORE, s2.id, 0, new Uint8Array(600)));
-    link.flushAll();
-
-    // Only s2 is cancelled with OVERFLOW; s1 stays open and finishes its message!
-    expect(serverCancels).toEqual([[s2.id, CancelCode.OVERFLOW]]);
-    expect(clientCancels).toEqual([[s2.id, CancelCode.OVERFLOW]]);
-    expect(sMux.stats().sessionReassemblyBytes).toBe(600);
-
-    const s1Got: Uint8Array[] = [];
-    serverStreams.get(s1.id)!.onMessage((m) => s1Got.push(m));
-    client.lanes.control.send(encodeFrame(FrameType.DATA, 0, s1.id, 0, new Uint8Array(100)));
-    link.flushAll();
-    expect(s1Got.length).toBe(1);
-    expect(s1Got[0]!.byteLength).toBe(700);
+    const received: number[] = [];
+    a.peer.onMessage((m) => received.push(m.byteLength));
+    fragment(a.stream, 0, 100);
+    expect(received).toEqual([700]);
     expect(sMux.stats().sessionReassemblyBytes).toBe(0);
-
-    cMux.close();
     sMux.close();
   });
 
@@ -332,102 +384,85 @@ describe('L1 Multiplexer', () => {
   });
 
   test('enforces per-stream and per-session recv buffer caps with OVERFLOW while keeping sibling streams healthy', () => {
-    const { client, server, link } = createMemoryTransportPair({ manualDelivery: true });
-    const serverStreams = new Map<number, MuxStream>();
-    const serverCancels: Array<[number, number]> = [];
-    const clientCancels: Array<[number, number]> = [];
-
-    const sMux = new Multiplexer(server, {
-      role: 'responder',
+    const { open, link, sMux } = manualStreams({
       initialStreamWindow: 10_000,
       maxStreamRecvBytes: 1500,
       maxSessionRecvBytes: 2200,
-      onStream(st) {
-        serverStreams.set(st.id, st);
-        st.pause(); // simulate stalled consumer
-        st.onCancel((code) => serverCancels.push([st.id, code]));
-      },
     });
-    const cMux = new Multiplexer(client, { role: 'initiator', initialStreamWindow: 10_000 });
+    const a = open();
+    const b = open();
+    const c = open();
+    for (const { peer } of [a, b, c]) peer.pause();
+    const late = open();
+    const serverCancels = cancellations(a.peer, b.peer, c.peer, late.peer);
+    const clientCancels = cancellations(a.stream, b.stream, c.stream, late.stream);
 
-    const s1 = cMux.openStream({ kind: 'request' });
-    const s2 = cMux.openStream({ kind: 'request' });
-    const s3 = cMux.openStream({ kind: 'request' });
-    s1.onCancel((code) => clientCancels.push([s1.id, code]));
-    s2.onCancel((code) => clientCancels.push([s2.id, code]));
-    s3.onCancel((code) => clientCancels.push([s3.id, code]));
+    a.stream.trySend(new Uint8Array(1000));
     link.flushAll();
-
-    // 1. Per-stream cap (1500): s1 sends 1000B then 600B -> exceeds 1500 -> s1 closed with OVERFLOW
-    s1.trySend(new Uint8Array(1000));
+    expect(a.peer.recvBufferedBytes).toBe(1000);
+    a.stream.trySend(new Uint8Array(600));
     link.flushAll();
-    expect(serverStreams.get(s1.id)!.recvBufferedBytes).toBe(1000);
-    s1.trySend(new Uint8Array(600));
-    link.flushAll();
-    expect(serverCancels).toEqual([[s1.id, CancelCode.OVERFLOW]]);
-    expect(clientCancels).toEqual([[s1.id, CancelCode.OVERFLOW]]);
-    // Freed s1's buffered bytes immediately!
+    expect(serverCancels).toEqual([[a.stream.id, CancelCode.OVERFLOW]]);
+    expect(clientCancels).toEqual(serverCancels);
     expect(sMux.stats().sessionRecvBytes).toBe(0);
 
-    // 2. Per-session cap (2200): s2 buffers 1200B, then s3 buffers 1200B -> exceeds 2200 -> ONLY s3 closed!
-    s2.trySend(new Uint8Array(1200));
+    // The second buffered body fits on its stream but exceeds the session cap.
+    b.stream.trySend(new Uint8Array(1200), { fin: true });
     link.flushAll();
     expect(sMux.stats().sessionRecvBytes).toBe(1200);
-    s3.trySend(new Uint8Array(1200));
+    c.stream.trySend(new Uint8Array(1200));
+    link.flushAll();
+    // Without a listener even empty messages need a queue entry.
+    const empty = new Uint8Array();
+    for (let i = 0; i < MAX_PENDING_MESSAGES; i++) late.stream.trySend(empty);
+    link.flushAll();
+    expect(late.peer.closed).toBe(false);
+    late.stream.trySend(empty);
     link.flushAll();
     expect(serverCancels).toEqual([
-      [s1.id, CancelCode.OVERFLOW],
-      [s3.id, CancelCode.OVERFLOW],
+      [a.stream.id, CancelCode.OVERFLOW],
+      [c.stream.id, CancelCode.OVERFLOW],
+      [late.stream.id, CancelCode.OVERFLOW],
     ]);
+    expect(clientCancels).toEqual(serverCancels);
     expect(sMux.stats().sessionRecvBytes).toBe(1200);
 
-    // s2 is still completely healthy and delivers its buffered 1200B once resumed!
-    const s2Got: number[] = [];
-    serverStreams.get(s2.id)!.onMessage((m) => s2Got.push(m.byteLength));
-    serverStreams.get(s2.id)!.resume();
-    expect(s2Got).toEqual([1200]);
-    expect(sMux.stats().sessionRecvBytes).toBe(0);
-
-    cMux.close();
+    const received: Array<number | string> = [];
+    b.peer.onMessage((m) => received.push(m.byteLength));
+    b.peer.onEnd(() => received.push('end'));
+    b.peer.end();
+    link.flushAll();
+    expect(sMux.stats().openStreams).toBe(1);
+    expect(received).toEqual([]);
+    b.peer.resume();
+    expect(received).toEqual([1200, 'end']);
+    expect(sMux.stats()).toMatchObject({ sessionRecvBytes: 0, openStreams: 0 });
     sMux.close();
   });
 
-  test('flow credits are cumulative and monotonic even when arriving out of order', () => {
-    const { client, server, link } = createMemoryTransportPair({ manualDelivery: true });
-    let serverStream!: MuxStream;
-    const serverGot: number[] = [];
-
-    const sMux = new Multiplexer(server, {
-      role: 'responder',
-      initialStreamWindow: 1000,
-      onStream(st) {
-        serverStream = st;
-        st.pause();
-      },
-    });
-    const cMux = new Multiplexer(client, { role: 'initiator', initialStreamWindow: 1000 });
-
-    const s = cMux.openStream({ kind: 'upload' });
+  test('flow credits are cumulative and monotonic even when arriving out of order', async () => {
+    const { open, link, server, sMux } = manualStreams({ initialStreamWindow: 1000 });
+    const { stream, peer } = open({ kind: 'upload' });
+    peer.pause();
+    const sent = stream.send(seqBytes(2500));
+    stream.end();
     link.flushAll();
+    expect(peer.recvBufferedBytes).toBe(1000);
+    expect(await Promise.race([sent, Promise.resolve('pending')])).toBe('pending');
 
-    // Send 2500B with initial window = 1000B -> only 1000B sent initially!
-    let sendDone = false;
-    void s.send(seqBytes(2500)).then(() => (sendDone = true));
-    link.flushAll();
-    expect(sendDone).toBe(false);
-    expect(serverStream.recvBufferedBytes).toBe(1000);
-
-    // Inject cumulative CREDIT frames OUT OF ORDER: 2500 first, then stale 1500
-    server.lanes.control.send(encodeFrame(FrameType.CREDIT, 0, s.id, 0, encodeCreditPayload(2500n)));
-    server.lanes.control.send(encodeFrame(FrameType.CREDIT, 0, s.id, 0, encodeCreditPayload(1500n)));
-    serverStream.onMessage((m) => serverGot.push(m.byteLength));
-    serverStream.resume();
-    link.flushAll();
-
-    // Stale 1500 did NOT reduce credit; full 2500B message arrived!
-    expect(serverGot).toEqual([2500]);
-
-    cMux.close();
+    // The stale credit must not shrink the window before delivery resumes.
+    for (const credit of [2500n, 1500n]) {
+      server.lanes.control.send(encodeFrame(FrameType.CREDIT, 0, stream.id, 0, encodeCreditPayload(credit)));
+    }
+    const received: Array<number | string> = [];
+    peer.onMessage((m) => received.push(m.byteLength));
+    peer.onEnd(() => received.push('end'));
+    peer.resume();
+    link.flushLane('server', 'control');
+    link.flushLane('client', 'bulk');
+    // The final bytes used all remaining credit. FIN still arrives.
+    expect(received).toEqual([2500, 'end']);
+    await sent;
     sMux.close();
   });
 
@@ -496,73 +531,30 @@ describe('L1 Multiplexer', () => {
     expect(DEFAULT_MAX_SESSION_REASSEMBLY_BYTES).toBe(32 * 1024 * 1024);
     expect(DEFAULT_MAX_SESSION_RECV_BYTES).toBe(64 * 1024 * 1024);
 
-    const { client, server } = createMemoryTransportPair();
-    const sMux = new Multiplexer(server, {
-      role: 'responder',
-      onStream(st) {
-        st.onMessage((m) => {
-          void st.send(Buffer.from(String(m.byteLength)), { fin: true });
-        });
-      },
-    });
-    const cMux = new Multiplexer(client, { role: 'initiator' });
-
-    const st = cMux.openStream({ kind: 'channel' });
-    const reply = new Promise<string>((resolve, reject) => {
-      st.onMessage((m) => resolve(Buffer.from(m).toString('utf8')));
-      st.onCancel((code, reason) => reject(new Error(`unexpected cancel (${code}): ${reason}`)));
-    });
-
-    const payload = seqBytes(7 * 1024 * 1024, 3);
-    await st.send(payload, { fin: true });
-    expect(await reply).toBe(String(payload.byteLength));
-    expect(sMux.stats().sessionReassemblyBytes).toBe(0);
-    expect(sMux.stats().sessionRecvBytes).toBe(0);
-
-    cMux.close();
+    const { transfer, sMux } = channelReplies();
+    await transfer(7 * 1024 * 1024);
+    expect(sMux.stats()).toMatchObject({ sessionReassemblyBytes: 0, sessionRecvBytes: 0 });
     sMux.close();
   });
 
   test('fragmented message exceeding maxStreamRecvBytes cancels with OVERFLOW instead of deadlocking at cap', async () => {
-    const { client, server } = createMemoryTransportPair();
-    const got: number[] = [];
-    const sMux = new Multiplexer(server, {
-      role: 'responder',
+    const { transfer, open, received, sMux } = channelReplies({
       maxFrameBytes: 512,
       initialStreamWindow: 1000,
       maxStreamRecvBytes: 4000,
       maxSessionReassemblyBytes: 8000,
       maxSessionRecvBytes: 16_000,
       maxMessageBytes: 100_000,
-      onStream(st) {
-        st.onMessage((m) => {
-          got.push(m.byteLength);
-          void st.send(Buffer.from('ok'), { fin: true });
-        });
-      },
     });
-    const cMux = new Multiplexer(client, { role: 'initiator', maxFrameBytes: 512, initialStreamWindow: 1000 });
-
-    // Exact cap (4000 bytes) succeeds cleanly.
-    const exact = cMux.openStream({ kind: 'channel' });
-    const exactReply = new Promise<string>((resolve, reject) => {
-      exact.onMessage((m) => resolve(Buffer.from(m).toString('utf8')));
-      exact.onCancel((code, reason) => reject(new Error(`cancel (${code}): ${reason}`)));
-    });
-    await exact.send(seqBytes(4000), { fin: true });
-    expect(await exactReply).toBe('ok');
-    expect(got).toEqual([4000]);
-
-    // cap + 1 and cap + 2000 both fail promptly with OVERFLOW instead of stalling.
+    await transfer(4000);
     for (const size of [4001, 6000]) {
-      const over = cMux.openStream({ kind: 'channel' });
+      const over = open();
       const cancelled = new Promise<number>((resolve) => over.onCancel((code) => resolve(code)));
       void over.send(seqBytes(size), { fin: true }).catch(() => {});
       expect(await cancelled).toBe(CancelCode.OVERFLOW);
     }
+    expect(received).toEqual([4000]);
     expect(sMux.stats().sessionReassemblyBytes).toBe(0);
-
-    cMux.close();
     sMux.close();
   });
 });

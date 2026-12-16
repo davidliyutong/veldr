@@ -10,11 +10,14 @@
     "start": "electron .",
     "typecheck": "tsc --noEmit",
     "test": "node test.mjs",
-    "format": "prettier --write src build.mjs test.mjs junit-reporter.mjs electron-builder.cjs helper/build.mjs",
-    "format:check": "prettier --check src build.mjs test.mjs junit-reporter.mjs electron-builder.cjs helper/build.mjs"
+    "format": "prettier --config .prettierrc.json --write src build.mjs test.mjs junit-reporter.mjs electron-builder.cjs helper/build.mjs \"../packages/{desktop-contract,input}/src/**/*.ts\"",
+    "format:check": "prettier --config .prettierrc.json --check src build.mjs test.mjs junit-reporter.mjs electron-builder.cjs helper/build.mjs \"../packages/{desktop-contract,input}/src/**/*.ts\""
   },
   "devDependencies": {
     "@types/node": "26.6.6",
+    "@workspace/desktop-contract": "link:../packages/desktop-contract",
+    "@workspace/input": "link:../packages/input",
+    "@workspace/redaction": "link:../packages/redaction",
     "electron": "45.4.1",
     "electron-builder": "26.18.0",
     "esbuild": "0.28.2",

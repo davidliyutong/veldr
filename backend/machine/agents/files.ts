@@ -9,20 +9,13 @@ import { constants } from 'node:fs';
 import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
 import type { BigIntStats } from 'node:fs';
 import { posix } from 'node:path';
+import { sameFile, type FileId } from '#shared/host/regular.ts';
 import { folders, kindOf, type DirPool, type Kind } from '#machine/sys/dirnames.ts';
 import { openAtAsync, openNoLinksAsync } from '#machine/sys/fs.ts';
 
 /** How files are opened: read-only, without blocking, never as the
  * controlling terminal (Node's opens are close-on-exec). */
 const FILE_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOCTTY;
-
-/** A file as the system knows it: its device and inode. */
-export interface FileId {
-  dev: bigint;
-  ino: bigint;
-}
-
-export const sameFile = (a: FileId, b: FileId): boolean => a.dev === b.dev && a.ino === b.ino;
 
 /** An entry of a directory as readDir gives it. */
 export class DirEnt {

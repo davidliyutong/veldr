@@ -4,6 +4,14 @@
   // feature's machine side (machine.ts, machine/) runs under Bun only.
   "extends": "./tsconfig.base.json",
   "compilerOptions": { "types": ["node"] },
-  "include": ["shared", "kernel", "features", "hosts/common", "hosts/desktop"],
-  "exclude": ["**/*.test.ts", "**/testdata", "features/**/machine.ts", "features/**/machine"]
+  "include": [
+    "shared",
+    "kernel",
+    "../plugins/*/protocol.ts",
+    "../plugins/*/hub/**/*.ts",
+    "../plugins/*/shared/**/*.ts",
+    "hosts/common",
+    "hosts/desktop"
+  ],
+  "exclude": ["**/*.test.ts", "**/testdata", "../plugins/*/hub/__tests__", "../plugins/*/shared/__tests__"]
 }

@@ -11,6 +11,7 @@ import type { Dirs } from '#shared/host/hostdirs.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
+import { waitForResource } from '#shared/lib/wait.ts';
 import {
   Op,
   VERSION,
@@ -123,23 +124,34 @@ export class AgentSession implements MachineSession {
   /** Opens a stream towards the hub with header h and reads its reply
    * within timeoutMs; the stream and its reader after the reply. */
   async ask(h: Header, timeoutMs: number, signal?: AbortSignal): Promise<{ conn: Conn; reply: Reply }> {
-    const stream = await this.mux.open();
-    // Avoid unhandled 'error' events if the peer resets or timeout/abort
-    // destroys the stream after reader.release().
-    stream.on('error', () => {});
-    const reader = new Reader(stream);
-    const kill = () => stream.destroy(new Error('no answer'));
-    const t = setTimeout(kill, timeoutMs);
-    signal?.addEventListener('abort', kill, { once: true });
+    const deadline = new AbortController();
+    const t = setTimeout(() => deadline.abort(new Error('no answer')), timeoutMs);
+    const active = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+    let stream: MuxStream | undefined;
+    const stop = () => stream?.destroy();
     try {
+      // A mux may still grant a stream after the caller has gone. Reset it
+      // before sending any header, including at the handoff to this method.
+      stream = await waitForResource(
+        () => this.mux.open(),
+        active,
+        (late) => late.on('error', () => {}).destroy(),
+      );
+      stream.on('error', () => {}); // A peer reset can arrive after reader.release().
+      active.throwIfAborted();
+      active.addEventListener('abort', stop, { once: true });
+      const reader = new Reader(stream);
       await writeLine(stream, h);
-      return { conn: { stream, reader }, reply: await readLine<Reply>(reader) };
+      const reply = await readLine<Reply>(reader);
+      active.throwIfAborted();
+      return { conn: { stream, reader }, reply };
     } catch (e) {
-      stream.destroy();
+      stop();
+      active.throwIfAborted();
       throw e;
     } finally {
       clearTimeout(t);
-      signal?.removeEventListener('abort', kill);
+      active.removeEventListener('abort', stop);
     }
   }
 }
@@ -240,7 +252,7 @@ export class Agent {
         logger: o.logger,
         signal,
         everyMs: o.housekeepMs,
-        activeUploadIds: () => this.uploads.activeIds(),
+        isUploadActive: this.uploads.isActive,
         extra: [...this.features.values()].flatMap((f) => (f.served.housekeep ? [f.served.housekeep.bind(f.served)] : [])),
       }),
     );
@@ -432,9 +444,9 @@ export class Agent {
         .catch(() => {});
   }
 
-  private ctx(s: AgentSession, signal: AbortSignal): ActionContext {
+  private ctx(s: AgentSession, signal: AbortSignal, taskTrace?: string): ActionContext {
     const { signal: _, ...env } = this.env();
-    return { ...env, client: s.client, session: s, signal };
+    return { ...env, client: s.client, session: s, signal, taskTrace };
   }
 
   private async handle(s: AgentSession, stream: MuxStream, ended: AbortSignal): Promise<void> {
@@ -520,7 +532,7 @@ export class Agent {
           break;
         case Op.Plugin:
           close = false;
-          await servePlugin(conn, h, this.features, (sig) => this.ctx(s, sig), signal, this.logger);
+          await servePlugin(conn, h, this.features, (sig) => this.ctx(s, sig, h.task_trace), signal, this.logger);
           break;
         case Op.Logs:
           await serveLogs(conn, h, this.logPaths);

@@ -1,7 +1,7 @@
 // What the pairing page says about a failed pairing: each code the Hub, the
 // pairing offer, the handshake or the phone's direct pairing fails with has
 // its own text; any other code is named in a generic text.
-import { PairingErrorCode } from '../../../backend/shared/proto/hublink/pairing.ts';
+import { PairingErrorCode } from '../../../backend/shared/proto/pairing/request.ts';
 import { PairingOfferErrorCode } from '../../../backend/shared/proto/pairing/offer.ts';
 import { DirectPairingErrorCode } from '../auth/index.ts';
 import { t, type MessageKey } from '../i18n/index.ts';
@@ -38,6 +38,7 @@ const ERROR_TEXT: Readonly<Record<string, MessageKey>> = {
   handshake_timeout: 'pair.error.handshake_timeout',
   proto_mismatch: 'pair.error.version_mismatch',
   api_mismatch: 'pair.error.version_mismatch',
+  pairing_changed: 'pair.error.changed',
   pairing_expired: 'pair.invalidQr',
   invalid_qr: 'pair.invalidQr',
 };
@@ -54,4 +55,5 @@ export function pairingErrorText(err: unknown): string {
 }
 
 /** Whether err ends a pairing the person cancelled (either flow). */
-export const isPairingAborted = (err: unknown): boolean => codeOf(err) === DirectPairingErrorCode.Aborted;
+export const isPairingAborted = (err: unknown): boolean =>
+  codeOf(err) === DirectPairingErrorCode.Aborted || (err instanceof DOMException && err.name === 'AbortError');

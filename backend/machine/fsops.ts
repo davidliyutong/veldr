@@ -18,6 +18,7 @@ import { NotRegular, READ_FLAGS, openRegular as openRegularStat } from '#shared/
 import { write } from '#shared/lib/streamio.ts';
 import { ChunkReader, ChunkWriter, MAX_INLINE, writeLine, type Header, type Reply, type Stat } from '#shared/proto/agentproto/index.ts';
 import type { Conn } from './stream.ts';
+import { fileStamp } from './sys/file-stamp.ts';
 import { folders, type DirEntry } from './sys/dirnames.ts';
 import { LeasedUploadStore, prefixSha256, uploadErrorOf } from './uploads.ts';
 
@@ -50,6 +51,7 @@ export function statOf(path: string, fi: Stats, isLink: boolean): Stat {
   return {
     name: basename(path) || path,
     ...(path ? { path } : {}),
+    ...(path && !fi.isDirectory() ? { stamp: fileStamp(fi) } : {}),
     size: fi.size,
     mode: fi.mode & 0o777,
     mtime: Math.floor(fi.mtimeMs),

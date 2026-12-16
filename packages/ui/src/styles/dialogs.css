@@ -1,0 +1,279 @@
+/* ---------- dialogs ---------- */
+.modal.dialog {
+  width: min(480px, 94vw);
+  box-shadow: 0 18px 50px var(--shadow);
+}
+.dialog-body {
+  padding: 14px 16px 4px;
+  line-height: 1.5;
+}
+.dialog-comparison,
+.dialog-comparison figure {
+  margin: 0;
+}
+.dialog-comparison figure + figure {
+  margin-top: 12px;
+}
+.dialog-comparison figcaption {
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+  margin-bottom: 4px;
+}
+.dialog-comparison pre {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 23vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: break-spaces;
+  unicode-bidi: plaintext;
+  tab-size: 4;
+  user-select: text;
+  font-family: var(--mono);
+  border-radius: var(--radius-sm);
+  background: var(--field);
+  border: 1px solid var(--line);
+}
+.dialog-comparison del {
+  background: color-mix(in srgb, var(--error) 16%, transparent);
+  text-decoration: underline dotted var(--error);
+  text-underline-offset: 3px;
+}
+.dialog-comparison ins {
+  background: color-mix(in srgb, var(--done) 16%, transparent);
+  text-decoration-color: var(--done);
+  text-underline-offset: 3px;
+}
+.dialog-comparison [data-space] {
+  position: relative;
+}
+.dialog-comparison [data-space]::before {
+  position: absolute;
+  content: attr(data-space);
+  color: var(--fg-dim);
+  user-select: none;
+}
+.dialog-comparison [data-break]::before {
+  position: static;
+}
+.dialog-check {
+  margin-top: 10px;
+  align-items: flex-start;
+}
+.dialog-check input {
+  margin-top: 4px;
+}
+.dialog-body.form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dialog-body.form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.dialog-body.form label > span {
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+}
+/* The kit's number field draws its own frame (ui.css .ui-number-group). */
+.dialog-body.form input:not(.ui-number-input) {
+  font: inherit;
+  color: var(--fg);
+  background: var(--field);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  height: var(--h-toolbar);
+  padding: 0 8px;
+  outline: none;
+}
+.dialog-body.form input:not(.ui-number-input):focus {
+  border-color: var(--accent);
+}
+/* Before the app closes: the files with unsaved changes, each with where
+   it is and Show. */
+.unsaved-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  max-height: 14rem;
+  overflow: auto;
+}
+.unsaved-file {
+  display: grid;
+  grid-template-columns: auto minmax(0, max-content) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 4px 8px;
+}
+.unsaved-file + .unsaved-file {
+  border-top: 1px solid var(--line);
+}
+.unsaved-place {
+  font-size: var(--fs-md);
+}
+.unsaved-name,
+.unsaved-place {
+  min-width: 0;
+}
+.dir-suggestions {
+  margin-top: -6px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--card);
+  max-height: 14rem;
+  overflow: auto;
+}
+.dir-suggestion {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+.dir-suggestion .lucide {
+  color: var(--fg-mute);
+}
+.dir-suggestion.sel {
+  background: var(--bg-3);
+}
+@media (hover: hover) {
+  .dir-suggestion:hover {
+    background: var(--bg-3);
+  }
+}
+.download-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+/* Narrows a long folder's entries by name. */
+.download-filter {
+  width: 100%;
+}
+.download-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--card);
+  height: min(18rem, 50vh);
+  overflow: hidden;
+}
+/* A row of the checklist (the kit's List): its icon, its name (a folder's
+   enters it), its size. */
+.download-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+.download-row .lucide {
+  flex: none;
+  color: var(--fg-mute);
+}
+.download-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+button.download-name {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+@media (hover: hover) {
+  button.download-name:hover {
+    text-decoration: underline;
+  }
+}
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 14px 16px 16px;
+}
+.dialog-actions button {
+  min-height: var(--h-toolbar);
+  padding: 0 14px;
+}
+/* An answer that cannot be given now says why in its tooltip
+   (aria-disabled: it stays focusable), looking as a disabled one. */
+.dialog-actions button[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
+/* A fourth answer (Skip) stands apart, at the start of the row. */
+.dialog-actions .dialog-extra {
+  margin-right: auto;
+}
+button.primary,
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+button.primary.danger {
+  background: var(--error);
+  border-color: var(--error);
+}
+@media (hover: hover) {
+  button.primary:hover,
+  .btn.primary:hover {
+    background: var(--accent);
+    filter: brightness(1.1);
+  }
+}
+/* The Save As dialog's folder, browsed below its fields. */
+.save-as-browser {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--card);
+}
+.save-as-browser > .path-bar {
+  padding: 2px 4px;
+  border-bottom: 1px solid var(--line);
+}
+.save-as-list {
+  height: min(14rem, 40vh);
+  overflow: auto;
+  padding: 2px 0;
+}
+.save-as-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: var(--h-row);
+  padding: 0 8px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+}
+.save-as-row.file {
+  color: var(--fg-dim);
+}
+.save-as-row[aria-selected='true'] {
+  background: var(--bg-2);
+}
+@media (hover: hover) {
+  .save-as-row:hover {
+    background: var(--bg-2);
+  }
+}

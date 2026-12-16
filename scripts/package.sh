@@ -12,6 +12,8 @@ SLUG=$(sed -n "s/^export const SLUG = '\(.*\)';$/\1/p" backend/shared/lib/brand.
 HC_VERSION=$(bun backend/scripts/fetch-hc.ts --version)
 test -n "$HC_VERSION"
 TARGETS=${TARGETS:-"$(scripts/platform.sh --slash)"}
+# shellcheck disable=SC2086
+bun backend/scripts/targets.ts --check $TARGETS
 # Portable SHA-256 command (Linux coreutils sha256sum, macOS shasum).
 sha256_cmd() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -20,17 +22,18 @@ sha256_cmd() {
     shasum -a 256 "$@"
   fi
 }
+# macOS provenance and AppleDouble sidecars belong to the build host.
+archive_tar=(tar)
+if [[ "$(uname -s)" == Darwin ]]; then
+  archive_tar+=(--no-xattrs --no-mac-metadata)
+fi
 mkdir -p dist/packages dist/release
 # What an earlier build left: SHA256SUMS lists the archives of this one only.
 rm -f dist/release/*.tar.gz dist/release/*.gz dist/release/*.zip dist/release/SHA256SUMS
 packaged=
 for p in $TARGETS; do
-  case "$p" in
-    linux/amd64|linux/arm64|darwin/amd64|darwin/arm64|linux/amd64-musl|linux/arm64-musl) ;;
-    # No Windows archive: there the hub runs inside the desktop app.
-    windows/amd64) continue ;;
-    *) echo "unsupported release platform: $p" >&2; exit 1 ;;
-  esac
+  # Windows ships only in the desktop app.
+  [[ "$p" == windows/amd64 ]] && continue
   packaged=1
   os=${p%/*}; arch=${p#*/}
   name=${SLUG}-${os}-${arch}
@@ -68,7 +71,7 @@ keep it beside $SLUG.
 Licenses: LICENSE, THIRD_PARTY_NOTICES.md, licenses/herdr-core/,
 licenses/herdr-detect/, licenses/encoder/.
 EOF
-  tar -C dist/packages -czf "dist/release/$name.tar.gz" "$name"
+  COPYFILE_DISABLE=1 "${archive_tar[@]}" -C dist/packages -czf "dist/release/$name.tar.gz" "$name"
   echo "    dist/release/$name.tar.gz"
 done
 # Optional Hub-only local AI runtime archives (never bundled into SSH machine archives).
@@ -92,7 +95,7 @@ if [[ -d "$AI_RUNTIME_ARCHIVES" || -d "$AI_RUNTIME_STAGE" ]]; then
         echo "    $dest"
       fi
     else
-      tar -C "$src" -czf "$dest" .
+      COPYFILE_DISABLE=1 "${archive_tar[@]}" -C "$src" -czf "$dest" .
       echo "    $dest"
     fi
   done

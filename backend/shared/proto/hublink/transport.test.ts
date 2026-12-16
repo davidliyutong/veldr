@@ -5,12 +5,12 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { HUB_BIN } from '../../lib/brand';
 import { extended } from '../../testdata/extended';
-import { ByteStreamFramer, FramingError, encodeLengthPrefixed } from './framing';
+import { ByteStreamFramer, FramingError, byteStreamTransport, encodeLengthPrefixed } from './framing';
 import { createMemoryTransportPair } from './memory';
 import { DIAL_RELAY_MAGIC, canUseSocketOwner, connectSocket, isSocketOwnerOp, listenSocket } from './socket';
 import { remoteDialCommand, shQuote, sshControlArgs, sshDialArgs, sshTransport } from './ssh';
 import { stdioTransport } from './stdio';
-import { MIN_MAX_MESSAGE, isSinglePipe } from './transport';
+import { MIN_MAX_MESSAGE, isSinglePipe, firstControl } from './transport';
 
 const toHex = (b: Uint8Array) => Buffer.from(b).toString('hex');
 
@@ -40,6 +40,58 @@ describe('L0 ByteStreamFramer', () => {
 });
 
 describe('L0 stdio transport', () => {
+  test('a closed stream releases its owner and listeners even before a receiver is installed', async () => {
+    for (const side of ['readable', 'writable']) {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      if (side === 'readable') input.destroy();
+      else output.end();
+      const reasons: string[] = [];
+      const transport = stdioTransport(input, output, { onDestroy: (reason) => reasons.push(reason) });
+      const closed = new Promise<string>((resolve) => transport.onClose(resolve));
+      transport.close('again');
+      expect(await closed).toBe('stream closed');
+      expect(reasons).toEqual(['stream closed']);
+      expect(transport.lanes.control.send(Buffer.alloc(0))).toBe(false);
+      for (const stream of [input, output]) {
+        for (const event of ['data', 'error', 'close', 'drain']) expect(stream.listenerCount(event)).toBe(0);
+      }
+    }
+  });
+
+  test('pauses a raw batch, then honors receiver replacement, reentrant input and close in wire order', () => {
+    const input = new PassThrough();
+    const frame = (value: string) => encodeLengthPrefixed(Buffer.from(value));
+    const transport = byteStreamTransport(input, new PassThrough(), {
+      kind: 'socket',
+      initialBytes: Buffer.concat([frame('hello'), frame(''), frame('second')]),
+    });
+    const { control } = transport.lanes;
+    const received: string[] = [];
+    expect(input.isPaused()).toBe(true);
+    control.onMessage((msg) => {
+      received.push(Buffer.from(msg).toString());
+      control.onMessage((next) => {
+        const value = Buffer.from(next).toString();
+        received.push(value);
+        if (value === 'third') transport.close();
+      });
+      input.emit('data', Buffer.concat([frame('third'), frame('late')]));
+    });
+    expect(received).toEqual(['hello', '', 'second', 'third']);
+    expect(input.listenerCount('data')).toBe(0);
+  });
+
+  test('bounds empty frames while a handshake waits to install a receiver', async () => {
+    const transport = byteStreamTransport(new PassThrough(), new PassThrough(), {
+      kind: 'socket',
+      initialBytes: Buffer.alloc(MIN_MAX_MESSAGE),
+    });
+    const first = await firstControl(transport, { timeoutMs: 0, timeoutReason: 'timeout', error: (reason) => new Error(reason) });
+    expect(first.message.byteLength).toBe(0);
+    expect(() => first.resume()).toThrow('pre_handler_overflow');
+  });
+
   test('exchanges messages bidirectionally as a single-pipe transport', async () => {
     const a2b = new PassThrough();
     const b2a = new PassThrough();

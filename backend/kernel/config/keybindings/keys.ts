@@ -5,7 +5,7 @@
 // lower case after the US layout's unshifted keys ("?" is "shift+slash").
 // A modifier alone is a gesture, for commands held down (push-to-talk,
 // commands.ts gestures): "alt" is Option/Alt held alone, "alt alt" it
-// tapped twice. web/src/keys.ts implements the same rules; spec/vectors/keys
+// tapped twice. renderer/src/keys.ts implements the same rules; spec/vectors/keys
 // holds the vectors both are tested with.
 
 /** One key press with its modifiers. */

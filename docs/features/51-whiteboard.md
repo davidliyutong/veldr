@@ -1,29 +1,33 @@
 # 51 · Whiteboard
 
-The `whiteboard` plugin draws Excalidraw boards in tabs; the hub keeps them in its SQLite database ([38](38-sqlite-state.md)), bound to any number of workspaces, so a board drawn on the desktop app opens on another client of the same hub.
-
 ## Context
 
-Sketches of an architecture, a plan or a bug belong next to the terminals and agents they are about, and with the hub rather than one browser: several users and clients reach one hub. Routes: [reference](../reference.md#plugins).
+A board can belong to several workspaces and remain available while their machines are offline. Keep scenes in the hub's [database](38-sqlite-state.md) and only the board ID in a [layout](22-terminal-protocol.md#the-layout-document). Removing a machine drops its bindings. [Boards remain until deleted](../deployment.md#remote-resources).
 
 ## Decisions
 
-- **Boards live in the hub's database, outside the layout.** In the layout document every client of a machine would carry every scene with every layout change, and a board could neither outlive its workspace nor belong to several; as files on machines a board would follow one machine's availability. A pane's leaf holds the board's id only. Removing a machine drops its bindings, not its boards; boards stay until deleted ([deployment](../deployment.md#remote-resources)).
-- **Optimistic versions, no live collaboration.** A scene save names the version it was based on and is refused (`409 version_conflict`) when the board moved on; the pane then offers to reload or to save over. Another client's save reloads a pane without unsaved edits and makes one with edits a conflict. Drawing together live is a non-goal.
-- **The title has a route of its own.** Only a scene save moves the version. With the title in the scene save, a rename would move the version, so every other pane showing the board would reload or meet a conflict, and a pane's next save would send its stale title back over a rename made elsewhere. A rename still moves `updated_at`, as bindings do: one notion of "changed" orders the lists. The scene save still accepts a title, for clients of earlier releases; a newer client on a hub without the title route gets `404` for a rename while scene saves work.
-- **The title is renamed in the pane's header, and saves at once.** The header already shows the title, so a second copy in an input of a toolbar under it said the same thing twice, in a row the canvas lost; renamed in place (a double click, F2, Rename in the pane's or tab's menu) it goes by the title route when the field closes, not with the scene's debounced autosave, and a failure keeps the field open with the reason. The pane's save state sits beside the title, and its actions (the boards to show here instead, New, Save Now, Delete) are the header's, folding into its "⋯" as the pane narrows.
-- **The workspaces are a dropdown of several in the header's source place.** A pane's header names what the pane comes from with the panels' scope selector, but that selector chooses one machine or workspace to follow or pin, and a board belongs to any number of workspaces: the board's own binding is the kit's multi-select dropdown, grouped by machine, in the same place and look. Workspaces of machines not shown here stay in it, so a binding can still be removed.
-- **Only real edits save.** What Excalidraw reports is reduced to what is kept (`scene.ts`) and compared with the stored scene, so opening a board, selecting or panning saves nothing.
-- **Cmd/Ctrl+S saves to the hub.** The canvas takes the chord in the capture phase before Excalidraw, whose own save (and Shift's Save As, which has no switch) would write a file, and whose text editor would leave it to the browser's Save Page.
-- **Excalidraw is patched at build** (`web/src/plugins/whiteboard/excalidrawPatch.ts`, applied by `web/vite.config.ts`): its font faces name esm.sh as a fallback, which the page's CSP (`font-src 'self' data:`) refuses and reports for every face, so the fallback becomes the local path and the boards work offline; its `zh-CN` locale lacks strings, which `i18n/excalidraw.zh-CN.ts` fills in. A version of Excalidraw the patches do not match fails the build.
-- **A new tab offers a board instead of making one.** Making a board for every new tab would fill the hub with empty boards when the user wanted an old one. The landing lists the hub's boards, those of the pane's workspace apart, the latest first by when this browser opened them or the hub changed them.
-- **Duplicate copies what the hub has.** The panel reads the board and creates another with its scene and workspaces, so every hub can do it; the last second of edits an open pane has not saved yet is not in the copy. Rejected: a copy route on the hub, which hubs of earlier releases lack and which would save sending the scene through the page only for boards near the size limit.
-- **The panel shows all boards or the shown workspace's, a pair side by side** (a segmented control in its header's third row, beside the filter), not a switch "this workspace only": the two views are a fixed pair, and a switch named only one of them. The order (latest change, or title) is a view option of the empty space's menu, kept by the browser as the choice of boards is. "This workspace" is the panel's scope ([52](52-ui-components.md#panels)): the shown workspace for the sidebar's panel, the pane's own for a panel opened as a pane, where its boards open and new ones are bound. The panel has no machine selector: boards are the hub's, not a machine's, and only the workspace they are opened in and bound to depends on where the panel is.
-- **Recently opened boards are kept by the browser** (`recent.ts`, ids and times only): on the hub it would be per-user history for one browser's convenience, while the hub's `updated_at` already orders boards for everyone. Storage is per origin, and each hub's UI has its own, so the list is that hub's.
-- **No `@` mentions in a board's text** ([52](52-ui-components.md#lists-dropdowns-and-fields)). Excalidraw owns its text editor: a field it makes and removes for each edit, whose Enter, Tab and Escape it handles itself and whose value it reads on its own events, so a list of ours at its caret would fight its keys, and text put in from outside would not reach the scene. A board's text is also read on the board, not by an agent or a history that could follow a reference.
-- **Non-goals:** live collaboration; boards on machines or in files (Excalidraw's own export still writes the files the user asks for); version history.
+### Independent edits
 
-## Invariants
+A scene save must name its base version. Only saving the scene advances that version. Resolve competing edits by reloading or explicitly saving over the newer version. Rename separately so a tab with a stale title cannot undo someone else's rename on autosave. Ignore untouched title fields and discard unfinished renames when the board or session changes.
 
-- A change broadcast never carries the title: every page hears broadcasts whatever its grants, so pages read the list again, which the hub answers by their grants.
-- Reading is `view`; creating, saving, renaming, binding and deleting are `operate` and audited.
+Workspace selection replaces the entire set. Share one pending selection per board and compare its original binding version inside the write transaction. Forgetting a machine advances that version. A scene save or rename leaves it alone. Reread after an uncertain or rejected change without repeating it.
+
+Read summaries and links in one SQLite snapshot. Order results by durable revision because clocks can move backwards and two writes can share a timestamp. A change event invalidates the summary. Late list reads must preserve newer edits and deletions. A reconnect resets list ordering without advancing the local scene's save version. Audit board and workspace changes without copying the scene into the log.
+
+### The working copy
+
+Each editor belongs to one board and user. Keep its draft and pending save with the [working copy](27-plugins.md#hidden-panes-keep-unsaved-edits) across unmounts. A discard confirmation covers only the scene and pane the user saw. Check both again before replacing a board.
+
+Serialize edits immediately because Excalidraw can mutate objects after reporting them. Exclude selection and panning. Restoring a scene can repair bindings. Use the first restored report as the undo baseline for a clean board without replacing a draft or changing the bytes awaiting confirmation.
+
+### Save receipts
+
+Only a matching receipt advances the submitting copy. If the reply is missing or incomplete, read the board and require exactly the next scene version with identical serialized data. A broadcast alone cannot prove what was saved. Pause automatic writes while the outcome remains uncertain. A different newer scene requires a conflict decision. Never repeat a failed write merely because an editor remounted.
+
+A replacement editor waits for outstanding saves and discards any read that overlapped a write. Strokes made during a refresh stay local. Strokes made during a confirmed save stay dirty and can resume autosaving in the next editor.
+
+### Canvas integration
+
+A new tab offers existing boards before creating one. Restore summaries without loading the canvas. Keep recent visits local. Duplicate the last saved scene and workspace bindings, so unsaved strokes stay in their original copy.
+
+Capture the save shortcut before Excalidraw and the browser can save a local file. Leave text editing keys to Excalidraw because its editor owns both the events and scene updates. Patch the external font fallback to use local assets for offline use and fill missing Chinese translations in both build paths. Fail the build if an upstream change invalidates a patch.

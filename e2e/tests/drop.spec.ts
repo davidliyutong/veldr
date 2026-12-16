@@ -1,3 +1,4 @@
+// @covers-plugin files terminals transfers
 // Drops and their keyboard way (docs/features/52-ui-components.md, "Drops
 // and cut and paste"): files dragged from the explorer onto a terminal go
 // in as their paths, onto a chat's message as attachments, onto another

@@ -1,0 +1,184 @@
+/* The links between the pages of one area (the machines'): one line,
+   scrolled sideways on a page too narrow for it. */
+.settings-crosslinks {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin: 0 0 8px;
+  white-space: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+/* Settings › Machine Differences (MachineDiff.tsx): a setting a row, a
+   machine a column of the kit's Table, as wide as its columns need and
+   scrolled sideways as a whole (its header with its rows); the bar of the
+   machines' actions above it. */
+.machine-diff-bar {
+  margin: 4px 0;
+}
+.machine-diff-scroll {
+  overflow-x: auto;
+}
+.machine-diff-scroll > .ui-collection {
+  width: max-content;
+  min-width: 100%;
+}
+.machine-diff-own {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.machine-diff-orphan {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0;
+}
+/* A machine's page (MachineSettingsOverview.tsx): its status with its dot,
+   the SSH host's field with its buttons on one line, a saved sign-in a
+   line each. */
+.machine-page-status,
+.machine-target-edit,
+.machine-secret {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.machine-target-field {
+  flex: 0 1 22rem;
+  min-width: 8rem;
+}
+.machine-target-field .settings-input {
+  width: 100%;
+}
+.machine-secret + .machine-secret {
+  margin-top: 4px;
+}
+
+/* Settings › Machines › Known Hosts (KnownHosts.tsx): the hosts, and each
+   key's type and fingerprint read character by character. */
+.known-hosts-fp {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+/* The Add Machine dialog's hosts of ~/.ssh/config: alias, then where it
+   connects, dimmed at the right. */
+.ssh-hosts-caption {
+  padding: 4px 8px 2px;
+}
+.ssh-hosts .dir-suggestion {
+  min-width: 0;
+}
+.ssh-host-detail {
+  margin-left: auto;
+  padding-left: 12px;
+  font-family: var(--mono);
+}
+
+/* The ssh sign-in prompt: ssh's own words over the field, the box that
+   remembers the answer under it. */
+.ssh-prompt .dialog-body.form label.dialog-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  margin-top: 0;
+}
+.ssh-prompt .dialog-body.form label.dialog-check input {
+  height: auto;
+  margin: 0;
+  padding: 0;
+}
+.ssh-hostkey {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+/* A fingerprint read and compared character by character. */
+.ssh-hostkey-fp {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.ssh-prompt-text,
+.ssh-prompt-failed {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The ssh authentication terminal: as wide as a terminal wants. */
+.modal.dialog.auth-dialog {
+  width: min(820px, 94vw);
+}
+.auth-term {
+  flex: none;
+  height: 360px;
+}
+
+/* What a connecting machine's dial is doing (DeployProgress.tsx, the kit's
+   TaskProgress), in place of its state's line, whose words its step says:
+   the step and its share with Stop at the end, the bar, then how much, how
+   fast and how long on one line, cut rather than wrapped. */
+.deploy-progress [data-detail] {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+[data-deploy-stop] {
+  flex: none;
+  margin: -2px -4px -2px 0;
+}
+
+.settings-ssh-hosts {
+  margin-top: 6px;
+  width: 22rem;
+  max-width: 100%;
+}
+
+.core-inventory {
+  overflow-wrap: anywhere;
+}
+
+.machine-status {
+  margin: 2px 12px 4px 30px;
+  padding: 6px 8px;
+  border-radius: var(--radius);
+  background: var(--bg-2);
+  font-size: var(--fs-md);
+  color: var(--fg-dim);
+}
+/* What can be done: one line (the kit's ActionBar folds what does not fit). */
+.machine-status-actions {
+  margin-top: 6px;
+}
+/* A long reason, cut to two lines; its card (a HoverCard) holds it whole. */
+.machine-error {
+  display: -webkit-box;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: help;
+}
+.sidebar-error-full {
+  margin: 0;
+  max-width: 48ch;
+  max-height: 40vh;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}

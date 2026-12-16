@@ -4,13 +4,15 @@
 // same-UID peer-checked) so a node restart or upgrade can hot-reattach to live
 // terminals with ring-buffer replay without killing user shells.
 import { spawn } from 'node:child_process';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, lstatSync, type BigIntStats } from 'node:fs';
 import { lstat, mkdir, open, readdir, rm } from 'node:fs/promises';
 import { connect, type Socket } from 'node:net';
 import { constants as osConstants } from 'node:os';
 import { posix } from 'node:path';
 import { UNIX_PATH_BYTES } from '#shared/host/hostdirs.ts';
+import { removeRefusedSocket, sameOwnedSocket } from '../coresocket.ts';
 import { cleanEnv } from '../env.ts';
+import { peerCred, socketFd, startToken } from '../sys/proc.ts';
 
 export const PTY_HOLDER_PROTO_VERSION = 1;
 export const PTY_HOLDER_HEADER_SIZE = 5;
@@ -21,6 +23,9 @@ export const PTY_HOLDER_DEFAULT_EXIT_GRACE_MS = 5000;
 const DEFAULT_TIMEOUT_MS = 5000;
 const DEFAULT_DISCOVER_TIMEOUT_MS = 1000;
 const STOP_CLOSE_TIMEOUT_MS = 3000;
+// One noisy PTY must leave time for control RPCs and other holders.
+// Yield between complete frames without acknowledging unread output.
+const RX_TURN_BYTES = 64 * 1024;
 const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 
 export const PtyMsgKind = {
@@ -105,17 +110,12 @@ export interface AttachPtyHolderOptions {
   timeoutMs?: number;
   /** Optional signal to cancel connecting. */
   signal?: AbortSignal;
+  /** Only a refused connection to this exact socket can prove it stale. */
+  pruneStale?: boolean;
 }
 
-/** Options for discovering live holders under `<run>/pty/`. */
-export interface DiscoverHoldersOptions {
-  /** Per-socket probe timeout in ms (default 1000). */
-  timeoutMs?: number;
-  /** Remove dead/stale `.sock` files that refuse connections (default false). */
-  pruneStale?: boolean;
-  /** Optional signal to cancel discovery. */
-  signal?: AbortSignal;
-}
+/** Discovery uses a shorter per-socket handshake deadline. */
+export type DiscoverHoldersOptions = AttachPtyHolderOptions;
 
 /** A live adoptable `pty-holder` discovered in `<run>/pty/`. */
 export interface DiscoveredHolder {
@@ -139,7 +139,7 @@ const signalMap: ReadonlyMap<PtySignalName, number> = (() => {
 
 const allowedSignalNumbers: ReadonlySet<number> = new Set(signalMap.values());
 
-function resolveSignalNumber(sig: PtySignalName | number): number {
+export function resolveSignalNumber(sig: PtySignalName | number): number {
   if (typeof sig === 'string') {
     const n = signalMap.get(sig);
     if (n === undefined) throw new RangeError(`pty-holder: unsupported signal ${JSON.stringify(sig)}`);
@@ -255,6 +255,8 @@ export class PtyHolderClient {
   private _closed = false;
   private _closeErr: Error | undefined;
   private rxBuf: Buffer;
+  private rxBytes = 0;
+  private resumeRead?: ReturnType<typeof setImmediate>;
 
   private readonly dataListeners = new Set<(data: Uint8Array, seq: bigint) => void>();
   private readonly exitListeners = new Set<(exit: PtyExit) => void>();
@@ -281,7 +283,7 @@ export class PtyHolderClient {
       // Defer draining bytes that arrived behind HELLO so callers of
       // `await attachPtyHolder()` can register onData/onExit listeners first.
       queueMicrotask(() => {
-        if (!this._closed) this.drainRx();
+        if (!this._closed && !this.resumeRead) this.drainRx();
       });
     }
   }
@@ -382,39 +384,29 @@ export class PtyHolderClient {
     if (fromSeq < 0n || fromSeq > MAX_U64) {
       throw new RangeError(`pty-holder: invalid replay fromSeq ${fromSeq}`);
     }
-    if (this._closed) throw new Error('pty-holder: client is closed');
     const payload = Buffer.allocUnsafe(8);
     payload.writeBigUInt64BE(fromSeq, 0);
-
-    const done = new Promise<bigint>((resolve, reject) => {
-      this.replayWaiters.push({ resolve, reject });
-    });
-    try {
-      await this.sendFrame(PtyMsgKind.Replay, payload);
-    } catch (e) {
-      // The caller gets the failure once, from here.
-      done.catch(() => {});
-      this.rejectWaiters(e as Error);
-      throw e;
-    }
-    return done;
+    return this.request(this.replayWaiters, PtyMsgKind.Replay, payload);
   }
 
   /** Requests a fresh `HELLO` metadata snapshot from the holder. */
-  async status(): Promise<PtyHolderInfo> {
+  status(): Promise<PtyHolderInfo> {
+    return this.request(this.statusWaiters, PtyMsgKind.Status);
+  }
+
+  private async request<T>(waiters: PendingWaiter<T>[], kind: number, payload?: Uint8Array): Promise<T> {
     if (this._closed) throw new Error('pty-holder: client is closed');
-    const done = new Promise<PtyHolderInfo>((resolve, reject) => {
-      this.statusWaiters.push({ resolve, reject });
+    const reply = new Promise<T>((resolve, reject) => {
+      waiters.push({ resolve, reject });
     });
     try {
-      await this.sendFrame(PtyMsgKind.Status);
+      // A close can reject the reply before the write callback runs.
+      const [, value] = await Promise.all([this.sendFrame(kind, payload), reply]);
+      return value;
     } catch (e) {
-      // The caller gets the failure once, from here.
-      done.catch(() => {});
       this.rejectWaiters(e as Error);
       throw e;
     }
-    return done;
   }
 
   /** Cleanly terminates the child process group and asks the holder to unlink its socket and exit. */
@@ -423,11 +415,9 @@ export class PtyHolderClient {
     const closed = new Promise<void>((resolve) => {
       this.closeWaiters.push(resolve);
     });
-    try {
-      await this.sendFrame(PtyMsgKind.Stop);
-    } catch {
-      // Holder may already be closing.
-    }
+    // Closure is the acknowledgement. A missing write callback must not
+    // prevent the existing close deadline from taking effect.
+    void this.sendFrame(PtyMsgKind.Stop).catch(() => {});
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
@@ -466,7 +456,7 @@ export class PtyHolderClient {
   private readonly handleData = (chunk: Buffer): void => {
     if (this._closed) return;
     this.rxBuf = this.rxBuf.length === 0 ? chunk : Buffer.concat([this.rxBuf, chunk]);
-    this.drainRx();
+    if (!this.resumeRead) this.drainRx();
   };
 
   private readonly handleError = (err: Error): void => {
@@ -475,12 +465,12 @@ export class PtyHolderClient {
 
   private readonly handleClose = (): void => {
     if (this.rxBuf.length > 0 && !this._closed) {
-      this.drainRx();
+      this.drainRx(true);
     }
     this.finishClose(this._closeErr);
   };
 
-  private drainRx(): void {
+  private drainRx(final = false): void {
     let off = 0;
     const buf = this.rxBuf;
     while (!this._closed && buf.length - off >= PTY_HOLDER_HEADER_SIZE) {
@@ -495,6 +485,19 @@ export class PtyHolderClient {
       const payload = buf.subarray(off + PTY_HOLDER_HEADER_SIZE, frameEnd);
       off = frameEnd;
       this.dispatchFrame(kind, payload);
+      this.rxBytes += PTY_HOLDER_HEADER_SIZE + len;
+      if (!final && !this._closed && this.rxBytes >= RX_TURN_BYTES) {
+        this.socket.pause();
+        this.rxBuf = off === buf.length ? Buffer.alloc(0) : buf.subarray(off);
+        this.resumeRead = setImmediate(() => {
+          this.resumeRead = undefined;
+          if (this._closed) return;
+          this.rxBytes = 0;
+          if (this.rxBuf.length) this.drainRx();
+          if (!this._closed && !this.resumeRead) this.socket.resume();
+        });
+        return;
+      }
     }
     if (this._closed) {
       this.rxBuf = Buffer.alloc(0);
@@ -594,6 +597,8 @@ export class PtyHolderClient {
   private finishClose(err: Error | undefined): void {
     if (this._closed) return;
     this._closed = true;
+    if (this.resumeRead) clearImmediate(this.resumeRead);
+    this.resumeRead = undefined;
     this._closeErr = err;
     this.rxBuf = Buffer.alloc(0);
     this.socket.off('data', this.handleData);
@@ -607,6 +612,15 @@ export class PtyHolderClient {
   }
 }
 
+function ownsSocket(socket: Socket, holderPid: number): boolean {
+  try {
+    const peer = peerCred(socketFd(socket));
+    return peer.pid === holderPid && peer.uid === process.getuid!();
+  } catch {
+    return false;
+  }
+}
+
 /** Connects to an existing running `pty-holder` unix socket and completes the initial `HELLO` handshake. */
 export function attachPtyHolder(sockPath: string, opts: AttachPtyHolderOptions & { holderPid?: number } = {}): Promise<PtyHolderClient> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -617,12 +631,15 @@ export function attachPtyHolder(sockPath: string, opts: AttachPtyHolderOptions &
   }
 
   return new Promise<PtyHolderClient>((resolve, reject) => {
+    const before = opts.pruneStale ? holderEntry(sockPath) : undefined;
+    if (before !== undefined && !before?.isSocket()) return reject(new Error('pty-holder: unavailable socket'));
     const socket = connect(sockPath);
     let settled = false;
     let connected = false;
     let buf: Buffer = Buffer.alloc(0);
 
     const onConnect = () => {
+      if (opts.holderPid !== undefined && !ownsSocket(socket, opts.holderPid)) return fail(new Error('pty-holder: listener changed'));
       connected = true;
     };
 
@@ -644,7 +661,10 @@ export function attachPtyHolder(sockPath: string, opts: AttachPtyHolderOptions &
     };
 
     const onAbort = () => fail(abortReason(sig));
-    const onError = (err: Error) => fail(err);
+    const onError = (err: NodeJS.ErrnoException) => {
+      if (!connected && err.code === 'ECONNREFUSED' && before) removeRefusedSocket(sockPath, before);
+      fail(err);
+    };
     const onClose = () => fail(new Error(`pty-holder: socket closed before HELLO (${sockPath})`));
 
     const onData = (chunk: Buffer) => {
@@ -740,6 +760,17 @@ function parseStartupFailure(stdout: string, stderr: string): PtyHolderStartupEr
   return null;
 }
 
+function holderEntry(path: string) {
+  try {
+    return lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  } catch {
+    return null;
+  }
+}
+
+/** An unreadable path cannot prove that the previous holder is gone. */
+export const holderPathOccupied = (path: string) => holderEntry(path) !== undefined;
+
 /** Spawns a detached `pty-holder` process with a sanitized environment, waits
  * for socket readiness, and returns an attached `PtyHolderClient`. */
 export async function spawnPtyHolder(bin: string, opts: SpawnPtyHolderOptions): Promise<PtyHolderClient> {
@@ -766,6 +797,8 @@ export async function spawnPtyHolder(bin: string, opts: SpawnPtyHolderOptions): 
   const startedAt = Date.now();
 
   await mkdir(posix.dirname(opts.sockPath), { recursive: true, mode: 0o700 });
+  if (opts.signal?.aborted) throw abortReason(opts.signal);
+  if (holderPathOccupied(opts.sockPath)) throw new Error('pty-holder: socket path occupied');
 
   const args: string[] = ['--detach', '--sock', opts.sockPath, '--cols', String(cols), '--rows', String(rows)];
   if (opts.cwd) args.push('--cwd', opts.cwd);
@@ -775,27 +808,8 @@ export async function spawnPtyHolder(bin: string, opts: SpawnPtyHolderOptions): 
 
   const env: Record<string, string> = opts.replaceEnv ? { ...(opts.env ?? {}) } : { ...cleanEnv(), ...(opts.env ?? {}) };
 
-  // A start that fails once the launcher ran may have left a holder nobody
-  // knows of (the launcher was killed after it started one, or the holder
-  // did not answer in time): it is ended, not left with its program.
-  let launched = false;
-  try {
-    return await launchAndAttach(bin, args, env, opts, timeoutMs, startedAt, () => (launched = true));
-  } catch (e) {
-    if (launched) await stopHolderAt(opts.sockPath, 1000).catch(() => {});
-    throw e;
-  }
-}
-
-async function launchAndAttach(
-  bin: string,
-  args: string[],
-  env: Record<string, string>,
-  opts: SpawnPtyHolderOptions,
-  timeoutMs: number,
-  startedAt: number,
-  onLaunch: () => void,
-): Promise<PtyHolderClient> {
+  // Keep reading the bounded readiness pipe on cancellation. Only a
+  // successful reply identifies the holder this launch may clean up.
   const ready = await new Promise<DetachReadyPayload>((resolve, reject) => {
     const child = spawn(bin, args, {
       env,
@@ -805,15 +819,10 @@ async function launchAndAttach(
     const errChunks: Buffer[] = [];
     let settled = false;
 
-    const cleanup = () => {
-      clearTimeout(timer);
-      opts.signal?.removeEventListener('abort', onAbort);
-    };
-
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
-      cleanup();
+      clearTimeout(timer);
       try {
         child.kill('SIGKILL');
       } catch {
@@ -822,21 +831,18 @@ async function launchAndAttach(
       reject(err);
     };
 
-    const onAbort = () => fail(abortReason(opts.signal));
     const timer = setTimeout(() => {
       fail(new Error(`pty-holder: launcher timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     timer.unref?.();
 
-    opts.signal?.addEventListener('abort', onAbort, { once: true });
-    child.once('spawn', onLaunch);
     child.stdout.on('data', (c: Buffer) => outChunks.push(c));
     child.stderr.on('data', (c: Buffer) => errChunks.push(c));
     child.once('error', (err) => fail(new Error(`pty-holder: failed to spawn ${bin}: ${err.message}`)));
     child.once('close', (code, sig) => {
       if (settled) return;
       settled = true;
-      cleanup();
+      clearTimeout(timer);
       const stdout = Buffer.concat(outChunks).toString('utf8').trim();
       const stderr = Buffer.concat(errChunks).toString('utf8').trim();
       if (code !== 0) {
@@ -865,11 +871,15 @@ async function launchAndAttach(
 
   const elapsed = Date.now() - startedAt;
   const remainingMs = Math.max(250, timeoutMs - elapsed);
-  return attachPtyHolder(opts.sockPath, {
-    timeoutMs: remainingMs,
-    signal: opts.signal,
-    holderPid: typeof ready.holder_pid === 'number' ? ready.holder_pid : undefined,
-  });
+  const holderPid = ready.holder_pid;
+  if (!holderPid || !Number.isSafeInteger(holderPid) || holderPid <= 1) throw new Error('pty-holder: invalid launcher identity');
+  const born = startToken(holderPid);
+  try {
+    return await attachPtyHolder(opts.sockPath, { timeoutMs: remainingMs, signal: opts.signal, holderPid });
+  } catch (e) {
+    if (born && startToken(holderPid) === born) await stopHolderAt(opts.sockPath, 1000, { holderPid }).catch(() => {});
+    throw e;
+  }
 }
 
 /** Where a holder leaves the exit of its program when no stop asked for it
@@ -926,7 +936,7 @@ export async function removeOrphanExitReservations(dir: string, liveAddrs: Reado
   for (const name of entries) {
     if (!name.endsWith(suffix) || name.length <= suffix.length) continue;
     const addr = name.slice(0, -suffix.length);
-    if (liveAddrs.has(addr)) continue;
+    if (liveAddrs.has(addr) || holderPathOccupied(posix.join(dir, addr + '.sock'))) continue;
     await rm(posix.join(dir, name), { force: true }).catch(() => {});
   }
 }
@@ -935,7 +945,12 @@ export async function removeOrphanExitReservations(dir: string, liveAddrs: Reado
  * files (those older than olderThanMs only, when given). Never deletes
  * `*.exitres` unless liveAddrs is provided, in which case only orphaned
  * reservations (not in liveAddrs) are removed. */
-export async function removeExitRecords(dir: string, olderThanMs = 0, liveAddrs?: ReadonlySet<string>): Promise<void> {
+export async function removeExitRecords(
+  dir: string,
+  olderThanMs = 0,
+  liveAddrs?: ReadonlySet<string>,
+  keepExit?: (address: string, pid: number) => boolean,
+): Promise<void> {
   let entries: string[];
   try {
     entries = await readdir(dir);
@@ -945,10 +960,19 @@ export async function removeExitRecords(dir: string, olderThanMs = 0, liveAddrs?
   for (const name of entries) {
     if (!/\.exit(?:\.\d+\.tmp)?$/.test(name)) continue;
     const p = posix.join(dir, name);
+    const addr = name.slice(0, name.lastIndexOf('.exit'));
+    const socket = posix.join(dir, addr + '.sock');
+    if (keepExit && name.endsWith('.exit')) {
+      const exit = await readExitRecord(socket);
+      if (exit && keepExit(addr, exit.pid)) continue;
+    }
     if (olderThanMs > 0) {
       const st = await lstat(p).catch(() => null);
       if (!st || Date.now() - st.mtimeMs <= olderThanMs) continue;
     }
+    // The holder can publish its exit before closing the socket, even
+    // if this node could not complete the handshake.
+    if (!liveAddrs?.has(addr) && holderPathOccupied(socket)) continue;
     await rm(p, { force: true }).catch(() => {});
   }
   if (liveAddrs) {
@@ -960,73 +984,34 @@ export async function removeExitRecords(dir: string, olderThanMs = 0, liveAddrs?
  * Each candidate socket is probed via HELLO and immediately disconnected
  * without terminating the holder or its PTY child. */
 export async function discoverHolders(ptyDir: string, opts: DiscoverHoldersOptions = {}): Promise<DiscoveredHolder[]> {
-  let entries: string[];
-  try {
-    entries = await readdir(ptyDir);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw e;
-  }
-
-  const sockNames = entries.filter((name) => name.endsWith('.sock') && name.length > '.sock'.length).sort();
-  if (sockNames.length === 0) return [];
-
   const timeoutMs = opts.timeoutMs ?? DEFAULT_DISCOVER_TIMEOUT_MS;
   const results = await Promise.all(
-    sockNames.map(async (name): Promise<DiscoveredHolder | null> => {
-      if (opts.signal?.aborted) return null;
-      const sockPath = posix.join(ptyDir, name);
-      let st;
+    (await holderSockets(ptyDir)).map(async ({ addr, sockPath }) => {
       try {
-        st = await lstat(sockPath);
-      } catch {
-        return null;
-      }
-      if (!st.isSocket()) return null;
-
-      try {
-        const client = await attachPtyHolder(sockPath, { timeoutMs, signal: opts.signal });
-        const info = client.info;
+        const client = await attachPtyHolder(sockPath, { ...opts, timeoutMs });
         client.disconnect();
-        return {
-          addr: name.slice(0, -'.sock'.length),
-          sockPath,
-          info,
-        };
-      } catch (e) {
-        const code = (e as NodeJS.ErrnoException).code;
-        if (opts.pruneStale && (code === 'ECONNREFUSED' || code === 'ENOENT')) {
-          await rm(sockPath, { force: true }).catch(() => {});
-        }
+        return { addr, sockPath, info: client.info };
+      } catch {
         return null;
       }
     }),
   );
-
-  return results.filter((item): item is DiscoveredHolder => item !== null);
+  return results.filter((item) => item !== null);
 }
 
 /** The pty-holder sockets (files) of a directory, by name. */
-async function holderSockets(dir: string): Promise<Array<{ addr: string; sockPath: string }>> {
-  let entries: string[];
+async function holderSockets(dir: string) {
   try {
-    entries = await readdir(dir);
-  } catch {
-    return [];
+    return (await readdir(dir, { withFileTypes: true }))
+      .filter((e) => e.isSocket() && e.name.endsWith('.sock') && e.name.length > '.sock'.length)
+      .map((e) => e.name)
+      .sort()
+      .map((name) => ({ addr: name.slice(0, -'.sock'.length), sockPath: posix.join(dir, name) }));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw e;
   }
-  const out: Array<{ addr: string; sockPath: string }> = [];
-  for (const name of entries.sort()) {
-    if (!name.endsWith('.sock') || name.length <= '.sock'.length) continue;
-    const sockPath = posix.join(dir, name);
-    if ((await lstat(sockPath).catch(() => null))?.isSocket()) out.push({ addr: name.slice(0, -'.sock'.length), sockPath });
-  }
-  return out;
 }
-
-const nothingListens = (e: unknown): boolean => {
-  const code = (e as NodeJS.ErrnoException).code;
-  return code === 'ECONNREFUSED' || code === 'ENOENT';
-};
 
 /** Attaches to every live `pty-holder` socket in `ptyDir`, each once (a
  * second connection would take the holder from the first). A socket nothing
@@ -1040,11 +1025,10 @@ export async function discoverAndAttachHolders(
   const attached = await Promise.all(
     (await holderSockets(ptyDir)).map(async ({ addr, sockPath }) => {
       try {
-        const client = await attachPtyHolder(sockPath, { timeoutMs: 3000 });
+        const client = await attachPtyHolder(sockPath, { timeoutMs: 3000, pruneStale: true });
         return { discovered: { addr, sockPath, info: client.info }, client };
       } catch (e) {
-        if (nothingListens(e)) await rm(sockPath, { force: true }).catch(() => {});
-        else logger(`termcore: adopt ${addr}: ${(e as Error).message}`);
+        if (holderPathOccupied(sockPath)) logger(`termcore: adopt ${addr}: ${(e as Error).message}`);
         return null;
       }
     }),
@@ -1057,8 +1041,15 @@ export async function discoverAndAttachHolders(
  * version (protocol.h), so a holder this node cannot adopt is ended too.
  * `stopped` once the holder closed the connection, `stale` when nothing
  * listens (the socket file is removed), `failed` otherwise. */
-export function stopHolderAt(sockPath: string, timeoutMs = STOP_CLOSE_TIMEOUT_MS): Promise<'stopped' | 'stale' | 'failed'> {
+export function stopHolderAt(
+  sockPath: string,
+  timeoutMs = STOP_CLOSE_TIMEOUT_MS,
+  { holderPid, observed }: { holderPid?: number; observed?: BigIntStats } = {},
+): Promise<'stopped' | 'stale' | 'failed'> {
   return new Promise((resolve) => {
+    const stat = observed ?? holderEntry(sockPath);
+    if (stat === undefined) return resolve('stale');
+    if (!stat?.isSocket() || (observed && !sameOwnedSocket(sockPath, observed))) return resolve('failed');
     const socket = connect(sockPath);
     let connected = false;
     let done = false;
@@ -1072,16 +1063,17 @@ export function stopHolderAt(sockPath: string, timeoutMs = STOP_CLOSE_TIMEOUT_MS
     const timer = setTimeout(() => finish('failed'), timeoutMs);
     timer.unref?.();
     socket.on('connect', () => {
+      if (!sameOwnedSocket(sockPath, stat) || (holderPid !== undefined && !ownsSocket(socket, holderPid))) return finish('failed');
       connected = true;
       socket.write(encodeFrame(PtyMsgKind.Stop));
     });
     // The holder's HELLO and output are not read, only drained.
     socket.on('data', () => {});
-    socket.on('error', (e) => {
-      if (connected || !nothingListens(e)) return finish(connected ? 'stopped' : 'failed');
-      void rm(sockPath, { force: true })
-        .catch(() => {})
-        .then(() => finish('stale'));
+    socket.on('error', (e: NodeJS.ErrnoException) => {
+      if (connected) return finish('stopped');
+      if (holderPid !== undefined) return finish('failed');
+      if (e.code === 'ENOENT' || (e.code === 'ECONNREFUSED' && removeRefusedSocket(sockPath, stat))) return finish('stale');
+      finish('failed');
     });
     socket.on('close', () => finish(connected ? 'stopped' : 'failed'));
   });
@@ -1094,7 +1086,7 @@ export async function stopHoldersAndOrphans(holders: readonly PtyHolderClient[],
   await Promise.allSettled(holders.map((h) => h.stop()));
   const empty = new Set<string>();
   for (const dir of dirs) {
-    await Promise.allSettled((await holderSockets(dir)).map((s) => stopHolderAt(s.sockPath)));
+    await Promise.allSettled((await holderSockets(dir).catch(() => [])).map((s) => stopHolderAt(s.sockPath)));
     await removeOrphanExitReservations(dir, empty);
   }
 }

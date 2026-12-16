@@ -1,7 +1,7 @@
 // The phone's keyboard on the terminal's hidden textarea, ahead of the
-// pane's own handlers (web/src/vt/pane/inputController.ts, which take a
+// pane's own handlers (packages/terminal/src/vt/pane/inputController.ts, which take a
 // desktop keyboard's keys, input methods and pastes): every key goes to the
-// terminal's encoder as a key event (web/src/vt/input.ts), so the program
+// terminal's encoder as a key event (packages/terminal/src/vt/input.ts), so the program
 // gets the bytes its modes ask for, whatever the keyboard reports.
 //
 //   - A key a soft keyboard sends without its physical key (iOS's `code` is
@@ -18,7 +18,8 @@
 //     not typed twice.
 //   - A desktop keyboard's keys (a physical `code`) go to the pane as on
 //     the desktop.
-import type { TermPane } from '../../../web/src/vt/pane.ts';
+import { imeKey, trackComposition } from '@workspace/ui/ime';
+import type { TermPane } from '@workspace/terminal/vt/pane';
 import { barKeyInput, charKeyEvent, type StickyModifiers } from './keys.ts';
 import type { BarKeyEvent } from './keybar.ts';
 
@@ -57,8 +58,7 @@ const oneChar = (s: string) => [...s].length === 1;
 export function installSoftKeyboard(ta: HTMLTextAreaElement, h: SoftKeyboardHost): () => void {
   const ctl = new AbortController();
   const opts = { capture: true, signal: ctl.signal };
-  let composing = false;
-  let commit = { text: '', at: 0 };
+  const composition = trackComposition(ta, opts, COMMIT_ECHO_MS);
 
   /** Sends a key event with the modifiers held; whether it sent anything. */
   const sendKey = (e: BarKeyEvent): boolean => {
@@ -91,7 +91,7 @@ export function installSoftKeyboard(ta: HTMLTextAreaElement, h: SoftKeyboardHost
   ta.addEventListener(
     'keydown',
     (ev) => {
-      if (ev.isComposing || ev.keyCode === 229 || composing || ev.metaKey) return;
+      if (imeKey(ev) || composition.composing || ev.metaKey) return;
       const soft = !ev.code || ev.code === 'Unidentified';
       if (!soft && !h.mods.any()) return; // a desktop keyboard: the pane's
       const code = soft ? NAMED[ev.key] : ev.code;
@@ -113,28 +113,18 @@ export function installSoftKeyboard(ta: HTMLTextAreaElement, h: SoftKeyboardHost
     opts,
   );
 
-  ta.addEventListener('compositionstart', () => void (composing = true), opts);
-  ta.addEventListener(
-    'compositionend',
-    (ev) => {
-      composing = false;
-      commit = { text: ev.data ?? '', at: performance.now() };
-    },
-    opts,
-  );
-
   ta.addEventListener(
     'beforeinput',
     (ev) => {
       const ie = ev as InputEvent;
-      if (ie.isComposing || composing) return;
+      if (ie.isComposing || composition.composing) return;
       const data = ie.data ?? '';
       switch (ie.inputType) {
         case 'insertText':
         case 'insertReplacementText': {
           const text = data || ie.dataTransfer?.getData('text/plain') || '';
           swallow(ev);
-          if (text && text === commit.text && performance.now() - commit.at < COMMIT_ECHO_MS) return;
+          if (composition.consumeEcho(text)) return;
           typeText(text);
           return;
         }

@@ -1,45 +1,24 @@
-// React-free pure-state controller for Mobile PWA Hub connections, Noise IK
-// sessions, boot hydration, namespace isolation, reconnect backoff, on-demand
-// Hub sync, layout refresh throttling, and notification deep links.
-//
-// React subscribes to snapshot updates via `useSyncExternalStore` in
-// `useMobileHub.ts`; unit tests instantiate and drive this class directly
-// without mounting React.
-//
-// Connection & sync invariants:
-//   - a first connection that fails and a session that drops reconnect alike,
-//     from 1 s doubling to 30 s, without end, and only while the page is shown
-//     and online (else on its return); only the person disconnecting, a
-//     revocation or what trying again cannot change (unpaired, keys gone, another
-//     protocol, another key) stop it, and a session that another tab took over
-//     (`session_replaced`) waits for this page to come back;
-//   - each WSS endpoint is tried in turn, a handshake closed on one too, then a
-//     cloud pairing's WebRTC;
-//   - the page going away (`pagehide`, `freeze`) ends the session with a
-//     GOAWAY so the Hub frees its slot at once; `hidden` alone (switching apps)
-//     keeps it, and coming back (`visibilitychange`, `pageshow`, `resume`,
-//     `online`) PINGs it, connecting anew when it does not answer;
-//   - the Hub is told when the page is hidden and shown again, which holds
-//     back or releases its lock-screen notifications (../push/presence.ts);
-//   - closing a session on purpose (another Hub, a disconnect) forgets it before
-//     it closes, so its end schedules nothing;
-//   - what the Hub ends while the session goes on (the event channel, the
-//     terminals' channel) is subscribed again with backoff;
-//   - connecting (and on refresh) reads chat states (`chat/states`), machines
-//     and each ready machine's layout passively (`no_core` -> coreless, never
-//     starts a core); only the terminal page shown follows its machine
-//     (`terminal.watch`), leaving stops it;
-//   - a machine's layout is re-read at most once every STALE_LAYOUT_MS when an
-//     event reports an unknown session, and every ready machine's layout on
-//     foreground return after FOREGROUND_REFRESH_MS (or immediately for
-//     unconfirmedMachines).
-import { CloudApiError, MobileCloudClient, type CloudDirectoryHub, type CloudServerInfo, type ConnectWss } from '../auth/index.ts';
+// @state mobile-sync | Active pairing, connection and machine | reconnect, layout gap or account change | reload the current snapshot and renew visible subscriptions | release superseded watches and ignore stale replies | Authenticated hub and visible terminal
+// @state-input mobile-actions | Connection replacement retires outstanding watches
+// @state-input mobile-sessions | A new pairing invalidates pending session and navigation reads
+// React subscribes to this controller via useMobileHub. A mount, a visit to
+// a pairing and a live transport can each end independently (see feature 53).
+import { activeNamespace, isSelected, pairingIdentity } from '../state/pairing.ts';
+import { ChatGaps } from '@workspace/conversation/chatRevisions';
+import { readChatBatch, readChatSnapshot } from '@workspace/conversation/wire';
+import {
+  CloudApiError,
+  MobileCloudClient,
+  type CloudDirectoryHub,
+  type CloudUser,
+  type CloudServerInfo,
+  type ConnectWss,
+} from '../auth/index.ts';
 import { loadMobileRuntimeConfig, type MobileRuntimeConfig } from '../config.ts';
 import { t } from '../i18n/index.ts';
 import {
-  normalizeAgentStatus,
+  chatStatus,
   parseChatState,
-  parseChatStatesSnapshot,
   parseHubLayout,
   type AgentStatus,
   type HubChatState,
@@ -49,7 +28,7 @@ import { HubOpsLink, NO_CORE, type MobileOpsClient } from '../ops/index.ts';
 import { getNotificationPermission, type LocalNotificationPermission } from '../push/localNotify.ts';
 import { followPresence } from '../push/presence.ts';
 import { useMobileStore, type MobileAppState } from '../state/mobileStore.ts';
-import { LOCAL_ACCOUNT_ID, MobileNamespaceStore, type HubPairingRecord } from '../storage/index.ts';
+import { LOCAL_ACCOUNT_ID, samePairing, MobileNamespaceStore, type HubPairingRecord } from '../storage/index.ts';
 import { probePeer } from '../../../backend/shared/proto/hublink/liveness.ts';
 import {
   connectBrowserWebRtcTransport,
@@ -65,7 +44,6 @@ import {
 import { errorText } from '../ui/errorText.ts';
 import { PendingApprovalProbe } from './approvalProbe.ts';
 import {
-  activeNamespace,
   canAttemptConnect,
   classifyConnectFailure,
   closedAsReplaced,
@@ -73,7 +51,7 @@ import {
   FOREGROUND_PING_TIMEOUT_MS,
   persistConnectedSession,
   readInitialDeepLink,
-  readLastChosenHubId,
+  preferredPairing,
   reconnectDelay,
   STABLE_SESSION_MS,
   type PendingDeepLink,
@@ -154,6 +132,47 @@ const ignore = (run: () => { readonly promise: Promise<unknown> }): void => {
   }
 };
 
+type Mount =
+  | { kind: 'new' | 'disposed' }
+  | {
+      kind: 'running';
+      boot: { kind: 'ready' } | { kind: 'initial' | 'direct' | 'retry'; request: AbortController };
+      reconcileQueued: boolean;
+      cleanup: (() => void)[];
+    };
+
+type PairingVisit = { pairing: HubPairingRecord | null; stop?: () => void };
+type Retry = { attempts: number; unexplainedCloses: number };
+const firstAttempt: Retry = { attempts: 0, unexplainedCloses: 0 };
+
+type RestingLink = { kind: 'idle' | 'stopped' } | { kind: 'waiting'; retry: Retry; timer?: ReturnType<typeof setTimeout> };
+type HubLinkState =
+  | RestingLink
+  | { kind: 'selecting'; candidates: string }
+  | { kind: 'suspended'; resume: RestingLink }
+  | { kind: 'opening'; attempt: AbortController; retry: Retry }
+  | { kind: 'connected' | 'probing'; attempt: AbortController; session: MobileHublinkSession };
+
+// Only an explicit connect or a fresh sign-in can undo a stop. An intervening
+// freeze must preserve that choice, even if the user acts while suspended.
+function disconnected(link: HubLinkState, cause: 'suspend' | 'stop' | 'reset'): HubLinkState {
+  if (cause === 'suspend') {
+    switch (link.kind) {
+      case 'suspended':
+        return link;
+      case 'idle':
+      case 'stopped':
+        return { kind: 'suspended', resume: link };
+      case 'selecting':
+        return { kind: 'suspended', resume: { kind: 'idle' } };
+      default:
+        return { kind: 'suspended', resume: { kind: 'waiting', retry: 'retry' in link ? link.retry : firstAttempt } };
+    }
+  }
+  const next: RestingLink = { kind: cause === 'stop' ? 'stopped' : 'idle' };
+  return link.kind === 'suspended' ? { kind: 'suspended', resume: next } : next;
+}
+
 export class MobileHubController {
   readonly storage: MobileNamespaceStore;
   readonly connectWss: ConnectWss;
@@ -165,50 +184,42 @@ export class MobileHubController {
   private readonly listeners = new Set<() => void>();
   private snapshot: MobileHubSnapshot;
 
-  // Lifecycle & boot state
-  private started = false;
-  private disposed = false;
-  private configGen = 0;
-  private cloudBootGen = 0;
-  private cloudBootInFlight = false;
-  private reconcileQueued = false;
+  private mount: Mount = { kind: 'new' };
+  private get disposed() {
+    return this.mount.kind === 'disposed';
+  }
 
   // Connection & reconnect state
-  private session: MobileHublinkSession | null = null;
-  /** The Hub a connection is being opened to; null when none is. */
-  private connectingHub: string | null = null;
-  /** Bumped by every connect and disconnect: an attempt of an earlier one ends. */
-  private connectGen = 0;
-  /** The connection is not kept: the person disconnected, or trying again cannot help. */
-  private userDisconnected = false;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private reconnectAttempts = 0;
-  private connectedAt = 0;
-  /** Handshakes in a row the Hub closed giving no reason. */
-  private unexplainedCloses = 0;
-  private checkingSession = false;
+  // Only the current opening may publish a session. A suspended page
+  // neither opens another connection nor retains a probe on the old one.
+  private link: HubLinkState = { kind: 'idle' };
+  private get session() {
+    return 'session' in this.link ? this.link.session : null;
+  }
+  private syncGen = 0;
+  // An inbox read spans machines. Retiring one invalidates only its portion.
+  private inboxRead?: Set<string>;
+  // A missing full snapshot cannot be repaired by a push for one machine.
+  private inboxIncomplete = false;
+  private machineRead?: Map<string, HubMachineState>;
+  private readonly menuReads = new Map<string, symbol>();
+  private readonly inboxGaps = new ChatGaps<HubChatState>();
+  private readonly inboxVersions = new Map<string, { rev: number; gap?: boolean }>();
   /** The Hub whose agents' statuses knownAgentStatus holds. */
   private lastSyncedHub: string | null = null;
   private readonly reattach = new Map<string, { attempt: number; lastAt: number; timer?: ReturnType<typeof setTimeout> }>();
 
-  // Auto-connect & namespace hydration state
-  private autoConnectKey: string | null = null;
-  private autoConnectGen = 0;
-  private namespaceInitialized = false;
-  private currentNamespace: string | null = null;
-  private namespaceGen = 0;
-  private stopKeepUiState: (() => void) | null = null;
+  // A visit ends on a pairing change, even when returning to the same Hub.
+  private visit?: PairingVisit;
+  private reviewOwner: HubPairingRecord | null = null;
 
   // Directory sync tracking
-  private directorySyncedOnce = false;
-  private lastDirectoryCloud: MobileCloudClient | null = null;
-  private lastDirectoryAccountId: string | null = null;
-  private lastDirectoryMfaPending = false;
-  private directoryGen = 0;
-  private lastAdoptedAccountId: string | null = null;
+  private directoryOwner?: { cloud: MobileCloudClient; account: CloudUser; request?: AbortController };
+  private lastAdoptedPairings: readonly HubPairingRecord[] | null = null;
   private lastAdoptedDirHubs: readonly CloudDirectoryHub[] | null = null;
 
   // On-demand sync, layout refresh & notification state
+  private readonly layoutReads = new Map<string, symbol>();
   private readonly syncedMachines = new Set<string>();
   private readonly readAt = new Map<string, number>();
   private readonly staleTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -221,16 +232,10 @@ export class MobileHubController {
   private pendingDeepLink: PendingDeepLink | null = readInitialDeepLink();
   private watchedMachine: string | null = null;
 
-  // External subscriptions & DOM listeners
-  private stopStore: (() => void) | null = null;
-  private stopPresence: (() => void) | null = null;
-  private stopBrowserListeners: (() => void) | null = null;
-  private stopDeepLinkListeners: (() => void) | null = null;
-
   constructor(options: MobileHubControllerOptions) {
     this.options = options;
     this.storage = options.injectedStore ?? new MobileNamespaceStore();
-    this.connectWss = options.injectedConnectWss ?? ((url) => connectBrowserWssTransport({ url }));
+    this.connectWss = options.injectedConnectWss ?? ((url, signal) => connectBrowserWssTransport({ url, signal }));
     this.connectRtc = options.injectedConnectRtc ?? connectBrowserWebRtcTransport;
     this.snapshot = {
       cloud: options.injectedCloud !== undefined ? options.injectedCloud : null,
@@ -248,16 +253,71 @@ export class MobileHubController {
     this.approvalProbe = new PendingApprovalProbe(() => this.ops);
     this.ops = createMobileOpsClient({
       storage: this.storage,
-      getOps: () => this.ops,
+      updateMachines: (update) => {
+        if (Array.isArray(update)) {
+          this.machineRead = undefined;
+          this.publishMachines(update);
+        } else {
+          this.machineRead?.set(update.id, update);
+          const rows = new Map(useMobileStore.getState().machines.map((m) => [m.id, m]));
+          rows.set(update.id, update);
+          this.publishMachines([...rows.values()], update.id);
+        }
+      },
+      reviewOwner: () => this.reviewOwner,
       approvalProbe: this.approvalProbe,
+      acceptInbox: (machine, batch) => {
+        const prev = this.inboxVersions.get(machine);
+        const accepted =
+          'states' in batch
+            ? this.inboxGaps.push(machine, prev?.rev, batch)
+            : this.inboxGaps.miss(
+                machine,
+                prev?.rev,
+                batch.rev,
+                useMobileStore.getState().machines.some((m) => m.id === machine),
+              );
+        if (accepted === 'ignore') return;
+        if (accepted === 'refresh') {
+          // Change the identity for a legacy read in flight, but never
+          // promote an uncommitted revision to the accepted baseline.
+          this.inboxVersions.set(machine, { rev: prev?.rev ?? 0, gap: true });
+          this.scheduleInboxRead();
+          return;
+        }
+        this.inboxVersions.set(machine, { rev: accepted.rev });
+        if (prev?.gap) queueMicrotask(() => this.settleInboxGaps());
+        return accepted;
+      },
       layoutReloadTimers: this.layoutReloadTimers,
       isInitialSyncDone: () => this.initialSyncDone,
       knownAgentStatus: this.knownAgentStatus,
-      syncMachine: (machineId) => this.syncMachine(machineId, false),
+      reloadLayout: (machineId) => this.syncMachine(machineId, true),
       markLayoutStale: (machineId) => this.markLayoutStale(machineId),
       unconfirmedMachines: this.unconfirmedMachines,
       notifyTransition: (input) => this.notifyTransition(input),
+      onReviewStorageError: () => this.setQueueError(t('error.review_storage')),
       onSessionNotice: (notice) => this.handleSessionNotice(notice),
+    });
+    // The controller and its operations client share a lifetime. A replacement
+    // link can be attached before the preceding link's close callback runs.
+    this.ops.onConnection((up) => {
+      if (up) return;
+      this.layoutReads.clear();
+      this.menuReads.clear();
+      this.machineRead = undefined;
+      this.clearLayoutReloadTimers();
+      this.clearStaleTimers();
+      this.clearInitialSyncTimer();
+      this.readAt.clear();
+      this.syncedMachines.clear();
+      this.syncGen++;
+      this.resetInbox();
+      this.approvalProbe.reset();
+      // A chat can finish one wait and enter another while the link is down.
+      // Even a blocked snapshot on both sides cannot vouch for the old request.
+      useMobileStore.setState({ pendingApprovals: {}, syncing: false });
+      this.clearReattach();
     });
   }
 
@@ -274,11 +334,18 @@ export class MobileHubController {
 
   /** Starts store/browser subscriptions, presence reporting, and boot hydration. */
   start(): void {
-    if (this.started && !this.disposed) return;
-    this.started = true;
-    this.disposed = false;
-
-    this.stopStore = useMobileStore.subscribe(() => this.onStoreChange());
+    if (this.mount.kind === 'running') return;
+    const cleanup: (() => void)[] = [];
+    this.mount = { kind: 'running', cleanup, reconcileQueued: false, boot: { kind: 'ready' } };
+    cleanup.push(
+      useMobileStore.subscribe((next, previous) => {
+        // A sign-out followed by sign-in may settle in one microtask.
+        if (next.account !== previous.account) this.retireDirectory();
+        this.syncNamespace();
+        this.syncWatchedMachine();
+        this.scheduleReconcile();
+      }),
+    );
     this.watchedMachine = shownTerminal(useMobileStore.getState())?.machineId ?? null;
     this.syncNamespace();
     this.syncWatchedMachine();
@@ -286,65 +353,34 @@ export class MobileHubController {
     // The Hub holds back this phone's lock-screen notifications while its app
     // is shown: it is told when the page is hidden and shown again, while the
     // active Hub's notifications are on (a Cloud pairing's, switched on).
-    this.stopPresence = followPresence(this.ops, {
-      wanted: () => {
-        const state = useMobileStore.getState();
-        const pairing = state.pairings.find((p) => p.hubId === state.activeHubId);
-        return !!pairing && pairing.accountId !== LOCAL_ACCOUNT_ID && !!pairing.pushRoutingId;
-      },
-    });
-
-    this.attachBrowserListeners();
-    this.attachDeepLinkListeners();
-
-    if (this.options.injectedCloud !== undefined) {
-      this.updateSnapshot({ cloud: this.options.injectedCloud, cloudResolved: true });
-      void this.runCloudBoot(true);
-    } else {
-      const gen = ++this.configGen;
-      const loader = this.options.loadConfig ?? loadMobileRuntimeConfig;
-      void loader()
-        .then((cfg) => {
-          if (this.disposed || gen !== this.configGen) return;
-          this.updateSnapshot({
-            cloud: cfg.cloudUrl !== null ? new MobileCloudClient({ baseUrl: cfg.cloudUrl }) : null,
-            cloudResolved: true,
-          });
-          void this.runCloudBoot(true);
-        })
-        .catch(() => {
-          if (this.disposed || gen !== this.configGen) return;
-          this.updateSnapshot({ cloud: null, cloudResolved: true });
-          void this.runCloudBoot(true);
-        });
-    }
-
+    cleanup.push(
+      followPresence(this.ops, {
+        wanted: () => {
+          const state = useMobileStore.getState();
+          const pairing = activeNamespace(state);
+          return !!pairing && pairing.accountId !== LOCAL_ACCOUNT_ID && !!pairing.pushRoutingId;
+        },
+      }),
+    );
+    this.attachBrowserListeners(cleanup);
+    this.attachDeepLinkListeners(cleanup);
+    void this.runCloudBoot('initial');
     this.scheduleReconcile();
   }
 
-  /** Stops all timers, listeners, store subscriptions, and any active session. */
+  /** Retire the mount before running any of its callbacks. */
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.started = false;
-    this.reconcileQueued = false;
-    this.configGen++;
-    this.cloudBootGen++;
-    this.cloudBootInFlight = false;
-    this.connectGen++;
-    this.connectingHub = null;
-    this.checkingSession = false;
-    this.autoConnectGen++;
-    this.autoConnectKey = null;
-    this.namespaceGen++;
-    this.namespaceInitialized = false;
-    this.currentNamespace = null;
-    this.directoryGen++;
-    this.directorySyncedOnce = false;
-    this.lastDirectoryCloud = null;
-    this.lastDirectoryAccountId = null;
-    this.lastDirectoryMfaPending = false;
-    this.lastAdoptedAccountId = null;
+    const mount = this.mount;
+    if (mount.kind === 'disposed') return;
+    this.mount = { kind: 'disposed' };
+    if (mount.kind === 'running') {
+      if (mount.boot.kind !== 'ready') mount.boot.request.abort();
+      for (const stop of mount.cleanup) stop();
+    }
+    this.visit?.stop?.();
+    this.visit = undefined;
+    this.retireDirectory();
+    this.lastAdoptedPairings = null;
     this.lastAdoptedDirHubs = null;
     this.lastSyncedHub = null;
     this.watchedMachine = null;
@@ -354,7 +390,6 @@ export class MobileHubController {
     this.knownAgentStatus.clear();
     this.unconfirmedMachines.clear();
 
-    this.clearReconnectTimer();
     this.clearLayoutReloadTimers();
     this.clearStaleTimers();
     this.clearReattach();
@@ -364,31 +399,26 @@ export class MobileHubController {
       this.bannerTimer.current = null;
     }
 
-    this.stopStore?.();
-    this.stopStore = null;
-    this.stopPresence?.();
-    this.stopPresence = null;
-    this.stopKeepUiState?.();
-    this.stopKeepUiState = null;
-    this.stopBrowserListeners?.();
-    this.stopBrowserListeners = null;
-    this.stopDeepLinkListeners?.();
-    this.stopDeepLinkListeners = null;
-
-    this.dropSession('disposed');
+    this.retireLink({ kind: 'idle' }, 'disposed');
+    this.reviewOwner = null;
   }
 
   readonly setCloudAuthState = (cloudAuthState: CloudAuthState): void => {
-    this.updateSnapshot({ cloudAuthState });
+    // An explicit authentication decision supersedes a boot/retry response.
+    const mount = this.mount;
+    if (mount.kind !== 'running') return;
+    const { boot } = mount;
+    mount.boot = { kind: 'ready' };
+    if (boot.kind !== 'ready') boot.request.abort();
+    this.updateSnapshot({ cloudAuthState, bootHydrated: true });
   };
 
   readonly setMfaPending = (mfaPending: boolean): void => {
+    if (mfaPending) this.retireDirectory();
     this.updateSnapshot({ mfaPending });
   };
 
-  readonly setDirectoryHubs = (directoryHubs: readonly CloudDirectoryHub[]): void => {
-    this.updateSnapshot({ directoryHubs });
-  };
+  readonly refreshDirectoryHubs = (): Promise<void> => this.syncDirectoryHubs(true);
 
   readonly setNotifyPerm = (notifyPerm: LocalNotificationPermission): void => {
     this.updateSnapshot({ notifyPerm });
@@ -398,38 +428,32 @@ export class MobileHubController {
     this.updateSnapshot({ queueError });
   };
 
-  /** Resets user-disconnect and auto-connect deduplication before Cloud sign-in completes. */
-  readonly prepareCloudSignIn = (): void => {
-    this.userDisconnected = false;
-    this.autoConnectKey = null;
-  };
-
   /** The pairings this phone shows, newest first: the Hubs paired directly
    * and those of the signed-in cloud account. */
-  readonly loadPairings = async (accountId: string | null): Promise<HubPairingRecord[]> => {
-    const [direct, viaCloud, all] = await Promise.all([
-      this.storage.listPairingsForAccount(LOCAL_ACCOUNT_ID),
-      accountId ? this.storage.listPairingsForAccount(accountId) : Promise.resolve([]),
-      this.storage.listAllPairings(),
-    ]);
-    if (!this.disposed) {
+  readonly loadPairings = async (accountId: string | null, signal?: AbortSignal): Promise<HubPairingRecord[]> => {
+    // Build the list and the sign-in hint from the same IndexedDB snapshot.
+    const mount = this.mount;
+    const account = useMobileStore.getState().account;
+    const all = await this.storage.listAllPairings();
+    if (
+      !signal?.aborted &&
+      mount === this.mount &&
+      !this.disposed &&
+      account === useMobileStore.getState().account &&
+      (account?.id ?? null) === accountId
+    ) {
       this.updateSnapshot({ hasStoredCloudPairings: all.some((p) => p.accountId !== LOCAL_ACCOUNT_ID) });
     }
-    return [...direct, ...viaCloud].sort((a, b) => b.pairedAt - a.pairedAt);
+    return all.filter((p) => p.accountId === LOCAL_ACCOUNT_ID || p.accountId === accountId).sort((a, b) => b.pairedAt - a.pairedAt);
   };
 
-  readonly retryCloudBoot = (): Promise<void> => this.runCloudBoot(false);
+  readonly retryCloudBoot = (): Promise<void> => this.runCloudBoot('retry');
 
   /** Disconnects the active Hub session and cancels pending reconnects. */
   readonly disconnectActiveHub = (userInitiated = false): void => {
-    if (userInitiated) {
-      this.userDisconnected = true;
-    }
-    this.connectGen++;
-    this.autoConnectGen++;
-    this.connectingHub = null;
-    this.clearReconnectTimer();
-    this.dropSession(userInitiated ? 'user_disconnect' : 'disconnected');
+    if (this.disposed) return;
+    const next = disconnected(this.link, userInitiated ? 'stop' : 'reset');
+    if (!this.retireLink(next, userInitiated ? 'user_disconnect' : 'disconnected')) return;
     useMobileStore.getState().setConnection({
       status: 'disconnected',
       transportKind: null,
@@ -441,31 +465,37 @@ export class MobileHubController {
   /** Connects to a paired Hub over WSS (in priority order) or Cloud-signaled WebRTC. */
   readonly connectToHub = async (pairing: HubPairingRecord, opts?: { readonly isReconnect?: boolean }): Promise<void> => {
     const store = useMobileStore.getState();
+    // Reject stale menu actions before disconnecting a newer session.
+    const installed = store.pairings.find((p) => samePairing(p, pairing));
+    if (this.disposed || this.link.kind === 'suspended' || !installed || installed.revoked) return;
+    pairing = installed;
+    if (opts?.isReconnect && !isSelected(store, pairing)) return;
     const direct = pairing.accountId === LOCAL_ACCOUNT_ID;
     const cloud = this.snapshot.cloud;
-    if (!direct && (!store.account || !cloud)) return;
-    // A reconnect to the Hub a connection is being opened to already waits for it.
-    if (opts?.isReconnect && this.connectingHub === pairing.hubId) return;
+    if (!direct && (store.account?.id !== pairing.accountId || !cloud)) return;
+    const previous = this.link;
+    if (opts?.isReconnect && previous.kind !== 'idle' && previous.kind !== 'waiting') return;
+    const retry = opts?.isReconnect && previous.kind === 'waiting' ? previous.retry : firstAttempt;
 
-    if (!opts?.isReconnect) {
-      this.userDisconnected = false;
-      this.reconnectAttempts = 0;
-      this.unexplainedCloses = 0;
-      store.setStatusMessage(null);
-    }
-    this.disconnectActiveHub(false);
-    const gen = ++this.connectGen;
-    const current = () => !this.disposed && gen === this.connectGen;
-    this.connectingHub = pairing.hubId;
-
-    if (pairing.hubId !== useMobileStore.getState().activeHubId) {
+    // Detach can synchronously start another connection. Establish ownership
+    // before changing selection, which itself notifies store subscribers.
+    const idle: HubLinkState = { kind: 'idle' };
+    if (!this.retireLink(idle, 'disconnected')) return;
+    if (!isSelected(useMobileStore.getState(), pairing)) {
       this.ops.dropQueued('hub_changed');
       this.ops.replaceUncertainActions([]);
-      useMobileStore.getState().setActiveHub(pairing.hubId);
+      useMobileStore.getState().setActiveHub(pairing.hubId, pairing.nsKey);
     }
-    useMobileStore.getState().setConnection({
+    if (this.link !== idle || !isSelected(useMobileStore.getState(), pairing)) return;
+    const attempt = new AbortController();
+    this.link = { kind: 'opening', attempt, retry };
+    const current = () => 'attempt' in this.link && this.link.attempt === attempt && isSelected(useMobileStore.getState(), pairing);
+    store.setConnection({
+      statusMessage: opts?.isReconnect ? undefined : null,
       status: opts?.isReconnect ? 'reconnecting' : 'connecting',
       noiseVerified: false,
+      transportKind: null,
+      leaseExpiresAt: null,
     });
 
     let leaseExpires: number | null = null;
@@ -480,6 +510,17 @@ export class MobileHubController {
         staticKeyPair: { privateKey: deviceKeys.noisePrivateKey, publicKey: deviceKeys.noisePublicKeyRaw },
         pinnedHubPubkey: pairing.hubPubkey,
       };
+      // Once a transport is open the Noise handshake owns it until
+      // ownership passes to the session or this attempt is retired.
+      const handshake = async (transport: Transport) => {
+        const cancel = () => transport.close('superseded');
+        attempt.signal.addEventListener('abort', cancel, { once: true });
+        try {
+          return await openMobileHublinkSession(transport, keys);
+        } finally {
+          attempt.signal.removeEventListener('abort', cancel);
+        }
+      };
       const wssUrls = pairing.directEndpoints
         .filter((ep) => ep.kind === 'wss' && ep.url?.startsWith('wss://'))
         .sort((a, b) => a.priority - b.priority)
@@ -493,8 +534,9 @@ export class MobileHubController {
       for (const url of wssUrls) {
         let l0: Transport;
         try {
-          l0 = await this.connectWss(url);
+          l0 = await this.connectWss(url, attempt.signal);
         } catch (err) {
+          if (!current()) return;
           last = err;
           continue;
         }
@@ -503,7 +545,7 @@ export class MobileHubController {
           return;
         }
         try {
-          session = await openMobileHublinkSession(l0, keys);
+          session = await handshake(l0);
           break;
         } catch (err) {
           last = err;
@@ -513,6 +555,7 @@ export class MobileHubController {
       }
       if (!session && !direct && cloud) {
         const rtc = await this.connectRtc({
+          signal: attempt.signal,
           cloud,
           hubId: pairing.hubId,
           deviceId: pairing.deviceId,
@@ -530,7 +573,7 @@ export class MobileHubController {
           return;
         }
         leaseExpires = rtc.leaseExpiresAt;
-        session = await openMobileHublinkSession(rtc, keys);
+        session = await handshake(rtc);
       }
       if (!session) {
         throw last instanceof MobileNoiseError ? last : new MobileTransportError('hub_unreachable', t('status.hubUnreachable'));
@@ -545,55 +588,52 @@ export class MobileHubController {
         return;
       }
 
-      this.session = session;
-      this.connectedAt = Date.now();
-      this.unexplainedCloses = 0;
+      const since = Date.now();
+      this.link = { kind: 'connected', attempt, session };
       const resolvedTransportKind = session.transportKind === 'wss' ? 'wss' : 'rtc';
+      this.resetInbox();
+      this.approvalProbe.reset();
       this.ops.attachLink(new HubOpsLink(session, { hubId: pairing.hubId }));
+      if (!current()) return;
 
-      persistConnectedSession(this.storage, pairing, resolvedTransportKind, leaseExpires, this.ops.getUncertainActions());
+      persistConnectedSession(this.storage, pairing, resolvedTransportKind, leaseExpires);
       // The Hub's own name, as it tells it now (a pairing may have kept none).
-      void learnHubName(this.storage, this.ops, pairing);
+      void learnHubName(this.storage, this.ops, pairing, current);
 
       session.onClose((reason) => {
-        // A session closed on purpose was forgotten first.
-        if (this.session !== session || this.disposed) return;
-        this.session = null;
-        this.clearReattach();
+        if (!current()) return;
         const st = useMobileStore.getState();
         if (st.connectionStatus === 'revoked' || closedAsRevoked(reason)) {
           this.stopReconnecting('revoked', null);
-          return;
+        } else if (closedAsReplaced(reason)) {
+          // Wait for foreground return so two tabs cannot displace each other.
+          this.link = { kind: 'waiting', retry: firstAttempt };
+          st.setConnection({ status: 'disconnected', noiseVerified: false, statusMessage: t('status.replaced') });
+        } else {
+          const attempts = Date.now() - since >= STABLE_SESSION_MS ? 0 : retry.attempts;
+          this.scheduleReconnect(pairing, { attempts, unexplainedCloses: 0 });
         }
-        if (closedAsReplaced(reason)) {
-          // Another tab or window of this pairing took over: this one waits
-          // to be shown again rather than taking it back and forth.
-          this.clearReconnectTimer();
-          st.setConnection({ status: 'disconnected', noiseVerified: false });
-          st.setStatusMessage(t('status.replaced'));
-          return;
-        }
-        if (Date.now() - this.connectedAt >= STABLE_SESSION_MS) this.reconnectAttempts = 0;
-        this.scheduleReconnect(pairing);
       });
 
       const st = useMobileStore.getState();
       st.setConnection({
         status: 'connected',
+        statusMessage: null,
         transportKind: resolvedTransportKind,
         noiseVerified: true,
         leaseExpiresAt: leaseExpires,
       });
-      st.setStatusMessage(null);
+      if (!current()) return;
 
       // The same Hub again: what changed meanwhile is read against what the
       // phone knew, and the transitions it missed are told.
-      const resume = this.lastSyncedHub === pairing.hubId;
-      this.lastSyncedHub = pairing.hubId;
+      const identity = pairingIdentity(pairing);
+      const resume = this.lastSyncedHub === identity;
+      this.lastSyncedHub = identity;
       // A chat or terminal shown attaches again by itself (its source, its
       // page's stream); a deep link opens its page above the home list.
       void this.syncAllHubData(resume ? 'resume' : false).then(() => {
-        if (this.disposed || this.session !== session) return;
+        if (!current()) return;
         const deep = this.pendingDeepLink;
         if (deep && (!deep.hubId || deep.hubId === pairing.hubId)) {
           this.pendingDeepLink = null;
@@ -606,25 +646,155 @@ export class MobileHubController {
       });
     } catch (err) {
       if (!current()) return;
-      const failure = classifyConnectFailure(err, this.unexplainedCloses);
-      this.unexplainedCloses = failure.unexplainedClose ? this.unexplainedCloses + 1 : 0;
-      if (failure.kind === 'revoked') {
-        this.stopReconnecting('revoked', null);
-      } else if (failure.kind === 'stop') {
-        this.stopReconnecting('disconnected', failure.message);
-      } else {
-        useMobileStore.getState().setStatusMessage(failure.message);
-        this.scheduleReconnect(pairing);
+      const failure = classifyConnectFailure(err, retry.unexplainedCloses);
+      if (failure.kind === 'revoked') this.stopReconnecting('revoked', null);
+      else if (failure.kind === 'stop') this.stopReconnecting('disconnected', failure.message);
+      else {
+        this.scheduleReconnect(
+          pairing,
+          {
+            attempts: retry.attempts,
+            unexplainedCloses: failure.unexplainedClose ? retry.unexplainedCloses + 1 : 0,
+          },
+          failure.message,
+        );
       }
-    } finally {
-      if (gen === this.connectGen) this.connectingHub = null;
     }
   };
+
+  private resetInbox() {
+    this.inboxRead = undefined;
+    this.inboxIncomplete = false;
+    this.inboxVersions.clear();
+    this.inboxGaps.clear();
+    this.settleInboxGaps();
+  }
+
+  private get needsInboxRead() {
+    return this.inboxIncomplete || this.inboxGaps.size > 0;
+  }
+
+  private clearInboxRetry() {
+    const timer = this.reattach.get('inbox-gap')?.timer;
+    if (timer !== undefined) clearTimeout(timer);
+    this.reattach.delete('inbox-gap');
+  }
+
+  private settleInboxGaps() {
+    if (this.needsInboxRead) return;
+    this.clearInboxRetry();
+    if (useMobileStore.getState().inboxPending) useMobileStore.setState({ inboxPending: false });
+  }
+
+  private scheduleInboxRead(): void {
+    if (this.inboxRead || !this.needsInboxRead || (this.reattach.get('inbox-gap')?.attempt ?? 0) >= 5) return;
+    const gen = this.syncGen;
+    const current = () => !this.disposed && this.ops.connected && this.syncGen === gen;
+    this.scheduleReattach('inbox-gap', () => {
+      if (!current() || this.inboxRead || !this.needsInboxRead) return;
+      useMobileStore.setState({ inboxPending: true });
+      if (current()) void this.readInbox(current);
+    });
+  }
+
+  /** A gap owes only a states read. Layouts and terminal watches are independent. */
+  private async readInbox(current: () => boolean): Promise<void> {
+    const request = new Set<string>();
+    this.inboxRead = request;
+    const before = new Map(this.inboxVersions);
+    try {
+      const reply = await this.ops.call('inbox.list', {}).promise;
+      if (!current() || this.inboxRead !== request) return;
+      if (!reply.ok) throw reply.error;
+      const snapshot = readChatSnapshot(reply.result, readChatBatch);
+      if (!snapshot) throw new Error('invalid_response');
+      this.inboxIncomplete = false;
+      const cur = useMobileStore.getState();
+      for (const mId of new Set([...Object.keys(cur.chatStates), ...snapshot.keys(), ...before.keys()])) {
+        if (!current() || this.inboxRead !== request) return;
+        if (request.has(mId)) continue;
+        const have = this.inboxVersions.get(mId);
+        const row = snapshot.get(mId);
+        const changed = before.get(mId) !== have;
+        let states: HubChatState[] = [];
+        if (row) {
+          const accepted = this.inboxGaps.snapshot(mId, have?.rev, row, changed);
+          if (!accepted) continue;
+          states = accepted.states;
+          this.inboxVersions.set(mId, { rev: accepted.rev });
+        } else {
+          if (!this.inboxGaps.acceptsOmission(mId, have?.rev, changed)) continue;
+          this.inboxVersions.delete(mId);
+          this.inboxGaps.delete(mId);
+        }
+        if (
+          have?.gap &&
+          cur.machines.some((machine) => machine.id === mId && machine.status === 'ready') &&
+          states.some((st) => !cur.chatStates[mId]?.[st.id] && st.state !== 'deleted' && !st.archived)
+        )
+          this.markLayoutStale(mId);
+        cur.applyMachineChatStates(mId, states, true);
+        const currentChats = useMobileStore.getState().chatStates[mId];
+        for (const id of Object.keys(cur.chatStates[mId] ?? {})) {
+          if (currentChats?.[id]) continue;
+          this.approvalProbe.settled(mId, id);
+          this.knownAgentStatus.delete(`chat:${mId}:${id}`);
+        }
+        this.noteChats(mId, states);
+      }
+    } catch {
+      if (current() && this.inboxRead === request && this.needsInboxRead) useMobileStore.setState({ inboxPending: true });
+    } finally {
+      if (this.inboxRead === request) {
+        this.inboxRead = undefined;
+        this.settleInboxGaps();
+        if (current()) this.scheduleInboxRead();
+      }
+    }
+  }
+
+  private publishMachines(list: HubMachineState[], changed?: string): void {
+    const store = useMobileStore.getState();
+    const rows = new Map(list.map((m) => [m.id, m]));
+    const retired = new Set<string>();
+    for (const previous of store.machines) {
+      const id = previous.id;
+      const next = rows.get(id);
+      const same = next && next.kind === previous.kind && next.target === previous.target;
+      if (same && next.status === 'ready') continue;
+      this.syncedMachines.delete(id);
+      this.readAt.delete(id);
+      for (const timers of [this.staleTimers, this.layoutReloadTimers]) {
+        clearTimeout(timers.get(id));
+        timers.delete(id);
+      }
+      if (this.layoutReads.delete(id) && this.watchedMachine !== id) ignore(() => this.ops.call('terminal.unwatch', { machineId: id }));
+      if (same) continue;
+      retired.add(id);
+      this.menuReads.delete(id);
+      this.inboxRead?.add(id);
+      this.inboxVersions.delete(id);
+      this.inboxGaps.delete(id);
+      this.unconfirmedMachines.delete(id);
+      this.approvalProbe.forgetMachine(id);
+      for (const key of this.knownAgentStatus.keys()) if (key.split(':', 2)[1] === id) this.knownAgentStatus.delete(key);
+    }
+    store.setMachines(list, retired);
+    if (retired.size) this.settleInboxGaps();
+    for (const m of list) {
+      if ((changed && m.id !== changed) || m.status !== 'ready') continue;
+      const synced = this.syncedMachines.has(m.id);
+      this.syncMachine(m.id);
+      if (synced && m.hc?.state === 'ready' && store.coreless[m.id]) this.markLayoutStale(m.id);
+    }
+  }
 
   /** Reads chat states, machines, and each ready machine's layout passively. */
   readonly syncAllHubData = async (mode: HubSyncMode = false): Promise<void> => {
     if (!this.ops.connected || this.disposed) return;
-    const store = useMobileStore.getState();
+    const gen = ++this.syncGen;
+    this.clearInboxRetry();
+    const current = () => !this.disposed && this.ops.connected && gen === this.syncGen;
     this.syncedMachines.clear();
     if (mode === false) {
       this.clearInitialSyncTimer();
@@ -633,47 +803,49 @@ export class MobileHubController {
       this.unconfirmedMachines.clear();
       this.approvalProbe.reset();
     }
+    const store = useMobileStore.getState();
     store.setSyncing(true);
     store.setSyncError(null);
     try {
       let machinesErr: unknown = null;
       let inboxErr: unknown = null;
-      const [, machinesReply, inboxReply] = await Promise.all([
-        this.ops.call('inbox.subscribe', {}).promise.catch(() => null),
+      const subscription = await this.ops.call('inbox.subscribe', {}).promise.catch((err: unknown) => {
+        inboxErr = err;
+        return null;
+      });
+      if (!current()) return;
+      if (!subscription?.ok) {
+        store.setSyncError(errorText(subscription ? subscription.error : inboxErr));
+        return;
+      }
+      // A full push supersedes the outstanding list. Individual pushes
+      // replace only their own rows, including additions since the read.
+      const updates = new Map<string, HubMachineState>();
+      this.machineRead = updates;
+      this.inboxIncomplete = true;
+      const [machinesReply] = await Promise.all([
         this.ops.call('machines.list', {}).promise.catch((err: unknown) => {
           machinesErr = err;
           return null;
         }),
-        this.ops.call('inbox.list', {}).promise.catch((err: unknown) => {
-          inboxErr = err;
-          return null;
-        }),
+        this.readInbox(current),
       ]);
-      if (this.disposed) return;
-
-      const cur = useMobileStore.getState();
-      if (inboxReply?.ok) {
-        const snapshot = parseChatStatesSnapshot(inboxReply.result);
-        cur.setAllChatStates(snapshot);
-        for (const [mId, byId] of Object.entries(snapshot)) this.noteChats(mId, Object.values(byId));
-      } else if (this.ops.connected) {
-        cur.setSyncError(errorText(inboxReply ? inboxReply.error : inboxErr));
-      }
-
-      if (machinesReply?.ok && Array.isArray(machinesReply.result)) {
-        const list = machinesReply.result as HubMachineState[];
-        cur.setMachines(list);
-        for (const m of list) {
-          if (m.status === 'ready') this.syncMachine(m.id, true);
+      if (!current()) return;
+      if (this.machineRead === updates) {
+        this.machineRead = undefined;
+        if (machinesReply?.ok && Array.isArray(machinesReply.result)) {
+          const rows = new Map((machinesReply.result as HubMachineState[]).map((m) => [m.id, m]));
+          for (const [id, machine] of updates) rows.set(id, machine);
+          this.publishMachines([...rows.values()]);
+        } else {
+          store.setSyncError(errorText(machinesReply ? machinesReply.error : machinesErr));
         }
-      } else if (this.ops.connected) {
-        cur.setSyncError(errorText(machinesReply ? machinesReply.error : machinesErr));
       }
       // The machine the user is among is followed again on a new session.
       const m = this.watchedMachine;
       if (m && this.ops.connected) ignore(() => this.ops.call('terminal.watch', { machineId: m }));
     } finally {
-      if (!this.disposed) {
+      if (current()) {
         useMobileStore.getState().setSyncing(false);
         // A first read: let its snapshot messages settle before the live
         // transition alerts go on. Read again, they stay on.
@@ -691,8 +863,20 @@ export class MobileHubController {
    * menu's chats not open. Resolves once they are in the store. */
   readonly loadMachineChats = async (machineId: string): Promise<void> => {
     if (!this.ops.connected || this.disposed) return;
-    const reply = await this.ops.call('chat.list', { machineId }).promise;
-    if (this.disposed) return;
+    const before = this.inboxVersions.get(machineId);
+    const request = Symbol();
+    this.menuReads.set(machineId, request);
+    let reply;
+    try {
+      reply = await this.ops.call('chat.list', { machineId }).promise;
+      if (this.menuReads.get(machineId) !== request) return;
+    } catch (error) {
+      if (this.menuReads.get(machineId) !== request) return;
+      throw error;
+    } finally {
+      if (this.menuReads.get(machineId) === request) this.menuReads.delete(machineId);
+    }
+    if (this.disposed || !this.ops.connected || before?.gap || this.inboxVersions.get(machineId) !== before) return;
     const res = reply.ok ? (reply.result as { chats?: unknown } | undefined) : undefined;
     if (!reply.ok) throw new Error(reply.error ?? 'chat_list_failed');
     if (!Array.isArray(res?.chats)) return;
@@ -720,48 +904,59 @@ export class MobileHubController {
    * and the active Hub connected anew; without a session, connect now. */
   readonly resumeConnection = (): void => {
     if (this.disposed || !this.options.autoConnect || !pageActive()) return;
+    if (this.link.kind === 'suspended') {
+      this.link = this.link.resume;
+      this.scheduleReconcile();
+    }
+    const owner = activeNamespace(useMobileStore.getState());
+    if (owner)
+      void this.ops.refreshReviews(
+        async () => (await this.storage.getSession(owner.accountId, owner.hubId, owner))?.uncertainActions ?? [],
+      );
     if (this.snapshot.cloud && !useMobileStore.getState().account && this.snapshot.cloudAuthState === 'unreachable') {
       void this.retryCloudBoot();
     }
-    if (this.userDisconnected) return;
-    const session = this.session;
-    if (session) {
-      if (this.checkingSession) return;
-      this.checkingSession = true;
-      void probePeer(session.mux, FOREGROUND_PING_TIMEOUT_MS).then((alive) => {
-        this.checkingSession = false;
-        if (this.disposed) return;
-        // Back to the front on a live session: what the desktop opened or
-        // closed meanwhile, unless the layouts were read lately.
-        if (alive && this.session === session) this.refreshLayouts();
-        if (alive || this.session !== session || this.userDisconnected) return;
-        const st = useMobileStore.getState();
-        const pairing = st.pairings.find((p) => p.hubId === st.activeHubId);
-        this.dropSession('ping_timeout');
-        this.reconnectAttempts = 0;
+    const link = this.link;
+    if (link.kind !== 'connected' && link.kind !== 'idle' && link.kind !== 'waiting') return;
+    if (link.kind === 'connected') {
+      const probing: HubLinkState = { ...link, kind: 'probing' };
+      this.link = probing;
+      void probePeer(link.session.mux, FOREGROUND_PING_TIMEOUT_MS).then((alive) => {
+        if (this.link !== probing) return;
+        this.link = link;
+        if (alive) {
+          this.refreshLayouts();
+          return;
+        }
+        const pairing = activeNamespace(useMobileStore.getState());
+        const idle: HubLinkState = { kind: 'idle' };
+        if (!this.retireLink(idle, 'ping_timeout')) return;
         if (pairing) void this.connectToHub(pairing, { isReconnect: true });
-        else st.setConnection({ status: 'disconnected', noiseVerified: false });
+        else useMobileStore.getState().setConnection({ status: 'disconnected', noiseVerified: false });
       });
       return;
     }
-    if (this.connectingHub) return;
     const state = useMobileStore.getState();
-    if (state.connectionStatus === 'revoked' || !state.activeHubId) return;
-    const pairing = state.pairings.find((p) => p.hubId === state.activeHubId);
+    if (state.connectionStatus === 'revoked') return;
+    if (!state.activeHubId || (link.kind === 'idle' && !this.snapshot.bootHydrated)) {
+      void this.maybeAutoConnect();
+      return;
+    }
+    const pairing = activeNamespace(state);
     if (!pairing || !canAttemptConnect(pairing, state.account, this.snapshot.cloud, this.snapshot.mfaPending)) return;
-    this.clearReconnectTimer();
-    this.reconnectAttempts = 0;
+    if (link.kind === 'waiting') link.retry = { ...link.retry, attempts: 0 };
     void this.connectToHub(pairing, { isReconnect: true });
   };
 
   /** The page goes away (frozen, cached or closed): the session ends with a
    * GOAWAY so the Hub frees its slot at once; nothing retries meanwhile. */
   readonly suspendConnection = (): void => {
-    this.clearReconnectTimer();
-    if (!this.session) return;
-    this.connectGen++;
-    this.dropSession('client_suspended', true);
-    useMobileStore.getState().setConnection({ status: 'disconnected', noiseVerified: false });
+    if (this.disposed || this.link.kind === 'suspended') return;
+    const next = disconnected(this.link, 'suspend');
+    if (!this.retireLink(next, 'client_suspended')) return;
+    const store = useMobileStore.getState();
+    if (store.connectionStatus !== 'revoked')
+      store.setConnection({ status: 'disconnected', noiseVerified: false, transportKind: null, leaseExpiresAt: null });
   };
 
   /** Schedules a throttled layout re-read for `machineId` (at most once per STALE_LAYOUT_MS). */
@@ -824,163 +1019,163 @@ export class MobileHubController {
     if (!changed) return;
     this.snapshot = { ...this.snapshot, ...patch };
     for (const listener of this.listeners) listener();
-    if (this.started && !this.disposed) this.scheduleReconcile();
-  }
-
-  private scheduleReconcile(): void {
-    if (this.reconcileQueued || this.disposed) return;
-    this.reconcileQueued = true;
-    queueMicrotask(() => {
-      this.reconcileQueued = false;
-      if (this.disposed || !this.started) return;
-      this.syncDirectoryHubs();
-      this.syncAdoptedDirectoryNames();
-      this.checkUnpairedDeepLink();
-      this.maybeAutoConnect();
-    });
-  }
-
-  private onStoreChange(): void {
-    if (this.disposed) return;
-    this.syncNamespace();
-    this.syncWatchedMachine();
     this.scheduleReconcile();
   }
 
-  private pickInitialHubId(list: readonly HubPairingRecord[]): string | null {
-    if (list.length === 0) return null;
-    const preferred = readLastChosenHubId();
-    if (preferred && list.some((p) => p.hubId === preferred)) return preferred;
-    return list[0]!.hubId;
+  private scheduleReconcile(): void {
+    const mount = this.mount;
+    if (mount.kind !== 'running' || mount.reconcileQueued) return;
+    mount.reconcileQueued = true;
+    queueMicrotask(() => {
+      if (this.mount !== mount) return;
+      mount.reconcileQueued = false;
+      void this.syncDirectoryHubs().catch(() => {});
+      this.syncAdoptedDirectoryNames();
+      this.checkUnpairedDeepLink();
+      void this.maybeAutoConnect();
+    });
   }
 
-  private async runCloudBoot(isInitial: boolean): Promise<void> {
-    if (!isInitial && this.cloudBootInFlight) return;
-    const gen = ++this.cloudBootGen;
-    const active = () => !this.disposed && gen === this.cloudBootGen;
-    this.cloudBootInFlight = true;
-    if (isInitial) this.updateSnapshot({ bootHydrated: false });
+  private pickInitialHub(list: readonly HubPairingRecord[]) {
+    const pairing = preferredPairing(list) ?? list[0];
+    if (pairing) useMobileStore.getState().setActiveHub(pairing.hubId, pairing.nsKey);
+  }
+
+  private async runCloudBoot(kind: 'initial' | 'retry'): Promise<void> {
+    const mount = this.mount;
+    if (mount.kind !== 'running' || mount.boot.kind !== 'ready') return;
+    const request = new AbortController();
+    const { signal } = request;
+    mount.boot = { kind, request };
     try {
-      const cloud = this.snapshot.cloud;
-      if (isInitial) {
-        const shown = await this.loadPairings(useMobileStore.getState().account?.id ?? null);
-        if (!active()) return;
+      let cloud = this.snapshot.cloud;
+      if (kind === 'initial') {
+        this.updateSnapshot({ bootHydrated: false });
+        const loader = this.options.loadConfig ?? loadMobileRuntimeConfig;
+        const config = this.options.injectedCloud === undefined ? loader().catch(() => ({ cloudUrl: null })) : null;
         const st = useMobileStore.getState();
+        const shown = await this.loadPairings(st.account?.id ?? null, signal);
+        if (signal.aborted || useMobileStore.getState().account !== st.account) return;
+
+        // A Cloud route may win by deep link, saved selection or last use.
+        // Only a fully qualified direct preference can settle a mixed list early.
+        const direct = shown.filter((p) => p.accountId === LOCAL_ACCOUNT_ID);
+        const preferred = preferredPairing(direct, true);
+        if (
+          !this.snapshot.hasStoredCloudPairings ||
+          (!this.pendingDeepLink?.hubId && preferred && canAttemptConnect(preferred, null, null, false))
+        ) {
+          mount.boot = { kind: 'direct', request };
+        }
         st.setPairings(shown);
-        if (!useMobileStore.getState().activeHubId && shown.length > 0) {
-          useMobileStore.getState().setActiveHub(this.pickInitialHubId(shown));
+        if (mount.boot.kind === 'direct' && !useMobileStore.getState().activeHubId) this.pickInitialHub(direct);
+        if (config) {
+          const { cloudUrl } = await config;
+          if (signal.aborted) return;
+          cloud = cloudUrl === null ? null : new MobileCloudClient({ baseUrl: cloudUrl });
+          this.updateSnapshot({ cloud, cloudResolved: true });
         }
       }
 
       if (!cloud) {
-        this.updateSnapshot({
-          cloudInfo: null,
-          mfaPending: false,
-          directoryHubs: [],
-          cloudAuthState: 'ok',
-          bootHydrated: true,
-        });
+        this.updateSnapshot({ cloudInfo: null, mfaPending: false, directoryHubs: [], cloudAuthState: 'ok' });
         return;
       }
 
       this.updateSnapshot({ cloudAuthState: 'checking' });
-      const [info, meResult] = await Promise.all([
-        cloud.getInfo().catch(() => null),
-        cloud.getMe().then(
-          (me) => ({ ok: true as const, me }),
-          (err: unknown) => ({ ok: false as const, err }),
-        ),
-      ]);
-      if (!active()) return;
-      if (info) this.updateSnapshot({ cloudInfo: info });
-      else if (isInitial) this.updateSnapshot({ cloudInfo: null });
-
-      if (!meResult.ok) {
-        this.updateSnapshot({
-          mfaPending: false,
-          cloudAuthState:
-            meResult.err instanceof CloudApiError && (meResult.err.status === 401 || meResult.err.status === 403)
-              ? 'signed_out'
-              : 'unreachable',
-          bootHydrated: true,
-        });
+      const account = useMobileStore.getState().account;
+      const [info, auth] = await Promise.allSettled([cloud.getInfo(signal), cloud.getMe(signal)]);
+      if (signal.aborted || useMobileStore.getState().account !== account) return;
+      if (info.status === 'fulfilled') this.updateSnapshot({ cloudInfo: info.value });
+      else if (kind === 'initial') this.updateSnapshot({ cloudInfo: null });
+      if (signal.aborted) return;
+      if (auth.status === 'rejected') {
+        const err = auth.reason;
+        const signedOut = err instanceof CloudApiError && (err.status === 401 || err.status === 403);
+        this.updateSnapshot({ mfaPending: false, cloudAuthState: signedOut ? 'signed_out' : 'unreachable' });
         return;
       }
-
-      if (!meResult.me) {
-        this.updateSnapshot({ mfaPending: false, cloudAuthState: 'signed_out', bootHydrated: true });
-        return;
-      }
-
-      if (meResult.me.mfa_pending) {
-        this.updateSnapshot({ mfaPending: true, cloudAuthState: 'signed_out', bootHydrated: true });
+      const me = auth.value;
+      if (!me || me.mfa_pending) {
+        this.updateSnapshot({ mfaPending: !!me?.mfa_pending, cloudAuthState: 'signed_out' });
         return;
       }
 
       this.updateSnapshot({ mfaPending: false, cloudAuthState: 'ok' });
-      this.ops.replaceUncertainActions([]);
-      useMobileStore.getState().setAccount(meResult.me.user);
-      const [saved, hubs] = await Promise.all([this.loadPairings(meResult.me.user.id), cloud.listDirectoryHubs().catch(() => [])]);
-      if (!active()) return;
+      if (signal.aborted) return;
+      useMobileStore.getState().setAccount(me.user, 'restore');
+      const saved = await this.loadPairings(me.user.id, signal);
+      if (signal.aborted || useMobileStore.getState().account !== me.user) return;
       useMobileStore.getState().setPairings(saved);
-      this.updateSnapshot({ directoryHubs: hubs });
-      if (saved.length > 0) {
-        useMobileStore.getState().setActiveHub(this.pickInitialHubId(saved));
-      }
-      this.updateSnapshot({ bootHydrated: true });
     } catch {
-      if (active()) {
-        this.updateSnapshot({
-          cloudAuthState: this.snapshot.cloud ? 'unreachable' : 'ok',
-          bootHydrated: true,
-        });
-      }
+      if (!signal.aborted) this.updateSnapshot({ cloudAuthState: this.snapshot.cloud ? 'unreachable' : 'ok' });
     } finally {
-      if (active()) this.cloudBootInFlight = false;
+      if (!signal.aborted) {
+        mount.boot = { kind: 'ready' };
+        const state = useMobileStore.getState();
+        if (!state.activeHubId) this.pickInitialHub(state.pairings);
+        this.updateSnapshot({ bootHydrated: true });
+      }
     }
   }
 
   /** Hydrates isolated `(accountId, hubId)` session & UI state on namespace change. */
   private syncNamespace(): void {
     const state = useMobileStore.getState();
-    const namespaceAccountId = activeNamespace(state)?.accountId ?? null;
-    const activeHubId = state.activeHubId;
-    const nextNs = namespaceAccountId && activeHubId ? `${namespaceAccountId}:${activeHubId}` : null;
-    if (this.namespaceInitialized && nextNs === this.currentNamespace) return;
+    const pairing = activeNamespace(state);
+    const previous = this.visit;
+    if (previous && (previous.pairing === pairing || (previous.pairing && pairing && samePairing(previous.pairing, pairing)))) return;
 
-    // Synchronously drop queued ops whenever switching away from a previous Hub
-    // so ops queued while disconnected can NEVER leak across Hub boundaries.
-    if (this.currentNamespace !== null && this.currentNamespace !== nextNs) {
+    // Closing a link notifies the store. Change the visit first, but keep
+    // outstanding operations with the departing owner until detach returns.
+    const visit: PairingVisit = { pairing };
+    this.visit = visit;
+    previous?.stop?.();
+    if (previous?.pairing) {
       this.ops.dropQueued('hub_changed');
+      if (
+        this.ops.connected ||
+        this.session ||
+        this.link.kind === 'opening' ||
+        this.link.kind === 'waiting' ||
+        this.link.kind === 'selecting'
+      )
+        this.disconnectActiveHub();
+      if (this.visit !== visit) return;
     }
-    this.namespaceInitialized = true;
-    this.currentNamespace = nextNs;
-    const gen = ++this.namespaceGen;
-
-    this.stopKeepUiState?.();
-    this.stopKeepUiState = null;
+    this.reviewOwner = pairing;
 
     // Synchronously clear previous namespace's uncertain actions so switching
     // (accountId, hubId) can NEVER leak actions across namespace boundaries.
     this.ops.replaceUncertainActions([]);
     this.setQueueError(null);
-    if (!namespaceAccountId || !activeHubId) {
-      useMobileStore.getState().setUncertainActions([]);
-      return;
-    }
+    useMobileStore.getState().setUncertainActions([]);
+    if (!pairing) return;
+    const finishReviewLoad = this.ops.beginReviewLoad();
 
     // Where the user is on this Hub is kept for the next start (UI state).
-    this.stopKeepUiState = keepUiState(this.storage, namespaceAccountId, activeHubId);
-    const accountId = namespaceAccountId;
-    const hubId = activeHubId;
-    void Promise.all([this.storage.getSession(accountId, hubId), this.storage.getUiState(accountId, hubId)]).then(([sess, ui]) => {
-      if (this.disposed || gen !== this.namespaceGen) return;
-      const hydrated = sess?.uncertainActions ?? [];
-      this.ops.replaceUncertainActions(hydrated);
-      useMobileStore.getState().setUncertainActions(hydrated);
-      // Where the user was on this Hub: shown again, and attached once connected.
-      if (ui && !this.pendingDeepLink) restoreUiState(ui);
-    });
+    visit.stop = keepUiState(this.storage, pairing);
+    const { accountId, hubId } = pairing;
+    const current = () => this.visit === visit;
+    void this.storage.getSession(accountId, hubId, pairing).then(
+      (session) => {
+        if (!current()) return;
+        const hydrated = finishReviewLoad(session?.uncertainActions ?? []);
+        if (hydrated) useMobileStore.getState().setUncertainActions(hydrated);
+      },
+      () => {
+        if (!current()) return;
+        finishReviewLoad([]);
+        this.setQueueError(t('error.review_storage'));
+      },
+    );
+    // A failed UI read must not prevent the independent review load.
+    void this.storage
+      .getUiState(accountId, hubId, pairing)
+      .then((ui) => {
+        if (current() && ui && !this.pendingDeepLink) restoreUiState(ui);
+      })
+      .catch(() => {});
   }
 
   /** Follows the machine of the currently shown terminal page, and no other. */
@@ -994,33 +1189,46 @@ export class MobileHubController {
     if (next) ignore(() => this.ops.call('terminal.watch', { machineId: next }));
   }
 
-  /** Keeps published Cloud directory hubs in sync with the signed-in account. */
-  private syncDirectoryHubs(): void {
+  private retireDirectory() {
+    const owner = this.directoryOwner;
+    this.directoryOwner = undefined;
+    owner?.request?.abort();
+    if (!this.disposed && this.snapshot.directoryHubs.length) this.updateSnapshot({ directoryHubs: [] });
+  }
+
+  /** Boot, account changes and manual refresh all publish through this owner. */
+  private async syncDirectoryHubs(refresh = false): Promise<void> {
+    if (this.mount.kind !== 'running') return;
     const { cloud, mfaPending } = this.snapshot;
-    const accountId = useMobileStore.getState().account?.id ?? null;
-    if (
-      this.directorySyncedOnce &&
-      cloud === this.lastDirectoryCloud &&
-      accountId === this.lastDirectoryAccountId &&
-      mfaPending === this.lastDirectoryMfaPending
-    ) {
+    const { account } = useMobileStore.getState();
+    if (!cloud || !account || mfaPending) {
+      this.retireDirectory();
       return;
     }
-    this.directorySyncedOnce = true;
-    this.lastDirectoryCloud = cloud;
-    this.lastDirectoryAccountId = accountId;
-    this.lastDirectoryMfaPending = mfaPending;
-    const gen = ++this.directoryGen;
-    if (!cloud || !accountId || mfaPending) {
-      if (this.snapshot.directoryHubs.length > 0) this.setDirectoryHubs([]);
-      return;
+    let owner = this.directoryOwner;
+    if (owner?.cloud !== cloud || owner.account !== account) {
+      this.retireDirectory();
+      owner = { cloud, account };
+      this.directoryOwner = owner;
+    } else if (!refresh) return;
+
+    const previous = owner.request;
+    const request = new AbortController();
+    owner.request = request;
+    previous?.abort();
+    const current = () =>
+      this.directoryOwner === owner &&
+      owner.request === request &&
+      !this.snapshot.mfaPending &&
+      useMobileStore.getState().account === account;
+    try {
+      const hubs = await cloud.listDirectoryHubs(request.signal);
+      if (current()) this.updateSnapshot({ directoryHubs: hubs });
+    } catch (error) {
+      if (current()) throw error;
+    } finally {
+      if (owner.request === request) owner.request = undefined;
     }
-    void cloud
-      .listDirectoryHubs()
-      .then((hubs) => {
-        if (!this.disposed && gen === this.directoryGen) this.setDirectoryHubs(hubs);
-      })
-      .catch(() => {});
   }
 
   /** Names any cloud pairing without a Hub name from its directory entry. */
@@ -1029,8 +1237,8 @@ export class MobileHubController {
     const accountId = state.account?.id ?? null;
     const hubs = this.snapshot.directoryHubs;
     if (!accountId || hubs.length === 0) return;
-    if (accountId === this.lastAdoptedAccountId && hubs === this.lastAdoptedDirHubs) return;
-    this.lastAdoptedAccountId = accountId;
+    if (state.pairings === this.lastAdoptedPairings && hubs === this.lastAdoptedDirHubs) return;
+    this.lastAdoptedPairings = state.pairings;
     this.lastAdoptedDirHubs = hubs;
     void adoptDirectoryNames(this.storage, accountId, state.pairings, hubs);
   }
@@ -1046,42 +1254,44 @@ export class MobileHubController {
     navigate({ page: 'menu', menu: 'hubs' });
   }
 
-  /** Auto-connects the last connected Hub once boot hydration settles. */
-  private maybeAutoConnect(): void {
-    if (this.disposed || !this.options.autoConnect || !this.snapshot.bootHydrated || this.userDisconnected) return;
+  /** Auto-connect once the available routes can determine the choice. */
+  private async maybeAutoConnect(): Promise<void> {
+    if (!this.options.autoConnect || !pageActive() || this.mount.kind !== 'running') return;
+    const { boot } = this.mount;
+    if (boot.kind === 'initial') return;
+    if (this.link.kind !== 'idle' && this.link.kind !== 'selecting') return;
     const state = useMobileStore.getState();
-    if (state.pairings.length === 0) return;
-    if (state.connectionStatus !== 'disconnected' || this.session || this.connectingHub) return;
+    if (state.connectionStatus !== 'disconnected') return;
+    const connectable = state.pairings.filter(
+      (p) =>
+        (boot.kind !== 'direct' || p.accountId === LOCAL_ACCOUNT_ID) &&
+        canAttemptConnect(p, state.account, this.snapshot.cloud, this.snapshot.mfaPending),
+    );
+    if (!connectable.length) {
+      this.link = { kind: 'idle' };
+      return;
+    }
 
-    const connectable = state.pairings.filter((p) => canAttemptConnect(p, state.account, this.snapshot.cloud, this.snapshot.mfaPending));
-    if (connectable.length === 0) return;
-
-    const attemptKey = `${state.account?.id ?? 'local'}:${connectable.map((p) => p.nsKey).join(',')}`;
-    if (this.autoConnectKey === attemptKey) return;
-    this.autoConnectKey = attemptKey;
-
-    const gen = ++this.autoConnectGen;
-    void (async () => {
-      const deepHubId = this.pendingDeepLink?.hubId;
-      let chosen: HubPairingRecord | undefined = deepHubId ? connectable.find((p) => p.hubId === deepHubId) : undefined;
-      if (!chosen) {
-        const preferredId = readLastChosenHubId();
-        if (preferredId) chosen = connectable.find((p) => p.hubId === preferredId);
-      }
-      if (!chosen) {
-        const sessions = await Promise.all(
-          connectable.map(async (p) => ({
-            pairing: p,
-            lastConnectedAt: (await this.storage.getSession(p.accountId, p.hubId))?.lastConnectedAt ?? 0,
-          })),
-        );
-        sessions.sort((a, b) => b.lastConnectedAt - a.lastConnectedAt || b.pairing.pairedAt - a.pairing.pairedAt);
-        chosen = sessions[0]?.pairing;
-      }
-      if (this.disposed || gen !== this.autoConnectGen || !chosen || this.userDisconnected) return;
-      if (useMobileStore.getState().connectionStatus !== 'disconnected' || this.session || this.connectingHub) return;
-      void this.connectToHub(chosen);
-    })();
+    const candidates = JSON.stringify(connectable.map(pairingIdentity));
+    if (this.link.kind === 'selecting' && this.link.candidates === candidates) return;
+    const selecting: HubLinkState = { kind: 'selecting', candidates };
+    this.link = selecting;
+    const deep = this.pendingDeepLink?.hubId;
+    let chosen = connectable.find((p) => p.hubId === deep) ?? preferredPairing(connectable);
+    if (!chosen) {
+      const sessions = await Promise.all(
+        connectable.map(async (pairing) => ({
+          pairing,
+          lastConnectedAt:
+            (await this.storage.getSession(pairing.accountId, pairing.hubId, pairing).catch(() => null))?.lastConnectedAt ?? 0,
+        })),
+      );
+      sessions.sort((a, b) => b.lastConnectedAt - a.lastConnectedAt || b.pairing.pairedAt - a.pairing.pairedAt);
+      chosen = sessions[0]?.pairing;
+    }
+    if (this.link !== selecting) return;
+    this.link = { kind: 'idle' };
+    if (chosen && pageActive() && useMobileStore.getState().connectionStatus === 'disconnected') void this.connectToHub(chosen);
   }
 
   /** Records chat states read from the Hub and probes blocked chats for pending permissions. */
@@ -1092,8 +1302,12 @@ export class MobileHubController {
       notifyTransition: (input) => this.notifyTransition(input),
     };
     for (const st of states) {
-      if (st.state === 'deleted' || st.archived) continue;
-      const status = normalizeAgentStatus(st.status, st.state, st.unread);
+      if (st.state === 'deleted' || st.archived) {
+        this.approvalProbe.settled(machineId, st.id);
+        this.knownAgentStatus.delete(`chat:${machineId}:${st.id}`);
+        continue;
+      }
+      const status = chatStatus(st);
       noteAgentStatus(deps, `chat:${machineId}:${st.id}`, status, {
         source: 'chat',
         machineId,
@@ -1102,6 +1316,7 @@ export class MobileHubController {
         title: st.title,
       });
       if (status === 'blocked') this.approvalProbe.probe(machineId, st.id, st.seq);
+      else this.approvalProbe.settled(machineId, st.id);
     }
   }
 
@@ -1113,16 +1328,23 @@ export class MobileHubController {
     this.readAt.set(machineId, Date.now());
     // Its terminals' records come anew with the read.
     this.unconfirmedMachines.delete(machineId);
+    const link = this.ops.connectionId;
+    const request = Symbol();
+    this.layoutReads.set(machineId, request);
+    const current = () => !this.disposed && this.ops.connectionId === link && this.layoutReads.get(machineId) === request;
     let read;
     try {
       read = this.ops.call('terminal.layout', { machineId }).promise;
     } catch {
-      this.syncedMachines.delete(machineId);
+      if (current()) {
+        this.layoutReads.delete(machineId);
+        this.syncedMachines.delete(machineId);
+      }
       return;
     }
     void read
       .then((reply) => {
-        if (this.disposed) return;
+        if (!current()) return;
         const st = useMobileStore.getState();
         if (reply.ok) {
           st.setMachineCore(machineId, true);
@@ -1138,10 +1360,12 @@ export class MobileHubController {
         }
       })
       .catch((err: unknown) => {
-        if (!this.disposed && this.ops.connected) useMobileStore.getState().setSyncError(errorText(err));
+        if (current()) useMobileStore.getState().setSyncError(errorText(err));
       })
       .finally(() => {
-        if (!this.disposed && this.watchedMachine !== machineId && this.ops.connected) {
+        if (!current()) return;
+        this.layoutReads.delete(machineId);
+        if (this.watchedMachine !== machineId) {
           ignore(() => this.ops.call('terminal.unwatch', { machineId }));
         }
       });
@@ -1168,7 +1392,7 @@ export class MobileHubController {
   private scheduleReattach(key: string, run: () => void): void {
     const now = Date.now();
     const entry = this.reattach.get(key) ?? { attempt: 0, lastAt: now };
-    if (now - entry.lastAt > REATTACH_QUIET_MS) entry.attempt = 0;
+    if (key === 'refresh' && now - entry.lastAt > REATTACH_QUIET_MS) entry.attempt = 0;
     entry.lastAt = now;
     this.reattach.set(key, entry);
     if (entry.timer !== undefined) return;
@@ -1178,51 +1402,42 @@ export class MobileHubController {
     }, reconnectDelay(entry.attempt++));
   }
 
-  /** Forgets the session before ending it, so that its end schedules nothing. */
-  private dropSession(reason: string, goaway = false): void {
-    const session = this.session;
-    this.session = null;
-    this.clearLayoutReloadTimers();
-    this.clearReattach();
-    // A GOAWAY first: the Hub frees the session's slot as soon as it reads it.
-    if (goaway && session && !session.mux.closed) session.mux.goaway(0, reason);
+  /** Retire the owner first. Closing a session can synchronously notify listeners. */
+  private retireLink(next: HubLinkState, reason: string): boolean {
+    const previous = this.link;
+    this.link = next;
+    if (previous.kind === 'waiting') clearTimeout(previous.timer);
+    if (previous.kind === 'opening') previous.attempt.abort();
+    const session = 'session' in previous ? previous.session : null;
+    // GOAWAY releases the Hub's slot before the page freezes.
+    if (next.kind === 'suspended' && session && !session.mux.closed) session.mux.goaway(0, reason);
     this.ops.detachLink(reason);
     session?.close(reason);
+    return this.link === next;
   }
 
-  /** Trying again cannot help: the connection is not kept until the person acts. */
   private stopReconnecting(status: 'disconnected' | 'revoked', message: string | null): void {
-    this.userDisconnected = true;
-    this.clearReconnectTimer();
+    const stopped: HubLinkState = { kind: 'stopped' };
+    if (!this.retireLink(stopped, status)) return;
     const st = useMobileStore.getState();
-    st.setConnection({ status, noiseVerified: false, ...(status === 'revoked' ? { leaseExpiresAt: null } : {}) });
-    st.setStatusMessage(message);
+    st.setConnection({ status, statusMessage: message, noiseVerified: false, leaseExpiresAt: null });
   }
 
-  /** Connects to pairing again after a backoff, while it is the active Hub and
-   * the connection is kept; with the page away or offline, on its return. */
-  private scheduleReconnect(pairing: HubPairingRecord): void {
-    this.clearReconnectTimer();
+  private scheduleReconnect(pairing: HubPairingRecord, retry: Retry, statusMessage?: string): void {
     const st = useMobileStore.getState();
-    if (!this.options.autoConnect || this.userDisconnected || st.activeHubId !== pairing.hubId) {
-      st.setConnection({ status: 'disconnected', noiseVerified: false });
+    if (!this.options.autoConnect) {
+      this.link = { kind: 'idle' };
+      st.setConnection({ status: 'disconnected', noiseVerified: false, statusMessage });
       return;
     }
-    st.setConnection({ status: 'reconnecting', noiseVerified: false });
-    if (!pageActive()) return;
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      if (this.disposed || this.userDisconnected || !pageActive()) return;
-      if (useMobileStore.getState().activeHubId !== pairing.hubId) return;
-      void this.connectToHub(pairing, { isReconnect: true });
-    }, reconnectDelay(this.reconnectAttempts++));
-  }
-
-  private clearReconnectTimer(): void {
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
+    const waiting: HubLinkState = { kind: 'waiting', retry: { ...retry, attempts: retry.attempts + 1 } };
+    this.link = waiting;
+    if (pageActive()) {
+      waiting.timer = setTimeout(() => {
+        if (this.link === waiting && pageActive()) void this.connectToHub(pairing, { isReconnect: true });
+      }, reconnectDelay(retry.attempts));
     }
+    st.setConnection({ status: 'reconnecting', noiseVerified: false, statusMessage });
   }
 
   private clearLayoutReloadTimers(): void {
@@ -1249,7 +1464,7 @@ export class MobileHubController {
     }
   }
 
-  private attachBrowserListeners(): void {
+  private attachBrowserListeners(cleanup: (() => void)[]): void {
     if (!this.options.autoConnect || typeof window === 'undefined' || typeof document === 'undefined') return;
     const onVisibility = () => {
       if (document.visibilityState === 'visible') this.resumeConnection();
@@ -1262,17 +1477,17 @@ export class MobileHubController {
     window.addEventListener('pagehide', onPageHide);
     window.addEventListener('pageshow', onBack);
     window.addEventListener('online', onBack);
-    this.stopBrowserListeners = () => {
+    cleanup.push(() => {
       document.removeEventListener('visibilitychange', onVisibility);
       document.removeEventListener('freeze', onPageHide);
       document.removeEventListener('resume', onBack);
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('pageshow', onBack);
       window.removeEventListener('online', onBack);
-    };
+    });
   }
 
-  private attachDeepLinkListeners(): void {
+  private attachDeepLinkListeners(cleanup: (() => void)[]): void {
     if (typeof window === 'undefined') return;
     const onCustom = (ev: Event) => {
       const detail = (ev as CustomEvent<PendingDeepLink>).detail;
@@ -1284,9 +1499,9 @@ export class MobileHubController {
     };
     window.addEventListener('mobile:open-target', onCustom);
     navigator.serviceWorker?.addEventListener?.('message', onSwMessage);
-    this.stopDeepLinkListeners = () => {
+    cleanup.push(() => {
       window.removeEventListener('mobile:open-target', onCustom);
       navigator.serviceWorker?.removeEventListener?.('message', onSwMessage);
-    };
+    });
   }
 }

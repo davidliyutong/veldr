@@ -1,7 +1,7 @@
 // How the sessions offered to choose from are ranked and named.
 import { describe, expect, test } from 'bun:test';
 import { CandidateLimits } from '#shared/proto/agentproto/index.ts';
-import { rankCandidates, tilde, titleLine } from './candidates.ts';
+import { rankCandidates, tilde, titleLine } from '../../../plugins/agents/machine/candidates.ts';
 import type { Candidate } from './common.ts';
 import { sid } from './testing.ts';
 

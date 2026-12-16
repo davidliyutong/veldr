@@ -1,15 +1,15 @@
 // The key bar (terminal/keybar.ts, terminal/keys.ts): every key sends the key
 // events whose bytes, in each of the terminal's modes, are those
-// web/src/__tests__/testdata/vt-keys.json pins for the desktop's keyboard
+// spec/vectors/vt-keys.json pins for the desktop's keyboard
 // (key bar → encoder → bytes), and so do the characters of the phone's
 // keyboard with a modifier the bar holds; a modifier tapped holds for the
 // next key, tapped twice locks; a held key repeats, faster and faster.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import keyTable from '../../../web/src/__tests__/testdata/vt-keys.json';
-import { vtFromBytes } from '../../../web/src/vt/module.ts';
-import { Terminal } from '../../../web/src/vt/terminal.ts';
+import keyTable from '../../../spec/vectors/vt-keys.json';
+import { vtFromBytes } from '@workspace/terminal/vt/module';
+import { Terminal } from '@workspace/terminal/vt/terminal';
 import { en } from '../i18n/en.ts';
 import { zhCN } from '../i18n/zh-CN.ts';
 import { ALL_KEYS, FIXED_ROW, PAGES, type BarKeyEvent } from '../terminal/keybar.ts';
@@ -26,7 +26,7 @@ import {
 } from '../terminal/keys.ts';
 
 // The tests run in mobile/ (pnpm -C mobile test); under jsdom a module's URL is no file's.
-const vt = vtFromBytes(readFileSync(resolve(process.cwd(), '../web/src/vt/ghostty-vt.wasm')));
+const vt = vtFromBytes(readFileSync(resolve(process.cwd(), '../packages/terminal/src/vt/ghostty-vt.wasm')));
 
 interface Row {
   name: string;

@@ -41,6 +41,8 @@ import {
   openClientSession,
   x25519PublicFromPrivate,
   type FrameTypeCode,
+  HUBLINK_API_VERSION,
+  HUBLINK_PROTO_VERSION,
   type Hello,
   type HelloReply,
   type LaneClass,
@@ -216,7 +218,12 @@ test('fallback crypto matches native OpenSSL in Node and full memory Noise IK se
   const clientKeys = generateX25519KeyPair();
   const serverKeys = generateX25519KeyPair();
   const { client, server } = createMemoryTransportPair();
-  const hello: Hello = { proto: { min: 1, max: 1 }, api: { min: 1, max: 1 }, caps: ['forward.stream'], build: 'desktop-test' };
+  const hello: Hello = {
+    proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
+    api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
+    caps: ['forward.stream'],
+    build: 'desktop-test',
+  };
 
   const [cSess, sSess] = await Promise.all([
     openClientSession(client, { hello, staticKeyPair: clientKeys, serverStaticPubKey: serverKeys.publicKey }),

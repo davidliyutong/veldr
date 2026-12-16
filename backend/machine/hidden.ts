@@ -32,6 +32,10 @@ const notHelper = () => new Fail('not_helper', 409, 'the terminal of the name is
 
 /** Connects to the terminal core on sock. */
 export async function dialHC(sock: string, signal?: AbortSignal): Promise<Conn> {
+  return (await dialWithHello(sock, signal)).conn;
+}
+
+export async function dialWithHello(sock: string, signal?: AbortSignal) {
   const timeout = AbortSignal.timeout(DIAL_MS);
   const sig = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const c = connect(sock);
@@ -42,7 +46,7 @@ export async function dialHC(sock: string, signal?: AbortSignal): Promise<Conn> 
       c.once('error', rej);
       sig.addEventListener('abort', () => rej(new Error('timeout')), { once: true });
     });
-    return (await Conn.dial(c, sig)).conn;
+    return await Conn.dial(c, sig);
   } catch (e) {
     c.destroy();
     throw noTerminalCore((e as Error).message);

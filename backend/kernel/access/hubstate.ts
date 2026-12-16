@@ -1,37 +1,14 @@
-// Hub-side guard for the hub's own state directory on its local machine
-// (SECURITY.md): generic file routes (/api/m/local/file, /download, /list,
-// /upload and /api/m/local/p/files/*), git's reads, Project Search and the
-// databases' SQLite files must enforce the same permission boundary as
-// provider/hub admin routes.
-//
-//   - The secret files (HUB_SECRET_FILES: ai-credentials.json's plaintext
-//     API keys, databases-credentials.json and databases.key, hub-cloud.json's
-//     Hub Cloud bearer token, hub-identity.json's Hub X25519 static private
-//     key, hub-wss.json's WSS TLS private key) are never readable or writable
-//     through generic file APIs at any level.
-//   - Non-admin users (view, operate) cannot read, download, list, search,
-//     write, upload or mutate anything inside the hub's state directory
-//     (ai-credentials.json, hub-identity.json, ai-providers.json, vault.json,
-//     hub-*.db*, settings.json, keybindings.json, machines.json, etc.), nor
-//     download an ancestor directory (e.g. ~ or /) whose archive would sweep it up.
-//   - Generic /api/m/local/upload (fs.write) cannot write into the hub's
-//     state directory at any level, matching machine/guard.ts, but
-//     for a new file right in the machine's upload directory (isNewUpload):
-//     a node keeps it in its data directory, which a hub of its instance
-//     shares on its host, and it holds uploads alone, no hub state.
-//   - Checks both normalized path names (case-insensitively on darwin/win32)
-//     and file/directory identities (dev:ino) after resolving symlinks
-//     (including dangling symlinks) and hard links, so symlinks, relative
-//     paths, "..", hard links and case variants cannot bypass the boundary.
+// Generic file operations and search protect the hub's secret files even
+// through aliases, hard links or symlinks. Uploads may create a new file
+// in the machine's upload directory, but cannot overwrite hub state.
 import { lstatSync, readdirSync, readlinkSync, realpathSync, statSync, type BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, posix } from 'node:path';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
-import { forbidden } from '../fail.ts';
+import { Fail } from '../fail.ts';
 import type { Machine } from '../machines/machine.ts';
-import { atLeast, type Level } from './types.ts';
 
 /** Files inside the hub's data directory whose contents must never be served
- * or altered via generic file routes at any authorization level. */
+ * or altered via generic file routes. */
 const HUB_SECRET_FILES: ReadonlySet<string> = new Set([
   'ai-credentials.json',
   'databases-credentials.json',
@@ -277,7 +254,6 @@ export type HubFileAction = (typeof HubFileAction)[keyof typeof HubFileAction];
 
 export interface HubFileGuardInput {
   machine: Machine;
-  level: Level;
   action: HubFileAction;
   paths: readonly string[];
   /** Path to settings.json (from ctx.settings.path), if backed by disk. */
@@ -341,7 +317,6 @@ export function isLocalHubPathDenied(o: HubFileGuardInput): boolean {
   if (dataDirs.length === 0) return false;
 
   const homes = candidateHomes(o.machine);
-  const isAdmin = atLeast(o.level, 'admin');
   const uploadDir = o.machine.state().info?.upload_dir ?? '';
 
   for (const raw of o.paths) {
@@ -355,8 +330,6 @@ export function isLocalHubPathDenied(o: HubFileGuardInput): boolean {
         const p = expandMachinePath(raw, h);
         if (p) expanded.add(p);
       }
-      // If no home could be determined for a relative/~ path, fail closed for non-admins.
-      if (expanded.size === 0 && !isAdmin) return true;
     }
 
     for (const abs of expanded) {
@@ -365,36 +338,47 @@ export function isLocalHubPathDenied(o: HubFileGuardInput): boolean {
       // A pasted file in the machine's upload directory writes no hub state.
       if (o.action === HubFileAction.Upload && isNewUpload(abs, uploadDir, dataDirs)) continue;
       for (const dir of dataDirs) {
-        // Downloading the hub state directory itself would archive ai-credentials.json.
-        if (
-          o.action === HubFileAction.Download &&
-          (samePath(resolveFollow(abs) ?? abs, dir) || samePath(resolveFollow(abs) ?? abs, realDir(dir)))
-        ) {
+        // A directory download archives every descendant on the node.
+        if (o.action === HubFileAction.Download && containsDir(abs, dir)) {
           for (const secret of HUB_SECRET_FILES) {
             if (identity(join(dir, secret), true) !== null) return true;
           }
         }
         // Generic upload (fs.write) bypasses machine/guard.ts, so block
-        // uploading into the hub state directory at any level.
+        // uploading into the hub state directory.
         if (o.action === HubFileAction.Upload && reachesDir(abs, dir)) return true;
-        if (!isAdmin) {
-          if (reachesDir(abs, dir)) return true;
-          if (o.action === HubFileAction.Download && containsDir(abs, dir)) return true;
-        }
       }
     }
   }
   return false;
 }
 
-/** Throws 403 forbidden when a local-machine file API request targets a
- * protected hub state path that the caller's authorization level cannot access. */
+export const protectedHubFile = () => new Fail('protected_hub_file', 403, 'This path is protected by the hub.');
+
 export function assertLocalHubPathAllowed(o: HubFileGuardInput): void {
-  if (isLocalHubPathDenied(o)) throw forbidden();
+  if (isLocalHubPathDenied(o)) throw protectedHubFile();
 }
 
-/** Who reads, and where: a guard's input without its paths and action. */
+/** A guard's input without its paths and action. */
 export type HubReadScope = Omit<HubFileGuardInput, 'paths' | 'action'>;
+
+/** Aggregate results have no names to filter afterwards. Pin the canonical
+ * local directory and omit whole data directories.
+ * Only the hub supplies these exclusions. */
+export function aggregateRoot(o: HubReadScope, dir: string) {
+  if (!o.machine.local) return { dir };
+  const root = realDir(dir);
+  const protectedDirs = protectedDataDirs(o.machine, o.settingsPath, o.extraDataDirs);
+  const exclude: string[] = [];
+  for (const d of protectedDirs) {
+    if (reachesDir(root, d)) return undefined;
+    if (!containsDir(root, d)) continue;
+    const target = realDir(d);
+    if (!withinPath(target, root)) return undefined;
+    exclude.push(target);
+  }
+  return { dir: root, exclude };
+}
 
 /** For the many absolute paths one answer names (a search's files): whether
  * reading each crosses the boundary, as isLocalHubPathDenied's Read does,
@@ -404,12 +388,10 @@ export function localHubReadDenier(o: HubReadScope): ((abs: string) => boolean) 
   if (!o.machine.local) return undefined;
   const dataDirs = protectedDataDirs(o.machine, o.settingsPath, o.extraDataDirs);
   if (dataDirs.length === 0) return undefined;
-  const isAdmin = atLeast(o.level, 'admin');
   const facts = dataDirs.map(factsOf);
   return (abs) => {
     const r = resolved(expandMachinePath(abs, '') || abs);
-    if (facts.some((f) => isSecret(r, f))) return true;
-    return !isAdmin && facts.some((f) => reaches(r, f));
+    return facts.some((f) => isSecret(r, f));
   };
 }
 
@@ -418,11 +400,8 @@ export function localHubReadDenier(o: HubReadScope): ((abs: string) => boolean) 
  * patterns), no control character. */
 const PLAIN_REL = /^[^*?[\]{}\\,!\u0000-\u001f]+$/;
 
-/** Anchored exclude globs (Project Search's "/path" form) that keep a search
- * of dir out of what the caller may not read: the protected directories
- * below dir, or for an administrator only their secret files, so that the
- * machine never reads them (the answer is filtered again with
- * localHubReadDenier, for hard links and case variants). Undefined when a
+/* Exclude secret files before a search runs, even when the reply will
+ * be filtered again for hard links and case variants. Undefined when a
  * protected directory below dir has a path no glob names plainly: such a
  * search is refused, as filtering alone would still let what the machine
  * read there show in the answer (whether it stopped early). */
@@ -430,7 +409,6 @@ export function hubStateExcludes(o: HubReadScope & { dir: string }): string[] | 
   if (!o.machine.local) return [];
   const dataDirs = protectedDataDirs(o.machine, o.settingsPath, o.extraDataDirs);
   if (dataDirs.length === 0) return [];
-  const isAdmin = atLeast(o.level, 'admin');
   const out = new Set<string>();
   for (const home of candidateHomes(o.machine)) {
     const root = expandMachinePath(o.dir, home);
@@ -441,8 +419,7 @@ export function hubStateExcludes(o: HubReadScope & { dir: string }): string[] | 
           if (!withinPath(dir, top)) continue;
           const rel = samePath(dir, top) ? '' : dir.slice(top === '/' ? 1 : top.length + 1);
           if (rel && !PLAIN_REL.test(rel)) return undefined;
-          if (isAdmin) for (const secret of HUB_SECRET_FILES) out.add(`/${rel ? `${rel}/` : ''}${secret}`);
-          else if (rel) out.add(`/${rel}`);
+          for (const secret of HUB_SECRET_FILES) out.add(`/${rel ? `${rel}/` : ''}${secret}`);
         }
       }
     }
