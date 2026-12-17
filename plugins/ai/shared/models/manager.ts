@@ -46,6 +46,7 @@ import {
 export type { CatalogModel, ModelCatalogEntry };
 
 import type { ModelInstallState, ModelStatusView } from '../contract.ts';
+import { areSpecsCurrent, isSpecCurrent, modelArtifactSpec, type PinnedArtifactSpec } from '../artifact-spec.ts';
 export type { ModelInstallState, ModelStatusView };
 
 export interface ModelDownloadEvent {
@@ -81,6 +82,8 @@ interface ActiveRun {
   /** The models it stands for, in `active` and its events: those it
    * downloads and the requested one, last. */
   ids: readonly ModelId[];
+  /** Pinned catalog specs captured at startInstall for staleness detection. */
+  specs: readonly PinnedArtifactSpec[];
 }
 
 export interface ModelManagerOptions {
@@ -376,7 +379,17 @@ export class ModelManager {
 
     const ac = new AbortController();
     const total = models.reduce((sum, x) => sum + x.files.reduce((n, f) => n + f.sizeBytes, 0), 0);
-    const run: ActiveRun = { ac, state: 'downloading', received: 0, total, tmpPaths: [], models, ids };
+    const specModels = [...new Map([...models, m].map((x) => [x.id, x])).values()];
+    const run: ActiveRun = {
+      ac,
+      state: 'downloading',
+      received: 0,
+      total,
+      tmpPaths: [],
+      models,
+      ids,
+      specs: specModels.map(modelArtifactSpec),
+    };
     for (const x of ids) this.active.set(x, run);
     this.emitRun(run, { state: 'downloading', received: 0, total });
 
@@ -630,6 +643,34 @@ export class ModelManager {
     }
   }
 
+  private abortRun(run: ActiveRun, catalog = this.catalogEntries()): void {
+    this.release(run);
+    run.ac.abort();
+    run.closeStream?.();
+    run.closeStream = undefined;
+    this.cleanupTmp(run.tmpPaths);
+    for (const id of run.ids) {
+      const m = catalog.find((x) => x.id === id);
+      const ready = Boolean(m && [m, ...this.requirements(m, catalog)].every((x) => this.readInstalled(x) !== undefined));
+      this.emit({ type: 'model_download', id, state: ready ? 'installed' : 'not_installed' });
+    }
+  }
+
+  /** Cancels any active download whose in-flight catalog spec(s) no longer match
+   * the current catalog (e.g. after a deps manifest/override update). */
+  cancelIfStale(): ModelId[] {
+    if (this.active.size === 0) return [];
+    const catalog = this.catalogEntries();
+    const byId = new Map(catalog.map((m) => [m.id, modelArtifactSpec(m)]));
+    const cancelled: ModelId[] = [];
+    for (const run of new Set(this.active.values())) {
+      if (areSpecsCurrent(run.specs, (id) => byId.get(id))) continue;
+      this.abortRun(run, catalog);
+      cancelled.push(...run.ids);
+    }
+    return cancelled;
+  }
+
   /** Cancels an active download and cleans temporary files. Works even if a
    * dynamic catalog rollback removed `id` from `catalogEntries()` mid-download. */
   cancelInstall(id: string): boolean {
@@ -639,12 +680,7 @@ export class ModelManager {
       if (!this.spec(id)) throw new Fail('not_found', 404, `unknown model: ${id}`);
       return false;
     }
-    this.release(run);
-    run.ac.abort();
-    run.closeStream?.();
-    run.closeStream = undefined;
-    this.cleanupTmp(run.tmpPaths);
-    this.emitRun(run, { state: 'not_installed' });
+    this.abortRun(run);
     return true;
   }
 
@@ -663,7 +699,8 @@ export class ModelManager {
         // during either unload. Only collect an unchanged, unused requirement.
         const unused = () => {
           const current = this.catalogEntries();
-          if (this.active.has(r.id) || JSON.stringify(current.find((x) => x.id === r.id)) !== JSON.stringify(r)) return false;
+          const currentSpec = current.find((x) => x.id === r.id);
+          if (this.active.has(r.id) || !isSpecCurrent(modelArtifactSpec(r), currentSpec && modelArtifactSpec(currentSpec))) return false;
           return !current.some((o) => o.requires?.includes(r.id) && (this.active.has(o.id) || this.readInstalled(o)));
         };
         if (unused()) await this.removeOne(r, unused);

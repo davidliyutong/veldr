@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync, renameSync, symlinkSync, unlinkS
 import { join } from 'node:path';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import { bundleJournalPath, BundleRollbackError } from '../../../../backend/shared/host/bundle.ts';
+import { acquireExclusiveLock, COMMIT_LOCK_NAME, lockPathFor, LockTimeoutError } from '../../../../backend/shared/host/filelock.ts';
 import { hooks as userfileHooks } from '../../../../backend/shared/host/userfile.ts';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { MemoryModelCache } from '../modelcache.ts';
@@ -13,7 +14,7 @@ afterEach(() => {
   Object.assign(userfileHooks, origHooks);
 });
 
-function openRegistry(dir: string, logger = discard) {
+function openRegistry(dir: string, logger = discard, lock?: { timeoutMs?: number }) {
   const providersFile = join(dir, 'ai-providers.json');
   const credentialsFile = join(dir, 'ai-credentials.json');
   const reg = new Registry({
@@ -22,6 +23,7 @@ function openRegistry(dir: string, logger = discard) {
     cache: new MemoryModelCache(),
     logger,
     purposes: [],
+    ...(lock ? { lock } : {}),
   });
   return { dir, providersFile, credentialsFile, reg };
 }
@@ -57,7 +59,7 @@ describe('AI providers paired-file consistency', () => {
     expect(second?.type === 'anthropic' && restarted.credentials.key('second', second.baseUrl)).toBe('sk-second-0123456789ab');
     expect(readFileSync(credentialsFile, 'utf8')).toContain('sk-second-0123456789ab');
     expect(existsSync(bundleJournalPath(dir, 'providers'))).toBe(false);
-    expect(readdirSync(dir).sort()).toEqual(['ai-credentials.json', 'ai-providers.json']);
+    expect(readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'ai-credentials.json', 'ai-providers.json']);
   });
 
   test('remove rolls forward on restart after BundleRollbackError so neither provider nor orphan key remains', () => {
@@ -81,7 +83,7 @@ describe('AI providers paired-file consistency', () => {
     expect(restarted.credentials.key(created.id, 'https://api.openai.com/v1')).toBe('');
     expect(readFileSync(credentialsFile, 'utf8')).not.toContain('sk-work-0123456789abcd');
     expect(existsSync(bundleJournalPath(dir, 'providers'))).toBe(false);
-    expect(readdirSync(dir).sort()).toEqual(['ai-credentials.json', 'ai-providers.json']);
+    expect(readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'ai-credentials.json', 'ai-providers.json']);
   });
 
   test('load-time recovery conflict blocks all provider mutations while keeping existing keys readable', () => {
@@ -116,7 +118,7 @@ describe('AI providers paired-file consistency', () => {
 
     // Removing the journal and staged files lets reload() clear the conflict block.
     for (const name of readdirSync(dir)) {
-      if (name !== 'ai-providers.json' && name !== 'ai-credentials.json') unlinkSync(join(dir, name));
+      if (name !== 'ai-providers.json' && name !== 'ai-credentials.json' && name !== COMMIT_LOCK_NAME) unlinkSync(join(dir, name));
     }
     expect(restarted.reload()).toBe(true);
     expect(restarted.update(created.id, { name: 'Recovered' }).name).toBe('Recovered');
@@ -163,5 +165,123 @@ describe('AI providers paired-file consistency', () => {
     expect(reg.status(reg.get(created.id)!)).toMatchObject({ available: false, reason: 'auth_required' });
     expect(() => reg.setKey(created.id, 'sk-new-0123456789abcd')).toThrow('provider changed');
     expect(readFileSync(moved, 'utf8')).toContain('sk-work-0123456789abcd');
+  });
+
+  test('rejects mismatched directories or single-file disk configuration so paired commits never fall back without rollback', () => {
+    const dirA = tempDir('providers-dir-a-');
+    const dirB = tempDir('providers-dir-b-');
+    expect(
+      () =>
+        new Registry({
+          providersFile: join(dirA, 'ai-providers.json'),
+          credentialsFile: join(dirB, 'ai-credentials.json'),
+          cache: new MemoryModelCache(),
+          logger: discard,
+          purposes: [],
+        }),
+    ).toThrow(/same directory/);
+    expect(
+      () =>
+        new Registry({
+          providersFile: join(dirA, 'ai-providers.json'),
+          credentialsFile: '',
+          cache: new MemoryModelCache(),
+          logger: discard,
+          purposes: [],
+        }),
+    ).toThrow(/both be set or both empty/);
+  });
+
+  test('keyless remove, setKey, and deleteKey all serialize under the shared paired-file lock domain', () => {
+    const dir = tempDir('providers-lock-');
+    const { reg, providersFile, credentialsFile } = openRegistry(dir, discard, { timeoutMs: 0 });
+    const keyless = reg.create({ type: 'openai', name: 'Keyless' });
+    const keyed = reg.create({ type: 'openai', name: 'Keyed', apiKey: 'sk-keyed-0123456789abcd' });
+
+    const lockPath = lockPathFor(providersFile);
+    expect(lockPathFor(credentialsFile)).toBe(lockPath);
+
+    const holder = acquireExclusiveLock(lockPath, { timeoutMs: 0 });
+    try {
+      expect(() => reg.remove(keyless.id)).toThrow(LockTimeoutError);
+      expect(() => reg.setKey(keyless.id, 'sk-new-0123456789abcdef')).toThrow(LockTimeoutError);
+      expect(() => reg.deleteKey(keyed.id)).toThrow(LockTimeoutError);
+    } finally {
+      holder.release();
+    }
+
+    // Nothing was mutated while the lock was held; releasing it lets all operations proceed.
+    expect(reg.get(keyless.id)).toBeDefined();
+    expect(reg.credentials.hasRecord(keyless.id)).toBe(false);
+    expect(reg.credentials.hasRecord(keyed.id)).toBe(true);
+
+    reg.remove(keyless.id);
+    expect(reg.get(keyless.id)).toBeUndefined();
+    expect(reg.deleteKey(keyed.id)).toBe(true);
+    reg.setKey(keyed.id, 'sk-rotated-0123456789ab');
+    expect(reg.credentials.key(keyed.id, 'https://api.openai.com/v1')).toBe('sk-rotated-0123456789ab');
+  });
+
+  test('prunes orphaned credentials on load when both files exist and are writable, but leaves partial credentials untouched', () => {
+    const dir = tempDir('providers-prune-');
+    const providersFile = join(dir, 'ai-providers.json');
+    const credentialsFile = join(dir, 'ai-credentials.json');
+    writeFileSync(
+      providersFile,
+      JSON.stringify(
+        {
+          version: 1,
+          providers: [{ id: 'live', type: 'openai', name: 'Live', baseUrl: 'https://api.openai.com/v1', enabled: true }],
+        },
+        null,
+        2,
+      ) + '\n',
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      credentialsFile,
+      JSON.stringify(
+        {
+          version: 1,
+          keys: {
+            live: { apiKey: 'sk-live-0123456789abcdef', baseUrl: 'https://api.openai.com/v1', setAt: '2026-01-01T00:00:00.000Z' },
+            orphan: { apiKey: 'sk-orphan-0123456789abcd', baseUrl: 'https://api.openai.com/v1', setAt: '2026-01-01T00:00:00.000Z' },
+          },
+        },
+        null,
+        2,
+      ) + '\n',
+      { mode: 0o600 },
+    );
+
+    const logs: string[] = [];
+    const { reg } = openRegistry(dir, (msg) => logs.push(msg));
+    expect(reg.credentials.hasRecord('live')).toBe(true);
+    expect(reg.credentials.hasRecord('orphan')).toBe(false);
+    expect(reg.credentials.key('live', 'https://api.openai.com/v1')).toBe('sk-live-0123456789abcdef');
+    const onDisk = JSON.parse(readFileSync(credentialsFile, 'utf8')) as { keys: Record<string, unknown> };
+    expect(Object.keys(onDisk.keys)).toEqual(['live']);
+    expect(logs.some((m) => m.includes('orphan'))).toBe(true);
+
+    // Partial/unwritable credentials file: do not modify on disk and do not reuse the orphaned id.
+    const partialDir = tempDir('providers-prune-partial-');
+    writeFileSync(join(partialDir, 'ai-providers.json'), JSON.stringify({ version: 1, providers: [] }, null, 2) + '\n', { mode: 0o600 });
+    const partialRaw =
+      JSON.stringify(
+        {
+          version: 1,
+          keys: {
+            orphan: { apiKey: 'sk-orphan-0123456789abcd', baseUrl: 'https://api.openai.com/v1', setAt: '2026-01-01T00:00:00.000Z' },
+            broken: { apiKey: '' },
+          },
+        },
+        null,
+        2,
+      ) + '\n';
+    writeFileSync(join(partialDir, 'ai-credentials.json'), partialRaw, { mode: 0o600 });
+
+    const { reg: partialReg } = openRegistry(partialDir);
+    expect(readFileSync(join(partialDir, 'ai-credentials.json'), 'utf8')).toBe(partialRaw);
+    expect(partialReg.credentials.hasRecord('orphan')).toBe(true);
   });
 });

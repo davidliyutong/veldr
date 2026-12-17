@@ -61,7 +61,7 @@ export function bridgeDownload(m: string, paths: string[], window?: string): voi
  * window): closes the VS Code pane showing that window, when this page has
  * the keyboard there, as pane.close would (not the last pane of a pinned
  * tab). Every other key in a VS Code pane is VS Code's first. */
-export function closeWindowPane(m: string, window: string, folders?: string[]): void {
+function closeWindowPane(m: string, window: string, folders?: string[]): void {
   const k = windowFocused(m, window, folders);
   const fr = k ? useFrames.getState().frames[k] : undefined;
   if (!fr || keyContext() === 'dialog' || !commandEnabled('pane.close')) return;
@@ -75,7 +75,7 @@ export function closeWindowPane(m: string, window: string, folders?: string[]): 
  * (bridge.leave): when this page has the keyboard in that window's pane,
  * it moves to the pane's header, where the page's keys work (code.open
  * then hides VS Code again). */
-export function leaveWindowPane(m: string, window: string, folders?: string[]): void {
+function leaveWindowPane(m: string, window: string, folders?: string[]): void {
   const k = windowFocused(m, window, folders);
   const fr = k ? useFrames.getState().frames[k] : undefined;
   if (!fr || keyContext() === 'dialog') return;

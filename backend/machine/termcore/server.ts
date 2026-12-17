@@ -14,12 +14,12 @@ import type { Dirs } from '#shared/host/hostdirs.ts';
 import { discard, type Logger } from '#shared/lib/log.ts';
 import { defaultRedactor } from '#shared/lib/redact.ts';
 import { classifySystemError } from '#shared/lib/syserr.ts';
+import { sleep } from '#shared/lib/wait.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import type { AttachParams, Exit, Foreground, Terminal } from '#shared/proto/hc/types.ts';
 import { GENERATION, Kind, encodeFrame } from '#shared/proto/hc/wire.ts';
 import { defaultShell } from '../shell.ts';
 import { inode, listenUnix } from '../sockets.ts';
-import { prepareCoreSocket } from '../coresocket.ts';
 import { peerCred, socketFd } from '../sys/proc.ts';
 import * as wire from './events.ts';
 import {
@@ -174,6 +174,7 @@ export class InternalCoreServer {
   private fgTimer: ReturnType<typeof setInterval> | undefined;
   private pruneTimer: ReturnType<typeof setInterval> | undefined;
   private readonly persistWarnAt = new Map<string, number>();
+  private stopController: AbortController | null = null;
   private started = false;
   private stopping = false;
 
@@ -197,12 +198,15 @@ export class InternalCoreServer {
     return this.coreId;
   }
 
-  /** Opens SQLite, hot-adopts all live `pty-holder` sockets, and listens on `hc.sock`. */
+  /** Opens SQLite, hot-adopts all live `pty-holder` sockets, and listens on `hc.sock`.
+   * Callers holding `termcore.lock` must prepare `socketPath` first via
+   * `prepareCoreSocket` (e.g. `InternalCore.start`); `listenUnix(..., 'exclusive')`
+   * still refuses to overwrite any existing entry at `socketPath`. */
   async start(): Promise<void> {
     if (this.started) return;
     this.stopping = false;
+    this.stopController = new AbortController();
     await mkdir(this.opts.dirs.run, { recursive: true, mode: 0o700 });
-    await prepareCoreSocket(this.socketPath);
     await mkdir(this.ptyDir, { recursive: true, mode: 0o700 });
 
     const store = db.TermcoreStore.open(this.dbPath);
@@ -219,10 +223,13 @@ export class InternalCoreServer {
       this.pruneTimer = setInterval(() => this.pruneFinished(), PRUNE_FINISHED_MS);
       this.pruneTimer.unref?.();
     } catch (e) {
+      this.stopController?.abort();
+      this.stopController = null;
       for (const term of this.terminals.values()) {
         term.holder?.disconnect();
         term.holder = null;
       }
+      this.terminals.clear();
       store.close();
       this.store = null;
       throw e;
@@ -234,6 +241,8 @@ export class InternalCoreServer {
   async stop(opts: { killTerminals?: boolean } = {}): Promise<void> {
     if (this.stopping) return;
     this.stopping = true;
+    this.stopController?.abort();
+    this.stopController = null;
     const killTerminals = opts.killTerminals === true;
     if (this.fgTimer !== undefined) clearInterval(this.fgTimer);
     this.fgTimer = undefined;
@@ -551,7 +560,8 @@ export class InternalCoreServer {
    * and continues after the last byte it has. */
   private async reattach(term: ManagedTerminal, closed: PtyHolderClient): Promise<void> {
     const sockPath = term.meta.sock_path ?? closed.sockPath;
-    const current = () => !this.stopping && term.holder === closed && term.meta.state === 'live';
+    const signal = this.stopController?.signal;
+    const current = () => !this.stopping && !signal?.aborted && term.holder === closed && term.meta.state === 'live';
     const fastWaits = this.opts.reattachWaitsMs ?? REATTACH_WAITS_MS;
     const liveWait = this.opts.reattachLiveWaitMs ?? REATTACH_LIVE_WAIT_MS;
     const timeoutMs = this.opts.reattachTimeoutMs ?? 3000;
@@ -559,12 +569,13 @@ export class InternalCoreServer {
     let attempt = 0;
     while (current() && !term.stopRequested) {
       const wait = attempt < fastWaits.length ? fastWaits[attempt]! : liveWait;
-      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      if (wait > 0 && !(await sleep(wait, signal, { unref: true }))) return;
       if (!current() || term.stopRequested) return;
       let client: PtyHolderClient;
       try {
-        client = await attachPtyHolder(sockPath, { timeoutMs, pruneStale: true });
+        client = await attachPtyHolder(sockPath, { timeoutMs, pruneStale: true, signal });
       } catch (e) {
+        if (!current()) return;
         why = (e as Error).message;
         const code = (e as NodeJS.ErrnoException).code;
         if (code === 'ECONNREFUSED' || code === 'ENOENT') break;

@@ -200,7 +200,6 @@ export const en = {
   'ai.fallback.named': 'Backup: {source}',
   'ai.menu.dictate': 'AI: Dictate',
   'ai.speech.target.editor': 'Editor',
-  'ai.speech.target.scratch': 'Scratchpad',
   'ai.lang.follow': 'Follow interface language',
   'ai.lang.useCode': 'Use language “{code}”',
   'ai.lang.search': 'Search languages',

@@ -73,6 +73,11 @@ export class WorkerWhiteboardStore implements WhiteboardPersistence {
     return this.run((w, s) => w.request('get', s, id));
   }
 
+  summary(id: string): Promise<WhiteboardSummary | undefined> {
+    if (this.fallback) return this.fallback.summary(id);
+    return this.run((w, s) => w.request('summary', s, id));
+  }
+
   create(input: CreateBoardInput): Promise<CreateBoardResult> {
     if (this.fallback) return this.fallback.create(input);
     return this.run((w, s) => w.request('create', s, input));

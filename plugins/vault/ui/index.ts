@@ -7,6 +7,7 @@ import type { PluginDef } from '@host/contributions';
 import { manifestBase } from '@host/manifest';
 import { onBeforeTerminalLaunch } from '@host/terminals';
 import { WorkspaceEnvService } from '@host/services';
+import { resetVaultState } from './api';
 import { vaultManifest } from './manifest';
 import { VaultSettingsExtra } from './SettingsExtra';
 import { VaultDialogs } from './Transfer';
@@ -21,6 +22,7 @@ export const vaultPlugin: PluginDef = {
   activate(ctx) {
     ctx.services.provide(WorkspaceEnvService, workspaceEnvApi);
     onBeforeTerminalLaunch(ctx, warnBeforeLaunch);
+    ctx.onDeactivate(resetVaultState);
   },
   panels: [{ ...vaultManifest.panels[0], component: VaultPanel }],
   overlays: [{ ...vaultManifest.overlays[0], component: VaultDialogs }],

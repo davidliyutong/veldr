@@ -565,7 +565,7 @@ describe('Inline completion', () => {
     });
     const token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
 
-    // ScratchPane inmemory: scheme is rejected.
+    // Non-file schemes (such as Monaco's default inmemory:) are rejected.
     scheme = 'inmemory';
     expect((await provider.provideInlineCompletions(fakeModel as never, pos as never, {} as never, token as never))?.items).toEqual([]);
     expect(runComplete).not.toHaveBeenCalled();

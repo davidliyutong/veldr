@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest';
 import registry from '../../../spec/generated/session.json';
 import { hasMessage } from '@workspace/session-i18n';
+import { cloudAccountErrorsEn, cloudAccountErrorsZhCN, type CloudAccountErrorCode } from '@workspace/ui/cloudErrors';
 import { kitEn } from '@workspace/ui/kit.en';
 import { kitZhCN } from '@workspace/ui/kit.zh-CN';
 import { en } from '../i18n/en.ts';
@@ -37,4 +38,12 @@ test('mobile i18n keeps en and zh-CN parity and delegates shared kit keys', () =
   expect(translate('en', 'ui.colorTheme.teal')).toBe(kitEn['ui.colorTheme.teal']);
   expect(translate('zh-CN', 'ui.colorTheme.teal')).toBe(kitZhCN['ui.colorTheme.teal']);
   expect(translate('zh-CN', 'dialog.cancel')).toBe(kitZhCN['dialog.cancel']);
+
+  for (const code of Object.keys(cloudAccountErrorsEn) as CloudAccountErrorCode[]) {
+    const key = `error.${code}` as const;
+    expect(Object.hasOwn(en, key), `duplicate cloud account error in mobile en: ${key}`).toBe(false);
+    expect(Object.hasOwn(zhCN, key), `duplicate cloud account error in mobile zh-CN: ${key}`).toBe(false);
+    expect(translate('en', key)).toBe(cloudAccountErrorsEn[code]);
+    expect(translate('zh-CN', key)).toBe(cloudAccountErrorsZhCN[code]);
+  }
 });

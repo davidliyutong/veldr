@@ -55,6 +55,8 @@ import { installedSdk } from '../../../chat/machine/claude/load.ts';
 import { createChatOneshotRuntime } from '../../../chat/machine/oneshot-runtime.ts';
 import { fakeRegistry, fakeSdk } from '../../../chat/machine/__tests__/testdata/sdk.ts';
 import { SdkProvision } from '../../../chat/hub/sdkprovision.ts';
+import { quoteAiCost, type ActivePricing, type PricingService } from '../../../pricing/hub/index.ts';
+import { bundledPricing, pricingKey } from '../../../pricing/shared/index.ts';
 import { providersFeature } from '../../../providers/hub/index.ts';
 import { MemoryModelCache } from '../../../providers/hub/modelcache.ts';
 import { Artifacts, DEFAULT_VERSION as CODE_SERVER_DEFAULT_VERSION, PINNED as CODE_SERVER_PINNED } from '../../../vscode/hub/artifacts.ts';
@@ -134,9 +136,22 @@ function makeDepsHub(
   });
   const features: FeatureDef[] = [providers, deps];
   if (o.withAi) {
+    const active: ActivePricing = {
+      enabled: true,
+      snapshot: bundledPricing,
+      ...pricingKey(bundledPricing),
+      version: bundledPricing.version,
+    };
+    const pricingStub: PricingService = {
+      enabled: () => true,
+      active: () => active,
+      aiCost: (provider, model, inputTokens, outputTokens) => quoteAiCost(active, provider, model, inputTokens, outputTokens),
+      onChanged: () => () => {},
+    };
     features.push(
       aiFeature({
         store: new MemoryAiStore(),
+        pricing: pricingStub,
         registry: providers.registry,
         subscriptions: o.withAi.subscriptions,
         llamaBin: o.withAi.llamaBin,

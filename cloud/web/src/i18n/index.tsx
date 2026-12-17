@@ -4,6 +4,7 @@
 // portal shows it (main.tsx), and again when the user picks another, so the
 // kit's words and the portal's are always one language.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { isCloudAccountErrorCode, translateCloudAccountError, type CloudAccountErrorCode } from '@workspace/ui/cloudErrors';
 import { loadLocale as loadKitLocale, setLocale as setKitLocale, translate as translateKit, type KitKey } from '@workspace/ui/kit';
 import { ApiError } from '../api/client.ts';
 import { storage } from '../brand.ts';
@@ -21,7 +22,7 @@ export {
   type Locale,
 } from '@workspace/ui/locale';
 
-export type MessageKey = PortalMessageKey | KitKey;
+export type MessageKey = PortalMessageKey | KitKey | `err.${CloudAccountErrorCode}`;
 
 const dicts: Record<Locale, Messages> = {
   en,
@@ -43,11 +44,18 @@ export async function bootLocale(): Promise<Locale> {
 
 export function translate(locale: Locale, key: MessageKey, vars?: Record<string, string | number>): string {
   if (key in dicts[locale]) return formatMessage(dicts[locale][key as PortalMessageKey] ?? en[key as PortalMessageKey], vars);
+  if (key.startsWith('err.')) {
+    const code = key.slice('err.'.length);
+    if (isCloudAccountErrorCode(code)) return translateCloudAccountError(locale, code);
+  }
   return translateKit(locale, key as KitKey, vars);
 }
 
 export function formatErrorMessage(locale: Locale, err: unknown): string {
   if (err instanceof ApiError) {
+    if (isCloudAccountErrorCode(err.code)) {
+      return translateCloudAccountError(locale, err.code);
+    }
     const errKey = `err.${err.code}` as MessageKey;
     if (errKey in dicts[locale]) {
       return translate(locale, errKey);
@@ -59,6 +67,7 @@ export function formatErrorMessage(locale: Locale, err: unknown): string {
 }
 
 export function translateErrorCode(locale: Locale, code: string): string {
+  if (isCloudAccountErrorCode(code)) return translateCloudAccountError(locale, code);
   const errKey = `err.${code}` as MessageKey;
   if (errKey in dicts[locale]) return translate(locale, errKey);
   return code;

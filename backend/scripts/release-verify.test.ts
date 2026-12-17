@@ -6,12 +6,11 @@ import { gzipSync } from 'node:zlib';
 import { Header } from 'tar';
 import { MACHINE_KEYS } from '../kernel/machines/transport/builds.ts';
 import { NAME, SLUG } from '../shared/lib/brand.ts';
-import { NATIVE_PLATFORMS, nativeFile, REPO } from './native.ts';
+import { REPO } from './native.ts';
 import {
   checkTransitionRepo,
   inspectMacSigning,
   parseSha256Sums,
-  verifyNativeHolders,
   verifyReleaseDir,
   type CommandResult,
   type CommandRunner,
@@ -155,7 +154,7 @@ describe('checkTransitionRepo', () => {
     expect(res.ok).toBe(true);
   });
 
-  test('detects missing workflow matrix targets, missing -rtc checksum, and missing release-verify step', () => {
+  test('detects missing workflow desktop matrix targets', () => {
     const repo = createTestRepo(
       {
         'native/scripts/toolchains.env': readFileSync(join(REPO, 'native/scripts/toolchains.env'), 'utf8'),
@@ -168,10 +167,6 @@ describe('checkTransitionRepo', () => {
           '      matrix:',
           '        include:',
           '          - { os: macos-26, platform: mac, arch: arm64 }',
-          '  publish:',
-          '    steps:',
-          '      - name: Checksums',
-          '        run: echo "$n/$slug"',
         ].join('\n'),
       },
       { prefix: 'release-repo-' },
@@ -182,43 +177,6 @@ describe('checkTransitionRepo', () => {
     expect(res.errors.some((e) => e.includes('win/x64'))).toBe(true);
     expect(res.errors.some((e) => e.includes('linux/x64'))).toBe(true);
     expect(res.errors.some((e) => e.includes('linux/arm64'))).toBe(true);
-    expect(res.errors.some((e) => e.includes('$slug-rtc'))).toBe(true);
-    expect(res.errors.some((e) => e.includes('release-verify.ts'))).toBe(true);
-  });
-});
-
-describe('verifyNativeHolders', () => {
-  test('verifies all 6 POSIX pty-holder binaries against SHA256SUMS', () => {
-    const files: RepoFiles = {};
-    const lines: string[] = [];
-    for (const platform of NATIVE_PLATFORMS['pty-holder']) {
-      const file = nativeFile('pty-holder', platform);
-      const body = Buffer.from(`holder-${platform}`);
-      files[file] = body;
-      lines.push(`${sha256(body)}  ${file}`);
-    }
-    files['SHA256SUMS'] = `${lines.join('\n')}\n`;
-    const repo = createTestRepo(files, { prefix: 'native-holders-' });
-
-    const ok = verifyNativeHolders(repo.root);
-    expect(ok.ok).toBe(true);
-    expect(ok.errors).toEqual([]);
-    expect(ok.checked.length).toBe(6);
-
-    // Tamper one binary and remove another; both errors are reported together.
-    repo.write('pty-holder-linux-amd64', 'tampered');
-    repo.write('SHA256SUMS', lines.filter((l) => !l.endsWith('pty-holder-darwin-arm64')).join('\n') + '\n');
-    const bad = verifyNativeHolders(repo.root);
-    expect(bad.ok).toBe(false);
-    expect(bad.errors.some((e) => e.includes('pty-holder-linux-amd64'))).toBe(true);
-    expect(bad.errors.some((e) => e.includes('pty-holder-darwin-arm64'))).toBe(true);
-  });
-
-  test('reports missing SHA256SUMS cleanly', () => {
-    const repo = createTestRepo({}, { prefix: 'native-missing-' });
-    const res = verifyNativeHolders(repo.root);
-    expect(res.ok).toBe(false);
-    expect(res.errors[0]).toMatch(/SHA256SUMS is missing/);
   });
 });
 
@@ -302,6 +260,19 @@ describe('verifyReleaseDir', () => {
     const res = await verifyReleaseDir(mixed.root, { expectDesktop: true });
     expect(res.ok).toBe(false);
     expect(res.errors.some((e) => e.includes('1.0.0') && e.includes('2.0.0'))).toBe(true);
+  });
+
+  test('rejects non-standard desktop installer filename alongside a complete 9-installer set', async () => {
+    const stale = `${NAME}-0.9.0-linux-x64.AppImage`;
+    const repo = buildSyntheticRelease({
+      withDesktop: true,
+      withAiRuntimeZip: true,
+      version: '1.0.0',
+      extraInstallers: [stale],
+    });
+    const res = await verifyReleaseDir(repo.root, { expectDesktop: true });
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.includes(stale))).toBe(true);
   });
 
   test('detects tampered archive member, symlink member, duplicate member, and PAX path entries', async () => {

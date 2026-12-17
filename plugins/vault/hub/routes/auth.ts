@@ -201,7 +201,7 @@ export function authRoutes(ctx: FeatureContext, v: Vault, opts: VaultOptions, ga
     const n = v.gate.peek(c.req.param('nonce'));
     if (!n || !v.desktopCan(c) || !v.nonceSessionMatches(c, n)) throw notFound('no such nonce');
     const pu = n.purpose;
-    const out: Record<string, unknown> = { for: pu.for, answer: '' };
+    const out: Record<string, unknown> = { for: pu.for };
     if (pu.for === For.Session && n.locked) out.unlock = v.desktopEntries(open());
     if (pu.for === For.Register) out.register = { challenge: b64url(n.register!) };
     return c.json(out);
@@ -306,7 +306,7 @@ export function authRoutes(ctx: FeatureContext, v: Vault, opts: VaultOptions, ga
       output.fill(0);
     }
     v.changed();
-    return c.json({ guard: await v.guardState(c, s) });
+    return c.json({ guard: await v.guardState(c, s), unlock: v.unlockState(c, s) });
   });
 
   // Removes an authenticator; its unlock entries go in the same write.
@@ -322,6 +322,6 @@ export function authRoutes(ctx: FeatureContext, v: Vault, opts: VaultOptions, ga
     if (!found) throw notFound('no such authenticator', Subject.Authenticator);
     v.auditRemovedSince(c, s, before, 'orphan');
     v.changed();
-    return c.json({ guard: await v.guardState(c, s) });
+    return c.json({ guard: await v.guardState(c, s), unlock: v.unlockState(c, s) });
   });
 }

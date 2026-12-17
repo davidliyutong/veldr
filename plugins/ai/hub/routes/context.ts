@@ -25,7 +25,7 @@ export interface RuntimeController {
 }
 
 export interface AiRoutesDeps {
-  pricing?: PricingService;
+  pricing: PricingService;
   store: AiPersistence;
   registry: Registry;
   subscriptions?: SubscriptionRunner;

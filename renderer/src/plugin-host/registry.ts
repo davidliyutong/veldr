@@ -38,13 +38,15 @@ import {
   type WorkspaceIndicator,
 } from './api';
 import { isPluginSuspended, pluginHost, recordPluginError, safeInvoke, subscribeSuspendedPlugins, useSuspendedPlugins } from './platform';
-import { PanelPaneBody, PanelPaneHeader, PanelPaneUnknown } from './panelHeader';
+import { PanelPaneBody, PanelPaneHeader } from './panelHeader';
 
 import {
   prepareCatalog,
   validateCatalog,
   loaderFor,
   currentPlugin,
+  isPluginPending,
+  PANEL_VIEW,
   publishDefinition,
   panelCommand,
   allPlugins,
@@ -64,6 +66,7 @@ import { observeContributions } from './subscriptions';
 export { updateBuiltin, updatePanelCommand, updatePaneBody, updatePreviewBody } from './hot';
 export {
   BUILTIN_STATUS_WIDGETS,
+  PANEL_VIEW,
   allPlugins,
   usePluginList,
   onStartupFinished,
@@ -307,11 +310,6 @@ export function useWorkspaceDialogSections(): Array<{ plugin: PluginDef; section
   return useActivePlugins().flatMap((plugin) => (plugin.workspaceDialogSections ?? []).map((section) => ({ plugin, section })));
 }
 
-/** The kind of pane that shows a panel of the right sidebar, which every
- * plugin with panels has: `{view: {plugin, kind: 'panel', panel}}`, panel
- * being the panel's id. */
-export const PANEL_VIEW = 'panel';
-
 /** A plugin's panel by its id. */
 export function findPanel(plugin: string, id: unknown): PanelDef | undefined {
   return currentPlugin(plugin)?.panels?.find((x) => x.id === id);
@@ -342,9 +340,7 @@ function panelView(p: PluginDef): PaneViewDef {
       },
       component: ({ pane, view }) => {
         const panel = findPanel(view.plugin, view.panel);
-        return panel
-          ? createElement(PanelPaneBody, { pane, id: panel.id }, createElement(panel.component))
-          : createElement(PanelPaneUnknown);
+        return panel ? createElement(PanelPaneBody, { pane, id: panel.id }, createElement(panel.component)) : null;
       },
     };
     panelViews.set(p, def);
@@ -414,11 +410,43 @@ function wrapPaneView(owner: PluginDef, kind: string, raw: PaneViewDef): PaneVie
   return wrapped;
 }
 
-/** The drawer of a pane kind, also of a plugin that is off (it says so). */
+/** The drawer of a pane kind, also of a plugin that is off (it says so).
+ * Only a plugin's own keys count: the kind comes from a layout any client
+ * can write. */
 export function paneView(plugin: string, kind: string, machine?: string): { def?: PaneViewDef; on: boolean } {
   const p = currentPlugin(plugin);
-  const raw = p?.paneViews?.[kind] ?? (kind === PANEL_VIEW && p?.panels?.length ? panelView(p) : undefined);
+  const own = p?.paneViews && Object.hasOwn(p.paneViews, kind) ? p.paneViews[kind] : undefined;
+  const raw = own ?? (kind === PANEL_VIEW && p?.panels?.length ? panelView(p) : undefined);
   return { def: raw && p ? wrapPaneView(p, kind, raw) : undefined, on: !!p && pluginOn(p, undefined, machine) };
+}
+
+/** A plugin's name as the user reads it (its id when this version has no
+ * such plugin). */
+export function pluginName(id: string): string {
+  const p = currentPlugin(id);
+  return p ? t(p.title) : id;
+}
+
+/** What a plugin's pane can show, which its body and its title follow. A
+ * layout written by a newer version, or kept from before a plugin dropped a
+ * view, can name a plugin or a view this version lacks. */
+export type PaneViewState =
+  | { readonly kind: 'shown'; readonly def: PaneViewDef }
+  | { readonly kind: 'off'; readonly def: PaneViewDef }
+  /** Stopped after errors (its boundary says so). */
+  | { readonly kind: 'suspended'; readonly def: PaneViewDef }
+  /** On, but its code is still to load and its stub does not name the view. */
+  | { readonly kind: 'loading' }
+  | { readonly kind: 'noView' }
+  | { readonly kind: 'noPlugin' };
+
+export function paneViewState(view: PluginView, machine?: string): PaneViewState {
+  if (!currentPlugin(view.plugin)) return { kind: 'noPlugin' };
+  const { def, on } = paneView(view.plugin, view.kind, machine);
+  if (!def || (view.kind === PANEL_VIEW && !findPanel(view.plugin, view.panel)))
+    return on && isPluginPending(view.plugin) ? { kind: 'loading' } : { kind: 'noView' };
+  if (isPluginSuspended(view.plugin)) return { kind: 'suspended', def };
+  return on ? { kind: 'shown', def } : { kind: 'off', def };
 }
 
 /** Whether a plugin pane's view keeps its icon on a custom-named tab. */
@@ -879,12 +907,13 @@ export function useViewStatus(m: string, view: PluginView): AgentStatus | undefi
 }
 
 /** What the app shows about a plugin's pane: its drawer's title and path,
- * or the plugin's name while its drawer is missing or off. */
-export function describeView(m: string, view: import('../core/layout').PluginView) {
-  const { def } = paneView(view.plugin, view.kind);
+ * or the plugin's name while the plugin cannot draw it (paneViewState). */
+export function describeView(m: string, view: PluginView) {
+  const state = paneViewState(view);
+  const def = 'def' in state ? state.def : undefined;
   return {
     def,
-    title: def?.title(m, view) ?? view.plugin,
+    title: def ? def.title(m, view) : pluginName(view.plugin),
     aboutTitle: def?.aboutTitle?.(m, view),
     path: def?.path?.(m, view),
     directory: def?.directory?.(m, view),

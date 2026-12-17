@@ -76,7 +76,11 @@ Project access belongs to a verified editor snapshot and the activation that iss
 
 ### Hidden panes keep unsaved edits
 
-A pane can outlive its component. Keep drafts with the working copy so hiding a pane or closing one split cannot discard another view's changes.
+A pane can outlive its component. Keep drafts with the working copy so hiding a pane or closing one split cannot discard another view's changes. Whiteboards are not among them: a board's strokes go to the hub as they are drawn, and no pane holds a draft of it ([51](51-whiteboard.md#the-hub-holds-the-board-windows-draw-it)).
+
+Each window gives a pane at most one unsaved document, matching the core's single unsaved prompt per pane: a view that would show another document skips a pane with unsaved edits or opens a new pane, and a view transition must not leave the earlier document's draft attached to the converted or closed pane. Unsaved edits stay in the window that made them, while every window and client edits the machine's one layout, so this covers only a window's own acknowledged changes. Another window or client can close such a pane, which discards the edits held for it here, or show another document in it, which leaves them behind that document, unprompted once it has edits of its own.
+
+We rejected tracking multiple unsaved prompts per pane in the core because doing so turns the shared close-and-save flow into a multi-item transaction with partial failures and version races across unrelated editors. Preventing a pane from accumulating two unsaved documents removes that entire class of failures at the source.
 
 ### Swiping through tools and tabs
 

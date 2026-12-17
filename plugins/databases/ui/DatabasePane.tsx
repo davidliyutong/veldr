@@ -48,6 +48,7 @@ import {
   Engine,
   FilterOp,
   FILTER_OPS,
+  formatCellValue,
   needsValue,
   ObjectKind,
   parseCellInput,
@@ -201,7 +202,7 @@ const NAMED_KEYS = 5;
  * length a question can show. */
 function keyText(key: Record<string, unknown>): string {
   const named = Object.entries(key)
-    .map(([k, v]) => `${k} = ${v === null ? 'NULL' : typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
+    .map(([k, v]) => `${k} = ${formatCellValue(v).text}`)
     .join(', ');
   return named.length > 200 ? named.slice(0, 199) + '…' : named;
 }
@@ -663,15 +664,19 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
             },
             signal,
           );
-      if (signal.aborted || editor.current?.id !== openId) return;
+      if (editor.current?.id !== openId) return;
+      if (signal.aborted) {
+        setRowEditor((prev) => failFieldLoad(prev, openId, column));
+        return;
+      }
       if (res.sha256 !== expectedDigest.sha256) {
         throw new DatabaseError(CONFLICT, 'conflict', 409);
       }
       setRowEditor((prev) => completeFieldLoad(prev, openId, column, res.value));
     } catch (e) {
-      if (signal.aborted || editor.current?.id !== openId) return;
+      if (editor.current?.id !== openId) return;
       setRowEditor((prev) => failFieldLoad(prev, openId, column));
-      failed(e);
+      if (!signal.aborted) failed(e);
     }
   };
 

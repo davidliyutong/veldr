@@ -18,7 +18,7 @@ import { terms } from '../../../../renderer/src/state/terms';
 import * as L from '@host/layout';
 import { fileMenuEntries } from '../../../files/ui/ops';
 import { useMenu, isItem } from '@workspace/ui/contextMenu';
-import { formatCellCopy, formatRowCsv, formatRowJson, formatRowsInsert, formatRowsJson, formatRowsTsv } from '../RowsGrid';
+import { formatCellCopy, formatRowCsv, formatRowJson, formatRowsInsert, formatRowsJson, formatRowsTsv, rowCellMenu } from '../RowsGrid';
 import { isMac } from '@workspace/input/keys';
 import { DatabasePane } from '../DatabasePane';
 import { chipsShown, FilterBar } from '../FilterBar';
@@ -31,6 +31,7 @@ import {
   openDatabaseTab,
   parseCellInput,
   showSqliteInPane,
+  valueToInput,
   type DbObject,
 } from '../api';
 import { hasSqliteExtension, hasSqliteHeader, sniffSqliteFile, SQLITE_HEADER } from '../sqliteFile';
@@ -310,26 +311,113 @@ describe('databases plugin integration & utilities', () => {
     // PostgreSQL types containing "int" as a substring must never be implicitly coerced to numbers.
     expect(parseCellInput('10', 'interval', false, 'postgres')).toBe('10');
     expect(parseCellInput('10', 'point', false, 'postgres')).toBe('10');
-    // Tagged Long JSON is parsed only when editing a SQLite cell that was already read as a LongTag.
+    // Long tags render as numeric strings in valueToInput and re-tag canonical 64-bit integer edits on SQLite & MongoDB.
     const longTag = { $type: 'long', value: '9007199254740993' } as const;
     const longJson = JSON.stringify(longTag);
-    const minLongJson = '{"$type":"long","value":"-9223372036854775808"}';
-    expect(parseCellInput(longJson, 'TEXT', false, 'sqlite', 'old')).toBe(longJson);
-    expect(parseCellInput(longJson, 'REAL', false, 'sqlite', 1.5)).toBe(longJson);
-    expect(parseCellInput(longJson, 'ANY', false, 'sqlite')).toBe(longJson);
-    expect(parseCellInput(longJson, '', false, 'sqlite', longTag)).toEqual(longTag);
-    expect(parseCellInput(minLongJson, 'BLOB', false, 'sqlite', longTag)).toEqual({
+    expect(valueToInput(longTag)).toBe('9007199254740993');
+    expect(parseCellInput('9007199254740995', '', false, 'sqlite', longTag)).toEqual({
+      $type: 'long',
+      value: '9007199254740995',
+    });
+    expect(parseCellInput('-9223372036854775808', 'BLOB', false, 'sqlite', longTag)).toEqual({
       $type: 'long',
       value: '-9223372036854775808',
     });
-    expect(parseCellInput('{"$type":"long","value":"9007199254740993","extra":1}', '', false, 'sqlite', longTag)).toBe(
-      '{"$type":"long","value":"9007199254740993","extra":1}',
-    );
+    expect(parseCellInput('42', 'ANY', false, 'sqlite', longTag)).toEqual({ $type: 'long', value: '42' });
+    expect(parseCellInput('9223372036854775808', '', false, 'sqlite', longTag)).toBe('9223372036854775808');
+    expect(parseCellInput('007', '', false, 'sqlite', longTag)).toBe('007');
+    expect(parseCellInput(longJson, 'TEXT', false, 'sqlite', 'old')).toBe(longJson);
+    expect(parseCellInput(longJson, 'REAL', false, 'sqlite', 1.5)).toBe(longJson);
+    expect(parseCellInput(longJson, 'ANY', false, 'sqlite')).toBe(longJson);
+    expect(parseCellInput(longJson, '', false, 'sqlite', longTag)).toBe(longJson);
+    expect(parseCellInput('9007199254740995', 'long', false, 'mongodb', longTag)).toEqual({
+      $type: 'long',
+      value: '9007199254740995',
+    });
+    expect(parseCellInput('42', 'long', false, 'mongodb', longTag)).toEqual({ $type: 'long', value: '42' });
+    expect(() => parseCellInput('9223372036854775808', 'long', false, 'mongodb', longTag)).toThrow(DatabaseError);
     for (const engine of ['postgres', 'mysql'] as const) {
       expect(parseCellInput(longJson, 'ANY', false, engine)).toBe(longJson);
       expect(parseCellInput(longJson, 'ANY', false, engine, longTag)).toBe(longJson);
+      expect(parseCellInput('9007199254740995', 'ANY', false, engine, longTag)).toBe('9007199254740995');
     }
     expect(parseCellInput('9007199254740993', 'ANY', false, 'sqlite')).toBe('9007199254740993');
+  });
+
+  it('interprets BytesTag JSON in parseCellInput only when original is BytesTag or on binary/affinity-less columns without a non-null original', () => {
+    const bytesTag = { $type: 'bytes', base64: 'AQID' } as const;
+    const bytesJson = JSON.stringify(bytesTag);
+    const origBytes = { $type: 'bytes', base64: 'AA==' } as const;
+
+    // Arbitrary non-binary columns keep literal JSON text on insert, from NULL, and when editing strings.
+    for (const [type, engine] of [
+      ['TEXT', 'sqlite'],
+      ['VARCHAR(255)', 'sqlite'],
+      ['INTEGER', 'sqlite'],
+      ['REAL', 'sqlite'],
+      ['text', 'postgres'],
+      ['character varying', 'postgres'],
+      ['text', 'mysql'],
+      ['varchar(255)', 'mysql'],
+    ] as const) {
+      expect(parseCellInput(bytesJson, type, false, engine)).toBe(bytesJson);
+      expect(parseCellInput(bytesJson, type, false, engine, null)).toBe(bytesJson);
+      expect(parseCellInput(bytesJson, type, false, engine, 'old')).toBe(bytesJson);
+    }
+    // Affinity-less SQLite column with an existing non-bytes value keeps literal JSON text.
+    expect(parseCellInput(bytesJson, 'ANY', false, 'sqlite', 'hello')).toBe(bytesJson);
+
+    // Binary / SQLite affinity-less columns accept BytesTag on new inserts and NULL edits.
+    for (const [type, engine] of [
+      ['BLOB', 'sqlite'],
+      ['ANY', 'sqlite'],
+      ['', 'sqlite'],
+      ['bytea', 'postgres'],
+      ['blob', 'mysql'],
+      ['varbinary(64)', 'mysql'],
+      ['binary(16)', 'mysql'],
+    ] as const) {
+      expect(parseCellInput(bytesJson, type, false, engine)).toEqual(bytesTag);
+      expect(parseCellInput(bytesJson, type, false, engine, null)).toEqual(bytesTag);
+    }
+
+    // Editing an existing BytesTag value keeps binary interpretation even on typed columns.
+    expect(parseCellInput(bytesJson, 'TEXT', false, 'sqlite', origBytes)).toEqual(bytesTag);
+    expect(parseCellInput(bytesJson, 'BLOB', false, 'sqlite', origBytes)).toEqual(bytesTag);
+    expect(parseCellInput('{"$type":"bytes","base64":"AQID","extra":1}', 'BLOB', false, 'sqlite', origBytes)).toBe(
+      '{"$type":"bytes","base64":"AQID","extra":1}',
+    );
+  });
+
+  it('offers Filter by This Value and Filter Out for Long and other BSON scalar tagged cells', () => {
+    const cols = [{ name: 'v', type: 'ANY', nullable: true, primaryKey: false }];
+    const labelsFor = (cellValue: unknown) =>
+      rowCellMenu({
+        row: { v: cellValue },
+        columns: cols,
+        hasCell: true,
+        cellValue,
+        canMutate: false,
+        mutating: false,
+        onEdit: () => {},
+        onDelete: () => {},
+        onFilter: () => {},
+      })
+        .filter(isItem)
+        .map((e) => e.label);
+
+    for (const scalar of [
+      { $type: 'long', value: '9007199254740993' },
+      { $type: 'date', value: '2026-06-01T12:00:00.000Z' },
+      { $type: 'decimal128', value: '19.99' },
+    ]) {
+      expect(labelsFor(scalar)).toContain(t('databases.rows.filterBy'));
+      expect(labelsFor(scalar)).toContain(t('databases.rows.filterOut'));
+    }
+    for (const nonScalar of [{ $type: 'bytes', base64: 'AQID' }, { a: 1 }]) {
+      expect(labelsFor(nonScalar)).not.toContain(t('databases.rows.filterBy'));
+      expect(labelsFor(nonScalar)).not.toContain(t('databases.rows.filterOut'));
+    }
   });
 });
 
@@ -1585,6 +1673,139 @@ describe('DatabasePane navigation and editing', () => {
       key: { id: 1 },
       original: { id: 1, name: 'alice', role: 'user' },
       changes: { name: 'Alice' },
+    });
+  });
+
+  it('displays Long cells as numeric strings in SQLite/MongoDB editors, filters, and delete confirmations, and re-tags canonical integer edits', async () => {
+    const long992 = { $type: 'long', value: '9007199254740992' };
+    const long993 = { $type: 'long', value: '9007199254740993' };
+    const long995 = { $type: 'long', value: '9007199254740995' };
+    const sqliteCols = [
+      { name: 'k', type: 'ANY', nullable: false, primaryKey: true },
+      { name: 'val', type: 'ANY', nullable: true, primaryKey: false },
+      { name: 'note', type: 'TEXT', nullable: false, primaryKey: false },
+    ];
+    const sqliteCalls = stubSqlite({
+      path: '/data/long.sqlite3',
+      table: 'dyn',
+      columns: sqliteCols,
+      rows: [{ k: long993, val: long992, note: 'orig' }],
+    });
+
+    await act(async () =>
+      root.render(
+        createElement(DatabasePane, {
+          m: 'm1',
+          pane: 'view:sq-long',
+          view: { id: 'sq-long', plugin: 'databases', kind: 'explorer', source: 'sqlite', path: '/data/long.sqlite3' },
+          focused: true,
+        }),
+      ),
+    );
+    await flush();
+
+    // Right-click Long cell -> Filter by This Value sends LongTag and renders numeric chip.
+    useMenu.setState({ menu: undefined });
+    const firstCell = host.querySelector<HTMLElement>('.db-grid tbody td.db-td')!;
+    await act(async () =>
+      firstCell.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })),
+    );
+    const filterItem = (useMenu.getState().menu?.entries ?? []).filter(isItem).find((e) => e.label === t('databases.rows.filterBy'));
+    expect(filterItem).toBeDefined();
+    await act(async () => filterItem!.run!());
+    await flush();
+    const filteredRead = decodeURIComponent(sqliteCalls.filter((c) => c.url.includes('/sqlite/rows?')).at(-1)!.url);
+    expect(filteredRead).toContain('"column":"k","op":"eq","value":{"$type":"long","value":"9007199254740993"}');
+    expect(host.querySelector('.db-chip-value')?.textContent).toBe('9007199254740993');
+    useMenu.setState({ menu: undefined });
+
+    // Enable editing, open Edit dialog -> PK and Long field display numeric strings, edit re-tags as Long.
+    const enableBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes(t('databases.sqlite.enableEdit')),
+    )!;
+    await act(async () => enableBtn.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.edit')}"]`)!.click());
+    await flush();
+    expect(document.querySelector<HTMLInputElement>('#db-field-k')!.value).toBe('9007199254740993');
+    expect(document.querySelector<HTMLInputElement>('#db-field-val')!.value).toBe('9007199254740992');
+
+    await fillInput(document.querySelector<HTMLInputElement>('#db-field-val')!, '9007199254740995');
+    await act(async () => {
+      document.querySelector<HTMLFormElement>('.db-row-editor')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    const sqPatch = sqliteCalls.find((c) => c.method === 'PATCH' && c.url.includes('/sqlite/rows'));
+    expect(sqPatch?.body).toMatchObject({
+      key: { k: long993 },
+      changes: { val: long995 },
+    });
+    expect(sqPatch?.body?.changes).not.toHaveProperty('k');
+
+    // Delete confirmation renders numeric key text instead of LongTag JSON.
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.delete')}"]`)!.click());
+    const ask = useDialog.getState().current;
+    expect(ask).toMatchObject({
+      kind: 'confirm',
+      message: t('databases.rows.deleteConfirmKey', { key: 'k = 9007199254740993', table: 'dyn' }),
+    });
+    await act(async () => {
+      if (ask?.kind === 'confirm') ask.resolve(false);
+    });
+
+    // MongoDB Long cells also display numeric strings and re-tag canonical integer edits as Long.
+    const mongoCols = [
+      { name: '_id', type: 'long', nullable: false, primaryKey: true },
+      { name: 'count', type: 'long', nullable: true, primaryKey: false },
+    ];
+    const mongoCalls: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+        mongoCalls.push({ method, url, body });
+        if (url === '/api/p/databases/connections') return Response.json({ connections: [], sessions: [], maxSessions: 16 });
+        if (url.endsWith('/schema')) {
+          return Response.json({
+            engine: 'mongodb',
+            database: 'app',
+            readOnly: false,
+            objects: [{ name: 'counters', kind: 'collection', columns: mongoCols }],
+          });
+        }
+        if (url.includes('/rows?')) {
+          return Response.json({
+            columns: mongoCols,
+            rows: [{ _id: long993, count: long992 }],
+            page: 1,
+            pageSize: 50,
+            total: 1,
+            hasMore: false,
+            primaryKeys: ['_id'],
+            readOnly: false,
+          });
+        }
+        return Response.json({ updated: 1 });
+      }),
+    );
+    await render('db_fedcba9876543210');
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.edit')}"]`)!.click());
+    await flush();
+    expect(document.querySelector<HTMLInputElement>('#db-field-_id')!.value).toBe('9007199254740993');
+    expect(document.querySelector<HTMLInputElement>('#db-field-count')!.value).toBe('9007199254740992');
+
+    await fillInput(document.querySelector<HTMLInputElement>('#db-field-count')!, '9007199254740995');
+    await act(async () => {
+      document.querySelector<HTMLFormElement>('.db-row-editor')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    const mongoPatch = mongoCalls.find((c) => c.method === 'PATCH');
+    expect(mongoPatch?.body).toMatchObject({
+      table: 'counters',
+      key: { _id: long993 },
+      changes: { count: long995 },
     });
   });
 });

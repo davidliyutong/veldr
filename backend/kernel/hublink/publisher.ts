@@ -24,7 +24,7 @@ import { watchFiles } from '#shared/host/userfile.ts';
 import { HUB_BIN } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { keyFingerprint } from '#shared/proto/pairing/request.ts';
-import { remoteDialCommand, remoteSh } from '#shared/proto/hublink/ssh.ts';
+import { remoteHubCommand, remoteSh } from '#shared/proto/hublink/ssh.ts';
 import { MAX_LIVE_PAIR_CODES, PAIR_CODE_TTL_MS, type Access } from '../access/index.ts';
 import type { Audit } from '../audit.ts';
 import { REMOTE, RemoteKey, SshMode } from '../config/remote.ts';
@@ -586,7 +586,7 @@ export class HubPublisher {
     const { identity, access, hublink } = this.o;
     const bin = this.binary();
     const instance = this.o.host.nodeInstance;
-    const dialCommand = this.safe(() => remoteSh(remoteDialCommand({ bin: bin.path, instance }))) ?? '';
+    const dialCommand = this.safe(() => remoteSh(remoteHubCommand('dial', { bin: bin.path, instance }))) ?? '';
     const ep = this.wss;
     return {
       hubId: identity.hubId,

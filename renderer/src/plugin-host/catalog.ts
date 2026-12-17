@@ -96,6 +96,11 @@ export const BUILTIN_STATUS_WIDGETS = [
   { id: 'app.notifications', title: 'statusbar.widget.notifications' },
 ] as const;
 
+/** The kind of pane that shows a panel of the right sidebar, which every
+ * plugin with panels has: `{view: {plugin, kind: 'panel', panel}}`, panel
+ * being the panel's id. The core's, so no plugin declares a view of it. */
+export const PANEL_VIEW = 'panel';
+
 // A duplicate contribution would silently change owner according to load
 // order. Reject it before replacing anything, including the window routes.
 export function validateCatalog(list: readonly PluginDef[]) {
@@ -121,6 +126,7 @@ export function validateCatalog(list: readonly PluginDef[]) {
     for (const widget of p.statusItems ?? []) widgetId(widget.id);
     for (const key of Object.keys(p.settings?.controls ?? {})) controlKey(key);
     if (p.legacyLeafKind) leafKind(p.legacyLeafKind);
+    if (p.paneViews && Object.hasOwn(p.paneViews, PANEL_VIEW)) throw Error('reserved pane view kind: ' + PANEL_VIEW + ' (' + p.id + ')');
     const claim = (id: string) => {
       const prior = commands.get(id);
       if (prior && prior !== p.id) throw Error('duplicate command: ' + id + ' (' + prior + ', ' + p.id + ')');

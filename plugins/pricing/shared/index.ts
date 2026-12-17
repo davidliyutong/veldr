@@ -253,32 +253,58 @@ export function pricingWith(
   return { key, price, basis };
 }
 
-/** Prices an AI Assistant request against snapshot and optional user overrides. */
-export function estimateAiCost(
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+/** Canonical cache key and revision hash for a snapshot + optional user overrides. */
+export function pricingKey(
   snapshot: PricingSnapshot,
+  own?: Readonly<Record<string, PriceTier>>,
+): { readonly key: string; readonly revision: string } {
+  const keys = own ? Object.keys(own).sort() : [];
+  const ownTag = keys.length ? `"own-${sha256Hex(JSON.stringify(Object.fromEntries(keys.map((k) => [k, own![k]!])))).slice(0, 16)}"` : '';
+  const key = snapshot.version + ownTag;
+  return { key, revision: sha256Hex(key) };
+}
+
+/** Prices an AI Assistant request against snapshot (undefined when pricing is
+ * disabled) and optional user overrides. When a user override matches, records
+ * customRevision (or the canonical pricingKey revision) so custom rate changes
+ * stay distinct from bundled/signed versions and from each other. */
+export function estimateAiCost(
+  snapshot: PricingSnapshot | undefined,
   own: Readonly<Record<string, PriceTier>> | undefined,
   provider: string,
   model: string,
   inputTokens?: number,
   outputTokens?: number,
+  customRevision?: string,
 ): AiCostResult {
-  const result = (costStatus: CostStatus, costUsdMicros = 0): AiCostResult => ({
+  if (!provider || provider === 'local_llama' || provider === 'local_speech') {
+    return { costStatus: 'not_applicable', costUsdMicros: 0, priceVersion: '' };
+  }
+  if (inputTokens == null || outputTokens == null || ![inputTokens, outputTokens].every((n) => Number.isSafeInteger(n) && n >= 0)) {
+    return { costStatus: 'missing_tokens', costUsdMicros: 0, priceVersion: '' };
+  }
+  if (!snapshot) {
+    return { costStatus: 'missing_price', costUsdMicros: 0, priceVersion: '' };
+  }
+  const result = (costStatus: CostStatus, costUsdMicros = 0, priceVersion = snapshot.version): AiCostResult => ({
     costStatus,
     costUsdMicros,
-    priceVersion: costStatus === 'not_applicable' ? '' : snapshot.version,
+    priceVersion,
   });
-  if (!provider || provider === 'local_llama' || provider === 'local_speech') return result('not_applicable');
-  if (inputTokens == null || outputTokens == null || ![inputTokens, outputTokens].every((n) => Number.isSafeInteger(n) && n >= 0))
-    return result('missing_tokens');
   if (!model) return result('missing_price');
   const mapped = Object.hasOwn(AI_PROVIDER_TO_TABLE, provider) ? AI_PROVIDER_TO_TABLE[provider] : undefined;
   const resolvedTable = mapped === 'antigravity' ? antigravityTableForModel(model) : (mapped ?? '');
-  const matched = own ? pricingWith(resolvedTable, model, own, snapshot).price : snapshot.lookupModelPrice(resolvedTable, model);
-  if (!matched?.tiers.length) return result('missing_price');
-  const selectedTier = selectPriceTier(matched, inputTokens);
+  const matched = own ? pricingWith(resolvedTable, model, own, snapshot) : snapshot.lookupModelPriceEntry(resolvedTable, model);
+  if (!matched.price?.tiers.length) return result('missing_price');
+  const selectedTier = selectPriceTier(matched.price, inputTokens);
   const micros = inputTokens * selectedTier.input + outputTokens * selectedTier.output;
   if (!Number.isSafeInteger(Math.round(micros)) || micros < 0) return result('missing_price');
-  return result(selectedTier.input === 0 && selectedTier.output === 0 ? 'free' : 'estimated', Math.round(micros));
+  const version = matched.basis === 'user' ? customRevision || pricingKey(snapshot, own).revision : snapshot.version;
+  return result(selectedTier.input === 0 && selectedTier.output === 0 ? 'free' : 'estimated', Math.round(micros), version);
 }
 
 /** Numeric subtotal for callers that do not present price coverage. */

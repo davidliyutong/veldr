@@ -97,13 +97,7 @@ test('remote hublink session-derived verifyKey, proofs, and relays match the sha
   assert.equal(key.toString('base64url'), sd.relayKey);
 
   for (const p of sd.proofs) {
-    const raw = p.purpose as { for: Purpose['for']; request?: string; answer?: 'once' | 'always' };
-    const purpose: Purpose =
-      raw.for === 'reveal' || raw.for === 'change'
-        ? { for: raw.for, name: raw.request }
-        : raw.for === 'answer'
-          ? { for: 'answer', request: { id: raw.request ?? '', machine: '', target: '', tool: '', names: [] }, answer: raw.answer }
-          : { for: raw.for };
+    const purpose: Purpose = { for: p.purpose.for as Purpose['for'] };
     assert.equal(proofMac(derivedVerifyKey, p.nonce, purpose), p.mac);
   }
   for (const r of sd.relays) {

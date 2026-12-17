@@ -199,6 +199,7 @@ export class HubsStore {
   constructor(
     userDataDir: string,
     private readonly report?: (decision: PartitionEvidence) => void,
+    private readonly commitFile: typeof writeAtomic = writeAtomic,
   ) {
     this.file = join(userDataDir, HUBS_FILE);
   }
@@ -476,7 +477,7 @@ export class HubsStore {
       if (Buffer.byteLength(text) > MAX_HUBS_FILE_BYTES) throw new Error('oversized');
       // The catalog and partition tree can change while the staged
       // file is being written. A directory name is no proof of ownership.
-      await writeAtomic(this.file, text, undefined, async () => {
+      const written = await this.commitFile(this.file, text, undefined, async () => {
         if (!(await this.matchesDisk())) throw new Error('hub catalog changed');
         if (current && !current()) throw supersededError();
         if (this.status === 'missing' && hasPartitions(this.file)) {
@@ -497,7 +498,7 @@ export class HubsStore {
       this.records = records;
       try {
         const installed = await readBoundedFile(this.file, MAX_HUBS_FILE_BYTES);
-        if (installed && installed.text === text) {
+        if (installed && installed.text === text && installed.sig.dev === written.dev && installed.sig.ino === written.ino) {
           this.source = installed;
           this.status = 'complete';
         } else {

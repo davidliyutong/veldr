@@ -27,6 +27,7 @@ import { t } from '@host/i18n';
 import { act } from 'react';
 import { innerFolders, readEntries, uploadInto, type Picked } from '../upload';
 import { getCachedFile, putCachedFile, resetFileCache } from '../fileCache';
+import { filesApi, FilesError, type Result } from '../api';
 import { paste, clip, copyInto, menuFor, moveInto, numbered, panelMenu, pasteFiles, remove, trash } from '../ops';
 import { useSettings } from '@host/settings';
 import { readyMachine } from '@test/hub';
@@ -484,19 +485,23 @@ describe('moving and copying onto names taken', () => {
 
     // 1. Trash confirmation invalidated by target replacement.
     useSettings.setState({ values: { 'files.confirmTrash': { value: true, source: 'user' } } as never });
+    useStore.setState({ toasts: [] });
     const pendingTrash = trash('m', ['/r/a.txt']);
     swapTarget();
     await answer('replace');
     await pendingTrash;
     expect(changed()).toEqual([]);
+    expect(lastToast()?.msg).toBe(t('files.error.targetChanged'));
 
     // 2. Permanent delete confirmation invalidated by target replacement.
+    useStore.setState({ toasts: [] });
     useStore.getState().setMachines([readyMachine('m', { label: 'box', target: 'host-2' })]);
     const pendingRemove = remove('m', ['/r/a.txt']);
     useStore.getState().setMachines([readyMachine('m', { label: 'box', target: 'host-3' })]);
     await answer('replace');
     await pendingRemove;
     expect(changed()).toEqual([]);
+    expect(lastToast()?.msg).toBe(t('files.error.targetChanged'));
 
     // 3. Move conflict dialog invalidated by target replacement.
     there = { '/r/a.txt': false };
@@ -515,6 +520,68 @@ describe('moving and copying onto names taken', () => {
     pasteItem.run!();
     await settle();
     expect(changed()).toEqual([]);
+
+    // 5. Trash fallback (thrown trash_unavailable) invalidated by target replacement while trash is in flight.
+    useSettings.setState({ values: { 'files.confirmTrash': { value: false, source: 'user' } } as never });
+    const spyTrash = vi.spyOn(filesApi, 'trash');
+    try {
+      useStore.setState({ toasts: [] });
+      useStore.getState().setMachines([readyMachine('m', { label: 'box', target: 'host-6' })]);
+      let rejectTrash!: (e: unknown) => void;
+      spyTrash.mockImplementationOnce(() => new Promise<Result>((_resolve, reject) => (rejectTrash = reject)));
+      const pendingFallbackThrow = trash('m', ['/r/a.txt']);
+      useStore.getState().setMachines([readyMachine('m', { label: 'box', target: 'host-7' })]);
+      rejectTrash(new FilesError('trash_unavailable', 'no trash'));
+      await settle();
+      expect(useDialog.getState().current).toBeUndefined();
+      await pendingFallbackThrow;
+      expect(changed().filter(([a]) => a === 'remove')).toEqual([]);
+      expect(lastToast()?.msg).toBe(t('files.error.targetChanged'));
+
+      // 6. Trash fallback (partial failed: { path: 'trash_unavailable' }) invalidated by target replacement while trash is in flight.
+      useStore.setState({ toasts: [] });
+      useStore.getState().setMachines([readyMachine('m', { label: 'box', target: 'host-8' })]);
+      let resolveTrash!: (r: Result) => void;
+      spyTrash.mockImplementationOnce(() => new Promise<Result>((resolve) => (resolveTrash = resolve)));
+      const pendingFallbackPartial = trash('m', ['/r/a.txt']);
+      useStore.getState().setMachines([readyMachine('m', { label: 'box', target: 'host-9' })]);
+      resolveTrash({ failed: { '/r/a.txt': 'trash_unavailable' } });
+      await settle();
+      expect(useDialog.getState().current).toBeUndefined();
+      await pendingFallbackPartial;
+      expect(changed().filter(([a]) => a === 'remove')).toEqual([]);
+      expect(lastToast()?.msg).toBe(t('files.error.targetChanged'));
+    } finally {
+      const open = useDialog.getState().current;
+      if (open?.kind === 'confirm') {
+        useDialog.setState({ current: undefined });
+        open.resolve(false);
+      }
+      spyTrash.mockRestore();
+    }
+  });
+
+  it('notifies and skips file API calls when moving, copying, or pasting to a machine that is not ready', async () => {
+    useStore.getState().setMachines([{ ...readyMachine('m', { label: 'box' }), status: 'connecting' }]);
+
+    useStore.setState({ toasts: [] });
+    await moveInto('m', ['/s/a.txt'], '/r');
+    expect(posts).toEqual([]);
+    expect(lastToast()).toMatchObject({ msg: t('files.error.targetChanged'), kind: 'error' });
+
+    useStore.setState({ toasts: [] });
+    await copyInto('m', ['/s/a.txt'], '/r');
+    expect(posts).toEqual([]);
+    expect(lastToast()).toMatchObject({ msg: t('files.error.targetChanged'), kind: 'error' });
+
+    useStore.setState({ toasts: [] });
+    setClipboard({ m: 'm', paths: ['/s/a.txt'], cut: false, marker: 'm-offline' });
+    const menu = menuFor('m', ['/r/dir'], (p) => p === '/r/dir');
+    const pasteItem = menu.find((e): e is MenuItem => isItem(e) && e.label === t('files.paste'))!;
+    pasteItem.run!();
+    await settle();
+    expect(posts).toEqual([]);
+    expect(lastToast()).toMatchObject({ msg: t('files.error.targetChanged'), kind: 'error' });
   });
 });
 

@@ -6,12 +6,11 @@ import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { mapLimit, Pending, waitForResult, Wake } from '../../../backend/shared/lib/wait.ts';
 import { publicMetadata, STATUS_URLS, type FetchLike } from '../../../backend/shared/lib/http.ts';
 import { responseText } from '../../../backend/shared/lib/response-body.ts';
-import { PRICE_VERSION } from '../../pricing/shared/index.ts';
-import type { PricingService } from '../../pricing/hub/index.ts';
+import type { ActivePricing, PricingService } from '../../pricing/hub/index.ts';
 import type { Logger } from '../../../backend/shared/lib/log.ts';
 import type { Store as Settings } from '../../../backend/kernel/config/settings/index.ts';
 import { ALERT_KEEP, fireAlerts, thresholds, type Alert } from './alerts.ts';
-import { codeOf, jsonETag, priceRevision, Spend, type EffectivePricing, type SpendDeps } from './cost.ts';
+import { codeOf, jsonETag, Spend, type SpendDeps } from './cost.ts';
 import { History, pace, windowIDs, type Issue, type Kept, type WindowView } from './history.ts';
 import type { Account, LimitsParams, Window } from '../protocol.ts';
 import { PROVIDERS, REFRESH_MODES } from './settings.ts';
@@ -217,7 +216,7 @@ type HistoryLoad = { kind: 'unread' } | { kind: 'loading'; done: Promise<void> }
 
 export interface UsageDeps {
   offline?: boolean;
-  pricing?: PricingService;
+  pricing: PricingService;
   settings: Pick<Settings, 'bool' | 'string' | 'number' | 'get'> & Partial<Pick<Settings, 'onChange'>>;
   limits(m: string, p: LimitsParams, signal: AbortSignal): Promise<Account[]>;
   cost: SpendDeps['cost'];
@@ -329,23 +328,9 @@ export class Usage {
     };
   }
 
-  /** The effective model pricing state from PricingService (or bundled defaults in standalone tests). */
-  prices(): EffectivePricing {
-    if (this.d.pricing) {
-      const active = this.d.pricing.active();
-      if (!active.enabled) {
-        return { enabled: false as const, key: 'disabled', version: '', revision: '' };
-      }
-      return {
-        enabled: true as const,
-        ...(active.own ? { own: active.own } : {}),
-        ...(active.selected ? { selected: active.selected } : {}),
-        key: active.key,
-        version: active.version,
-        revision: active.revision,
-      };
-    }
-    return { enabled: true as const, key: PRICE_VERSION, version: PRICE_VERSION, revision: priceRevision(PRICE_VERSION) };
+  /** The active model pricing state from PricingService. */
+  prices(): ActivePricing {
+    return this.d.pricing.active();
   }
 
   private mode(): string {

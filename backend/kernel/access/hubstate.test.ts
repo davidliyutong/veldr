@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tempDir } from '#shared/testdata/tempdir.ts';
-import { hubStateExcludes, isLocalHubPathDenied, type HubFileAction } from './hubstate.ts';
+import { hubStateExcludes, isLocalHubPathDenied, localHubReadDenier, type HubFileAction } from './hubstate.ts';
 
 function makeLocalFixture() {
   const home = join(tempDir('hub-state-guard-'), 'home');
@@ -72,6 +72,38 @@ describe('guard path matching (cross-platform)', () => {
     const excludesFromData = hubStateExcludes({ machine, settingsPath, dir: dataDir });
     expect(excludesFromData).toContain('/ai-credentials.json');
     expect(excludesFromData).toContain('/.ai-credentials.json-*');
+
+    // Every canonical hub secret file's staged temp name is covered across file routes,
+    // search excludes, read deniers, symlinks, and external hard links.
+    const stagedSecrets = [
+      '.databases.key-0123456789ab',
+      '.databases-credentials.json-123456789abc',
+      '.hub-identity.json-23456789abcd',
+      '.hub-wss.json-3456789abcde',
+      '.hub-cloud.json-456789abcdef',
+    ];
+    const readDenier = localHubReadDenier({ machine, settingsPath })!;
+    for (const name of stagedSecrets) {
+      const stagedPath = join(dataDir, name);
+      writeFileSync(stagedPath, 'secret', { mode: 0o600 });
+      for (const action of ['read', 'download', 'write', 'upload', 'mutate'] as const) {
+        expect(denied(action, stagedPath)).toBe(true);
+      }
+      expect(readDenier(stagedPath)).toBe(true);
+    }
+    for (const base of ['databases.key', 'databases-credentials.json', 'hub-identity.json', 'hub-wss.json', 'hub-cloud.json']) {
+      expect(excludesFromData).toContain(`/.${base}-*`);
+    }
+    if (process.platform !== 'win32') {
+      const stagedKey = join(dataDir, '.databases.key-0123456789ab');
+      const hardAlias = join(home, 'alias.txt');
+      const symAlias = join(home, 'sym-alias.txt');
+      linkSync(stagedKey, hardAlias);
+      symlinkSync(stagedKey, symAlias);
+      expect(denied('read', hardAlias)).toBe(true);
+      expect(denied('read', symAlias)).toBe(true);
+      expect(localHubReadDenier({ machine, settingsPath })!(hardAlias)).toBe(true);
+    }
   });
 
   test.skipIf(process.platform === 'win32')('only a new file right in the upload directory of the state directory may be uploaded', () => {

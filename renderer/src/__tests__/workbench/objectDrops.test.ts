@@ -169,16 +169,16 @@ describe('a terminal’s drop', () => {
         path: '/w/notes.md',
         name: 'notes.md',
         dir: '/home/u/proj',
-        uploadId: expect.any(String),
-        sourceFingerprint: 'remote:local:/w/notes.md:5',
+        uploadId: 'fake-id:1',
+        sourceFingerprint: 'fake-fp:notes.md',
       }),
       expect.objectContaining({
         from: 'local',
         path: '/w/it’s.txt',
         name: 'it’s.txt',
         dir: '/home/u/proj',
-        uploadId: expect.any(String),
-        sourceFingerprint: 'remote:local:/w/it’s.txt:3',
+        uploadId: 'fake-id:2',
+        sourceFingerprint: 'fake-fp:it’s.txt',
       }),
     ]);
     expect(uploads()).toEqual([]);

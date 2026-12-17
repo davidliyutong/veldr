@@ -355,7 +355,7 @@ export function DictationHud() {
               {showBuffer && (
                 <FootButton
                   className="sm"
-                  reason={hasBuffer ? undefined : { text: t('ai.speech.nothingToInsert') }}
+                  reason={isBusy ? 'running' : hasBuffer ? undefined : { text: t('ai.speech.nothingToInsert') }}
                   onPress={() => insertBuffer()}
                 >
                   {t('ai.speech.insert')}

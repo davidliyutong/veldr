@@ -165,7 +165,7 @@ export class MobileNoiseError extends Error {
   }
 }
 
-export type MobileHello = Omit<Hello, 'verifyKey'>;
+export type MobileHello = Hello;
 
 export interface OpenMobileNoiseSessionOptions {
   /** Device static X25519 keypair (non-extractable CryptoKey from IndexedDB). */

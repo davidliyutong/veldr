@@ -31,7 +31,7 @@ test('shared HTTP and usage changes select the plugin scenario once per input', 
   expect(checks.every((c) => c.status === 'not-run')).toBe(true);
 });
 
-test('changes to the layout transports select both native and isolated exercises', () => {
+test('changes to the layout transports select discovered desktop plugin exercises and emit none when absent', async () => {
   for (const f of [
     'plugins/inspection/desktop/delegation.ts',
     'desktop/src/pluginHost.ts',
@@ -42,14 +42,36 @@ test('changes to the layout transports select both native and isolated exercises
     'plugins/inspection/ui/LayoutNotice.tsx',
     'renderer/src/state/terms.ts',
   ]) {
-    expect(guidance([f])).toContainEqual(
-      expect.objectContaining({
-        path: f,
-        status: 'not-run',
-        command: "make e2e E2E_ARGS='plugins/inspection/tests/layout-pipe.spec.ts plugins/inspection/tests/inspection.spec.ts'",
-      }),
-    );
+    const checks = guidance([f]);
+    for (const scenario of ['plugins/inspection/tests/layout-pipe.spec.ts', 'plugins/inspection/tests/inspection.spec.ts']) {
+      expect(checks).toContainEqual(
+        expect.objectContaining({
+          path: f,
+          status: 'not-run',
+          command: `make e2e E2E_ARGS='${scenario}'`,
+        }),
+      );
+    }
   }
+  const emptyRoot = mkdtempSync(join(tmpdir(), 'no-inspection-'));
+  try {
+    mkdirSync(join(emptyRoot, 'plugins'), { recursive: true });
+    expect(guidance(['desktop/src/pluginHost.ts'], emptyRoot).some((c) => c.command.includes('plugins/inspection'))).toBe(false);
+    const { operationsInventory } = await import('./dev-inventory.ts');
+    const withoutInspection = operationsInventory(emptyRoot, {});
+    expect(withoutInspection.layoutInspection.executor).toBeNull();
+    expect(withoutInspection.layoutInspection.operations).toEqual([]);
+    expect(withoutInspection.fixtureInspection.executor).toBeNull();
+    expect(withoutInspection.fixtureInspection.operations).toEqual([]);
+  } finally {
+    rmSync(emptyRoot, { recursive: true, force: true });
+  }
+});
+
+test('language and keybinding guidance includes shared package vector tests', () => {
+  expect(
+    guidance(['spec/languages.json']).some((c) => c.command.includes('pnpm -C renderer test:packages highlight fileLanguage keys')),
+  ).toBe(true);
 });
 
 test('inventory traces owners and consumers without invoking a live operation', async () => {
@@ -214,7 +236,7 @@ test('inventory traces owners and consumers without invoking a live operation', 
 test('pricing can be inspected without a Git change or network request', async () => {
   const dataset = await datasetDetails('pricing');
   expect(dataset.version).toMatch(/^[a-f0-9]{64}$/);
-  expect(dataset.consumers).toContain('plugins/ai/hub/routes/run.ts');
+  expect(dataset.consumers).toContain('plugins/usage/machine/scan.ts');
   expect(dataset.consumers).toContain('plugins/pricing/hub/index.ts');
   expect(datasetStatus(false, 1)).toBe('failed');
   expect(datasetStatus(true, 1)).toBe('review-required');
@@ -710,13 +732,20 @@ export function mount(
   settings: { onChange(fn: () => void): () => void },
   o: { deps?: { onChange(fn: () => void): () => void } },
   onItem: (v: string) => void,
+  subscribe: (fn: () => void) => () => void,
+  onChange: (fn: () => void) => () => void,
 ) {
   const changed = () => {};
   settings.onChange(changed);
   settings.onChange(() => onItem('x'));
   const wire = (fn: () => void) => o.deps!.onChange(fn);
   const tag = Usage.etag(readTokens('r'));
-  return { wire, tag };
+  const off = subscribe(changed);
+  let stop: (() => void) | undefined;
+  stop = onChange(changed);
+  const list: Array<() => void> = [];
+  list.push(subscribe(() => onItem('y')));
+  return { wire, tag, off, stop, list };
 }`,
     );
     write('plugins/sample/hub/read.ts', 'export function watch(x: string) { return x; }');
@@ -724,10 +753,13 @@ export function mount(
     expect(analysis.candidates.find((c) => c.path === 'renderer/src/propCallbacks.tsx')).toBeUndefined();
     const sub = analysis.candidates.find((c) => c.path === 'plugins/sample/hub/sub.ts');
     expect(sub?.sites).toEqual([
-      { line: 8, signal: 'subscription', symbol: 'settings.onChange' },
-      { line: 9, signal: 'subscription', symbol: 'settings.onChange' },
-      { line: 10, signal: 'subscription', symbol: 'deps.onChange' },
-      { line: 11, signal: 'validator', symbol: 'Usage.etag' },
+      { line: 10, signal: 'subscription', symbol: 'settings.onChange' },
+      { line: 11, signal: 'subscription', symbol: 'settings.onChange' },
+      { line: 12, signal: 'subscription', symbol: 'deps.onChange' },
+      { line: 13, signal: 'validator', symbol: 'Usage.etag' },
+      { line: 14, signal: 'subscription', symbol: 'subscribe' },
+      { line: 16, signal: 'subscription', symbol: 'onChange' },
+      { line: 18, signal: 'subscription', symbol: 'subscribe' },
     ]);
   } finally {
     rmSync(root, { recursive: true, force: true });

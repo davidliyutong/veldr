@@ -264,14 +264,18 @@ export class SafeFileTailer {
           return { items: [], bytesRead: 0, more: false };
         }
         if (this.prefix) {
-          const check = verifyPrefixSync(opened.fd, this.offset, this.prefix, { requireNewline: false });
-          if (!check.ok) {
+          if (this.prefix.mode === 'sampled' && opened.size === this.offset) {
             reset = true;
           } else {
-            verifiedHash = check.hash;
-            if (opened.size === this.offset) {
-              this.lastStamp = opened.stamp;
-              return { items: [], bytesRead: 0, more: false };
+            const check = verifyPrefixSync(opened.fd, this.offset, this.prefix, { requireNewline: false });
+            if (!check.ok) {
+              reset = true;
+            } else {
+              verifiedHash = check.hash;
+              if (opened.size === this.offset) {
+                this.lastStamp = opened.stamp;
+                return { items: [], bytesRead: 0, more: false };
+              }
             }
           }
         }

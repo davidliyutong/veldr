@@ -183,6 +183,7 @@ export const errorsZhCN: Record<keyof typeof errorsEn, string> = {
   'error.not_found': '未找到。',
   'error.not_helper': '该终端不是预期的辅助程序。',
   'error.not_installed': '尚未安装。',
+  'error.not_open': '尚未打开。',
   'error.not_ready': '尚未就绪。',
   'error.not_removable': '已拒绝：该设备不是外置可移动卷，或承载着受保护的挂载点。',
   'error.not_running': '未在运行。',

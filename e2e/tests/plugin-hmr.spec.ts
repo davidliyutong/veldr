@@ -14,7 +14,7 @@ import { test, expect } from '../harness/fixtures';
 import { repoRoot } from '../harness/paths';
 import { mod, showPanel } from '../harness/ui';
 
-import { drawRectangle, holdWhiteboardReceipt } from '../harness/whiteboard';
+import { drawRectangle } from '../harness/whiteboard';
 const sample = `
 import {activePlugins,pluginCommand,ensurePluginLoaded} from './src/plugin-host/registry';
 import {activeFindTarget} from './src/workbench/findTarget';
@@ -22,24 +22,22 @@ window.searchDraft=()=>activeFindTarget().open('unsaved');
 import {serviceRegistry,FileOpenerService,pluginHost} from './src/plugin-host/platform';
 window.openDraft=path=>serviceRegistry.get(FileOpenerService).openEditor('local',path);
 import {workingCopies} from './src/editor/workingCopy';
+import {workingCopyState} from './src/core/workingCopy';
 import {openExistingWhiteboard} from '../plugins/whiteboard/ui/state';
-import {useAccess} from './src/platform/access';
 window.openBoardPane=id=>openExistingWhiteboard('local',id);
-window.strokeCount=id=>{
-  const copy=workingCopies.get(whiteboardCopyUri(id,useAccess.getState().user));
-  return copy?.dirty ? JSON.parse(boardDraft(copy).fingerprint).elements.length : 0;
-};
-import {whiteboardCopyUri,setBoardDraft,boardDraft} from '../plugins/whiteboard/ui/draft';
+const sampleDraft=workingCopyState();
 let updates=0;
 import.meta.hot.on('vite:afterUpdate',()=>updates++);
 window.startSample=async()=>{
   const owner=await ensurePluginLoaded('whiteboard');
   const panes=owner.paneViews;
-  const uri=whiteboardCopyUri('sample');
+  const uri='sample://draft';
   const {copy:doc,release}=workingCopies.acquire({m:'local',uri,path:'sample',name:'sample'},'test');
-  setBoardDraft(doc,{fingerprint:JSON.stringify({elements:[],draft:'untouched'}),savedFingerprint:'',version:1},true);
+  sampleDraft.set(doc,{draft:'untouched'});
+  doc.updateContent({dirty:true,hydrated:true});
   window.finishSample=()=>{
-    setBoardDraft(doc,undefined,false);
+    sampleDraft.set(doc,undefined);
+    doc.updateContent({dirty:false,hydrated:true});
     release();
   };
   const calls=window.sampleCalls=[];
@@ -61,7 +59,7 @@ window.startSample=async()=>{
   };
   window.runSample=(edited=false)=>{
     const matches=activePlugins().filter(p=>p.id==='whiteboard');
-    if(matches.length!==1||(!edited&&matches[0].paneViews!==panes)||matches[0].paneViews.board.subscribe!==panes.board.subscribe||!doc.dirty||JSON.parse(boardDraft(doc).fingerprint).draft!=='untouched'||workingCopies.get(uri)!==doc)throw Error('ownership changed');
+    if(matches.length!==1||(!edited&&matches[0].paneViews!==panes)||matches[0].paneViews.board.subscribe!==panes.board.subscribe||!doc.dirty||sampleDraft.get(doc)?.draft!=='untouched'||workingCopies.get(uri)!==doc)throw Error('ownership changed');
     if(window.sampleListeners!==1)throw Error('expected one live panel subscription');
     const cmd=pluginCommand('whiteboard.open');
     if(previous&&previous.owner!==matches[0])previous.cmd.run();
@@ -73,7 +71,6 @@ window.startSample=async()=>{
 
 interface SampleWindow extends Window {
   openBoardPane(id: string): Promise<string>;
-  strokeCount(id: string): number;
   openDraft(path: string): Promise<string>;
   trialRenders: number;
   searchDraft(): void;
@@ -175,34 +172,27 @@ test('Electron development window retains drafts and restores generated and cust
       }
     }
 
-    const board = await desktop.api<{ id: string }>('POST', '/api/p/whiteboard/boards', { title: 'Refresh sketch' });
+    // A board's strokes are the hub's as they are drawn: a pane body that
+    // fails to update while they are on their way takes nothing with it.
+    const hub = desktop;
+    const board = await hub.api<{ id: string }>('POST', '/api/p/whiteboard/boards', { title: 'Refresh sketch' });
     const path = '/api/p/whiteboard/boards/' + board.id;
+    const rectangles = async () =>
+      (await hub.api<{ data: { elements: Array<{ type: string }> } }>('GET', path)).data.elements.filter((e) => e.type === 'rectangle')
+        .length;
     await page.evaluate((id) => (window as unknown as SampleWindow).openBoardPane(id), board.id);
     const canvas = page.locator('.whiteboard-excalidraw canvas.interactive');
     await expect(canvas).toBeVisible({ timeout: 25000 });
-    const link = await holdWhiteboardReceipt(page, path);
-    try {
-      await drawRectangle(page);
-      await expect.poll(() => link.evaluate((p) => p.report().committed), { timeout: 15000 }).toBe(true);
-      await drawRectangle(page, 0.25);
-      await page.waitForFunction((id) => (window as unknown as SampleWindow).strokeCount(id) === 2, board.id);
-      const renders = await page.evaluate(() => (window as unknown as SampleWindow).trialRenders);
-      writeFileSync(
-        join(root, 'plugins/whiteboard/ui/paneBody.tsx'),
-        "export function WhiteboardPane(){window.trialRenders++;throw Error('failed update during save')}",
-      );
-      await page.waitForFunction((n) => (window as unknown as SampleWindow).trialRenders > n, renders, { timeout: 15000 });
-      await expect(canvas).toHaveCount(0);
-      await link.evaluate((p) => p.release());
-      await expect(canvas).toBeVisible();
-      await expect(page.locator('.pane-header .whiteboard-status')).toContainText('Saved · v3', { timeout: 15000 });
-      const stored = await desktop.api<{ data: { elements: unknown[] } }>('GET', path);
-      expect(stored.data.elements).toMatchObject([{ type: 'rectangle' }, { type: 'rectangle' }]);
-      expect(await link.evaluate((p) => p.report().writes)).toBe(2);
-    } finally {
-      await link.evaluate((p) => p.restore());
-      await link.dispose();
-    }
+    await drawRectangle(page);
+    await drawRectangle(page, 0.25);
+    const renders = await page.evaluate(() => (window as unknown as SampleWindow).trialRenders);
+    writeFileSync(
+      join(root, 'plugins/whiteboard/ui/paneBody.tsx'),
+      "export function WhiteboardPane(){window.trialRenders++;throw Error('failed update while drawing')}",
+    );
+    await page.waitForFunction((n) => (window as unknown as SampleWindow).trialRenders > n, renders, { timeout: 15000 });
+    await expect(canvas).toBeVisible();
+    await expect.poll(rectangles, { timeout: 15000 }).toBe(2);
     for (const [body, label] of [
       ["return 'Board one'", 'Board one'],
       ["throw Error('bad pane')", 'Board one'],

@@ -108,6 +108,7 @@ exit 0
     {
       name: 'curl',
       help: '',
+      url: 'https://mirror.example/npm/x.tgz',
       want: [
         '-q',
         '-fsSL',
@@ -127,14 +128,20 @@ exit 0
     {
       name: 'wget',
       help: '       --no-config               do not read any config file',
-      want: ['--no-config', '--max-redirect=5', '-t', '3', '-q', '-T', '10', '-O'],
+      url: 'https://mirror.example/npm/x.tgz',
+      want: ['--no-config', '--max-redirect=0', '-S', '-t', '3', '-q', '-T', '10', '-O'],
     },
-    { name: 'wget', help: 'BusyBox v1.36.1 multi-call binary.', want: ['-q', '-T', '10', '-O'] },
+    {
+      name: 'wget',
+      help: 'BusyBox v1.36.1 multi-call binary.',
+      url: 'http://mirror.example/npm/x.tgz',
+      want: ['-q', '-T', '10', '-O'],
+    },
   ])
     extended(`${tc.name} ${tc.help ? `(${tc.help.trim().split(' ')[0]})` : ''} is given no configuration`.trim(), async () => {
       const { dir, log } = standIn(tc.name, tc.help);
       const home = hostileHome();
-      const url = 'https://mirror.example/npm/x.tgz';
+      const url = tc.url;
       const s = await run(home, url, { HOME: home, PATH: dir, KEEP: '1', LANG: 'zh_CN.UTF-8', LANGUAGE: 'zh_CN' });
       expect(readFileSync(s.file, 'utf8')).toBe('stand-in');
       const argv = readFileSync(`${log}.argv`, 'utf8').trim().split('\n');
@@ -207,5 +214,88 @@ exit 0
     const env = readFileSync(`${log}.env`, 'utf8');
     expect(env).toContain('NO_PROXY=corp.internal,localhost,.localhost,127.0.0.1,::1');
     expect(env).toContain('no_proxy=corp.internal,localhost,.localhost,127.0.0.1,::1');
+  });
+
+  test('wget fallback enforces HTTPS-only redirects hop-by-hop and refuses https->http downgrade', async () => {
+    const makeWgetShim = (mode: 'https-hop' | 'downgrade' | 'loop') => {
+      const dir = tempDir();
+      const log = join(dir, 'calls.log');
+      const script = `#!/bin/sh
+if [ "$1" = "--help" ]; then
+  printf '       --no-config               do not read any config file\\n'
+  exit 0
+fi
+printf '%s\\n' "$*" >> "${log}"
+out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -O) shift; out="$1" ;;
+    *) url="$1" ;;
+  esac
+  shift
+done
+case "${mode}" in
+  https-hop)
+    if [ "$url" = "https://mirror.example/start.tgz" ]; then
+      printf '  HTTP/1.1 302 Found\\n  Location: https://cdn.example/files/x.tgz?sig=topsecret\\n' >&2
+      exit 8
+    fi
+    printf 'redirected-ok' > "$out"
+    printf '  HTTP/1.1 200 OK\\n' >&2
+    exit 0
+    ;;
+  downgrade)
+    printf '  HTTP/1.1 302 Found\\n  Location: http://insecure.example/x.tgz?token=leak\\n' >&2
+    exit 8
+    ;;
+  loop)
+    printf '  HTTP/1.1 302 Found\\n  Location: https://cdn.example/hop\\n' >&2
+    exit 8
+    ;;
+esac
+`;
+      writeFileSync(join(dir, 'wget'), script);
+      chmodSync(join(dir, 'wget'), 0o755);
+      return { dir, log };
+    };
+
+    // 1. HTTPS -> HTTPS redirect succeeds with --max-redirect=0 and -S on every hop.
+    const hop = makeWgetShim('https-hop');
+    const staged = await run(tempDir(), 'https://mirror.example/start.tgz', { PATH: hop.dir });
+    expect(readFileSync(staged.file, 'utf8')).toBe('redirected-ok');
+    expect(staged.digest).toBe(sha256(Buffer.from('redirected-ok')));
+    const hopCalls = readFileSync(hop.log, 'utf8').trim().split('\n');
+    expect(hopCalls).toHaveLength(2);
+    expect(hopCalls[0]).toContain('--max-redirect=0');
+    expect(hopCalls[0]).toContain(' -S ');
+    expect(hopCalls[1]).toContain('https://cdn.example/files/x.tgz?sig=topsecret');
+
+    // 2. HTTPS -> HTTP downgrade is refused before invoking a second hop and redacts query params.
+    const down = makeWgetShim('downgrade');
+    let errMsg = '';
+    try {
+      await run(tempDir(), 'https://mirror.example/start.tgz', { PATH: down.dir });
+    } catch (e) {
+      errMsg = (e as Error).message;
+    }
+    expect(errMsg).toMatch(/refused.*downgrade|non-https/i);
+    expect(errMsg).toContain('http://insecure.example/x.tgz');
+    expect(errMsg).not.toContain('token=leak');
+    expect(readFileSync(down.log, 'utf8').trim().split('\n')).toHaveLength(1);
+
+    // 3. Redirect loop is bounded (max 5 redirects = 6 requests).
+    const loop = makeWgetShim('loop');
+    await expect(run(tempDir(), 'https://mirror.example/start.tgz', { PATH: loop.dir })).rejects.toThrow(/too many redirects/i);
+    expect(readFileSync(loop.log, 'utf8').trim().split('\n')).toHaveLength(6);
+  });
+
+  test('BusyBox wget fallback refuses HTTPS URLs while allowing HTTP URLs', async () => {
+    const { dir, log } = standIn('wget', 'BusyBox v1.36.1 multi-call binary.');
+    await expect(run(tempDir(), 'https://mirror.example/x.tgz', { PATH: dir })).rejects.toThrow(/BusyBox wget/i);
+    expect(() => readFileSync(`${log}.argv`)).toThrow();
+
+    const ok = await run(tempDir(), 'http://mirror.example/x.tgz', { PATH: dir });
+    expect(readFileSync(ok.file, 'utf8')).toBe('stand-in');
   });
 });

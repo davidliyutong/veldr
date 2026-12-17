@@ -14,9 +14,8 @@ import { COLLAB_TOOL_NAMES } from '../plugins/collab/protocol.ts';
 import { ROUTE_OWNERSHIP, WS_EVENTS } from '../backend/kernel/ownership.ts';
 import { builtinCommands } from '../backend/kernel/config/keybindings/builtins.ts';
 import { inspectionPolicy, inspectionEvents } from '../packages/desktop-contract/src/contract/inspection.ts';
-import { desktopLayoutOperations } from '../packages/desktop-contract/src/contract/inspectionRpc.ts';
+import { desktopLayoutOperations, fixtureLayoutOperations } from '../packages/desktop-contract/src/contract/inspectionRpc.ts';
 import { playgroundOperations } from '../e2e/harness/playgroundProtocol.ts';
-import { inspectionOperations } from '../plugins/inspection/tests/harness/inspectionMcp.ts';
 import { BROWSER_RPC_METHODS } from '../desktop/src/browserRpcMethods.ts';
 import { endpointInventory } from '../packages/desktop-contract/src/contract/inventory.ts';
 import { HOST_ENDPOINT_LIST, type PluginEndpointRegistry } from '../packages/desktop-contract/src/contract/endpoints.ts';
@@ -219,6 +218,28 @@ function isListenerArgument(arg: SourceNode | undefined, lookup: (name: string) 
   return false;
 }
 
+function isReturnValueSaved(node: SourceNode, parent: SourceNode | undefined): boolean {
+  if (!parent) return false;
+  switch (parent.type) {
+    case 'VariableDeclarator':
+      return parent.init === node;
+    case 'AssignmentExpression':
+      return parent.right === node;
+    case 'ArrayExpression':
+      return parent.elements.includes(node as never);
+    case 'ObjectProperty':
+      return parent.value === node;
+    case 'ClassProperty':
+    case 'ClassPrivateProperty':
+      return parent.value === node;
+    case 'CallExpression':
+    case 'OptionalCallExpression':
+      return parent.arguments.includes(node as never);
+    default:
+      return false;
+  }
+}
+
 // A collection type or a locally bound callback does not allocate or subscribe.
 // These are review leads. A receiver name alone cannot prove ownership.
 function stateSite(
@@ -242,8 +263,7 @@ function stateSite(
     key.type === 'Identifier' && (!member || !target.computed) ? key.name : member && key.type === 'StringLiteral' ? key.value : undefined;
   if (!name) return;
   const binding = member ? undefined : lookup(name);
-  // Ignore bare calls to parameters or function-local helpers/callbacks.
-  if (!member && (binding?.kind === 'param' || binding?.kind === 'local')) return;
+  const localBare = !member && (binding?.kind === 'param' || binding?.kind === 'local');
   const object = member ? unwrapExpression(target.object) : undefined;
   const receiver =
     object?.type === 'ThisExpression'
@@ -286,6 +306,9 @@ function stateSite(
       }
     }
   }
+  // Ignore bare calls to parameters or function-local helpers/callbacks, except
+  // subscription calls whose return value (unsubscribe handle) is saved.
+  if (localBare && !(signal === 'subscription' && call && isReturnValueSaved(node, parent))) return;
   if (!signal) return;
   return {
     line: key.loc?.start.line ?? 1,
@@ -718,16 +741,22 @@ function registrations() {
   });
 }
 
-export function operationsInventory() {
+export function operationsInventory(root = REPO_ROOT, desktopPluginEndpoints: PluginEndpointRegistry = builtinDesktopPluginEndpoints) {
   const mounted = registrations();
   const owners = new Map<string, string>(builtinCommands.map(({ owner, command }) => [command.id, owner]));
   const routes = new Set(snapshot.routes.map((r) => [r.method, r.path, r.kind].join(' ')));
+  const inspectionOwner = Object.entries(desktopPluginEndpoints).find(([, table]) =>
+    Object.values(table).some((ep) => ep.name.startsWith('inspection.')),
+  )?.[0];
+  const inspectionPlugin = inspectionOwner ? discover(root).find((entry) => entry.id === inspectionOwner) : undefined;
+  const inspectionUi = inspectionPlugin ? 'plugins/' + inspectionPlugin.id + '/ui/' : null;
+  const inspectionDesktop = inspectionPlugin ? 'plugins/' + inspectionPlugin.id + '/desktop/' : null;
   return {
     scope:
       'Static declarations and candidate references. Inputs are static imports. Sites identify syntax, not runtime ownership. Runtime subscriptions, computed imports and handler-level checks require review.',
     externalDebug: 'No delegation granted by this inventory.',
     layoutInspection: {
-      executor: 'plugins/inspection/ui/LayoutNotice.tsx',
+      executor: inspectionUi,
       scope: 'One workspace in the built-in or paired main window on the launch pipes',
       requires:
         'Explicit launch mode (--layout-stdio or --layout-mcp), one native confirmation, active workspace and original desktop session.',
@@ -736,22 +765,24 @@ export function operationsInventory() {
       retention: 'Operation outcomes in the bounded shell diagnostic ring. The parent controls any copy it saves.',
       cancellation: 'Stop sharing, pipe exit, session or workspace change, lock, navigation and loss of the host close sharing.',
       retry: 'No automatic retries. List the window again after a stale revision.',
-      operations: desktopLayoutOperations.map((tool) => {
-        const policy = inspectionPolicy[tool.op];
-        return {
-          ...tool,
-          ...policy,
-          scope: 'Bound main window on the built-in or paired hub',
-          requires:
-            'Explicit launch mode, active workspace and one native confirmation. Paired windows require the original encrypted session.',
-          target: tool.op === 'window.list' ? 'bound window' : 'window and revision',
-          executor: policy.executor === 'shell' ? 'plugins/inspection/desktop/delegation.ts' : 'plugins/inspection/ui/inspection.ts',
-          audit: inspectionEvents(tool.op),
-          automaticallyRetry: false,
-          retry: 'list again on stale_target',
-          cancellation: 'pending delivery discarded on stop',
-        };
-      }),
+      operations: inspectionPlugin
+        ? desktopLayoutOperations.map((tool) => {
+            const policy = inspectionPolicy[tool.op];
+            return {
+              ...tool,
+              ...policy,
+              scope: 'Bound main window on the built-in or paired hub',
+              requires:
+                'Explicit launch mode, active workspace and one native confirmation. Paired windows require the original encrypted session.',
+              target: tool.op === 'window.list' ? 'bound window' : 'window and revision',
+              executor: policy.executor === 'shell' ? inspectionDesktop! : inspectionUi!,
+              audit: inspectionEvents(tool.op),
+              automaticallyRetry: false,
+              retry: 'list again on stale_target',
+              cancellation: 'pending delivery discarded on stop',
+            };
+          })
+        : [],
     },
     commands: COMMANDS.map((cmd) => {
       const plugin = owners.get(cmd.id);
@@ -776,7 +807,7 @@ export function operationsInventory() {
       executor: 'plugins/collab/hub/mcp.ts',
       policy: 'plugins/collab/hub/policy.ts',
     })),
-    desktopEndpoints: [...HOST_ENDPOINT_LIST, ...Object.values(builtinDesktopPluginEndpoints).flatMap((table) => Object.values(table))].map(
+    desktopEndpoints: [...HOST_ENDPOINT_LIST, ...Object.values(desktopPluginEndpoints).flatMap((table) => Object.values(table))].map(
       endpointInventory,
     ),
     desktopBrowserRpc: Object.values(BROWSER_RPC_METHODS),
@@ -790,7 +821,7 @@ export function operationsInventory() {
       operations: playgroundOperations,
     },
     fixtureInspection: {
-      executor: 'plugins/inspection/ui/fixtureInspection.ts',
+      executor: inspectionUi,
       scope: 'One synthetic local desktop and its selected workspace. No production registration.',
       requires: 'Current desktop and selected workspace',
       effect: 'Read-only window identifiers, revision, layout geometry and panel commands',
@@ -798,7 +829,7 @@ export function operationsInventory() {
       retention: 'No product audit entry. The harness caller receives the result.',
       cancellation: 'Revoking the binding discards outstanding reads. Concurrent calls are refused.',
       retry: 'List the window again after a stale revision. No automatic retries.',
-      operations: inspectionOperations,
+      operations: inspectionPlugin ? fixtureLayoutOperations : [],
     },
   };
 }

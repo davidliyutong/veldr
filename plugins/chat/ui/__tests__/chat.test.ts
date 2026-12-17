@@ -13,6 +13,9 @@ import registry from '../../../../spec/generated/registry.json';
 import { CHAT_PROVIDERS } from '../api';
 import { hasMessage, setLocale, t } from '../../../../renderer/src/i18n';
 import { chatPlugin } from '..';
+import { detachedCacheSize, dropSources, holdSource } from '../source';
+import { PluginHost } from '../../../../renderer/src/plugin-host/platform';
+import { FakeChatHub } from './chatFake';
 import * as P from '@workspace/conversation/wire';
 import { chatRef } from '../view';
 import { enableSetting, newTabGroups, pluginOn } from '../../../../renderer/src/plugin-host/registry';
@@ -130,5 +133,32 @@ describe('the chat plugin', () => {
       expect(hasMessage(`conversation.error.${code}`) || hasMessage(`chat.error.${code}`), code).toBe(true);
     for (const code of ['not_allowed', 'not_running', 'upgrading', 'no_terminal_core', 'start_failed', 'lost', 'not_attached'])
       expect(P.ERROR_CODES, code).toContain(code);
+  });
+
+  it('drops held chat sources and detached snapshots when the chat plugin deactivates', async () => {
+    dropSources();
+    const chats = new FakeChatHub();
+    chats.install();
+    const host = new PluginHost();
+    host.register({
+      id: 'chat',
+      activate: (ctx) => chatPlugin.activate?.(ctx),
+    });
+    await host.activate('chat');
+    const first = holdSource('m', ID);
+    const stopSpy = vi.spyOn(first.source, 'stop');
+    first.release();
+    // Create a second held source and also verify deactivation drops held sources & clears detached cache.
+    const second = holdSource('m', 'c0123456789abcde0');
+    const secondStopSpy = vi.spyOn(second.source, 'stop');
+    await host.deactivate('chat');
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(secondStopSpy).toHaveBeenCalledTimes(1);
+    expect(detachedCacheSize()).toBe(0);
+    // Holding again after deactivation creates a fresh ChatSourceImpl instance.
+    const third = holdSource('m', ID);
+    expect(third.source).not.toBe(first.source);
+    third.release();
+    dropSources();
   });
 });

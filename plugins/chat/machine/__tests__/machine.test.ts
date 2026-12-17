@@ -308,6 +308,32 @@ extendedDescribe('the chat feature on a machine (host subprocess lifecycle)', ()
     const m = new FakeMachine(spawnHostChild);
     machines.push(m);
     const idleGraceMs = 450;
+    let shutdownAttempts = 0;
+    let clockNow = 0;
+    let nextTimerId = 1;
+    const idleTimers = new Map<number, { at: number; fn: () => void }>();
+    const idleScheduler = {
+      setTimeout: (fn: () => void, ms: number) => {
+        const id = nextTimerId++;
+        idleTimers.set(id, { at: clockNow + ms, fn });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimeout: (id: ReturnType<typeof setTimeout> | undefined) => {
+        if (id !== undefined) idleTimers.delete(id as unknown as number);
+      },
+    };
+    const advanceIdleClock = (ms: number) => {
+      clockNow += ms;
+      for (;;) {
+        let due: [number, { at: number; fn: () => void }] | undefined;
+        for (const entry of idleTimers) {
+          if (entry[1].at <= clockNow && (!due || entry[1].at < due[1].at)) due = entry;
+        }
+        if (!due) break;
+        idleTimers.delete(due[0]);
+        due[1].fn();
+      }
+    };
     const attach = async (c: Client, chatId: string, from = 0): Promise<Attached> => {
       await c.send({ op: chat.Op.Attach, chat: chatId, from });
       const head = (await c.next()) as chat.Response;
@@ -383,6 +409,10 @@ extendedDescribe('the chat feature on a machine (host subprocess lifecycle)', ()
       timing: { ...timing, idleGraceMs },
       command: () => [process.execPath, HOST],
       version: 'v1.1.0',
+      idleScheduler,
+      onDeferredShutdown: () => {
+        shutdownAttempts++;
+      },
     }).start(m.machineEnv());
     const probe = await open(m, { served: node });
     expect(probe.c.hello?.host.version).toBe('v1.0.0');
@@ -424,9 +454,13 @@ extendedDescribe('the chat feature on a machine (host subprocess lifecycle)', ()
     expect(caughtUp.some((e) => e.t === chat.EventType.Turn && e.state === chat.TurnState.End)).toBe(true);
 
     // 5. Re-busy before idleGraceMs elapses: start turn 2 immediately -> takeover timer must be cancelled.
+    await eventually('idle grace timer armed after turn 1', () => idleTimers.size === 1);
     expect(await b.command({ op: chat.CommandOp.Prompt, content: text(`gate:${gate2}:turn-2`) })).toBeUndefined();
     await collectUntil(b, (ev) => ev.t === chat.EventType.State && ev.state === chat.State.Working, 'turn 2 working');
-    await Bun.sleep(idleGraceMs + 250);
+    await eventually('idle grace timer cancelled on re-busy', () => idleTimers.size === 0);
+    advanceIdleClock(idleGraceMs + 250);
+    await Promise.resolve();
+    expect(shutdownAttempts).toBe(0);
     expect(m.live(CHAT_HOST_NAME)).toBe(old);
     expect(old.child.exitCode).toBeNull();
     expect(m.all).toHaveLength(1);
@@ -441,7 +475,10 @@ extendedDescribe('the chat feature on a machine (host subprocess lifecycle)', ()
     const lastSeq2 = turn2Evs.at(-1)!.seq!;
     b.close();
 
+    await eventually('idle grace timer armed after turn 2', () => idleTimers.size === 1);
+    advanceIdleClock(idleGraceMs);
     await waitForReplacement(m, old);
+    expect(shutdownAttempts).toBe(1);
 
     // 7. Attach on the new v1.1.0 host, verify chat.id + sessionId unchanged, run turn 3, and verify full journal history.
     const cOpen = await open(m, { served: node });

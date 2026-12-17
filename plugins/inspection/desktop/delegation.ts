@@ -102,9 +102,14 @@ async function during<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T 
 export class LayoutDelegation {
   private state: SharingState = createSharingState();
   private readonly cancelled = new AbortController();
+  private readonly counts = new Map<string, number>();
   private serial = 0;
 
   constructor(private readonly audit: Audit) {}
+
+  private note(event: string): void {
+    this.counts.set(event, (this.counts.get(event) ?? 0) + 1);
+  }
 
   get signal() {
     return this.cancelled.signal;
@@ -208,7 +213,7 @@ export class LayoutDelegation {
     if (this.state.kind === 'unshared' && this.state.closed) return unavailable;
     if (!inspectionRequest(raw)) return { ok: false, error: 'invalid_request' };
     if (this.state.kind !== 'sharing') {
-      this.audit('denied');
+      this.note('denied');
       return { ok: false, error: 'forbidden' };
     }
     const initial = this.live();
@@ -217,7 +222,7 @@ export class LayoutDelegation {
       return unavailable;
     }
     if (raw.op === 'window.capture' && !initial.binding.capture) {
-      this.audit(inspectionEvents(raw.op).denied);
+      this.note(inspectionEvents(raw.op).denied);
       return { ok: false, error: 'forbidden' };
     }
     if (initial.channel.kind !== 'waiting') return unavailable;
@@ -244,7 +249,7 @@ export class LayoutDelegation {
       if (result.ok && 'capabilities' in result) {
         // The renderer cannot see compositor ownership. Report the intersection.
         const offered = result.capabilities;
-        this.audit(inspectionEvents('window.capabilities').success);
+        this.note(inspectionEvents('window.capabilities').success);
         return {
           ok: true,
           target: result.target,
@@ -274,13 +279,13 @@ export class LayoutDelegation {
             return { ok: false, error: 'stale_target' };
           const output = { ok: true, target: result.target, image: { mimeType: 'image/png', data } } as const;
           if (!inspectionOutput(raw, output)) return unavailable;
-          this.audit(inspectionEvents('window.capture').success);
+          this.note(inspectionEvents('window.capture').success);
           return output;
         } catch {
           return unavailable;
         }
       }
-      this.audit(inspectionEvents(raw.op)[result.ok ? 'success' : 'denied']);
+      this.note(inspectionEvents(raw.op)[result.ok ? 'success' : 'denied']);
       return result;
     } finally {
       clearTimeout(timeout);
@@ -298,6 +303,14 @@ export class LayoutDelegation {
     if (channel) {
       if (channel.kind === 'running') channel.finish(unavailable);
       else if ('deliver' in channel) channel.deliver(null);
+    }
+    if (this.counts.size > 0) {
+      const summary = [...this.counts.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([k, n]) => `${k}=${n}`)
+        .join(' ');
+      this.counts.clear();
+      this.audit(`summary ${summary}`);
     }
     this.audit('closed');
   };

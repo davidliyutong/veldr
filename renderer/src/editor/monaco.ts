@@ -379,19 +379,17 @@ function unicodeOptions(): MonacoNs.editor.IEditorOptions {
   };
 }
 
-/** An editor in el; surface says what it edits to the editors' hooks
- * (monacoHooks.ts): a file, or a scratchpad. */
+/** An editor in el (reported as surface 'file' to monacoHooks.ts). */
 export async function createEditor(
   el: HTMLElement,
   opts: MonacoNs.editor.IStandaloneEditorConstructionOptions = {},
-  surface: 'file' | 'scratch' = 'file',
 ): Promise<{ monaco: Monaco; editor: CodeEditor }> {
   const monaco = await loadMonaco();
   const editor = monaco.editor.create(el, { ...defaultEditorOptions, ...unicodeOptions(), ...fontOptions(), theme: themeName(), ...opts });
   followFont(editor);
   zoomEditorFont(el, editor);
   attachEditorMenu(monaco, editor);
-  notifyMonacoEditorCreated({ monaco, editor, surface });
+  notifyMonacoEditorCreated({ monaco, editor, surface: 'file' });
   return { monaco, editor };
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { closeSync, mkdtempSync, openSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, mkdtempSync, openSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { posix } from 'node:path';
@@ -110,6 +110,10 @@ describe('version & prefix verification policies', () => {
         expect(proof?.mode).toBe('sampled');
         expect((await verifyPrefix(fh, off, proof, opts)).ok).toBe(true);
 
+        // Append a trailing line so size > off; anchor edits must still be caught even alongside growth.
+        writeFileSync(f, lines + line, 'utf8');
+        expect((await verifyPrefix(fh, off, proof, opts)).ok).toBe(true);
+
         // Edit at head anchor -> caught.
         patchInPlace(f, 10, 'Z');
         expect((await verifyPrefix(fh, off, proof, opts)).ok).toBe(false);
@@ -126,6 +130,88 @@ describe('version & prefix verification policies', () => {
         // Edit at tail anchor -> caught.
         patchInPlace(f, off - 10, 'W');
         expect((await verifyPrefix(fh, off, proof, opts)).ok).toBe(false);
+      } finally {
+        await fh.close();
+      }
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  test('sampled PrefixProof invalidates on non-anchor in-place edit (ctime change without growth) and inode replacement while allowing pure appends', async () => {
+    const t = tempDir();
+    try {
+      const f = posix.join(t.dir, 'compact.jsonl');
+      const line = '{"x":"' + '0'.repeat(120) + '"}\n'; // 128 bytes
+      const lines = Array.from({ length: 128 }, (_, i) => line.replace('"0', `"${String(i % 10)}`)).join('');
+      writeFileSync(f, lines, 'utf8');
+      const off = Buffer.byteLength(lines); // 16384 bytes
+      const opts = { maxFullPrefixBytes: 4096, windowBytes: 256, anchors: 8, requireNewline: true };
+
+      const offsets = sampleOffsets(off, 256, 8);
+      // Pick a byte offset strictly between anchor 0 and anchor 1 (outside every sampled window).
+      const gapOffset = offsets[0]! + 256 + 64;
+      expect(offsets.some((pos) => gapOffset >= pos && gapOffset < pos + 256)).toBe(false);
+
+      let fh = await open(f, 'r');
+      let proof;
+      let beforeStat;
+      try {
+        beforeStat = await fh.stat({ bigint: true });
+        proof = await computePrefix(fh, off, opts);
+        expect(proof?.mode).toBe('sampled');
+        expect((await verifyPrefix(fh, off, proof, opts)).ok).toBe(true);
+      } finally {
+        await fh.close();
+      }
+
+      // 1. In-place edit at the non-anchor offset (same size, ctime advances) -> invalidated.
+      patchInPlace(f, gapOffset, 'X');
+      fh = await open(f, 'r');
+      try {
+        const bumped = Object.create(beforeStat, {
+          ctimeNs: { value: beforeStat.ctimeNs + 1n },
+          isFile: { value: () => true },
+        });
+        const wrapped = Object.assign(fh, { stat: async () => bumped });
+        expect((await verifyPrefix(wrapped, off, proof, opts)).ok).toBe(false);
+      } finally {
+        await fh.close();
+      }
+
+      // 2. Atomic replacement (inode change, e.g. Claude /compact) keeping all anchor windows identical -> invalidated.
+      const tmp = posix.join(t.dir, 'compact.jsonl.tmp');
+      const buf = Buffer.from(lines, 'utf8');
+      buf[gapOffset] = 'Y'.charCodeAt(0);
+      writeFileSync(tmp, buf);
+      renameSync(tmp, f);
+      fh = await open(f, 'r');
+      try {
+        expect((await verifyPrefix(fh, off, proof, opts)).ok).toBe(false);
+      } finally {
+        await fh.close();
+      }
+      // Sync verification catches inode change too.
+      let fd = openSync(f, 'r');
+      try {
+        expect(verifyPrefixSync(fd, off, proof, opts).ok).toBe(false);
+      } finally {
+        closeSync(fd);
+      }
+
+      // 3. Recompute on current file, then pure append (size grows, ctime advances, same inode) -> still valid!
+      fh = await open(f, 'r');
+      let freshProof;
+      try {
+        freshProof = await computePrefix(fh, off, opts);
+        expect(freshProof?.mode).toBe('sampled');
+      } finally {
+        await fh.close();
+      }
+      writeFileSync(f, Buffer.concat([buf, Buffer.from(line, 'utf8')]));
+      fh = await open(f, 'r');
+      try {
+        expect((await verifyPrefix(fh, off, freshProof, opts)).ok).toBe(true);
       } finally {
         await fh.close();
       }

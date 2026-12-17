@@ -139,7 +139,7 @@ export class TerminalCore {
   async decide(pref: CoreChoice = 'auto', signal?: AbortSignal): Promise<{ state: CoreTakeoverState; decision: CoreStartDecision }> {
     const state = await this.takeoverState(signal);
     const capabilities: CoreStartCapabilities =
-      state.phase === 'absent' || state.phase === 'migrated'
+      state.phase === 'absent'
         ? {
             internalEmbedded: (await this.internal.embedded()) !== null,
             internalAvailable: await this.internal.available(),

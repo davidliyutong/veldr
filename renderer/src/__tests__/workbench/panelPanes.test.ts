@@ -96,7 +96,7 @@ describe('a panel as a pane', () => {
     await act(async () =>
       root.render(createElement(PluginPane, { m: 'a', pane: 'view:p1', view: { ...view, panel: 'gone' }, focused: false })),
     );
-    expect(host.querySelector('.plugin-pane-off')?.textContent).toBe(t('plugins.panelUnknown'));
+    expect(host.querySelector('.plugin-pane-off')?.textContent).toContain(t('plugins.viewUnknown'));
     act(() => root.unmount());
     host.remove();
   });

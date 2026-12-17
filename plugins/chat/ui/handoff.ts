@@ -84,27 +84,41 @@ const claimHandoff = writeClaims<string>();
  * started while the machine detects no agent in it. */
 export const HANDOFF_SETTLE_MS = 15_000;
 
+/** Active settle timers/subscriptions; ended immediately on plugin deactivation. */
+const activeSettles = new Set<() => void>();
+
+/** Ends every pending settleHandoff timer and releases its claim on deactivation. */
+export function cancelHandoffSettles(): void {
+  for (const end of [...activeSettles]) end();
+}
+
 /** Keeps the handoff key under way until the machine detects an agent in
- * terminal address of machine m, the terminal ends or goes, or
- * HANDOFF_SETTLE_MS pass. */
-function settleHandoff(m: string, address: string, release: () => void): void {
+ * terminal address of machine m, the terminal ends or goes, the claim
+ * invalidates, the plugin deactivates, or HANDOFF_SETTLE_MS pass. */
+function settleHandoff(m: string, address: string, claim: { current: () => boolean; release: () => void }): void {
   let seen = false;
   let over = false;
-  let unsubscribe = () => {};
+  let unsubTerms = () => {};
+  let unsubStore = () => {};
   const end = () => {
     if (over) return;
     over = true;
+    activeSettles.delete(end);
     clearTimeout(timer);
-    unsubscribe();
-    release();
+    unsubTerms();
+    unsubStore();
+    claim.release();
   };
+  activeSettles.add(end);
   const timer = setTimeout(end, HANDOFF_SETTLE_MS);
   const check = () => {
+    if (!claim.current()) return end();
     const r = useTerms.getState().machines[m]?.terminals[address];
     if (r) seen = true;
     if (r ? !isLive(r) || !!agentOf(r) : seen) end();
   };
-  unsubscribe = useTerms.subscribe(check);
+  unsubTerms = useTerms.subscribe(check);
+  unsubStore = useStore.subscribe(check);
   check();
 }
 
@@ -164,7 +178,7 @@ export async function continueInTerminal(m: string, view: PluginView): Promise<v
     }
     if (address && claim.current()) {
       settling = true;
-      settleHandoff(m, address, claim.release);
+      settleHandoff(m, address, claim);
     }
   } finally {
     if (!settling) claim.release();

@@ -3,10 +3,10 @@
 // Actions workflow supply-chain invariants.
 //
 // Usage:
-//   bun backend/scripts/external-sources.ts --check [--root <dir>]
-//   bun backend/scripts/external-sources.ts --report [--root <dir>]
+//   bun backend/scripts/external-sources.ts --check
+//   bun backend/scripts/external-sources.ts --report
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { inventorySources, inventoryTest } from '../../scripts/dev-sources.ts';
 import { readBrandSlug } from '../../scripts/lib/runner-utils.ts';
@@ -26,13 +26,30 @@ import {
 } from '../shared/artifacts/pins/code-server.ts';
 import { PRICE_REVIEW_URL, STATUS_URLS, strictUrlRefusal } from '../shared/lib/http.ts';
 import { VERSION as HC_VERSION, PLATFORMS as HC_PLATFORMS, forPlatform as hcForPlatform, urlOf as hcUrlOf } from './hcdist.ts';
+import {
+  ENDPOINT_SKIP_FILES,
+  EXTRA_JS_TS_ROOTS,
+  JS_EXT_RE,
+  SCANNED_JS_ROOTS,
+  SHELL_SCRIPT_RE,
+  SHELL_SCRIPT_ROOTS,
+  TOOLCHAIN_ENV_FILES,
+  TOP_LEVEL_SPEC_JSON_RE,
+  WORKFLOW_FILE_RE,
+  WRANGLER_TEMPLATES,
+  isExternalSourcesNonTsInput,
+} from './external-sources-inputs.ts';
 import { extractImports, parseSource, type SourceNode } from './import-graph.ts';
+
+export { isExternalSourcesNonTsInput };
 
 const DEFAULT_REPO_ROOT = resolve(dirname(import.meta.path), '../..');
 const HEX_64 = /^[0-9a-f]{64}$/;
 const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
-const URL_RE = /\b(https?):\/\/([^\s"'`<>\)\],;\\}]+)/gi;
+const URL_SCHEME_RE = /\b(https?):\/\//gi;
+const AUTHORITY_END_RE = /[/?#\s`<>\\]/;
+const PLAIN_URL_END_RE = /[/?#\s"'`<>\)\],;\\}]/;
 
 export type ExternalSourceCategory =
   | 'artifact-pin'
@@ -60,7 +77,7 @@ export interface DiscoveredEndpoint {
   line: number;
   scheme: 'http' | 'https';
   host: string;
-  sample: string;
+  hasUserinfo: boolean;
 }
 
 export interface ExternalSourcesReport {
@@ -68,12 +85,17 @@ export interface ExternalSourcesReport {
   endpoints: DiscoveredEndpoint[];
   undeclaredEndpoints: DiscoveredEndpoint[];
   insecureEndpoints: DiscoveredEndpoint[];
+  userinfoEndpoints: DiscoveredEndpoint[];
   duplicateDeclarations: string[];
   staleDeclarations: string[];
   pinErrors: string[];
   wranglerErrors: string[];
   workflowErrors: string[];
 }
+
+/** Printed with userinfo violations so that whoever reads them need not read this file. */
+const USERINFO_HINT =
+  'an \'@\' after a URL in the same scanned text (a whole line of a shell script, toolchains.env or a workflow; one string elsewhere) with no space, /, ?, #, `, <, > or \\ before it reads as userinfo, as in "https://a.com","b@c.com": put the values on separate lines, or put a space between them';
 
 export interface ManualReviewBoundary {
   area: string;
@@ -101,6 +123,22 @@ export const MANUAL_REVIEW_BOUNDARIES: readonly ManualReviewBoundary[] = [
   {
     area: 'Embedded heuristics, prompt/scoring constants, and UI status links in i18n/docs',
     why: 'Business thresholds, parser heuristics, and human-facing prose links carry domain intent rather than verifiable structural invariants.',
+  },
+  {
+    area: 'Third-party notice generators (backend/scripts/notices.ts, scripts/notices.sh) and scanner self-inventory',
+    why: 'Notice scripts emit upstream license attribution prose rather than network requests, and external-sources.ts itself holds only audit declarations.',
+  },
+  {
+    area: 'Translation catalogs (*/i18n/*) and generated source files (*.gen.ts)',
+    why: 'Localized help strings contain documentation links rather than runtime fetches; generated sources derive from checked inputs.',
+  },
+  {
+    area: 'Loopback, internal, and RFC 2606 example/invalid dev hosts (localhost, 127.0.0.1, *.localhost, *.internal, *.example, *.invalid)',
+    why: 'Local development servers (cloud/local, Vite dev proxies) and synthetic test/placeholder fixtures do not contact external internet hosts.',
+  },
+  {
+    area: 'Unit tests, test fixtures, and end-to-end harnesses (*.test.*, __tests__/, testdata/, e2e/)',
+    why: 'Tests construct synthetic URLs and disposable VM payloads; production/build code and committed deployment templates remain covered.',
   },
 ];
 
@@ -328,7 +366,13 @@ export function declaredExternalSources(slug: string): readonly DeclaredExternal
       category: 'build-download',
       purpose: 'Pinned Codex app-server schema download',
     },
-    // Non-TS toolchain pins and installer
+    {
+      file: 'desktop/electron-builder.cjs',
+      host: 'github.com',
+      category: 'build-download',
+      purpose: 'Default GitHub server URL for Linux desktop package homepage metadata',
+    },
+    // Non-TS toolchain pins, packaging, and installer scripts
     {
       file: 'native/scripts/toolchains.env',
       host: 'ziglang.org',
@@ -353,6 +397,18 @@ export function declaredExternalSources(slug: string): readonly DeclaredExternal
       category: 'installer',
       purpose: 'Product installer download guidance URL',
     },
+    {
+      file: 'scripts/package.sh',
+      host: 'github.com',
+      category: 'reference-lookup',
+      purpose: 'Upstream herdr-core repository URL in packaged release README',
+    },
+    {
+      file: 'scripts/ci-local.sh',
+      host: 'nektosact.com',
+      category: 'reference-lookup',
+      purpose: 'Human-facing nektos/act installation URL printed when act is missing',
+    },
   ];
 }
 
@@ -375,7 +431,13 @@ function normalizeHost(rawHost: string): string | undefined {
   if (clean.includes('{') || clean.includes('}') || clean.startsWith('[') || clean.startsWith('$') || clean === '*') return undefined;
   if (clean.includes('..') || clean === '...') return undefined;
   if (IGNORED_HOSTS.has(clean)) return undefined;
-  if (clean.endsWith('.localhost') || clean.endsWith('.internal') || clean.endsWith('.example') || clean.endsWith('.example.com')) {
+  if (
+    clean.endsWith('.localhost') ||
+    clean.endsWith('.internal') ||
+    clean.endsWith('.example') ||
+    clean.endsWith('.example.com') ||
+    clean.endsWith('.invalid')
+  ) {
     return undefined;
   }
   // Ignore wildcard-only or non-hostname fragments (must contain a dot and only DNS/wildcard chars).
@@ -385,17 +447,49 @@ function normalizeHost(rawHost: string): string | undefined {
   return clean;
 }
 
+// Userinfo can contain quotes and sub-delimiters, so authority ends only at
+// /?#, whitespace, backtick, <>, or \; authorities without @ still truncate at
+// quotes and punctuation via PLAIN_URL_END_RE.
+//
+// Deliberate trade-off: an '@' after the URL in the same scanned text, with
+// none of those characters before it, makes everything up to it userinfo. In
+// `"https://a.com","b@c.com"` the check reports a userinfo violation naming
+// c.com and misses a.com: it fails rather than passing the text. The scanned
+// text is a whole line in shell scripts, native/scripts/toolchains.env and
+// workflows, and one string elsewhere (a TS/JS literal, a Wrangler or spec
+// JSON value), so only a single string can join two values there. Put the
+// values on separate lines, or put a space between them (USERINFO_HINT says
+// so to the reader). Only shell scripts and TS/JS files can be skipped
+// instead, in ENDPOINT_SKIP_FILES with a MANUAL_REVIEW_BOUNDARIES entry
+// saying why; the other inputs are always scanned.
 export function extractUrlsFromText(text: string, file: string, line: number): DiscoveredEndpoint[] {
   const out: DiscoveredEndpoint[] = [];
-  URL_RE.lastIndex = 0;
+  URL_SCHEME_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = URL_RE.exec(text)) !== null) {
+  while ((m = URL_SCHEME_RE.exec(text)) !== null) {
     const scheme = m[1]!.toLowerCase() as 'http' | 'https';
-    const rest = m[2]!;
-    const rawHost = rest.split(/[/?#]/, 1)[0]!.replace(/^[^@]*@/, '');
+    const start = m.index + m[0].length;
+    const tail = text.slice(start);
+    const endRel = tail.search(AUTHORITY_END_RE);
+    const authority = endRel === -1 ? tail : tail.slice(0, endRel);
+    if (!authority) continue;
+    const atIdx = authority.lastIndexOf('@');
+    if (atIdx !== -1) {
+      const afterAt = authority.slice(atIdx + 1);
+      const plainEnd = afterAt.search(PLAIN_URL_END_RE);
+      const rawHostSlice = plainEnd === -1 ? afterAt : afterAt.slice(0, plainEnd);
+      const rawHost = rawHostSlice.replace(/[),;\]}.]+$/, '');
+      const host = normalizeHost(rawHost);
+      out.push({ file, line, scheme, host: host ?? '', hasUserinfo: true });
+      URL_SCHEME_RE.lastIndex = start + atIdx + 1 + rawHostSlice.length;
+      continue;
+    }
+    const plainEnd = authority.search(PLAIN_URL_END_RE);
+    const rawHost = plainEnd === -1 ? authority : authority.slice(0, plainEnd);
+    URL_SCHEME_RE.lastIndex = start + rawHost.length;
     const host = normalizeHost(rawHost);
     if (!host) continue;
-    out.push({ file, line, scheme, host, sample: `${scheme}://${rest}`.slice(0, 120) });
+    out.push({ file, line, scheme, host, hasUserinfo: false });
   }
   return out;
 }
@@ -432,23 +526,55 @@ function collectJsonStrings(value: unknown, out: string[]): void {
   }
 }
 
-/** Scans non-TS configuration, toolchain, installer, spec JSON, and workflow files for external URLs. */
+function walkMatchingFiles(root: string, base: string, match: (rel: string, name: string) => boolean): string[] {
+  const absBase = join(root, base);
+  if (!existsSync(absBase)) return [];
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist' || e.name === '.toolchains') continue;
+      const full = join(dir, e.name);
+      if (e.isDirectory()) {
+        walk(full);
+      } else {
+        const rel = relative(root, full).replaceAll('\\', '/');
+        if (match(rel, e.name)) out.push(rel);
+      }
+    }
+  };
+  walk(absBase);
+  return out.sort();
+}
+
+/** Scans non-TS configuration, toolchain, shell, spec JSON, and workflow files for external URLs. */
 function scanNonTsEndpoints(root: string): { files: number; endpoints: DiscoveredEndpoint[] } {
   const endpoints: DiscoveredEndpoint[] = [];
   let files = 0;
 
-  // 1. Key-value & shell/workflow line-oriented files (skip comment lines).
-  const lineFiles: string[] = [];
-  for (const rel of ['native/scripts/toolchains.env', 'scripts/install.sh']) {
-    if (existsSync(join(root, rel))) lineFiles.push(rel);
+  // 1. Key-value, shell, and workflow line-oriented files (skip comment lines).
+  const lineFiles = new Set<string>();
+  for (const rel of TOOLCHAIN_ENV_FILES) {
+    if (existsSync(join(root, rel))) lineFiles.add(rel);
+  }
+  for (const base of SHELL_SCRIPT_ROOTS) {
+    for (const rel of walkMatchingFiles(root, base, (p) => SHELL_SCRIPT_RE.test(p) && !ENDPOINT_SKIP_FILES.has(p))) {
+      lineFiles.add(rel);
+    }
   }
   const wfDir = join(root, '.github', 'workflows');
   if (existsSync(wfDir)) {
     for (const entry of readdirSync(wfDir).sort()) {
-      if (/\.ya?ml$/.test(entry)) lineFiles.push(`.github/workflows/${entry}`);
+      const rel = `.github/workflows/${entry}`;
+      if (WORKFLOW_FILE_RE.test(rel)) lineFiles.add(rel);
     }
   }
-  for (const rel of lineFiles) {
+  for (const rel of [...lineFiles].sort()) {
     files++;
     const lines = readFileSync(join(root, rel), 'utf8').split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
@@ -459,7 +585,7 @@ function scanNonTsEndpoints(root: string): { files: number; endpoints: Discovere
   }
 
   // 2. Structured TOML/JSONC Wrangler templates (comments stripped by parser).
-  for (const rel of ['cloud/wrangler.toml', 'mobile/wrangler.toml', 'site/wrangler.jsonc']) {
+  for (const rel of WRANGLER_TEMPLATES) {
     const abs = join(root, rel);
     if (!existsSync(abs)) continue;
     files++;
@@ -478,8 +604,8 @@ function scanNonTsEndpoints(root: string): { files: number; endpoints: Discovere
   const specDir = join(root, 'spec');
   if (existsSync(specDir)) {
     for (const entry of readdirSync(specDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
       const rel = `spec/${entry.name}`;
+      if (!entry.isFile() || !TOP_LEVEL_SPEC_JSON_RE.test(rel)) continue;
       files++;
       try {
         const parsed = JSON.parse(readFileSync(join(root, rel), 'utf8')) as unknown;
@@ -497,7 +623,7 @@ function scanNonTsEndpoints(root: string): { files: number; endpoints: Discovere
 
 /** Validates committed Wrangler deployment templates remain free of personal IDs, live routes, and secrets. */
 export function checkWranglerTemplates(root: string): string[] {
-  const templates = ['cloud/wrangler.toml', 'mobile/wrangler.toml', 'site/wrangler.jsonc'];
+  const templates = WRANGLER_TEMPLATES;
   const forbiddenVars = new Set([
     'APP_SECRET',
     'BOOTSTRAP_SECRET',
@@ -510,14 +636,20 @@ export function checkWranglerTemplates(root: string): string[] {
   ]);
   const errors: string[] = [];
 
-  function inspect(file: string, value: unknown, path: string): void {
+  function formatPath(segs: readonly string[]): string {
+    return segs.reduce((acc, seg) => (seg.startsWith('[') ? `${acc}${seg}` : acc ? `${acc}.${seg}` : seg), '');
+  }
+
+  function inspect(file: string, value: unknown, segs: readonly string[]): void {
     if (Array.isArray(value)) {
-      value.forEach((item, i) => inspect(file, item, `${path}[${i}]`));
+      value.forEach((item, i) => inspect(file, item, [...segs, `[${i}]`]));
       return;
     }
     if (!value || typeof value !== 'object') return;
+    const isVars = (segs.length === 1 && segs[0] === 'vars') || (segs.length === 3 && segs[0] === 'env' && segs[2] === 'vars');
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      const loc = path ? `${path}.${k}` : k;
+      const next = [...segs, k];
+      const loc = formatPath(next);
       if (k === 'account_id') {
         errors.push(`${file}: forbidden non-commented ${loc} (move personal account IDs to git-ignored wrangler.local.*)`);
       } else if (k === 'database_id' || k === 'preview_database_id') {
@@ -526,10 +658,10 @@ export function checkWranglerTemplates(root: string): string[] {
         }
       } else if (k === 'routes' || k === 'route' || k === 'custom_domain') {
         errors.push(`${file}: forbidden non-commented ${loc} (move live custom-domain routes to git-ignored wrangler.local.*)`);
-      } else if (path === 'vars' && forbiddenVars.has(k)) {
+      } else if (isVars && forbiddenVars.has(k)) {
         errors.push(`${file}: forbidden deployment-specific or secret var ${loc} (configure in wrangler.local.* or wrangler secret)`);
       }
-      inspect(file, v, loc);
+      inspect(file, v, next);
     }
   }
 
@@ -553,44 +685,68 @@ export function checkWranglerTemplates(root: string): string[] {
       errors.push(`${file}: failed to parse template (${(err as Error).message})`);
       continue;
     }
-    inspect(file, parsed, '');
+    inspect(file, parsed, []);
   }
 
   return errors;
 }
 
-/** Validates GitHub Actions workflows: every external `uses:` action is SHA-pinned and local script paths exist. */
+/** Validates GitHub Actions workflows: every external `uses:` action is SHA-pinned and local script paths in `run:` exist. */
 export function checkWorkflows(root: string): string[] {
   const wfDir = join(root, '.github', 'workflows');
   if (!existsSync(wfDir)) return [];
   const errors: string[] = [];
   const pinnedUses = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)@([0-9a-f]{40})$/;
   const scriptRefRe =
-    /(?<![A-Za-z0-9_./-])((?:backend\/scripts|native\/scripts|plugins\/[a-z][a-z0-9]*\/scripts|scripts)\/[A-Za-z0-9_.-]+\.(?:ts|mts|sh))\b/g;
+    /(?<![A-Za-z0-9_./-])((?:backend\/scripts|native\/scripts|plugins\/[a-z][a-z0-9]*\/scripts|scripts)\/[A-Za-z0-9_.-]+\.(?:ts|mts|mjs|cjs|js|sh))\b/g;
+
+  const checkUses = (rel: string, loc: string, value: unknown) => {
+    if (typeof value !== 'string') return;
+    const ref = value.trim();
+    if (!ref) return;
+    if (!ref.startsWith('./') && !ref.startsWith('docker://') && !pinnedUses.test(ref)) {
+      errors.push(`${rel}: ${loc}: GitHub Action '${ref}' must be pinned to a 40-char commit SHA`);
+    }
+  };
 
   for (const entry of readdirSync(wfDir).sort()) {
     if (!/\.ya?ml$/.test(entry)) continue;
     const rel = `.github/workflows/${entry}`;
-    const lines = readFileSync(join(wfDir, entry), 'utf8').split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const rawLine = lines[i]!;
-      const noComment = rawLine.replace(/\s+#.*$/, '').trim();
-      if (!noComment || noComment.startsWith('#')) continue;
+    let parsed: unknown;
+    try {
+      parsed = Bun.YAML.parse(readFileSync(join(wfDir, entry), 'utf8'));
+    } catch (err) {
+      errors.push(`${rel}: failed to parse workflow YAML (${(err as Error).message})`);
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    const jobs = (parsed as Record<string, unknown>).jobs;
+    if (!jobs || typeof jobs !== 'object' || Array.isArray(jobs)) continue;
 
-      const usesMatch = /^(?:-\s*)?uses:\s*['"]?([^'"\s]+)['"]?$/.exec(noComment);
-      if (usesMatch) {
-        const ref = usesMatch[1]!;
-        if (!ref.startsWith('./') && !ref.startsWith('docker://') && !pinnedUses.test(ref)) {
-          errors.push(`${rel}:${i + 1}: GitHub Action '${ref}' must be pinned to a 40-char commit SHA`);
-        }
-      }
-
-      scriptRefRe.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = scriptRefRe.exec(noComment)) !== null) {
-        const scriptPath = m[1]!;
-        if (!existsSync(join(root, scriptPath))) {
-          errors.push(`${rel}:${i + 1}: referenced script '${scriptPath}' does not exist`);
+    for (const [jobName, job] of Object.entries(jobs as Record<string, unknown>)) {
+      if (!job || typeof job !== 'object' || Array.isArray(job)) continue;
+      const jobObj = job as Record<string, unknown>;
+      checkUses(rel, `jobs.${jobName}.uses`, jobObj.uses);
+      const steps = jobObj.steps;
+      if (!Array.isArray(steps)) continue;
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i];
+        if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
+        const stepObj = step as Record<string, unknown>;
+        checkUses(rel, `jobs.${jobName}.steps[${i}].uses`, stepObj.uses);
+        if (typeof stepObj.run === 'string') {
+          for (const rawLine of stepObj.run.split(/\r?\n/)) {
+            const trimmed = rawLine.trim();
+            if (!trimmed || trimmed.startsWith('#')) continue;
+            scriptRefRe.lastIndex = 0;
+            let m: RegExpExecArray | null;
+            while ((m = scriptRefRe.exec(rawLine)) !== null) {
+              const scriptPath = m[1]!;
+              if (!existsSync(join(root, scriptPath))) {
+                errors.push(`${rel}: jobs.${jobName}.steps[${i}].run: referenced script '${scriptPath}' does not exist`);
+              }
+            }
+          }
         }
       }
     }
@@ -737,7 +893,15 @@ export function checkEmbeddedPins(root: string): string[] {
   return errors;
 }
 
-const ENDPOINT_SKIP_FILES = new Set(['backend/scripts/notices.ts', 'backend/scripts/external-sources.ts']);
+export function collectAstFiles(root: string): string[] {
+  const files = new Set<string>(inventorySources(root, EXTRA_JS_TS_ROOTS));
+  for (const base of SCANNED_JS_ROOTS) {
+    for (const rel of walkMatchingFiles(root, base, (_rel, name) => JS_EXT_RE.test(name))) {
+      files.add(rel);
+    }
+  }
+  return [...files].sort();
+}
 
 export function checkExternalSources(
   root = DEFAULT_REPO_ROOT,
@@ -761,8 +925,8 @@ export function checkExternalSources(
   const endpoints: DiscoveredEndpoint[] = [];
   let filesScanned = 0;
 
-  // Scan production TS/TSX/MJS sources and backend scripts.
-  for (const file of inventorySources(root, ['backend/scripts'])) {
+  // Scan production TS/TSX/JS/MJS/CJS sources and repo build/tooling scripts.
+  for (const file of collectAstFiles(root)) {
     if (inventoryTest(file) || file.includes('/i18n/') || file.endsWith('.gen.ts') || ENDPOINT_SKIP_FILES.has(file)) continue;
     const abs = join(root, file);
     if (!lstatSync(abs, { throwIfNoEntry: false })?.isFile()) continue;
@@ -778,7 +942,10 @@ export function checkExternalSources(
   const foundKeys = new Set<string>();
   const undeclaredEndpoints: DiscoveredEndpoint[] = [];
   const insecureEndpoints: DiscoveredEndpoint[] = [];
+  const userinfoEndpoints: DiscoveredEndpoint[] = [];
   for (const ep of endpoints) {
+    if (ep.hasUserinfo) userinfoEndpoints.push(ep);
+    if (!ep.host) continue;
     const key = `${ep.file} -> ${ep.host}`;
     foundKeys.add(key);
     if (ep.scheme !== 'https') insecureEndpoints.push(ep);
@@ -795,6 +962,7 @@ export function checkExternalSources(
     endpoints,
     undeclaredEndpoints,
     insecureEndpoints,
+    userinfoEndpoints,
     duplicateDeclarations: duplicateDeclarations.sort(),
     staleDeclarations,
     pinErrors,
@@ -809,16 +977,14 @@ if (import.meta.main) {
     options: {
       check: { type: 'boolean', default: false },
       report: { type: 'boolean', default: false },
-      root: { type: 'string' },
     },
     strict: true,
     allowPositionals: false,
   });
-  const root = values.root ? resolve(values.root) : DEFAULT_REPO_ROOT;
-  const res = checkExternalSources(root);
+  const res = checkExternalSources(DEFAULT_REPO_ROOT);
 
   if (values.report) {
-    const uniquePairs = [...new Set(res.endpoints.map((e) => `${e.file} -> ${e.host}`))].sort();
+    const uniquePairs = [...new Set(res.endpoints.filter((e) => e.host).map((e) => `${e.file} -> ${e.host}`))].sort();
     console.log(
       JSON.stringify(
         {
@@ -834,11 +1000,16 @@ if (import.meta.main) {
   }
 
   for (const ep of res.undeclaredEndpoints) {
-    console.error(`${ep.file}:${ep.line}: undeclared external endpoint host '${ep.host}' (${ep.sample})`);
+    console.error(`${ep.file}:${ep.line}: undeclared external endpoint host '${ep.host}' (${ep.scheme}://${ep.host})`);
   }
   for (const ep of res.insecureEndpoints) {
-    console.error(`${ep.file}:${ep.line}: external endpoint must use https:// (found ${ep.sample})`);
+    console.error(`${ep.file}:${ep.line}: external endpoint must use https:// (${ep.scheme}://${ep.host})`);
   }
+  for (const ep of res.userinfoEndpoints) {
+    const target = ep.host ? ` (${ep.scheme}://${ep.host})` : '';
+    console.error(`${ep.file}:${ep.line}: external endpoint must not include userinfo${target}`);
+  }
+  if (res.userinfoEndpoints.length) console.error(`external-sources: ${USERINFO_HINT}`);
   for (const dup of res.duplicateDeclarations) {
     console.error(`backend/scripts/external-sources.ts: duplicate declaration '${dup}'`);
   }
@@ -852,6 +1023,7 @@ if (import.meta.main) {
   const totalErrors =
     res.undeclaredEndpoints.length +
     res.insecureEndpoints.length +
+    res.userinfoEndpoints.length +
     res.duplicateDeclarations.length +
     res.staleDeclarations.length +
     res.pinErrors.length +

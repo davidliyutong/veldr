@@ -258,7 +258,7 @@ export class ClaudeSession implements Session {
       await this.setup(run, init, wantFull, signal);
     } catch (e) {
       this.session.beginClose();
-      run.spawn?.killNow();
+      await run.spawn?.stop();
       await this.done;
       throw e;
     }
@@ -306,7 +306,7 @@ export class ClaudeSession implements Session {
       );
       return { run, init: isObj(init) ? init : {} };
     } catch (e) {
-      run.spawn!.killNow();
+      await run.spawn?.stop();
       await run.done;
       const err = startError(run, resume);
       err.message = 'claude: initialize: ' + messageOf(e) + '; ' + err.message;
@@ -596,7 +596,8 @@ export class ClaudeSession implements Session {
     try {
       await this.setup(launched.run, launched.init, opts.forceFull, sig);
     } catch (e) {
-      launched.run.spawn?.killNow();
+      await launched.run.spawn?.stop();
+      await launched.run.done;
       throw e;
     }
     // Closed while it was set up: the session ends with its program.

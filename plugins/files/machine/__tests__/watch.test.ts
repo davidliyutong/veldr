@@ -11,9 +11,48 @@ import { join } from 'node:path';
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
 import { fakeWatch, tempHome, until } from '../../../../backend/machine/testing.ts';
 import { DirWatchError, DirWatches } from '../../../../backend/machine/dirwatch.ts';
+import type { TimerHandle, WatchClock } from '../../../../backend/shared/lib/watch-scheduler.ts';
 import { WatchError, type Entry, type WatchEvent } from '../../protocol.ts';
 import { entryOf } from '../stat.ts';
 import { WatchSession } from '../watch.ts';
+
+function fakeClock() {
+  let now = 1_000;
+  let seq = 0;
+  const timers = new Map<TimerHandle, { id: number; due: number; fn: () => void }>();
+  const clock: WatchClock = {
+    now: () => now,
+    setTimeout(fn, ms) {
+      const h: TimerHandle = {};
+      timers.set(h, { id: ++seq, due: now + Math.max(0, ms), fn });
+      return h;
+    },
+    clearTimeout(h) {
+      timers.delete(h);
+    },
+    setInterval() {
+      throw new Error('unexpected setInterval');
+    },
+    clearInterval() {},
+  };
+  const advance = (ms: number) => {
+    const target = now + ms;
+    for (;;) {
+      let next: [TimerHandle, { id: number; due: number; fn: () => void }] | undefined;
+      for (const entry of timers) {
+        if (entry[1].due <= target && (!next || entry[1].due < next[1].due || (entry[1].due === next[1].due && entry[1].id < next[1].id))) {
+          next = entry;
+        }
+      }
+      if (!next) break;
+      timers.delete(next[0]);
+      now = next[1].due;
+      next[1].fn();
+    }
+    now = target;
+  };
+  return { clock, advance };
+}
 
 const sessions: WatchSession[] = [];
 afterEach(() => {
@@ -31,10 +70,12 @@ const entry = (p: string, abs = p): Entry => {
 };
 
 /** A session over the fake watch with immediate timers; sent: its lines. */
-function session(o: { dirs?: DirWatches; max?: number; stat?: (p: string) => Promise<Entry>; delayMs?: number } = {}) {
+function session(o: { dirs?: DirWatches; max?: number; stat?: (p: string) => Promise<Entry>; delayMs?: number; clock?: WatchClock } = {}) {
   const fake = fakeWatch();
   const dirs = o.dirs ?? new DirWatches({ watch: fake.watch, platform: 'darwin', rewatchMs: 5, throttleMs: 0 });
   const sent: WatchEvent[] = [];
+  const waiters: Array<() => void> = [];
+  const nextSent = () => new Promise<void>((r) => waiters.push(r));
   let stats = 0;
   const s = new WatchSession({
     dirs,
@@ -45,13 +86,18 @@ function session(o: { dirs?: DirWatches; max?: number; stat?: (p: string) => Pro
         stats++;
         return entry(p);
       }),
-    send: (ev) => void sent.push(ev),
+    send: (ev) => {
+      sent.push(ev);
+      const notify = waiters.shift();
+      if (notify) queueMicrotask(() => queueMicrotask(notify));
+    },
     max: o.max,
     coalesceMs: o.delayMs ?? 0,
     throttleMs: o.delayMs ?? 0,
+    clock: o.clock,
   });
   sessions.push(s);
-  return { s, sent, fake, dirs, stats: () => stats };
+  return { s, sent, fake, dirs, stats: () => stats, nextSent };
 }
 
 describe('watch session', () => {
@@ -90,12 +136,16 @@ describe('watch session', () => {
     const d = home();
     const p = join(d, 'a.png');
     writeFileSync(p, 'x');
-    const { s, sent, fake, stats } = session({ delayMs: 30 });
+    const fc = fakeClock();
+    const { s, sent, fake, stats, nextSent } = session({ delayMs: 30, clock: fc.clock });
     await s.add(p);
     expect(stats()).toBe(1);
     writeFileSync(p, 'xyz');
+    const changed = nextSent();
     for (let i = 0; i < 20; i++) fake.fire(d, 'a.png');
-    await until(() => sent.length === 2, 'the change');
+    fc.advance(30);
+    await changed;
+    expect(sent).toHaveLength(2);
     expect(stats()).toBe(2);
     s.close();
   });
@@ -220,6 +270,7 @@ describe('watch session', () => {
     const d = home();
     const p = join(d, 'live.txt');
     writeFileSync(p, 'v1');
+    const fc = fakeClock();
     let activeStats = 0;
     let maxConcurrent = 0;
     let statCalls = 0;
@@ -227,7 +278,8 @@ describe('watch session', () => {
     let gate: Promise<void> | undefined;
     let onStatFinished: (() => void) | undefined;
 
-    const { s, sent, fake } = session({
+    const { s, sent, fake, nextSent } = session({
+      clock: fc.clock,
       stat: async (x) => {
         const version = ++statCalls;
         activeStats++;
@@ -246,15 +298,22 @@ describe('watch session', () => {
 
     // Hold the second stat open while firing multiple events mid-stat.
     gate = new Promise<void>((r) => (release = r));
+    const secondFinished = new Promise<void>((r) => (onStatFinished = r));
     fake.fire(d, 'live.txt');
-    await until(() => statCalls === 2, 'second stat started');
+    fc.advance(0);
+    expect(statCalls).toBe(2);
     fake.fire(d, 'live.txt');
     fake.fire(d, 'live.txt');
     expect(statCalls).toBe(2);
 
+    const secondSent = nextSent();
+    const thirdSent = nextSent();
     gate = undefined;
     release();
-    await until(() => sent.length === 3, 'follow-up stat emitted');
+    await secondFinished;
+    await secondSent;
+    fc.advance(0);
+    await thirdSent;
     expect(statCalls).toBe(3);
     expect(maxConcurrent).toBe(1);
     expect(sent[2]).toEqual({ path: p, exists: true, size: 3, mtime: 3 });
@@ -263,7 +322,8 @@ describe('watch session', () => {
     gate = new Promise<void>((r) => (release = r));
     const fourthFinished = new Promise<void>((r) => (onStatFinished = r));
     fake.fire(d, 'live.txt');
-    await until(() => statCalls === 4, 'fourth stat started');
+    fc.advance(0);
+    expect(statCalls).toBe(4);
     s.close();
     release();
     await fourthFinished;
@@ -279,46 +339,45 @@ describe('watch session', () => {
     const fixed = new Date(1_700_000_000_000);
     utimesSync(p, fixed, fixed);
 
-    // Part 1: mode-only change (0644 -> 0755) with identical dev, ino, ctimeMs, mtimeMs, size
-    // (simulating a coarse ctime tick on Linux/tmpfs/HFS+).
     const base = statSync(p);
     let mode = 0o100644;
+    let ctimeMs = base.ctimeMs;
     const synthStat = (): Stats =>
       Object.assign(Object.create(Object.getPrototypeOf(base)), base, {
         mode,
         dev: base.dev,
         ino: base.ino,
-        ctimeMs: base.ctimeMs,
+        ctimeMs,
         mtimeMs: base.mtimeMs,
         size: base.size,
       });
-    const modeSession = session({ stat: async (x) => entryOf(x, synthStat()) });
-    await modeSession.s.add(p);
-    expect(modeSession.sent).toHaveLength(1);
-    const stamp644 = modeSession.sent[0]!.stamp;
+    const fc = fakeClock();
+    const { s, sent, fake, nextSent } = session({ clock: fc.clock, stat: async (x) => entryOf(x, synthStat()) });
+    await s.add(p);
+    expect(sent).toHaveLength(1);
+    const stamp644 = sent[0]!.stamp;
     expect(stamp644).toMatch(/^[0-9a-f]{32}$/);
 
+    // Part 1: mode-only change (0644 -> 0755) with identical dev, ino, ctimeMs, mtimeMs, size
+    // (simulating a coarse ctime tick on Linux/tmpfs/HFS+).
     mode = 0o100755;
-    modeSession.fake.fire(d, 'script.sh');
-    await until(() => modeSession.sent.length === 2, 'mode-only change emitted');
-    expect(modeSession.sent[1]).toMatchObject({ path: p, exists: true, size: 4, mtime: fixed.getTime() });
-    expect(modeSession.sent[1]!.stamp).not.toBe(stamp644);
-    modeSession.s.close();
+    const modeEvent = nextSent();
+    fake.fire(d, 'script.sh');
+    fc.advance(0);
+    await modeEvent;
+    expect(sent[1]).toMatchObject({ path: p, exists: true, size: 4, mtime: fixed.getTime() });
+    const stamp755 = sent[1]!.stamp;
+    expect(stamp755).not.toBe(stamp644);
 
-    // Part 2: in-place same-length rewrite with restored mtime on disk (same inode, size, mtime).
-    const diskSession = session({ stat: async (x) => entryOf(x, statSync(x)) });
-    await diskSession.s.add(p);
-    expect(diskSession.sent).toHaveLength(1);
-    const before = diskSession.sent[0]!;
-    const inoBefore = statSync(p, { bigint: true }).ino;
-    writeFileSync(p, 'BBBB');
-    utimesSync(p, fixed, fixed);
-    expect(statSync(p, { bigint: true }).ino).toBe(inoBefore);
-    diskSession.fake.fire(d, 'script.sh');
-    await until(() => diskSession.sent.length === 2, 'in-place same-length rewrite emitted');
-    expect(diskSession.sent[1]).toMatchObject({ path: p, exists: true, size: before.size, mtime: before.mtime });
-    expect(diskSession.sent[1]!.stamp).not.toBe(before.stamp);
-    diskSession.s.close();
+    // Part 2: in-place same-length rewrite with restored mtime (same dev, ino, mode, size, mtimeMs; only ctimeMs advances).
+    ctimeMs = base.ctimeMs + 1;
+    const rewriteEvent = nextSent();
+    fake.fire(d, 'script.sh');
+    fc.advance(0);
+    await rewriteEvent;
+    expect(sent[2]).toMatchObject({ path: p, exists: true, size: 4, mtime: fixed.getTime() });
+    expect(sent[2]!.stamp).not.toBe(stamp755);
+    s.close();
   });
 });
 

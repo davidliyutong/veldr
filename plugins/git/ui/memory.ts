@@ -6,8 +6,10 @@
 // Only the commit draft and Amend choice here also survive a page reload.
 
 import { useCallback, useEffect } from 'react';
-import { createStore, useStore } from 'zustand';
+import { createStore, useStore as useZustandStore } from 'zustand';
+import type { PluginContext } from '@host/services';
 import type { Selection } from '@host/tree';
+import { useStore } from '@host/windowState';
 import { readPersistent, restoreRecord, useRememberedState, writePersistent } from '@workspace/ui/persistentState';
 import { gitApi, type Change, type Commit, type Ref, type Stash } from './api';
 import { repoKey } from './discovery';
@@ -99,7 +101,7 @@ function commitBox(scope: string) {
 export function useCommitDraft(m: string, root: string, head?: string) {
   const scope = repoKey(m, root);
   const store = panelMemory(m, root).commit;
-  const { draft, pending } = useStore(store);
+  const { draft, pending } = useZustandStore(store);
   const current = useCallback(() => kept.get(scope)?.commit === store && store.getState().draft === draft, [scope, store, draft]);
   const amend = draft.kind !== 'commit';
 
@@ -158,8 +160,29 @@ export function useKept<F extends Field>(m: string, root: string, field: F) {
 /** The repositories the panel last showed per machine and workspace
  * (innermost first, none outside repositories). */
 export const lastShown = new Map<string, string[]>();
-/** Simulate a reload in panel tests. Browser storage survives. */
+/** Clears in-memory panel state on plugin deactivation or test reload. Browser storage survives. */
 export function forgetPanels() {
   kept.clear();
   lastShown.clear();
+}
+
+/** Binds panel memory to the Git plugin's activation lifetime: removes
+ * `lastShown` entries when a machine leaves or changes identity, and clears
+ * all in-memory panel state on deactivation. */
+export function bindPanelMemory(ctx: PluginContext): void {
+  ctx.onDeactivate(
+    useStore.subscribe((next, prev) => {
+      if (next.machines === prev.machines || !lastShown.size) return;
+      for (const id of Object.keys(prev.machines)) {
+        const cur = next.machines[id];
+        const before = prev.machines[id];
+        if (cur && cur.kind === before?.kind && cur.target === before?.target) continue;
+        const prefix = `${id}\0`;
+        for (const place of [...lastShown.keys()]) {
+          if (place.startsWith(prefix)) lastShown.delete(place);
+        }
+      }
+    }),
+  );
+  ctx.onDeactivate(forgetPanels);
 }

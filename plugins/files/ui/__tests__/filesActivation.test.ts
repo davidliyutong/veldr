@@ -2,7 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Files } from 'lucide-react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { storage } from '@workspace/client-core/brand';
 import { isItem } from '@workspace/ui/contextMenu';
 import { FakeHub, settle } from '@test/hub';
@@ -13,7 +13,6 @@ import { t } from '@host/i18n';
 import { registerStandaloneRoute } from '@host/windowMode';
 import type { PluginDef } from '@host/contributions';
 import {
-  activateByEvent,
   FileDecorationsService,
   FileExplorerService,
   FileOpenerService,
@@ -26,7 +25,6 @@ import {
 import { definePlugins } from '../../../../renderer/src/plugin-host/registry';
 import { useStore } from '../../../../renderer/src/state/store';
 import { filesPlugin } from '../index';
-import { SCRATCH_STORAGE } from '../view';
 
 beforeEach(() => {
   const { values } = useSettings.getState();
@@ -68,7 +66,7 @@ it('keeps heavy editor/explorer/watch modules and CSS out of the static import c
   }
   const allStatic = [...paths].map((p) => (p.startsWith(srcRoot) ? p.slice(srcRoot.length + 1).replace(/\\/g, '/') : p));
   const forbidden =
-    /monaco|FilesPanel|EditorPane|ComparePane|ScratchPane|PropertiesDialog|MarkdownBody|^plugins\/files\/ui\/(?:(?:ops|tree|upload|gone)\.ts|files\.css)$/i;
+    /monaco|FilesPanel|EditorPane|ComparePane|PropertiesDialog|MarkdownBody|^plugins\/files\/ui\/(?:(?:ops|tree|upload|gone)\.ts|files\.css)$/i;
   expect(allStatic.filter((p) => forbidden.test(p))).toEqual([]);
 });
 
@@ -202,9 +200,12 @@ it('releases the explorer services on disable and restores them when the panel r
   const active = () => services.filter((token) => serviceRegistry.has<unknown>(token));
   await resolveService(FileExplorerService);
   expect(active()).toEqual(services);
+  const { useGoneFiles } = await import('../gone');
+  useGoneFiles.setState({ gone: { 'a\n/work/old.ts': true } });
   setEnabled(false);
   expect(serviceRegistry.has(FileOpenerService)).toBe(false);
   expect(active()).toEqual([]);
+  expect(useGoneFiles.getState().gone).toEqual({});
   setEnabled(true);
   expect(serviceRegistry.has(FileOpenerService)).toBe(true);
   expect(active()).toEqual([]);
@@ -225,8 +226,7 @@ it('releases the explorer services on disable and restores them when the panel r
   }
 });
 
-it('skips standalone routes and cancels the deferred scratchpad lookup if disabled during startup', async () => {
-  const read = vi.spyOn(storage, 'get');
+it('skips standalone routes and activates normally outside them', () => {
   const off = registerStandaloneRoute({
     id: 'test-standalone',
     match: () => ({ ok: '1' }),
@@ -239,14 +239,7 @@ it('skips standalone routes and cancels the deferred scratchpad lookup if disabl
     off();
     definePlugins([filesPlugin]);
     expect(serviceRegistry.has(FileOpenerService)).toBe(true);
-    setEnabled(false);
-    await activateByEvent('onStartupFinished');
-    expect(serviceRegistry.has(FileOpenerService)).toBe(false);
-    expect(read).not.toHaveBeenCalledWith(SCRATCH_STORAGE);
-    setEnabled(true);
-    expect(read).toHaveBeenCalledWith(SCRATCH_STORAGE);
   } finally {
     off();
-    read.mockRestore();
   }
 });

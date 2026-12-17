@@ -88,7 +88,13 @@ export function notifyUndoClose(
   ttl = undoMs(),
 ): number | undefined {
   if (ttl <= 0) return undefined;
-  const entry = recordUndo({ label: message, undo: onUndo, ttl, live: () => keptGroup(group) });
+  const entry = recordUndo({
+    label: message,
+    undo: onUndo,
+    ttl,
+    live: () => keptGroup(group),
+    onExpire: () => expire(Date.now()),
+  });
   groupEntries.set(group, entry);
   const id = useStore.getState().toast(message, {
     label: t('closed.undo'),

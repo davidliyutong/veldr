@@ -134,6 +134,12 @@ interface OutboundItem {
   readonly reject?: (err: Error) => void;
 }
 
+interface PoppedFrame {
+  readonly frame: Uint8Array;
+  readonly commit?: () => void;
+  readonly reject?: (err: Error) => void;
+}
+
 interface QueuedInbound {
   readonly data: Uint8Array;
   readonly aux: number;
@@ -441,7 +447,7 @@ class MuxStreamImpl implements MuxStream {
   }
 
   /** Only DATA bytes consume credit. OPEN and an empty FIN can always advance. */
-  popNextFrame(maxPayload: number): Uint8Array | null {
+  popNextFrame(maxPayload: number): PoppedFrame | null {
     const head = this.outbound[0];
     if (!head || this.state.phase !== 'active') return null;
     const type = head.kind === 'open' ? FrameType.OPEN : FrameType.DATA;
@@ -455,17 +461,29 @@ class MuxStreamImpl implements MuxStream {
     }
     head.offset += take;
     const payload = take === data.byteLength ? data : data.subarray(offset, head.offset);
-    if (head.offset < data.byteLength) return encodeFrame(type, FrameFlag.MORE, this.id, head.aux, payload);
+    if (head.offset < data.byteLength) {
+      return { frame: encodeFrame(type, FrameFlag.MORE, this.id, head.aux, payload) };
+    }
 
     this.outbound.shift();
     const frame = encodeFrame(type, head.fin ? FrameFlag.FIN : 0, this.id, head.aux, payload);
-    if (head.fin) {
-      const res = completeStreamLocalFin(this.state);
-      this.state = res.state;
-      if (res.retired) this.mux._retireStream(this.id);
-    }
-    head.resolve?.();
-    return frame;
+    const { fin, resolve, reject } = head;
+    return {
+      frame,
+      ...(fin || resolve
+        ? {
+            commit: () => {
+              if (fin) {
+                const res = completeStreamLocalFin(this.state);
+                this.state = res.state;
+                if (res.retired) this.mux._retireStream(this.id);
+              }
+              resolve?.();
+            },
+          }
+        : {}),
+      ...(reject ? { reject } : {}),
+    };
   }
 
   /** Updates cumulative monotonic peer credit; returns true if stream became sendable. */
@@ -931,10 +949,26 @@ export class Multiplexer {
     if (!finish) return;
     this.streams.delete(stream.id);
     this.readyStreams[stream.sendLane].delete(stream);
-    if (sendFrame && this.state.phase !== 'closed') {
-      this._sendControlFrame(encodeFrame(FrameType.CANCEL, 0, stream.id, code, encodeCancelReason(reason)));
+    let firstError: unknown;
+    let hasError = false;
+    try {
+      if (sendFrame && this.state.phase !== 'closed') {
+        this._sendControlFrame(encodeFrame(FrameType.CANCEL, 0, stream.id, code, encodeCancelReason(reason)));
+      }
+    } catch (err) {
+      firstError = err;
+      hasError = true;
+    } finally {
+      try {
+        finish();
+      } catch (err) {
+        if (!hasError) {
+          firstError = err;
+          hasError = true;
+        }
+      }
     }
-    finish();
+    if (hasError) throw firstError;
   }
 
   _retireStream(id: number): void {
@@ -965,7 +999,7 @@ export class Multiplexer {
 
   // ---- Scheduling & flushing
 
-  private popFromLaneQueue(lane: LaneClass): Uint8Array | null {
+  private popFromLaneQueue(lane: LaneClass): PoppedFrame | null {
     const q = this.readyStreams[lane];
     let scanned = 0;
     const total = q.size;
@@ -974,12 +1008,12 @@ export class Multiplexer {
       q.delete(stream);
       scanned++;
       if (stream.closed || !stream.hasSendableFrame()) continue;
-      const frame = stream.popNextFrame(this.maxPayload);
+      const popped = stream.popNextFrame(this.maxPayload);
       if (stream.hasSendableFrame()) {
         // Round-robin: rotate stream to back of its priority queue.
         q.add(stream);
       }
-      if (frame) return frame;
+      if (popped) return popped;
     }
     return null;
   }
@@ -994,29 +1028,33 @@ export class Multiplexer {
         // Control frames precede streams. A shared pipe additionally
         // prioritizes control streams and events over bulk traffic.
         let lane = writer;
-        let frame = (lane === 'control' ? this.controlFrames.shift() : undefined) ?? this.popFromLaneQueue(lane);
-        if (!frame && this.singlePipe) {
+        let popped: PoppedFrame | null =
+          lane === 'control' && this.controlFrames.length > 0 ? { frame: this.controlFrames.shift()! } : this.popFromLaneQueue(lane);
+        if (!popped && this.singlePipe) {
           lane = 'events';
-          frame = this.popFromLaneQueue(lane);
-          if (!frame && this.readyStreams.bulk.size) {
+          popped = this.popFromLaneQueue(lane);
+          if (!popped && this.readyStreams.bulk.size) {
             if (bulkSent >= this.singlePipeBulkBurst) {
               this.scheduleBulkContinuation();
               break;
             }
             lane = 'bulk';
-            frame = this.popFromLaneQueue(lane);
+            popped = this.popFromLaneQueue(lane);
             bulkSent++;
           }
         }
-        if (!frame) break;
-        this.framesSent[lane]++;
+        if (!popped) break;
         let ok: boolean;
         try {
-          ok = this.transport.lanes[lane].send(frame);
+          ok = this.transport.lanes[lane].send(popped.frame);
         } catch (err) {
-          this.close(err instanceof Error ? err.message : 'transport send error');
+          const reason = err instanceof Error ? err.message : 'transport send error';
+          popped.reject?.(new Error(`stream cancelled (${CancelCode.CANCELLED}): ${reason}`));
+          this.close(reason);
           break;
         }
+        this.framesSent[lane]++;
+        popped.commit?.();
         if (!ok) {
           this.writers[writer] = 'blocked';
           break;

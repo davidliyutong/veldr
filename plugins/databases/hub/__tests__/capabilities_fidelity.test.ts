@@ -199,6 +199,44 @@ describe('SQLite write capabilities, collations, STRICT BigInt and triggers', ()
     });
   });
 
+  test('shadow tables of virtual tables (FTS5) declare virtual_table read-only capability and reject writes', async () => {
+    const path = tempSqlite(`
+      CREATE VIRTUAL TABLE docs_fts USING fts5(title, body);
+      INSERT INTO docs_fts (title, body) VALUES ('Hello', 'World');
+    `);
+    const rw = sqlite(path, { readOnly: false });
+    for (const shadow of ['docs_fts_data', 'docs_fts_content', 'docs_fts_config'] as const) {
+      const page = databasesProtocol.actions.rows.result.parse(await rw.queryRows({ table: shadow }));
+      expect(page.readOnly).toBe(true);
+      expect(page.primaryKeys).toEqual([]);
+      expect(page.capabilities).toEqual({
+        insert: { allowed: false, reason: 'virtual_table' },
+        update: { allowed: false, reason: 'virtual_table' },
+        delete: { allowed: false, reason: 'virtual_table' },
+        deleteMany: { allowed: false, reason: 'virtual_table' },
+      });
+    }
+    await expect(rw.insertRow({ table: 'docs_fts_config', values: { k: 'x', v: 'y' } })).rejects.toMatchObject({
+      code: 'read_only',
+      status: 403,
+    });
+    await expect(
+      rw.updateRow({
+        table: 'docs_fts_config',
+        key: { k: 'version' },
+        original: { k: 'version', v: 4 },
+        changes: { v: 5 },
+      }),
+    ).rejects.toMatchObject({ code: 'read_only', status: 403 });
+    await expect(
+      rw.deleteRow({
+        table: 'docs_fts_config',
+        key: { k: 'version' },
+        original: { k: 'version', v: 4 },
+      }),
+    ).rejects.toMatchObject({ code: 'read_only', status: 403 });
+  });
+
   test('triggers are surfaced in capabilities.warnings and rolled back on conflict', async () => {
     const path = tempSqlite(`
       CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);

@@ -13,9 +13,11 @@ import { manifestBase } from '@host/manifest';
 import { ChatImportService } from '@host/services';
 import { ChatHeader } from './ChatHeader';
 import { chatHandTargets } from './handTargets';
+import { cancelHandoffSettles } from './handoff';
 import { chatImportApi } from './imports';
 import { chatManifest } from './manifest';
 import { agentName, brandKindIcon, chatMenu, kindIcon, kindsMenu, machineLabel, newChat, newTabTitle, startRename } from './ops';
+import { dropSources } from './source';
 import {
   agentsKnown,
   bindChatReads,
@@ -74,6 +76,10 @@ export function makeChatPlugin(ui: ChatPluginComponents): PluginDef {
     activate(ctx) {
       bindChatReads(ctx.signal);
       ctx.services.provide(ChatImportService, chatImportApi);
+      ctx.onDeactivate(() => {
+        cancelHandoffSettles();
+        dropSources();
+      });
     },
     panels: [{ ...chatManifest.panels[0], component: ui.ChatsPanel }],
     paneViews: {

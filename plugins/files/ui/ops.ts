@@ -47,7 +47,7 @@ import { isMac, keyLabel } from '@workspace/input/keys';
 import { renameKeyHint } from '@host/rowKeys';
 import * as L from '@host/layout';
 import { terms } from '@host/terminals';
-import { captureMachine, captureWrite, writeClaims } from '@host/writeContext';
+import { captureWrite, writeClaims } from '@host/writeContext';
 import { useStore, type ToastKind } from '@host/windowState';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
 import { copyWithFeedback, undoToast } from '@workspace/ui';
@@ -130,13 +130,12 @@ import {
 const toast = (msg: string, kind: ToastKind = 'error') => useStore.getState().toast(msg, undefined, undefined, kind);
 const mod = isMac ? 'cmd' : 'ctrl';
 
-/** Captures window write authority plus the destination (and optional source)
- * machine identity across confirmation dialogs and context menus. */
+/** Captures write authority for destination machine m (and optional paste
+ * source machine) across confirmation dialogs and context menus. */
 function captureTargetWrite(m: string, from?: string): () => boolean {
-  const write = captureWrite();
-  const dest = captureMachine(m);
-  const src = from && from !== m ? captureMachine(from) : undefined;
-  return () => write() && dest() && (!src || src());
+  const dest = captureWrite(m);
+  const src = from && from !== m ? captureWrite(from) : undefined;
+  return () => dest() && (!src || src());
 }
 /** The keys the tree takes, as menus show them. */
 export const treeKeys = {
@@ -533,7 +532,8 @@ export async function trash(m: string, paths: string[]) {
       message: t('files.confirm.trash', { what }),
       confirm: t('files.trash'),
     });
-    if (!ok || !permitted()) return;
+    if (!ok) return;
+    if (!permitted()) return void toast(t('files.error.targetChanged'));
   }
   let r: Result;
   try {
@@ -543,7 +543,7 @@ export async function trash(m: string, paths: string[]) {
     );
   } catch (e) {
     const code = (e as { code?: string }).code;
-    if (code === 'trash_unavailable') return remove(m, paths, t('files.confirm.noTrash'));
+    if (code === 'trash_unavailable') return removeAsked(m, paths, t('files.confirm.noTrash'), permitted);
     return toast(errorText(e));
   }
   const failed = Object.entries(r.failed ?? {});
@@ -557,7 +557,7 @@ export async function trash(m: string, paths: string[]) {
     undoToast(t('files.trashed', { what }), () => untrash(m, trashed, tree));
   }
   const noTrash = failed.filter(([, c]) => c === 'trash_unavailable').map(([p]) => p);
-  if (noTrash.length) return remove(m, noTrash, t('files.confirm.noTrash'));
+  if (noTrash.length) return removeAsked(m, noTrash, t('files.confirm.noTrash'), permitted);
   toastFailed(m, failed);
 }
 
@@ -598,7 +598,11 @@ async function untrash(m: string, trashed: ReadonlyArray<readonly [string, strin
 export async function remove(m: string, paths: string[], why?: string) {
   paths = topmost(paths);
   if (!paths.length) return;
-  const permitted = captureTargetWrite(m);
+  return removeAsked(m, paths, why, captureTargetWrite(m));
+}
+
+async function removeAsked(m: string, paths: string[], why: string | undefined, permitted: () => boolean) {
+  if (!permitted()) return void toast(t('files.error.targetChanged'));
   const what = paths.length === 1 ? baseName(paths[0]) : t('files.items', { n: paths.length });
   const ok = await confirmDialog({
     title: t('files.confirm.deleteTitle'),
@@ -606,7 +610,8 @@ export async function remove(m: string, paths: string[], why?: string) {
     confirm: t('files.delete'),
     danger: true,
   });
-  if (!ok || !permitted()) return;
+  if (!ok) return;
+  if (!permitted()) return void toast(t('files.error.targetChanged'));
   await attempt(m, () =>
     busy(
       () => t('files.busy.remove', { what: whatOf(paths) }),
@@ -737,13 +742,21 @@ async function clearPlaces(
   const failed = { ...r.failed };
   const noTrash = targets.filter((p) => failed[p] === 'trash_unavailable');
   if (noTrash.length) {
+    if (!permitted()) {
+      toast(t('files.error.targetChanged'));
+      return { trashed, failed, cancelled: true };
+    }
     const ok = await confirmDialog({
       title: t('files.confirm.deleteTitle'),
       message: t('files.confirm.noTrash') + ' ' + t('files.confirm.replaceDelete', { what: whatOf(noTrash) }),
       confirm: t('files.delete'),
       danger: true,
     });
-    if (!ok || !permitted()) return { trashed, failed, cancelled: true };
+    if (!ok) return { trashed, failed, cancelled: true };
+    if (!permitted()) {
+      toast(t('files.error.targetChanged'));
+      return { trashed, failed, cancelled: true };
+    }
     let d: Result;
     try {
       d = await filesApi.remove(m, noTrash);
@@ -769,9 +782,10 @@ async function clearPlaces(
 async function placeInto(m: string, paths: string[], dir: string, copy: boolean): Promise<Set<string> | undefined> {
   const tree = activeTree();
   const permitted = captureTargetWrite(m);
-  if (!permitted()) return;
+  if (!permitted()) return void toast(t('files.error.targetChanged'));
   const placing = await askPlacing(m, paths, dir, copy);
-  if (!placing || !permitted()) return undefined;
+  if (!placing) return undefined;
+  if (!permitted()) return void toast(t('files.error.targetChanged'));
   const { plain, beside, replaced } = placing;
   const sources = [...plain, ...beside];
   let trashed: Array<readonly [string, string]> = [];
@@ -786,6 +800,7 @@ async function placeInto(m: string, paths: string[], dir: string, copy: boolean)
         const cleared = await clearPlaces(m, replaced, permitted);
         trashed = cleared.trashed;
         if (cleared.cancelled || !permitted()) {
+          if (!cleared.cancelled) toast(t('files.error.targetChanged'));
           const err = new Error('cancelled');
           err.name = 'AbortError';
           throw err;
@@ -1187,7 +1202,9 @@ function treeMenu(m: string, paths: string[], isDir: (p: string) => boolean, el?
       label,
       hint: treeKeys.paste(),
       run: () => {
-        if (permitted() && useFileClipboard.getState() === clipboard) void paste(m, dir);
+        if (useFileClipboard.getState() !== clipboard) return;
+        if (!permitted()) return void toast(t('files.error.targetChanged'));
+        void paste(m, dir);
       },
     });
     // A cut not wanted any more: nothing moves (Escape does it too).

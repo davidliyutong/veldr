@@ -1,16 +1,9 @@
 // @vitest-environment jsdom
-import { dispatchInput, fillInput } from '@workspace/ui/testing/input';
+import { fillInput } from '@workspace/ui/testing/input';
 import { describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import {
-  confirmCheckDialog,
-  confirmDialog,
-  editWorkspaceDialog,
-  newWorkspaceDialog,
-  saveAsDialog,
-  useDialog,
-} from '@workspace/ui/dialogState';
+import { confirmCheckDialog, confirmDialog, editWorkspaceDialog, newWorkspaceDialog, useDialog } from '@workspace/ui/dialogState';
 import { completionParts, expandPath, folderProblem } from '../../lib/paths';
 import { ApiError } from '../../lib/api';
 import { useStore } from '../../state/store';
@@ -312,106 +305,6 @@ describe('workspace dialog', () => {
     });
     expect(host.querySelector('.dialog-body .picker-button')).toBeNull();
     await act(async () => useDialog.setState({ current: undefined }));
-    await unmount(root);
-  });
-});
-
-describe('save as dialog', () => {
-  const stat = (name: string, is_dir: boolean) => ({ name, is_dir, size: 3, mode: 0, mtime: 0 });
-  const folders: Record<string, { path: string; entries: ReturnType<typeof stat>[] }> = {
-    '/home/u': { path: '/home/u', entries: [stat('a.md', false), stat('notes', true), stat('.hidden', true)] },
-    '~': { path: '/home/u', entries: [stat('a.md', false), stat('notes', true), stat('.hidden', true)] },
-    '/home/u/notes': { path: '/home/u/notes', entries: [] },
-    '~/notes': { path: '/home/u/notes', entries: [] },
-  };
-  const mount = async () => {
-    vi.useFakeTimers();
-    useStore
-      .getState()
-      .setMachines([{ id: 'm', label: 'gpu', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: string) => {
-        const path = new URLSearchParams(url.split('?')[1]).get('path')!;
-        const f = folders[path];
-        return f
-          ? { ok: true, json: async () => ({ dir: { ...stat('x', true), path: f.path }, entries: f.entries }) }
-          : {
-              ok: false,
-              status: 404,
-              statusText: 'x',
-              json: async () => ({ error: 'not_found', message: `open ${path}: no such file or directory` }),
-            };
-      }),
-    );
-    const holder = document.createElement('div');
-    document.body.append(holder);
-    const root = createRoot(holder);
-    await act(async () => root.render(createElement(Dialogs)));
-    // Dialogs lie over the window: a portal to the body.
-    return { host: document.body, root };
-  };
-  const settle = () => act(async () => void (await vi.advanceTimersByTimeAsync(300)));
-  const click = (el: Element | null) => act(async () => (el as HTMLElement).click());
-  const nameField = (host: HTMLElement) => host.querySelector<HTMLInputElement>('[data-form="save-as"] > label input')!;
-  const folderField = (host: HTMLElement) => host.querySelector<HTMLInputElement>('.path-input-field')!;
-  const rows = (host: HTMLElement) => [...host.querySelectorAll('.save-as-row')].map((r) => r.textContent);
-  const shown = (host: HTMLElement) => [...host.querySelectorAll('.path-bar-crumb')].at(-1)?.getAttribute('data-path');
-  const save = () => document.querySelector<HTMLButtonElement>('.dialog-actions .primary')!;
-  const unmount = async (root: ReturnType<typeof createRoot>) => {
-    await act(async () => root.unmount());
-    vi.useRealTimers();
-    vi.unstubAllGlobals();
-  };
-
-  it('offers the name, its stem selected; browses the folder with the bar and its rows; takes a file’s name; resolves with the path', async () => {
-    const { host, root } = await mount();
-    let res!: ReturnType<typeof saveAsDialog>;
-    await act(async () => {
-      res = saveAsDialog('m', '/home/u', 'My notes.md');
-    });
-    await settle();
-    const name = nameField(host);
-    expect(name.value).toBe('My notes.md');
-    expect([name.selectionStart, name.selectionEnd]).toEqual([0, 8]);
-    expect(folderField(host).value).toBe('~');
-    // Folders first, hidden ones left out.
-    expect(rows(host)).toEqual(['notes', 'a.md']);
-    await click(host.querySelectorAll('.save-as-row')[1]);
-    expect(name.value).toBe('a.md');
-    expect(host.textContent).toContain('a.md is in this folder already');
-    await click(host.querySelector('.save-as-row'));
-    await settle();
-    expect(shown(host)).toBe('/home/u/notes');
-    expect(folderField(host).value).toBe('~/notes');
-    expect(host.textContent).not.toContain('already');
-    await click(host.querySelector('[data-path-up]'));
-    await settle();
-    expect(shown(host)).toBe('/home/u');
-    await click(save());
-    expect(await res).toBe('/home/u/a.md');
-    await unmount(root);
-  });
-
-  it('refuses a name with a slash and a folder that is not there; Cancel resolves with nothing', async () => {
-    const { host, root } = await mount();
-    let res!: ReturnType<typeof saveAsDialog>;
-    await act(async () => {
-      res = saveAsDialog('m', '/home/u', 'x.md');
-    });
-    await settle();
-    await fillInput(nameField(host), 'a/b');
-    expect(host.querySelector('.error')?.textContent).toContain('Not a file name');
-    expect(save().getAttribute('aria-disabled')).toBe('true');
-    await act(async () => {
-      dispatchInput(nameField(host), 'b.md');
-      dispatchInput(folderField(host), '/nope');
-    });
-    await settle();
-    expect(host.querySelector('.error')?.textContent).toBe('No such folder on the machine.');
-    expect(save().getAttribute('aria-disabled')).toBe('true');
-    await click([...document.querySelectorAll<HTMLButtonElement>('.dialog-actions button')].find((b) => b.textContent === 'Cancel')!);
-    expect(await res).toBeUndefined();
     await unmount(root);
   });
 });

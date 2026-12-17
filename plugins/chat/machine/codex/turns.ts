@@ -154,7 +154,13 @@ export class TurnController {
       await c.conn.call('turn/steer', params, signal);
     } catch (err) {
       // Its echo told it taken: the agent had it.
-      if (!this.host.turn.rejectSteer(msg.message)) return;
+      const rejected = this.host.turn.rejectSteer(msg.message);
+      if (rejected === 'told') return;
+      if (rejected === 'cancelling') {
+        this.host.emit(queuedEvent(msg, QueuedState.Cancelled, false));
+        if (err instanceof RpcError && (err.message.startsWith('no active turn') || this.host.turn.isActive)) return;
+        throw new ChatProtoError(callError(err));
+      }
       if (err instanceof RpcError && err.message.startsWith('no active turn')) {
         // The turn ended before the message reached it: it starts the
         // next, which this session told as its message.
@@ -256,9 +262,9 @@ export class TurnController {
     if (!keepQueue) {
       queue = this.host.queue;
       this.host.queue = [];
-      this.host.turn.setInterruptPolicy('cancel');
+      this.host.turn.cancel('cancel');
     } else {
-      this.host.turn.setInterruptPolicy('keep');
+      this.host.turn.cancel('keep');
     }
     const pend = this.host.takePending(keepQueue);
     const target = this.host.turn.seq;

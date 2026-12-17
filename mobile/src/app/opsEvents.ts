@@ -70,6 +70,7 @@ export interface OpsClientFactoryDeps extends AgentStatusDeps {
   readonly reviewOwner: () => HubPairingRecord | null;
   readonly onReviewStorageError: () => void;
   readonly updateMachines: (update: HubMachineState[] | HubMachineState) => void;
+  readonly onSettingsUpdate?: () => void;
   readonly acceptInbox: (machine: string, batch: ChatBatch<HubChatState> | { rev: number }) => ChatBatch<HubChatState> | undefined;
   readonly approvalProbe: PendingApprovalProbe;
   readonly layoutReloadTimers: Map<string, ReturnType<typeof setTimeout>>;
@@ -201,6 +202,12 @@ export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClie
         if (machineId && (payload.t === 'doc' || payload.t === 'changed')) {
           deps.markLayoutStale(machineId);
         }
+        return;
+      }
+
+      if (ev.event === 'settings.update') {
+        deps.onSettingsUpdate?.();
+        store.applyHubSettings(ev.data);
         return;
       }
 

@@ -3,7 +3,8 @@
 // @state-input mobile-sessions | A new pairing invalidates pending session and navigation reads
 // React subscribes to this controller via useMobileHub. A mount, a visit to
 // a pairing and a live transport can each end independently (see feature 53).
-import { activeNamespace, isSelected, pairingIdentity } from '../state/pairing.ts';
+import { onForgetClientScope } from '@workspace/client-core/clientScope';
+import { activeNamespace, hubScope, isSelected, pairingIdentity } from '../state/pairing.ts';
 import { ChatGaps } from '@workspace/conversation/chatRevisions';
 import { readChatBatch, readChatSnapshot } from '@workspace/conversation/wire';
 import {
@@ -197,6 +198,7 @@ export class MobileHubController {
     return 'session' in this.link ? this.link.session : null;
   }
   private syncGen = 0;
+  private settingsGen = 0;
   // An inbox read spans machines. Retiring one invalidates only its portion.
   private inboxRead?: Set<string>;
   // A missing full snapshot cannot be repaired by a push for one machine.
@@ -263,6 +265,9 @@ export class MobileHubController {
           rows.set(update.id, update);
           this.publishMachines([...rows.values()], update.id);
         }
+      },
+      onSettingsUpdate: () => {
+        this.settingsGen++;
       },
       reviewOwner: () => this.reviewOwner,
       approvalProbe: this.approvalProbe,
@@ -360,6 +365,11 @@ export class MobileHubController {
           const pairing = activeNamespace(state);
           return !!pairing && pairing.accountId !== LOCAL_ACCOUNT_ID && !!pairing.pushRoutingId;
         },
+      }),
+    );
+    cleanup.push(
+      onForgetClientScope((scope, origin) => {
+        if (origin === 'remote') this.dropRemovedPairing(scope);
       }),
     );
     this.attachBrowserListeners(cleanup);
@@ -461,6 +471,25 @@ export class MobileHubController {
       leaseExpiresAt: null,
     });
   };
+
+  /** Another window of this client removed a pairing: leave it here too, now,
+   * before any page can reopen a source outside every hub's scope. */
+  private dropRemovedPairing(scope: string): void {
+    const store = useMobileStore.getState();
+    const removed = store.pairings.find((p) => hubScope(p) === scope);
+    if (!removed) return;
+    const selected = isSelected(store, removed);
+    if (selected) {
+      this.disconnectActiveHub(true);
+      this.ops.replaceUncertainActions([]);
+    }
+    const rest = store.pairings.filter((p) => !samePairing(p, removed));
+    useMobileStore.getState().setPairings(rest);
+    if (selected) {
+      const next = preferredPairing(rest) ?? rest[0];
+      useMobileStore.getState().setActiveHub(next?.hubId ?? null, next?.nsKey);
+    }
+  }
 
   /** Connects to a paired Hub over WSS (in priority order) or Cloud-signaled WebRTC. */
   readonly connectToHub = async (pairing: HubPairingRecord, opts?: { readonly isReconnect?: boolean }): Promise<void> => {
@@ -597,8 +626,17 @@ export class MobileHubController {
       if (!current()) return;
 
       persistConnectedSession(this.storage, pairing, resolvedTransportKind, leaseExpires);
-      // The Hub's own name, as it tells it now (a pairing may have kept none).
+      // The Hub's own name and plugin switches, as it tells them now.
       void learnHubName(this.storage, this.ops, pairing, current);
+      const seenSettingsGen = this.settingsGen;
+      void this.ops
+        .call('hub.settings', {})
+        .promise.then((reply) => {
+          if (current() && reply.ok && this.settingsGen === seenSettingsGen) {
+            useMobileStore.getState().applyHubSettings(reply.result);
+          }
+        })
+        .catch(() => {});
 
       session.onClose((reason) => {
         if (!current()) return;

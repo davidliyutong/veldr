@@ -30,6 +30,42 @@ import { parseCompact, parseSide } from './mentions';
 import type { DisabledReason } from '@workspace/ui/disabled';
 import { showToast, undoToast } from '@workspace/ui/toast';
 
+interface QueuedFileRoles {
+  readonly attachedFiles: ReadonlyMap<string, FileSuggestion>;
+  readonly mentions: ReadonlyMap<string, FileSuggestion>;
+}
+
+const MAX_REMEMBERED_QUEUED_ROLES = 256;
+/** Remembers exact attachment vs mention roles for messages sent from this
+ * window, keyed by clientId, so editing a queued item restores original roles
+ * even with same-named files or literal typed `@name`. Bounded FIFO. */
+const rememberedQueuedRoles = new Map<string, QueuedFileRoles>();
+
+function storeQueuedRoles(clientId: string, roles: QueuedFileRoles): void {
+  rememberedQueuedRoles.delete(clientId);
+  if (roles.attachedFiles.size === 0 && roles.mentions.size === 0) return;
+  rememberedQueuedRoles.set(clientId, roles);
+  while (rememberedQueuedRoles.size > MAX_REMEMBERED_QUEUED_ROLES) {
+    const oldest = rememberedQueuedRoles.keys().next().value;
+    if (oldest === undefined) break;
+    rememberedQueuedRoles.delete(oldest);
+  }
+}
+
+function rememberQueuedRoles(clientId: string, attachedFiles: readonly FileSuggestion[], mentions: readonly FileSuggestion[]): void {
+  storeQueuedRoles(clientId, {
+    attachedFiles: new Map(attachedFiles.map((f) => [f.path, f])),
+    mentions: new Map(mentions.map((f) => [f.path, f])),
+  });
+}
+
+function takeQueuedRoles(clientId: string | undefined): QueuedFileRoles | undefined {
+  if (!clientId) return undefined;
+  const roles = rememberedQueuedRoles.get(clientId);
+  rememberedQueuedRoles.delete(clientId);
+  return roles;
+}
+
 /** Whether `@name` appears in `text` as a standalone mention token: at start or
  * after whitespace (`mentionAt`), followed by end-of-string or whitespace (`placeMention`). */
 function hasMentionToken(text: string, name: string): boolean {
@@ -261,6 +297,7 @@ export function useComposerSend({
     const attempt = sentReceipt.begin(source.m);
     if (!attempt) return;
     const { clientId } = attempt;
+    rememberQueuedRoles(clientId, sent.attachedFiles, sent.mentions);
     setPending(true);
     if (!attempt.retry) {
       const accept = prepareSend();
@@ -279,6 +316,7 @@ export function useComposerSend({
       .then(done, (e: unknown) => {
         if (deliveredRef.current?.(clientId)) return done();
         const unsure = unsureOf(e);
+        if (!unsure) rememberedQueuedRoles.delete(clientId);
         sentReceipt.reject(attempt, unsure);
         if (!live.current) return;
         setPending(false);
@@ -303,6 +341,7 @@ export function useComposerSend({
   const editQueued = (q: QueuedMessage) => {
     void run(async () => {
       const qText = blocksText(q.content);
+      const remembered = q.clientId ? rememberedQueuedRoles.get(q.clientId) : undefined;
       const linkNameCounts = new Map<string, number>();
       for (const b of q.content) {
         if (b.type === 'resource_link') linkNameCounts.set(b.name, (linkNameCounts.get(b.name) ?? 0) + 1);
@@ -316,8 +355,16 @@ export function useComposerSend({
         } else if (b.type === 'resource_link') {
           const path = pathFromFileUri(b.uri);
           if (path) {
-            if (linkNameCounts.get(b.name) === 1 && hasMentionToken(qText, b.name)) qMentions.push({ path, label: b.name });
-            else qLinks.push({ path, label: b.name });
+            const attached = remembered?.attachedFiles.get(path);
+            const mentioned = remembered?.mentions.get(path);
+            if (attached || mentioned) {
+              if (attached) qLinks.push(attached);
+              if (mentioned) qMentions.push(mentioned);
+            } else if (linkNameCounts.get(b.name) === 1 && hasMentionToken(qText, b.name)) {
+              qMentions.push({ path, label: b.name });
+            } else {
+              qLinks.push({ path, label: b.name });
+            }
           }
         }
       }
@@ -335,6 +382,7 @@ export function useComposerSend({
       if (!fits(promptContent(combined.text, combined.attachments, combined.mentions, combined.attachedFiles)))
         return fail(t('conversation.attach.promptTooLarge', { max: formatBytes(MAX_PROMPT) }));
       await source.cancelQueued(q.message);
+      if (q.clientId) rememberedQueuedRoles.delete(q.clientId);
       if (!live.current) {
         keepDraft(source, merge(draftOf(source)));
         return;
@@ -369,23 +417,31 @@ export function useComposerSend({
   // new messages (queued while a turn runs, else the next prompt).
   const turn = useRef({ working, queue: caps.queue });
   turn.current = { working, queue: caps.queue };
-  const requeue = async (items: readonly QueuedMessage[]) => {
-    for (const q of items) {
+  const requeue = async (items: readonly { q: QueuedMessage; roles?: QueuedFileRoles }[]) => {
+    for (const { q, roles } of items) {
+      const clientId = newClientId();
+      if (roles) storeQueuedRoles(clientId, roles);
       const d: Delivery | undefined = turn.current.working && turn.current.queue ? 'queue' : undefined;
-      await (d ? source.send(q.content, newClientId(), d) : source.send(q.content, newClientId()));
+      try {
+        await (d ? source.send(q.content, clientId, d) : source.send(q.content, clientId));
+      } catch (e: unknown) {
+        if (!unsureOf(e)) rememberedQueuedRoles.delete(clientId);
+        throw e;
+      }
     }
   };
 
   const withdrawQueued = (q: QueuedMessage) =>
     run(async () => {
       await source.cancelQueued(q.message);
-      undoToast(t('conversation.queued.withdrawn'), () => requeue([q]));
+      const roles = takeQueuedRoles(q.clientId);
+      undoToast(t('conversation.queued.withdrawn'), () => requeue([{ q, roles }]));
     });
 
   const clearAllQueued = () => {
     const items = [...queued];
     void Promise.allSettled(items.map((q) => source.cancelQueued(q.message))).then((results) => {
-      const done = items.filter((_, i) => results[i]!.status === 'fulfilled');
+      const done = items.filter((_, i) => results[i]!.status === 'fulfilled').map((q) => ({ q, roles: takeQueuedRoles(q.clientId) }));
       if (done.length) undoToast(t('conversation.queued.cleared', { n: done.length }), () => requeue(done));
       if (!live.current) return;
       const firstErr = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');

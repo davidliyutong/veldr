@@ -426,43 +426,43 @@ export function parseChildMessage(content: string): { sender: string; content: s
   return { sender, content: m[2]!.trim() };
 }
 
-export type SubagentTerminalStatus = 'completed' | 'failed' | 'cancelled';
+type SubagentTerminalStatus = 'completed' | 'failed' | 'cancelled';
 
 /** Mutually exclusive task completion phases of a tracked subagent.
  * Recorded separately from parent receipt delivery (ParentReceiptState). */
-export type SubagentTaskState =
+type SubagentTaskState =
   | { readonly phase: 'running'; readonly finalResponse: boolean }
   | { readonly phase: 'completing' }
   | { readonly phase: 'settled'; readonly status: SubagentTerminalStatus };
 
-export function createSubagentTaskState(): SubagentTaskState {
+function createSubagentTaskState(): SubagentTaskState {
   return { phase: 'running', finalResponse: false };
 }
 
-export function isSubagentActive(state: SubagentTaskState): boolean {
+function isSubagentActive(state: SubagentTaskState): boolean {
   return state.phase !== 'settled';
 }
 
-export function subagentStatus(state: SubagentTaskState): 'in_progress' | SubagentTerminalStatus {
+function subagentStatus(state: SubagentTaskState): 'in_progress' | SubagentTerminalStatus {
   return state.phase === 'settled' ? state.status : 'in_progress';
 }
 
-export function markSubagentFinalResponse(state: SubagentTaskState): SubagentTaskState {
+function markSubagentFinalResponse(state: SubagentTaskState): SubagentTaskState {
   if (state.phase !== 'running' || state.finalResponse) return state;
   return { phase: 'running', finalResponse: true };
 }
 
-export function beginSubagentCompletion(state: SubagentTaskState): { readonly state: SubagentTaskState; readonly started: boolean } {
+function beginSubagentCompletion(state: SubagentTaskState): { readonly state: SubagentTaskState; readonly started: boolean } {
   if (state.phase !== 'running') return { state, started: false };
   return { state: { phase: 'completing' }, started: true };
 }
 
-export function finishSubagentCompletion(state: SubagentTaskState): SubagentTaskState {
+function finishSubagentCompletion(state: SubagentTaskState): SubagentTaskState {
   if (state.phase !== 'completing') return state;
   return { phase: 'settled', status: 'completed' };
 }
 
-export function settleSubagentTask(
+function settleSubagentTask(
   state: SubagentTaskState,
   status: SubagentTerminalStatus,
 ): { readonly state: SubagentTaskState; readonly changed: boolean } {
@@ -470,41 +470,9 @@ export function settleSubagentTask(
   return { state: { phase: 'settled', status }, changed: true };
 }
 
-/** Mutually exclusive parent receipt delivery states for a tracked subagent,
- * independent of task completion (SubagentTaskState). */
-export type ParentReceiptState =
-  | { readonly status: 'none' }
-  | { readonly status: 'sent'; readonly message: string }
-  | { readonly status: 'received'; readonly message: string };
-
-export function createParentReceiptState(): ParentReceiptState {
-  return { status: 'none' };
-}
-
-export function hasParentReceipt(state: ParentReceiptState): boolean {
-  return state.status !== 'none';
-}
-
-/** Records that the child's `send_message` to the parent completed.
- * Never regresses an already-received parent receipt. */
-export function recordChildReceiptSent(
-  state: ParentReceiptState,
-  message: string,
-): { readonly state: ParentReceiptState; readonly changed: boolean } {
-  if (state.status !== 'none') return { state, changed: false };
-  return { state: { status: 'sent', message }, changed: true };
-}
-
-/** Records that the parent transcript received the child's SYSTEM_MESSAGE.
- * Upgrades `none` or `sent` to `received`; idempotent once received. */
-export function recordParentReceiptReceived(
-  state: ParentReceiptState,
-  message: string,
-): { readonly state: ParentReceiptState; readonly changed: boolean } {
-  if (state.status === 'received') return { state, changed: false };
-  const resolved = message || (state.status === 'sent' ? state.message : '');
-  return { state: { status: 'received', message: resolved }, changed: true };
-}
+/** Whether a parent receipt has been observed (via child send_message or
+ * parent SYSTEM_MESSAGE), tracked independently of SubagentTaskState. */
+type ParentReceiptState = 'none' | 'recorded';
 
 interface PendingChildTool {
   id: string;
@@ -657,7 +625,7 @@ export class AgySubagentTracker implements SessionObserver {
         tailer: null,
         pendingTools: [],
         task: createSubagentTaskState(),
-        receipt: createParentReceiptState(),
+        receipt: 'none',
         startedMs: now,
         startedAt: new Date(now).toISOString(),
         tokens: 0,
@@ -718,7 +686,7 @@ export class AgySubagentTracker implements SessionObserver {
         }
       } else if (
         (!sub.childId && sub.acpCompleted) ||
-        hasParentReceipt(sub.receipt) ||
+        sub.receipt === 'recorded' ||
         (sub.task.finalResponse && sub.pendingTools.length === 0)
       ) {
         this.completeSubagent(sub);
@@ -834,7 +802,7 @@ export class AgySubagentTracker implements SessionObserver {
       const sub = this.byChildId.get(msg.sender);
       if (sub) {
         if (clipped && !sub.summary) sub.summary = clipped;
-        sub.receipt = recordParentReceiptReceived(sub.receipt, clipped).state;
+        sub.receipt = 'recorded';
         this.completeSubagent(sub);
       } else if (this.earlyReports.size < MAX_SUBAGENTS) {
         this.earlyReports.set(msg.sender, clipped);
@@ -858,7 +826,7 @@ export class AgySubagentTracker implements SessionObserver {
     if (earlySummary !== undefined) {
       this.earlyReports.delete(childId);
       if (earlySummary && !sub.summary) sub.summary = earlySummary;
-      sub.receipt = recordParentReceiptReceived(sub.receipt, earlySummary).state;
+      sub.receipt = 'recorded';
       this.completeSubagent(sub);
       return;
     }
@@ -918,7 +886,7 @@ export class AgySubagentTracker implements SessionObserver {
       // its reply to the parent, we can mark it completed right away.
       if (tcs.length === 0 && sub.pendingTools.length === 0) {
         sub.task = markSubagentFinalResponse(sub.task);
-        if (sub.task.phase === 'running' && hasParentReceipt(sub.receipt)) {
+        if (sub.task.phase === 'running' && sub.receipt === 'recorded') {
           this.completeSubagent(sub);
         }
       }
@@ -932,7 +900,7 @@ export class AgySubagentTracker implements SessionObserver {
       this.emitChild(sub, pending.id, next);
       if (pending.sentMessageToParent && next.status === 'completed') {
         const clipped = clip(pending.sentMessageToParent, MAX_SUMMARY_CHARS);
-        sub.receipt = recordChildReceiptSent(sub.receipt, clipped).state;
+        sub.receipt = 'recorded';
         if (!sub.summary) sub.summary = clipped;
       }
     }

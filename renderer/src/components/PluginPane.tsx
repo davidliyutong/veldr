@@ -1,6 +1,6 @@
 // The body of a plugin's pane (core/layout.ts PluginLeaf), drawn by the
-// plugin that made it (renderer/src/plugin-host); while that plugin is off or
-// unknown to this version the pane says so and keeps its place.
+// plugin that made it (renderer/src/plugin-host); while that plugin is off, or
+// this version lacks it or its view, the pane says so and keeps its place.
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Eye, Puzzle } from 'lucide-react';
 import { enablePlugin } from '../plugin-host/switch';
@@ -9,17 +9,18 @@ import { registerPane } from '@workspace/terminal/panes';
 import { useStore } from '../state/store';
 import * as L from '../core/layout';
 import {
-  allPlugins,
   ensurePluginLoaded,
   findPanel,
-  isPluginPending,
   leafView,
   paneView,
+  paneViewState,
   PANEL_VIEW,
+  pluginName,
   useActivePlugins,
   useViewsOf,
+  type PaneViewState,
 } from '../plugin-host/registry';
-import { FileWatchService, isPluginSuspended, useService, type FileWatchApi } from '../plugin-host/platform';
+import { FileWatchService, useService, type FileWatchApi } from '../plugin-host/platform';
 import { t } from '../i18n';
 import { errorText } from '../lib/api';
 import { EmptyState, ErrorState, LoadingState } from '@workspace/ui/States';
@@ -29,12 +30,6 @@ import { PluginBoundary } from '../plugin-host/PluginBoundary';
 
 /** The key a pane's header finds its body's store by. */
 export const paneHeaderKey = (m: string, pane: string) => `${m}\u0000${pane}`;
-
-/** A plugin's name as the user reads it (its id when it has none). */
-export function pluginName(id: string): string {
-  const p = allPlugins().find((x) => x.id === id);
-  return p ? t(p.title) : id;
-}
 
 export const PluginPane = memo(function PluginPane({
   m,
@@ -55,7 +50,7 @@ export const PluginPane = memo(function PluginPane({
   const ref = useRef<HTMLDivElement>(null);
   // Re-rendered when a plugin is turned on or off, or finishes lazy-loading.
   useActivePlugins();
-  const { def, on } = paneView(view.plugin, view.kind, m);
+  const state = paneViewState(view, m);
   const viewRef = useRef(view);
   viewRef.current = view;
   useEffect(
@@ -63,9 +58,9 @@ export const PluginPane = memo(function PluginPane({
       registerPane(m, pane, {
         focus: () => {
           const cur = viewRef.current;
-          const { def: curDef, on: curOn } = paneView(cur.plugin, cur.kind, m);
-          if (curOn && curDef?.focus) {
-            curDef.focus(m, pane, cur);
+          const now = paneViewState(cur, m);
+          if (now.kind === 'shown' && now.def.focus) {
+            now.def.focus(m, pane, cur);
             return;
           }
           const el = ref.current;
@@ -74,9 +69,7 @@ export const PluginPane = memo(function PluginPane({
       }),
     [m, pane],
   );
-  const Body = on ? def?.component : undefined;
-  const suspended = !!def && isPluginSuspended(view.plugin);
-  const loading = on && !Body && isPluginPending(view.plugin);
+  const loading = state.kind === 'loading';
   // A plugin whose code could not be fetched (offline, a hub restarted
   // with another build) says so and offers to try again, never a blank pane.
   const [failed, setFailed] = useState<string>();
@@ -102,15 +95,15 @@ export const PluginPane = memo(function PluginPane({
   useLayoutEffect(() => registerPaneHeader(paneHeaderKey(m, pane), header), [m, pane, header]);
   return (
     <div ref={ref} className="plugin-pane" tabIndex={-1} onMouseDownCapture={activate} onFocusCapture={activate}>
-      {Body || suspended ? (
+      {state.kind === 'shown' || state.kind === 'suspended' ? (
         <PluginBoundary plugin={pluginName(view.plugin)} pluginId={view.plugin} resetKey={JSON.stringify(view)}>
-          {Body && (
+          {state.kind === 'shown' && (
             <PaneHeaderSlot.Provider value={header}>
-              <Body m={m} pane={pane} view={view} focused={focused} shown={shown} />
+              <state.def.component m={m} pane={pane} view={view} focused={focused} shown={shown} />
             </PaneHeaderSlot.Provider>
           )}
         </PluginBoundary>
-      ) : loading ? (
+      ) : state.kind === 'loading' ? (
         failed !== undefined ? (
           <ErrorState onRetry={() => setAttempt((n) => n + 1)}>
             {t('plugins.paneLoadFailed', { plugin: pluginName(view.plugin), error: failed })}
@@ -119,31 +112,52 @@ export const PluginPane = memo(function PluginPane({
           <LoadingState />
         )
       ) : (
-        // Off, or of a plugin this version lacks: why, and the next step
-        // (turn it on; a pane of an unknown plugin can only be closed).
-        <div className="plugin-pane-off">
-          <EmptyState
-            icon={<Puzzle />}
-            action={
-              def
-                ? {
-                    label: t('plugins.paneTurnOn', { plugin: pluginName(view.plugin) }),
-                    onPress: () =>
-                      void enablePlugin(view.plugin, m).then((error) => {
-                        if (error) useStore.getState().toast(error, undefined, undefined, 'error');
-                      }),
-                  }
-                : undefined
-            }
-            secondary={{ label: t('command.pane.close'), onPress: () => void actions.closePane(m, pane) }}
-          >
-            {t(def ? 'plugins.paneOff' : 'plugins.paneUnknown', { plugin: pluginName(view.plugin) })}
-          </EmptyState>
-        </div>
+        <PaneAbsent m={m} pane={pane} plugin={view.plugin} state={state} />
       )}
     </div>
   );
 });
+
+/** Why a plugin cannot draw its pane here, and the next step: turn the
+ * plugin on, or close a pane this version cannot show. */
+function PaneAbsent({
+  m,
+  pane,
+  plugin,
+  state,
+}: {
+  m: string;
+  pane: string;
+  plugin: string;
+  state: Extract<PaneViewState, { kind: 'off' | 'noView' | 'noPlugin' }>;
+}) {
+  const name = pluginName(plugin);
+  return (
+    <div className="plugin-pane-off">
+      <EmptyState
+        icon={<Puzzle />}
+        action={
+          state.kind === 'off'
+            ? {
+                label: t('plugins.paneTurnOn', { plugin: name }),
+                onPress: () =>
+                  void enablePlugin(plugin, m).then((error) => {
+                    if (error) useStore.getState().toast(error, undefined, undefined, 'error');
+                  }),
+              }
+            : undefined
+        }
+        secondary={{ label: t('command.pane.close'), onPress: () => void actions.closePane(m, pane) }}
+      >
+        {state.kind === 'off'
+          ? t('plugins.paneOff', { plugin: name })
+          : state.kind === 'noView'
+            ? t('plugins.viewUnknown')
+            : t('plugins.paneUnknown', { plugin: name })}
+      </EmptyState>
+    </div>
+  );
+}
 
 interface TitleProps {
   m: string;

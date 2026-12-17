@@ -82,6 +82,7 @@
     "./useWheelStep": "./src/ui/useWheelStep.ts",
     "./validation": "./src/ui/validation.ts",
     "./locale": "./src/i18n/selection.ts",
+    "./cloudErrors": "./src/i18n/cloudErrors.ts",
     "./kit.en": "./src/i18n/kit.en.ts",
     "./kit.renderer": "./src/i18n/kit.renderer.ts",
     "./kit": "./src/i18n/kit.ts",

@@ -384,14 +384,32 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       const settingsFile = ctx.settings.path;
       const dbPath = opts.dbPath ?? (settingsFile ? hubDBBeside(settingsFile, 'settings') : '');
       const configDir = opts.configRepoDir ?? (settingsFile ? join(dirname(settingsFile), 'collab-config') : '');
-      const store = new CollabStore({ dbPath, hubId: opts.hubId, now: opts.now });
+      const store = new CollabStore({
+        dbPath,
+        hubId: opts.hubId,
+        now: opts.now,
+        onRetention: (timestamp) => noteRetention(timestamp),
+      });
       const configRepo = configDir ? new ManagedConfigRepo(configDir, opts.now) : undefined;
 
       // On-demand retention pruning: arm one single-shot timer ONLY while at
-      // least one unexpired message or closed session exists, scheduled for the
-      // earliest expiry across both.
-      let earliestExpiry: number | undefined;
+      // least one unexpired message or closed session exists (earliest expiry),
+      // or after a transient storage failure (exponential backoff until
+      // recovery). Distinguishes "confirmed no records" from "lookup failed".
+      const RETENTION_RETRY_INITIAL_MS = 60_000;
+      const RETENTION_RETRY_MAX_MS = 60 * 60_000;
+      type RetentionSchedule =
+        | { readonly kind: 'idle' }
+        | { readonly kind: 'expiry'; readonly at: number }
+        | { readonly kind: 'retry'; readonly at: number; readonly backoffMs: number };
+
+      let schedule: RetentionSchedule = { kind: 'idle' };
       let hasRetainedRecords = false;
+
+      const scheduleRetry = () => {
+        const backoffMs = schedule.kind === 'retry' ? Math.min(schedule.backoffMs * 2, RETENTION_RETRY_MAX_MS) : RETENTION_RETRY_INITIAL_MS;
+        schedule = { kind: 'retry', at: now() + backoffMs, backoffMs };
+      };
 
       const findEarliestExpiry = (): number | undefined => {
         if (!hasRetainedRecords && (!dbPath || !existsSync(dbPath))) return undefined;
@@ -413,17 +431,20 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
 
       const pruner = new PeriodicTask<unknown>({
         nextDelay: () => {
-          if (earliestExpiry === undefined) return undefined;
+          if (schedule.kind === 'idle') return undefined;
+          if (schedule.kind === 'retry') return Math.max(1, schedule.at - now());
           // Retention queries delete rows with timestamp < now - MESSAGE_RETENTION_MS (strict <).
-          return Math.max(1, earliestExpiry - now() + 1);
+          return Math.max(1, schedule.at - now() + 1);
         },
         run: () => {
-          if (earliestExpiry === undefined || now() <= earliestExpiry) return;
-          earliestExpiry = findEarliestExpiry();
+          if (schedule.kind === 'idle') return;
+          if (schedule.kind === 'expiry' && now() <= schedule.at) return;
+          const next = findEarliestExpiry();
+          schedule = next === undefined ? { kind: 'idle' } : { kind: 'expiry', at: next };
         },
         onError: (e) => {
           ctx.logger(`collab retention: ${(e as Error).message}`);
-          earliestExpiry = undefined;
+          scheduleRetry();
         },
         ...(opts.pruneTimers ? { timers: opts.pruneTimers } : {}),
       });
@@ -432,8 +453,8 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       const noteRetention = (timestamp: number) => {
         hasRetainedRecords = true;
         const expiresAt = timestamp + MESSAGE_RETENTION_MS;
-        if (earliestExpiry === undefined || expiresAt < earliestExpiry) {
-          earliestExpiry = expiresAt;
+        if (schedule.kind === 'idle' || (schedule.kind === 'expiry' && expiresAt < schedule.at)) {
+          schedule = { kind: 'expiry', at: expiresAt };
           pruner.reschedule();
         }
       };
@@ -514,12 +535,6 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         mcpAttachGraceMs: opts.mcpAttachGraceMs,
         now: opts.now,
         broadcast: (data, machine = '', ownerUser) => {
-          if (data.kind === 'message') {
-            const msg = data.message as { createdAt?: unknown } | undefined;
-            noteRetention(typeof msg?.createdAt === 'number' ? msg.createdAt : now());
-          } else if (data.kind === 'session_ended' || data.kind === 'session_superseded') {
-            noteRetention(now());
-          }
           const kind = typeof data.kind === 'string' ? data.kind : '';
           const isPrivate = USER_PRIVATE_COLLAB_EVENTS.has(kind);
           if (!isPrivate && !ownerUser) {
@@ -1068,11 +1083,12 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       ctx.service('retention', async (signal) => {
         try {
           const diskEarliest = findEarliestExpiry();
-          if (diskEarliest !== undefined && (earliestExpiry === undefined || diskEarliest < earliestExpiry)) {
-            earliestExpiry = diskEarliest;
+          if (diskEarliest !== undefined && (schedule.kind === 'idle' || (schedule.kind === 'expiry' && diskEarliest < schedule.at))) {
+            schedule = { kind: 'expiry', at: diskEarliest };
           }
         } catch (e) {
           ctx.logger(`collab retention: ${(e as Error).message}`);
+          scheduleRetry();
         }
         pruner.start();
         await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));

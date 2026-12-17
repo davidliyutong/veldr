@@ -817,7 +817,7 @@ function claudeToolUse(b: Block, o: LineOut): void {
   const { v, ok } = typeof b.input === 'string' || b.input === undefined ? o.decode(b.input) : o.decoded(b.input.decoded);
   const input = isObj(v) ? v : {};
   if (b.name === 'TodoWrite') {
-    const entries = planEntries(input.todos, 'content', o);
+    const entries = planEntries(input.todos, 'content', o, { acceptCompletedBool: true });
     if (entries) o.update({ sessionUpdate: 'plan', entries });
     return;
   }

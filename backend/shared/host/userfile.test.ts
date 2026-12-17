@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { join } from 'node:path';
 import { extended } from '#shared/testdata/extended.ts';
+import { COMMIT_LOCK_NAME } from './filelock.ts';
 import {
   changedOnDisk,
   hooks,
@@ -39,7 +40,7 @@ test('a write replaces the file', () => {
     expect(got.data?.toString()).toBe(body);
     expect(got.sig).toEqual(sig);
   }
-  expect(fs.readdirSync(dir)).toHaveLength(1);
+  expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'settings.json']);
   const gone = read(join(dir, 'missing.json'));
   expect(gone.data).toBeNull();
   expect(gone.sig.exists).toBe(false);
@@ -52,7 +53,7 @@ test('creating a file never replaces a concurrent winner, even after validation'
   expect(() => write(path, 'second', { mode: 'create', beforeCommit })).toThrow(expect.objectContaining({ code: 'EEXIST' }));
   expect(() => write(path, 'second', { expected: missing })).toThrow('file changed');
   expect(fs.readFileSync(path, 'utf8')).toBe('first');
-  expect(fs.readdirSync(dir)).toEqual(['private.key']);
+  expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'private.key']);
 });
 
 test('creation neither publishes nor unlinks a substitute at the staging path', () => {
@@ -71,6 +72,7 @@ test('creation neither publishes nor unlinks a substitute at the staging path', 
   expect(
     fs
       .readdirSync(dir)
+      .filter((name) => name !== COMMIT_LOCK_NAME)
       .map((name) => fs.readFileSync(join(dir, name), 'utf8'))
       .sort(),
   ).toEqual(['original', 'substitute']);
@@ -103,7 +105,7 @@ test('a write is durable', () => {
   };
   expect(() => write(path, '{"a":2}')).toThrow('EINVAL');
   expect(read(path).data?.toString()).toBe('{"a":1}');
-  expect(fs.readdirSync(dir)).toHaveLength(1);
+  expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'vault.json']);
 });
 
 // A directory that cannot be flushed does not fail a write that replaced
@@ -138,7 +140,7 @@ test('a replacement can retain size and mtime, including during validation', () 
   expect(() => write(path, '[3]', { expected, beforeCommit, changed: () => new Error('stale') })).toThrow('stale');
   expect(sameSig(stat(path), expected)).toBe(false);
   expect(read(path).data?.toString()).toBe('[2]');
-  expect(fs.readdirSync(dir)).toEqual(['k.json']);
+  expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'k.json']);
 });
 
 // poll calls check until its signal ends.
@@ -431,7 +433,7 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
     } finally {
       fs.closeSync(old);
     }
-    expect(fs.readdirSync(dir)).toHaveLength(1);
+    expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'settings.json']);
     expect(read(join(dir, 'missing.json')).data).toBeNull();
   });
 

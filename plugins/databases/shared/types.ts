@@ -37,6 +37,7 @@ export {
   MAX_FILTERS,
   MAX_SORTS,
   MAX_QUERY_PARAM_BYTES,
+  parseSignedInt64,
   SQLITE_ROWID_COL,
   WriteDenyReason,
   WriteWarning,

@@ -79,9 +79,10 @@
 窄窗中可用“显示源码”和“显示 LaTeX Studio”来回切换，编辑时保留 PDF 和缩放。
 - **浏览器与端口转发**：浏览器标签页通过打开时才建立的端口转发显示机器 `localhost` 上的服务，还有固定在侧栏的 Web Apps 和相互隔离的身份（[32](docs/features/32-browser-and-ports.md)、[45](docs/features/45-web-apps.md)）。
 - **系统监控与任务管理器**：每台机器的 CPU、内存、GPU、网络、磁盘和进程树（[34](docs/features/34-system-monitor.md)）。
-- **白板**：标签页中的 Excalidraw 白板，由 Hub 保存（[51](docs/features/51-whiteboard.md)）。
+- **白板**：标签页中的 Excalidraw 白板，边画边由 Hub 保存（[51](docs/features/51-whiteboard.md)）。
+  所有窗口实时显示同一块板，同一时间只有一个窗口能画：同一个应用的其他窗口直接画就接管；正在画的窗口里这块板失去焦点后，另一台设备可以直接画，否则点**在这里画**接管。
+  关闭窗格、窗口或退出应用都不会询问白板，除非 Hub 连不上或存不上时还有笔画没存好；这期间白板只能查看。
   如果其他窗口修改了绑定的工作区，请核对刷新后的列表再试。
-  如果保存结果未确认，点击**核对已保存版本**可读取 Hub 上的白板，不会重复提交。
 - **数据库查看器**：可选插件：查看 PostgreSQL、MySQL 和 MongoDB 连接以及任意机器上 SQLite 文件中的表和数据行，开启编辑前保持只读。MySQL 仅允许编辑支持事务的表（[50](docs/features/50-database-viewer.md)）。
   切换 SQLite 文件后恢复只读。
   刷新数据页或关闭编辑后，需要重新确认删除。

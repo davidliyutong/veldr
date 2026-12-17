@@ -44,6 +44,21 @@ for (const file of ['renderer/vite.config.ts', 'renderer/build.ts']) {
       throw Error(file + ':' + line + ' use the plugin build catalog for ' + specifier);
   }
 }
+function checkSharedPackageTestFile(source: string, message: string) {
+  for (const { specifier, line } of extractImports(readFileSync(join(REPO_ROOT, source), 'utf8'))) {
+    const targetPath = specifier.startsWith('.') ? posix.join(posix.dirname(source), specifier) : specifier;
+    if (
+      specifier.startsWith('@host/') ||
+      specifier.startsWith('@test/') ||
+      targetPath.startsWith('renderer/') ||
+      targetPath.startsWith('plugins/')
+    ) {
+      console.error(source, line, message, specifier);
+      process.exitCode = 1;
+    }
+  }
+}
+
 for (const [name, lower] of Object.entries(layers)) {
   const root = 'packages/' + name;
   const pkg = JSON.parse(readFileSync(join(REPO_ROOT, root, 'package.json'), 'utf8'));
@@ -79,34 +94,10 @@ for (const [name, lower] of Object.entries(layers)) {
   }
   const testsDir = join(REPO_ROOT, root, '__tests__');
   for (const file of collectTsFiles(testsDir)) {
-    const source = root + '/__tests__/' + file;
-    for (const { specifier, line } of extractImports(readFileSync(join(REPO_ROOT, source), 'utf8'))) {
-      const targetPath = specifier.startsWith('.') ? posix.join(posix.dirname(source), specifier) : specifier;
-      if (
-        specifier.startsWith('@host/') ||
-        specifier.startsWith('@test/') ||
-        targetPath.startsWith('renderer/') ||
-        targetPath.startsWith('plugins/')
-      ) {
-        console.error(source, line, 'shared package tests cannot import renderer or plugins', specifier);
-        process.exitCode = 1;
-      }
-    }
+    checkSharedPackageTestFile(root + '/__tests__/' + file, 'shared package tests cannot import renderer or plugins');
   }
 }
-const packageSetup = 'packages/test-setup.ts';
-for (const { specifier, line } of extractImports(readFileSync(join(REPO_ROOT, packageSetup), 'utf8'))) {
-  const targetPath = specifier.startsWith('.') ? posix.join(posix.dirname(packageSetup), specifier) : specifier;
-  if (
-    specifier.startsWith('@host/') ||
-    specifier.startsWith('@test/') ||
-    targetPath.startsWith('renderer/') ||
-    targetPath.startsWith('plugins/')
-  ) {
-    console.error(packageSetup, line, 'shared package test setup cannot import renderer or plugins', specifier);
-    process.exitCode = 1;
-  }
-}
+checkSharedPackageTestFile('packages/test-setup.ts', 'shared package test setup cannot import renderer or plugins');
 
 // TypeScript paths resolve code outside a client's node_modules. They must
 // never grant a client more exports than a normal package import would.

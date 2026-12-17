@@ -191,7 +191,7 @@ for (const scenario of ['stdio', 'mcp', 'sdk', 'denied', 'capture', 'machine'] a
         }
         return;
       }
-      const first = await current();
+      let first = await current();
       if (scenario === 'sdk' || scenario === 'mcp') {
         const bottom = scenario === 'mcp';
         const panel = d.win.locator((bottom ? 'section.dock' : 'aside.panel') + '[data-panel="files"]');
@@ -211,8 +211,13 @@ for (const scenario of ['stdio', 'mcp', 'sdk', 'denied', 'capture', 'machine'] a
         target: first.target,
         plugins: expect.arrayContaining([expect.objectContaining({ id: 'files', enabled: true })]),
       });
+      let activityReply = await request('panes.activity', first.target);
+      if (!activityReply.ok && 'error' in activityReply && activityReply.error === 'unavailable') {
+        first = await current();
+        activityReply = await request('panes.activity', first.target);
+      }
       const activity = { ok: true, target: first.target, activity: [{ index: 0, kind: 'terminal', status: 'live' }] };
-      expect(await request('panes.activity', first.target)).toEqual(activity);
+      expect(activityReply).toEqual(activity);
       const capabilities = {
         'layout.read': true,
         'panes.activity': true,

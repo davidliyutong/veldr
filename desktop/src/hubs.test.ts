@@ -27,7 +27,7 @@ import {
   type Transport,
   type X25519KeyPair,
 } from '../../backend/shared/proto/hublink/index';
-import type { SafeStorage } from './unlockStore';
+import { writeAtomic, type SafeStorage } from './unlockStore';
 import {
   DEVICE_KEY_FILE,
   DeviceKeyStore,
@@ -817,7 +817,8 @@ test('explicit hub partition removal preserves other hubs and refuses symlinks',
 
 test('unreadable hub catalog (permission error, symlink, invalid UTF-8, or mid-cleanup corruption) preserves partitions', async () => {
   const work = { id: 'work', name: 'Work', pubkey: 'aa'.repeat(32), address: { kind: 'ssh' as const, target: 'work' } };
-  const modes: Array<'symlink' | 'dir' | 'invalid-utf8' | 'eacces'> = ['symlink', 'dir', 'invalid-utf8'];
+  const modes: Array<'symlink' | 'dir' | 'invalid-utf8' | 'eacces'> =
+    process.platform === 'win32' ? ['dir', 'invalid-utf8'] : ['symlink', 'dir', 'invalid-utf8'];
   if (process.platform !== 'win32' && process.getuid?.() !== 0) modes.push('eacces');
 
   for (const mode of modes) {
@@ -923,23 +924,35 @@ test('stale HubsStore writer and identical-bytes external replacement cannot ove
     }
   }
 
-  // 2. External atomic replacement with IDENTICAL JSON bytes (new inode) during detach or clear revokes cleanup.
-  for (const phase of ['detach', 'clear'] as const) {
+  // 2. External atomic replacement with IDENTICAL JSON bytes (new inode) right after rename (before read-back)
+  //    or during detach/clear revokes cleanup and invalidates the catalog snapshot.
+  for (const phase of ['before-readback', 'detach', 'clear'] as const) {
     const dir = await mkdtemp(join(tmpdir(), `hubs-same-bytes-${phase}-`));
     try {
       const observations: string[] = [];
-      const store = new HubsStore(dir, (d) => observations.push(d.outcome));
-      await store.upsert(work);
-      const part = join(dir, 'Partitions', 'hub-work');
-      await mkdir(part, { recursive: true });
-      await writeFile(join(part, 'sentinel'), 'kept');
-
+      let armBeforeReadback = false;
       const replaceWithIdenticalBytes = async () => {
         const bytes = await readFile(store.file, 'utf8');
         const tmp = `${store.file}.external`;
         await writeFile(tmp, bytes, { mode: 0o600 });
         await rename(tmp, store.file);
       };
+      const store = new HubsStore(
+        dir,
+        (d) => observations.push(d.outcome),
+        phase === 'before-readback'
+          ? async (file, body, random, beforeCommit) => {
+              const written = await writeAtomic(file, body, random, beforeCommit);
+              if (armBeforeReadback) await replaceWithIdenticalBytes();
+              return written;
+            }
+          : undefined,
+      );
+      await store.upsert(work);
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      await writeFile(join(part, 'sentinel'), 'kept');
+      armBeforeReadback = true;
 
       let cleared = 0;
       await store.remove('work', {
@@ -953,6 +966,7 @@ test('stale HubsStore writer and identical-bytes external replacement cannot ove
       });
       assert.equal(cleared, phase === 'clear' ? 1 : 0, phase);
       assert.equal(store.writable, false, phase);
+      assert.equal(store.status, 'invalid', phase);
       assert.ok(observations.includes('catalog_changed'), phase);
       assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept', phase);
     } finally {

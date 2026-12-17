@@ -277,6 +277,11 @@ describe('file', () => {
         headers: { Range: 'bytes=2-4', 'If-Range': etag },
       });
       expect([resumed.status, resumed.headers.get('Content-Range'), await resumed.text()]).toEqual([200, null, 'alpha']);
+      const lastModified = head.headers.get('Last-Modified')!;
+      const dateResumed = await tc.request('GET', `/api/m/local/file?${query({ path: at('proj/a.txt') })}`, {
+        headers: { Range: 'bytes=2-4', 'If-Range': lastModified },
+      });
+      expect([dateResumed.status, dateResumed.headers.get('Content-Range'), await dateResumed.text()]).toEqual([200, null, 'alpha']);
     } finally {
       await stopHub();
     }

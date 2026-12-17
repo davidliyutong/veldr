@@ -14,7 +14,7 @@ export function resetTransferTree(...sources: MachineState[]) {
   FakeUpload.reset();
   FakeUpload.reply = (url) => [200, { paths: [new URL(url, 'http://x').searchParams.get('path')] }];
   localStorage.clear();
-  useStore.setState({ toasts: [] });
+  useStore.setState({ connected: true, toasts: [] });
   useStore.getState().setMachines([readyMachine('m', { label: 'box' }), ...sources]);
   setClipboard(undefined);
   useTree.setState({ m: 'm', root: '/r', dirs: { '/r': { entries: [] } }, expanded: {}, selection: [], cursor: undefined });

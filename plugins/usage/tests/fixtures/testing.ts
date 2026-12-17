@@ -6,11 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
-import type { ActivePricing, PricingService } from '../../../pricing/hub/index.ts';
-import { bundledPricing, parsePrices, type UserPrice } from '../../../pricing/shared/index.ts';
+import { quoteAiCost, type ActivePricing, type PricingService } from '../../../pricing/hub/index.ts';
+import { bundledPricing, parsePrices, pricingKey, type UserPrice } from '../../../pricing/shared/index.ts';
 import type { VerifiedPricing } from '../../../pricing/shared/signed.ts';
 import { account, costReport, window, type Account, type CostParams, type CostReport, type LimitsParams } from '../../protocol.ts';
-import { jsonETag, priceRevision } from '../../hub/cost.ts';
 import { settings } from '../../hub/settings.ts';
 import { hubDBFile, Store } from '../../hub/store.ts';
 import { Usage, type Snapshot, type UsageDeps } from '../../hub/usage.ts';
@@ -82,6 +81,20 @@ export function fakePricing(
   const notify = () => {
     for (const fn of [...listeners]) fn();
   };
+  const active = (): ActivePricing => {
+    if (!state.enabled) return { enabled: false, key: 'disabled', version: '', revision: '' };
+    const snapshot = state.selected?.snapshot ?? bundledPricing;
+    const { key, revision } = pricingKey(snapshot, state.own);
+    return {
+      enabled: true,
+      snapshot,
+      ...(state.selected ? { selected: state.selected } : {}),
+      ...(state.own ? { own: state.own } : {}),
+      key,
+      version: snapshot.version,
+      revision,
+    };
+  };
   return {
     state,
     setLines(lines: readonly string[]) {
@@ -91,21 +104,8 @@ export function fakePricing(
     },
     notify,
     enabled: () => state.enabled,
-    active(): ActivePricing {
-      if (!state.enabled) return { enabled: false, key: 'disabled', version: '', revision: '' };
-      const snapshot = state.selected?.snapshot ?? bundledPricing;
-      const key = state.own ? snapshot.version + jsonETag('own', state.own) : snapshot.version;
-      return {
-        enabled: true,
-        snapshot,
-        ...(state.selected ? { selected: state.selected } : {}),
-        ...(state.own ? { own: state.own } : {}),
-        key,
-        version: snapshot.version,
-        revision: priceRevision(key),
-      };
-    },
-    aiCost: () => ({ costStatus: 'missing_price', costUsdMicros: 0, priceVersion: '' }),
+    active,
+    aiCost: (provider, model, inputTokens, outputTokens) => quoteAiCost(active(), provider, model, inputTokens, outputTokens),
     onChanged(fn: () => void) {
       listeners.add(fn);
       return () => listeners.delete(fn);
@@ -138,7 +138,7 @@ export function testUsage(
   const env = { ready: o.ready ?? ['local'], disabled: o.disabled ?? [] };
   const u = new Usage({
     settings: st,
-    pricing: o.pricing,
+    pricing: o.pricing ?? fakePricing(),
     limits: async (m, p) => f.limits(m, p),
     cost: async (m, p, signal) => f.cost(m, p, signal),
     ready: () => env.ready,

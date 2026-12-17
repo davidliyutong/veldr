@@ -20,6 +20,18 @@ function scenarios(root: string, dir: string) {
     .filter((path) => pluginScenario(path) || sharedScenario.test(path));
 }
 
+function desktopPluginScenarios(root: string) {
+  const pluginsDir = join(root, 'plugins');
+  if (!existsSync(pluginsDir)) return [];
+  const out: string[] = [];
+  for (const entry of readdirSync(pluginsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!entry.isDirectory()) continue;
+    if (!existsSync(join(pluginsDir, entry.name, 'desktop'))) continue;
+    out.push(...scenarios(root, 'plugins/' + entry.name + '/tests'));
+  }
+  return out.sort();
+}
+
 export function pluginImpact(files: string[], root = REPO_ROOT) {
   const paths = new Map<string, string[]>();
   for (const file of files) {
@@ -149,7 +161,7 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
     )
       add(
         file,
-        'make tokens && (cd backend && bun test scripts/contributions.test.ts scripts/ownership.test.ts kernel/config/keybindings) && pnpm -C renderer test plugins keys i18n highlight',
+        'make tokens && (cd backend && bun test scripts/contributions.test.ts scripts/ownership.test.ts kernel/config/keybindings) && pnpm -C renderer test plugins keys i18n && pnpm -C renderer test:packages highlight fileLanguage keys',
         'Verify host assembly, keyboard defaults, command owners, shared languages and lazy panel discovery.',
       );
     if (
@@ -194,7 +206,6 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
       );
     if (
       file === 'scripts/layout-client.ts' ||
-      file.startsWith('plugins/inspection/') ||
       file === 'desktop/src/pluginHost.ts' ||
       file === 'backend/kernel/access/routes.ts' ||
       file === 'backend/kernel/hublink/server/types.ts' ||
@@ -203,15 +214,10 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
       file === 'desktop/src/main/ipc.ts' ||
       file === 'desktop/src/preload.ts' ||
       file === 'desktop/src/main.ts' ||
-      file === 'desktop/src/pluginEndpoints.ts' ||
-      file === 'plugins/inspection/tests/layout-pipe.spec.ts' ||
-      file === 'plugins/inspection/tests/inspection.spec.ts'
-    )
-      add(
-        file,
-        "make e2e E2E_ARGS='plugins/inspection/tests/layout-pipe.spec.ts plugins/inspection/tests/inspection.spec.ts'",
-        'Check native consent for local and paired windows, cancellation on disconnect or revocation, and the layout SDK and MCP clients. Launch-pipe fixtures need POSIX.',
-      );
+      file === 'desktop/src/pluginEndpoints.ts'
+    ) {
+      for (const scenario of desktopPluginScenarios(root)) addScenario(file, scenario);
+    }
     const sample = playgroundSample(file);
     const command =
       /^packages\/session-views\/src\/conversation\/(ToolCall\.tsx|conversation\.css)$/.test(file) ||

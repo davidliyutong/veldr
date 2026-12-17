@@ -18,7 +18,7 @@ Maximizing a pane, [zooming its content](26-web-terminals.md#a-pinch-zooms-this-
 
 A tab can move while a menu, confirmation or detached window is opening. Follow the original set of panes through a reorder and abandon the action if membership changes. When choosing the next tab after detaching, respect a newer selection. A drop beside a pane follows that pane's identity. A numbered insertion slot instead depends on the sequence the user saw, including for machine reordering.
 
-An inline rename belongs to the original object and name. Only the active editor may commit on blur. A concurrent rename wins over a stale draft. A pane key alone cannot establish document identity either. Converting a scratchpad into a file or switching an editor to a different viewer must check the original plugin, view kind and path on each application of the change.
+An inline rename belongs to the original object and name. Only the active editor may commit on blur. A concurrent rename wins over a stale draft. A pane key alone cannot establish document identity either. Switching an editor to a different viewer must check the original plugin, view kind and path on each application of the change.
 
 [Desktop inspection](08-web-access-and-security.md#local-layout-delegation) has stricter targeting. A fresh listing can wait for a synchronized layout. A request for an issued revision must fail if its target has changed. A view identifier names a kind of pane and may match several documents. Resolve it against active declarations without invoking a plugin. Check each panel instance's pin independently. A selected but covered panel has no visible bounds. An intervening panel or focus change invalidates the previous target even if the user switches back.
 

@@ -682,8 +682,15 @@ describe('test-changed selection', () => {
     expect(plan.selections.find((s) => s.suite === 'scripts')?.tests).toEqual(['scripts/runner.test.ts']);
   });
 
-  test('maps workflow, wrangler template, and toolchain pin edits to external-sources.test.ts', () => {
-    for (const file of ['.github/workflows/ci.yml', 'cloud/wrangler.toml', 'native/scripts/toolchains.env']) {
+  test('maps workflow, wrangler template, spec JSON, non-TS JS, and toolchain pin edits to external-sources.test.ts', () => {
+    for (const file of [
+      '.github/workflows/ci.yml',
+      'cloud/wrangler.toml',
+      'native/scripts/toolchains.env',
+      'spec/languages.json',
+      'plugins/git/ui/a.mjs',
+      'packages/ui/src/a.js',
+    ]) {
       const plan = planChangedTests([file]);
       expect(plan.selections.find((s) => s.suite === 'backend')?.tests, file).toContain('backend/scripts/external-sources.test.ts');
     }

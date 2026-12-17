@@ -2569,6 +2569,241 @@ describe('cross-window draft conflict, unsaved recovery, and receipt consistency
     ]);
   });
 
+  it('preserves exact attachment vs mention roles by clientId when editing a queued message (same-named files and literal @name)', async () => {
+    async function dropPaths(m: string, paths: string[]) {
+      const data = new Map<string, string>();
+      const dt = {
+        types: [] as string[],
+        dropEffect: 'none',
+        setData(type: string, value: string) {
+          data.set(type, value);
+          this.types = [...data.keys()];
+        },
+        getData: (type: string) => data.get(type) ?? '',
+      };
+      startObjectDrag(
+        dt as unknown as DataTransfer,
+        paths.map((p) => pathRef(m, p)),
+      );
+      try {
+        return await drop(dt);
+      } finally {
+        endObjectDrag();
+      }
+    }
+
+    // 1. Same-named files: /a/foo attached as an independent file chip AND /b/foo inserted as an inline @foo mention.
+    const s1 = new FakeSource('chat-h5-same-name');
+    s1.suggestFiles = vi.fn(async () => [{ path: '/b/foo', label: 'foo' }]);
+    await renderComposer({
+      source: s1,
+      base: { m: 'local', dir: '/a' },
+      working: true,
+      queued: [],
+      chat: session({ queue: true, cancelQueued: true }),
+    });
+
+    await dropPaths('local', ['/a/foo']);
+    expect(qa('.conv-file-chip').map((c) => c.textContent)).toEqual(['foo']);
+
+    await type('see @fo');
+    await until(() => options().length === 1);
+    await key();
+    expect(field().value).toBe('see @foo ');
+
+    await key();
+    await settle();
+    expect(s1.send).toHaveBeenCalledTimes(1);
+    const [sentContent1, clientId1] = s1.send.mock.calls[0]!;
+    expect(clientId1).toBeTruthy();
+
+    await renderComposer({
+      source: s1,
+      base: { m: 'local', dir: '/a' },
+      working: true,
+      queued: [{ message: 'q-same', clientId: clientId1, content: sentContent1 }],
+      chat: session({ queue: true, cancelQueued: true }),
+    });
+    await click(q('.conv-queued-item[data-message="q-same"] button[data-action="edit"]'));
+    await settle();
+    // Only /a/foo is restored as a file chip; /b/foo stays an inline mention.
+    expect(qa('.conv-file-chip').map((c) => c.textContent)).toEqual(['foo']);
+    // Removing @foo from the text drops /b/foo while keeping the standalone file chip /a/foo.
+    await type('see ');
+    await key();
+    await settle();
+    expect(s1.send).toHaveBeenCalledTimes(2);
+    expect(s1.send.mock.calls[1]![0]).toEqual([{ type: 'resource_link', uri: 'file:///a/foo', name: 'foo' }, text('see')]);
+
+    // 2. Literal typed @foo in text alongside a standalone attached file /a/foo (not a mention).
+    await unmount();
+    const s2 = new FakeSource('chat-h5-typed-at');
+    await renderComposer({
+      source: s2,
+      base: { m: 'local', dir: '/a' },
+      working: true,
+      queued: [],
+      chat: session({ queue: true, cancelQueued: true }),
+    });
+
+    await dropPaths('local', ['/a/foo']);
+    await type('mentioning @foo literally');
+    await key();
+    await settle();
+    expect(s2.send).toHaveBeenCalledTimes(1);
+    const [sentContent2, clientId2] = s2.send.mock.calls[0]!;
+
+    await renderComposer({
+      source: s2,
+      base: { m: 'local', dir: '/a' },
+      working: true,
+      queued: [{ message: 'q-lit', clientId: clientId2, content: sentContent2 }],
+      chat: session({ queue: true, cancelQueued: true }),
+    });
+    await click(q('.conv-queued-item[data-message="q-lit"] button[data-action="edit"]'));
+    await settle();
+    // Standalone attachment /a/foo must still be a file chip even though text contains "@foo".
+    expect(qa('.conv-file-chip').map((c) => c.textContent)).toEqual(['foo']);
+    await type('changed text');
+    await key();
+    await settle();
+    expect(s2.send).toHaveBeenCalledTimes(2);
+    expect(s2.send.mock.calls[1]![0]).toEqual([{ type: 'resource_link', uri: 'file:///a/foo', name: 'foo' }, text('changed text')]);
+  });
+
+  it('preserves attachment vs mention roles across withdrawQueued/clearAllQueued and Undo requeue', async () => {
+    const shown: Array<{ msg: string; action?: { label: string; run(): void } }> = [];
+    setToastSink((msg, action) => (shown.push({ msg, action }), shown.length));
+    async function dropPaths(m: string, paths: string[]) {
+      const data = new Map<string, string>();
+      const dt = {
+        types: [] as string[],
+        dropEffect: 'none',
+        setData(type: string, value: string) {
+          data.set(type, value);
+          this.types = [...data.keys()];
+        },
+        getData: (type: string) => data.get(type) ?? '',
+      };
+      startObjectDrag(
+        dt as unknown as DataTransfer,
+        paths.map((p) => pathRef(m, p)),
+      );
+      try {
+        return await drop(dt);
+      } finally {
+        endObjectDrag();
+      }
+    }
+
+    try {
+      // 1. Single withdraw -> Undo -> editQueued preserves standalone attachment /a/foo despite literal "@foo" in text.
+      const s1 = new FakeSource('chat-h5-undo-withdraw');
+      await renderComposer({
+        source: s1,
+        base: { m: 'local', dir: '/a' },
+        working: true,
+        queued: [],
+        chat: session({ queue: true, cancelQueued: true }),
+      });
+
+      await dropPaths('local', ['/a/foo']);
+      await type('check @foo literally');
+      await key();
+      await settle();
+      expect(s1.send).toHaveBeenCalledTimes(1);
+      const [content1, clientId1] = s1.send.mock.calls[0]!;
+
+      await renderComposer({
+        source: s1,
+        base: { m: 'local', dir: '/a' },
+        working: true,
+        queued: [{ message: 'q-w1', clientId: clientId1, content: content1 }],
+        chat: session({ queue: true, cancelQueued: true }),
+      });
+
+      await click(q('.conv-queued-item[data-message="q-w1"] button[data-action="withdraw"]'));
+      await settle();
+      expect(s1.cancelQueued).toHaveBeenCalledWith('q-w1');
+
+      await act(async () => shown.at(-1)!.action!.run());
+      await settle();
+      expect(s1.send).toHaveBeenCalledTimes(2);
+      const [requeuedContent1, requeuedClientId1] = s1.send.mock.calls[1]!;
+      expect(requeuedClientId1).not.toBe(clientId1);
+
+      await renderComposer({
+        source: s1,
+        base: { m: 'local', dir: '/a' },
+        working: true,
+        queued: [{ message: 'q-w2', clientId: requeuedClientId1, content: requeuedContent1 }],
+        chat: session({ queue: true, cancelQueued: true }),
+      });
+      await click(q('.conv-queued-item[data-message="q-w2"] button[data-action="edit"]'));
+      await settle();
+      expect(draftOf(s1).attachedFiles.map((f) => f.path)).toEqual(['/a/foo']);
+      expect(draftOf(s1).mentions).toEqual([]);
+      expect(qa('.conv-file-chip').map((c) => c.textContent)).toEqual(['foo']);
+
+      // 2. clearAllQueued -> Undo -> editQueued preserves standalone attachment /a/foo for all cleared items.
+      await unmount();
+      shown.length = 0;
+      const s2 = new FakeSource('chat-h5-undo-clearall');
+      await renderComposer({
+        source: s2,
+        base: { m: 'local', dir: '/a' },
+        working: true,
+        queued: [],
+        chat: session({ queue: true, cancelQueued: true }),
+      });
+
+      await dropPaths('local', ['/a/foo']);
+      await type('batch @foo literally');
+      await key();
+      await settle();
+      const [content2a, clientId2a] = s2.send.mock.calls[0]!;
+
+      await type('second plain item');
+      await key();
+      await settle();
+      const [content2b, clientId2b] = s2.send.mock.calls[1]!;
+
+      await renderComposer({
+        source: s2,
+        base: { m: 'local', dir: '/a' },
+        working: true,
+        queued: [
+          { message: 'q-c1', clientId: clientId2a, content: content2a },
+          { message: 'q-c2', clientId: clientId2b, content: content2b },
+        ],
+        chat: session({ queue: true, cancelQueued: true }),
+      });
+
+      await click(q('.conv-queued-clear'));
+      await settle();
+      await act(async () => shown.at(-1)!.action!.run());
+      await settle();
+      expect(s2.send).toHaveBeenCalledTimes(4);
+      const [requeuedContent2a, requeuedClientId2a] = s2.send.mock.calls[2]!;
+      expect(requeuedClientId2a).not.toBe(clientId2a);
+
+      await renderComposer({
+        source: s2,
+        base: { m: 'local', dir: '/a' },
+        working: true,
+        queued: [{ message: 'q-c1-redo', clientId: requeuedClientId2a, content: requeuedContent2a }],
+        chat: session({ queue: true, cancelQueued: true }),
+      });
+      await click(q('.conv-queued-item[data-message="q-c1-redo"] button[data-action="edit"]'));
+      await settle();
+      expect(draftOf(s2).attachedFiles.map((f) => f.path)).toEqual(['/a/foo']);
+      expect(draftOf(s2).mentions).toEqual([]);
+      expect(qa('.conv-file-chip').map((c) => c.textContent)).toEqual(['foo']);
+    } finally {
+      setToastSink(undefined);
+    }
+  });
+
   it('discards a late async terminal @mention that resolves after the draft was sent', async () => {
     let resolveScreen!: (text: string) => void;
     const screenPromise = new Promise<string>((resolve) => {

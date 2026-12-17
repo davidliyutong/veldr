@@ -109,6 +109,8 @@ export const composerEn = {
   'conversation.send.changed': 'Message sent. The draft changed during delivery and was kept. Review it before sending again.',
   // Cross-window draft sync conflict and unsaved recovery.
   'conversation.draft.conflict': 'This draft changed in another window. Your edits here are not saved yet.',
+  'conversation.draft.conflictStorageRemoved':
+    'This draft changed in another window and was removed from browser storage. Your local version is unsaved and only in memory until you choose one.',
   'conversation.draft.conflictTitle': 'Resolve Draft Conflict',
   'conversation.draft.conflictDesc':
     'Another window holds a different draft for this chat. Choose which version to keep, or copy either draft first.',

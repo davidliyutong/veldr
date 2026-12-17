@@ -175,9 +175,10 @@ export function ComposerBanners({
         <NoticeBar
           tone="warning"
           icon={GitCompare}
-          text={t('conversation.draft.conflict')}
+          text={t(conflict.storageRemoved ? 'conversation.draft.conflictStorageRemoved' : 'conversation.draft.conflict')}
           actions={conflictActions}
           data-draft-sync="conflict"
+          data-draft-storage-removed={conflict.storageRemoved ? '' : undefined}
         />
       )}
       {unsaved && !viewOnly && (

@@ -2,18 +2,24 @@
 // notifications of the machines' agents, with the terminal agents the hub
 // observes for them.
 import { describe, expect, test } from 'bun:test';
+import * as fs from 'node:fs';
+import { join } from 'node:path';
+import { DEFAULT_STAGED_TEMP_MAX_AGE_MS } from '#shared/host/bundle.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { discard } from '#shared/lib/log.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { generateHpkeKeyPair } from '#shared/push/index.ts';
 import { Access } from '#kernel/access/index.ts';
 import { PairedDevices } from '#kernel/devices/index.ts';
+import { Guard } from '#kernel/http/guard.ts';
 import type { Spec } from '#kernel/machines/spec.ts';
-import { sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
+import { memoryAudit, sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
+import { settingsPath } from '#kernel/config/paths.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import type { FeatureDef } from '#kernel/feature.ts';
 import { payloads as payloadsOf } from '#kernel/payloads.ts';
 import { rig } from '../../../plugins/terminals/tests/fixtures/testing.ts';
-import { hubFeatures, phoneNotifications, selectSpecs } from '#hosts/common/compose.ts';
+import { composeHub, hubFeatures, phoneNotifications, selectSpecs } from '#hosts/common/compose.ts';
 
 describe('selectSpecs', () => {
   const ssh = (id: string, label = id, target = id): Spec => ({ id, label, kind: 'ssh', target, enabled: true });
@@ -229,4 +235,53 @@ test('a headless hub has every feature, setting and route of the built-in one', 
     ai: { runtimeDir: '/nonexistent/ai-runtime', seedDirs: [] },
   });
   expect(shape(headless)).toEqual(shape(builtIn));
+});
+
+test('composeHub prunes aged unreferenced staged temp files on startup', async () => {
+  const home = tempDir('compose-prune-');
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  try {
+    const settings = settingsPath(home, 'dev');
+    const dataDir = join(settings, '..');
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const oldStaged = join(dataDir, '.ai-credentials.json-0123456789ab');
+    const freshStaged = join(dataDir, '.hub-identity.json-abcdef012345');
+    fs.writeFileSync(oldStaged, 'old-secret', { mode: 0o600 });
+    fs.writeFileSync(freshStaged, 'fresh-secret', { mode: 0o600 });
+    if (process.platform !== 'win32') {
+      fs.chmodSync(oldStaged, 0o600);
+      fs.chmodSync(freshStaged, 0o600);
+    }
+    const oldDate = new Date(Date.now() - DEFAULT_STAGED_TEMP_MAX_AGE_MS - 60_000);
+    fs.utimesSync(oldStaged, oldDate, oldDate);
+
+    const logs: string[] = [];
+    const composed = composeHub({
+      nodeInstance: 'dev',
+      features: [],
+      payloads: payloadsOf({ files: { get: async () => null } }),
+      controlDir: '',
+      localMachineOnly: true,
+      only: ['__none__'],
+      guard: new Guard(),
+      audit: memoryAudit().audit,
+      maintenanceDelayMs: 60_000,
+      logger: (msg) => logs.push(msg),
+    });
+    const ac = new AbortController();
+    ac.abort();
+    await composed.run(ac.signal);
+
+    expect(fs.existsSync(oldStaged)).toBe(false);
+    expect(fs.existsSync(freshStaged)).toBe(true);
+    expect(logs.some((m) => m.includes('.ai-credentials.json-0123456789ab'))).toBe(true);
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+  }
 });

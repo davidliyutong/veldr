@@ -29,7 +29,7 @@
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { lockPathFor, withFileLock, type FileLockOptions } from './filelock.ts';
+import { lockPathFor, LockTimeoutError, withFileLock, type FileLockOptions } from './filelock.ts';
 import { openRegularSync, sameFile, type FileId } from './regular.ts';
 import { createTemp, hooks, makePrivate, missing, read, sameSig, stat, write, type FileSig, type Sig } from './userfile.ts';
 
@@ -39,6 +39,15 @@ const SHA256_RE = /^[a-f0-9]{64}$/;
 const UINT_RE = /^\d+$/;
 const SAFE_BASENAME_RE = /^[^/\\]+$/;
 const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
+
+/** Default minimum age before crash-leftover staged temp files are pruned (1 hour). */
+export const DEFAULT_STAGED_TEMP_MAX_AGE_MS = 60 * 60 * 1000;
+
+// Unambiguously matches createTemp() staged files for hub state files
+// (.<name>.json-<12hex>, .<name>.key-<12hex>) and bundle commit journals
+// (..<bundle>.commit.json-<12hex>).
+const STAGED_TEMP_RE = /^\.(?:[a-z0-9][a-z0-9._-]*\.(?:json|key)|\.[a-z0-9][a-z0-9-]*\.commit\.json)-[0-9a-f]{12}$/;
+const COMMIT_JOURNAL_RE = /^\.([a-z0-9][a-z0-9-]*)\.commit\.json$/;
 
 interface BundleEntryBase {
   readonly path: string;
@@ -177,7 +186,9 @@ function sortDistinctLockPaths(targets: readonly string[]): string[] {
   return [...byKey.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, lockPath]) => lockPath);
 }
 
-function withTargetLocks<T>(targets: readonly string[], fn: () => T, opts?: FileLockOptions): T {
+/** Runs fn while holding every target's exclusive commit lock in deterministic
+ * sorted order. Single-file writes inside fn should pass `{ lock: false }`. */
+export function withTargetLocks<T>(targets: readonly string[], fn: () => T, opts?: FileLockOptions): T {
   const locks = sortDistinctLockPaths(targets);
   const run = (index: number): T => {
     if (index >= locks.length) return fn();
@@ -687,5 +698,111 @@ export function commitBundle(opts: CommitBundleOptions): FileSig[] {
         if (item.publish.kind === 'staged') unlinkSafe(item.tmp, item.staged);
       }
     }
+  }
+}
+
+export interface PruneStagedTempsOptions {
+  /** Minimum age in ms before an unreferenced staged temp file is removed (default 1 hour). */
+  readonly maxAgeMs?: number;
+  /** Clock override (tests). */
+  readonly now?: () => number;
+  /** Lock options for serializing against concurrent commits (default { timeoutMs: 0 }). */
+  readonly lock?: FileLockOptions;
+}
+
+function canonicalEntryName(name: string): string {
+  return CASE_INSENSITIVE_FS ? name.toLowerCase() : name;
+}
+
+function eligibleStagedTempId(fullPath: string, nowMs: number, maxAgeMs: number): FileId | null {
+  let st: fs.BigIntStats;
+  try {
+    st = fs.lstatSync(fullPath, { bigint: true });
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) return null;
+  if (process.platform !== 'win32') {
+    if (st.uid !== BigInt(process.getuid!())) return null;
+    if ((st.mode & 0o777n) !== 0o600n) return null;
+  }
+  const mtimeMs = Number(st.mtimeNs / 1_000_000n);
+  if (nowMs - mtimeMs < maxAgeMs) return null;
+  return { dev: st.dev, ino: st.ino };
+}
+
+/** Removes crash-leftover createTemp staged files in dir that unambiguously
+ * match our hub state / commit journal temp naming rule, are regular files
+ * owned by this user with mode 0600, are at least maxAgeMs old, and are not
+ * referenced by any surviving bundle commit journal. Fails closed (deletes
+ * nothing) if any surviving bundle journal is unreadable or corrupt, or if
+ * another writer currently holds the directory's commit lock. */
+export function pruneStagedTemps(dir: string, opts?: PruneStagedTempsOptions): string[] {
+  if (!dir) return [];
+  const maxAgeMs = Math.max(0, opts?.maxAgeMs ?? DEFAULT_STAGED_TEMP_MAX_AGE_MS);
+  const nowMs = (opts?.now ?? Date.now)();
+
+  let initialEntries: string[];
+  try {
+    initialEntries = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+
+  // Fast path: do not touch the directory's commit lock if no aged candidate exists.
+  const hasCandidate = initialEntries.some(
+    (name) => STAGED_TEMP_RE.test(name) && eligibleStagedTempId(join(dir, name), nowMs, maxAgeMs) !== null,
+  );
+  if (!hasCandidate) return [];
+
+  const lockPath = lockPathFor(join(dir, 'settings.json'));
+  try {
+    return withFileLock(
+      lockPath,
+      () => {
+        let entries: string[];
+        try {
+          entries = fs.readdirSync(dir);
+        } catch {
+          return [];
+        }
+
+        const referenced = new Set<string>();
+        for (const name of entries) {
+          const match = COMMIT_JOURNAL_RE.exec(name);
+          if (!match) continue;
+          const res = readJournal(dir, match[1]!);
+          if (res.status === 'conflict') {
+            // Preserve all staged files when any bundle journal is unreadable/corrupt.
+            return [];
+          }
+          if (res.status === 'ok') {
+            for (const entry of res.journal.entries) referenced.add(canonicalEntryName(entry.staged));
+          }
+        }
+
+        const removed: string[] = [];
+        for (const name of entries) {
+          if (!STAGED_TEMP_RE.test(name)) continue;
+          if (referenced.has(canonicalEntryName(name))) continue;
+          const full = join(dir, name);
+          const id = eligibleStagedTempId(full, nowMs, maxAgeMs);
+          if (!id) continue;
+          try {
+            const cur = fs.lstatSync(full, { bigint: true });
+            if (!cur.isFile() || !sameFile(id, cur)) continue;
+            fs.unlinkSync(full);
+            removed.push(name);
+          } catch {
+            // Already removed or inaccessible.
+          }
+        }
+        return removed.sort();
+      },
+      opts?.lock ?? { timeoutMs: 0 },
+    );
+  } catch (e) {
+    if (e instanceof LockTimeoutError) return [];
+    throw e;
   }
 }

@@ -7,13 +7,12 @@
 import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import { extended, extendedDescribe } from '../../../../backend/shared/testdata/extended.ts';
 import { mkdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
-import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { pace } from '../../hub/history.ts';
 import { FakeAPI, TEST_NOW, removeHomes, script, tempHome, testEnv, testNowSec, write } from '../../tests/fixtures/testdata/machine.ts';
 import { hashId, type Account, type UsageEnv } from '../env.ts';
 import { LS_MEMO_MS, inferAntigravityWindowSec, parseAgy, parseLsof, parsePS, procPorts } from '../antigravity.ts';
-import { localPost } from '../http.ts';
+import { HttpError, localPost } from '../http.ts';
 import { limits } from '../limits.ts';
 import { run, type Ran } from '../run.ts';
 
@@ -87,14 +86,6 @@ function languageServer(csrf: string, body: string): FakeAPI {
 const lsPsLine = (csrf: string, pid = 345, uid = 501) =>
   `  ${uid}   ${pid} /x/language_server_macos_arm --csrf_token ${csrf} antigravity\n`;
 
-/** Reserves and immediately closes a loopback port to simulate ECONNREFUSED. */
-function closedPort(): number {
-  const dead = new FakeAPI();
-  const port = dead.port;
-  dead.stop();
-  return port;
-}
-
 /** A darwin/uid-501 UsageEnv wired with stubbed ps/lsof process discovery. */
 function lsEnv(opts: {
   home?: string;
@@ -102,12 +93,14 @@ function lsEnv(opts: {
   lsof: string | ((args: string[]) => Ran);
   now?: () => number;
   programs?: boolean;
+  localPost?: UsageEnv['localPost'];
 }): { home: string; e: UsageEnv } {
   const home = opts.home ?? tempHome();
   const e = testEnv(home, {
     platform: 'darwin',
     uid: 501,
     ...(opts.now ? { now: opts.now } : {}),
+    ...(opts.localPost ? { localPost: opts.localPost } : {}),
     run: stubRun({
       ps: (args) => (typeof opts.ps === 'function' ? opts.ps(args) : { ok: true, out: opts.ps }),
       lsof: (args) => (typeof opts.lsof === 'function' ? opts.lsof(args) : { ok: true, out: opts.lsof }),
@@ -314,29 +307,51 @@ describe('the language server', () => {
   });
 
   test('probes multiple LS ports concurrently without blocking on hanging non-RPC ports', async () => {
-    // A silent TCP listener that accepts connections and never responds (simulates an LSP/non-RPC port).
-    const silent = createServer(() => {});
-    await new Promise<void>((r) => silent.listen(0, '127.0.0.1', r));
-    const silentPort = (silent.address() as AddressInfo).port;
-    try {
-      const ls = languageServer('tok-fast', lsBody('fast@example.com', [{ label: 'Gemini', quotaInfo: { remainingFraction: 0.5 } }]));
-      const { e } = lsEnv({
-        programs: true,
-        ps: lsPsLine('tok-fast'),
-        // Put the silent hanging port BEFORE the real LS port.
-        lsof: `n127.0.0.1:${silentPort}\nn127.0.0.1:${ls.port}\n`,
-      });
-      const t0 = Date.now();
-      const a = await one(e);
-      expect(a).toMatchObject({ status: 'ok', email: 'fast@example.com' });
-      // Concurrent probing completes right away instead of waiting 2 * 5s for the hanging port.
-      expect(Date.now() - t0).toBeLessThan(3000);
-    } finally {
-      silent.close();
-    }
+    const hangingPort = 11111;
+    const fastPort = 22222;
+    let hangingStarted = 0;
+    let hangingAborted = 0;
+    const fastBody = JSON.parse(lsBody('fast@example.com', [{ label: 'Gemini', quotaInfo: { remainingFraction: 0.5 } }])) as Record<
+      string,
+      unknown
+    >;
+    const { e } = lsEnv({
+      programs: true,
+      ps: lsPsLine('tok-fast'),
+      // Put the hanging non-RPC port BEFORE the real LS port.
+      lsof: `n127.0.0.1:${hangingPort}\nn127.0.0.1:${fastPort}\n`,
+      localPost: (port, scheme, _path, headers, _body, _ms, signal) => {
+        if (port === hangingPort) {
+          hangingStarted++;
+          return new Promise((_resolve, reject) => {
+            const abort = () => {
+              hangingAborted++;
+              reject(new HttpError('network'));
+            };
+            if (signal?.aborted) return abort();
+            signal?.addEventListener('abort', abort, { once: true });
+          });
+        }
+        if (port === fastPort && scheme === 'http' && headers['X-Codeium-Csrf-Token'] === 'tok-fast') {
+          return Promise.resolve(fastBody);
+        }
+        return Promise.reject(new HttpError('network'));
+      },
+    });
+    const a = await one(e);
+    expect(a).toMatchObject({ status: 'ok', email: 'fast@example.com' });
+    // Hanging port probes were started concurrently and aborted once the RPC port answered.
+    expect(hangingStarted).toBeGreaterThan(0);
+    expect(hangingAborted).toBe(hangingStarted);
   });
 
-  test.each([
+  test.each<{
+    name: string;
+    code: string;
+    csrf: string;
+    lsof: () => Ran;
+    localPost?: UsageEnv['localPost'];
+  }>([
     {
       name: 'auth_failed on wrong CSRF token (403)',
       code: 'auth_failed',
@@ -364,10 +379,11 @@ describe('the language server', () => {
       name: 'no_answer when port refuses connections',
       code: 'no_answer',
       csrf: 'tok',
-      lsof: () => ({ ok: true, out: `n127.0.0.1:${closedPort()}\n` }),
+      lsof: () => ({ ok: true, out: 'n127.0.0.1:19999\n' }),
+      localPost: () => Promise.reject(new HttpError('network')),
     },
-  ])('distinguishes LS failure diagnostic: $name', async ({ code, csrf, lsof }) => {
-    const { e } = lsEnv({ ps: lsPsLine(csrf), lsof });
+  ])('distinguishes LS failure diagnostic: $name', async ({ code, csrf, lsof, localPost: post }) => {
+    const { e } = lsEnv({ ps: lsPsLine(csrf), lsof, localPost: post });
     expect(await one(e)).toMatchObject({ status: 'error', code });
   });
 
@@ -452,9 +468,10 @@ function agyHome(
     state?: boolean;
     ps?: (args: string[], env: Record<string, string>) => Ran;
     lsof?: (args: string[], env: Record<string, string>) => Ran;
+    localPost?: UsageEnv['localPost'];
   } = {},
 ) {
-  const { state = true, ps, lsof } = opts;
+  const { state = true, ps, lsof, localPost: post } = opts;
   const home = tempHome();
   let runCount = 0;
   let lastEnv: Record<string, string> = {};
@@ -464,6 +481,7 @@ function agyHome(
   const e = testEnv(home, {
     env: { PATH: join(home, 'agybin') },
     now: () => now,
+    ...(post ? { localPost: post } : {}),
     run: stubRun({
       ps,
       lsof,
@@ -495,17 +513,17 @@ describe('agy', () => {
   });
 
   test('never beside a language server that runs but has no ports or does not answer', async () => {
-    const deadPort = closedPort();
     let lsofOut = '';
     const h = agyHome(agyOut, {
       ps: () => ({ ok: true, out: lsPsLine('tok', 345, h.e.uid) }),
       lsof: () => ({ ok: true, out: lsofOut }),
+      localPost: () => Promise.reject(new HttpError('network')),
     });
     expect(await one(h.e, cli)).toMatchObject({ status: 'error', code: 'no_ports' });
     expect(h.runs()).toBe(0);
     // Also when a port is discovered but refuses connections -> no_answer, still never runs agy.
     h.e.platform = 'darwin';
-    lsofOut = `n127.0.0.1:${deadPort}\n`;
+    lsofOut = 'n127.0.0.1:19999\n';
     expect(await one(h.e, cli)).toMatchObject({ status: 'error', code: 'no_answer' });
     expect(h.runs()).toBe(0);
   });

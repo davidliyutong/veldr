@@ -1,6 +1,8 @@
 // @state board-documents | Hub and board id | scene, title or workspace changes | read the scene and bindings in one snapshot | remove boards explicitly and only unlink forgotten machines | Saved whiteboard documents
-// A rename advances the summary revision, but only a scene save moves
-// the editor's version. The workspace set has its own concurrency check.
+// A rename advances the summary revision, but only a scene write moves the
+// version. Scenes are written only by a board's live session (live.ts),
+// whose version check here is an assertion. The workspace set has its own
+// concurrency check.
 import { randomBytes } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
 import { Fail } from '../../../backend/kernel/fail.ts';
@@ -91,7 +93,7 @@ interface BoardMetaRow {
   updated_at: number;
 }
 
-function metadata(db: DB, id: string) {
+function metadata(db: Pick<DB, 'get'>, id: string) {
   return db.get<BoardMetaRow>(
     'SELECT id, title, version, revision, bindings_version, bytes, created_at, updated_at FROM whiteboards WHERE id = ?',
     id,
@@ -221,6 +223,15 @@ export class WhiteboardStore {
     );
   }
 
+  summary(id: string): WhiteboardSummary | undefined {
+    return this.#use((connection) =>
+      connection.snapshot((db) => {
+        const row = metadata(db, id);
+        return row ? summary(row, this.#workspacesByBoard(db, [id]).get(id) ?? []) : undefined;
+      }),
+    );
+  }
+
   create(input: CreateBoardInput): CreateBoardResult {
     const data = input.data ?? { ...DEFAULT_WHITEBOARD_DATA };
     const { json, bytes } = serializeData(data);
@@ -278,12 +289,9 @@ export class WhiteboardStore {
   }
 
   save(id: string, input: SaveBoardInput): SaveBoardResult {
-    let serialized: { json: string; bytes: number } | undefined;
-    if (input.data !== undefined) {
-      serialized = serializeData(input.data);
-      if (serialized.bytes > this.#maxPayloadBytes) {
-        return { ok: false, reason: 'payload_too_large', bytes: serialized.bytes, maxBytes: this.#maxPayloadBytes };
-      }
+    const serialized = serializeData(input.data);
+    if (serialized.bytes > this.#maxPayloadBytes) {
+      return { ok: false, reason: 'payload_too_large', bytes: serialized.bytes, maxBytes: this.#maxPayloadBytes };
     }
     const now = input.nowMs ?? Date.now();
     return this.#use((db, writable) => {
@@ -300,35 +308,19 @@ export class WhiteboardStore {
             updatedAt: Number(row.updated_at),
           } satisfies SaveBoardResult;
         }
-        const nextVersion = currentVersion + 1;
-        const nextTitle = input.title !== undefined ? sanitizeTitle(input.title) : row.title;
-        const nextBytes = serialized ? serialized.bytes : Number(row.bytes);
-        if (serialized) {
-          // A version from the summary alone cannot authorize overwriting
-          // a scene that became unreadable since the last successful load.
-          parseData(row.data, row.bytes);
-          db.run(
-            `UPDATE whiteboards SET revision = revision + 1, title = ?, data = ?, bytes = ?, version = ?, updated_at = ?
-             WHERE id = ? AND version = ?`,
-            nextTitle,
-            serialized.json,
-            nextBytes,
-            nextVersion,
-            now,
-            id,
-            currentVersion,
-          );
-        } else {
-          db.run(
-            `UPDATE whiteboards SET revision = revision + 1, title = ?, version = ?, updated_at = ?
-             WHERE id = ? AND version = ?`,
-            nextTitle,
-            nextVersion,
-            now,
-            id,
-            currentVersion,
-          );
-        }
+        // A scene that became unreadable is kept until it is repaired: the
+        // session that writes over it could not have read it.
+        parseData(row.data, row.bytes);
+        db.run(
+          `UPDATE whiteboards SET revision = revision + 1, data = ?, bytes = ?, version = ?, updated_at = ?
+           WHERE id = ? AND version = ?`,
+          serialized.json,
+          serialized.bytes,
+          currentVersion + 1,
+          now,
+          id,
+          currentVersion,
+        );
         return {
           ok: true,
           board: summary(metadata(db, id)!, this.#workspacesByBoard(db, [id]).get(id) ?? []),
@@ -474,6 +466,11 @@ export class MemoryWhiteboardStore implements WhiteboardPersistence {
     return { ...this.#summary(r), data: parseData(r.dataJson, r.bytes) };
   }
 
+  async summary(id: string): Promise<WhiteboardSummary | undefined> {
+    const r = this.#rows.get(id);
+    return r ? this.#summary(r) : undefined;
+  }
+
   async create(input: CreateBoardInput): Promise<CreateBoardResult> {
     if (this.#readOnly) return { ok: false, reason: 'read_only' };
     const data = input.data ?? { ...DEFAULT_WHITEBOARD_DATA };
@@ -504,27 +501,20 @@ export class MemoryWhiteboardStore implements WhiteboardPersistence {
 
   async save(id: string, input: SaveBoardInput): Promise<SaveBoardResult> {
     if (this.#readOnly) return { ok: false, reason: 'read_only' };
-    let serialized: { json: string; bytes: number } | undefined;
-    if (input.data !== undefined) {
-      serialized = serializeData(input.data);
-      if (serialized.bytes > this.#maxPayloadBytes) {
-        return { ok: false, reason: 'payload_too_large', bytes: serialized.bytes, maxBytes: this.#maxPayloadBytes };
-      }
+    const serialized = serializeData(input.data);
+    if (serialized.bytes > this.#maxPayloadBytes) {
+      return { ok: false, reason: 'payload_too_large', bytes: serialized.bytes, maxBytes: this.#maxPayloadBytes };
     }
     const row = this.#rows.get(id);
     if (!row) return { ok: false, reason: 'not_found' };
     if (row.version !== input.version) {
       return { ok: false, reason: 'version_conflict', currentVersion: row.version, updatedAt: row.updatedAt };
     }
-    const now = input.nowMs ?? Date.now();
     row.version += 1;
     row.revision++;
-    if (input.title !== undefined) row.title = sanitizeTitle(input.title);
-    if (serialized) {
-      row.dataJson = serialized.json;
-      row.bytes = serialized.bytes;
-    }
-    row.updatedAt = now;
+    row.dataJson = serialized.json;
+    row.bytes = serialized.bytes;
+    row.updatedAt = input.nowMs ?? Date.now();
     return { ok: true, board: this.#summary(row) };
   }
 

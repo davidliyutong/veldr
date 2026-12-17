@@ -1009,7 +1009,7 @@ describe('EditorPane', () => {
       expect(transfers.downloads).toEqual([{ m: 'm', paths: ['/home/u/a.bin'] }]);
     });
 
-    it('offers a tracked media download only for files outside this desktop', async () => {
+    it('offers a tracked media download only where the transfer service allows it', async () => {
       const path = '/srv/clip.mp4';
       await render(path);
       expect(host.querySelector('a[href*="download=1"]')).toBeNull();

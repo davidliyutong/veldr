@@ -49,7 +49,7 @@ File routes keep hub credentials out of reads, downloads and archives; the same 
 
 The node verifies the recorded identity of a staged upload before resuming or reclaiming it. [Inspect unverified leftovers](docs/deployment.md#remote-resources) before removing them.
 
-The node and hub verify managed downloads against pinned digests or release signatures, and keep local version history to detect rollback. Hub outbound artifact fetches and `curl` on machines refuse `https://` to `http://` redirect downgrades, while the `wget` fallback relies on pinned digest verification; hub fetches also strip cross-origin credentials, re-evaluate `NO_PROXY` per hop and fail closed on unsupported proxy schemes. A manual override changes the software or data that may be used: install overrides only from a source you trust. [Offline operation](docs/deployment.md#air-gapped-networks) disables managed network fetches.
+The node and hub verify managed downloads against pinned digests or release signatures, and keep local version history to detect rollback. Outbound artifact fetches on both the hub and machines (`curl`, and GNU `wget` via per-hop `Location` validation; BusyBox `wget` refuses HTTPS downloads) refuse `https://` to `http://` redirect downgrades; hub fetches also strip cross-origin credentials, re-evaluate `NO_PROXY` per hop and fail closed on unsupported proxy schemes. A manual override changes the software or data that may be used: install overrides only from a source you trust. [Offline operation](docs/deployment.md#air-gapped-networks) disables managed network fetches.
 
 Each [remote resource](docs/deployment.md#remote-resources) has an owner and an end. Removing a machine cannot retract files already copied to it.
 
@@ -111,7 +111,7 @@ The [legacy terminal core](docs/features/21-terminal-core.md) ships with pinned 
 
 ## Desktop layout delegation
 
-The [inspection plugin](docs/reference.md#local-layout-inspection) requires an explicit launch pipe (`--layout-stdio` or `--layout-mcp`) and one native confirmation before serving requests. Once confirmed, the launcher receives all layout inspection capabilities (reads, pane activity, plugin listing and switches, sidebar visibility, frame timing and window screenshots) until the user stops sharing, the launcher process/pipe exits, or the window, workspace, hub or paired device session ends. Results already delivered remain with the launcher. Screenshot masking may miss credentials in images, embedded views or fast-changing content.
+The [inspection plugin](docs/reference.md#local-layout-inspection) requires an explicit launch pipe (`--layout-stdio` or `--layout-mcp`) and one native confirmation before serving requests. Once confirmed, the launcher receives all layout inspection capabilities (reads, pane activity, plugin listing and switches, sidebar visibility, frame timing and window screenshots) until the user stops sharing, the launch pipes close (the launcher and any process it handed them to are gone), or the window, workspace, hub or paired device session ends. Results already delivered remain with the launcher. Screenshot masking may miss credentials in images, embedded views or fast-changing content.
 
 ## Isolated development inspection
 

@@ -186,7 +186,7 @@ test('one native confirmation, re-offer before confirmation, no second grant aft
   assert.equal(d.offer({ kind: 'local', current: () => true }), false);
   assert.equal(await d.allow(async () => true), false);
   assert.deepEqual(await d.request(list), unavailable);
-  assert.deepEqual(log, ['denied', 'denied', 'closed']);
+  assert.deepEqual(log, ['summary denied=2', 'closed']);
 });
 
 test('stop and target loss discard held replies and stale approvals', async () => {
@@ -573,4 +573,39 @@ test('plugins.apply rejects mismatched renderer reply', async () => {
   const waiting = d.next({ id: job.id, result: { ok: true, target, pluginSwitch: { id: 'whiteboard', enabled: true } } });
   assert.deepEqual(await res, unavailable);
   assert.equal(await waiting, null);
+});
+
+test('bounds audit entries to state transitions and a close summary regardless of request count', async () => {
+  const log: string[] = [];
+  const d = new LayoutDelegation((v) => log.push(v));
+
+  // Many pre-approval requests must not flood the audit ring.
+  for (let i = 0; i < 50; i++) {
+    assert.deepEqual(await d.request(list), { ok: false, error: 'forbidden' });
+  }
+  assert.deepEqual(log, []);
+
+  // Binding without capture capability so window.capture is denied while window.list succeeds.
+  d.offer({ kind: 'local', current: () => true });
+  assert.equal(await d.allow(async () => true), true);
+  assert.deepEqual(log, ['allowed']);
+
+  let poll = d.next(null);
+  for (let i = 0; i < 120; i++) {
+    const req = d.request(list);
+    const job = await poll;
+    assert.ok(job);
+    poll = d.next({ id: job.id, result: { ok: true, windows: [target] } });
+    assert.deepEqual(await req, listed);
+  }
+  for (let i = 0; i < 30; i++) {
+    assert.deepEqual(await d.request({ op: 'window.capture', ...target }), { ok: false, error: 'forbidden' });
+  }
+  // Still only the state transition entry during the live session.
+  assert.deepEqual(log, ['allowed']);
+
+  d.stop();
+  assert.equal(await poll, null);
+  assert.ok(log.length <= 3, `expected bounded audit entries, got ${log.length}: ${JSON.stringify(log)}`);
+  assert.deepEqual(log, ['allowed', 'summary denied=50 window.capture.denied=30 window.list.ok=120', 'closed']);
 });

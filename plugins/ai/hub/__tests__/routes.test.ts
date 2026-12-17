@@ -36,8 +36,8 @@ import { fimSessionKey } from '../routes.ts';
 import { AiStore, MemoryAiStore } from '../store.ts';
 import { WorkerAiStore } from '../store-worker.ts';
 import { AI_PURPOSES, AI_TEXT_TASKS } from '../../shared/settings.ts';
-import type { ActivePricing, PricingService } from '../../../pricing/hub/index.ts';
-import { bundledPricing, estimateAiCost } from '../../../pricing/shared/index.ts';
+import { quoteAiCost, type ActivePricing, type PricingService } from '../../../pricing/hub/index.ts';
+import { bundledPricing, pricingKey } from '../../../pricing/shared/index.ts';
 import { verifyPricing } from '../../../pricing/shared/signed.ts';
 import { providerEditPath } from '../../../providers/shared/contract.ts';
 import { providersFeature } from '../../../providers/hub/index.ts';
@@ -123,18 +123,33 @@ function refreshModels(h: ReturnType<typeof makeAiHub>, kind: string) {
   return h.request('POST', '/api/p/providers' + providerEditPath(entry, '/models'), { body: '{}' });
 }
 
+const makePricingService = (getActive: () => ActivePricing): PricingService => ({
+  enabled: () => getActive().enabled,
+  active: getActive,
+  aiCost: (provider, model, inputTokens, outputTokens) => quoteAiCost(getActive(), provider, model, inputTokens, outputTokens),
+  onChanged: () => () => {},
+});
+
+const defaultBundledActive: ActivePricing = {
+  enabled: true,
+  snapshot: bundledPricing,
+  ...pricingKey(bundledPricing),
+  version: bundledPricing.version,
+};
+
 function makeAiHub(o: {
   enabled?: boolean;
   settings?: Record<string, string | boolean>;
   /** API providers' keys, by type (openai, anthropic). */
   keys?: Record<string, string>;
-  ai?: AiOptions;
+  ai?: Partial<AiOptions>;
   dial?: ReturnType<typeof agentDialer>;
 }): TestHub & { settingsStore: Settings; registry: Registry; close: () => Promise<void> } {
   const providers = providersFeature({ purposes: AI_PURPOSES, fetch: o.ai?.fetch, cache: new MemoryModelCache() });
   const useStubRuntime = !o.ai?.runtime && !o.ai?.runtimeCacheDir && o.ai?.runtimeDir === undefined;
   const feature = aiFeature({
     store: new MemoryAiStore(),
+    pricing: makePricingService(() => defaultBundledActive),
     ...(useStubRuntime ? { runtime: makeStubRuntime() } : {}),
     ...o.ai,
     registry: providers.registry,
@@ -440,23 +455,6 @@ describe('AI feature routes & security guardrails', () => {
     }
   });
 
-  const makePricingService = (getActive: () => ActivePricing): PricingService => ({
-    enabled: () => getActive().enabled,
-    active: getActive,
-    aiCost(provider, model, inputTokens, outputTokens) {
-      if (!provider || provider === 'local_llama' || provider === 'local_speech') {
-        return { costStatus: 'not_applicable', costUsdMicros: 0, priceVersion: '' };
-      }
-      if (inputTokens == null || outputTokens == null || ![inputTokens, outputTokens].every((n) => Number.isSafeInteger(n) && n >= 0)) {
-        return { costStatus: 'missing_tokens', costUsdMicros: 0, priceVersion: '' };
-      }
-      const cur = getActive();
-      if (!cur.enabled) return { costStatus: 'missing_price', costUsdMicros: 0, priceVersion: '' };
-      return estimateAiCost(cur.snapshot, cur.own, provider, model, inputTokens, outputTokens);
-    },
-    onChanged: () => () => {},
-  });
-
   test('each AI request retains the price publication from its start even if the rate changes before the reply', async () => {
     const { price, keys, start } = await import('../../../../backend/shared/testdata/pricing.ts');
     const first = verifyPricing(price(1), keys, start).snapshot;
@@ -556,7 +554,36 @@ describe('AI feature routes & security guardrails', () => {
           costUsdMicros: 4000,
           costs: expect.arrayContaining([
             { status: 'missing_price', version: '', requests: 1, costUsdMicros: 0 },
-            { status: 'estimated', version: bundledPricing.version, requests: 1, costUsdMicros: 4000 },
+            { status: 'estimated', version: 'rev-own-test', requests: 1, costUsdMicros: 4000 },
+          ]),
+        },
+      });
+
+      // Updating custom rates records a separate row under the new revision instead of merging into rev-own-test.
+      pricingState = {
+        enabled: true,
+        snapshot: bundledPricing,
+        own: { 'custom-test-model': { inputMax: null, input: 30, cached: 0, output: 60 } },
+        key: `${bundledPricing.version}"own-test-2"`,
+        version: bundledPricing.version,
+        revision: 'rev-own-test-2',
+      };
+      const customRes2 = await h.request('POST', '/api/p/ai/run', {
+        body: JSON.stringify({ task: 'explain', text: 'custom pricing updated', language: 'en' }),
+      });
+      expect(customRes2.status).toBe(200);
+
+      const afterUpdatedCustom = await (await h.request('GET', '/api/p/ai/usage?range=all')).json();
+      expect(afterUpdatedCustom).toMatchObject({
+        totals: {
+          requests: 3,
+          inputTokens: 300,
+          outputTokens: 150,
+          costUsdMicros: 10000,
+          costs: expect.arrayContaining([
+            { status: 'missing_price', version: '', requests: 1, costUsdMicros: 0 },
+            { status: 'estimated', version: 'rev-own-test', requests: 1, costUsdMicros: 4000 },
+            { status: 'estimated', version: 'rev-own-test-2', requests: 1, costUsdMicros: 6000 },
           ]),
         },
       });
@@ -2106,6 +2133,109 @@ test('onDepsChange syncs installed runtimeDir to stop stale workers, cancels sta
     expect(evicted).not.toContain('grok');
   } finally {
     holdV2Gate.resolve();
+    await h.close();
+  }
+});
+
+test('onDepsChange cancels stale in-flight model downloads when the model catalog changes', async () => {
+  const dir = tempDir('ai-deps-model-stale-');
+  const v1Bytes = Buffer.from('fim-weights-v1-stale');
+  const v2Bytes = Buffer.from('fim-weights-v2-fresh');
+  const textBytes = Buffer.from('text-weights-stable');
+  const textModel: CatalogModel = {
+    id: 'qwen2.5-1.5b-instruct',
+    role: 'text',
+    title: 'Text',
+    version: 'v1',
+    abi: RUNTIME_ABI_VERSION,
+    sizeBytes: textBytes.length,
+    license: 'Apache-2.0',
+    files: [{ key: 'main', filename: 'text.gguf', url: 'https://example.test/text', sizeBytes: textBytes.length, sha256: sha(textBytes) }],
+  };
+  let currentCatalog: CatalogModel[] = [fimModel(v1Bytes), textModel];
+
+  const depsListeners = new Set<() => void>();
+  const fireDepsChange = () => {
+    for (const fn of depsListeners) fn();
+  };
+  const fimStarted = Promise.withResolvers<void>();
+  const textStarted = Promise.withResolvers<void>();
+  const holdGate = Promise.withResolvers<void>();
+  let fimAborted = false;
+  let textAborted = false;
+
+  const hangingStream = (bytes: Buffer, started: PromiseWithResolvers<void>, onAbort: () => void, signal?: AbortSignal | null) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(bytes.subarray(0, 4));
+          started.resolve();
+          const aborted = new Promise<void>((resolve) =>
+            signal?.addEventListener(
+              'abort',
+              () => {
+                onAbort();
+                resolve();
+              },
+              { once: true },
+            ),
+          );
+          await Promise.race([holdGate.promise, aborted]);
+          if (signal?.aborted) {
+            controller.error(new Error('aborted'));
+            return;
+          }
+          controller.enqueue(bytes.subarray(4));
+          controller.close();
+        },
+      }),
+      { status: 200 },
+    );
+
+  const h = makeAiHub({
+    ai: {
+      modelsDir: join(dir, 'models'),
+      resolveModelCatalog: () => currentCatalog,
+      onDepsChange: (fn) => {
+        depsListeners.add(fn);
+        return () => depsListeners.delete(fn);
+      },
+      fetch: async (url, init) => {
+        if (url === 'https://example.test/fim') return hangingStream(v1Bytes, fimStarted, () => (fimAborted = true), init?.signal);
+        if (url === 'https://example.test/text') return hangingStream(textBytes, textStarted, () => (textAborted = true), init?.signal);
+        return new Response('missing', { status: 404 });
+      },
+    },
+  });
+
+  try {
+    expect((await h.request('POST', '/api/p/ai/models/qwen2.5-coder-1.5b-fim/install')).status).toBe(202);
+    expect((await h.request('POST', '/api/p/ai/models/qwen2.5-1.5b-instruct/install')).status).toBe(202);
+    await Promise.all([fimStarted.promise, textStarted.promise]);
+
+    // Update only the FIM model spec in the catalog and trigger onDepsChange.
+    currentCatalog = [{ ...fimModel(v2Bytes), version: 'v2' }, textModel];
+    fireDepsChange();
+
+    expect(fimAborted).toBe(true);
+    expect(textAborted).toBe(false);
+
+    const listed = (await (await h.request('GET', '/api/p/ai/models')).json()) as {
+      models: Array<{ id: string; state: string; version: string }>;
+    };
+    expect(listed.models.find((m) => m.id === 'qwen2.5-coder-1.5b-fim')).toMatchObject({ state: 'not_installed', version: 'v2' });
+    expect(listed.models.find((m) => m.id === 'qwen2.5-1.5b-instruct')).toMatchObject({ state: 'downloading', version: 'v1' });
+
+    // Releasing the gate lets the unaffected text model finish installing cleanly.
+    holdGate.resolve();
+    await waitFor('unaffected text model finishes installing', async () => {
+      const res = (await (await h.request('GET', '/api/p/ai/models')).json()) as {
+        models: Array<{ id: string; state: string }>;
+      };
+      return res.models.find((m) => m.id === 'qwen2.5-1.5b-instruct')?.state === 'installed';
+    });
+  } finally {
+    holdGate.resolve();
     await h.close();
   }
 });

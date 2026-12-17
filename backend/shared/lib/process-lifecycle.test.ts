@@ -1,16 +1,5 @@
-import { describe, expect, test } from 'bun:test';
-import {
-  awaitProcessExit,
-  beginLifecycleStop,
-  createLifecycleState,
-  ExitController,
-  finishLifecycleStop,
-  isLifecycleRunning,
-  lifecycleExitReason,
-  raceTimeout,
-  stopLifecycleSync,
-  type ManagedProcess,
-} from './process-lifecycle.ts';
+import { afterEach, describe, expect, jest, test } from 'bun:test';
+import { awaitProcessExit, ExitController, raceTimeout, type ManagedProcess } from './process-lifecycle.ts';
 
 function makeProc(opts: { autoExit?: boolean; exitOnSignal?: boolean } = {}) {
   const signals: NodeJS.Signals[] = [];
@@ -43,53 +32,13 @@ function makeProc(opts: { autoExit?: boolean; exitOnSignal?: boolean } = {}) {
   return { proc, signals, stops, finish };
 }
 
-describe('LifecycleState transitions', () => {
-  test('running -> stopping -> stopped preserves first reason and rejects duplicate transitions', () => {
-    const s0 = createLifecycleState();
-    expect(isLifecycleRunning(s0)).toBe(true);
-    expect(lifecycleExitReason(s0)).toBeUndefined();
-
-    const p1 = Promise.resolve();
-    const t1 = beginLifecycleStop(s0, 'timeout', p1);
-    expect(t1.started).toBe(true);
-    expect(t1.state).toEqual({ phase: 'stopping', reason: 'timeout', done: p1 });
-    expect(isLifecycleRunning(t1.state)).toBe(false);
-    expect(lifecycleExitReason(t1.state)).toBe('timeout');
-
-    // Second stop attempt while stopping keeps original reason and promise.
-    const t2 = beginLifecycleStop(t1.state, 'aborted', Promise.resolve());
-    expect(t2.started).toBe(false);
-    expect(t2.state).toBe(t1.state);
-
-    // Sync stop while stopping is a no-op.
-    const tSync = stopLifecycleSync(t1.state, 'stopped');
-    expect(tSync.stopped).toBe(false);
-    expect(tSync.state).toBe(t1.state);
-
-    const s2 = finishLifecycleStop(t1.state);
-    expect(s2).toEqual({ phase: 'stopped', reason: 'timeout' });
-    expect(finishLifecycleStop(s2)).toBe(s2);
-    expect(finishLifecycleStop(s0)).toBe(s0);
-
-    // Once stopped, further transitions are no-ops.
-    expect(beginLifecycleStop(s2, 'stopped', Promise.resolve())).toEqual({ state: s2, started: false });
-    expect(stopLifecycleSync(s2, 'aborted')).toEqual({ state: s2, stopped: false });
-  });
-
-  test('stopLifecycleSync transitions running -> stopped once', () => {
-    const s0 = createLifecycleState();
-    const t1 = stopLifecycleSync(s0, 'aborted');
-    expect(t1.stopped).toBe(true);
-    expect(t1.state).toEqual({ phase: 'stopped', reason: 'aborted' });
-
-    const t2 = stopLifecycleSync(t1.state, 'timeout');
-    expect(t2.stopped).toBe(false);
-    expect(t2.state).toBe(t1.state);
-  });
-});
-
 describe('ExitController', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
   test('clears registered timers and abort listeners synchronously on stopSync', () => {
+    jest.useFakeTimers();
     const ctrl = new ExitController();
     let timerFired = 0;
     let intervalFired = 0;
@@ -107,8 +56,9 @@ describe('ExitController', () => {
     expect(ctrl.reason).toBe('stopped');
     expect(cleanupRuns).toBe(1);
 
-    // Aborting after stop must not fire listener.
+    // Aborting and advancing timers after stop must not fire listeners or callbacks.
     ac.abort();
+    jest.advanceTimersByTime(50);
     expect(abortFired).toBe(0);
     expect(timerFired).toBe(0);
     expect(intervalFired).toBe(0);
@@ -126,6 +76,7 @@ describe('ExitController', () => {
     });
     expect(ctrl.state.phase).toBe('stopping');
     expect(ctrl.reason).toBe('timeout');
+    expect(ctrl.stopSync('stopped')).toBe(false);
 
     const p2 = ctrl.stop('aborted', async () => {
       runs++;
@@ -136,6 +87,7 @@ describe('ExitController', () => {
 
     expect(runs).toBe(1);
     expect(ctrl.state).toEqual({ phase: 'stopped', reason: 'timeout' });
+    expect(ctrl.stopSync('aborted')).toBe(false);
 
     // Rejection in cleanup still settles into stopped.
     const errCtrl = new ExitController();
@@ -239,9 +191,16 @@ describe('ExitController', () => {
 });
 
 describe('raceTimeout & awaitProcessExit', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
   test('raceTimeout distinguishes settled vs timed out', async () => {
+    jest.useFakeTimers();
     expect(await raceTimeout(Promise.resolve('ok'), 50, { unref: true })).toBe(true);
-    expect(await raceTimeout(new Promise(() => {}), 5, { unref: true })).toBe(false);
+    const pending = raceTimeout(new Promise(() => {}), 5, { unref: true });
+    jest.advanceTimersByTime(5);
+    expect(await pending).toBe(false);
   });
 
   test('awaitProcessExit handles natural exit, runs afterExit + beforeStop + stop, and sends no interrupt signal', async () => {
@@ -279,10 +238,11 @@ describe('raceTimeout & awaitProcessExit', () => {
   });
 
   test('awaitProcessExit signals once on timeout, skips afterExit, and runs cleanup', async () => {
+    jest.useFakeTimers();
     const { proc, signals, stops } = makeProc({ autoExit: false, exitOnSignal: true });
     let afterExitCalled = false;
     let beforeStopCalled = false;
-    const outcome = await awaitProcessExit(proc, {
+    const pending = awaitProcessExit(proc, {
       signal: new AbortController().signal,
       timeoutMs: 5,
       interruptSignal: 'SIGKILL',
@@ -294,6 +254,8 @@ describe('raceTimeout & awaitProcessExit', () => {
         beforeStopCalled = true;
       },
     });
+    jest.advanceTimersByTime(5);
+    const outcome = await pending;
     expect(outcome).toBe('timeout');
     expect(signals).toEqual(['SIGKILL']);
     expect(afterExitCalled).toBe(false);
@@ -331,12 +293,18 @@ describe('raceTimeout & awaitProcessExit', () => {
   });
 
   test('awaitProcessExit bounds exitGraceMs when signaled process ignores SIGKILL', async () => {
+    jest.useFakeTimers();
     const { proc, signals, stops } = makeProc({ autoExit: false, exitOnSignal: false });
-    const outcome = await awaitProcessExit(proc, {
+    const pending = awaitProcessExit(proc, {
       timeoutMs: 5,
       exitGraceMs: 10,
       stopTiming: { grace: 0, term: 20 },
     });
+    jest.advanceTimersByTime(5);
+    await Promise.resolve();
+    await Promise.resolve();
+    jest.advanceTimersByTime(10);
+    const outcome = await pending;
     expect(outcome).toBe('timeout');
     expect(signals).toEqual(['SIGKILL']);
     expect(stops).toEqual([{ grace: 0, term: 20 }]);

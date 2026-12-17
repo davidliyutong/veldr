@@ -48,7 +48,7 @@ Probe quiet peers because transports can take minutes to detect loss. Deliver th
 
 ## Protocol boundaries
 
-[Upgrade together](../deployment.md#upgrading) for hublink protocol 1 and Hub API 2. L2 sessions always require Noise IK; the built-in desktop stdio channel uses L0 and L1 directly without L2. Check capabilities on the connection carrying the operation. Older hubs could silently drop save conditions. Require `save.preconditions` for digest-guarded file writes and all direct index edits because index conditions travel inside the body.
+[Upgrade together](../deployment.md#upgrading) for hublink protocol 1 and Hub API 4. L2 sessions always require Noise IK; the built-in desktop stdio channel uses L0 and L1 directly without L2. Check capabilities on the connection carrying the operation. Older hubs could silently drop save conditions. Require `save.preconditions` for digest-guarded file writes and all direct index edits because index conditions travel inside the body.
 
 The first read can contain a handshake and later frames. Preserve their order across receiver changes and replay a probed handshake only once. Bound both bytes and queued messages because even an empty frame takes memory.
 

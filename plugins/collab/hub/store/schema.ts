@@ -182,6 +182,8 @@ export interface CollabStoreOptions {
   hubId?: string;
   /** Clock in ms (for deterministic retention tests). */
   now?: () => number;
+  /** Called right after a retained record (message or closed session) commits. */
+  onRetention?: (timestamp: number) => void;
 }
 
 export interface SendMessageInput {

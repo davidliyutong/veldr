@@ -1,8 +1,8 @@
 // Whiteboard feature tests: CRUD, multi-workspace bindings, 16 MiB cap (413),
-// optimistic version checks (409 + increment), renames that leave the version
-// and the scene alone, SQLite persistence across
-// restart (direct and worker-backed), read-only newer schema handling,
-// plugin switch, audit log, and origin checks.
+// renames that leave the version and the scene alone, SQLite persistence
+// across restart (direct and worker-backed) with the version check of scene
+// writes, read-only newer schema handling, plugin switch, audit log, and
+// origin checks. Live sessions are live.test.ts's.
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -57,7 +57,8 @@ describe('whiteboard feature wiring and ownership', () => {
     expect(routeOwner('GET', '/api/p/whiteboard/boards')).toBe('backend');
     expect(routeOwner('POST', '/api/p/whiteboard/boards')).toBe('backend');
     expect(routeOwner('GET', '/api/p/whiteboard/boards/abc123')).toBe('backend');
-    expect(routeOwner('PUT', '/api/p/whiteboard/boards/abc123')).toBe('backend');
+    expect(routeOwner('PUT', '/api/p/whiteboard/boards/abc123/files/f1')).toBe('backend');
+    expect(routeOwner('GET', '/api/p/whiteboard/boards/abc123/files/f1')).toBe('backend');
     expect(routeOwner('PUT', '/api/p/whiteboard/boards/abc123/title')).toBe('backend');
     expect(routeOwner('PUT', '/api/p/whiteboard/boards/abc123/workspaces')).toBe('backend');
     expect(routeOwner('DELETE', '/api/p/whiteboard/boards/abc123')).toBe('backend');
@@ -170,65 +171,6 @@ describe('whiteboard HTTP CRUD, multi-workspace binding, version checks, and 16 
     expect(events).toContain('whiteboard.delete');
   });
 
-  test('enforces optimistic concurrency version check (increment on save, 409 version_conflict on stale version)', async () => {
-    const h = makeHub();
-    const created = await jsonOf<WhiteboardRecord>(
-      await h.request('POST', '/api/p/whiteboard/boards', {
-        body: JSON.stringify({ title: 'V1 Board', data: { elements: [{ id: 'e1' }], appState: {}, files: {} } }),
-      }),
-    );
-    expect(created.version).toBe(1);
-
-    // First save with matching base version 1 -> increments to 2.
-    const save1 = await h.request('PUT', `/api/p/whiteboard/boards/${created.id}`, {
-      body: JSON.stringify({
-        version: 1,
-        title: 'V2 Board',
-        data: { elements: [{ id: 'e1' }, { id: 'e2' }], appState: { gridModeEnabled: true }, files: {} },
-      }),
-    });
-    expect(save1.status).toBe(200);
-    const saved1 = await jsonOf<WhiteboardSummary>(save1);
-    expect(saved1.version).toBe(2);
-    expect(saved1.title).toBe('V2 Board');
-
-    // Stale save with version 1 -> 409 version_conflict carrying current version 2.
-    const stale = await h.request('PUT', `/api/p/whiteboard/boards/${created.id}`, {
-      body: JSON.stringify({
-        version: 1,
-        data: { elements: [{ id: 'stale' }], appState: {}, files: {} },
-      }),
-    });
-    expect(stale.status).toBe(409);
-    const staleBody = await jsonOf<{ error: string; version: number; updatedAt: number }>(stale);
-    expect(staleBody.error).toBe('version_conflict');
-    expect(staleBody.version).toBe(2);
-    expect(typeof staleBody.updatedAt).toBe('number');
-
-    // Verify stale write did not overwrite stored content or version.
-    const fetched = await jsonOf<WhiteboardRecord>(await h.request('GET', `/api/p/whiteboard/boards/${created.id}`));
-    expect(fetched.version).toBe(2);
-    expect(fetched.data.elements).toEqual([{ id: 'e1' }, { id: 'e2' }]);
-
-    // Save with current version 2 -> increments to 3.
-    const save2 = await h.request('PUT', `/api/p/whiteboard/boards/${created.id}`, {
-      body: JSON.stringify({ version: 2, title: 'V3 Board' }),
-    });
-    expect(save2.status).toBe(200);
-    expect((await jsonOf<WhiteboardSummary>(save2)).version).toBe(3);
-
-    // Verify 409 conflict was audited with status 409 and error version_conflict.
-    expect(h.audit.records()).toContainEqual(
-      expect.objectContaining({
-        event: 'whiteboard.save',
-        plugin: 'whiteboard',
-        boardId: created.id,
-        status: 409,
-        error: 'version_conflict',
-      }),
-    );
-  });
-
   test('renames without moving the version or the scene, and tells the pages without the title', async () => {
     let clock = 1_700_000_000_000;
     const h = makeHub({ now: () => ++clock });
@@ -238,11 +180,13 @@ describe('whiteboard HTTP CRUD, multi-workspace binding, version checks, and 16 
         body: JSON.stringify({ title: 'Old', data: { elements: [{ id: 'e1' }], appState: {}, files: {} } }),
       }),
     );
-    const saved = await jsonOf<WhiteboardSummary>(
-      await h.request('PUT', `/api/p/whiteboard/boards/${created.id}`, {
-        body: JSON.stringify({ version: 1, data: { elements: [{ id: 'e1' }, { id: 'e2' }], appState: {}, files: {} } }),
-      }),
-    );
+    const written = await h.store.save(created.id, {
+      version: 1,
+      data: { elements: [{ id: 'e1' }, { id: 'e2' }], appState: {}, files: {} },
+      nowMs: ++clock,
+    });
+    if (!written.ok) throw Error('write failed');
+    const saved = written.board;
     expect(saved.version).toBe(2);
     sent.mockClear();
 
@@ -264,15 +208,14 @@ describe('whiteboard HTTP CRUD, multi-workspace binding, version checks, and 16 
     ]);
     expect(JSON.stringify(sent.mock.calls)).not.toContain('New name');
 
-    // The scene and the version are as the last save left them, so a save based on it still goes through.
+    // The scene and the version are as the last write left them, so a write based on it still goes through.
     const fetched = await jsonOf<WhiteboardRecord>(await h.request('GET', `/api/p/whiteboard/boards/${created.id}`));
     expect(fetched).toMatchObject({ title: 'New name', version: 2, data: { elements: [{ id: 'e1' }, { id: 'e2' }] } });
-    const next = await h.request('PUT', `/api/p/whiteboard/boards/${created.id}`, {
-      body: JSON.stringify({ version: 2, data: { elements: [{ id: 'e3' }], appState: {}, files: {} } }),
+    // A scene write keeps the renamed title.
+    expect(await h.store.save(created.id, { version: 2, data: { elements: [{ id: 'e3' }], appState: {}, files: {} } })).toMatchObject({
+      ok: true,
+      board: { title: 'New name', version: 3 },
     });
-    expect(next.status).toBe(200);
-    // A scene save without a title keeps the renamed one.
-    expect(await jsonOf<WhiteboardSummary>(next)).toMatchObject({ title: 'New name', version: 3 });
 
     // The same title again writes nothing and tells nobody.
     sent.mockClear();
@@ -311,14 +254,9 @@ describe('whiteboard HTTP CRUD, multi-workspace binding, version checks, and 16 
 
     // Real 16 MiB + 1 byte request body is rejected with 413 payload_too_large.
     const oversizedBody = JSON.stringify({
-      version: 1,
       data: { elements: [{ id: 'big', text: 'a'.repeat(WHITEBOARD_MAX_PAYLOAD_BYTES) }], appState: {}, files: {} },
     });
     expect(Buffer.byteLength(oversizedBody, 'utf8')).toBeGreaterThan(WHITEBOARD_MAX_PAYLOAD_BYTES);
-
-    const tooLargeSave = await h.request('PUT', `/api/p/whiteboard/boards/${created.id}`, { body: oversizedBody });
-    expect(tooLargeSave.status).toBe(413);
-    expect(await jsonOf(tooLargeSave)).toMatchObject({ error: 'payload_too_large' });
 
     const tooLargeCreate = await h.request('POST', '/api/p/whiteboard/boards', { body: oversizedBody });
     expect(tooLargeCreate.status).toBe(413);
@@ -362,12 +300,6 @@ describe('whiteboard HTTP CRUD, multi-workspace binding, version checks, and 16 
     const opGet = await rw.request('GET', `/api/p/whiteboard/boards/${seed.board.id}`);
     expect(opGet.status).toBe(200);
     expect((await jsonOf<WhiteboardRecord>(opGet)).title).toBe('Shared Board');
-
-    const opSave = await rw.request('PUT', `/api/p/whiteboard/boards/${seed.board.id}`, {
-      body: JSON.stringify({ version: 1, title: 'Updated by Operator' }),
-    });
-    expect(opSave.status).toBe(200);
-    expect((await jsonOf<WhiteboardSummary>(opSave)).version).toBe(2);
   });
 });
 
@@ -391,7 +323,6 @@ describe('whiteboard SQLite persistence across restarts', () => {
 
     const saved = store1.save(created.board.id, {
       version: 1,
-      title: 'System Map v2',
       data: {
         elements: [
           { id: 'n1', type: 'ellipse' },
@@ -410,7 +341,7 @@ describe('whiteboard SQLite persistence across restarts', () => {
     const store2 = new WhiteboardStore(dbPath, discard);
     const loaded = store2.get(created.board.id);
     expect(loaded).toBeDefined();
-    expect(loaded?.title).toBe('System Map v2');
+    expect(loaded?.title).toBe('System Map');
     expect(loaded?.version).toBe(2);
     expect(loaded?.data.elements).toHaveLength(2);
     expect(loaded?.workspaces).toEqual([
@@ -422,8 +353,8 @@ describe('whiteboard SQLite persistence across restarts', () => {
     expect(store2.list({ machine: 'prod', workspace: 'ws2' }).map((b) => b.id)).toEqual([created.board.id]);
     expect(store2.list({ machine: 'local', workspace: 'ws1' }).map((b) => b.id)).toEqual([created.board.id]);
 
-    // Stale version after restart still rejects with 409 version_conflict.
-    const conflict = store2.save(created.board.id, { version: 1, title: 'Stale' });
+    // A write based on a version not current is refused (a session's assertion).
+    const conflict = store2.save(created.board.id, { version: 1, data: { elements: [] } });
     expect(conflict).toEqual({ ok: false, reason: 'version_conflict', currentVersion: 2, updatedAt: 2000 });
 
     // A rename is kept with the version and the scene as they were.
@@ -483,7 +414,7 @@ describe('whiteboard SQLite persistence across restarts', () => {
         expect(loaded?.data.elements).toEqual([{ id: 'w1' }, { id: 'w2' }]);
         expect(loaded?.workspaces).toEqual([{ machine: 'local', workspace: 'alpha' }]);
 
-        const conflict = await w2.save(created.board.id, { version: 1, title: 'Old' });
+        const conflict = await w2.save(created.board.id, { version: 1, data: { elements: [] } });
         expect(conflict).toMatchObject({ ok: false, reason: 'version_conflict', currentVersion: 2 });
 
         expect(await w2.rename(created.board.id, 'Renamed')).toMatchObject({ ok: true, changed: true, board: { version: 2 } });
@@ -536,7 +467,7 @@ describe('whiteboard SQLite persistence across restarts', () => {
     const store2 = new WhiteboardStore(dbPath, discard);
     expect(store2.get(created.board.id)?.title).toBe('Existing');
     expect(store2.create({ title: 'Blocked' })).toEqual({ ok: false, reason: 'read_only' });
-    expect(store2.save(created.board.id, { version: 1, title: 'Blocked' })).toEqual({ ok: false, reason: 'read_only' });
+    expect(store2.save(created.board.id, { version: 1, data: { elements: [] } })).toEqual({ ok: false, reason: 'read_only' });
     expect(store2.setWorkspaces(created.board.id, { workspaces: [], expectedBindingsVersion: created.board.bindingsVersion })).toEqual({
       ok: false,
       reason: 'read_only',

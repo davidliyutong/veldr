@@ -335,7 +335,7 @@ export function runLineFrame(
 
 /** The entries of an ACP plan update from a list of items whose text is in `key`;
  * undefined when `items` is not an array. */
-export function planEntries(items: unknown, key: string, o: LineOut): Obj[] | undefined {
+export function planEntries(items: unknown, key: string, o: LineOut, opts?: { readonly acceptCompletedBool?: boolean }): Obj[] | undefined {
   if (!Array.isArray(items)) return undefined;
   const entries: Obj[] = [];
   for (const it of items.slice(0, MAX_ITEMS)) {
@@ -343,7 +343,7 @@ export function planEntries(items: unknown, key: string, o: LineOut): Obj[] | un
     if (!m) continue;
     let status = sval(m.status);
     if (!['pending', 'in_progress', 'completed'].includes(status)) status = 'pending';
-    if (m.completed === true) status = 'completed';
+    if (opts?.acceptCompletedBool && m.completed === true) status = 'completed';
     let priority = sval(m.priority);
     if (!['high', 'medium', 'low'].includes(priority)) priority = 'medium';
     entries.push({ content: o.text(sval(m[key]))[0], status, priority });

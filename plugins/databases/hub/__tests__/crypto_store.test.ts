@@ -4,6 +4,7 @@ import { chmodSync, existsSync, readdirSync, readFileSync, renameSync, statSync,
 import { join } from 'node:path';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import { bundleJournalPath, BundleRollbackError } from '../../../../backend/shared/host/bundle.ts';
+import { COMMIT_LOCK_NAME } from '../../../../backend/shared/host/filelock.ts';
 import { hooks } from '../../../../backend/shared/host/userfile.ts';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { isLocalHubPathDenied } from '../../../../backend/kernel/access/hubstate.ts';
@@ -276,7 +277,7 @@ describe('ConnectionStore', () => {
     expect(resolved.summary.host).toBe('db2.internal');
     expect(resolved.credentials.password).toBe('rotated-password');
     expect(existsSync(bundleJournalPath(dir, 'databases'))).toBe(false);
-    expect(readdirSync(dir).sort()).toEqual(['databases-credentials.json', 'databases.json', 'databases.key']);
+    expect(readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'databases-credentials.json', 'databases.json', 'databases.key'].sort());
   });
 
   test.skipIf(process.platform === 'win32')('symlink swap to the same inode on credentials file is detected and refused', () => {

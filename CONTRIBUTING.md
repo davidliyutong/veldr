@@ -87,13 +87,13 @@ Use `make playground PLAYGROUND_ARGS=--check` to exercise the synthetic UI sampl
 
 On macOS with screen capture permission already granted, run `E2E_WINDOW_EVIDENCE=1 make e2e E2E_ARGS="plugins/browser/tests/browser.spec.ts -g 'native title markers'"` to compare Electron's page with the system window during material changes. The normal test window briefly becomes faintly visible for each sample. The sampler targets that single window, deletes its temporary image, and reports only counts and replay settings. A skipped capture leaves the compositor unverified.
 
-The desktop test runner discovers `.test.ts` and `.test.tsx` files under `desktop/src/` and `plugins/*/desktop/`. For a single file use `pnpm -C desktop test --exact inspection/delegation`, or supply a path substring. An exact selection fails if any requested file is missing.
+The desktop test runner discovers `.test.ts` and `.test.tsx` files under `desktop/src/` and `plugins/*/desktop/`. For a single file use `pnpm -C desktop test --exact plugins/inspection/desktop/__tests__/delegation`, or supply a path substring. An exact selection fails if any requested file is missing.
 
 ### Inspecting an approved local workspace
 
 Layout inspection lives in `plugins/inspection/`. Run `make e2e E2E_ARGS='plugins/inspection/tests/layout-pipe.spec.ts plugins/inspection/tests/inspection.spec.ts'` for the [launch protocol](docs/reference.md#local-layout-inspection) and the isolated fixture. The launch tests use a private POSIX FIFO to supply stdin because Playwright normally discards the app's input. The tests substitute an answer to the native dialog in the isolated Electron process. The ordinary unattended setting cannot approve this dialog.
 
-A TypeScript parent that owns a running child launched with `--layout-stdio` can use all client operations (`list`, `capabilities`, `read`, `readPaneActivity`, `listPlugins`, `applyPluginSwitch`, `showSidebar`, `sample`, `capture`) after the user confirms **Allow** once (for either the built-in hub or a paired hub). Sharing ends when the user clicks **Stop sharing**, the pipe/process exits, or the window/workspace/hub session ends. Here `child` is that parent's process handle with both streams piped.
+A TypeScript parent that owns a running child launched with `--layout-stdio` can use all client operations (`list`, `capabilities`, `read`, `readPaneActivity`, `listPlugins`, `applyPluginSwitch`, `showSidebar`, `sample`, `capture`) after the user confirms **Allow** once (for either the built-in hub or a paired hub). Sharing ends when the user clicks **Stop sharing**, the launch pipes close (the launcher and any process it handed them to are gone), or the window/workspace/hub session ends. Here `child` is that parent's process handle with both streams piped.
 
 ```ts
 import { layoutClient, locateView } from './scripts/layout-client.ts';

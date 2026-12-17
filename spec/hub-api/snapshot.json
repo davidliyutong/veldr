@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "api": 3,
+  "api": 4,
   "proto": 1,
   "capabilities": [
     "browser.control",
@@ -1472,8 +1472,13 @@
       "kind": "http"
     },
     {
+      "method": "GET",
+      "path": "/api/p/whiteboard/boards/:boardId/files/:fileId",
+      "kind": "http"
+    },
+    {
       "method": "PUT",
-      "path": "/api/p/whiteboard/boards/:boardId",
+      "path": "/api/p/whiteboard/boards/:boardId/files/:fileId",
       "kind": "http"
     },
     {
@@ -1624,7 +1629,13 @@
       "ping",
       "retry",
       "stop",
-      "theme"
+      "theme",
+      "whiteboard.claim",
+      "whiteboard.close",
+      "whiteboard.open",
+      "whiteboard.release",
+      "whiteboard.stroke",
+      "whiteboard.take"
     ],
     "out": [
       "access",
@@ -2053,6 +2064,7 @@
     "not_found",
     "not_helper",
     "not_installed",
+    "not_open",
     "not_ready",
     "not_removable",
     "not_running",

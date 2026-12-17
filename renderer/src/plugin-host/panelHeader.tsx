@@ -18,14 +18,11 @@ import {
   type ComponentType,
   type ReactNode,
 } from 'react';
-import { Puzzle } from 'lucide-react';
 import { PluginBoundary } from './PluginBoundary';
-import { t } from '../i18n';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
 import { PanelInstance } from '../state/panelInstance';
 import type { ActionBarItem } from '@workspace/ui/ActionBar';
 import { PanelActionsSlot } from '@workspace/ui/PanelActions';
-import { EmptyState } from '@workspace/ui/States';
 import {
   createPanelHeaderStore,
   PanelHeader,
@@ -184,15 +181,6 @@ export function PanelPaneBody({ pane, id, children }: { pane: string; id: string
           </PanelActionsSlot.Provider>
         </PanelHeaderSlot.Provider>
       </div>
-    </div>
-  );
-}
-
-/** A pane of a panel its plugin no longer has. */
-export function PanelPaneUnknown() {
-  return (
-    <div className="plugin-pane-off">
-      <EmptyState icon={<Puzzle />}>{t('plugins.panelUnknown')}</EmptyState>
     </div>
   );
 }

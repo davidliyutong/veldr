@@ -1,7 +1,8 @@
 // @state whiteboards | Hub and board id | deletion, edits and reconnect | refresh summaries from Hub SQLite | evict summaries only, never scenes | Whiteboard documents on the hub
 // @state-input window-access | Identity changes invalidate summaries while preserving edits
-// Zustand cache of whiteboard summaries (metadata only; scene JSON lives in
-// hub SQLite and is loaded on demand by WhiteboardPane), the boards this
+// Zustand cache of whiteboard summaries (metadata only; a board's scene is
+// its live session's on the hub, which a window's connection follows:
+// board.ts), the boards this
 // browser opened lately (recent.ts), and helpers to open whiteboards as
 // layout tabs storing `boardId` only, rename and delete them.
 import { create } from 'zustand';
@@ -25,6 +26,7 @@ import {
   type WhiteboardSummary,
   type WorkspaceRef,
 } from './api';
+import type { LiveEvent } from '../shared/contract.ts';
 import { forgetRecent, readRecent, rememberOpened, type RecentBoard } from './recent';
 import { whiteboardViewFields } from './view';
 
@@ -99,6 +101,25 @@ export function noteBoardSummary(summary: WhiteboardSummary): void {
   });
 }
 
+/** A stored scene: the board's version and time of change, without
+ * reading the list again (a board being drawn on is stored every second). */
+function noteBoardStored(id: string, version: number, updatedAt: number): void {
+  const s = useWhiteboards.getState();
+  const known = s.boards[id];
+  if (!known) {
+    if (s.loaded) reloadWhiteboards();
+    return;
+  }
+  if (version <= known.version) return;
+  const boards = { ...s.boards, [id]: { ...known, version, updatedAt } };
+  useWhiteboards.setState({
+    boards,
+    order: Object.values(boards)
+      .sort(byUpdated)
+      .map((b) => b.id),
+  });
+}
+
 export function noteBoardDeleted(boardId: string): void {
   const opened = openedMap(forgetRecent(new Set([boardId])));
   useWhiteboards.setState((s) => {
@@ -139,7 +160,10 @@ const summaries = listReader(
       // A receipt may have advanced the local cache while the list was
       // pending. Keep whichever committed revision is actually newer.
       const keep = latest && received ? received.revision <= latest.revision : latest !== before.boards[id];
-      if (current.deleted[id] || keep || current.lastChange[id] !== before.lastChange[id]) {
+      // A change announced meanwhile has the list read again, but for a
+      // stored scene, whose version and time the read may bring anyway.
+      const changed = current.lastChange[id] !== before.lastChange[id] && current.lastChange[id]?.kind !== WhiteboardChange.Updated;
+      if (current.deleted[id] || keep || changed) {
         if (latest) boards[id] = latest;
         else delete boards[id];
       }
@@ -230,14 +254,25 @@ function reloadWhiteboards() {
   return loadWhiteboards({ fresh: true }).catch(() => {});
 }
 
-/** Handles /ws plugin broadcasts from plugins/whiteboard. A
- * broadcast reaches every page, so it names a board and its version only:
- * titles and the rest are read again from the list, which the hub gives
- * those that may read the boards. */
+let liveEvents: ((e: LiveEvent) => void) | undefined;
+
+/** Takes the hub's live board events (board.ts, loaded with the canvas). */
+export function onLiveEvents(fn: (e: LiveEvent) => void): void {
+  liveEvents = fn;
+}
+
+/** Handles /ws plugin events from plugins/whiteboard: the change
+ * broadcast, and the live board events sent to this page alone. A
+ * broadcast reaches every page, so it names a board, its version and when
+ * it changed only: titles and the rest are read again from the list, which
+ * the hub gives those that may read the boards. */
 export function applyWhiteboardMessage(data: unknown): void {
   if (!data || typeof data !== 'object') return;
   const ev = data as Partial<WhiteboardChangeEvent>;
-  if (ev.t !== 'changed') return;
+  if (ev.t !== 'changed') {
+    if (typeof (data as { board?: unknown }).board === 'string') liveEvents?.(data as LiveEvent);
+    return;
+  }
   if (typeof ev.boardId !== 'string' || !ev.boardId) {
     if (ev.kind === WhiteboardChange.Bindings) reloadWhiteboards();
     return;
@@ -252,10 +287,9 @@ export function applyWhiteboardMessage(data: unknown): void {
   useWhiteboards.setState((s) => ({
     lastChange: { ...s.lastChange, [change.boardId]: change },
   }));
-  if (change.kind === WhiteboardChange.Deleted) {
-    noteBoardDeleted(change.boardId);
-    return;
-  }
+  if (change.kind === WhiteboardChange.Deleted) return noteBoardDeleted(change.boardId);
+  if (change.kind === WhiteboardChange.Updated && change.version !== undefined && change.updatedAt !== undefined)
+    return noteBoardStored(change.boardId, change.version, change.updatedAt);
   reloadWhiteboards();
 }
 
@@ -328,8 +362,8 @@ export function copyTitle(title: string, taken = new Set(Object.values(useWhiteb
   }
 }
 
-/** Makes a copy of board id: its scene as the hub has it last saved and
- * its workspaces, under copyTitle. The copy's id, or undefined after
+/** Makes a copy of board id: its scene as the hub has it now and its
+ * workspaces, under copyTitle. The copy's id, or undefined after
  * telling the user why it could not. Two existing routes, so every hub
  * does it. */
 export async function duplicateWhiteboard(id: string): Promise<string | undefined> {

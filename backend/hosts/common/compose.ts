@@ -7,6 +7,7 @@ import { hostname } from 'node:os';
 import { basename, dirname } from 'node:path';
 import { NAME, SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
+import { pruneStagedTemps } from '#shared/host/bundle.ts';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { ambiguousHostEntries } from '#shared/host/hostentry.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
@@ -95,7 +96,7 @@ export interface FeatureInputs {
    * npm registry (--npm-registry). */
   chatSdk?: { seedDirs?: readonly string[]; registry?: string };
   /** Host capabilities for the Hub AI Assistant (subscriptions, local runtime). */
-  ai?: Omit<AiOptions, 'offline'>;
+  ai?: Omit<AiOptions, 'offline' | 'pricing'>;
   /** Desktop control channel (local stdio or remote hublink) for P8/P9 browser bridges. */
   desktopControl?: DesktopControlChannel;
 }
@@ -520,7 +521,15 @@ export function composeHub(o: ComposeOptions): Composed {
   let stopSettingsPush: (() => void) | undefined;
   let stopNotifications: (() => void) | undefined;
   try {
-    if (settingsFile) reportAdoption(settingsFile, logger);
+    if (settingsFile) {
+      reportAdoption(settingsFile, logger);
+      try {
+        const pruned = pruneStagedTemps(dirname(settingsFile));
+        if (pruned.length) logger(`removed stale staged temp files: ${pruned.join(', ')}`);
+      } catch (e) {
+        logger(`staged temp cleanup: ${(e as Error).message}`);
+      }
+    }
     const settings = new Settings(settingsFile, { modules, flags: o.flags ?? {}, logger });
     const keybindings = new Keybindings(settingsFile && besideSettings(settingsFile, 'keybindings'));
     const webApps = new WebApps(settingsFile && besideSettings(settingsFile, 'web-apps'));

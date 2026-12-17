@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, jest, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { waitFor } from '../../../../backend/kernel/testing.ts';
@@ -16,6 +16,7 @@ const start = async (o: RigOptions = {}) => {
   return r;
 };
 afterEach(async () => {
+  jest.useRealTimers();
   for (const r of rigs.splice(0)) await r.stop();
 });
 
@@ -299,14 +300,23 @@ describe('page', () => {
 
   // A page that takes nothing for pageWriteMs is disconnected.
   test('a page that takes nothing', async () => {
-    const r = await start({ limits: { pageBuffered: 1 }, timing: { pageWriteMs: 50 } });
+    const r = await start({ limits: { pageBuffered: 1 }, timing: { pageWriteMs: 60_000 } });
     const id = newChat(r);
     const pg = await r.page();
     pg.send({ op: 'attach', sub: 's1', m: 'gpu', chat: id });
     await pg.expect('attached');
+    await waitFor('the page', () => r.board.pages.size === 1);
+    const page = [...r.board.pages][0]! as unknown as { blockedTimer?: unknown };
+    jest.useFakeTimers();
     pg.pause(true);
     await r.host.emit(id, { seq: 1, t: 'turn', state: 'start' });
     await r.host.emit(id, { seq: 2, t: 'turn', state: 'end' });
+    for (let i = 0; i < 50 && page.blockedTimer === undefined; i++) {
+      await new Promise<void>((res) => setImmediate(res));
+    }
+    expect(page.blockedTimer).toBeDefined();
+    jest.advanceTimersByTime(60_000);
+    jest.useRealTimers();
     expect(await pg.closed()).toBe(1013);
     await attachedN(r, 0);
   });
@@ -585,16 +595,19 @@ describe('page', () => {
 
   // A backpressured drain that makes no progress for pageWriteMs aborts with 1013.
   test('finish aborts with 1013 when a backpressured drain stalls', async () => {
-    const r = await start({ limits: { pageBuffered: 1 }, timing: { pageWriteMs: 50 } });
+    const r = await start({ limits: { pageBuffered: 1 }, timing: { pageWriteMs: 60_000 } });
     const id = newChat(r);
     const pg = await r.page();
     pg.send({ op: 'attach', sub: 's1', m: 'gpu', chat: id });
     await pg.expect('attached');
     await waitFor('the page', () => r.board.pages.size === 1);
     const page = [...r.board.pages][0]!;
+    jest.useFakeTimers();
     pg.pause(true);
     page.enqueue('{"t":"ack","id":"stuck"}');
     page.finish('plugin_disabled');
+    jest.advanceTimersByTime(60_000);
+    jest.useRealTimers();
     expect(await pg.closed()).toBe(1013);
     expect(page.closed).toBe(true);
   });

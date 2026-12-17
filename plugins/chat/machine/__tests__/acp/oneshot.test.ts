@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { extended } from '../../../../../backend/shared/testdata/extended.ts';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,16 +38,18 @@ function makeGrokHome(dir: string, key = 'grok-key-1'): string {
 describe.skipIf(process.platform === 'win32')(
   'ACP Ephemeral-Home Credential Sandbox, TextRequest parity, listAcpModels & AcpWarmPool',
   () => {
-    test('Ephemeral-Home Credential Sandbox isolates kimi & grok with 0700 home, 0600 cred copy, empty MCP/hooks, and full cleanup', async () => {
-      const dir = mkdtempSync(join(tmpdir(), 'acp-sandbox-'));
-      const scratchRoot = join(dir, 'scratch');
-      const kimiHome = makeKimiHome(dir);
-      const grokHome = makeGrokHome(dir);
-      try {
-        const fakeAcp = writeScript(
-          dir,
-          'inspect-acp.ts',
-          `
+    extended(
+      'Ephemeral-Home Credential Sandbox isolates kimi & grok with 0700 home, 0600 cred copy, empty MCP/hooks, and full cleanup',
+      async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'acp-sandbox-'));
+        const scratchRoot = join(dir, 'scratch');
+        const kimiHome = makeKimiHome(dir);
+        const grokHome = makeGrokHome(dir);
+        try {
+          const fakeAcp = writeScript(
+            dir,
+            'inspect-acp.ts',
+            `
         import { createInterface } from 'node:readline';
         import { existsSync, readFileSync, statSync } from 'node:fs';
         import { join } from 'node:path';
@@ -104,101 +107,102 @@ describe.skipIf(process.platform === 'win32')(
           }
         });
         `,
-        );
+          );
 
-        const procs = new AgentProcesses();
+          const procs = new AgentProcesses();
 
-        // Kimi sandbox verification
-        const kimiRes = await runAcpOneshot({
-          kind: 'kimi',
-          argv: [process.execPath, 'run', fakeAcp],
-          spec: chatSpec('kimi')!,
-          userEnv: {
-            PATH: process.env.PATH ?? '/usr/bin',
-            HOME: dir,
-            KIMI_CODE_HOME: kimiHome,
-            VELDR_SECRET: 'must-strip',
-            CLAUDECODE: '1',
-          },
-          procs,
-          client: { name: 'test', version: '0.0.0' },
-          system: 'Sys',
-          user: 'Usr',
-          maxOutputTokens: 256,
-          scratchRoot,
-          logger: discard,
-          signal: new AbortController().signal,
-        });
-        const kimiSeen = JSON.parse(kimiRes.text) as Record<string, unknown>;
-        expect(kimiRes.model).toBe('reported-model-v1');
-        expect(kimiRes.inputTokens).toBe(17);
-        expect(kimiRes.outputTokens).toBe(9);
-        expect(kimiSeen.home).not.toBe(dir);
-        expect(kimiSeen.homeMode).toBe(0o700);
-        expect(kimiSeen.cwdMode).toBe(0o700);
-        expect(String(kimiSeen.xdgConfig)).toContain(String(kimiSeen.home));
-        expect(String(kimiSeen.xdgData)).toContain(String(kimiSeen.home));
-        expect(kimiSeen.kimiHome).not.toBe(kimiHome);
-        expect(kimiSeen.hasKimiCred).toBe(true);
-        expect(kimiSeen.kimiCredMode).toBe(0o600);
-        expect(kimiSeen.hasKimiConfigToml).toBe(false);
-        expect(kimiSeen.kimiMcp).toEqual({ mcpServers: {} });
-        expect(kimiSeen.leakedSecret).toBeNull();
-        expect(kimiSeen.leakedSession).toBeNull();
-        expect(kimiSeen.promptHasBudget).toBe(true);
-        expect(readdirSync(scratchRoot)).toEqual([]);
+          // Kimi sandbox verification
+          const kimiRes = await runAcpOneshot({
+            kind: 'kimi',
+            argv: [process.execPath, 'run', fakeAcp],
+            spec: chatSpec('kimi')!,
+            userEnv: {
+              PATH: process.env.PATH ?? '/usr/bin',
+              HOME: dir,
+              KIMI_CODE_HOME: kimiHome,
+              VELDR_SECRET: 'must-strip',
+              CLAUDECODE: '1',
+            },
+            procs,
+            client: { name: 'test', version: '0.0.0' },
+            system: 'Sys',
+            user: 'Usr',
+            maxOutputTokens: 256,
+            scratchRoot,
+            logger: discard,
+            signal: new AbortController().signal,
+          });
+          const kimiSeen = JSON.parse(kimiRes.text) as Record<string, unknown>;
+          expect(kimiRes.model).toBe('reported-model-v1');
+          expect(kimiRes.inputTokens).toBe(17);
+          expect(kimiRes.outputTokens).toBe(9);
+          expect(kimiSeen.home).not.toBe(dir);
+          expect(kimiSeen.homeMode).toBe(0o700);
+          expect(kimiSeen.cwdMode).toBe(0o700);
+          expect(String(kimiSeen.xdgConfig)).toContain(String(kimiSeen.home));
+          expect(String(kimiSeen.xdgData)).toContain(String(kimiSeen.home));
+          expect(kimiSeen.kimiHome).not.toBe(kimiHome);
+          expect(kimiSeen.hasKimiCred).toBe(true);
+          expect(kimiSeen.kimiCredMode).toBe(0o600);
+          expect(kimiSeen.hasKimiConfigToml).toBe(false);
+          expect(kimiSeen.kimiMcp).toEqual({ mcpServers: {} });
+          expect(kimiSeen.leakedSecret).toBeNull();
+          expect(kimiSeen.leakedSession).toBeNull();
+          expect(kimiSeen.promptHasBudget).toBe(true);
+          expect(readdirSync(scratchRoot)).toEqual([]);
 
-        // Grok sandbox verification
-        const grokRes = await runAcpOneshot({
-          kind: 'grok',
-          argv: [process.execPath, 'run', fakeAcp],
-          spec: chatSpec('grok')!,
-          userEnv: {
-            PATH: process.env.PATH ?? '/usr/bin',
-            HOME: dir,
-            GROK_HOME: grokHome,
-            VELDR_SECRET: 'must-strip',
-          },
-          procs,
-          client: { name: 'test', version: '0.0.0' },
-          system: 'Sys',
-          user: 'Usr',
-          scratchRoot,
-          logger: discard,
-          signal: new AbortController().signal,
-        });
-        const grokSeen = JSON.parse(grokRes.text) as Record<string, unknown>;
-        expect(grokSeen.home).not.toBe(dir);
-        expect(grokSeen.homeMode).toBe(0o700);
-        expect(grokSeen.grokHome).not.toBe(grokHome);
-        expect(grokSeen.hasGrokCred).toBe(true);
-        expect(grokSeen.grokCredMode).toBe(0o600);
-        expect(grokSeen.grokMcp).toEqual({ mcpServers: {} });
-        expect(grokSeen.grokSettings).toEqual({ mcpServers: {}, hooks: {}, plugins: [] });
-        expect(grokSeen.leakedSecret).toBeNull();
-        expect(readdirSync(scratchRoot)).toEqual([]);
+          // Grok sandbox verification
+          const grokRes = await runAcpOneshot({
+            kind: 'grok',
+            argv: [process.execPath, 'run', fakeAcp],
+            spec: chatSpec('grok')!,
+            userEnv: {
+              PATH: process.env.PATH ?? '/usr/bin',
+              HOME: dir,
+              GROK_HOME: grokHome,
+              VELDR_SECRET: 'must-strip',
+            },
+            procs,
+            client: { name: 'test', version: '0.0.0' },
+            system: 'Sys',
+            user: 'Usr',
+            scratchRoot,
+            logger: discard,
+            signal: new AbortController().signal,
+          });
+          const grokSeen = JSON.parse(grokRes.text) as Record<string, unknown>;
+          expect(grokSeen.home).not.toBe(dir);
+          expect(grokSeen.homeMode).toBe(0o700);
+          expect(grokSeen.grokHome).not.toBe(grokHome);
+          expect(grokSeen.hasGrokCred).toBe(true);
+          expect(grokSeen.grokCredMode).toBe(0o600);
+          expect(grokSeen.grokMcp).toEqual({ mcpServers: {} });
+          expect(grokSeen.grokSettings).toEqual({ mcpServers: {}, hooks: {}, plugins: [] });
+          expect(grokSeen.leakedSecret).toBeNull();
+          expect(readdirSync(scratchRoot)).toEqual([]);
 
-        // Fallback ~/.kimi/credentials when ~/.kimi-code is absent
-        const fallbackHome = join(dir, 'fallback-home');
-        mkdirSync(join(fallbackHome, '.kimi', 'credentials'), { recursive: true, mode: 0o700 });
-        writeFileSync(join(fallbackHome, '.kimi', 'credentials', 'kimi-code.json'), '{"access_token":"fb"}\n', { mode: 0o600 });
-        const sb = prepareAcpSandbox({
-          kind: 'kimi',
-          spec: chatSpec('kimi')!,
-          userEnv: { HOME: fallbackHome },
-          scratchRoot,
-        });
-        try {
-          expect(existsSync(join(sb.ephemeralHome!, '.kimi-code', 'credentials', 'kimi-code.json'))).toBe(true);
-          expect(statSync(join(sb.ephemeralHome!, '.kimi-code', 'credentials', 'kimi-code.json')).mode & 0o777).toBe(0o600);
+          // Fallback ~/.kimi/credentials when ~/.kimi-code is absent
+          const fallbackHome = join(dir, 'fallback-home');
+          mkdirSync(join(fallbackHome, '.kimi', 'credentials'), { recursive: true, mode: 0o700 });
+          writeFileSync(join(fallbackHome, '.kimi', 'credentials', 'kimi-code.json'), '{"access_token":"fb"}\n', { mode: 0o600 });
+          const sb = prepareAcpSandbox({
+            kind: 'kimi',
+            spec: chatSpec('kimi')!,
+            userEnv: { HOME: fallbackHome },
+            scratchRoot,
+          });
+          try {
+            expect(existsSync(join(sb.ephemeralHome!, '.kimi-code', 'credentials', 'kimi-code.json'))).toBe(true);
+            expect(statSync(join(sb.ephemeralHome!, '.kimi-code', 'credentials', 'kimi-code.json')).mode & 0o777).toBe(0o600);
+          } finally {
+            sb.cleanup();
+          }
+          expect(readdirSync(scratchRoot)).toEqual([]);
         } finally {
-          sb.cleanup();
+          rmSync(dir, { recursive: true, force: true });
         }
-        expect(readdirSync(scratchRoot)).toEqual([]);
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    });
+      },
+    );
 
     test('Ephemeral-Home Credential Sandbox refuses missing, symlink, directory, empty, oversized, and unreadable creds before spawning', async () => {
       const dir = mkdtempSync(join(tmpdir(), 'acp-refuse-'));
@@ -328,7 +332,7 @@ describe.skipIf(process.platform === 'win32')(
       }
     });
 
-    test('jsonSchema parity extracts/validates structured JSON (including fenced & nested backticks) and rejects invalid output', async () => {
+    test('extractAndValidateJson extracts/validates structured JSON (including fenced & nested backticks) and rejects invalid output', () => {
       const schema = {
         type: 'object',
         additionalProperties: false,
@@ -357,6 +361,28 @@ describe.skipIf(process.platform === 'win32')(
       const extracted = extractAndValidateJson(fencedNested, schema);
       expect(extracted).toBeDefined();
       expect(JSON.parse(extracted!)).toEqual({ items: [{ hunkId: 'p0_h1', summary: 'Use ```const``` not `var`.' }] });
+    });
+
+    extended('runAcpOneshot jsonSchema parity extracts fenced JSON and rejects invalid output', async () => {
+      const schema = {
+        type: 'object',
+        additionalProperties: false,
+        required: ['items'],
+        properties: {
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['hunkId', 'summary'],
+              properties: {
+                hunkId: { type: 'string' },
+                summary: { type: 'string' },
+              },
+            },
+          },
+        },
+      };
 
       const dir = mkdtempSync(join(tmpdir(), 'acp-schema-'));
       const scratchRoot = join(dir, 'scratch');
@@ -431,7 +457,7 @@ describe.skipIf(process.platform === 'win32')(
       }
     });
 
-    test('AcpWarmPool reuses initialized process across requests, bounds idle<=1, evicts on error/cred-change/idle/close', async () => {
+    extended('AcpWarmPool reuses initialized process across requests, bounds idle<=1, evicts on error/cred-change/idle/close', async () => {
       const dir = mkdtempSync(join(tmpdir(), 'acp-pool-'));
       const scratchRoot = join(dir, 'scratch');
       const grokHome = makeGrokHome(dir, 'key-v1');
@@ -614,7 +640,7 @@ describe.skipIf(process.platform === 'win32')(
       }
     });
 
-    test('AcpWarmPool.close aborts in-flight initialize, cleans up sandbox and process, and rejects subsequent acquires', async () => {
+    extended('AcpWarmPool.close aborts in-flight initialize, cleans up sandbox and process, and rejects subsequent acquires', async () => {
       const dir = mkdtempSync(join(tmpdir(), 'acp-pool-close-'));
       const scratchRoot = join(dir, 'scratch');
       const grokHome = makeGrokHome(dir, 'key-v1');
@@ -690,16 +716,18 @@ describe.skipIf(process.platform === 'win32')(
       }
     });
 
-    test('opt_in ACP kind (agy) preserves user HOME while isolating scratch cwd, env, and permissions, and listAcpModels falls back to currentModelId', async () => {
-      const dir = mkdtempSync(join(tmpdir(), 'acp-agy-'));
-      const scratchRoot = join(dir, 'scratch');
-      const userHome = join(dir, 'user-home');
-      mkdirSync(userHome, { recursive: true });
-      try {
-        const fake = writeScript(
-          dir,
-          'fake-agy.ts',
-          `
+    extended(
+      'opt_in ACP kind (agy) preserves user HOME while isolating scratch cwd, env, and permissions, and listAcpModels falls back to currentModelId',
+      async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'acp-agy-'));
+        const scratchRoot = join(dir, 'scratch');
+        const userHome = join(dir, 'user-home');
+        mkdirSync(userHome, { recursive: true });
+        try {
+          const fake = writeScript(
+            dir,
+            'fake-agy.ts',
+            `
         import { createInterface } from 'node:readline';
         const rl = createInterface({ input: process.stdin });
         const send = (m: Record<string, unknown>) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n');
@@ -713,42 +741,43 @@ describe.skipIf(process.platform === 'win32')(
           } else if (msg.method === 'session/close') send({ id: msg.id, result: {} });
         });
         `,
-        );
-        const procs = new AgentProcesses();
-        const userEnv = { PATH: process.env.PATH ?? '/usr/bin', HOME: userHome, VELDR_SECRET: 'strip-me' };
+          );
+          const procs = new AgentProcesses();
+          const userEnv = { PATH: process.env.PATH ?? '/usr/bin', HOME: userHome, VELDR_SECRET: 'strip-me' };
 
-        const res = await runAcpOneshot({
-          kind: 'agy',
-          argv: [process.execPath, 'run', fake],
-          spec: chatSpec('agy')!,
-          userEnv,
-          procs,
-          client: { name: 'test', version: '0.0.0' },
-          system: 'Sys',
-          user: 'Hi',
-          scratchRoot,
-          logger: discard,
-          signal: new AbortController().signal,
-        });
-        expect(res.model).toBe('gemini-4-neon-high');
-        expect(JSON.parse(res.text)).toEqual({ home: userHome, secret: null });
+          const res = await runAcpOneshot({
+            kind: 'agy',
+            argv: [process.execPath, 'run', fake],
+            spec: chatSpec('agy')!,
+            userEnv,
+            procs,
+            client: { name: 'test', version: '0.0.0' },
+            system: 'Sys',
+            user: 'Hi',
+            scratchRoot,
+            logger: discard,
+            signal: new AbortController().signal,
+          });
+          expect(res.model).toBe('gemini-4-neon-high');
+          expect(JSON.parse(res.text)).toEqual({ home: userHome, secret: null });
 
-        const models = await listAcpModels({
-          kind: 'agy',
-          argv: [process.execPath, 'run', fake],
-          spec: chatSpec('agy')!,
-          userEnv,
-          procs,
-          client: { name: 'test', version: '0.0.0' },
-          scratchRoot,
-          logger: discard,
-          signal: new AbortController().signal,
-        });
-        expect(models).toEqual([{ id: 'gemini-4-neon-high' }]);
-        expect(readdirSync(scratchRoot)).toEqual([]);
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    });
+          const models = await listAcpModels({
+            kind: 'agy',
+            argv: [process.execPath, 'run', fake],
+            spec: chatSpec('agy')!,
+            userEnv,
+            procs,
+            client: { name: 'test', version: '0.0.0' },
+            scratchRoot,
+            logger: discard,
+            signal: new AbortController().signal,
+          });
+          expect(models).toEqual([{ id: 'gemini-4-neon-high' }]);
+          expect(readdirSync(scratchRoot)).toEqual([]);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    );
   },
 );

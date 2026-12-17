@@ -419,4 +419,104 @@ describe('Codex TurnController steer vs turn/completed framing', () => {
       h.close();
     }
   });
+
+  test('(d) cancel after steer withdraws the steer on "no active turn" instead of starting a new turn (turn/completed first)', async () => {
+    const h = createStreamHarness();
+    try {
+      h.turn.beginPrompt(Mode.Default, 'm1');
+      h.turn.attachTurnId('turn-a', 'notification');
+
+      const prompting = h.controller.prompt(
+        { content: [{ type: 'text', text: 'more' }], delivery: Delivery.Steer, message: 'm2', clientId: 'c2', recorded: false },
+        h.signal,
+      );
+
+      const steerReq = await h.waitForRequest('turn/steer');
+      const cancelling = h.controller.cancel(h.signal);
+      const interruptReq = await h.waitForRequest('turn/interrupt');
+
+      const turnAEnd = h.waitForEvent((e) => e.t === EventType.Turn && e.state === TurnState.End && e.item === 'turn-a');
+      h.pushFrames(
+        { id: interruptReq.id, result: {} },
+        {
+          method: 'turn/completed',
+          params: { threadId: 'thread-1', turn: { id: 'turn-a', status: 'interrupted', items: [], error: null } },
+        },
+      );
+      await turnAEnd;
+
+      h.pushFrames({ id: steerReq.id, error: { code: -32600, message: 'no active turn to steer' } });
+      await Promise.all([prompting, cancelling]);
+
+      const m2Queued = h.events.filter((e) => e.t === EventType.Queued && e.message === 'm2');
+      expect(m2Queued.map((e) => e.state)).toEqual([QueuedState.Waiting, QueuedState.Cancelled]);
+      expect(h.requests.filter((r) => r.method === 'turn/start')).toHaveLength(0);
+      expect(h.turn.isActive).toBe(false);
+    } finally {
+      h.close();
+    }
+  });
+
+  test('(e) cancel after steer withdraws the steer when "no active turn" and turn/completed arrive in the same read', async () => {
+    const h = createStreamHarness();
+    try {
+      h.turn.beginPrompt(Mode.Default, 'm1');
+      h.turn.attachTurnId('turn-a', 'notification');
+
+      const prompting = h.controller.prompt(
+        { content: [{ type: 'text', text: 'more' }], delivery: Delivery.Steer, message: 'm2', clientId: 'c2', recorded: false },
+        h.signal,
+      );
+
+      const steerReq = await h.waitForRequest('turn/steer');
+      const cancelling = h.controller.cancel(h.signal);
+      const interruptReq = await h.waitForRequest('turn/interrupt');
+
+      h.pushFrames(
+        { id: interruptReq.id, result: {} },
+        { id: steerReq.id, error: { code: -32600, message: 'no active turn to steer' } },
+        {
+          method: 'turn/completed',
+          params: { threadId: 'thread-1', turn: { id: 'turn-a', status: 'interrupted', items: [], error: null } },
+        },
+      );
+      await Promise.all([prompting, cancelling]);
+
+      const m2Queued = h.events.filter((e) => e.t === EventType.Queued && e.message === 'm2');
+      expect(m2Queued.map((e) => e.state)).toEqual([QueuedState.Waiting, QueuedState.Cancelled]);
+      expect(h.requests.filter((r) => r.method === 'turn/start')).toHaveLength(0);
+      expect(h.turn.isActive).toBe(false);
+    } finally {
+      h.close();
+    }
+  });
+
+  test('(f) cancel after turn/completed but before turn/steer "no active turn" reply still withdraws the steer', async () => {
+    const h = createStreamHarness();
+    try {
+      h.turn.beginPrompt(Mode.Default, 'm1');
+      h.turn.attachTurnId('turn-a', 'notification');
+
+      const prompting = h.controller.prompt(
+        { content: [{ type: 'text', text: 'more' }], delivery: Delivery.Steer, message: 'm2', clientId: 'c2', recorded: false },
+        h.signal,
+      );
+
+      const steerReq = await h.waitForRequest('turn/steer');
+      const turnAEnd = h.waitForEvent((e) => e.t === EventType.Turn && e.state === TurnState.End && e.item === 'turn-a');
+      h.pushFrames(turnACompleted);
+      await turnAEnd;
+
+      await h.controller.cancel(h.signal);
+      h.pushFrames({ id: steerReq.id, error: { code: -32600, message: 'no active turn to steer' } });
+      await prompting;
+
+      const m2Queued = h.events.filter((e) => e.t === EventType.Queued && e.message === 'm2');
+      expect(m2Queued.map((e) => e.state)).toEqual([QueuedState.Waiting, QueuedState.Cancelled]);
+      expect(h.requests.filter((r) => r.method === 'turn/start')).toHaveLength(0);
+      expect(h.turn.isActive).toBe(false);
+    } finally {
+      h.close();
+    }
+  });
 });

@@ -592,4 +592,114 @@ describe('databases truncated cells UI', () => {
     expect(patch?.body?.changes).toEqual({ title: 'Only Title Changed' });
     expect(Object.keys(patch?.body?.changes as Record<string, unknown>)).toEqual(['title']);
   });
+
+  it('restores a truncated field to retryable without error toast when saving another column aborts its fetch and fails', async () => {
+    const sha = '9'.repeat(64);
+    const stub: TruncatedCellValue = { truncated: true, byteLength: 90000, sha256: sha, preview: 'preview-retry' };
+    const fullText = 'full-value-after-retry';
+    let cellAttempt = 0;
+
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.includes('/sqlite/schema')) {
+        return Promise.resolve(
+          Response.json({
+            engine: 'sqlite',
+            fileId: 'fid-retry',
+            database: '/data/retry.sqlite3',
+            readOnly: true,
+            objects: [
+              {
+                name: 'docs',
+                kind: 'table',
+                columns: [...identityColumns, { name: 'body', type: 'TEXT', nullable: true, primaryKey: false }],
+              },
+            ],
+          }),
+        );
+      }
+      if (url.includes('/sqlite/rows') && method === 'GET') {
+        return Promise.resolve(
+          Response.json({
+            fileId: 'fid-retry',
+            columns: [...identityColumns, { name: 'body', type: 'TEXT', nullable: true, primaryKey: false }],
+            rows: [{ id: 1, title: 'Orig', body: stub }],
+            page: 1,
+            pageSize: 50,
+            total: 1,
+            hasMore: false,
+            primaryKeys: ['id'],
+            readOnly: true,
+          }),
+        );
+      }
+      if (url.includes('/sqlite/rows') && method === 'PATCH') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: 'conflict', message: 'conflict', current: { id: 1, title: 'Remote', body: stub } }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }
+      if (url.includes('/sqlite/cell') && method === 'POST') {
+        cellAttempt++;
+        if (cellAttempt === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+          });
+        }
+        return Promise.resolve(Response.json({ value: fullText, byteLength: fullText.length, sha256: sha, kind: 'text' }));
+      }
+      return Promise.resolve(Response.json({}));
+    });
+
+    await act(async () =>
+      root.render(
+        createElement(DatabasePane, {
+          m: 'm1',
+          pane: 'view:sq-retry',
+          view: { id: 'sq-retry', plugin: 'databases', kind: 'explorer', source: 'sqlite', path: '/data/retry.sqlite3' },
+          focused: true,
+        }),
+      ),
+    );
+    await flush();
+
+    const enableBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes(t('databases.sqlite.enableEdit')),
+    )!;
+    await act(async () => enableBtn.click());
+    await flush();
+
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.edit')}"]`)!.click());
+    await flush();
+
+    // Start loading full cell, then save an edit to `title` which aborts the cell load and fails with 409 conflict.
+    await act(async () => document.querySelector<HTMLButtonElement>('.db-load-full')!.click());
+    await flush();
+    expect(document.querySelector<HTMLButtonElement>('.db-load-full')!.disabled).toBe(true);
+
+    await fillInput(document.querySelector<HTMLInputElement>('#db-field-title')!, 'Local Draft');
+    await act(async () => {
+      document.querySelector<HTMLFormElement>('.db-row-editor')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    // Editor stays open, no toast was emitted by the aborted fetch, and Load full value is retryable again.
+    expect(document.querySelector('.db-row-editor')).not.toBeNull();
+    expect(useStore.getState().toasts).toHaveLength(0);
+    const loadBtn = document.querySelector<HTMLButtonElement>('.db-load-full')!;
+    expect(loadBtn.disabled).toBe(false);
+    expect(loadBtn.textContent).toBe(t('databases.rows.loadFullValue'));
+
+    // Retrying without closing the editor succeeds and makes `body` editable.
+    await act(async () => loadBtn.click());
+    await flush();
+    expect(cellAttempt).toBe(2);
+    const bodyInput = document.querySelector<HTMLInputElement>('#db-field-body')!;
+    expect(bodyInput.readOnly).toBe(false);
+    expect(bodyInput.value).toBe(fullText);
+    expect(document.querySelector('.db-load-full')).toBeNull();
+  });
 });

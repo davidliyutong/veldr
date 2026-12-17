@@ -13,7 +13,14 @@ import { projectModels, shows, type Addable, type ProviderModelsResponse } from 
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { waitForResult } from '../../../backend/shared/lib/wait.ts';
-import { BundleRollbackError, commitBundle, recoverBundle, type BundleEntry } from '../../../backend/shared/host/bundle.ts';
+import {
+  BundleRollbackError,
+  commitBundle,
+  recoverBundle,
+  withTargetLocks,
+  type BundleEntry,
+} from '../../../backend/shared/host/bundle.ts';
+import type { FileLockOptions } from '../../../backend/shared/host/filelock.ts';
 import { Fail } from '../../../backend/kernel/fail.ts';
 import type { Settings } from '../../../backend/kernel/config/settings/index.ts';
 import type { Logger } from '../../../backend/shared/lib/log.ts';
@@ -115,6 +122,8 @@ export interface RegistryOptions {
   logger: Logger;
   purposes: readonly PurposeDecl[];
   now?: () => number;
+  /** Advisory lock options for file and paired-bundle commits (tests). */
+  lock?: FileLockOptions;
 }
 
 const bad = (why: string) => new Fail('bad_request', 400, why);
@@ -164,6 +173,8 @@ export class Registry {
   // A file update replaces only the changed entry. Credential changes
   // also retire its edit token, without exposing a digest of the key.
   readonly #edits = new WeakMap<Entry, { source?: string; revision: string }>();
+  readonly #bundleDir: string | undefined;
+  readonly #lockOpts: FileLockOptions | undefined;
   #bundleConflict = false;
   #closed = false;
 
@@ -188,6 +199,14 @@ export class Registry {
   #settings?: Settings;
 
   constructor(o: RegistryOptions) {
+    if (Boolean(o.providersFile) !== Boolean(o.credentialsFile)) {
+      throw new Error('ai providers: providersFile and credentialsFile must both be set or both empty');
+    }
+    if (o.providersFile && resolve(dirname(o.providersFile)) !== resolve(dirname(o.credentialsFile))) {
+      throw new Error('ai providers: providersFile and credentialsFile must be in the same directory');
+    }
+    this.#bundleDir = o.providersFile ? dirname(o.providersFile) : undefined;
+    this.#lockOpts = o.lock;
     this.file = new ProvidersFile(o.providersFile, o.logger);
     this.credentials = new Credentials(o.credentialsFile, o.logger, this.file);
     this.purposes = o.purposes;
@@ -198,18 +217,38 @@ export class Registry {
     this.#loadFiles(true);
   }
 
-  #bundleDir(): string | undefined {
-    if (!this.file.path || !this.credentials.path) return undefined;
-    const dir = dirname(this.file.path);
-    return resolve(dir) === resolve(dirname(this.credentials.path)) ? dir : undefined;
+  #withPairLock<T>(fn: () => T): T {
+    if (!this.#bundleDir) return fn();
+    return withTargetLocks([this.file.path, this.credentials.path], fn, this.#lockOpts);
+  }
+
+  #pruneOrphanCredentials(): boolean {
+    if (!this.#bundleDir || this.#bundleConflict || !this.file.exists || this.file.problems.length > 0 || !this.credentials.isWritable()) {
+      return false;
+    }
+    const keepIds = new Set(
+      this.entries()
+        .filter(isApiEntry)
+        .map((e) => e.id),
+    );
+    if (!this.credentials.keys().some((id) => !keepIds.has(id))) return false;
+    try {
+      const removed = this.#withPairLock(() => this.credentials.prune(keepIds, { lock: false }));
+      if (removed.length > 0) {
+        this.#log(`ai providers: pruned orphaned credentials for ${removed.join(', ')}`);
+        return true;
+      }
+    } catch (e) {
+      this.#log(`ai providers: skipped orphan credential cleanup: ${(e as Error).message}`);
+    }
+    return false;
   }
 
   #loadFiles(initial: boolean): { fileChanged: boolean; credsChanged: boolean } {
-    const bundleDir = this.#bundleDir();
     let recovered = false;
     let conflictChanged = false;
-    if (bundleDir) {
-      const rec = recoverBundle(bundleDir, 'providers');
+    if (this.#bundleDir) {
+      const rec = recoverBundle(this.#bundleDir, 'providers', this.#lockOpts);
       const nextConflict = rec.status === 'conflict';
       conflictChanged = nextConflict !== this.#bundleConflict;
       this.#bundleConflict = nextConflict;
@@ -223,7 +262,8 @@ export class Registry {
       }
     }
     const fileChanged = initial || recovered || this.file.changedOnDisk() ? this.file.load() : false;
-    const credsChanged = this.credentials.reload() || conflictChanged;
+    let credsChanged = this.credentials.reload() || conflictChanged;
+    if (initial && this.#pruneOrphanCredentials()) credsChanged = true;
     return { fileChanged, credsChanged };
   }
 
@@ -616,11 +656,10 @@ export class Registry {
     const prov = this.file.prepareSave(nextEntries);
     const cred = this.credentials.prepareChange(id, change);
     if (!cred.changed) {
-      this.file.save(nextEntries, () => this.credentials.assertWritable());
+      this.#withPairLock(() => this.file.save(nextEntries, () => this.credentials.assertWritable(), { lock: false }));
       return;
     }
-    const bundleDir = this.#bundleDir();
-    if (bundleDir) {
+    if (this.#bundleDir) {
       const providersEntry: BundleEntry = prov.expected.exists
         ? { path: this.file.path, data: prov.text, expected: prov.expected, private: false, rollbackData: prov.rollbackData! }
         : { path: this.file.path, data: prov.text, expected: prov.expected, private: false };
@@ -629,10 +668,11 @@ export class Registry {
         : { path: this.credentials.path, data: cred.text, expected: cred.expected, private: true };
       try {
         const [provSig, credSig] = commitBundle({
-          dir: bundleDir,
+          dir: this.#bundleDir,
           bundleId: 'providers',
           entries: [providersEntry, credsEntry],
           changed: providerChanged,
+          lock: this.#lockOpts,
           onRollback: (index, sig) => {
             if (index === 0) this.file.adoptSig(sig);
             else if (index === 1) this.credentials.adoptSig(sig);
@@ -648,6 +688,8 @@ export class Registry {
         throw err;
       }
     } else {
+      // Memory-only mode: constructor enforces both paths are empty when #bundleDir is undefined,
+      // so neither write touches disk and no multi-file rollback is needed.
       this.file.save(nextEntries, () => this.credentials.assertWritable());
       if (change.kind === 'set') this.credentials.set(id, change.apiKey, change.baseUrl);
       else this.credentials.delete(id);
@@ -699,9 +741,9 @@ export class Registry {
     if (n.apiKey && isApiEntry(e)) {
       this.#commitPaired(nextEntries, e.id, { kind: 'set', apiKey: n.apiKey.trim(), baseUrl: e.baseUrl });
     } else if (isApiEntry(e)) {
-      this.file.save(nextEntries, () => this.credentials.assertWritable());
+      this.#withPairLock(() => this.file.save(nextEntries, () => this.credentials.assertWritable(), { lock: false }));
     } else {
-      this.file.save(nextEntries);
+      this.file.save(nextEntries, undefined, { lock: this.#lockOpts });
     }
     this.#changed();
     return e;
@@ -736,7 +778,11 @@ export class Registry {
         next.fim = p.fim;
       }
     }
-    this.file.save(this.entries().map((e) => (e.id === id ? next : e)));
+    this.file.save(
+      this.entries().map((e) => (e.id === id ? next : e)),
+      undefined,
+      { lock: this.#lockOpts },
+    );
     const retargeted = isApiEntry(cur) && isApiEntry(next) && (cur.baseUrl !== next.baseUrl || cur.fim !== next.fim);
     if (retargeted) this.#modelSources.delete(id);
     this.#changed(retargeted ? id : undefined);
@@ -768,7 +814,7 @@ export class Registry {
     if (!e) throw new Fail('not_found', 404, `no provider ${id}`);
     if (!isApiEntry(e)) throw bad('only API providers have a key');
     this.#checkKey(key);
-    this.credentials.set(id, key.trim(), e.baseUrl);
+    this.#withPairLock(() => this.credentials.set(id, key.trim(), e.baseUrl, { lock: false }));
     this.#modelSource(e);
     this.notifyChanged(id);
   }
@@ -776,7 +822,7 @@ export class Registry {
   deleteKey(id: string): boolean {
     this.#assertWritable();
     if (!this.get(id)) throw new Fail('not_found', 404, `no provider ${id}`);
-    const had = this.credentials.delete(id);
+    const had = this.#withPairLock(() => this.credentials.delete(id, { lock: false }));
     if (had) {
       this.#modelSources.delete(id);
       this.notifyChanged(id);

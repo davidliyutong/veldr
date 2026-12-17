@@ -191,6 +191,7 @@ export const errorsEn = {
   'error.not_found': 'It was not found.',
   'error.not_helper': 'The terminal is not the expected helper.',
   'error.not_installed': 'It is not installed.',
+  'error.not_open': 'It is not open.',
   'error.not_ready': 'It is not ready yet.',
   'error.not_removable': 'Refused: this device is not a removable external volume or hosts a protected mount.',
   'error.not_running': 'It is not running.',

@@ -3,7 +3,7 @@
 // concrete modules from plugins/transfers.
 
 import { beforeEach } from 'vitest';
-import { fingerprintUploadBody, newUploadId, uploadFile, uploadName } from '../lib/files';
+import { uploadFile, uploadName } from '../lib/files';
 import { TransfersService, type PlacedUpload, type TransfersApi, type UploadSource } from '../plugin-host/platform/contracts';
 import { serviceRegistry } from '../plugin-host/platform/services';
 
@@ -29,6 +29,9 @@ const defaultDownloadable = () => true;
 
 /** Provides a contract-faithful TransfersService test double in beforeEach. */
 export function withTransfers(): FakeTransfersHandle {
+  let nextId = 0;
+  const fakeId = () => `fake-id:${++nextId}`;
+  const fakeFp = (name: string) => `fake-fp:${name}`;
   const handle: FakeTransfersHandle = {
     downloadable: defaultDownloadable,
     downloads: [],
@@ -37,6 +40,7 @@ export function withTransfers(): FakeTransfersHandle {
     errors: [],
     panelShown: 0,
     reset() {
+      nextId = 0;
       handle.downloadable = defaultDownloadable;
       handle.downloads.length = 0;
       handle.downloadPaths.length = 0;
@@ -65,10 +69,11 @@ export function withTransfers(): FakeTransfersHandle {
         const out: Array<string | undefined> = [];
         for (const f of files) {
           try {
-            const stat = await uploadFile(m, uploadName(f), f, dir, {
+            const name = uploadName(f);
+            const stat = await uploadFile(m, name, f, dir, {
               signal: lifetime.signal,
-              uploadId: newUploadId(),
-              sourceFingerprint: await fingerprintUploadBody(f),
+              uploadId: fakeId(),
+              sourceFingerprint: fakeFp(name),
             });
             out.push(stat.path);
           } catch (err) {
@@ -96,11 +101,11 @@ export function withTransfers(): FakeTransfersHandle {
           let failed = false;
           for (let k = 0; k < item.files.length; k++) {
             try {
-              const f = item.files[k] as UploadSource;
+              const f = item.files[k];
               last = await item.send(k, {
                 signal: lifetime.signal,
-                uploadId: newUploadId(),
-                sourceFingerprint: await fingerprintUploadBody(f),
+                uploadId: fakeId(),
+                sourceFingerprint: fakeFp(f.name),
               });
             } catch (err) {
               handle.errors.push(err);

@@ -699,6 +699,10 @@ describe('a folder as one upload', () => {
     sent.length = 0;
     fail = -1;
     let id = '';
+    let secondStarted!: () => void;
+    const readyToCancel = new Promise<void>((resolve) => {
+      secondStarted = resolve;
+    });
     const second = uploadPlaced('ws2', [
       {
         name: 'dir2',
@@ -710,10 +714,11 @@ describe('a folder as one upload', () => {
             id = useTransfers.getState().active[0].id;
             o.signal?.addEventListener('abort', () => reject(new UploadCancelled()));
             if (k === 0) resolve('/r/dir2/a');
+            else if (k === 1) secondStarted();
           }),
       },
     ]);
-    for (let i = 0; i < 50 && sent.length < 2; i++) await new Promise((r) => setTimeout(r));
+    await readyToCancel;
     cancelUpload(id);
     await second;
     expect(sent).toEqual([0, 1]);

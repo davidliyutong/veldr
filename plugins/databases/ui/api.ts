@@ -20,6 +20,7 @@ import { connectionViewFields, sqlitePathOf, sqliteViewFields } from './view';
 
 import {
   Engine,
+  isSignedInt64Literal,
   type DbEngine,
   type RemoteEngine,
   type DbConnectionSummary,
@@ -259,7 +260,7 @@ const BYTES_TAG = 'bytes';
 
 /** Binary data as the hub sends it. */
 export const isBytesValue = (v: unknown): v is { $type: typeof BYTES_TAG; base64: string } =>
-  isRecord(v) && v.$type === BYTES_TAG && typeof v.base64 === 'string';
+  isRecord(v) && v.$type === BYTES_TAG && typeof v.base64 === 'string' && Object.keys(v).length === 2;
 
 /** A MongoDB ObjectId as the hub sends it: {$oid}. */
 export const isObjectIdValue = (v: unknown): v is { $oid: string } =>
@@ -314,6 +315,7 @@ export function formatCellValue(v: unknown): { text: string; isNull: boolean } {
 /** Converts a cell value to an editable string for the row form. */
 export function valueToInput(v: unknown): string {
   if (v === null || v === undefined) return '';
+  if (isLongValue(v)) return v.value;
   if (typeof v === 'object') return JSON.stringify(v);
   return String(v);
 }
@@ -343,16 +345,30 @@ function mongoNumber(value: number, source?: string) {
 const INT_COLUMN_RE = /\b(?:tiny|small|medium|big)?int(?:eger|\d+)?\b|\b(?:small|big)?serial\d?\b/;
 const DECIMAL_COLUMN_RE = /\b(?:numeric|decimal)\b/;
 const FLOAT_COLUMN_RE = /\b(?:real|double|float\d*)\b/;
+const BINARY_COLUMN_RE = /\b(?:bytea|(?:tiny|medium|long)?blob|(?:var)?binary)\b/;
 const CANONICAL_INT_INPUT_RE = /^-?(?:0|[1-9]\d*)$/;
+
+function acceptsBytesTag(columnType: string, engine: DbEngine, original: unknown): boolean {
+  if (isBytesValue(original)) return true;
+  if (original !== undefined && original !== null) return false;
+  const lower = columnType.trim().toLowerCase();
+  if (engine === Engine.SQLite) {
+    return lower === '' || lower === 'any' || lower.includes('blob');
+  }
+  return BINARY_COLUMN_RE.test(lower);
+}
 
 /** Parses user input back to a typed value according to column type. */
 export function parseCellInput(raw: string, columnType: string, isNull: boolean, engine: DbEngine, original?: unknown): unknown {
   if (isNull) return null;
+  const trimmed = raw.trim();
+  if ((engine === Engine.SQLite || engine === Engine.MongoDB) && isLongValue(original) && isSignedInt64Literal(trimmed)) {
+    return { $type: 'long', value: trimmed };
+  }
   const lower = columnType.toLowerCase();
   if (engine === Engine.MongoDB) {
     // A mixed column's sampled types cannot override this row's value.
     if (typeof original === 'string' || (original == null && lower === 'string')) return raw;
-    const trimmed = raw.trim();
     if (trimmed === 'true') return true;
     if (trimmed === 'false') return false;
     if (/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(trimmed)) {
@@ -372,11 +388,10 @@ export function parseCellInput(raw: string, columnType: string, isNull: boolean,
     return raw;
   }
   if (/(^|\b)(bool|boolean)(\b|$)/.test(lower)) {
-    const t0 = raw.trim().toLowerCase();
+    const t0 = trimmed.toLowerCase();
     if (t0 === 'true' || t0 === '1') return true;
     if (t0 === 'false' || t0 === '0') return false;
   }
-  const trimmed = raw.trim();
   if (trimmed !== '') {
     if (DECIMAL_COLUMN_RE.test(lower)) return trimmed;
     if (INT_COLUMN_RE.test(lower)) {
@@ -398,13 +413,10 @@ export function parseCellInput(raw: string, columnType: string, isNull: boolean,
       return raw;
     }
   }
-  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+  if (acceptsBytesTag(columnType, engine, original) && trimmed.startsWith('{') && trimmed.endsWith('}')) {
     try {
       const parsed: unknown = JSON.parse(trimmed);
-      if (
-        (isBytesValue(parsed) && Object.keys(parsed).length === 2) ||
-        (engine === Engine.SQLite && isLongValue(original) && isLongValue(parsed))
-      ) {
+      if (isBytesValue(parsed)) {
         return parsed;
       }
     } catch {

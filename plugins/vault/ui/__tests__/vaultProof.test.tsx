@@ -172,15 +172,37 @@ describe('vault authenticators', () => {
       if (url === '/api/p/vault/authenticators' && method === 'POST') {
         if (body.kind === 'webauthn' && (!body.prf || refusePrf)) return json({ error: 'prf_required' }, 400);
         if (body.kind === 'desktop' && !body.relay) return json({ error: 'bad_request' }, 400);
-        guard = {
-          ...guard!,
-          authenticators: [...guard!.authenticators, auth({ id: 'new', kind: body.kind, label: body.label })],
-        };
-        return json({ guard });
+        if (body.kind === 'desktop') {
+          const existing = guard!.authenticators.find((a) => a.kind === 'desktop');
+          guard = {
+            ...guard!,
+            authenticators: existing
+              ? guard!.authenticators.map((a) => (a.id === existing.id ? { ...a, label: body.label } : a))
+              : [...guard!.authenticators, auth({ id: 'new', kind: 'desktop', origin: undefined, rpId: undefined, label: body.label })],
+          };
+          const way = desktopWayForMock;
+          if (way) {
+            const ways = unlockOf?.ways ?? [];
+            unlockOf = { ways: ways.includes(way) ? ways : [...ways, way], due: unlockOf?.due ?? '' };
+          }
+        } else {
+          guard = {
+            ...guard!,
+            authenticators: [...guard!.authenticators, auth({ id: 'new', kind: body.kind, label: body.label })],
+          };
+          const ways = unlockOf?.ways ?? [];
+          unlockOf = { ways: ways.includes('prf') ? ways : [...ways, 'prf'], due: unlockOf?.due ?? '' };
+        }
+        return json({ guard, ...(unlockOf && { unlock: unlockOf }) });
       }
       if (url.startsWith('/api/p/vault/authenticators/') && method === 'DELETE') {
-        guard = { ...guard!, authenticators: guard!.authenticators.filter((a) => a.id !== url.split('/').pop()) };
-        return json({ guard });
+        const removedId = url.split('/').pop();
+        const removed = guard!.authenticators.find((a) => a.id === removedId);
+        guard = { ...guard!, authenticators: guard!.authenticators.filter((a) => a.id !== removedId) };
+        if (removed?.kind === 'desktop' && unlockOf) {
+          unlockOf = { ...unlockOf, ways: unlockOf.ways.filter((w) => w !== 'enclave' && w !== 'hello') };
+        }
+        return json({ guard, ...(unlockOf && { unlock: unlockOf }) });
       }
       return json({ error: 'not_found' }, 404);
     });
@@ -198,7 +220,9 @@ describe('vault authenticators', () => {
 
   /** The desktop app's unlock key helper. */
   let desk: { unlock: ReturnType<typeof vi.fn>; enroll: ReturnType<typeof vi.fn> };
+  let desktopWayForMock: 'enclave' | 'hello' | null = null;
   const shell = (prompt: 'touchid' | 'hello' | null, mac: string | null, canUnlock = true) => {
+    desktopWayForMock = prompt === 'touchid' ? 'enclave' : prompt === 'hello' ? 'hello' : null;
     const prove = vi.fn(async () => mac);
     desk = {
       unlock: vi.fn(async () => (mac ? { id: 'e1', relay: 'relay-unlock' } : null)),
@@ -553,6 +577,57 @@ describe('vault authenticators', () => {
       expect(section()!.querySelector('[data-switch="desktop"]')).toBeNull();
       // Listed instead, to be removed.
       expect(section()!.querySelector('[data-auth="d1"]')).not.toBeNull();
+    });
+
+    it('shows desktop switch off when a desktop authenticator has no usable unlock entry on this machine, allowing re-enrollment or removal', async () => {
+      shell('touchid', 'cafe');
+      guard = guardOf({
+        desktop: true,
+        authenticators: [auth({ id: 'd1', kind: 'desktop', origin: undefined, rpId: undefined, label: 'Old Mac' })],
+      });
+      unlockOf = { ways: [], due: '' };
+      await renderSettings();
+
+      const sw = section()!.querySelector<HTMLButtonElement>('[data-switch="desktop"] [role="switch"]')!;
+      expect(sw.getAttribute('aria-checked')).toBe('false');
+      // Stale desktop authenticator remains listed so it can also be removed directly.
+      expect(section()!.querySelector('[data-auth="d1"]')).not.toBeNull();
+
+      // Toggling the switch on runs the desktop enrollment flow for this machine.
+      await act(async () => sw.click());
+      await act(async () => type(host.querySelector<HTMLInputElement>('[data-field="guard-passphrase"]')!, PASS));
+      await click('[data-action="desktop-confirm"]');
+      expect(desk.enroll).toHaveBeenCalledWith(NONCE);
+      expect(calls.find((c) => c.url.endsWith('/authenticators') && c.method === 'POST')?.body).toMatchObject({
+        kind: 'desktop',
+        passphrase: PASS,
+        nonce: NONCE,
+        mac: 'cafe',
+        relay: 'relay-enroll',
+      });
+      expect(section()!.querySelector('[data-switch="desktop"] [role="switch"]')!.getAttribute('aria-checked')).toBe('true');
+      expect(section()!.querySelector('[data-auth="d1"]')).toBeNull();
+
+      // Another platform's unlock entry (hello on a Touch ID Mac) is also not usable here -> switch off & removable.
+      act(() => root.unmount());
+      root = createRoot(host);
+      calls = [];
+      guard = guardOf({
+        desktop: true,
+        authenticators: [auth({ id: 'd2', kind: 'desktop', origin: undefined, rpId: undefined, label: 'Windows PC' })],
+      });
+      unlockOf = { ways: ['hello'], due: '' };
+      await renderSettings();
+      expect(section()!.querySelector('[data-switch="desktop"] [role="switch"]')!.getAttribute('aria-checked')).toBe('false');
+      await click('[data-auth="d2"] [data-action="remove-auth"]');
+      const dlg = useDialog.getState().current;
+      expect(dlg?.kind).toBe('confirm');
+      await act(async () => {
+        if (dlg?.kind === 'confirm') dlg.resolve(true);
+      });
+      await flush();
+      expect(calls.find((c) => c.method === 'DELETE')).toMatchObject({ url: '/api/p/vault/authenticators/d2' });
+      expect(section()!.querySelector('[data-auth="d2"]')).toBeNull();
     });
 
     it('shows the origin of a credential and offers adding only where the hub vouches for the page', async () => {

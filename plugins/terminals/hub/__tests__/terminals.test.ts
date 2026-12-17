@@ -4,7 +4,6 @@ import { gzipSync } from 'node:zlib';
 import { testHub, testMachines, sshSpec, waitFor } from '../../../../backend/kernel/testing.ts';
 import { Agents, type AgentHost } from '../agents.ts';
 import { terminalsFeature } from '../index.ts';
-import { hcInventory } from '../lifecycle.ts';
 import { FrameKind } from '../../../../packages/hub-contract/src/terminal.ts';
 import type { Rec } from '../records.ts';
 import { shells } from '../shells.ts';
@@ -29,20 +28,11 @@ describe('protocol', () => {
     const c = await r.client();
     c.send({ t: 'sub', m: 'nope' }); // unknown machines are ignored
     c.send({ t: 'sub', m: 'x' });
-    expect(await c.until('backend')).toMatchObject({
-      m: 'x',
-      state: 'starting',
-    });
-    expect(await c.until('backend')).toMatchObject({
-      state: 'ready',
-      version: '9.9.9',
-    });
+    expect(await c.until('backend')).toMatchObject({ m: 'x', state: 'starting' });
+    expect(await c.until('backend')).toMatchObject({ state: 'ready', version: '9.9.9' });
     const snap = await c.until('snapshot');
     expect(snap.terminals).toEqual([{ address: 't1', state: 'live', cols: 80, rows: 24, future_field: 7 }]);
-    expect(await c.until('event')).toMatchObject({
-      type: 'status',
-      terminal: 't1',
-    });
+    expect(await c.until('event')).toMatchObject({ type: 'status', terminal: 't1' });
 
     // Calls: allowed ones pass with their errors, the rest is refused.
     expect((await c.call(1, 'terminal.list')).result).toBeTruthy();
@@ -61,41 +51,19 @@ describe('protocol', () => {
     expect(audit).toContain('"denied.term"');
     expect(audit).toContain('"machine.exec"');
     expect(audit).toContain('"event":"terminal.kill"');
-    expect(r.tc.audit.records()).toContainEqual(
-      expect.objectContaining({
-        event: 'denied.term',
-        method: 'terminal.read',
-        param: 'on',
-      }),
-    );
+    expect(r.tc.audit.records()).toContainEqual(expect.objectContaining({ event: 'denied.term', method: 'terminal.read', param: 'on' }));
     // Interrupting and keeping terminals are audited like killing them.
     for (const [i, method] of ['terminal.interrupt', 'terminal.keep'].entries()) {
       expect((await c.call(30 + i, method, { terminal: 't1' })).result).toBeTruthy();
-      expect(r.tc.audit.records()).toContainEqual(
-        expect.objectContaining({
-          event: method,
-          terminal: 't1',
-          machine: 'x',
-        }),
-      );
+      expect(r.tc.audit.records()).toContainEqual(expect.objectContaining({ event: method, terminal: 't1', machine: 'x' }));
     }
 
     // A stream: the reply, then output; input, credit and size reach the core.
     c.send({ t: 'attach', rid: 3, m: 'x', terminal: 't1', cols: 90, rows: 20 });
     const at = await c.until('attached');
-    expect(at).toMatchObject({
-      rid: 3,
-      observe: false,
-      automatic: true,
-      cols: 100,
-      terminal: 't1',
-    });
+    expect(at).toMatchObject({ rid: 3, observe: false, automatic: true, cols: 100, terminal: 't1' });
     const sid = at.s as number;
-    expect(await c.next()).toEqual({
-      bin: sid,
-      kind: FrameKind.Data,
-      data: 'paint',
-    });
+    expect(await c.next()).toEqual({ bin: sid, kind: FrameKind.Data, data: 'paint' });
     c.bin(sid, FrameKind.Data, 'ls\r');
     expect((await c.until('bin')).data).toBe('echo:ls\r');
     c.bin(sid, FrameKind.Automatic, '\x1b[?1;2c');
@@ -120,46 +88,20 @@ describe('protocol', () => {
     c.send({ t: 'detach', s: sid });
     await core.waitFor('4:\x00');
 
-    c.send({
-      t: 'attach',
-      rid: 4,
-      m: 'x',
-      terminal: 't404',
-      cols: 80,
-      rows: 24,
-    });
-    expect(await c.until('res')).toMatchObject({
-      rid: 4,
-      error: { kind: 'not_found' },
-    });
+    c.send({ t: 'attach', rid: 4, m: 'x', terminal: 't404', cols: 80, rows: 24 });
+    expect(await c.until('res')).toMatchObject({ rid: 4, error: { kind: 'not_found' } });
     expect(core.seen('2:')).toBe(false);
     // A program that ends closes its stream with how. The terminal's new
     // viewer attached, the kept stream ends.
-    c.send({
-      t: 'attach',
-      rid: 5,
-      m: 'x',
-      terminal: 't1',
-      cols: 80,
-      rows: 24,
-      history: 1,
-    });
+    c.send({ t: 'attach', rid: 5, m: 'x', terminal: 't1', cols: 80, rows: 24, history: 1 });
     await core.waitFor('2:');
-    expect(await c.until('closed')).toMatchObject({
-      reason: 'exited',
-      exit_code: 0,
-      signal: null,
-    });
+    expect(await c.until('closed')).toMatchObject({ reason: 'exited', exit_code: 0, signal: null });
 
     // A later client gets the terminals with the events applied.
     const c2 = await r.client();
     c2.send({ t: 'sub', m: 'x' });
     const t1 = ((await c2.until('snapshot')).terminals as Record<string, unknown>[])[0];
-    expect(t1).toMatchObject({
-      status: { state: 'working' },
-      reported: true,
-      future_field: 7,
-    });
+    expect(t1).toMatchObject({ status: { state: 'working' }, reported: true, future_field: 7 });
 
     // The core goes away: open streams end, the backend reports it and
     // comes back when the core answers again.
@@ -176,11 +118,7 @@ describe('protocol', () => {
     r.feature.existing('x')!.wakeUp();
     while ((await c.until('backend')).state !== 'ready');
     await c.until('snapshot');
-    expect(r.machines.get('x')!.state().hc).toEqual({
-      state: 'ready',
-      version: '9.9.9',
-      kind: 'herdr-core',
-    });
+    expect(r.machines.get('x')!.state().hc).toEqual({ state: 'ready', version: '9.9.9', kind: 'herdr-core' });
   });
 
   test('messages of the wrong types are ignored', async () => {
@@ -218,24 +156,12 @@ describe('protocol', () => {
     // size comes in the stream, and nothing it sends reaches the program.
     const b = r.backend();
     b.agents.apply({ terminal: 't1', agent: 'claude', status: 'done' });
-    c.send({
-      t: 'attach',
-      rid: 3,
-      m: 'x',
-      terminal: 't1',
-      cols: 80,
-      rows: 24,
-      observe: true,
-      display: { bg: '#101010' },
-    });
+    c.send({ t: 'attach', rid: 3, m: 'x', terminal: 't1', cols: 80, rows: 24, observe: true, display: { bg: '#101010' } });
     const at = await c.until('attached');
     expect(at.observe).toBe(true);
     await core.waitFor('"observe":true');
     expect(core.calls.find((x) => x.method === 'terminal.attach')!.raw).not.toContain('"display"');
-    expect(await c.next()).toMatchObject({
-      kind: FrameKind.Resize,
-      data: '\x64\x00\x1e\x00',
-    });
+    expect(await c.next()).toMatchObject({ kind: FrameKind.Resize, data: '\x64\x00\x1e\x00' });
     expect((await c.next()).data).toBe('paint');
     const sid = at.s as number;
     c.bin(sid, FrameKind.Data, 'rm -rf\r');
@@ -252,9 +178,7 @@ describe('protocol', () => {
 
   test('without a terminal core', async () => {
     // None on the machine and none in this build.
-    const r = await start({
-      sim: (s) => ((s.digest = ''), (s.running = false)),
-    });
+    const r = await start({ sim: (s) => ((s.digest = ''), (s.running = false)) });
     const c = await r.client();
     c.send({ t: 'sub', m: 'x' });
     let m;
@@ -368,11 +292,7 @@ test('the terminal core’s lifecycle from the UI', async () => {
   r.sim.digest = '';
   r.sim.running = false;
   expect(await json(await r.tc.request('POST', '/api/m/x/hc/start'))).toEqual([502, expect.objectContaining({ error: 'not_bundled' })]);
-  expect(r.tc.audit.records().at(-1)).toMatchObject({
-    event: 'hc.start',
-    machine: 'x',
-    error: 'not_bundled',
-  });
+  expect(r.tc.audit.records().at(-1)).toMatchObject({ event: 'hc.start', machine: 'x', error: 'not_bundled' });
 });
 
 test('inventory requests uncached status', async () => {
@@ -381,28 +301,14 @@ test('inventory requests uncached status', async () => {
   const response = await r.tc.request('GET', route);
   expect(response.status).toBe(200);
   expect(response.headers.get('cache-control')).toBe('no-store');
-  expect(r.agent().headers.at(-1)).toMatchObject({
-    action: 'status',
-    hc_inventory: true,
-  });
+  expect(r.agent().headers.at(-1)).toMatchObject({ action: 'status', hc_inventory: true });
 });
 
 test('offline machine and missing WebSocket upgrade', async () => {
-  const machines = testMachines([sshSpec('x')]);
-  const rw = testHub({ features: [terminalsFeature()], machines });
+  const rw = testHub({ features: [terminalsFeature()], machines: testMachines([sshSpec('x')]) });
   // An offline machine.
-  expect(await (await rw.request('GET', '/api/m/x/hc')).json()).toMatchObject({
-    error: 'machine_offline',
-  });
+  expect(await (await rw.request('GET', '/api/m/x/hc')).json()).toMatchObject({ error: 'machine_offline' });
   expect((await rw.request('GET', '/api/m/x/privacy')).status).toBe(409);
-  // Read-only inventory marks an offline machine explicitly unknown ('offline') and starts nothing.
-  const offlineMachine = machines.get('x')!;
-  expect(await hcInventory(offlineMachine, AbortSignal.timeout(5000), 5000)).toEqual({
-    instance: '',
-    host: '',
-    state: 'unknown',
-    reason: 'offline',
-  });
   // Not a WebSocket.
   expect((await rw.request('GET', '/api/v1/term')).status).toBe(426);
 });
@@ -411,26 +317,15 @@ test('offline machine and missing WebSocket upgrade', async () => {
 // the client's, the rest of the client's environment stays, and the audit
 // log names them. Malformed environments are refused.
 test('terminal.run gets the display', async () => {
-  let display: Record<string, string> | undefined = {
-    DISPLAY: ':20',
-    XAUTHORITY: '/home/u/.veldr/run/xauth',
-  };
+  let display: Record<string, string> | undefined = { DISPLAY: ':20', XAUTHORITY: '/home/u/.veldr/run/xauth' };
   const r = await start({ options: { paneEnv: () => display } });
   const core = r.sim.core!;
   const c = await r.client();
   await c.ready();
-  const run = await c.call(1, 'terminal.run', {
-    argv: ['sh'],
-    cwd: '/srv/api',
-    env: { DISPLAY: ':0', TOKEN: 's3cret' },
-  });
+  const run = await c.call(1, 'terminal.run', { argv: ['sh'], cwd: '/srv/api', env: { DISPLAY: ':0', TOKEN: 's3cret' } });
   expect(run.error).toBeUndefined();
   const last = () => core.calls.filter((x) => x.method === 'terminal.run').at(-1)!.params as Record<string, unknown>;
-  expect(last().env).toEqual({
-    DISPLAY: ':20',
-    TOKEN: 's3cret',
-    XAUTHORITY: '/home/u/.veldr/run/xauth',
-  });
+  expect(last().env).toEqual({ DISPLAY: ':20', TOKEN: 's3cret', XAUTHORITY: '/home/u/.veldr/run/xauth' });
   // The audit entry names the variables added and those the client gave,
   // with its working directory, but no values.
   expect(r.tc.audit.records()).toContainEqual(
@@ -455,35 +350,16 @@ test('terminal.run gets the display', async () => {
 // and the audit log names it; anything but a UUID is refused.
 test('terminal.run on a GPU', async () => {
   const asked: Array<string | undefined> = [];
-  const r = await start({
-    options: {
-      paneEnv: (_m, o) => (asked.push(o?.gpu), { DISPLAY: ':20', GPUPICK_DEFAULT: o?.gpu ?? '' }),
-    },
-  });
+  const r = await start({ options: { paneEnv: (_m, o) => (asked.push(o?.gpu), { DISPLAY: ':20', GPUPICK_DEFAULT: o?.gpu ?? '' }) } });
   const core = r.sim.core!;
   const c = await r.client();
   await c.ready();
-  expect(
-    (
-      await c.call(1, 'terminal.run', {
-        argv: ['sh'],
-        gpu: 'GPU-46f915f8-3cfa',
-      })
-    ).error,
-  ).toBeUndefined();
+  expect((await c.call(1, 'terminal.run', { argv: ['sh'], gpu: 'GPU-46f915f8-3cfa' })).error).toBeUndefined();
   const params = core.calls.filter((x) => x.method === 'terminal.run').at(-1)!.params as Record<string, unknown>;
   expect(params.gpu).toBeUndefined();
-  expect(params.env).toEqual({
-    DISPLAY: ':20',
-    GPUPICK_DEFAULT: 'GPU-46f915f8-3cfa',
-  });
+  expect(params.env).toEqual({ DISPLAY: ':20', GPUPICK_DEFAULT: 'GPU-46f915f8-3cfa' });
   expect(asked).toEqual(['GPU-46f915f8-3cfa']);
-  expect(r.tc.audit.records()).toContainEqual(
-    expect.objectContaining({
-      event: 'terminal.run',
-      gpu: 'GPU-46f915f8-3cfa',
-    }),
-  );
+  expect(r.tc.audit.records()).toContainEqual(expect.objectContaining({ event: 'terminal.run', gpu: 'GPU-46f915f8-3cfa' }));
   for (const gpu of ['0', 'GPU-x', 7]) expect(kind(await c.call(2, 'terminal.run', { gpu }))).toBe('usage');
 });
 
@@ -494,38 +370,20 @@ test('terminal.run on a GPU', async () => {
 test('terminal.run gets the ssh session', async () => {
   const settings = { 'terminal.sshEnv': true };
   let display: Record<string, string> | undefined;
-  const r = await start({
-    ssh: '10.0.0.2 51000 10.0.0.9 22',
-    settings,
-    options: { paneEnv: () => display },
-  });
+  const r = await start({ ssh: '10.0.0.2 51000 10.0.0.9 22', settings, options: { paneEnv: () => display } });
   const core = r.sim.core!;
   const c = await r.client();
   await c.ready();
   const last = () => core.calls.filter((x) => x.method === 'terminal.run').at(-1)!.params as Record<string, unknown>;
   expect((await c.call(1, 'terminal.run', { argv: ['sh'] })).error).toBeUndefined();
-  expect(last().env).toEqual({
-    SSH_CONNECTION: '10.0.0.2 51000 10.0.0.9 22',
-    SSH_CLIENT: '10.0.0.2 51000 22',
-  });
-  expect(r.tc.audit.records().at(-1)).toMatchObject({
-    env: ['SSH_CLIENT', 'SSH_CONNECTION'],
-  });
+  expect(last().env).toEqual({ SSH_CONNECTION: '10.0.0.2 51000 10.0.0.9 22', SSH_CLIENT: '10.0.0.2 51000 22' });
+  expect(r.tc.audit.records().at(-1)).toMatchObject({ env: ['SSH_CLIENT', 'SSH_CONNECTION'] });
   expect(r.tc.audit.text()).not.toContain('51000');
   // The client's own value stays, and the display's variables come too.
   display = { DISPLAY: ':20' };
-  await c.call(2, 'terminal.run', {
-    argv: ['sh'],
-    env: { SSH_CONNECTION: 'mine' },
-  });
-  expect(last().env).toEqual({
-    SSH_CONNECTION: 'mine',
-    SSH_CLIENT: '10.0.0.2 51000 22',
-    DISPLAY: ':20',
-  });
-  expect(r.tc.audit.records().at(-1)).toMatchObject({
-    env: ['DISPLAY', 'SSH_CLIENT'],
-  });
+  await c.call(2, 'terminal.run', { argv: ['sh'], env: { SSH_CONNECTION: 'mine' } });
+  expect(last().env).toEqual({ SSH_CONNECTION: 'mine', SSH_CLIENT: '10.0.0.2 51000 22', DISPLAY: ':20' });
+  expect(r.tc.audit.records().at(-1)).toMatchObject({ env: ['DISPLAY', 'SSH_CLIENT'] });
   display = undefined;
   // Clients see the machine, not its ssh session.
   expect(JSON.stringify(r.machines.get('x')!.state())).not.toContain('51000');
@@ -628,12 +486,7 @@ describe('agents', () => {
     const S1 = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
     /** The status and its time in the record, the last agent event and the last /ws message. */
     const now = () => [rec.agent_status, rec.agent_status_ms, events.at(-1)?.agent_status_ms, ws.at(-1)?.agent_status_ms];
-    const ev = (status: string, o: object = {}) => ({
-      terminal: 't1',
-      agent: 'claude',
-      status,
-      ...o,
-    });
+    const ev = (status: string, o: object = {}) => ({ terminal: 't1', agent: 'claude', status, ...o });
 
     agents.apply(ev('working'));
     expect(now()).toEqual(['working', 1000, 1000, 1000]);
@@ -682,16 +535,7 @@ describe('agents', () => {
   // news.
   test('a seen turn outlives the hub', async () => {
     const rec = (turn: number, labels: object) => [
-      {
-        address: 't1',
-        state: 'live',
-        cols: 80,
-        rows: 24,
-        labels,
-        reported: true,
-        status: { state: 'done' },
-        turn,
-      },
+      { address: 't1', state: 'live', cols: 80, rows: 24, labels, reported: true, status: { state: 'done' }, turn },
     ];
     const begin = async (snap: object[]) => {
       const r = await start({ sim: (s) => (s.core!.snap = snap) });
@@ -713,15 +557,7 @@ describe('agents', () => {
     expect((await c.agentData()).agent_status).toBe('idle');
     await waitFor('the seen label', () => JSON.stringify(labels()) === '[{"labels":{"seen":"4"},"terminal":"t1"}]');
     // A done the program does not report itself is never taken for seen.
-    ({ c, b } = await begin([
-      {
-        address: 't1',
-        state: 'live',
-        cols: 80,
-        rows: 24,
-        labels: { seen: '0' },
-      },
-    ]));
+    ({ c, b } = await begin([{ address: 't1', state: 'live', cols: 80, rows: 24, labels: { seen: '0' } }]));
     b.agents.apply({ terminal: 't1', agent: 'claude', status: 'done' });
     expect((await c.agentData()).agent_status).toBe('done');
   });
@@ -741,14 +577,7 @@ describe('the last viewer', () => {
     try {
       client.send({ t: 'sub', m: 'x' });
       await client.until('snapshot');
-      client.send({
-        t: 'attach',
-        rid: 1,
-        m: 'x',
-        terminal: 't1',
-        cols: 80,
-        rows: 24,
-      });
+      client.send({ t: 'attach', rid: 1, m: 'x', terminal: 't1', cols: 80, rows: 24 });
       await entered.promise;
       client.send({ t: 'unsub', m: 'x' });
       client.send({ t: 'sub', m: 'x' });
@@ -758,10 +587,7 @@ describe('the last viewer', () => {
         const event = await client.next();
         if (event.t === 'snapshot') subscribed = true;
         if (event.t === 'res') {
-          expect(event).toMatchObject({
-            rid: 1,
-            error: { kind: 'unavailable' },
-          });
+          expect(event).toMatchObject({ rid: 1, error: { kind: 'unavailable' } });
           cancelled = true;
         }
       }
@@ -780,15 +606,7 @@ describe('the last viewer', () => {
     const core = r.sim.core!;
     const closes = (n: number) => waitFor(`${n} streams closed`, () => core.closes === n);
     const attach = async (c: Awaited<ReturnType<Rig['client']>>, rid: number, observe: boolean) => {
-      c.send({
-        t: 'attach',
-        rid,
-        m: 'x',
-        terminal: 't1',
-        cols: 80,
-        rows: 24,
-        observe,
-      });
+      c.send({ t: 'attach', rid, m: 'x', terminal: 't1', cols: 80, rows: 24, observe });
       return (await c.until('attached')).s;
     };
     const a = await r.client();
@@ -807,14 +625,7 @@ describe('the last viewer', () => {
     await closes(2);
     // The last one leaves: its stream stays.
     b.send({ t: 'detach', s: sb });
-    a.send({
-      t: 'attach',
-      rid: 3,
-      m: 'x',
-      terminal: 't404',
-      cols: 80,
-      rows: 24,
-    });
+    a.send({ t: 'attach', rid: 3, m: 'x', terminal: 't404', cols: 80, rows: 24 });
     await a.until('res');
     expect(core.closes).toBe(2);
     // An observer does not take its place; the next viewer does.
@@ -827,14 +638,7 @@ describe('the last viewer', () => {
     // stays as after a detach, until the next client's viewer has attached.
     a.close();
     await new Promise((res) => setTimeout(res, 0));
-    b.send({
-      t: 'attach',
-      rid: 6,
-      m: 'x',
-      terminal: 't404',
-      cols: 80,
-      rows: 24,
-    });
+    b.send({ t: 'attach', rid: 6, m: 'x', terminal: 't404', cols: 80, rows: 24 });
     await b.until('res');
     expect(core.closes).toBe(4);
     await attach(b, 7, false);
@@ -857,14 +661,7 @@ describe('the last viewer', () => {
       return (await a.until('attached')).s;
     };
     const barrier = async (rid: number) => {
-      a.send({
-        t: 'attach',
-        rid,
-        m: 'x',
-        terminal: 't404',
-        cols: 80,
-        rows: 24,
-      });
+      a.send({ t: 'attach', rid, m: 'x', terminal: 't404', cols: 80, rows: 24 });
       await a.until('res');
     };
     await sub();
@@ -926,18 +723,11 @@ describe('the hub observes a machine', () => {
 
   test('its agents reach /ws without a client', async () => {
     let word = blocked;
-    const r = await start({
-      options: { timing: { idleMs: 20 } },
-      sim: (s) => (s.onDetect = () => [word]),
-    });
+    const r = await start({ options: { timing: { idleMs: 20 } }, sim: (s) => (s.onDetect = () => [word]) });
     expect(r.feature.existing('x')).toBeUndefined();
     const release = r.feature.observe('x');
     await waitFor('the agent on /ws', () => r.ws.length === 1);
-    expect(r.ws[0]).toMatchObject({
-      agent: 'claude',
-      agent_status: 'blocked',
-      terminal: 't1',
-    });
+    expect(r.ws[0]).toMatchObject({ agent: 'claude', agent_status: 'blocked', terminal: 't1' });
     // Only asked whether a core runs: none was brought up for the hub.
     expect(r.sim.actions).toEqual(['status']);
     expect(r.machines.get('x')!.state().hc?.state).toBe('ready');
@@ -961,10 +751,7 @@ describe('the hub observes a machine', () => {
   });
 
   test('a machine without a terminal core gets none', async () => {
-    const r = await start({
-      options: { timing: { coreWaitMs: 60_000 } },
-      sim: (s) => (s.running = false),
-    });
+    const r = await start({ options: { timing: { coreWaitMs: 60_000 } }, sim: (s) => (s.running = false) });
     r.feature.observe('x');
     await waitFor('asked', () => r.sim.actions.length === 1);
     await new Promise((res) => setTimeout(res, 0));
@@ -1054,22 +841,11 @@ describe('a passive subscription', () => {
   };
 
   test('starts no terminal core, and hears of one started later', async () => {
-    const r = await start({
-      options: { timing: { coreWaitMs: 60_000 } },
-      sim: (s) => (s.running = false),
-    });
+    const r = await start({ options: { timing: { coreWaitMs: 60_000 } }, sim: (s) => (s.running = false) });
     const c = await r.client();
     passive(c);
-    expect(await until(c, 'error')).toMatchObject({
-      m: 'x',
-      state: 'error',
-      code: 'no_core',
-    });
-    expect(await c.until('snapshot')).toEqual({
-      t: 'snapshot',
-      m: 'x',
-      terminals: [],
-    });
+    expect(await until(c, 'error')).toMatchObject({ m: 'x', state: 'error', code: 'no_core' });
+    expect(await c.until('snapshot')).toEqual({ t: 'snapshot', m: 'x', terminals: [] });
     // Only asked whether a core runs; the machine shows none.
     await fence(c);
     expect([r.sim.actions, r.sim.running, r.machines.get('x')!.state().hc]).toEqual([['status'], false, undefined]);
@@ -1084,10 +860,7 @@ describe('a passive subscription', () => {
   });
 
   test('another client that subscribes starts one, which it hears of', async () => {
-    const r = await start({
-      options: { timing: { coreWaitMs: 60_000 } },
-      sim: (s) => (s.running = false),
-    });
+    const r = await start({ options: { timing: { coreWaitMs: 60_000 } }, sim: (s) => (s.running = false) });
     const reader = await r.client();
     passive(reader);
     await until(reader, 'error', 'no_core');
@@ -1123,10 +896,7 @@ describe('a passive subscription', () => {
   });
 
   test('subscribed again without passive, it has the core brought up', async () => {
-    const r = await start({
-      options: { timing: { coreWaitMs: 60_000 } },
-      sim: (s) => (s.running = false),
-    });
+    const r = await start({ options: { timing: { coreWaitMs: 60_000 } }, sim: (s) => (s.running = false) });
     const c = await r.client();
     passive(c);
     await until(c, 'error', 'no_core');
@@ -1168,36 +938,22 @@ test('the hub reads the cores’ documents and is told of their changes', async 
   const stop = r.feature.onDocChange((m, name) => m === 'x' && changes.push(name));
   try {
     const signal = AbortSignal.timeout(10_000);
-    expect(await r.feature.readDoc('x', 'layout', signal)).toEqual({
-      doc: { name: 'layout', version: 1, value: layout },
-      watched: false,
-    });
+    expect(await r.feature.readDoc('x', 'layout', signal)).toEqual({ doc: { name: 'layout', version: 1, value: layout }, watched: false });
     await waitFor('its connection ends', () => core.connections === 0);
     expect(r.feature.existing('x')).toBeUndefined();
-    expect(await r.feature.readDoc('x', 'other', signal)).toEqual({
-      doc: { name: 'other', version: 0, value: null },
-      watched: false,
-    });
+    expect(await r.feature.readDoc('x', 'other', signal)).toEqual({ doc: { name: 'other', version: 0, value: null }, watched: false });
     await expect(r.feature.readDoc('nope', 'layout', signal)).rejects.toThrow(/unknown machine/);
 
     const c = await r.client();
     await c.ready();
     await waitFor('told that the backend follows the core', () => changes.includes(undefined));
     changes.length = 0;
-    expect(await r.feature.readDoc('x', 'layout', signal)).toEqual({
-      doc: { name: 'layout', version: 1, value: layout },
-      watched: true,
-    });
+    expect(await r.feature.readDoc('x', 'layout', signal)).toEqual({ doc: { name: 'layout', version: 1, value: layout }, watched: true });
     core.notify(
       JSON.stringify({
         jsonrpc: '2.0',
         method: 'event',
-        params: {
-          seq: 10,
-          type: 'doc',
-          terminal: '',
-          data: { name: 'layout', version: 2 },
-        },
+        params: { seq: 10, type: 'doc', terminal: '', data: { name: 'layout', version: 2 } },
       }),
     );
     await waitFor('told of the change', () => changes.includes('layout'));
@@ -1213,9 +969,7 @@ test('the hub reads the cores’ documents and is told of their changes', async 
 // without retry churn, and re-enabling the machine clears the stopped flag
 // so the terminal core starts automatically once the machine reconnects.
 test('disabling with a stopped core rests quietly and re-enabling starts the core again', async () => {
-  const r = await start({
-    options: { timing: { backoffMinMs: 20, backoffMaxMs: 40 } },
-  });
+  const r = await start({ options: { timing: { backoffMinMs: 20, backoffMaxMs: 40 } } });
   const c = await r.client();
   await c.ready();
   const mc = r.machines.get('x')!;
@@ -1252,11 +1006,7 @@ test('terminal.run stages vault env ephemerally out of terminal.run.env, strips 
       workspaceEnv: async (m, ws) => {
         calls.push({ m: m.id, ws });
         return {
-          env: {
-            VAULT_SECRET: 's3cr3t-value',
-            DISPLAY: ':wrong',
-            CLIENT_OVERRIDE: 'from-vault',
-          },
+          env: { VAULT_SECRET: 's3cr3t-value', DISPLAY: ':wrong', CLIENT_OVERRIDE: 'from-vault' },
           names: ['VAULT_SECRET', 'DISPLAY', 'CLIENT_OVERRIDE'],
           presets: ['p1'],
           missing: [],
@@ -1302,51 +1052,26 @@ test('terminal.run stages vault env ephemerally out of terminal.run.env, strips 
   // Events, snapshots and terminal.list also strip internal `term-env <token>` argv.
   r.sim.core!.list = {
     terminals: [
-      {
-        address: 't2',
-        state: 'live',
-        argv: params.argv,
-        foreground: {
-          pid: 55,
-          name: 'x',
-          argv: (params.argv as string[]).slice(0, -2),
-        },
-      },
+      { address: 't2', state: 'live', argv: params.argv, foreground: { pid: 55, name: 'x', argv: (params.argv as string[]).slice(0, -2) } },
     ],
     hidden_finished: 0,
   };
-  const listed = (await c.call(2, 'terminal.list')).result as {
-    terminals: Array<Record<string, unknown>>;
-  };
+  const listed = (await c.call(2, 'terminal.list')).result as { terminals: Array<Record<string, unknown>> };
   expect(listed.terminals[0].argv).toEqual(['claude', '--resume']);
   expect(listed.terminals[0].foreground).toBeUndefined();
   expect(JSON.stringify(listed)).not.toContain(token);
 
-  r.sim.core!.event('created', 't2', {
-    address: 't2',
-    state: 'live',
-    argv: (params.argv as string[]).slice(0, -2),
-  });
+  r.sim.core!.event('created', 't2', { address: 't2', state: 'live', argv: (params.argv as string[]).slice(0, -2) });
   const created = await c.until('event');
-  expect(created).toMatchObject({
-    type: 'created',
-    terminal: 't2',
-    data: { address: 't2', state: 'live', argv: [] },
-  });
+  expect(created).toMatchObject({ type: 'created', terminal: 't2', data: { address: 't2', state: 'live', argv: [] } });
   expect(JSON.stringify(created)).not.toContain(token);
 
   // `line` parameter is moved to staged payload and omitted from core params.
-  const lineRes = await c.call(3, 'terminal.run', {
-    workspace: 'ws-42',
-    line: 'echo hi',
-  });
+  const lineRes = await c.call(3, 'terminal.run', { workspace: 'ws-42', line: 'echo hi' });
   expect(lineRes.result).toEqual({ address: 't2', argv: [] });
   const lineCall = r.sim.core!.calls.at(-1)!.params as Record<string, unknown>;
   expect(lineCall.line).toBeUndefined();
-  expect(r.sim.stagedEnvs[1]).toMatchObject({
-    env: { VAULT_SECRET: 's3cr3t-value' },
-    line: 'echo hi',
-  });
+  expect(r.sim.stagedEnvs[1]).toMatchObject({ env: { VAULT_SECRET: 's3cr3t-value' }, line: 'echo hi' });
 
   // Audit records names only, never secret values.
   const auditRec = r.tc.audit.records().find((a) => a.event === 'terminal.run');
@@ -1381,11 +1106,7 @@ test('a node of an earlier release, which cannot stage vault env, starts the ter
   r.sim.termEnvUnknown = true;
   const c = await r.client();
   await c.ready();
-  const res = await c.call(1, 'terminal.run', {
-    workspace: 'ws-42',
-    argv: ['/bin/sh'],
-    env: { CLIENT_X: '1' },
-  });
+  const res = await c.call(1, 'terminal.run', { workspace: 'ws-42', argv: ['/bin/sh'], env: { CLIENT_X: '1' } });
   expect(res.error).toBeUndefined();
   const params = r.sim.core!.calls.find((x) => x.method === 'terminal.run')!.params as Record<string, unknown>;
   expect(params.argv).toEqual(['/usr/bin/env', '-u', 'HC_SESSION', '-u', 'HC_SOCKET', '/bin/sh']);
@@ -1398,10 +1119,7 @@ test('a node of an earlier release, which cannot stage vault env, starts the ter
   expect(JSON.stringify(params)).not.toContain('s3cr3t-value');
   expect(r.sim.stagedEnvs).toEqual([]);
   const auditRec = r.tc.audit.records().find((a) => a.event === 'terminal.run');
-  expect(auditRec).toMatchObject({
-    vault_unsupported: ['VAULT_SECRET'],
-    env: ['DISPLAY', 'SSH_CLIENT', 'SSH_CONNECTION'],
-  });
+  expect(auditRec).toMatchObject({ vault_unsupported: ['VAULT_SECRET'], env: ['DISPLAY', 'SSH_CLIENT', 'SSH_CONNECTION'] });
   expect(auditRec?.vault_env).toBeUndefined();
 });
 
@@ -1419,14 +1137,7 @@ test('non-mobile terminal data input (excluding automatic input) renews implicit
   };
   const desk = await r.client({ desktop: true });
   await desk.ready();
-  desk.send({
-    t: 'attach',
-    rid: 1,
-    m: 'x',
-    terminal: 't1',
-    cols: 80,
-    rows: 24,
-  });
+  desk.send({ t: 'attach', rid: 1, m: 'x', terminal: 't1', cols: 80, rows: 24 });
   const deskAt = await desk.until('attached');
   const deskSid = deskAt.s as number;
   await desk.next(); // initial paint

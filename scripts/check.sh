@@ -44,11 +44,14 @@
 #      breaking removals or changes
 #  18. external sources, embedded pins, Wrangler templates, and GitHub workflows
 #      (backend/scripts/external-sources.ts): every hardcoded external host
-#      across TS and non-TS files is declared and HTTPS-only, embedded artifact
-#      pins match their digests/versions, Wrangler templates stay free of
-#      personal IDs/routes/secrets, and GitHub Actions workflows pin actions by
-#      commit SHA and reference existing scripts; no wrangler.local.* files are
-#      tracked in git
+#      across production TS/JS/MJS/CJS sources, repo build/tooling scripts,
+#      shell scripts, toolchain env, Wrangler templates, top-level spec JSON,
+#      and GitHub workflows is declared, HTTPS-only, and free of URL userinfo
+#      (excluding tests, i18n, notice generators, generated files, and loopback/
+#      RFC-example hosts); embedded artifact pins match their digests/versions,
+#      Wrangler templates stay free of personal IDs/routes/secrets (including
+#      env.<name>.vars), and GitHub Actions workflows pin actions by commit SHA
+#      and reference existing scripts; no wrangler.local.* files are tracked in git
 #  19. web plugin import & string boundaries (backend/scripts/plugin-boundaries.ts):
 #      no plugin under plugins/<id>/ui/ imports from another plugin's
 #      directory, renderer/src/plugin-host/platform/ imports no plugin directory, the

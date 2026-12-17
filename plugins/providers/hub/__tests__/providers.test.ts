@@ -467,8 +467,8 @@ describe('files', () => {
     const credentials = readFileSync(credentialsFile, 'utf8');
     expect(credentials).toContain('sk-test-0123456789abcdef');
     expect(credentials).toContain('https://api.openai.com/v1');
-    if (process.platform !== 'win32') {
-      for (const path of [providersFile, credentialsFile]) expect(statSync(path).mode & 0o777).toBe(0o600);
+    for (const path of [providersFile, credentialsFile]) {
+      if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600);
     }
     expect(reg.credentials.hint(id, 'https://api.openai.com/v1')).toBe('sk-…cdef');
   });

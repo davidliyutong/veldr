@@ -18,9 +18,11 @@
 import { realpath as realpathAsync } from 'node:fs/promises';
 import { posix } from 'node:path';
 import {
+  systemWatchClock,
   WatchScope,
   type CoalescedRunContext,
   type CoalescedTask,
+  type WatchClock,
   type WatchDisposerSlot,
 } from '../../../backend/shared/lib/watch-scheduler.ts';
 import { THROTTLE_MS, WatchRefused, type DirWatches } from '../../../backend/machine/dirwatch.ts';
@@ -42,6 +44,7 @@ export interface WatchSessionOptions {
   max?: number;
   coalesceMs?: number;
   throttleMs?: number;
+  clock?: WatchClock;
 }
 
 interface Watched {
@@ -73,6 +76,7 @@ export class WatchSession {
       max: MAX_WATCH,
       coalesceMs: COALESCE_MS,
       throttleMs: THROTTLE_MS,
+      clock: systemWatchClock,
       realpath: (p) => realpathAsync(p),
       ...o,
     };
@@ -94,7 +98,7 @@ export class WatchSession {
     } catch {
       return refuse(WatchError.Unsupported);
     }
-    const scope = new WatchScope();
+    const scope = new WatchScope(this.o.clock);
     const w: Watched = {
       path: p,
       abs,

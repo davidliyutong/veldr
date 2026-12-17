@@ -33,6 +33,7 @@ import {
 } from './lib/workspace.mts';
 import { guidance, playgroundSource, pluginImpact, printGuidance } from './dev-guidance.ts';
 import { datasetDeclarations, datasetInputs } from '../backend/scripts/datasets.ts';
+import { isExternalSourcesNonTsInput } from '../backend/scripts/external-sources-inputs.ts';
 import { REPO_BACKEND_ALIASES, affectedFiles, buildRuntimeImportGraph, type ImportGraph } from '../backend/scripts/import-graph.ts';
 import {
   REPO_ROOT,
@@ -367,18 +368,7 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
       if (existing('plugins/pricing/scripts/__tests__/pricecheck.test.ts'))
         backendExtraTests.add('plugins/pricing/scripts/__tests__/pricecheck.test.ts');
     }
-    if (
-      changedFiles.some(
-        (f) =>
-          f.startsWith('.github/workflows/') ||
-          f === 'native/scripts/toolchains.env' ||
-          f === 'scripts/install.sh' ||
-          f === 'cloud/wrangler.toml' ||
-          f === 'mobile/wrangler.toml' ||
-          f === 'site/wrangler.jsonc',
-      ) &&
-      existing('backend/scripts/external-sources.test.ts')
-    ) {
+    if (changedFiles.some(isExternalSourcesNonTsInput) && existing('backend/scripts/external-sources.test.ts')) {
       backendExtraTests.add('backend/scripts/external-sources.test.ts');
     }
 
@@ -805,6 +795,7 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
     (f) =>
       f === 'scripts/dev-guidance.ts' ||
       f === 'backend/scripts/datasets.ts' ||
+      f === 'backend/scripts/external-sources-inputs.ts' ||
       f === 'scripts/lib/runner-utils.ts' ||
       f === 'scripts/check-all.ts' ||
       f === 'scripts/test-all.ts' ||
@@ -831,8 +822,8 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
         f === 'backend/scripts/datasets.ts' ||
         f === 'backend/scripts/state-references.ts' ||
         f === 'desktop/src/pluginEndpoints.ts' ||
-        f === 'plugins/inspection/desktop/contract.ts' ||
-        f.startsWith('plugins/inspection/tests/harness/') ||
+        /^plugins\/[^/]+\/desktop\/contract\.ts$/.test(f) ||
+        /^plugins\/[^/]+\/tests\/harness\//.test(f) ||
         f.startsWith('packages/desktop-contract/src/contract/inspection'),
     ) &&
     existing('scripts/dev.test.ts')

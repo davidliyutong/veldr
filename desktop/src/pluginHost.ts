@@ -2,9 +2,10 @@
 // (launch arguments, contract-validated IPC, diagnostics, window/hub state,
 // localization, capture, remote session liveness and lifecycle events).
 import type { BrowserWindow, MessageBoxOptions, MessageBoxReturnValue } from 'electron';
-import type { CapturePlan, EndpointSpecTable } from '@workspace/desktop-contract';
+import type { CapturePlan, EndpointSpecTable, PluginEndpointRegistry } from '@workspace/desktop-contract';
 import { translateCatalog, translateShell, type Locale, type ShellKey } from '@workspace/desktop-contract/shell';
 import type { PluginIpcRegistrar } from './ipcContract';
+import { builtinDesktopPluginEndpoints } from './pluginEndpoints';
 import type { RemoteSessionProvider } from './remoteRouter';
 
 export type DesktopPluginIpc<T extends EndpointSpecTable = EndpointSpecTable> = PluginIpcRegistrar<T>;
@@ -48,6 +49,9 @@ export interface DesktopPlugin {
 export interface DesktopPluginHostDeps {
   readonly args: readonly string[];
   ipcForPlugin(pluginId: string): DesktopPluginIpc;
+  /** Registry of declared plugin endpoint tables; defaults to the generated
+   * `builtinDesktopPluginEndpoints` catalog. */
+  readonly pluginEndpoints?: PluginEndpointRegistry;
   audit(channel: string, message: string): void;
   mainWindow(): BrowserWindow | undefined;
   mainHubId(): string;
@@ -81,6 +85,7 @@ export function bindRemoteSession(hubId: string, sessions: RemoteSessionProvider
 }
 
 export function createDesktopPluginHost(deps: DesktopPluginHostDeps): DesktopPluginController {
+  const pluginEndpoints = deps.pluginEndpoints ?? builtinDesktopPluginEndpoints;
   const installed = new Set<string>();
   const cleanups: Array<() => void> = [];
   const quitListeners = new Set<() => void>();
@@ -122,10 +127,14 @@ export function createDesktopPluginHost(deps: DesktopPluginHostDeps): DesktopPlu
       if (disposed) throw new Error(`cannot install desktop plugin '${plugin.id}' after host disposal`);
       if (installed.has(plugin.id)) throw new Error(`duplicate desktop plugin: ${plugin.id}`);
       installed.add(plugin.id);
+      const expectedEndpoints = Object.hasOwn(pluginEndpoints, plugin.id) ? pluginEndpoints[plugin.id] : undefined;
       const pluginIpc = deps.ipcForPlugin(plugin.id);
       const host: DesktopPluginHost = {
         ...baseHost,
-        ipc<T extends EndpointSpecTable>(_endpoints: T): DesktopPluginIpc<T> {
+        ipc<T extends EndpointSpecTable>(endpoints: T): DesktopPluginIpc<T> {
+          if (!expectedEndpoints || endpoints !== expectedEndpoints) {
+            throw new Error(`desktop plugin '${plugin.id}' passed an endpoint table that does not match its registered contract`);
+          }
           return pluginIpc as DesktopPluginIpc<T>;
         },
       };

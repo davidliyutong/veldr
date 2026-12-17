@@ -199,7 +199,6 @@ export const zhCN: Record<keyof typeof en, string> = {
   'ai.fallback.named': '备用：{source}',
   'ai.menu.dictate': 'AI：语音听写',
   'ai.speech.target.editor': '编辑器',
-  'ai.speech.target.scratch': '便笺',
   'ai.lang.follow': '跟随界面语言',
   'ai.lang.useCode': '使用语言“{code}”',
   'ai.lang.search': '搜索语言',

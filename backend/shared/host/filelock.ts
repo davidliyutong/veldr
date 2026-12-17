@@ -1,25 +1,35 @@
-// Exclusive advisory file locks for short host-side commit sections
-// (check-then-rename and multi-file bundles). Uses O_CREAT | O_EXCL with
-// mode 0600 (atomic on POSIX, NFSv3+, and Windows) and removes the lock file
-// on release only while its inode still matches, leaving no persistent lock
-// files behind and never holding locks across user think time or external edits.
-import { randomBytes } from 'node:crypto';
+// Exclusive kernel-held file locks backed by SQLite (locking_mode=EXCLUSIVE +
+// BEGIN EXCLUSIVE). The OS releases the lock automatically when the holding
+// process exits or is killed, so no age/PID/unlink stale-lock heuristics are
+// needed. One persistent lock file per data directory (COMMIT_LOCK_NAME)
+// serializes short host-side commit sections; hublock.ts reuses
+// acquireExclusiveLock for per-host hub locks.
+//
+// Caveat: on NFS mounts with `nolock` (or without NLM/NFSv4 locking), SQLite's
+// fcntl locks do not serialize across hosts (see docs/deployment.md).
 import * as fs from 'node:fs';
-import { hostname } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
-import { openRegularSync, sameFile, type FileId } from './regular.ts';
+import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { sameFile, type FileId } from './regular.ts';
 
 const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
 const DEFAULT_TIMEOUT_MS = 5_000;
-const DEFAULT_STALE_MS = 30_000;
-const MAX_BACKOFF_MS = 25;
-const MAX_LOCK_BYTES = 4096;
 
-const SLEEP_VIEW = new Int32Array(new SharedArrayBuffer(4));
+/** Persistent per-directory advisory commit lock filename. */
+export const COMMIT_LOCK_NAME = '.commit.lock';
 
-/** In-process re-entrancy tracking so a synchronous callback inside a locked
- * commit (e.g. bundle -> inner write, or a test's beforeCommit hook) does not
- * self-deadlock while separate processes remain mutually excluded. */
+/** Lock paths and file identities (dev:ino) currently held by live
+ * acquireExclusiveLock handles in this process. Checking this before touching
+ * the filesystem ensures a second same-process acquire fails immediately with
+ * LockTimeoutError without calling open()/close() on the lock file, which on
+ * POSIX would drop the process's fcntl lock held by the first SQLite connection. */
+const activePaths = new Set<string>();
+const activeFileIds = new Set<string>();
+
+/** In-process re-entrancy tracking for withFileLock so a synchronous callback
+ * inside a locked commit (e.g. bundle -> inner write, or a test's beforeCommit
+ * hook) does not self-deadlock while separate processes and independent
+ * acquireExclusiveLock holders remain mutually excluded. */
 const heldLocks = new Set<string>();
 
 export class LockTimeoutError extends Error {
@@ -36,28 +46,15 @@ export class LockTimeoutError extends Error {
 export interface FileLockOptions {
   /** Maximum milliseconds to wait for contention before throwing LockTimeoutError. */
   readonly timeoutMs?: number;
-  /** Age in milliseconds after which an unresponsive lock is treated as stale. */
-  readonly staleMs?: number;
-  /** Clock override (tests). */
-  readonly now?: () => number;
 }
 
-interface LockPayload {
-  readonly pid: number;
-  readonly host: string;
-  readonly token: string;
-  readonly at: number;
+export interface ExclusiveLock {
+  release(): void;
 }
 
-type LockInspection =
-  | { readonly kind: 'gone' }
-  | { readonly kind: 'held' }
-  | { readonly kind: 'stale'; readonly id: FileId }
-  | { readonly kind: 'unsafe'; readonly reason: string };
-
-/** Derives the advisory lock path beside targetPath. */
+/** Derives the persistent per-directory commit lock path for targetPath. */
 export function lockPathFor(targetPath: string): string {
-  return join(dirname(targetPath), `.${basename(targetPath)}.lock`);
+  return join(dirname(targetPath), COMMIT_LOCK_NAME);
 }
 
 function canonicalKey(p: string): string {
@@ -65,192 +62,131 @@ function canonicalKey(p: string): string {
   return CASE_INSENSITIVE_FS ? abs.toLowerCase() : abs;
 }
 
-function sleepSync(ms: number): void {
-  if (ms <= 0) return;
-  Atomics.wait(SLEEP_VIEW, 0, 0, ms);
+function fileIdKey(id: FileId): string {
+  return `${id.dev}:${id.ino}`;
 }
 
-function isPidDead(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return true;
-  if (pid === process.pid) return false;
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (e) {
-    // EPERM means the process exists under another privilege level.
-    return (e as NodeJS.ErrnoException).code === 'ESRCH';
+function isSqliteBusy(e: unknown): boolean {
+  if (!e || typeof e !== 'object') return false;
+  const errcode = (e as { errcode?: unknown }).errcode;
+  if (typeof errcode === 'number') {
+    const base = errcode & 0xff;
+    if (base === 5 || base === 6) return true;
   }
+  const message = (e as { message?: unknown }).message;
+  return typeof message === 'string' && /busy|locked/i.test(message);
 }
 
-function parsePayload(buf: Buffer): LockPayload | undefined {
-  if (buf.length === 0) return undefined;
-  try {
-    const raw = JSON.parse(buf.toString('utf8')) as Partial<LockPayload>;
-    if (
-      typeof raw.pid === 'number' &&
-      typeof raw.host === 'string' &&
-      typeof raw.token === 'string' &&
-      typeof raw.at === 'number' &&
-      Number.isFinite(raw.at)
-    ) {
-      return raw as LockPayload;
+function ensureRegularLockFile(lockPath: string): FileId {
+  if (process.platform === 'win32') {
+    const existing = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+    if (existing && !existing.isFile()) throw new Error(`${lockPath}: not a regular file`);
+    const fd = fs.openSync(lockPath, fs.constants.O_RDWR | fs.constants.O_CREAT, 0o600);
+    try {
+      const st = fs.fstatSync(fd, { bigint: true });
+      if (!st.isFile()) throw new Error(`${lockPath}: not a regular file`);
+      return { dev: st.dev, ino: st.ino };
+    } finally {
+      fs.closeSync(fd);
     }
-  } catch {
-    // Partially written or foreign payload.
   }
-  return undefined;
-}
-
-function inspectLock(lockPath: string, staleMs: number, nowMs: number, localHost: string): LockInspection {
-  let opened;
+  const flags = fs.constants.O_RDWR | fs.constants.O_CREAT | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number;
   try {
-    opened = openRegularSync(lockPath, { bigint: true, noFollow: true });
+    fd = fs.openSync(lockPath, flags, 0o600);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') return { kind: 'gone' };
-    return { kind: 'unsafe', reason: `${lockPath}: not a regular lock file` };
-  }
-  if (!opened) return { kind: 'gone' };
-
-  const { fd, stat } = opened;
-  const id: FileId = { dev: stat.dev, ino: stat.ino };
-  let buf: Buffer;
-  try {
-    if (stat.size > BigInt(MAX_LOCK_BYTES)) {
-      return { kind: 'unsafe', reason: `${lockPath}: oversized lock file` };
+    if (code === 'ELOOP' || code === 'EISDIR' || code === 'ENXIO' || code === 'EMLINK') {
+      throw new Error(`${lockPath}: not a regular file`);
     }
-    buf = fs.readFileSync(fd);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'gone' };
-    return { kind: 'held' };
+    throw e;
+  }
+  try {
+    const st = fs.fstatSync(fd, { bigint: true });
+    if (!st.isFile()) throw new Error(`${lockPath}: not a regular file`);
+    if (st.uid === BigInt(process.getuid!()) && (st.mode & 0o077n) !== 0n) {
+      fs.fchmodSync(fd, 0o600);
+    }
+    return { dev: st.dev, ino: st.ino };
   } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Acquires an exclusive kernel-held SQLite lock on lockPath. Rejects
+ * same-process re-acquisition immediately with LockTimeoutError via in-process
+ * tracking (without opening or closing the held lock file, which would drop
+ * POSIX fcntl locks), while contending across separate processes via SQLite's
+ * busy timeout. Creates its parent directory (0700) and file (0600) when
+ * missing, refuses symlinks and non-regular files, and releases automatically on
+ * release() or process exit. */
+export function acquireExclusiveLock(lockPath: string, opts?: FileLockOptions): ExclusiveLock {
+  const key = canonicalKey(lockPath);
+  if (activePaths.has(key)) throw new LockTimeoutError(lockPath);
+  const existing = fs.lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
+  if (existing && existing.isFile() && activeFileIds.has(fileIdKey(existing))) {
+    throw new LockTimeoutError(lockPath);
+  }
+
+  const dir = dirname(lockPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const fileId = ensureRegularLockFile(lockPath);
+  const idKey = fileIdKey(fileId);
+  const timeoutMs = Math.max(0, Math.floor(opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS));
+
+  // Take BEGIN EXCLUSIVE while still in NORMAL locking mode so SQLite drops any
+  // transient SHARED lock before retrying under busy_timeout (setting
+  // locking_mode=EXCLUSIVE beforehand deadlocks concurrent waiters upgrading
+  // SHARED -> EXCLUSIVE). Once exclusive is held, switch to locking_mode=EXCLUSIVE
+  // so the OS lock stays pinned until db.close() or process exit.
+  const db = new DatabaseSync(lockPath, { timeout: timeoutMs });
+  try {
+    db.exec('BEGIN EXCLUSIVE');
+    db.exec('PRAGMA locking_mode = EXCLUSIVE');
+    const after = fs.lstatSync(lockPath, { bigint: true });
+    if (!after.isFile() || !sameFile(fileId, after)) {
+      throw new Error(`${lockPath}: not a regular file`);
+    }
+  } catch (e) {
     try {
-      fs.closeSync(fd);
+      db.close();
     } catch {
       // ignore
     }
+    if (isSqliteBusy(e)) throw new LockTimeoutError(lockPath);
+    throw e;
   }
 
-  const mtimeMs = Number(stat.mtimeNs / 1_000_000n);
-  const mtimeAge = nowMs - mtimeMs;
-  const payload = parsePayload(buf);
-
-  if (payload) {
-    const payloadAge = nowMs - payload.at;
-    // A dead PID on this same host is provably orphaned. Require a small floor
-    // so an unrelated fresh lock is never evicted on clock skew.
-    if (payload.host === localHost && isPidDead(payload.pid)) {
-      return { kind: 'stale', id };
-    }
-    if (payloadAge >= staleMs && mtimeAge >= staleMs) {
-      return { kind: 'stale', id };
-    }
-    return { kind: 'held' };
-  }
-
-  // Empty or unparseable lock file: a writer may have just created it and not
-  // yet written its payload. Reclaim only once its mtime exceeds staleMs.
-  if (mtimeAge >= staleMs) {
-    return { kind: 'stale', id };
-  }
-  return { kind: 'held' };
+  activePaths.add(key);
+  activeFileIds.add(idKey);
+  let open = true;
+  return {
+    release() {
+      if (!open) return;
+      open = false;
+      try {
+        db.close();
+      } finally {
+        activePaths.delete(key);
+        activeFileIds.delete(idKey);
+      }
+    },
+  };
 }
 
-/** Unlinks lockPath if it still refers to expected; returns true when removed
- * or already gone, false when still present or inaccessible. */
-function unlinkIfSame(lockPath: string, expected: FileId): boolean {
-  try {
-    const cur = fs.lstatSync(lockPath, { bigint: true });
-    if (!cur.isFile() || !sameFile(expected, cur)) return false;
-    fs.unlinkSync(lockPath);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'ENOENT';
-  }
-}
-
-/** Runs fn while holding an exclusive advisory lock at lockPath.
+/** Runs fn while holding an exclusive kernel-held lock at lockPath.
  * Re-entrant within the same process call stack; mutually exclusive across
- * separate processes. Removes the lock file on exit only if still ours. */
+ * separate processes and independent acquireExclusiveLock holders. */
 export function withFileLock<T>(lockPath: string, fn: () => T, opts?: FileLockOptions): T {
   const key = canonicalKey(lockPath);
   if (heldLocks.has(key)) return fn();
 
-  const now = opts?.now ?? Date.now;
-  const timeoutMs = Math.max(0, opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-  const staleMs = Math.max(1, opts?.staleMs ?? DEFAULT_STALE_MS);
-  const localHost = hostname();
-  const dir = dirname(lockPath);
-
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-
-  const deadline = now() + timeoutMs;
-  let backoffMs = 1;
-  let reclaimed = false;
-  let ownId: FileId | undefined;
-
-  for (;;) {
-    let fd: number | undefined;
-    try {
-      fd = fs.openSync(lockPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code !== 'EEXIST') throw e;
-    }
-
-    if (fd !== undefined) {
-      try {
-        const st = fs.fstatSync(fd, { bigint: true });
-        ownId = { dev: st.dev, ino: st.ino };
-        const payload: LockPayload = {
-          pid: process.pid,
-          host: localHost,
-          token: randomBytes(8).toString('hex'),
-          at: now(),
-        };
-        fs.writeFileSync(fd, JSON.stringify(payload) + '\n');
-      } catch (e) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          // ignore
-        }
-        if (ownId) unlinkIfSame(lockPath, ownId);
-        throw e;
-      }
-      fs.closeSync(fd);
-      break;
-    }
-
-    const status = inspectLock(lockPath, staleMs, now(), localHost);
-    if (status.kind === 'unsafe') throw new Error(status.reason);
-
-    if (status.kind === 'stale' && unlinkIfSame(lockPath, status.id)) {
-      // Allow one immediate acquire attempt after actually removing a stale lock,
-      // then enforce deadline on any further retry.
-      if (!reclaimed) {
-        reclaimed = true;
-        continue;
-      }
-      if (deadline - now() <= 0) throw new LockTimeoutError(lockPath);
-      continue;
-    }
-
-    // Failed stale unlinks (e.g. read-only dir or replaced inode) fall through
-    // to deadline enforcement and backoff like a held lock.
-    const remaining = deadline - now();
-    if (remaining <= 0) throw new LockTimeoutError(lockPath);
-    if (status.kind === 'gone') continue;
-
-    sleepSync(Math.min(backoffMs, remaining));
-    backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
-  }
-
+  const lock = acquireExclusiveLock(lockPath, opts);
   heldLocks.add(key);
   try {
     return fn();
   } finally {
     heldLocks.delete(key);
-    unlinkIfSame(lockPath, ownId);
+    lock.release();
   }
 }

@@ -546,8 +546,8 @@ export class WatchScope {
   }
 
   /** Schedules a timeout tied to this scope; cleared automatically on close. */
-  setTimeout(fn: () => void, ms: number, opts?: { unref?: boolean }): () => void {
-    if (!isWatchActive(this._state)) return () => {};
+  setTimeout(fn: () => void, ms: number, opts?: { unref?: boolean }): void {
+    if (!isWatchActive(this._state)) return;
     let handle: TimerHandle | undefined;
     const cancel = this.addDisposer(() => {
       if (handle !== undefined) {
@@ -555,7 +555,7 @@ export class WatchScope {
         handle = undefined;
       }
     });
-    if (!cancel) return () => {};
+    if (!cancel) return;
     const token = this._state.generation;
     handle = this.clock.setTimeout(() => {
       handle = undefined;
@@ -563,12 +563,11 @@ export class WatchScope {
       if (isWatchTokenCurrent(this._state, token)) fn();
     }, ms);
     if (opts?.unref) unrefTimer(handle);
-    return cancel;
   }
 
   /** Schedules an interval tied to this scope; cleared automatically on close. */
-  setInterval(fn: () => void, ms: number, opts?: { unref?: boolean }): () => void {
-    if (!isWatchActive(this._state)) return () => {};
+  setInterval(fn: () => void, ms: number, opts?: { unref?: boolean }): void {
+    if (!isWatchActive(this._state)) return;
     let handle: TimerHandle | undefined;
     const cancel = this.addDisposer(() => {
       if (handle !== undefined) {
@@ -576,13 +575,12 @@ export class WatchScope {
         handle = undefined;
       }
     });
-    if (!cancel) return () => {};
+    if (!cancel) return;
     const token = this._state.generation;
     handle = this.clock.setInterval(() => {
       if (isWatchTokenCurrent(this._state, token)) fn();
     }, ms);
     if (opts?.unref) unrefTimer(handle);
-    return cancel;
   }
 
   /** Watches an AbortSignal while active. Invokes `onAbort` immediately if

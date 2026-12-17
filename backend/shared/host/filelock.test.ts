@@ -1,34 +1,21 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import * as fs from 'node:fs';
-import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
-import { lockPathFor, LockTimeoutError, withFileLock } from './filelock.ts';
+import { acquireExclusiveLock, COMMIT_LOCK_NAME, lockPathFor, LockTimeoutError, withFileLock } from './filelock.ts';
 import { read, write } from './userfile.ts';
 
 const temp = () => tempDir('filelock-');
 
-/** Picks a provably absent PID (ESRCH) without spawning a subprocess. */
-function findAbsentPid(): number {
-  let pid = 2_000_000_000;
-  while (pid > 100_000) {
-    try {
-      process.kill(pid, 0);
-      pid--;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ESRCH') return pid;
-      pid--;
-    }
-  }
-  throw new Error('could not find an absent PID');
-}
-
 describe('filelock', () => {
-  test('acquires exclusively, supports in-process re-entrancy, and leaves no lock file behind', () => {
+  test('acquires exclusively, supports in-process re-entrancy, and keeps one 0600 persistent lock file per directory', () => {
     const dir = temp();
-    const target = join(dir, 'settings.json');
-    const lockPath = lockPathFor(target);
+    const a = join(dir, 'settings.json');
+    const b = join(dir, 'machines.json');
+    const lockPath = lockPathFor(a);
+    expect(lockPath).toBe(join(dir, COMMIT_LOCK_NAME));
+    expect(lockPathFor(b)).toBe(lockPath);
 
     const result = withFileLock(lockPath, () => {
       expect(fs.existsSync(lockPath)).toBe(true);
@@ -36,78 +23,149 @@ describe('filelock', () => {
       return withFileLock(lockPath, () => 'nested-ok');
     });
     expect(result).toBe('nested-ok');
-    expect(fs.existsSync(lockPath)).toBe(false);
-    expect(fs.readdirSync(dir)).toEqual([]);
+    expect(fs.readdirSync(dir)).toEqual([COMMIT_LOCK_NAME]);
+    expect(fs.statSync(lockPath).size).toBe(0);
 
     expect(() =>
       withFileLock(lockPath, () => {
         throw new Error('boom');
       }),
     ).toThrow('boom');
-    expect(fs.existsSync(lockPath)).toBe(false);
+    // Releasing after an exception allows immediate re-acquisition with timeoutMs: 0.
+    expect(withFileLock(lockPath, () => 'after-error', { timeoutMs: 0 })).toBe('after-error');
   });
 
-  test.skipIf(process.platform === 'win32')('refuses symlinks and directories at the lock path', () => {
+  test('rejects contended acquisition immediately with LockTimeoutError when timeoutMs is 0', () => {
+    const dir = temp();
+    const lockPath = lockPathFor(join(dir, 'settings.json'));
+    const holder = acquireExclusiveLock(lockPath, { timeoutMs: 0 });
+    try {
+      expect(() => acquireExclusiveLock(lockPath, { timeoutMs: 0 })).toThrow(LockTimeoutError);
+      expect(() => withFileLock(lockPath, () => 'never', { timeoutMs: 0 })).toThrow(LockTimeoutError);
+    } finally {
+      holder.release();
+      holder.release(); // idempotent
+    }
+    expect(withFileLock(lockPath, () => 'acquired', { timeoutMs: 0 })).toBe('acquired');
+  });
+
+  test('same-process contended acquisition throws LockTimeoutError without opening or closing the held lock file', () => {
+    const dir = temp();
+    const lockPath = lockPathFor(join(dir, 'settings.json'));
+    const holder = acquireExclusiveLock(lockPath, { timeoutMs: 0 });
+    const openSpy = spyOn(fs, 'openSync');
+    const closeSpy = spyOn(fs, 'closeSync');
+    try {
+      expect(() => acquireExclusiveLock(lockPath, { timeoutMs: 0 })).toThrow(LockTimeoutError);
+      expect(() => withFileLock(lockPath, () => 'never', { timeoutMs: 0 })).toThrow(LockTimeoutError);
+      if (process.platform !== 'win32') {
+        const aliasDir = join(temp(), 'dir-alias');
+        fs.symlinkSync(dir, aliasDir);
+        expect(() => acquireExclusiveLock(join(aliasDir, COMMIT_LOCK_NAME), { timeoutMs: 0 })).toThrow(LockTimeoutError);
+      }
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(closeSpy).not.toHaveBeenCalled();
+    } finally {
+      openSpy.mockRestore();
+      closeSpy.mockRestore();
+      holder.release();
+    }
+    expect(withFileLock(lockPath, () => 'acquired', { timeoutMs: 0 })).toBe('acquired');
+  });
+
+  extended('same-process contended acquisition preserves the OS lock against another process', async () => {
+    const dir = temp();
+    const lockPath = lockPathFor(join(dir, 'settings.json'));
+    const lockUrl = new URL('./filelock.ts', import.meta.url).href;
+    const probeScript = join(dir, 'probe.ts');
+    fs.writeFileSync(
+      probeScript,
+      `
+      import { acquireExclusiveLock, LockTimeoutError } from ${JSON.stringify(lockUrl)};
+      try {
+        const lock = acquireExclusiveLock(Bun.argv[2]!, { timeoutMs: 0 });
+        lock.release();
+        console.log('ACQUIRED');
+      } catch (e) {
+        if (e instanceof LockTimeoutError) console.log('BUSY');
+        else throw e;
+      }
+      `,
+    );
+
+    const probe = async () => {
+      const child = Bun.spawn([process.execPath, probeScript, lockPath], { stdout: 'pipe', stderr: 'pipe' });
+      const out = (await new Response(child.stdout).text()).trim();
+      expect(await child.exited).toBe(0);
+      return out;
+    };
+
+    const holder = acquireExclusiveLock(lockPath, { timeoutMs: 0 });
+    try {
+      // Failed same-process retry must NOT close an fd on the lock file and drop the POSIX fcntl lock.
+      expect(() => acquireExclusiveLock(lockPath, { timeoutMs: 0 })).toThrow(LockTimeoutError);
+      expect(await probe()).toBe('BUSY');
+    } finally {
+      holder.release();
+    }
+    expect(await probe()).toBe('ACQUIRED');
+  });
+
+  test.skipIf(process.platform === 'win32')('refuses symlinks and directories at the lock path and tightens loose modes to 0600', () => {
     const dir = temp();
     const target = join(dir, 'target.txt');
     fs.writeFileSync(target, 'keep');
 
     const linkLock = join(dir, '.a.lock');
     fs.symlinkSync(target, linkLock);
-    expect(() => withFileLock(linkLock, () => 'never')).toThrow(/not a regular lock file/);
+    expect(() => withFileLock(linkLock, () => 'never', { timeoutMs: 0 })).toThrow(/not a regular file/);
     expect(fs.readFileSync(target, 'utf8')).toBe('keep');
 
     const dirLock = join(dir, '.b.lock');
     fs.mkdirSync(dirLock);
-    expect(() => withFileLock(dirLock, () => 'never')).toThrow(/not a regular lock file/);
+    expect(() => withFileLock(dirLock, () => 'never', { timeoutMs: 0 })).toThrow(/not a regular file/);
+
+    const looseLock = join(dir, '.c.lock');
+    fs.writeFileSync(looseLock, '', { mode: 0o644 });
+    fs.chmodSync(looseLock, 0o644);
+    expect(withFileLock(looseLock, () => 'ok', { timeoutMs: 0 })).toBe('ok');
+    expect(fs.statSync(looseLock).mode & 0o777).toBe(0o600);
   });
 
-  test('reclaims a stale lock left by a dead PID on the same host', () => {
+  extended('cross-process SIGKILL releases the kernel lock immediately without stale-age waits', async () => {
     const dir = temp();
-    const lockPath = join(dir, '.dead.lock');
+    const lockPath = lockPathFor(join(dir, 'settings.json'));
+    const lockUrl = new URL('./filelock.ts', import.meta.url).href;
+    const holderScript = join(dir, 'holder.ts');
+    fs.writeFileSync(
+      holderScript,
+      `
+      import { acquireExclusiveLock } from ${JSON.stringify(lockUrl)};
+      const lock = acquireExclusiveLock(Bun.argv[2]!, { timeoutMs: 0 });
+      console.log('HELD');
+      await new Promise(() => {});
+      lock.release();
+      `,
+    );
 
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: findAbsentPid(), host: hostname(), token: 'stale-token', at: Date.now() }) + '\n', {
-      mode: 0o600,
-    });
+    const child = Bun.spawn([process.execPath, holderScript, lockPath], { stdout: 'pipe', stderr: 'pipe' });
+    try {
+      const reader = child.stdout.getReader();
+      const { value } = await reader.read();
+      expect(new TextDecoder().decode(value).trim()).toBe('HELD');
 
-    const ran = withFileLock(lockPath, () => true, { timeoutMs: 0, staleMs: 60_000 });
-    expect(ran).toBe(true);
-    expect(fs.existsSync(lockPath)).toBe(false);
-  });
+      // While child is alive, non-blocking acquisition fails immediately.
+      expect(() => withFileLock(lockPath, () => 'never', { timeoutMs: 0 })).toThrow(LockTimeoutError);
 
-  test.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
-    'times out instead of spinning when a stale lock cannot be unlinked',
-    () => {
-      const dir = temp();
-      const lockPath = join(dir, '.stuck.lock');
-      fs.writeFileSync(lockPath, JSON.stringify({ pid: findAbsentPid(), host: hostname(), token: 'stuck-token', at: Date.now() }) + '\n', {
-        mode: 0o600,
-      });
+      // SIGKILL terminates the child without running cleanup; the kernel releases the lock immediately.
+      child.kill(9);
+      await child.exited;
 
-      fs.chmodSync(dir, 0o555);
-      try {
-        expect(() => withFileLock(lockPath, () => true, { timeoutMs: 0, staleMs: 60_000 })).toThrow(LockTimeoutError);
-        expect(fs.existsSync(lockPath)).toBe(true);
-      } finally {
-        fs.chmodSync(dir, 0o700);
-      }
-    },
-  );
-
-  test('reclaims an expired lock past staleMs but does not prematurely evict a fresh empty lock', () => {
-    const dir = temp();
-    const lockPath = join(dir, '.age.lock');
-
-    // Fresh empty lock (simulating a writer between O_CREAT|O_EXCL and writing payload).
-    fs.writeFileSync(lockPath, '', { mode: 0o600 });
-    expect(() => withFileLock(lockPath, () => true, { timeoutMs: 0, staleMs: 10_000 })).toThrow(LockTimeoutError);
-    expect(fs.existsSync(lockPath)).toBe(true);
-
-    // Once mtime is past staleMs, reclamation succeeds.
-    const past = new Date(Date.now() - 60_000);
-    fs.utimesSync(lockPath, past, past);
-    expect(withFileLock(lockPath, () => 'recovered', { timeoutMs: 200, staleMs: 5_000 })).toBe('recovered');
-    expect(fs.existsSync(lockPath)).toBe(false);
+      expect(withFileLock(lockPath, () => 'recovered', { timeoutMs: 0 })).toBe('recovered');
+    } finally {
+      child.kill(9);
+      await child.exited;
+    }
   });
 
   extended('cross-process userfile.write serializes check-then-rename so only one concurrent writer wins', async () => {
@@ -120,7 +178,7 @@ describe('filelock', () => {
     fs.writeFileSync(
       worker,
       `
-      import { read, write, hooks } from ${JSON.stringify(userfileUrl)};
+      import { read, write } from ${JSON.stringify(userfileUrl)};
       const [file, id, barrier] = Bun.argv.slice(2);
       const { sig } = read(file);
       // Sync barrier so both processes read the same initial Sig and race into write().
@@ -164,7 +222,7 @@ describe('filelock', () => {
     expect(conflicts).toHaveLength(1);
     const winnerId = oks[0]!.slice('OK:'.length);
     expect(JSON.parse(read(file).data!.toString('utf8'))).toEqual({ winner: winnerId });
-    expect(fs.existsSync(lockPathFor(file))).toBe(false);
+    expect(fs.existsSync(lockPathFor(file))).toBe(true);
   });
 
   extended('cross-process withFileLock serializes read-modify-write increments without lost updates', async () => {
@@ -201,6 +259,6 @@ describe('filelock', () => {
     const codes = await Promise.all(procs.map((p) => p.exited));
     expect(codes).toEqual(Array(workers).fill(0));
     expect(Number(read(file).data!.toString('utf8'))).toBe(workers * rounds);
-    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(fs.existsSync(lockPath)).toBe(true);
   });
 });

@@ -922,4 +922,92 @@ describe('L1 Multiplexer', () => {
     expect(cBroken.stats().openStreams).toBe(0);
     expect(closedReasons).toEqual(['broken pipe']);
   });
+
+  test('cancel still settles pending send and fires onCancel once when CANCEL send triggers nested close with a throwing sibling callback', async () => {
+    const { client, server, link } = createMemoryTransportPair({ manualDelivery: true });
+    const sMux = new Multiplexer(server, { role: 'responder', initialStreamWindow: 1, onStream: () => {} });
+    const cMux = new Multiplexer(client, { role: 'initiator', initialStreamWindow: 1 });
+
+    const streamA = cMux.openStream({ kind: 'request' });
+    const streamB = cMux.openStream({ kind: 'request' });
+    link.flushAll();
+
+    // Stream A fills its 1-byte credit window and blocks waiting for more credit.
+    const sendA = streamA.send(new Uint8Array([1, 2, 3]));
+    link.flushAll();
+
+    let aCancels = 0;
+    streamA.onCancel(() => {
+      aCancels++;
+    });
+    streamB.onCancel(() => {
+      throw new Error('stream B onCancel boom');
+    });
+
+    // Control lane throws on CANCEL, triggering nested close() which rethrows B's onCancel error.
+    client.lanes.control.send = () => {
+      throw new Error('control send failed');
+    };
+
+    expect(() => streamA.cancel(CancelCode.CANCELLED, 'local cancel')).toThrow('stream B onCancel boom');
+    await expect(sendA).rejects.toThrow('local cancel');
+    expect(aCancels).toBe(1);
+    expect(streamA.closed).toBe(true);
+    expect(cMux.closed).toBe(true);
+    expect(cMux.stats().openStreams).toBe(0);
+    sMux.close();
+
+    // When both nested close() and A's own onCancel throw, the first error wins and A still settles.
+    const both = createMemoryTransportPair({ manualDelivery: true });
+    const sMux2 = new Multiplexer(both.server, { role: 'responder', initialStreamWindow: 1, onStream: () => {} });
+    const cMux2 = new Multiplexer(both.client, { role: 'initiator', initialStreamWindow: 1 });
+    const a2 = cMux2.openStream({ kind: 'request' });
+    const b2 = cMux2.openStream({ kind: 'request' });
+    both.link.flushAll();
+    const sendA2 = a2.send(new Uint8Array([1, 2, 3]));
+    both.link.flushAll();
+    let a2Cancels = 0;
+    a2.onCancel(() => {
+      a2Cancels++;
+      throw new Error('stream A onCancel boom');
+    });
+    b2.onCancel(() => {
+      throw new Error('stream B first boom');
+    });
+    both.client.lanes.control.send = () => {
+      throw new Error('control send failed');
+    };
+    expect(() => a2.cancel(CancelCode.CANCELLED, 'local cancel 2')).toThrow('stream B first boom');
+    await expect(sendA2).rejects.toThrow('local cancel 2');
+    expect(a2Cancels).toBe(1);
+    expect(cMux2.closed).toBe(true);
+    sMux2.close();
+  });
+
+  test('transport send failure on last frame rejects in-flight send and cancels instead of committing FIN', async () => {
+    const { client, server, link } = createMemoryTransportPair({ manualDelivery: true });
+    const sMux = new Multiplexer(server, {
+      role: 'responder',
+      onStream: (st) => st.end(),
+    });
+    const cMux = new Multiplexer(client, { role: 'initiator' });
+
+    // Open stream and receive remote FIN so local FIN would retire the stream as cleanly closed if committed prematurely.
+    const st = cMux.openStream({ kind: 'request' });
+    link.flushAll();
+
+    const cancels: Array<[number, string]> = [];
+    st.onCancel((code, reason) => cancels.push([code, reason]));
+
+    client.lanes.control.send = () => {
+      throw new Error('write failed');
+    };
+
+    const sendP = st.send(Buffer.from('final'), { fin: true });
+    await expect(sendP).rejects.toThrow('write failed');
+    expect(cancels).toEqual([[CancelCode.CANCELLED, 'write failed']]);
+    expect(cMux.closed).toBe(true);
+    expect(cMux.stats().openStreams).toBe(0);
+    sMux.close();
+  });
 });

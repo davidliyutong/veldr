@@ -2,14 +2,23 @@
 // Only an explicit, committed removal authorizes cleanup. Capture directory
 // identity before any asynchronous check, verify it at each phase, and stage
 // before deleting so a swapped or locked directory is never removed in place.
+// A removal first writes a record of the identity it verified; a staging
+// directory is deleted, then or at a later startup, only while it matches it.
 import { randomBytes } from 'node:crypto';
-import { lstatSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { HUB_DIR_PREFIX } from './origin';
 import { PROFILE_DIR_PREFIX, isValidHubId, isValidProfileId } from './policy';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
+const RECLAIM_RECORD_RE = /^\.reclaim-([0-9a-f]{16})\.json$/;
+const DECIMAL_RE = /^\d+$/;
 const MAX_CONSUMED_RECEIPTS = 256;
+
+export interface SweepReclaimResult {
+  readonly removed: number;
+  readonly failed: number;
+}
 
 export type PartitionKind = 'hub' | 'profile';
 
@@ -30,6 +39,8 @@ export type PartitionCaptureResult =
 export interface PartitionFsOps {
   readonly lstat: typeof lstatSync;
   readonly readdir: typeof readdirSync;
+  readonly readFile: typeof readFileSync;
+  readonly writeFile: typeof writeFileSync;
   readonly rename: typeof renameSync;
   readonly rm: typeof rmSync;
   readonly nonce: () => string;
@@ -38,6 +49,8 @@ export interface PartitionFsOps {
 const DEFAULT_FS: PartitionFsOps = {
   lstat: lstatSync,
   readdir: readdirSync,
+  readFile: readFileSync,
+  writeFile: writeFileSync,
   rename: renameSync,
   rm: rmSync,
   nonce: () => randomBytes(8).toString('hex'),
@@ -72,6 +85,69 @@ function hasExactEntry(parent: string, name: string, fsOps: PartitionFsOps): boo
     return fsOps.readdir(parent).includes(name);
   } catch {
     return false;
+  }
+}
+
+/** The names one removal uses under `Partitions/`: the record of the identity
+ * it verified, and the two staging directories its target passes through. */
+function reclaimNames(parent: string, nonce: string) {
+  return {
+    record: join(parent, `.reclaim-${nonce}.json`),
+    kept: join(parent, `.kept-${nonce}`),
+    reclaim: join(parent, `.reclaim-${nonce}`),
+  };
+}
+
+function reserveNonce(parent: string, fsOps: PartitionFsOps): string | undefined {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const nonce = fsOps.nonce();
+    try {
+      if (Object.values(reclaimNames(parent, nonce)).every((path) => !fsOps.lstat(path, { throwIfNoEntry: false }))) return nonce;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/** Writes the identity (device, inode and birth time, which a rename keeps) a
+ * removal verified, owner-only and never over an existing file. */
+function writeRecord(path: string, identity: string, fsOps: PartitionFsOps): boolean {
+  const [dev, ino, birthtimeNs] = identity.split('/');
+  try {
+    fsOps.writeFile(path, JSON.stringify({ dev, ino, birthtimeNs }), { flag: 'wx', mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** What a record can confirm after a restart. Device and inode alone cannot:
+ * a directory created later can reuse them, so a record without a creation
+ * time (a file system that reports none gives 0) confirms nothing, like one
+ * that is not a regular file or cannot be read or parsed. */
+type RecordedIdentity = { readonly kind: 'confirms'; readonly id: string } | { readonly kind: 'unconfirmable' };
+
+function readRecord(path: string, fsOps: PartitionFsOps): RecordedIdentity {
+  const unconfirmable = { kind: 'unconfirmable' } as const;
+  try {
+    if (!fsOps.lstat(path, { throwIfNoEntry: false })?.isFile()) return unconfirmable;
+    const rec: unknown = JSON.parse(fsOps.readFile(path, 'utf8'));
+    if (!rec || typeof rec !== 'object') return unconfirmable;
+    const { dev, ino, birthtimeNs } = rec as Record<string, unknown>;
+    const fields = [dev, ino, birthtimeNs];
+    if (!fields.every((f) => typeof f === 'string' && DECIMAL_RE.test(f)) || BigInt(birthtimeNs as string) === 0n) return unconfirmable;
+    return { kind: 'confirms', id: fields.join('/') };
+  } catch {
+    return unconfirmable;
+  }
+}
+
+function dropRecord(path: string, fsOps: PartitionFsOps): void {
+  try {
+    if (fsOps.lstat(path, { throwIfNoEntry: false })?.isFile()) fsOps.rm(path, { force: true });
+  } catch {
+    // A record left behind is dropped by the next startup sweep.
   }
 }
 
@@ -123,42 +199,51 @@ export function probePartition(
     hasExactEntry(parent, dirName, fsOps) &&
     dirIdentity(target, fsOps) === targetId;
 
+  // The record lives exactly as long as the verified directory may sit under
+  // its nonce: the startup sweep finishes an interrupted removal from it.
   const removeDetailed = (): PartitionRemoveResult => {
     if (!current()) return { ok: false, reason: 'directory_changed' };
-    let staging = '';
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const candidate = join(parent, `.reclaim-${fsOps.nonce()}`);
-      try {
-        if (!fsOps.lstat(candidate, { throwIfNoEntry: false })) {
-          staging = candidate;
-          break;
-        }
-      } catch {
-        return { ok: false, reason: 'remove_failed' };
-      }
-    }
-    if (!staging) return { ok: false, reason: 'remove_failed' };
+    const nonce = reserveNonce(parent, fsOps);
+    if (!nonce) return { ok: false, reason: 'remove_failed' };
+    const staging = reclaimNames(parent, nonce);
+    // A record that failed to write completely names no directory yet: the
+    // startup sweep drops it.
+    if (!writeRecord(staging.record, targetId, fsOps)) return { ok: false, reason: 'remove_failed' };
     try {
-      fsOps.rename(target, staging);
+      fsOps.rename(target, staging.kept);
     } catch {
+      dropRecord(staging.record, fsOps);
       return { ok: false, reason: current() ? 'remove_failed' : 'directory_changed' };
     }
-    if (dirIdentity(staging, fsOps) !== targetId) {
+    if (dirIdentity(staging.kept, fsOps) !== targetId) {
       // Another directory replaced `target` in the narrow window before rename.
-      // Never delete `staging`; restore it only if `target` is still unoccupied.
+      // Never delete it; restore it only if `target` is still unoccupied,
+      // otherwise leave `.kept-<16 hex>` intact for manual inspection.
       try {
-        if (!fsOps.lstat(target, { throwIfNoEntry: false })) fsOps.rename(staging, target);
+        if (!fsOps.lstat(target, { throwIfNoEntry: false })) fsOps.rename(staging.kept, target);
       } catch {
-        // Leave staged directory intact for manual inspection.
+        // Leave `.kept-<16 hex>` intact for manual inspection.
       }
+      dropRecord(staging.record, fsOps);
       return { ok: false, reason: 'directory_changed' };
     }
     try {
-      fsOps.rm(staging, { recursive: true, force: false });
-      return { ok: true };
+      fsOps.rename(staging.kept, staging.reclaim);
     } catch {
       return { ok: false, reason: 'remove_failed' };
     }
+    // Check again right before deleting: only the directory the record names goes.
+    if (dirIdentity(staging.reclaim, fsOps) !== targetId) {
+      dropRecord(staging.record, fsOps);
+      return { ok: false, reason: 'directory_changed' };
+    }
+    try {
+      fsOps.rm(staging.reclaim, { recursive: true, force: false });
+    } catch {
+      return { ok: false, reason: 'remove_failed' };
+    }
+    dropRecord(staging.record, fsOps);
+    return { ok: true };
   };
 
   return {
@@ -179,6 +264,65 @@ export function capturePartition(root: string, kind: PartitionKind, id: string) 
     current: probed.handle.current,
     remove: probed.handle.remove,
   };
+}
+
+/** Finishes interrupted removals under `<root>/Partitions/` on startup. For
+ * each record `.reclaim-<16 hex>.json`, deletes `.kept-<16 hex>` and
+ * `.reclaim-<16 hex>` only while they are directories with the identity it
+ * names, creation time included, then the record once neither remains. Keeps
+ * every directory whose record is missing, unreadable, without a creation
+ * time or names another identity, and never touches other entries, symlinks,
+ * or a redirected `userData`/`Partitions` tree. */
+export function sweepReclaimStagingDirs(
+  root: string,
+  fsOverrides?: Partial<Pick<PartitionFsOps, 'lstat' | 'readdir' | 'readFile' | 'rm'>>,
+): SweepReclaimResult {
+  if (!root) return { removed: 0, failed: 0 };
+  const fsOps: PartitionFsOps = fsOverrides ? { ...DEFAULT_FS, ...fsOverrides } : DEFAULT_FS;
+  const resolvedRoot = resolve(root);
+  const parent = resolve(join(resolvedRoot, 'Partitions'));
+  if (!parent.startsWith(resolvedRoot + sep)) return { removed: 0, failed: 0 };
+  const rootId = dirIdentity(resolvedRoot, fsOps);
+  if (!rootId) return { removed: 0, failed: 0 };
+  const parentProbe = probeDir(parent, fsOps);
+  if (parentProbe.kind !== 'dir') return { removed: 0, failed: 0 };
+
+  let entries: string[];
+  try {
+    entries = fsOps.readdir(parent) as string[];
+  } catch {
+    return { removed: 0, failed: 0 };
+  }
+
+  const unmoved = () => dirIdentity(resolvedRoot, fsOps) === rootId && dirIdentity(parent, fsOps) === parentProbe.id;
+  let removed = 0;
+  let failed = 0;
+  for (const name of entries) {
+    const nonce = RECLAIM_RECORD_RE.exec(name)?.[1];
+    if (!nonce) continue;
+    const { record, kept, reclaim } = reclaimNames(parent, nonce);
+    const recorded = readRecord(record, fsOps);
+    let left = false;
+    for (const dir of [kept, reclaim]) {
+      // Ancestors first, then the target, then delete at once.
+      if (!unmoved()) return { removed, failed };
+      const st = probeDir(dir, fsOps);
+      if (st.kind === 'missing') continue;
+      if (st.kind !== 'dir' || recorded.kind !== 'confirms' || st.id !== recorded.id) {
+        left = true;
+        continue;
+      }
+      try {
+        fsOps.rm(dir, { recursive: true, force: false });
+        removed++;
+      } catch {
+        failed++;
+        left = true;
+      }
+    }
+    if (!left && unmoved()) dropRecord(record, fsOps);
+  }
+  return { removed, failed };
 }
 
 // ---- Centralized Web App profile partition reclamation state machine ----

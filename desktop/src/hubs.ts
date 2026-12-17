@@ -12,9 +12,7 @@ export {
   hubDialErrorCode,
   lookupHubIdOver,
   parseRevokedCloseReason,
-  remotePairCommand,
   runSystemSshPair,
-  sshPairArgs,
   TLS_DIAL_FAILURES,
   type WssDialOptions,
 } from './hubs/dial';

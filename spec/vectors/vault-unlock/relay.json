@@ -56,25 +56,6 @@
         "mac": "ad816a04e3e52b7321059e3a3933895a7d231e0826f4583ccf127f1dad29436d"
       },
       {
-        "nonce": "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
-        "purpose": {
-          "for": "reveal",
-          "request": "GITHUB_TOKEN"
-        },
-        "message": "vault-proof\nFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\nreveal\nGITHUB_TOKEN\n",
-        "mac": "63de8117046cbba51de7b169c79c1d37b86019b4ebda78a7e1aacacd06fa3c75"
-      },
-      {
-        "nonce": "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG",
-        "purpose": {
-          "for": "answer",
-          "request": "req-1",
-          "answer": "once"
-        },
-        "message": "vault-proof\nGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG\nanswer\nreq-1\nonce",
-        "mac": "97f9a71a307356a084807e09e177f6a80d350b9709f59326bf7d9eb1dee83794"
-      },
-      {
         "nonce": "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH",
         "purpose": {
           "for": "register"

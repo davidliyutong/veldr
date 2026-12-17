@@ -116,7 +116,7 @@ exit 0
     const home = tempDir('ai-subs-nocache-');
     const bin = join(home, 'fake-claude');
     const { runner, probe } = fixture(home, {
-      versionProbeTimeoutMs: 150,
+      versionProbeTimeoutMs: 2000,
       resolveBin: async (cmd) => (cmd === 'claude' ? bin : undefined),
     });
     const unknown = async (signal?: AbortSignal) => {
@@ -134,7 +134,7 @@ exit 0
       const version = '#!/bin/sh\necho "2.1.50 (Claude Code)"\n';
       writeExec(bin, version + 'exit 1\n');
       await unknown();
-      writeExec(bin, version + 'exec sleep 5\n');
+      writeExec(bin, version + 'exec sleep 60\n');
       await unknown();
       writeExec(bin, version);
       await unknown(AbortSignal.abort());

@@ -1,7 +1,8 @@
 // HTTP client for the whiteboard backend feature (/api/p/whiteboard/*).
 import { t } from '@host/i18n';
 import { answer, type AnswerBody, ApiError, request, codeText, errorText, failureCode, jsonInit, makeErrorText } from '@host/http';
-import { savePayload, type WhiteboardData } from './scene';
+import type { BoardFile, LivePosition } from '../shared/contract.ts';
+import type { WhiteboardData } from './scene';
 
 import type { WorkspaceRef, WhiteboardSummary } from '../shared/contract.ts';
 export {
@@ -31,12 +32,15 @@ export function validSummary(boardId: string, board: Partial<WhiteboardSummary>)
 
 export interface WhiteboardRecord extends WhiteboardSummary {
   data: WhiteboardData;
+  /** Read from the board's live session: the strokes after this place in
+   * it reach the window over /ws. */
+  live?: LivePosition;
 }
 
 /** What the hub broadcasts of a board (plugins/whiteboard/hub/index.ts). */
 export const WhiteboardChange = {
   Created: 'created',
-  /** A scene saved: a new version. */
+  /** A scene stored: a new version. */
   Updated: 'updated',
   /** Its title (which the broadcast leaves out: the list is read again);
    * the version stays. */
@@ -57,29 +61,25 @@ export interface WhiteboardChangeEvent {
 /** Codes of the whiteboard routes' failures the pane answers in its own way
  * (plugins/whiteboard). */
 export const WhiteboardCode = {
+  /** The hub has no such board: only this answer means it was deleted. */
   NotFound: 'not_found',
-  /** The board changed since the version a save was based on. */
-  VersionConflict: 'version_conflict',
   PayloadTooLarge: 'payload_too_large',
 } as const;
 
 export class WhiteboardError extends ApiError {
-  readonly currentVersion?: number;
-  readonly updatedAt?: number;
-
-  constructor(code: string, message: string, status = 0, currentVersion?: number, updatedAt?: number) {
+  constructor(code: string, message: string, status = 0) {
     super(code, message, status);
     this.name = 'WhiteboardError';
-    this.currentVersion = currentVersion;
-    this.updatedAt = updatedAt;
   }
 }
 
+/** Whether the hub answered that it has no such board (a failure to
+ * reach it, or another answer, is not that). */
+export const isBoardMissing = (e: unknown): boolean =>
+  e instanceof WhiteboardError && e.status === 404 && e.code === WhiteboardCode.NotFound;
+
 function makeFailure(r: Response, j: AnswerBody): WhiteboardError {
-  const code = failureCode(r, j);
-  const currentVersion = typeof j.version === 'number' && Number.isInteger(j.version) ? j.version : undefined;
-  const updatedAt = typeof j.updatedAt === 'number' && Number.isFinite(j.updatedAt) ? j.updatedAt : undefined;
-  return new WhiteboardError(code, typeof j.message === 'string' ? j.message : r.statusText, r.status, currentVersion, updatedAt);
+  return new WhiteboardError(failureCode(r, j), typeof j.message === 'string' ? j.message : r.statusText, r.status);
 }
 
 async function send<T>(url: string, init?: RequestInit): Promise<T> {
@@ -114,13 +114,13 @@ export const whiteboardApi = {
     return send<WhiteboardRecord>(BASE, jsonInit('POST', body)).then(checked);
   },
 
-  save(boardId: string, version: number, fingerprint: string, signal?: AbortSignal): Promise<WhiteboardSummary> {
-    return send<WhiteboardSummary>(`${BASE}/${encodeURIComponent(boardId)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: savePayload(version, fingerprint),
-      ...(signal ? { signal } : {}),
-    });
+  /** Gives an open board an image its elements reference. */
+  async putFile(boardId: string, file: BoardFile): Promise<void> {
+    await send<{ ok: true }>(`${BASE}/${encodeURIComponent(boardId)}/files/${encodeURIComponent(file.id)}`, jsonInit('PUT', file));
+  },
+
+  getFile(boardId: string, fileId: string, signal?: AbortSignal): Promise<BoardFile> {
+    return send<BoardFile>(`${BASE}/${encodeURIComponent(boardId)}/files/${encodeURIComponent(fileId)}`, { cache: 'no-store', signal });
   },
 
   /** Sets the title only: the board's version and scene stay as they are. */
@@ -141,11 +141,8 @@ export const whiteboardApi = {
   },
 };
 
-/** A failure as the user reads it: the whiteboard's text of its code (a
- * version conflict with the version now), else what failed in the
- * request's words, by the code's common text. */
+/** A failure as the user reads it: the whiteboard's text of its code, else
+ * what failed in the request's words, by the code's common text. */
 export const whiteboardErrorText = makeErrorText(WhiteboardError, 'whiteboard.error', {
-  special: (e) =>
-    e.code === WhiteboardCode.VersionConflict ? t('whiteboard.error.version_conflict', { version: e.currentVersion ?? '?' }) : undefined,
   fallback: (e) => t('whiteboard.error.failed', { error: e instanceof WhiteboardError ? codeText(e.code) : errorText(e) }),
 });

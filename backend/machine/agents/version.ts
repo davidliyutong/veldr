@@ -20,7 +20,7 @@
 //     fingerprinted per row so pure appends resume while in-place updates to
 //     earlier rows invalidate the cursor.
 import { createHash, type Hash } from 'node:crypto';
-import { readSync, type BigIntStats } from 'node:fs';
+import { fstatSync, readSync, type BigIntStats } from 'node:fs';
 import { type FileHandle } from 'node:fs/promises';
 import { NotRegular, openRegular } from '#shared/host/regular.ts';
 
@@ -70,7 +70,17 @@ export function fileStatProof(st: BigIntStats): FileStatProof {
 /** Cryptographic proof of the already-consumed prefix [0, off) of an append-mostly log. */
 export type PrefixProof =
   | { readonly mode: 'full'; readonly off: number; readonly sha256: string }
-  | { readonly mode: 'sampled'; readonly off: number; readonly window: number; readonly anchors: number; readonly sha256: string };
+  | {
+      readonly mode: 'sampled';
+      readonly off: number;
+      readonly window: number;
+      readonly anchors: number;
+      readonly sha256: string;
+      /** File identity (`dev:ino:birthtimeNs`) recorded when this sampled proof was computed. */
+      readonly identity?: string;
+      /** Nanosecond ctime recorded when this sampled proof was computed. */
+      readonly ctimeNs?: string;
+    };
 
 export type PrefixVerification = { readonly ok: true; readonly hash?: Hash } | { readonly ok: false };
 
@@ -99,7 +109,17 @@ export function parsePrefixProof(v: unknown): PrefixProof | undefined {
   if (o.mode === 'sampled') {
     if (typeof o.window !== 'number' || !Number.isSafeInteger(o.window) || o.window <= 0 || o.window > 65536) return undefined;
     if (typeof o.anchors !== 'number' || !Number.isSafeInteger(o.anchors) || o.anchors < 2 || o.anchors > 64) return undefined;
-    return { mode: 'sampled', off: o.off, window: o.window, anchors: o.anchors, sha256: o.sha256 };
+    if (o.identity !== undefined && (typeof o.identity !== 'string' || o.identity === '')) return undefined;
+    if (o.ctimeNs !== undefined && (typeof o.ctimeNs !== 'string' || !/^\d+$/.test(o.ctimeNs))) return undefined;
+    return {
+      mode: 'sampled',
+      off: o.off,
+      window: o.window,
+      anchors: o.anchors,
+      sha256: o.sha256,
+      ...(o.identity ? { identity: o.identity } : {}),
+      ...(o.ctimeNs ? { ctimeNs: o.ctimeNs } : {}),
+    };
   }
   return undefined;
 }
@@ -218,6 +238,15 @@ function computeSampledHashSync(fd: number, off: number, window: number, anchors
   return h.digest('hex');
 }
 
+function sampledStatOk(st: BigIntStats, off: number, proof: Extract<PrefixProof, { mode: 'sampled' }>): boolean {
+  if (!st.isFile()) return false;
+  if (proof.identity !== undefined && fileStatProof(st).identity !== proof.identity) return false;
+  // A non-growing file whose ctime changed was modified in place (or had metadata
+  // rewritten); sampled anchor windows alone cannot rule out edits between anchors.
+  if (proof.ctimeNs !== undefined && Number(st.size) <= off && String(st.ctimeNs) !== proof.ctimeNs) return false;
+  return true;
+}
+
 /** Verifies that fh[0..off) still matches `proof`. On a `full` match,
  * returns a live `Hash` positioned at `off` so `advancePrefix` can extend
  * the proof over newly appended bytes without re-reading [0, off). */
@@ -238,6 +267,8 @@ export async function verifyPrefix(
     if (digest !== proof.sha256) return { ok: false };
     return { ok: true, hash: h };
   }
+  const st = await fh.stat({ bigint: true });
+  if (!sampledStatOk(st, off, proof)) return { ok: false };
   const digest = await computeSampledHash(fh, off, proof.window, proof.anchors, requireNewline, opts.signal);
   return digest === proof.sha256 ? { ok: true } : { ok: false };
 }
@@ -272,10 +303,14 @@ export async function advancePrefix(
     }
     return { mode: 'full', off: toOff, sha256: h.digest('hex') };
   }
+  const st = await fh.stat({ bigint: true });
+  if (!st.isFile()) return undefined;
+  const identity = fileStatProof(st).identity;
+  const ctimeNs = String(st.ctimeNs);
   const window = opts.windowBytes ?? SAMPLE_WINDOW_BYTES;
   const anchors = opts.anchors ?? SAMPLE_ANCHORS;
   const sha256 = await computeSampledHash(fh, toOff, window, anchors, requireNewline, opts.signal);
-  return sha256 ? { mode: 'sampled', off: toOff, window, anchors, sha256 } : undefined;
+  return sha256 ? { mode: 'sampled', off: toOff, window, anchors, sha256, identity, ctimeNs } : undefined;
 }
 
 /** Synchronous prefix verification for SafeFileTailer. */
@@ -296,6 +331,8 @@ export function verifyPrefixSync(
     if (digest !== proof.sha256) return { ok: false };
     return { ok: true, hash: h };
   }
+  const st = fstatSync(fd, { bigint: true });
+  if (!sampledStatOk(st, off, proof)) return { ok: false };
   const digest = computeSampledHashSync(fd, off, proof.window, proof.anchors, requireNewline);
   return digest === proof.sha256 ? { ok: true } : { ok: false };
 }
@@ -324,10 +361,14 @@ export function advancePrefixSync(
     }
     return { mode: 'full', off: toOff, sha256: h.digest('hex') };
   }
+  const st = fstatSync(fd, { bigint: true });
+  if (!st.isFile()) return undefined;
+  const identity = fileStatProof(st).identity;
+  const ctimeNs = String(st.ctimeNs);
   const window = opts.windowBytes ?? SAMPLE_WINDOW_BYTES;
   const anchors = opts.anchors ?? SAMPLE_ANCHORS;
   const sha256 = computeSampledHashSync(fd, toOff, window, anchors, requireNewline);
-  return sha256 ? { mode: 'sampled', off: toOff, window, anchors, sha256 } : undefined;
+  return sha256 ? { mode: 'sampled', off: toOff, window, anchors, sha256, identity, ctimeNs } : undefined;
 }
 
 export function computePrefixSync(fd: number, off: number, opts: Omit<PrefixOptions, 'signal'> = {}): PrefixProof | undefined {

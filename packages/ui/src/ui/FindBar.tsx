@@ -18,7 +18,7 @@
 //   own find keys (Find, Find Next, Find Previous) reach it through
 //   keyCommand: the kit cannot read the keymap, which the Mobile PWA does
 //   not have (workbench/FindBar.tsx gives the desktop UI's).
-// - Where text can be edited (an editor, a scratchpad) a second row
+// - Where text can be edited (an editor) a second row
 //   replaces: its field, Replace (Enter in it) and Replace All (⌘/Ctrl+Enter
 //   in it). The row opens with its toggle at the bar's start or with the
 //   editor's Replace key (⌘⌥F on macOS, Ctrl+H elsewhere).

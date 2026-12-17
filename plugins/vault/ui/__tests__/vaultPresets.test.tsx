@@ -825,22 +825,25 @@ describe('vault groups, presets and workspace linking UI', () => {
     expect(variables.find((v) => v.name === 'DB_URL')?.group).toBe('g3');
   });
 
-  it('commits fresh vault list when parallel log fetch returns 409 vault_locked', async () => {
+  it('commits locked state with null guard while preserving list metadata when log fetch returns 409 vault_locked', async () => {
     await act(async () => unlockVault(PASS));
     expect(isVaultUnlocked(useVault.getState().status)).toBe(true);
-    locked = true;
+    let logFetched = false;
     const prevFetch = globalThis.fetch;
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-      if (url === '/api/p/vault/log') return new Response(JSON.stringify({ error: 'vault_locked' }), { status: 409 });
+      if (url === '/api/p/vault/log') {
+        logFetched = true;
+        return new Response(JSON.stringify({ error: 'vault_locked' }), { status: 409 });
+      }
       if (url === '/api/p/vault' && (init?.method ?? 'GET') === 'GET') {
         return new Response(
           JSON.stringify({
-            status: { mode: 'passphrase', locked: true },
+            status: { mode: 'passphrase', locked: false },
             variables: [{ name: 'FRESH_VAR', description: '', created: '1', updated: '1' }],
             groups: [],
             presets: [],
             workspaceLinks: [],
-            guard: null,
+            guard: { desktop: false, webauthn: true, authenticators: [] },
           }),
           { status: 200 },
         );
@@ -848,8 +851,11 @@ describe('vault groups, presets and workspace linking UI', () => {
       return prevFetch(url, init);
     });
     await act(async () => loadVault());
+    expect(logFetched).toBe(true);
     expect(useVault.getState().status?.locked).toBe(true);
     expect(isVaultUnlocked(useVault.getState().status)).toBe(false);
+    expect(useVault.getState().guard).toBeNull();
+    expect(useVault.getState().log).toEqual([]);
     expect(useVault.getState().loaded).toBe(true);
     expect(useVault.getState().variables.map((v) => v.name)).toEqual(['FRESH_VAR']);
   });

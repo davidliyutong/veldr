@@ -61,6 +61,7 @@ import { isItem } from '@workspace/ui/contextMenu';
 import { lazyPlugin, manifestBase } from '../plugin-host/lazy';
 import { RightBar } from '../components/RightBar';
 import { PluginPane, TabIndicatorMark, ViewTitle } from '../components/PluginPane';
+import { actions } from '../actions';
 import { terminalHeaderItems } from '../components/PaneHeader';
 import { ActionBar, fitActions, PINNED } from '@workspace/ui';
 import { SettingsPage } from '../components/SettingsPage';
@@ -72,14 +73,12 @@ import { commandEnabled, runCommand } from '../commands/keymap';
 import { newTabMenu } from '../commands/menus';
 import { fakeSettingsApi } from './fakeSettings';
 import { NewTabGroup, type NewTabItem, type PluginDef } from '../plugin-host/api';
-import { FILES_PLUGIN, SCRATCH_KIND } from '../../../plugins/files/ui/view';
 import { WHITEBOARD_PLUGIN } from '../../../plugins/whiteboard/ui/view';
 import { appPlugins } from '../app/plugins';
 import { followStandalonePage, isStandalonePage, matchStandaloneRoute, registerStandaloneRoute } from '../platform/windowMode';
 import { activeNativeFocus, registerNativeFocusProvider } from '../platform/nativeFocus';
 import { dispatchUiEvent, onUiEvent, startUiChannel } from '../lib/uiChannel';
 import * as transport from '../host/transport';
-import { watchInspectionPanels, watchInspectionPlugins } from '../../../plugins/inspection/ui/inspectionState';
 import { initDebugHandle, registerDebugHandle } from '../platform/debugHandle';
 import { APP_SLUG } from '@workspace/client-core/brand';
 import * as L from '../core/layout';
@@ -190,8 +189,6 @@ describe('plugins', () => {
         values: { [key]: { value: true, source: 'global', machines: body.value === null ? {} : { gpu: body.value } } },
       });
     });
-    const invalidate = vi.fn();
-    const off = watchInspectionPlugins('gpu', invalidate);
     try {
       const listing = () => pluginSwitchesOn('gpu')?.find((p) => p.id === 'git');
       expect(listing()).toMatchObject({ enabled: true, inherited: true, override: null });
@@ -212,23 +209,11 @@ describe('plugins', () => {
       useStore.setState({ machines: { gpu } });
       expect(await stale()).toBe(false);
       expect(send).not.toHaveBeenCalled();
-      const onlyGit = vi.fn();
-      const release = watchInspectionPlugins('gpu', onlyGit, 'git');
-      try {
-        setValue('plugins.files.enabled', false);
-        expect(onlyGit).not.toHaveBeenCalled();
-      } finally {
-        release();
-      }
-      invalidate.mockClear();
       const original = preparePluginSwitch(choice, 'gpu')!;
       definePlugins([files, git]);
-      expect(invalidate).toHaveBeenCalledOnce();
       expect(await original()).toBe(false);
       expect(send).not.toHaveBeenCalled();
-      invalidate.mockClear();
       expect(await preparePluginSwitch(choice, 'gpu')!()).toBe(true);
-      expect(invalidate).toHaveBeenCalledOnce();
       expect(listing()).toMatchObject({ enabled: true, inherited: true, override: true });
       expect(await preparePluginSwitch({ ...choice, enabled: null }, 'gpu')!()).toBe(true);
       expect(listing()).toMatchObject({ enabled: true, override: null });
@@ -245,7 +230,6 @@ describe('plugins', () => {
         ]),
       );
     } finally {
-      off();
       send.mockRestore();
       useSettings.setState(settings, true);
       useStore.setState(previous, true);
@@ -255,39 +239,12 @@ describe('plugins', () => {
   it('lists plugin switches and tracks overrides on the bound machine', () => {
     const settings = useSettings.getState();
     useSettings.setState({ loaded: true, values: { 'plugins.git.enabled': { value: false, source: 'global', machines: { gpu: true } } } });
-    const invalidate = vi.fn();
-    const off = watchInspectionPlugins('gpu', invalidate);
     try {
       expect(pluginSwitchesOn('gpu')).toContainEqual({ id: 'git', enabled: true, suspended: false, switchable: true });
       expect(pluginSwitchesOn('local')?.find((p) => p.id === 'git')).toMatchObject({ enabled: false });
-      setValue('plugins.git.enabled', false);
-      expect(invalidate).toHaveBeenCalledOnce();
     } finally {
-      off();
       useSettings.setState(settings);
     }
-  });
-
-  it('retires inspection targets on a panel round trip and detaches the watcher', () => {
-    const invalidated = vi.fn();
-    const off = watchInspectionPanels('a', invalidated);
-    try {
-      useStore.setState({ panel: 'files' });
-      useStore.setState({ panel: undefined });
-      expect(invalidated).toHaveBeenCalledTimes(2);
-      const override = (machine: string) =>
-        useSettings.setState({ values: { 'plugins.git.enabled': { value: true, source: 'global', machines: { [machine]: false } } } });
-      override('b');
-      expect(invalidated).toHaveBeenCalledTimes(2);
-      override('a');
-      override('b');
-      expect(invalidated).toHaveBeenCalledTimes(4);
-    } finally {
-      off();
-    }
-    useStore.setState({ panel: 'git' });
-    setValue('plugins.git.enabled', false);
-    expect(invalidated).toHaveBeenCalledTimes(4);
   });
 
   it('shows a rail button per panel, and a panel when one is pressed', async () => {
@@ -337,8 +294,33 @@ describe('plugins', () => {
       root.render(createElement(PluginPane, { m: 'm', pane: 'view:v2', view: { ...view, plugin: 'gone' }, focused: false })),
     );
     expect(host.textContent).toContain('gone');
+    expect(describeView('m', { ...view, plugin: 'gone' }).title).toBe('gone');
     // A pane of an unknown plugin can only be closed.
     expect([...host.querySelectorAll('.plugin-pane-off button')].map((b) => b.textContent)).toEqual([t('command.pane.close')]);
+  });
+
+  it('says a view its plugin, on, does not have is not available, under the plugin’s name, and closes the pane', async () => {
+    const closePane = vi.spyOn(actions, 'closePane').mockResolvedValue();
+    const view = { id: 'v3', plugin: 'files', kind: 'retired' };
+    expect(describeView('m', view).title).toBe(t('plugins.gui.title'));
+    await act(async () => root.render(createElement(PluginPane, { m: 'm', pane: 'view:v3', view, focused: false })));
+    const off = host.querySelector('.plugin-pane-off')!;
+    expect(off.textContent).toContain(t('plugins.viewUnknown'));
+    expect(off.textContent).not.toContain(t('plugins.paneUnknown', { plugin: t('plugins.gui.title') }));
+    const buttons = [...off.querySelectorAll<HTMLButtonElement>('button')];
+    expect(buttons.map((b) => b.textContent)).toEqual([t('command.pane.close')]);
+    await act(async () => buttons[0].click());
+    expect(closePane).toHaveBeenCalledWith('m', 'view:v3');
+  });
+
+  it('keeps the panel kind to panels, and draws no view for a key every object inherits', async () => {
+    expect(() =>
+      definePlugins([files, { id: 'own', title: 'plugins.transfers.title', icon: Files, paneViews: { panel: files.paneViews!.editor } }]),
+    ).toThrow(/reserved pane view kind/);
+    const inherited = { id: 'v5', plugin: 'files', kind: 'constructor' };
+    expect(describeView('m', inherited).title).toBe(t('plugins.gui.title'));
+    await act(async () => root.render(createElement(PluginPane, { m: 'm', pane: 'view:v5', view: inherited, focused: false })));
+    expect(host.querySelector('.plugin-pane-off')?.textContent).toContain(t('plugins.viewUnknown'));
   });
 
   it('customizes right sidebar rail order and icon visibility independently of disabling plugins', async () => {
@@ -549,19 +531,16 @@ describe('plugins', () => {
     expect(ids()).toEqual([['a1', 'a2'], ['c1'], ['later.note', 'd1'], ['d2']]);
   });
 
-  it('shows the scratchpad and the whiteboard together in the new-tab menu, before and after their plugins load', async () => {
+  it('shows the whiteboard in the new-tab menu, before and after its plugin loads', async () => {
     definePlugins([...appPlugins]);
     const group = () =>
       newTabGroups('local')
-        .find((g) => g.some((i) => i.id === SCRATCH_KIND))
+        .find((g) => g.some((i) => i.id === WHITEBOARD_PLUGIN))
         ?.map((i) => i.id);
-    expect(group()).toEqual([SCRATCH_KIND, WHITEBOARD_PLUGIN]);
-    const [{ filesPlugin }, { whiteboardPlugin }] = await Promise.all([
-      import('../../../plugins/files/ui'),
-      import('../../../plugins/whiteboard/ui'),
-    ]);
-    definePlugins(appPlugins.map((p) => (p.id === FILES_PLUGIN ? filesPlugin : p.id === WHITEBOARD_PLUGIN ? whiteboardPlugin : p)));
-    expect(group()).toEqual([SCRATCH_KIND, WHITEBOARD_PLUGIN]);
+    expect(group()).toEqual([WHITEBOARD_PLUGIN]);
+    const { whiteboardPlugin } = await import('../../../plugins/whiteboard/ui');
+    definePlugins(appPlugins.map((p) => (p.id === WHITEBOARD_PLUGIN ? whiteboardPlugin : p)));
+    expect(group()).toEqual([WHITEBOARD_PLUGIN]);
   });
 
   it('catches up eager and startup plugins when enabled or reinstalled after startup', async () => {

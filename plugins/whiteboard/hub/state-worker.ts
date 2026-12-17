@@ -13,6 +13,7 @@ export function operations({ path }: WhiteboardWorkerData) {
   return {
     list: (_signal: AbortSignal, filter?: WhiteboardListFilter) => store.list(filter),
     get: (_signal: AbortSignal, id: string) => store.get(id),
+    summary: (_signal: AbortSignal, id: string) => store.summary(id),
     create: (_signal: AbortSignal, input: CreateBoardInput) => store.create(input),
     save: (_signal: AbortSignal, id: string, input: SaveBoardInput) => store.save(id, input),
     setWorkspaces: (_signal: AbortSignal, id: string, input: BindWorkspacesInput) => store.setWorkspaces(id, input),

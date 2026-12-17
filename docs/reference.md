@@ -414,7 +414,7 @@ Start a **new desktop process** with piped stdin and stdout. Choose exactly one 
 
 The main window works with either the built-in hub or a paired hub. Switch to the intended hub and workspace before confirming.
 
-Open the workspace and choose **Review request** once the layout synchronizes. Verify the machine, workspace and any paired hub ID. Choose **Allow** only if you trust the launcher. **View shared data** shows a current snapshot and the last layout, activity and timing results prepared for the launcher. Opening it can move focus. **Stop sharing** or closing the pipe/process ends the grant. Sharing again requires a new launch.
+Open the workspace and choose **Review request** once the layout synchronizes. Verify the machine, workspace and any paired hub ID. Choose **Allow** only if you trust the launcher. **View shared data** shows a current snapshot and the last layout, activity and timing results prepared for the launcher. Opening it can move focus. **Stop sharing** or closing the launch pipes (once the launcher and any process it handed them to are gone) ends the grant. Sharing again requires a new launch.
 
 ### Calling the desktop
 
@@ -440,7 +440,7 @@ Check `capabilities` before calling. Missing or false means unavailable. On `sta
 
 Layout indices start at zero. Bounds use CSS pixels. The selected pane and keyboard focus can differ. A selected panel can be covered or pinned outside the workspace. Use `locatePanel(reply, { id: 'files' })` or `locatePanel(reply, { command: 'view.panel.files' })` for a panel and `locateView(reply, { plugin: 'files', kind: 'panel', panel: 'files' })` for a pane. Use bounds only for a unique `found` result.
 
-Match activity by pane index within the same revision. A missing row means status is unknown. Repeated reads can observe terminal and agent status and unsaved changes in mounted text editors. Scratch drafts and previews without a text model have no editor row. Plugin listing includes disabled plugins. An enabled plugin may still be suspended or unloaded.
+Match activity by pane index within the same revision. A missing row means status is unknown. Repeated reads can observe terminal and agent status and unsaved changes in mounted text editors. Previews without a text model have no editor row. Plugin listing includes disabled plugins. An enabled plugin may still be suspended or unloaded.
 
 Frame timing covers 12 consecutive intervals. `elapsedMs` and `longestMs` are rounded. `over32Ms` counts intervals strictly over 32 ms before rounding. These measure renderer scheduling and cannot establish when a frame reached the display.
 
@@ -636,7 +636,8 @@ A plugin's routes are below `/api/p/<plugin>/` and `/api/m/{id}/p/<plugin>/` ([2
 | `GET /api/p/ai/models`, `POST /api/p/ai/models/{id}/install`, `DELETE /api/p/ai/models/{id}/install`, `DELETE /api/p/ai/models/{id}` | Local models: list, download, cancel, remove. |
 | `POST /api/p/ai/runtime/install`, `DELETE /api/p/ai/runtime/install`, `DELETE /api/p/ai/runtime` | The hub's native AI runtime: download, cancel, remove. |
 | `GET /api/p/whiteboard/boards`, `POST /api/p/whiteboard/boards` | Whiteboards ([51](features/51-whiteboard.md)): list, create. |
-| `GET /api/p/whiteboard/boards/{boardId}`, `PUT /api/p/whiteboard/boards/{boardId}`, `DELETE /api/p/whiteboard/boards/{boardId}` | A whiteboard: read, save, remove. |
+| `GET /api/p/whiteboard/boards/{boardId}`, `DELETE /api/p/whiteboard/boards/{boardId}` | A whiteboard: read, remove. An open board is read from its live session, with `live`, its place in the session. Its strokes, claims and hand-overs go over `/ws` (`whiteboard.*` messages; answers in the plugin's event to that page). |
+| `PUT /api/p/whiteboard/boards/{boardId}/files/{fileId}`, `GET /api/p/whiteboard/boards/{boardId}/files/{fileId}` | An image of an open board, stored with the elements that reference it; read an image. An id names its content: uploading an id again keeps the first. An upload to a board no window shows returns 409 `not_open`. |
 | `PUT /api/p/whiteboard/boards/{boardId}/title`, `PUT /api/p/whiteboard/boards/{boardId}/workspaces` | Rename or replace workspace links. The summary's `revision` orders all changes per board. Link replacements require the summary’s `bindingsVersion` as `expectedBindingsVersion`. A missing or invalid version returns 400. A stale version returns 409 `bindings_conflict`. Success returns the full summary. |
 
 ### Agent chats

@@ -1,4 +1,5 @@
 import {
+  assertNoUnexpectedConsole as assertNoUnexpectedConsoleFor,
   consoleMethods,
   formattedConsole,
   scoped,
@@ -14,18 +15,7 @@ export const installConsoleGuard = guard.begin;
 export const expectConsole = guard.expectConsole;
 
 export function assertNoUnexpectedConsole(testFailed: boolean): void {
-  guard.restore();
-  const caught = guard.drain();
-  if (testFailed || caught.length === 0) return;
-  const preview = caught
-    .slice(0, 6)
-    .map((r) => `  [console.${r.method}] ${r.text.split('\n')[0]!.slice(0, 200)}`)
-    .join('\n');
-  const more = caught.length > 6 ? `\n  ... and ${caught.length - 6} more` : '';
-  throw new Error(
-    `Unexpected console output (${caught.length} call${caught.length === 1 ? '' : 's'}):\n${preview}${more}\n` +
-      'Fix the warning/error, or opt in explicitly with expectConsole() / silenceConsole() / withExpectedConsole().',
-  );
+  assertNoUnexpectedConsoleFor(guard, testFailed);
 }
 
 export function silenceConsole(...methods: ConsoleMethod[]): ExpectedConsoleHandle {

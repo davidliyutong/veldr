@@ -226,7 +226,7 @@ export async function withSource<T>(m: string, chat: string, fn: (s: ChatSourceI
   }
 }
 
-/** Ends every source and clears the detached cache (tests). */
+/** Ends every source and clears the detached cache (on plugin deactivation and in tests). */
 export function dropSources() {
   for (const k of [...held.keys()]) drop(k, false);
   detachedCache.clear();

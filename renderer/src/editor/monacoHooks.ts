@@ -4,7 +4,7 @@
 import { DisposableStore } from '../plugin-host/platform/disposable';
 import type * as MonacoNs from 'monaco-editor';
 
-export type MonacoSurface = 'file' | 'diff-left' | 'diff-right' | 'scratch';
+export type MonacoSurface = 'file' | 'diff-left' | 'diff-right';
 
 export interface MonacoEditorMount {
   monaco: typeof MonacoNs;

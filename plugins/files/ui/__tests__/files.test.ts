@@ -229,7 +229,10 @@ describe('a long change', () => {
   it('offers Cancel on cancellable busy toasts and aborts copy without an error toast', async () => {
     vi.useFakeTimers();
     try {
-      useStore.setState({ toasts: [] });
+      useStore.setState({ connected: true, toasts: [] });
+      useStore
+        .getState()
+        .setMachines([{ id: 'm', label: 'm', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
       let gotSignal: AbortSignal | undefined;
       vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
         // Whether the name is taken there: it is not.
@@ -572,6 +575,7 @@ describe('FilesPanel', () => {
     });
     hub.install();
     const s = useStore.getState();
+    useStore.setState({ connected: true });
     s.setMachines([{ id: 'm', label: 'm', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
     s.selectMachine('m');
     hub.model.subscribe('m');
@@ -599,6 +603,7 @@ describe('FilesPanel', () => {
     await flush();
   });
   afterEach(async () => {
+    vi.useRealTimers();
     await act(async () => root.unmount());
     resetTreeMemory();
     host.remove();

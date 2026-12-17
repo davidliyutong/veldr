@@ -276,6 +276,10 @@ test('a rejected commit drops only its own staged file and keeps a concurrent re
     await writeFile(temporary, 'unrelated');
     await assert.rejects(writeAtomic(file, 'candidate', random));
     assert.equal(await readFile(temporary, 'utf8'), 'unrelated');
+    await rm(temporary);
+    const written = await writeAtomic(file, 'committed', random);
+    const st = await stat(file, { bigint: true });
+    assert.deepEqual(written, { dev: st.dev, ino: st.ino });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -4,6 +4,7 @@
 import { describe, expect, test } from 'bun:test';
 import { mkdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { Readable } from 'node:stream';
 import * as chat from '../../../../../backend/shared/proto/chatproto/index.ts';
 import { ChatProtoError, Code } from '../../../../../backend/shared/proto/chatproto/index.ts';
 import { chatMode, claudeMode, cut } from '../../claude/config.ts';
@@ -12,6 +13,10 @@ import { SessionControls, type ControlsHost } from '../../claude/controls.ts';
 import { SessionLifecycle } from '../../session-lifecycle.ts';
 import { permissionKind, sessionRules } from '../../claude/permissions.ts';
 import { Run } from '../../claude/run.ts';
+import { CLAUDE_TIMING, ClaudeSession } from '../../claude/session.ts';
+import type { SdkModule } from '../../claude/load.ts';
+import type { AgentProcess, AgentProcesses } from '../../agentproc.ts';
+import type { Sink, StartParams } from '../../adapter.ts';
 import { emptyChat } from '../adapterFixture.ts';
 import { isolateHome, tempDir } from './testing.ts';
 import { MAX_GLOBAL_CONFIG, trustedByClaude } from '../../claude/trust.ts';
@@ -269,5 +274,183 @@ describe('controls 1M model resolution', () => {
       status: 'unsupported',
       detail: 'model_no_1m_variant',
     });
+  });
+});
+
+describe('ClaudeSession graceful shutdown on startup and setup failures', () => {
+  function makeStubProcs() {
+    const runs: Array<{ ops: string[]; close: () => void }> = [];
+    let nextPid = 1000;
+    const procs = {
+      spawn: async () => {
+        const ops: string[] = [];
+        let resolveExited!: () => void;
+        let gone = false;
+        const exited = new Promise<void>((r) => (resolveExited = r));
+        let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
+        const stdout = new ReadableStream<Uint8Array>({
+          start(c) {
+            stdoutCtrl = c;
+          },
+        });
+        const stdin = new WritableStream<Uint8Array>({});
+        const finish = () => {
+          if (gone) return;
+          gone = true;
+          try {
+            stdoutCtrl.close();
+          } catch {
+            // already closed
+          }
+          resolveExited();
+        };
+        const proc = {
+          pid: nextPid++,
+          stdout,
+          stdin,
+          exited,
+          get gone() {
+            return gone;
+          },
+          stderr: () => '',
+          status: () => (gone ? 'exit status 0' : ''),
+          closeInput: () => {},
+          signal: (sig: NodeJS.Signals) => {
+            ops.push(`signal:${sig}`);
+            finish();
+          },
+          stop: async () => {
+            ops.push('stop');
+            finish();
+          },
+        } as unknown as AgentProcess;
+        runs.push({ ops, close: finish });
+        return proc;
+      },
+    } as unknown as AgentProcesses;
+    return { procs, runs };
+  }
+
+  function makeSession(
+    procs: AgentProcesses,
+    makeQuery: (spawned: { onClose: (fn: () => void) => void }, callIndex: number) => Record<string, unknown>,
+    options: chat.Options = {},
+    allowFullFn: () => boolean = () => true,
+  ) {
+    let callIndex = 0;
+    const sdk = {
+      query: ({ options: opts }: { options: { spawnClaudeCodeProcess: (o: unknown) => { stdout: Readable } } }) => {
+        const idx = callIndex++;
+        const child = opts.spawnClaudeCodeProcess({
+          command: '/fake/claude',
+          args: [],
+          cwd: '/tmp',
+          env: {},
+          signal: new AbortController().signal,
+        });
+        const endWaiters: Array<() => void> = [];
+        const onClose = (fn: () => void) => endWaiters.push(fn);
+        child.stdout.on('end', () => {
+          for (const fn of endWaiters.splice(0)) fn();
+        });
+        child.stdout.resume();
+        const extra = makeQuery({ onClose }, idx);
+        return {
+          [Symbol.asyncIterator]: () => ({
+            next: () =>
+              new Promise<IteratorResult<unknown>>((resolve) => {
+                if (child.stdout.readableEnded) return resolve({ done: true, value: undefined });
+                onClose(() => resolve({ done: true, value: undefined }));
+              }),
+          }),
+          close: () => {},
+          getContextUsage: async () => ({}),
+          setModel: async () => {},
+          applyFlagSettings: async () => {},
+          setPermissionMode: async () => {},
+          ...extra,
+        };
+      },
+    } as unknown as SdkModule;
+    const p: StartParams = {
+      chatId: 'c1',
+      kind: 'claude',
+      cwd: '/tmp',
+      resume: '',
+      sessionId: '',
+      trusted: true,
+      options,
+      settings: chat.clampHostSettings({ allowFull: false, defaultMode: chat.Mode.Default }),
+      argv: ['/fake/claude'],
+      env: { HOME: '/tmp', PATH: '/usr/bin' },
+      client: { name: 'test', version: '0.0.0' },
+      procs,
+      logger: () => {},
+    };
+    const sink: Sink = {
+      event: () => {},
+      permission: async () => ({ cancelled: true }),
+      question: async () => ({ cancelled: true }),
+      update: () => {},
+      allowFull: allowFullFn,
+    };
+    return new ClaudeSession(p, sink, 'sess-1', CLAUDE_TIMING, new Set(), sdk);
+  }
+
+  test('initialize failure stops the process gracefully without sending SIGKILL first', async () => {
+    const { procs, runs } = makeStubProcs();
+    const sess = makeSession(procs, () => ({
+      initializationResult: async () => {
+        throw new Error('init boom');
+      },
+    }));
+    await expect(sess.begin(new AbortController().signal)).rejects.toThrow(/init boom/);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]!.ops).toEqual(['stop']);
+  });
+
+  test('begin setup failure stops the process gracefully without sending SIGKILL first', async () => {
+    const { procs, runs } = makeStubProcs();
+    const sess = makeSession(
+      procs,
+      () => ({
+        initializationResult: async () => ({
+          models: [{ value: 'sonnet', resolvedModel: 'claude-sonnet-4-6', displayName: 'Sonnet' }],
+          current_permission_mode: 'default',
+        }),
+        setModel: async () => {
+          throw new Error('setModel boom');
+        },
+      }),
+      { model: 'sonnet' },
+    );
+    await expect(sess.begin(new AbortController().signal)).rejects.toThrow(/setModel boom/);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]!.ops).toEqual(['stop']);
+  });
+
+  test('restartRun setup failure stops the replacement process gracefully without sending SIGKILL first', async () => {
+    const { procs, runs } = makeStubProcs();
+    let allowFull = false;
+    const sess = makeSession(
+      procs,
+      (_s, idx) => ({
+        initializationResult: async () => ({
+          models: [{ value: 'sonnet', resolvedModel: idx === 1 ? 'claude-opus-4-6' : 'claude-sonnet-4-6', displayName: 'Sonnet' }],
+          current_permission_mode: 'default',
+        }),
+        setModel: async () => {
+          if (idx === 1) throw new Error('restart setModel boom');
+        },
+      }),
+      { model: 'sonnet' },
+      () => allowFull,
+    );
+    await sess.begin(new AbortController().signal);
+    allowFull = true;
+    await expect(sess.setConfig('mode', chat.Mode.Full, new AbortController().signal)).rejects.toThrow(/restart setModel boom/);
+    expect(runs).toHaveLength(2);
+    expect(runs[0]!.ops).toEqual(['stop']);
+    expect(runs[1]!.ops).toEqual(['stop']);
   });
 });

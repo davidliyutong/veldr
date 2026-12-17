@@ -26,7 +26,8 @@ import { PdfViewerService, useService, type PdfViewerProps } from '../plugin-hos
 import { useStore } from '../state/store';
 import { mediaExt } from '@workspace/terminal/links';
 import { PluginBoundary } from '../plugin-host/PluginBoundary';
-import { pluginName, useFollowFile } from './PluginPane';
+import { pluginName } from '../plugin-host/registry';
+import { useFollowFile } from './PluginPane';
 
 const imageExt = /\.(png|jpe?g|gif|webp|avif|svg|bmp|ico)$/i;
 const videoExt = /\.(mp4|webm|mov|m4v|mkv|ogv)$/i;

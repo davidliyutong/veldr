@@ -58,6 +58,9 @@ export class PricingStore {
     if (this.path && !this.db) {
       const db = openShared(this.path);
       try {
+        // Table names and the 'deps_pricing' migration key predate this plugin
+        // and identify persisted rollback-prevention state; renaming requires
+        // appending an ALTER TABLE migration rather than creating a new table.
         db.migrate('deps_pricing', schema);
         // A legacy pair has no independent checkpoint. Bind only after
         // verifying both rows under the writer lock, including on restart

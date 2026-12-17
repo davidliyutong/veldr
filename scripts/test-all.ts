@@ -11,7 +11,7 @@
 //   bun scripts/test-all.ts --extended                          # make test-extended
 //   bun scripts/test-all.ts --preset cloud                      # make test-cloud
 //   bun scripts/test-all.ts --preset all --extended --retry 1   # CI Linux
-//   bun scripts/test-all.ts --suites backend:hub,web,desktop --extended --retry 1  # CI Windows
+//   bun scripts/test-all.ts --suites backend:hub,packages,web,desktop,scripts --extended --retry 1  # CI Windows
 //   bun scripts/test-all.ts --suites web --files web:plugins/files/ui/__tests__/filesGone.test.ts --repeat 5 --fail-on-flaky
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -863,8 +863,8 @@ if (import.meta.main) {
     `Usage: bun scripts/test-all.ts [options]
 
 Options:
-  --preset <name>          Suite preset: default | cloud | all (default: default)
-  --suites <list>          Comma-separated suites: backend,backend:hub,web,desktop,site,mobile,cloud,cloud-web,scripts
+  --preset <name>          Suite preset: ${Object.keys(PRESETS).join(' | ')} (default: default)
+  --suites <list>          Comma-separated suites: ${Object.keys(SUITES).join(',')}
   --plugin <id>            Select one plugin's backend and UI tests
   --files <suite:a,b>      Limit a suite to specific repo-relative test files (repeatable)
   --extended               Run with EXTENDED_TESTS=1

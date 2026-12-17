@@ -188,25 +188,48 @@ describe('speech client lifecycle', () => {
     sock2.onclose?.();
     expect(await p3).toBe('');
     expect(onError).not.toHaveBeenCalled();
+
+    // Cancelling while stopping sends cancel, closes the socket, and settles stop() immediately.
+    sent.length = 0;
+    const sock3 = makeSock();
+    const s3 = await startSpeechSession(
+      { onError },
+      {
+        openSocket: () => sock3 as unknown as WebSocket,
+        getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      },
+    );
+    const p4 = s3.stop();
+    s3.cancel();
+    expect(sent).toEqual([JSON.stringify({ t: 'stop' }), JSON.stringify({ t: 'cancel' })]);
+    expect(sock3.close).toHaveBeenCalledWith(1000);
+    expect(await p4).toBe('');
+    expect(onError).not.toHaveBeenCalled();
   });
 
   it('aborts startup immediately during addModule, stopping mic tracks and never opening a socket', async () => {
     const trackStop = vi.fn();
     const ctxClose = vi.fn().mockResolvedValue(undefined);
     const openSocket = vi.fn();
+    let onModuleEntered!: () => void;
+    const moduleEntered = new Promise<void>((r) => {
+      onModuleEntered = r;
+    });
     let resolveModule!: () => void;
+    let modulePromise!: Promise<void>;
     let resolveGetUserMedia!: (s: MediaStream) => void;
 
     class HangingAudioContext {
       state = 'running';
       destination = {};
       audioWorklet = {
-        addModule: vi.fn(
-          () =>
-            new Promise<void>((r) => {
-              resolveModule = r;
-            }),
-        ),
+        addModule: vi.fn(() => {
+          onModuleEntered();
+          modulePromise = new Promise<void>((r) => {
+            resolveModule = r;
+          });
+          return modulePromise;
+        }),
       };
       createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() });
       createGain = () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() });
@@ -224,9 +247,7 @@ describe('speech client lifecycle', () => {
       },
       ac.signal,
     );
-    // Let getUserMedia resolve so addModule is now in flight.
-    await Promise.resolve();
-    await Promise.resolve();
+    await moduleEntered;
     expect(trackStop).not.toHaveBeenCalled();
 
     ac.abort();
@@ -236,29 +257,30 @@ describe('speech client lifecycle', () => {
     await expect(starting).rejects.toThrow();
 
     resolveModule();
-    await Promise.resolve();
-    await Promise.resolve();
+    await modulePromise;
     expect(openSocket).not.toHaveBeenCalled();
 
     // If getUserMedia itself resolves after abort, its returned tracks are stopped immediately.
     const lateTrackStop = vi.fn();
     const ac2 = new AbortController();
+    let lateMediaPromise!: Promise<MediaStream>;
     const starting2 = startSpeechSession(
       {},
       {
         openSocket,
-        getUserMedia: () =>
-          new Promise<MediaStream>((r) => {
+        getUserMedia: () => {
+          lateMediaPromise = new Promise<MediaStream>((r) => {
             resolveGetUserMedia = r;
-          }),
+          });
+          return lateMediaPromise;
+        },
       },
       ac2.signal,
     );
     ac2.abort();
     await expect(starting2).rejects.toThrow();
     resolveGetUserMedia({ getTracks: () => [{ stop: lateTrackStop }] } as unknown as MediaStream);
-    await Promise.resolve();
-    await Promise.resolve();
+    await lateMediaPromise;
     expect(lateTrackStop).toHaveBeenCalledTimes(1);
     expect(openSocket).not.toHaveBeenCalled();
 
@@ -368,7 +390,7 @@ describe('dictation start/stop lifecycle', () => {
     expect(beginDictationSwitch(paused.state)).toEqual({ transitioned: true, state: { phase: 'switching' } });
     // lifecycleOf strips extra fields while preserving phase and paused.auto.
     expect(lifecycleOf({ phase: 'paused', auto: true, extra: 'ignored' } as never)).toEqual({ phase: 'paused', auto: true });
-    expect(Object.keys(lifecycleOf({ phase: 'paused', auto: false, extra: 'ignored' } as never))).toEqual(['phase', 'auto']);
+    expect(lifecycleOf({ phase: 'paused', auto: false, extra: 'ignored' } as never)).toEqual({ phase: 'paused', auto: false });
 
     const autoPaused = markDictationAutoPaused(paused.state);
     expect(autoPaused).toEqual({ transitioned: true, state: { phase: 'paused', auto: true } });

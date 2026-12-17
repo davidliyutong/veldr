@@ -102,6 +102,12 @@ export const desktopLayoutOperations = [
   applyPluginTool,
 ] as const;
 
+export const fixtureLayoutOperations = layoutOperations(
+  'list_fixture_windows',
+  'read_fixture_layout',
+  'List the single delegated synthetic window.',
+);
+
 export function layoutMcp(
   request: (raw: unknown) => Promise<InspectionResult | InspectionOutput>,
   inspectionOperations: readonly (typeof desktopLayoutOperations)[number][] = desktopLayoutOperations,

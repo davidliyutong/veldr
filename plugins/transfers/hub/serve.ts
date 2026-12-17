@@ -104,14 +104,19 @@ export function matchesIfNoneMatch(header: string | null, etag: string): boolean
 }
 
 /** RFC 9110 §13.1.5 If-Range evaluation: strong ETag comparison (weak tags
- * W/"..." MUST NOT match) or HTTP-date match at whole-second precision.
+ * W/"..." MUST NOT match) or HTTP-date match at whole-second precision when
+ * the current resource has a strong validator (so legacy nodes without file
+ * identity fail closed to 200 rather than splicing same-second replacements)
+ * and Last-Modified is at least 60 s old per RFC 9110 §8.8.2.2.
  * Returns true when no If-Range header is present or when the condition holds. */
-export function matchesIfRange(header: string | null, etag: string, mtimeMs: number): boolean {
+export function matchesIfRange(header: string | null, etag: string, mtimeMs: number, nowMs = Date.now()): boolean {
   if (!header) return true;
   const trimmed = header.trim();
   if (!trimmed) return true;
   if (trimmed.startsWith('W/') || trimmed.startsWith('w/')) return false;
   if (trimmed.startsWith('"')) return trimmed === etag;
+  if (!etag.startsWith('"')) return false;
+  if (nowMs - mtimeMs < 60_000) return false;
   const parsed = Date.parse(trimmed);
   if (Number.isNaN(parsed)) return false;
   return Math.floor(parsed / 1000) === Math.floor(mtimeMs / 1000);
@@ -139,8 +144,10 @@ function fileHeaders(st: Stat, download: boolean): { headers: Headers; etag: str
 /** Answers req with the file of machine m that st describes (its path and
  * size), or the range asked for, as an attachment when download. The body
  * comes from the agent (fs.read) as the client takes it; t follows how it
- * goes. Throws a TransferFail when the file cannot be read. */
-export async function serveFile(m: Machine, req: Request, st: Stat, download: boolean, t: Transfer): Promise<Response> {
+ * goes. When maxSize is set, enforces it against the opened file's stat so a
+ * file that grew past the limit after the pre-open stat is rejected with 413.
+ * Throws a TransferFail when the file cannot be read. */
+export async function serveFile(m: Machine, req: Request, st: Stat, download: boolean, t: Transfer, maxSize?: number): Promise<Response> {
   const path = st.path ?? '';
   const signal = t.cancelled ? AbortSignal.any([t.request, t.cancelled]) : t.request;
   const { headers: preHeaders, etag } = fileHeaders(st, download);
@@ -187,8 +194,15 @@ export async function serveFile(m: Machine, req: Request, st: Stat, download: bo
     let reply;
     let conn;
     try {
-      ({ reply, conn } = await m.open({ op: Op.FsRead, path, offset, length: readLength }, { signal }));
+      ({ reply, conn } = await m.open(
+        { op: Op.FsRead, path, offset, length: readLength, ...(maxSize !== undefined ? { max_size: maxSize } : {}) },
+        { signal },
+      ));
     } catch (e) {
+      if (e instanceof AgentError && e.reply?.code === 'too_large') {
+        t.fail?.('too_large');
+        throw new TransferFail(413, 'file too large', 'too_large');
+      }
       const code = failCode(e);
       t.fail?.(code);
       throw new TransferFail(code === 'unavailable' ? 502 : 404, (e as Error).message, code);
@@ -205,6 +219,12 @@ export async function serveFile(m: Machine, req: Request, st: Stat, download: bo
       conn.stream.destroy();
       t.fail?.('is_dir');
       throw new TransferFail(400, 'is a directory', 'is_dir');
+    }
+    if (maxSize !== undefined && opened.size > maxSize) {
+      conn.reader.release();
+      conn.stream.destroy();
+      t.fail?.('too_large');
+      throw new TransferFail(413, 'file too large', 'too_large');
     }
     return { stat: { ...opened, path: opened.path || path }, conn };
   };

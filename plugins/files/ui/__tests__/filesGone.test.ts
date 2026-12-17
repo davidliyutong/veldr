@@ -63,7 +63,7 @@ import { mountResidents } from '../../../../renderer/src/plugin-host/platform/re
 import { install as installQuickLook } from '../../../quicklook/ui';
 import { filesPlugin } from '../index';
 import { recheckGone, useGoneFiles } from '../gone';
-import { menuFor, useRevealable } from '../ops';
+import { loadRevealable, menuFor, useRevealable } from '../ops';
 import { showRoot } from '../tree';
 import { tabMenu } from '../../../../renderer/src/commands/menus';
 import { actions } from '../../../../renderer/src/actions';
@@ -304,5 +304,27 @@ describe('editors of files gone', () => {
     expect(labels(tabMenu('m', 'wwwwwwww', 1))).not.toContain(t('files.revealInFinder'));
     expect(useRevealable.getState().m).toBe(false);
     expect(asks).toBe(0);
+  });
+
+  it('does not cache reveal availability as false before the machine list has loaded', async () => {
+    await act(async () => useRevealable.setState({}, true));
+    asks = 0;
+    revealable = true;
+    await act(async () => useStore.setState({ machines: {}, order: [], machinesLoaded: false }));
+    loadRevealable('m');
+    await flush();
+    expect('m' in useRevealable.getState()).toBe(false);
+    expect(asks).toBe(0);
+
+    await act(async () =>
+      useStore
+        .getState()
+        .setMachines([
+          { id: 'm', label: 'm', kind: 'local', status: 'ready', info: { home: '/home/u', os: 'darwin' } } as unknown as MachineState,
+        ]),
+    );
+    loadRevealable('m');
+    await waitUntil(() => useRevealable.getState().m === true);
+    expect(asks).toBe(1);
   });
 });

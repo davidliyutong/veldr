@@ -13,7 +13,7 @@
 // client's scope (a hub removed on the phone).
 import { APP_SLUG } from '@workspace/client-core/brand';
 import { browserStorage } from '@workspace/client-core/preferences';
-import { inClientScope, onForgetClientScope } from '@workspace/client-core/clientScope';
+import { clientScope, inClientScope, onForgetClientScope } from '@workspace/client-core/clientScope';
 import { MAX_ATTACHMENTS, MAX_FILE_ATTACHMENTS, type Attachment } from './attach';
 import type { ChatSource, FileSuggestion } from './source';
 
@@ -48,7 +48,7 @@ export type DraftSyncState =
   | { readonly kind: 'saved' }
   | { readonly kind: 'saving' }
   | { readonly kind: 'unsaved'; readonly reason: DraftUnsavedReason }
-  | { readonly kind: 'conflict'; readonly remote: RemoteDraftSnapshot };
+  | { readonly kind: 'conflict'; readonly remote: RemoteDraftSnapshot; readonly storageRemoved?: boolean };
 
 const SAVED_SYNC_STATE: DraftSyncState = { kind: 'saved' };
 const SAVING_SYNC_STATE: DraftSyncState = { kind: 'saving' };
@@ -58,6 +58,7 @@ type DraftSyncEvent =
   | { readonly type: 'persisted' }
   | { readonly type: 'saveFailed'; readonly reason: DraftUnsavedReason }
   | { readonly type: 'conflictDetected'; readonly remote: RemoteDraftSnapshot }
+  | { readonly type: 'storageRemoved' }
   | { readonly type: 'cleared' };
 
 type Receipt = { readonly machine?: string; readonly clientId: string; readonly readSeq: number };
@@ -251,6 +252,7 @@ function sameSyncState(a: DraftSyncState, b: DraftSyncState): boolean {
   if (a.kind === 'unsaved' && b.kind === 'unsaved') return a.reason === b.reason;
   if (a.kind === 'conflict' && b.kind === 'conflict') {
     return (
+      !!a.storageRemoved === !!b.storageRemoved &&
       a.remote.revision === b.remote.revision &&
       a.remote.source === b.remote.source &&
       samePersistableContent(a.remote.draft, b.remote.draft)
@@ -274,8 +276,15 @@ function transitionDraftSync(id: string, event: DraftSyncEvent): DraftSyncState 
     case 'saveFailed':
       next = { kind: 'unsaved', reason: event.reason };
       break;
-    case 'conflictDetected':
-      next = { kind: 'conflict', remote: cloneRemote(event.remote) };
+    case 'conflictDetected': {
+      const storageRemoved = prev.kind === 'conflict' && prev.storageRemoved && event.remote.source === 'window';
+      next = storageRemoved
+        ? { kind: 'conflict', remote: cloneRemote(event.remote), storageRemoved: true }
+        : { kind: 'conflict', remote: cloneRemote(event.remote) };
+      break;
+    }
+    case 'storageRemoved':
+      next = prev.kind === 'conflict' ? { kind: 'conflict', remote: prev.remote, storageRemoved: true } : prev;
       break;
   }
   if (sameSyncState(prev, next)) return prev;
@@ -307,6 +316,28 @@ type DraftWireMsg =
   | { type: 'need'; id: string };
 
 let draftBc: BroadcastChannel | undefined;
+/** Client scopes forgotten in this page (locally or via client-scope
+ * BroadcastChannel) so late peer broadcasts or stale local writes cannot
+ * recreate a removed hub's drafts. Removed only when this window re-enters the
+ * scope. */
+const forgottenScopes = new Set<string>();
+
+function syncActiveClientScope() {
+  if (forgottenScopes.size === 0) return;
+  const active = clientScope();
+  if (active) forgottenScopes.delete(active);
+}
+
+function isForgottenDraftId(id: string): boolean {
+  if (forgottenScopes.size === 0) return false;
+  syncActiveClientScope();
+  const active = clientScope();
+  if (inClientScope(id, active)) return false;
+  for (const scope of forgottenScopes) {
+    if (inClientScope(id, scope)) return true;
+  }
+  return false;
+}
 
 /** Legacy single-array storage key (migrated once on hydrate, then removed). */
 const LEGACY_KEPT_KEY = 'composerDrafts';
@@ -336,21 +367,97 @@ interface KeptDraft {
   revision?: string;
 }
 
+const MAX_DIRTY_BASES = 64;
+
 interface KeptDirtyEntry {
-  base: Revision;
+  /** Causal ancestor revisions this dirty draft descends from; any revision in
+   * this chain may be overwritten on flush without triggering a false conflict. */
+  bases: Set<Revision>;
   at: number;
   /** True when this window edited the draft; false when queueing a backup flush
    * for an adopted remote broadcast that was not yet observed in storage. */
   local: boolean;
 }
 
+interface KeptIndexEntry {
+  at: number;
+  chars: number;
+}
+
 let hydrated = false;
 let lastDraftTimestamp = 0;
 const nextDraftTimestamp = () => (lastDraftTimestamp = Math.max(Date.now(), lastDraftTimestamp + 1));
-/** Named drafts this page needs to persist, mapped to the revision they were
- * based on when edits began and whether this window authored the change. */
+/** Named drafts this page needs to persist, mapped to the revision lineage they
+ * descend from and whether this window authored the change. */
 const keptDirty = new Map<string, KeptDirtyEntry>();
 let keptTimer: ReturnType<typeof setTimeout> | undefined;
+const keptIndex = new Map<string, KeptIndexEntry>();
+let keptIndexChars = 0;
+let keptIndexLoaded = false;
+let keptIndexStale = false;
+let keptIndexAreaLen = -1;
+
+function addDirtyBase(bases: Set<Revision>, base: Revision) {
+  if (bases.has(base)) return;
+  if (bases.size >= MAX_DIRTY_BASES) {
+    // Preserve the initial storage baseline (first entry) and drop the oldest intermediate revision.
+    const it = bases.values();
+    it.next();
+    const second = it.next();
+    if (!second.done) bases.delete(second.value);
+  }
+  bases.add(base);
+}
+
+function safeStorageLength(area: Storage): number | null {
+  try {
+    return area.length;
+  } catch {
+    return null;
+  }
+}
+
+function resetKeptIndex() {
+  keptIndex.clear();
+  keptIndexChars = 0;
+  keptIndexLoaded = false;
+  keptIndexStale = false;
+  keptIndexAreaLen = -1;
+}
+
+function setKeptIndexEntry(id: string, at: number, chars: number) {
+  const prev = keptIndex.get(id);
+  if (prev) keptIndexChars -= prev.chars;
+  keptIndex.set(id, { at, chars });
+  keptIndexChars += chars;
+}
+
+function deleteKeptIndexEntry(id: string) {
+  const prev = keptIndex.get(id);
+  if (!prev) return;
+  keptIndexChars -= prev.chars;
+  keptIndex.delete(id);
+}
+
+function noteStorageBeforeLocalMutation(area: Storage) {
+  if (!keptIndexLoaded || keptIndexStale) return;
+  const len = safeStorageLength(area);
+  if (len === null || len !== keptIndexAreaLen) keptIndexStale = true;
+}
+
+function noteStorageAfterLocalMutation(area: Storage) {
+  if (!keptIndexLoaded || keptIndexStale) return;
+  const len = safeStorageLength(area);
+  if (len === null) keptIndexStale = true;
+  else keptIndexAreaLen = len;
+}
+
+function hasExpiredIndexedDraft(now: number): boolean {
+  for (const entry of keptIndex.values()) {
+    if (now - entry.at >= DRAFT_RETENTION_MS) return true;
+  }
+  return false;
+}
 
 const keptChars = (k: KeptDraft): number =>
   k.text.length + [...k.files, ...k.mentions].reduce((n, f) => n + f.path.length + f.label.length, 0);
@@ -450,12 +557,29 @@ function storageHoldsRevision(id: string, expectedRev: string | undefined, draft
 }
 
 /** Enforces retention, count, and total-character bounds across per-draft keys,
- * evicting oldest updatedAt first while never evicting locally dirty ids. */
+ * evicting oldest updatedAt first while never evicting locally dirty ids.
+ * Uses the in-memory index to skip scanning storage when limits cannot be exceeded. */
 function enforceKeptLimits(area: Storage, now: number) {
+  const areaLen = safeStorageLength(area);
+  if (
+    keptIndexLoaded &&
+    !keptIndexStale &&
+    areaLen !== null &&
+    areaLen === keptIndexAreaLen &&
+    keptIndex.size <= MAX_KEPT_DRAFTS &&
+    keptIndexChars <= MAX_KEPT_CHARS &&
+    !hasExpiredIndexedDraft(now)
+  ) {
+    return;
+  }
   const keys = listKeptKeys(area);
-  if (!keys) return;
+  if (!keys) {
+    keptIndexStale = true;
+    return;
+  }
   const live: Array<{ id: string; key: string; at: number; chars: number }> = [];
-  let totalChars = 0;
+  keptIndex.clear();
+  keptIndexChars = 0;
   for (const { id, key } of keys) {
     const read = readKeptEntry(area, id, now);
     if (read.kind === 'expired') {
@@ -470,23 +594,28 @@ function enforceKeptLimits(area: Storage, now: number) {
     }
     if (read.kind !== 'present') continue;
     const chars = keptChars(read.row);
-    totalChars += chars;
+    setKeptIndexEntry(id, read.row.at, chars);
     live.push({ id, key, at: read.row.at, chars });
   }
-  if (live.length <= MAX_KEPT_DRAFTS && totalChars <= MAX_KEPT_CHARS) return;
-  live.sort((a, b) => a.at - b.at);
-  let count = live.length;
-  for (const item of live) {
-    if (count <= MAX_KEPT_DRAFTS && totalChars <= MAX_KEPT_CHARS) break;
-    if (keptDirty.has(item.id)) continue;
-    try {
-      area.removeItem(item.key);
-    } catch {
-      continue;
+  if (live.length > MAX_KEPT_DRAFTS || keptIndexChars > MAX_KEPT_CHARS) {
+    live.sort((a, b) => a.at - b.at);
+    let count = live.length;
+    for (const item of live) {
+      if (count <= MAX_KEPT_DRAFTS && keptIndexChars <= MAX_KEPT_CHARS) break;
+      if (keptDirty.has(item.id)) continue;
+      try {
+        area.removeItem(item.key);
+      } catch {
+        continue;
+      }
+      count--;
+      deleteKeptIndexEntry(item.id);
     }
-    count--;
-    totalChars -= item.chars;
   }
+  const finalLen = safeStorageLength(area);
+  keptIndexLoaded = finalLen !== null;
+  keptIndexStale = finalLen === null;
+  keptIndexAreaLen = finalLen ?? -1;
 }
 
 function flushKept() {
@@ -527,8 +656,8 @@ function flushKept() {
       continue;
     }
 
-    // A peer persisted a different revision before its broadcast arrived or concurrently.
-    if (saved && storedRevision(saved) !== dirty.base) {
+    // A peer persisted a different revision outside our causal lineage.
+    if (saved && !dirty.bases.has(storedRevision(saved))) {
       if (!persistable) {
         // Local draft was emptied/sent; leave the peer's newer stored draft intact.
         keptDirty.delete(id);
@@ -541,12 +670,16 @@ function flushKept() {
 
     if (!persistable) {
       if (read.kind === 'missing') {
+        deleteKeptIndexEntry(id);
         keptDirty.delete(id);
         transitionDraftSync(id, { type: 'persisted' });
         continue;
       }
       try {
+        noteStorageBeforeLocalMutation(area);
         area.removeItem(key);
+        deleteKeptIndexEntry(id);
+        noteStorageAfterLocalMutation(area);
         keptDirty.delete(id);
         transitionDraftSync(id, { type: 'persisted' });
       } catch {
@@ -556,12 +689,16 @@ function flushKept() {
     }
 
     const k: KeptDraft = { text: d!.text, files: d!.attachedFiles, mentions: d!.mentions, at: dirty.at, revision: revision(d!)! };
-    if (keptChars(k) > MAX_KEPT_DRAFT_CHARS) {
+    const chars = keptChars(k);
+    if (chars > MAX_KEPT_DRAFT_CHARS) {
       transitionDraftSync(id, { type: 'saveFailed', reason: 'tooLarge' });
       continue;
     }
     try {
+      noteStorageBeforeLocalMutation(area);
       area.setItem(key, JSON.stringify(k));
+      setKeptIndexEntry(id, k.at, chars);
+      noteStorageAfterLocalMutation(area);
       wroteAny = true;
       keptDirty.delete(id);
       transitionDraftSync(id, { type: 'persisted' });
@@ -580,13 +717,9 @@ function markKept(id: string, base: Revision, immediate: boolean, local = true) 
   const existing = keptDirty.get(id);
   const at = nextDraftTimestamp();
   if (!existing) {
-    keptDirty.set(id, { base, at, local });
+    keptDirty.set(id, { bases: new Set([base]), at, local });
   } else {
-    if (!existing.local && base) {
-      const area = browserStorage();
-      const read = area ? readKeptEntry(area, id) : undefined;
-      if (read?.kind === 'present' && storedRevision(read.row) === base) existing.base = base;
-    }
+    addDirtyBase(existing.bases, base);
     existing.at = at;
     if (local) existing.local = true;
   }
@@ -599,15 +732,11 @@ function markKept(id: string, base: Revision, immediate: boolean, local = true) 
 function reconcileStorageEntry(id: string, saved: KeptDraft | undefined, singleKeyRemoved = false) {
   const local = namedDrafts.get(id);
   if (!saved) {
-    if (!local) {
+    if (!local || isEmptyDraft(local)) {
       if (draftSyncStates.get(id)?.kind === 'conflict') transitionDraftSync(id, { type: 'cleared' });
-    } else if (
-      singleKeyRemoved &&
-      draftSyncStates.get(id)?.kind !== 'conflict' &&
-      !isEmptyDraft(local) &&
-      hasPersistableDraft(local) &&
-      !keptDirty.has(id)
-    ) {
+    } else if (draftSyncStates.get(id)?.kind === 'conflict') {
+      if (hasPersistableDraft(local)) transitionDraftSync(id, { type: 'storageRemoved' });
+    } else if (singleKeyRemoved && hasPersistableDraft(local) && !keptDirty.has(id)) {
       markKept(id, null, false, false);
     }
     return;
@@ -630,6 +759,8 @@ function reconcileStorageEntry(id: string, saved: KeptDraft | undefined, singleK
     transitionDraftSync(id, { type: 'persisted' });
     return;
   }
+  // Storage caught up to an ancestor revision already in our pending causal chain.
+  if (keptDirty.get(id)?.bases.has(savedRev)) return;
   // Never silently overwrite an active non-empty draft from a storage event.
   transitionDraftSync(id, { type: 'conflictDetected', remote: remoteFromKept(saved, 'storage') });
 }
@@ -637,11 +768,13 @@ function reconcileStorageEntry(id: string, saved: KeptDraft | undefined, singleK
 /** Reconciles cross-window localStorage updates without overwriting active non-empty drafts. */
 function onStorageEvent(ev: StorageEvent) {
   if (ev.key === null) {
+    resetKeptIndex();
     const ids = new Set<string>([...draftListeners.keys(), ...syncListeners.keys(), ...namedDrafts.keys(), ...draftSyncStates.keys()]);
     for (const id of ids) reconcileStorageEntry(id, undefined, false);
     return;
   }
   const id = draftIdFromStorageKey(ev.key);
+  if (keptIndexLoaded) keptIndexStale = true;
   if (!id) return;
   if (!draftListeners.has(id) && !syncListeners.has(id) && !namedDrafts.has(id) && !draftSyncStates.has(id)) return;
   const area = browserStorage();
@@ -664,45 +797,88 @@ function loadMissingKept(id: string) {
   namedDrafts.set(id, draft);
 }
 
-/** One-time migration from the legacy single-array key (`<slug>.composerDrafts`)
- * into individual per-draft keys (`<slug>.composerDraft.<id>`). Retained strictly
- * to protect persisted user drafts across upgrade per AGENTS.md Rule 7, NOT as a
- * permanent fallback: once imported, the legacy key is removed. */
-function migrateLegacyKept(area: Storage, now: number) {
+function readLegacyKept(area: Storage, now: number): { rows: Array<[string, KeptDraft]>; rawCount: number } | null {
   let raw: string | null;
   try {
     raw = area.getItem(legacyKeptKey);
   } catch {
-    return;
+    return null;
   }
-  if (raw === null) return;
+  if (raw === null) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return;
+    return null;
   }
-  if (!Array.isArray(parsed)) return;
+  if (!Array.isArray(parsed)) return null;
+  const rows: Array<[string, KeptDraft]> = [];
   for (const entry of parsed.slice(-MAX_KEPT_DRAFTS)) {
     if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string' || !entry[0] || !validKept(entry[1])) {
       continue;
     }
     const [id, row] = entry;
     if (now - row.at >= DRAFT_RETENTION_MS) continue;
+    rows.push([id, row]);
+  }
+  return { rows, rawCount: parsed.length };
+}
+
+function writeLegacyKept(area: Storage, rows: ReadonlyArray<[string, KeptDraft]>) {
+  try {
+    if (rows.length === 0) {
+      area.removeItem(legacyKeptKey);
+      if (keptIndexLoaded) keptIndexStale = true;
+    } else {
+      area.setItem(legacyKeptKey, JSON.stringify(rows));
+    }
+  } catch {
+    // Ignore best-effort shrink/cleanup failure.
+  }
+}
+
+/** Rewrites the legacy single-array key keeping only valid, non-expired rows
+ * accepted by `keep`, removing the key once empty. Returns the kept rows, or
+ * null if the legacy key was absent or unreadable. */
+function rewriteLegacy(area: Storage, keep: (id: string) => boolean, now = Date.now()): Array<[string, KeptDraft]> | null {
+  const read = readLegacyKept(area, now);
+  if (!read) return null;
+  const kept = read.rows.filter(([id]) => keep(id));
+  if (kept.length === 0 || kept.length !== read.rawCount) writeLegacyKept(area, kept);
+  return kept;
+}
+
+/** One-time migration from the legacy single-array key (`<slug>.composerDrafts`)
+ * into individual per-draft keys (`<slug>.composerDraft.<id>`). Retained strictly
+ * to protect persisted user drafts across upgrade per AGENTS.md Rule 7, NOT as a
+ * permanent fallback: superseded rows (whose standalone key already exists) are
+ * dropped first, then remaining rows are migrated one by one and removed from
+ * the legacy array so partial failures never re-import sent or superseded drafts. */
+function migrateLegacyKept(area: Storage, now: number) {
+  const pending = rewriteLegacy(
+    area,
+    (id) => {
+      try {
+        // Drop any legacy row already superseded by a standalone per-id key.
+        return area.getItem(draftStorageKey(id)) === null;
+      } catch {
+        return true;
+      }
+    },
+    now,
+  );
+  if (!pending || pending.length === 0) return;
+  for (let i = 0; i < pending.length; i++) {
+    const [id, row] = pending[i]!;
     const key = draftStorageKey(id);
     try {
-      // Never clobber an already-present per-id key.
-      if (area.getItem(key) !== null) continue;
-      area.setItem(key, JSON.stringify(row));
+      if (area.getItem(key) === null) area.setItem(key, JSON.stringify(row));
     } catch {
-      // Leave the legacy key intact so a later load can finish migrating once storage recovers.
+      // Leave only unmigrated, non-superseded rows in the legacy key for a later load.
+      writeLegacyKept(area, pending.slice(i));
       return;
     }
-  }
-  try {
-    area.removeItem(legacyKeptKey);
-  } catch {
-    // Ignore best-effort cleanup failure.
+    writeLegacyKept(area, pending.slice(i + 1));
   }
 }
 
@@ -716,21 +892,34 @@ function hydrateKept() {
     migrateLegacyKept(area, now);
     const keys = listKeptKeys(area);
     if (keys) {
+      keptIndex.clear();
+      keptIndexChars = 0;
+      let hasExpired = false;
       for (const { id } of keys) {
-        if (namedDrafts.has(id) || keptDirty.has(id)) continue;
         const read = readKeptEntry(area, id, now);
+        if (read.kind === 'expired') {
+          hasExpired = true;
+          continue;
+        }
         if (read.kind !== 'present') continue;
+        setKeptIndexEntry(id, read.row.at, keptChars(read.row));
+        if (namedDrafts.has(id) || keptDirty.has(id)) continue;
         const draft = draftFromKept(read.row);
         if (isEmptyDraft(draft)) continue;
         deliveryOf(draft).revision = storedRevision(read.row);
         namedDrafts.set(id, draft);
       }
+      const len = safeStorageLength(area);
+      keptIndexLoaded = len !== null;
+      keptIndexStale = hasExpired || len === null;
+      keptIndexAreaLen = len ?? -1;
     }
   }
   if (typeof window !== 'undefined') {
     window.addEventListener('pagehide', flushKept);
     window.addEventListener('storage', onStorageEvent);
   }
+  openDraftChannel();
 }
 
 function sanitizeAttachment(v: unknown): Attachment | undefined {
@@ -777,8 +966,7 @@ function sanitizeDraft(v: unknown): ComposerDraft | undefined {
   return normalizeDraft({ text, attachments, attachedFiles, mentions });
 }
 
-function getDraftChannel() {
-  hydrateKept();
+function openDraftChannel() {
   if (!draftBc && typeof BroadcastChannel !== 'undefined') {
     try {
       draftBc = new BroadcastChannel(`${APP_SLUG}:composer-drafts`);
@@ -788,6 +976,11 @@ function getDraftChannel() {
     }
   }
   return draftBc;
+}
+
+function getDraftChannel() {
+  hydrateKept();
+  return openDraftChannel();
 }
 
 function broadcastDraft(msg: DraftWireMsg) {
@@ -818,6 +1011,7 @@ function receiveDraft(value: unknown) {
   const { id } = msg;
   if (msg.type === 'need') return publishDraft(id, { reply: true });
   if (msg.type !== 'draft') return;
+  if (isForgottenDraftId(id)) return;
   const existing = namedDrafts.get(id);
   const reply = msg.reply === true;
   const existingRev = revision(existing);
@@ -921,6 +1115,7 @@ function cancelBroadcast(id: string) {
 }
 
 function editNamedDraft(id: string, rawDraft: ComposerDraft, sync = true) {
+  if (isForgottenDraftId(id)) return;
   const draft = normalizeDraft(rawDraft);
   const pending = cancelBroadcast(id);
   const empty = isEmptyDraft(draft);
@@ -943,6 +1138,7 @@ function editNamedDraft(id: string, rawDraft: ComposerDraft, sync = true) {
 }
 
 export function subscribeDraft(id: string, fn: DraftListener): () => void {
+  syncActiveClientScope();
   getDraftChannel();
   let set = draftListeners.get(id);
   if (!set) {
@@ -986,7 +1182,7 @@ export function retryDraftSave(s: DraftSource): DraftSyncState {
   const current = draftSyncStates.get(id);
   if (current?.kind === 'conflict') return current;
   if (!keptDirty.has(id) && hasPersistableDraft(namedDrafts.get(id))) {
-    keptDirty.set(id, { base: revision(namedDrafts.get(id)), at: nextDraftTimestamp(), local: true });
+    keptDirty.set(id, { bases: new Set([revision(namedDrafts.get(id))]), at: nextDraftTimestamp(), local: true });
   }
   flushKept();
   return draftSyncStates.get(id) ?? SAVED_SYNC_STATE;
@@ -999,13 +1195,13 @@ function matchesConflictStorage(
   remote: RemoteDraftSnapshot,
   local: ComposerDraft,
   localRev: Revision,
-  previousBase: Revision | undefined,
+  previousBases: ReadonlySet<Revision> | undefined,
 ): boolean {
   const savedRev = storedRevision(saved);
   return (
     savedRev === remote.revision ||
     savedRev === localRev ||
-    savedRev === previousBase ||
+    previousBases?.has(savedRev) === true ||
     samePersistableContent(remote.draft, saved) ||
     samePersistableContent(local, saved)
   );
@@ -1025,19 +1221,19 @@ export function resolveDraftConflict(s: DraftSource, choice: 'mine' | 'theirs'):
   // Verify storage did not advance to an unseen third revision before mutating local state or writing.
   const oldLocalRev = revision(local);
   const existingDirty = keptDirty.get(id);
-  const previousBase = existingDirty?.base;
+  const previousBases = existingDirty?.bases;
   const area = browserStorage();
   const read = area ? readKeptEntry(area, id) : { kind: 'unavailable' as const };
   if (read.kind === 'present') {
-    if (!matchesConflictStorage(read.row, curSync.remote, local, oldLocalRev, previousBase)) {
+    if (!matchesConflictStorage(read.row, curSync.remote, local, oldLocalRev, previousBases)) {
       const updated = transitionDraftSync(id, { type: 'conflictDetected', remote: remoteFromKept(read.row, 'storage') });
       return { draft: cloneDraft(local), sync: updated };
     }
-    keptDirty.set(id, { base: storedRevision(read.row), at: nextDraftTimestamp(), local: true });
+    keptDirty.set(id, { bases: new Set([storedRevision(read.row)]), at: nextDraftTimestamp(), local: true });
   } else if (read.kind === 'missing' || read.kind === 'expired') {
-    keptDirty.set(id, { base: null, at: nextDraftTimestamp(), local: true });
+    keptDirty.set(id, { bases: new Set([null]), at: nextDraftTimestamp(), local: true });
   } else if (!existingDirty) {
-    keptDirty.set(id, { base: curSync.remote.revision, at: nextDraftTimestamp(), local: true });
+    keptDirty.set(id, { bases: new Set([curSync.remote.revision]), at: nextDraftTimestamp(), local: true });
   } else {
     existingDirty.at = nextDraftTimestamp();
     existingDirty.local = true;
@@ -1130,6 +1326,7 @@ export function captureImageRead(source: ChatSource) {
 
 export function draftOf(s: DraftSource): ComposerDraft {
   if (s.id) {
+    syncActiveClientScope();
     hydrateKept();
     loadMissingKept(s.id);
   }
@@ -1225,12 +1422,31 @@ export function addToDraft(id: string, add: DraftAddition): void {
 
 // The drafts of a scope's chats and terminals (their sources' ids are in
 // the client's scope) go with it.
-onForgetClientScope((scope) => {
-  for (const id of namedReads.keys()) if (inClientScope(id, scope)) namedReads.delete(id);
-  for (const id of namedDrafts.keys()) if (inClientScope(id, scope)) retireDraft(id);
-  const area = browserStorage();
-  if (!area) return;
+onForgetClientScope((scope, origin) => {
+  forgottenScopes.add(scope);
   const now = Date.now();
+  const area = browserStorage();
+  // Drop forgotten-scope rows directly from any legacy array before/independent of migration.
+  if (area) rewriteLegacy(area, (id) => !inClientScope(id, scope), now);
+  hydrateKept();
+  for (const id of namedReads.keys()) if (inClientScope(id, scope)) namedReads.delete(id);
+  const clearedIds = new Set<string>();
+  for (const id of namedDrafts.keys()) {
+    if (!inClientScope(id, scope)) continue;
+    clearedIds.add(id);
+    retireDraft(id);
+  }
+  for (const id of keptDirty.keys()) {
+    if (!inClientScope(id, scope)) continue;
+    clearedIds.add(id);
+    keptDirty.delete(id);
+  }
+  for (const id of broadcasts.keys()) if (inClientScope(id, scope)) cancelBroadcast(id);
+  for (const id of draftSyncStates.keys()) if (inClientScope(id, scope)) transitionDraftSync(id, { type: 'cleared' });
+  for (const id of draftListeners.keys()) if (inClientScope(id, scope)) clearedIds.add(id);
+  for (const id of clearedIds) notifyDraft(id, emptyDraft(), 'edit', false);
+  if (origin === 'remote' && keptIndexLoaded) keptIndexStale = true;
+  if (!area) return;
   const keys = listKeptKeys(area);
   if (!keys) return;
   for (const { id } of keys) {
@@ -1259,6 +1475,8 @@ export function clearDrafts() {
   if (keptTimer !== undefined) clearTimeout(keptTimer);
   keptTimer = undefined;
   keptDirty.clear();
+  resetKeptIndex();
+  forgottenScopes.clear();
   lastDraftTimestamp = 0;
   const area = browserStorage();
   if (area) {

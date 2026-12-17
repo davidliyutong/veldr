@@ -428,6 +428,7 @@ export const desktopEndpoints = {
       'duplicate desktop plugin channel',
     ],
     [validContract.replace('result: booleanSchema,', ''), 'requires result schema'],
+    [validContract.replace("kind: 'call',", "kind: 'event',"), 'invalid desktop plugin endpoint kind'],
     ["import fs from 'node:fs';\n" + validContract, 'invalid desktop plugin contract import'],
   ] as const) {
     repo.write('plugins/shellfeat/desktop/contract.ts', bad);

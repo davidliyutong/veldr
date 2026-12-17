@@ -2,22 +2,13 @@
 // No terminal input, kill, takeover, or automatic retry on a failed stop.
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
-import * as hostid from '#shared/host/hostid.ts';
 import { makeRun, type Dirs } from '#shared/host/hostdirs.ts';
 import { LAYOUT_DOCUMENT } from '#shared/lib/layout.ts';
 import { waitMs } from '#shared/lib/wait.ts';
 import { Conn, coreKindOf, type Terminal } from '#shared/proto/hc/index.ts';
 import { TerminalCore, type TerminalCoreOptions } from './core.ts';
 import { withDrainedNodes } from './corelease.ts';
-import {
-  abortCoreMigration,
-  beginCoreMigration,
-  completeCoreMigration,
-  observeTakeoverState,
-  recordVerifiedMigration,
-  socketIdentity,
-  type CoreTakeoverState,
-} from './coretakeover.ts';
+import { socketIdentity } from './coretakeover.ts';
 import { dialUnix } from './sockets.ts';
 import { peerCred, socketFd, startToken } from './sys/proc.ts';
 import { TermcoreStore, termcoreDbPath } from './termcore/store.ts';
@@ -91,23 +82,7 @@ async function snapshot(core: TerminalCore, signal: AbortSignal) {
       const hash = createHash('sha256')
         .update(JSON.stringify([socket, pid, token, hello.core.id, hello.version, addresses, doc.version, layout]))
         .digest('hex');
-      const adopted = observeTakeoverState({
-        kind: 'hello',
-        hello,
-        socketId: socket,
-        pid,
-        startToken: token,
-        hostedHere: false,
-        occupancy: {
-          instance: core.instance,
-          host: hostid.id(),
-          state: 'legacy-empty',
-          live: 0,
-          chatHosts: 0,
-          layoutVersion: doc.version,
-        },
-      });
-      return { hash, addresses, layout, pid, startToken: token, socket, adopted };
+      return { hash, addresses, layout, pid, startToken: token, socket };
     } finally {
       conn.close();
     }
@@ -169,55 +144,47 @@ export async function migrateTerminalCore(instance: string, dirs: Dirs, options:
     const signal = AbortSignal.timeout(30_000);
     await hooks?.onStage?.('locked');
     const old = await snapshot(core, signal);
-    let state: CoreTakeoverState = beginCoreMigration(old.adopted, old.hash);
+    requireNoHolders(core.internal.ptyDir);
+    const carried = await core.herdr.embedded();
+    if (!carried || (await core.herdr.digest(true)) !== carried.digest) throw new Error('legacy executable does not match this build');
+    const holder = await core.internal.embedded();
+    if (
+      !holder ||
+      (await core.internal.binary()) !== core.internal.holder.path ||
+      (await core.internal.holder.digest(true)) !== holder.digest
+    )
+      throw new Error('missing verified terminal holder');
+    const path = termcoreDbPath(dirs.base);
+    await hooks?.onStage?.('before-import');
+    const store = TermcoreStore.open(path);
+    let floor: number;
     try {
-      requireNoHolders(core.internal.ptyDir);
-      const carried = await core.herdr.embedded();
-      if (!carried || (await core.herdr.digest(true)) !== carried.digest) throw new Error('legacy executable does not match this build');
-      const holder = await core.internal.embedded();
-      if (
-        !holder ||
-        (await core.internal.binary()) !== core.internal.holder.path ||
-        (await core.internal.holder.digest(true)) !== holder.digest
-      )
-        throw new Error('missing verified terminal holder');
-      const path = termcoreDbPath(dirs.base);
-      await hooks?.onStage?.('before-import');
-      const store = TermcoreStore.open(path);
-      let floor: number;
-      try {
-        if ((await snapshot(core, signal)).hash !== old.hash) throw new Error('legacy state changed before import');
-        floor = store.importLegacyLayout(old.layout, old.addresses, signal, old.hash);
-      } finally {
-        store.close();
-      }
-      await hooks?.onStage?.('after-import');
-      const check = TermcoreStore.open(path);
-      let layoutVersion: number;
-      try {
-        check.verifyLegacyImport(old.hash, old.layout, floor);
-        layoutVersion = check.getDoc(LAYOUT_DOCUMENT).version;
-      } finally {
-        check.close();
-      }
-      state = recordVerifiedMigration(state, floor);
-      await hooks?.onStage?.('after-verify');
-      if ((await core.herdr.digest(true)) !== carried.digest || (await core.internal.holder.digest(true)) !== holder.digest)
-        throw new Error('terminal executable changed');
-      await hooks?.onStage?.('before-stop');
-      if ((await snapshot(core, signal)).hash !== old.hash) throw new Error('legacy state changed before stop');
-      requireNoHolders(core.internal.ptyDir);
-      if (identity(core.socket) !== old.socket) throw new Error('terminal core socket changed');
-      signal.throwIfAborted();
-      const stopLegacy = hooks?.stopLegacy ?? ((c, sig) => c.herdr.stop(sig));
-      const waitExit = hooks?.confirmExit ?? ((pid, token, socket, sig) => confirmExit(pid, token, socket, sig, { wait: hooks?.wait }));
-      await stopLegacy(core, signal);
-      await waitExit(old.pid, old.startToken, core.socket, signal);
-      const migrated = completeCoreMigration(state);
-      return { floor: migrated.addressFloor, layoutVersion, fingerprint: migrated.snapshotHash };
-    } catch (e) {
-      if (state.phase === 'migrating') state = abortCoreMigration(state);
-      throw e;
+      if ((await snapshot(core, signal)).hash !== old.hash) throw new Error('legacy state changed before import');
+      floor = store.importLegacyLayout(old.layout, old.addresses, signal, old.hash);
+    } finally {
+      store.close();
     }
+    await hooks?.onStage?.('after-import');
+    const check = TermcoreStore.open(path);
+    let layoutVersion: number;
+    try {
+      check.verifyLegacyImport(old.hash, old.layout, floor);
+      layoutVersion = check.getDoc(LAYOUT_DOCUMENT).version;
+    } finally {
+      check.close();
+    }
+    await hooks?.onStage?.('after-verify');
+    if ((await core.herdr.digest(true)) !== carried.digest || (await core.internal.holder.digest(true)) !== holder.digest)
+      throw new Error('terminal executable changed');
+    await hooks?.onStage?.('before-stop');
+    if ((await snapshot(core, signal)).hash !== old.hash) throw new Error('legacy state changed before stop');
+    requireNoHolders(core.internal.ptyDir);
+    if (identity(core.socket) !== old.socket) throw new Error('terminal core socket changed');
+    signal.throwIfAborted();
+    const stopLegacy = hooks?.stopLegacy ?? ((c, sig) => c.herdr.stop(sig));
+    const waitExit = hooks?.confirmExit ?? ((pid, token, socket, sig) => confirmExit(pid, token, socket, sig, { wait: hooks?.wait }));
+    await stopLegacy(core, signal);
+    await waitExit(old.pid, old.startToken, core.socket, signal);
+    return { floor, layoutVersion, fingerprint: old.hash };
   });
 }

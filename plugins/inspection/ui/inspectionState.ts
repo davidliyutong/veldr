@@ -59,10 +59,9 @@ function watchProviders(read: () => { owners: readonly { id: string }[]; status?
   };
 }
 
-export function watchInspectionPlugins(machine: string, invalidate: () => void, only?: string) {
-  // A switch-only grant observes just that switch, never unrelated plugins.
+export function watchInspectionPlugins(machine: string, invalidate: () => void) {
   return watchProviders(() => {
-    const rows = pluginSwitchesOn(machine, only);
+    const rows = pluginSwitchesOn(machine);
     const visible = new Set(rows?.map((row) => row.id));
     return {
       status: JSON.stringify(rows),

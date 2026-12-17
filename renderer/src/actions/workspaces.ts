@@ -11,7 +11,7 @@ import { closingGroup, rememberWorkspace } from '../workbench/closedPanes';
 import { confirmUnsaved } from '../workbench/unsaved';
 import { t } from '../i18n';
 import { editWorkspaceDialog, newWorkspaceDialog, type NewWorkspace } from '@workspace/ui/dialogState';
-import { wsByMachine } from '../workbench/multiSelect';
+import { clearMulti, wsByMachine } from '../workbench/multiSelect';
 import {
   confirmBulkClose,
   guardClose,
@@ -165,6 +165,7 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
         list.length === 1 ? t('closed.workspace', { label: workspaceTitle(m, list[0]) }) : t('closed.workspaces', { n: list.length });
       undoable(m, group, closed, message, (g) => self.undoClose(g), true);
       terms.mutate(m, (l) => list.reduce((acc, w) => L.closeWorkspace(acc, w.id), l));
+      clearMulti();
     },
 
     /** Closes workspaces of several machines (wsKey of workbench/multiSelect.ts),
@@ -205,6 +206,7 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
       });
       undoable(lists[0][0], group, closed, t('closed.workspaces', { n: titles.length }), (g) => self.undoClose(g), true);
       for (const [m, list] of lists) terms.mutate(m, (l) => list.reduce((acc, w) => L.closeWorkspace(acc, w.id), l));
+      clearMulti();
     },
 
     /** Mutes or unmutes workspaces of several machines (wsKey). */

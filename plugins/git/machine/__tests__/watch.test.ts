@@ -1,10 +1,49 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { chmodSync, mkdirSync, renameSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fakeWatch, tempHome, until } from '../../../../backend/machine/testing.ts';
+import { fakeWatch, tempHome } from '../../../../backend/machine/testing.ts';
 import { DirWatchError, DirWatches } from '../../../../backend/machine/dirwatch.ts';
+import type { TimerHandle, WatchClock } from '../../../../backend/shared/lib/watch-scheduler.ts';
 import { GitWatchError, type GitWatchEvent } from '../../protocol.ts';
 import { GitWatchSession } from '../watchStream.ts';
+
+function fakeClock() {
+  let now = 1_000;
+  let seq = 0;
+  const timers = new Map<TimerHandle, { id: number; due: number; fn: () => void }>();
+  const clock: WatchClock = {
+    now: () => now,
+    setTimeout(fn, ms) {
+      const h: TimerHandle = {};
+      timers.set(h, { id: ++seq, due: now + Math.max(0, ms), fn });
+      return h;
+    },
+    clearTimeout(h) {
+      timers.delete(h);
+    },
+    setInterval() {
+      throw new Error('unexpected setInterval');
+    },
+    clearInterval() {},
+  };
+  const advance = (ms: number) => {
+    const target = now + ms;
+    for (;;) {
+      let next: [TimerHandle, { id: number; due: number; fn: () => void }] | undefined;
+      for (const entry of timers) {
+        if (entry[1].due <= target && (!next || entry[1].due < next[1].due || (entry[1].due === next[1].due && entry[1].id < next[1].id))) {
+          next = entry;
+        }
+      }
+      if (!next) break;
+      timers.delete(next[0]);
+      now = next[1].due;
+      next[1].fn();
+    }
+    now = target;
+  };
+  return { clock, advance, pending: () => timers.size };
+}
 
 const sessions: GitWatchSession[] = [];
 afterEach(() => {
@@ -13,12 +52,19 @@ afterEach(() => {
 
 function session(platform = 'darwin', maxLinuxWorktreeDirs?: number) {
   const fake = fakeWatch();
+  const fc = fakeClock();
   const dirs = new DirWatches({ watch: fake.watch, platform, rewatchMs: 10, throttleMs: 0 });
   const sent: GitWatchEvent[] = [];
+  const waiters: Array<() => void> = [];
+  const nextEvent = () => new Promise<void>((r) => waiters.push(r));
   const s = new GitWatchSession({
     dirs,
     expand: (p) => p,
-    send: (ev) => sent.push(ev),
+    send: (ev) => {
+      sent.push(ev);
+      const notify = waiters.shift();
+      if (notify) queueMicrotask(() => queueMicrotask(notify));
+    },
     platform,
     recursiveWatch: fake.watch,
     ...(maxLinuxWorktreeDirs === undefined ? {} : { maxLinuxWorktreeDirs }),
@@ -26,9 +72,10 @@ function session(platform = 'darwin', maxLinuxWorktreeDirs?: number) {
     metaThrottleMs: 0,
     worktreeCoalesceMs: 0,
     worktreeThrottleMs: 0,
+    clock: fc.clock,
   });
   sessions.push(s);
-  return { s, sent, fake, dirs };
+  return { s, sent, fake, dirs, clock: fc, nextEvent };
 }
 
 const makeRepoDir = () => {
@@ -42,7 +89,7 @@ const makeRepoDir = () => {
 describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () => {
   test('emits initial tokens, coalesces .git metadata & working-tree events, filters .git/.lock/node_modules, and closes cleanly', async () => {
     const root = makeRepoDir();
-    const { s, sent, fake, dirs } = session();
+    const { s, sent, fake, dirs, clock, nextEvent } = session();
     await s.add(root);
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({ repo: root, worktreeRev: 0 });
@@ -52,26 +99,33 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
     expect(fake.watching(root)).toBe(1);
     fake.fire(root, '.git/index.lock');
     fake.fire(root, 'node_modules/pkg/index.js');
-    await new Promise((r) => setTimeout(r, 0));
+    expect(clock.pending()).toBe(0);
     expect(sent).toHaveLength(1);
 
     // Working-tree source edit increments worktreeRev.
     fake.fire(root, 'src/app.ts');
-    await until(() => sent.length === 2, 'worktreeRev bump');
+    clock.advance(0);
+    expect(sent).toHaveLength(2);
     expect(sent[1]).toMatchObject({ repo: root, worktreeRev: 1, token: sent[0].token });
 
     // .git ref update advances token & refs.
     writeFileSync(join(root, '.git', 'refs', 'heads', 'main'), '2222222222222222222222222222222222222222\n');
+    const refEvent = nextEvent();
     fake.fire(join(root, '.git', 'refs', 'heads'), 'main');
-    await until(() => sent.length === 3, '.git refs token update');
+    clock.advance(0);
+    await refEvent;
+    expect(sent).toHaveLength(3);
     expect(sent[2].token).not.toBe(sent[0].token);
     expect(sent[2].refs).not.toBe(sent[0].refs);
 
     // .git/worktrees addition advances config token.
     const prevConfig = sent[2].config;
     mkdirSync(join(root, '.git', 'worktrees', 'wt1'), { recursive: true });
-    fake.fire(join(root, '.git', 'worktrees'), 'wt1');
-    await until(() => sent.length === 4, '.git/worktrees config token update');
+    const wtEvent = nextEvent();
+    fake.fire(join(root, '.git'), 'worktrees');
+    clock.advance(0);
+    await wtEvent;
+    expect(sent).toHaveLength(4);
     expect(sent[3].config).not.toBe(prevConfig);
 
     s.close();
@@ -107,6 +161,7 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
   test('keeps meta and worktree timers independent and discards stale in-flight token reads on remove', async () => {
     const root = makeRepoDir();
     const fake = fakeWatch();
+    const fc = fakeClock();
     const dirs = new DirWatches({ watch: fake.watch, platform: 'darwin', rewatchMs: 10, throttleMs: 0 });
     const sent: GitWatchEvent[] = [];
     let readCount = 0;
@@ -132,6 +187,7 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
       metaThrottleMs: 10,
       worktreeCoalesceMs: 0,
       worktreeThrottleMs: 0,
+      clock: fc.clock,
     });
     sessions.push(s);
 
@@ -142,9 +198,11 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
     gate = new Promise<void>((r) => (release = r));
     const readFinished = new Promise<void>((r) => (onReadFinished = r));
     fake.fire(join(root, '.git', 'refs', 'heads'), 'main');
-    await until(() => readCount === 2, 'meta read started');
+    fc.advance(10);
+    expect(readCount).toBe(2);
     fake.fire(root, 'src/index.ts');
-    await until(() => sent.length === 2, 'independent worktree emit while meta read in flight');
+    fc.advance(0);
+    expect(sent).toHaveLength(2);
     expect(sent[1]).toMatchObject({ repo: root, token: 't1', worktreeRev: 1 });
 
     // Remove the repo while meta read is still pending: stale read emits nothing and closes watchers.
@@ -262,7 +320,7 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
     expect(s.size).toBe(0);
   });
 
-  test('detects same-length same-mtime ref/index replacements and mode-only changes in git watch tokens', async () => {
+  test('detects same-length same-mtime ref/index replacements and metadata-only changes with restored mtime in git watch tokens', async () => {
     const root = makeRepoDir();
     const fixed = new Date(1_700_000_000_000);
     const refPath = join(root, '.git', 'refs', 'heads', 'main');
@@ -272,7 +330,7 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
     writeFileSync(cfgPath, '[core]\n\tfilemode = true\n', { mode: 0o644 });
     for (const f of [refPath, idxPath, cfgPath]) utimesSync(f, fixed, fixed);
 
-    const { s, sent, fake } = session();
+    const { s, sent, fake, clock, nextEvent } = session();
     await s.add(root);
     expect(sent).toHaveLength(1);
     const initial = sent[0]!;
@@ -282,8 +340,10 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
     writeFileSync(refLock, '2222222222222222222222222222222222222222\n');
     utimesSync(refLock, fixed, fixed);
     renameSync(refLock, refPath);
+    const refUpdated = nextEvent();
     fake.fire(join(root, '.git', 'refs', 'heads'), 'main');
-    await until(() => sent.length === 2, 'same-length same-mtime ref update');
+    clock.advance(0);
+    await refUpdated;
     expect(sent[1]!.refs).not.toBe(initial.refs);
     expect(sent[1]!.token).not.toBe(initial.token);
 
@@ -292,16 +352,20 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
     writeFileSync(idxLock, Buffer.alloc(64, 0x22));
     utimesSync(idxLock, fixed, fixed);
     renameSync(idxLock, idxPath);
+    const idxUpdated = nextEvent();
     fake.fire(join(root, '.git'), 'index');
-    await until(() => sent.length === 3, 'same-length same-mtime index update');
+    clock.advance(0);
+    await idxUpdated;
     expect(sent[2]!.token).not.toBe(sent[1]!.token);
     expect(sent[2]!.refs).toBe(sent[1]!.refs);
 
-    // 3. Permission-bit-only chmod with restored mtime on .git/config advances config & token.
+    // 3. Metadata-only change (chmod, which advances ctime and mode) with restored mtime on .git/config advances config & token.
     chmodSync(cfgPath, 0o600);
     utimesSync(cfgPath, fixed, fixed);
+    const cfgUpdated = nextEvent();
     fake.fire(join(root, '.git'), 'config');
-    await until(() => sent.length === 4, 'mode-only config update');
+    clock.advance(0);
+    await cfgUpdated;
     expect(sent[3]!.config).not.toBe(sent[2]!.config);
     expect(sent[3]!.token).not.toBe(sent[2]!.token);
 

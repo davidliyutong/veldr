@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import { sleep as waitSleep } from '../../../backend/shared/lib/wait.ts';
 import { PROVIDERS } from '../shared/providers.ts';
+import type { localPost } from './http.ts';
 import type { run } from './run.ts';
 
 /** The providers, in the order the UIs list them (../providers.ts, from
@@ -141,6 +142,8 @@ export interface UsageEnv {
   log?: (line: string) => void;
   /** Program runner (defaults to run.ts; tests may stub in memory). */
   run?: typeof run;
+  /** Loopback language-server POST helper (defaults to http.ts; tests may stub in memory). */
+  localPost?: typeof localPost;
 }
 
 /** What the agent keeps between requests, which is costly to get again:

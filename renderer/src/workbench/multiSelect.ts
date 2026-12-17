@@ -110,15 +110,17 @@ const outside = (e: Event) => {
   if (!el || typeof el.closest !== 'function' || el.closest('[data-nav], [role="menu"], [role="dialog"], [data-selection-keep]')) return;
   clearMulti();
 };
+const hasSelection = (sel?: MultiSelection) => !!sel?.selection.length;
 if (typeof document !== 'undefined')
   useMulti.subscribe((s, prev) => {
-    if (!!s.sel === !!prev.sel) return;
-    if (s.sel) document.addEventListener('pointerdown', outside, true);
+    const active = hasSelection(s.sel);
+    if (active === hasSelection(prev.sel)) return;
+    if (active) document.addEventListener('pointerdown', outside, true);
     else document.removeEventListener('pointerdown', outside, true);
   });
 
 const store = (scope: MultiScope, s: Selection) =>
-  useMulti.setState({ sel: { ...scope, selection: s.selection, cursor: s.cursor, anchor: s.anchor } });
+  useMulti.setState({ sel: s.selection.length ? { ...scope, selection: s.selection, cursor: s.cursor, anchor: s.anchor } : undefined });
 
 /** The selection of a list to build on: the current one, else one of the
  * row shown (primary) when there is one. */

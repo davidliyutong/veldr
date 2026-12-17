@@ -659,4 +659,191 @@ describe('the retention timer', () => {
       await stop();
     }
   });
+
+  test('transient prune failure reschedules with exponential backoff, resets on recovery, and still cancels on dispose', async () => {
+    let now = 1_700_000_000_000;
+    const ft = fakePruneTimers();
+    const feature = collabFeature({ hubId: 'hub_ret_retry', now: () => now, pruneTimers: ft.timers });
+    const h = testHub({
+      features: [feature],
+      settings: { 'plugins.collab.enabled': true, 'collab.mcpDefault': true },
+    });
+    const stop = running(h.hub);
+    try {
+      const svc = feature.service()!;
+      svc.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_retry_1',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'claude',
+        cwd: '/repo',
+      });
+      expect(svc.endSession('s_retry_1')).toBe(true);
+      expect(feature.hasPruneTimer()).toBe(true);
+      expect(ft.delay()).toBe(MESSAGE_RETENTION_MS + 1);
+
+      // Fail pruneClosedSessions twice in a row: timer stays armed with doubling backoff (1m -> 2m), never a 1ms loop.
+      const origPrune = svc.store.pruneClosedSessions.bind(svc.store);
+      let failRemaining = 2;
+      svc.store.pruneClosedSessions = () => {
+        if (failRemaining > 0) {
+          failRemaining--;
+          throw new Error('sqlite busy');
+        }
+        return origPrune();
+      };
+
+      now += MESSAGE_RETENTION_MS + 1;
+      ft.fire();
+      expect(svc.store.getSession('s_retry_1')?.status).toBe('closed');
+      expect(feature.hasPruneTimer()).toBe(true);
+      expect(ft.delay()).toBe(60_000);
+
+      now += 60_000;
+      ft.fire();
+      expect(svc.store.getSession('s_retry_1')?.status).toBe('closed');
+      expect(feature.hasPruneTimer()).toBe(true);
+      expect(ft.delay()).toBe(120_000);
+
+      // Recovery deletes the expired closed session and returns the timer to idle.
+      now += 120_000;
+      ft.fire();
+      expect(svc.store.getSession('s_retry_1')).toBeUndefined();
+      expect(svc.store.oldestClosedSessionAt()).toBeUndefined();
+      expect(feature.hasPruneTimer()).toBe(false);
+
+      // A later failure starts back at the initial 1m backoff and is still cancelled on dispose.
+      svc.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_retry_2',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'claude',
+        cwd: '/repo',
+      });
+      expect(svc.endSession('s_retry_2')).toBe(true);
+      failRemaining = 1;
+      now += MESSAGE_RETENTION_MS + 1;
+      ft.fire();
+      expect(feature.hasPruneTimer()).toBe(true);
+      expect(ft.delay()).toBe(60_000);
+    } finally {
+      await stop();
+    }
+    expect(feature.hasPruneTimer()).toBe(false);
+    expect(ft.active.size).toBe(0);
+  });
+
+  test('startup DB read failure arms retention retry and recovers once storage becomes readable', async () => {
+    let now = 1_700_000_000_000;
+    const dbPath = join(tempDir(), 'hub.db');
+    // Seed a closed session on disk, then simulate a transient open/migration failure at startup.
+    const seed = new CollabStore({ dbPath, hubId: 'hub_ret_boot', now: () => now });
+    seed.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 's_boot_1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'claude',
+      cwd: '/repo',
+    });
+    expect(seed.deleteSession('s_boot_1')).toBe(true);
+    seed.close();
+
+    const db = openShared(dbPath);
+    const savedVersion = db.get<{ version: number }>("SELECT version FROM store_features WHERE feature = 'collab'")!.version;
+    db.exec("UPDATE store_features SET version = 999 WHERE feature = 'collab'");
+
+    const ft = fakePruneTimers();
+    const feature = collabFeature({ dbPath, hubId: 'hub_ret_boot', now: () => now, pruneTimers: ft.timers });
+    const h = testHub({
+      features: [feature],
+      settings: { 'plugins.collab.enabled': true, 'collab.mcpDefault': true },
+    });
+    const stop = running(h.hub);
+    try {
+      expect(feature.hasPruneTimer()).toBe(true);
+      expect(ft.delay()).toBe(60_000);
+
+      // Restore schema version and advance past the closed session's retention window.
+      db.run("UPDATE store_features SET version = ? WHERE feature = 'collab'", savedVersion);
+      now += MESSAGE_RETENTION_MS + 1;
+      ft.fire();
+      expect(feature.service()!.store.getSession('s_boot_1')).toBeUndefined();
+      expect(feature.hasPruneTimer()).toBe(false);
+    } finally {
+      await stop();
+      db.close();
+    }
+  });
+
+  test('supersedeSession arms retention even when announcing the takeover throws before emitting session_superseded', async () => {
+    let now = 1_700_000_000_000;
+    const ft = fakePruneTimers();
+    const feature = collabFeature({ hubId: 'hub_ret_sup_err', now: () => now, pruneTimers: ft.timers });
+    const h = testHub({
+      features: [feature],
+      settings: { 'plugins.collab.enabled': true, 'collab.mcpDefault': true },
+    });
+    const stop = running(h.hub);
+    try {
+      const svc = feature.service()!;
+      svc.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_from',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'claude',
+        cwd: '/repo',
+      });
+      svc.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_to',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'codex',
+        cwd: '/repo',
+      });
+      svc.store.bindObject({
+        objectId: 's_child',
+        objectKind: 'agent',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        owner: 'agent',
+        createdBySession: 's_from',
+      });
+      svc.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_child',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'codex',
+        cwd: '/repo',
+      });
+
+      const origGet = svc.store.getSession.bind(svc.store);
+      let failChildLookup = true;
+      svc.store.getSession = (id) => {
+        if (failChildLookup && id === 's_child') {
+          failChildLookup = false;
+          throw new Error('transient lookup error');
+        }
+        return origGet(id);
+      };
+
+      expect(() => svc.supersedeSession({ fromSessionId: 's_from', toSessionId: 's_to', reason: 'handoff' })).toThrow(
+        'transient lookup error',
+      );
+      expect(feature.hasPruneTimer()).toBe(true);
+      expect(ft.delay()).toBe(MESSAGE_RETENTION_MS + 1);
+
+      now += MESSAGE_RETENTION_MS + 1;
+      ft.fire();
+      expect(svc.store.getSession('s_from')).toBeUndefined();
+      expect(feature.hasPruneTimer()).toBe(false);
+    } finally {
+      await stop();
+    }
+  });
 });

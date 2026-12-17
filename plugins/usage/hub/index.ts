@@ -71,7 +71,7 @@ export function validSessionCwd(cwd: string): boolean {
 
 export interface UsageOptions {
   offline?: boolean;
-  pricing?: PricingService;
+  pricing: PricingService;
   /** The scheduler's clock, tick and status pages (tests). */
   now?: () => number;
   tickMs?: number;
@@ -80,7 +80,7 @@ export interface UsageOptions {
 
 const keyBody = z.object({ key: z.string() });
 
-export const usageFeature = (o: UsageOptions = {}) =>
+export const usageFeature = (o: UsageOptions) =>
   defineFeature({
     id: 'usage',
     operation: 'usage',
@@ -165,7 +165,7 @@ export const usageFeature = (o: UsageOptions = {}) =>
         status: o.status,
       });
       ctx.service('scheduler', async (signal) => {
-        const offPrices = o.pricing?.onChanged(() => {
+        const offPrices = o.pricing.onChanged(() => {
           usage.spend.invalidate();
           sessionCache.invalidatePrefix('', { abort: true });
           usage.broadcast();
@@ -175,7 +175,7 @@ export const usageFeature = (o: UsageOptions = {}) =>
           await usage.run(signal);
         } finally {
           off();
-          offPrices?.();
+          offPrices();
           await store.close();
         }
       });

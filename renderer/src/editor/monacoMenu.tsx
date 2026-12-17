@@ -1,5 +1,4 @@
-// The context menu of Monaco editors (a file's, a scratchpad's, both sides
-// of a diff): the app's menu (contextMenu.ts, rendered at the app's root and
+// The context menu of Monaco editors (a file's, both sides of a diff): the app's menu (contextMenu.ts, rendered at the app's root and
 // kept inside the window) in place of Monaco's own, which is off
 // (contextmenu: false, monaco.ts). Monaco's went into the editor's container
 // and chose its side by the window's width, so in the rightmost pane beside

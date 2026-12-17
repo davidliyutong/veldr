@@ -140,7 +140,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
         }
         if (st.is_dir) throw new Fail('is_dir', 400, 'is a directory');
         if (maxSize !== undefined && st.size > maxSize) throw new Fail('too_large', 413, 'file too large');
-        return serveFile(c.var.machine, c.req.raw, st, dl, { request: signal });
+        return serveFile(c.var.machine, c.req.raw, st, dl, { request: signal }, maxSize);
       });
 
       // A directory: its stat and entries (an empty list for an empty one).

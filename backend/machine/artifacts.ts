@@ -22,7 +22,7 @@
 // others), and files belong to the user.
 import { createHash, randomBytes, type BinaryToTextEncoding } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, mkdir, open, readdir, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rm, truncate } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { entryMode, refusal, unpackTarGzSafe } from '#shared/artifacts/downloader.ts';
 import { Fail } from '#shared/lib/fail.ts';
@@ -109,6 +109,46 @@ function wgetNoConfig(wget: string, env: Record<string, string>): Promise<boolea
   return p;
 }
 
+const MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+function parseWgetRedirect(output: string): { status: number; location: string } | null {
+  let status = 0;
+  let location = '';
+  for (const raw of output.split(/\r?\n/)) {
+    const statusMatch = /^\s*HTTP\/\d(?:\.\d)?\s+(\d{3})\b/i.exec(raw);
+    if (statusMatch) {
+      status = Number(statusMatch[1]);
+      location = '';
+      continue;
+    }
+    if (status !== 0 && location === '') {
+      const locMatch = /^\s*location:\s*(.+)$/i.exec(raw);
+      if (locMatch) location = locMatch[1]!.trim();
+    }
+  }
+  return REDIRECT_STATUSES.has(status) && location ? { status, location } : null;
+}
+
+function nextHttpsRedirect(current: URL, location: string, shown: string): URL {
+  if (/[\r\n\0]/.test(location)) {
+    throw new Error(`download ${shown}: refused malformed redirect`);
+  }
+  let next: URL;
+  try {
+    next = new URL(location, current.href);
+  } catch {
+    throw new Error(`download ${shown}: refused invalid redirect`);
+  }
+  if (next.protocol !== 'https:') {
+    throw new Error(`download ${shown}: refused redirect downgrade to ${shownURL(next.href)}`);
+  }
+  if (!next.hostname || next.username !== '' || next.password !== '') {
+    throw new Error(`download ${shown}: refused redirect to ${shownURL(next.href)}`);
+  }
+  return next;
+}
+
 /** Fetches url with the machine's curl, else wget (their proxy variables
  * and certificate authorities apply, the user's configuration files of
  * either do not), into a file beside the versions, at most max bytes within
@@ -119,9 +159,14 @@ export async function download(
   o: { env: Record<string, string>; signal: AbortSignal; max: number; timeoutMs: number },
 ): Promise<Staged> {
   const u = downloadURL(url);
+  const shown = shownURL(u.href);
   const curl = await lookPath('curl', o.env.PATH);
   const wget = curl ? null : await lookPath('wget', o.env.PATH);
   if (!curl && !wget) throw new Error('neither curl nor wget is available on the machine');
+  const gnuWget = wget ? await wgetNoConfig(wget, o.env) : false;
+  if (wget && !gnuWget && u.protocol === 'https:') {
+    throw new Error(`download ${shown}: BusyBox wget cannot enforce HTTPS-only redirects; install curl or GNU wget`);
+  }
   await mkdir(l.root, { recursive: true, mode: 0o755 });
   const file = staged(l, 'download');
   await (await open(file, 'wx', 0o600)).close();
@@ -149,36 +194,57 @@ export async function download(
   try {
     // curl -q first: no .curlrc; pin protocol & redirect protocol so an https://
     // download can never downgrade to cleartext http:// on redirect.
-    // wget: an empty WGETRC, and GNU wget's --no-config / --max-redirect where supported.
-    const proto = u.protocol === 'https:' ? '=https' : '=http,https';
-    const gnuWget = wget ? await wgetNoConfig(wget, o.env) : false;
-    const args = curl
-      ? [
-          '-q',
-          '-fsSL',
-          '--retry',
-          '2',
-          '--max-redirs',
-          '5',
-          '--connect-timeout',
-          '10',
-          '--proto',
-          proto,
-          '--proto-redir',
-          proto,
-          '-o',
-          file,
-          u.href,
-        ]
-      : [...(gnuWget ? ['--no-config', '--max-redirect=5', '-t', '3'] : []), '-q', '-T', '10', '-O', file, u.href];
+    // wget: an empty WGETRC, and GNU wget's --no-config. For HTTPS downloads,
+    // disable wget automatic redirects (--max-redirect=0 -S) and validate each
+    // Location hop in Node so an https:// download can never downgrade to http://.
     const baseEnv = subprocessProxyEnv(o.env);
     const env = curl ? baseEnv : { ...baseEnv, WGETRC: rc };
-    const r = await run(curl ?? wget!, args, { env, timeoutMs: o.timeoutMs, signal: ac.signal });
-    // What is said of it names the URL by its origin and path only.
-    const shown = shownURL(u.href);
-    if (tooLarge) throw new Error(`download ${shown}: larger than ${o.max} bytes`);
-    const err = runError(r);
-    if (err) throw new Error(redactURLs(`download ${shown}: ${err} ${lastN(r.out, 400)}`.trim()));
+    if (curl || u.protocol !== 'https:') {
+      const proto = u.protocol === 'https:' ? '=https' : '=http,https';
+      const args = curl
+        ? [
+            '-q',
+            '-fsSL',
+            '--retry',
+            '2',
+            '--max-redirs',
+            String(MAX_REDIRECTS),
+            '--connect-timeout',
+            '10',
+            '--proto',
+            proto,
+            '--proto-redir',
+            proto,
+            '-o',
+            file,
+            u.href,
+          ]
+        : [...(gnuWget ? ['--no-config', `--max-redirect=${MAX_REDIRECTS}`, '-t', '3'] : []), '-q', '-T', '10', '-O', file, u.href];
+      const r = await run(curl ?? wget!, args, { env, timeoutMs: o.timeoutMs, signal: ac.signal });
+      if (tooLarge) throw new Error(`download ${shown}: larger than ${o.max} bytes`);
+      const err = runError(r);
+      if (err) throw new Error(redactURLs(`download ${shown}: ${err} ${lastN(r.out, 400)}`.trim()));
+    } else {
+      const deadline = Date.now() + o.timeoutMs;
+      let current = u;
+      for (let hops = 0; ; hops++) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) throw new Error(`download ${shown}: timed out`);
+        const args = ['--no-config', '--max-redirect=0', '-S', '-t', '3', '-q', '-T', '10', '-O', file, current.href];
+        const r = await run(wget!, args, { env, timeoutMs: remainingMs, signal: ac.signal });
+        if (tooLarge) throw new Error(`download ${shown}: larger than ${o.max} bytes`);
+        if (r.code === 0 && !r.failure) break;
+        const redirect = !r.failure && !ac.signal.aborted ? parseWgetRedirect(r.out) : null;
+        if (redirect) {
+          if (hops >= MAX_REDIRECTS) throw new Error(`download ${shown}: too many redirects`);
+          current = nextHttpsRedirect(current, redirect.location, shown);
+          await truncate(file, 0);
+          continue;
+        }
+        const err = runError(r);
+        throw new Error(redactURLs(`download ${shown}: ${err} ${lastN(r.out, 400)}`.trim()));
+      }
+    }
     const st = await lstat(file);
     if (st.size > o.max) throw new Error(`download ${shown}: larger than ${o.max} bytes`);
     return { file, digest: await sha256Of(file) };

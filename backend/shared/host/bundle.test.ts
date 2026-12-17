@@ -1,12 +1,18 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
-import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
-import { bundleJournalPath, BundleRollbackError, commitBundle, recoverBundle } from './bundle.ts';
-import { lockPathFor, LockTimeoutError } from './filelock.ts';
+import {
+  bundleJournalPath,
+  BundleRollbackError,
+  commitBundle,
+  DEFAULT_STAGED_TEMP_MAX_AGE_MS,
+  pruneStagedTemps,
+  recoverBundle,
+} from './bundle.ts';
+import { acquireExclusiveLock, COMMIT_LOCK_NAME, lockPathFor, LockTimeoutError } from './filelock.ts';
 import { hooks, missing, read, stat } from './userfile.ts';
 
 const temp = () => tempDir('bundle-');
@@ -39,7 +45,7 @@ describe('commitBundle & recoverBundle', () => {
       expect(fs.statSync(a).mode & 0o777).toBe(0o600);
       expect(fs.statSync(b).mode & 0o777).toBe(0o600);
     }
-    expect(fs.readdirSync(dir).sort()).toEqual(['a.json', 'b.json']);
+    expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'a.json', 'b.json']);
   });
 
   test('a staging failure on the second file leaves all targets untouched and cleans up temp files', () => {
@@ -74,7 +80,7 @@ describe('commitBundle & recoverBundle', () => {
 
     expect(fs.readFileSync(a, 'utf8')).toBe('{"v":1}\n');
     expect(fs.readFileSync(b, 'utf8')).toBe('{"v":1}\n');
-    expect(fs.readdirSync(dir).sort()).toEqual(['a.json', 'b.json']);
+    expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'a.json', 'b.json']);
   });
 
   test('a rename failure on the second file rolls back only our own first file and never overwrites external edits', () => {
@@ -116,7 +122,7 @@ describe('commitBundle & recoverBundle', () => {
     expect(rolledBack).toBe(true);
     expect(fs.readFileSync(a, 'utf8')).toBe('{"v":1}\n');
     expect(fs.readFileSync(b, 'utf8')).toBe('{"v":1}\n');
-    expect(fs.readdirSync(dir).sort()).toEqual(['a.json', 'b.json']);
+    expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'a.json', 'b.json']);
 
     // Case 2: external editor replaces first file right before second rename fails -> external edit kept.
     renames = 0;
@@ -139,7 +145,7 @@ describe('commitBundle & recoverBundle', () => {
     ).toThrow('EIO on second rename');
     expect(fs.readFileSync(a, 'utf8')).toBe('{"v":"external"}\n');
     expect(fs.readFileSync(b, 'utf8')).toBe('{"v":1}\n');
-    expect(fs.readdirSync(dir).sort()).toEqual(['a.json', 'b.json']);
+    expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'a.json', 'b.json']);
   });
 
   test('when rollback also fails, throws BundleRollbackError and leaves journal intact for crash recovery', () => {
@@ -181,7 +187,7 @@ describe('commitBundle & recoverBundle', () => {
     expect(rec.status).toBe('committed');
     expect(fs.readFileSync(a, 'utf8')).toBe('{"v":2}\n');
     expect(fs.readFileSync(b, 'utf8')).toBe('{"v":2}\n');
-    expect(fs.readdirSync(dir).sort()).toEqual(['a.json', 'b.json']);
+    expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'a.json', 'b.json']);
   });
 
   test('recoverBundle refuses to overwrite an external edit to the unpublished target and keeps journal and staged files', () => {
@@ -337,7 +343,7 @@ describe('commitBundle & recoverBundle', () => {
     expect(rec).toEqual({ status: 'committed', files: [a, b] });
     expect(fs.readFileSync(a, 'utf8')).toBe('{"v":2}\n');
     expect(fs.readFileSync(b, 'utf8')).toBe('{"v":2}\n');
-    expect(fs.readdirSync(dir).sort()).toEqual(['a.json', 'b.json']);
+    expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'a.json', 'b.json']);
   });
 
   test('external edit after journal write aborts before overwriting the second target and rolls back the first', () => {
@@ -384,32 +390,30 @@ describe('commitBundle & recoverBundle', () => {
     expect(fs.readFileSync(a, 'utf8')).toBe('{"v":1}\n');
     expect(fs.readFileSync(b, 'utf8')).toBe('{"v":"external-b"}\n');
     expect(fs.existsSync(journalPath)).toBe(false);
-    expect(fs.readdirSync(dir).sort()).toEqual(['a.json', 'b.json']);
+    expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'a.json', 'b.json']);
   });
 
   test('commitBundle shares the per-target lock domain with single-file writes', () => {
     const dir = temp();
     const providers = join(dir, 'ai-providers.json');
     const creds = join(dir, 'ai-credentials.json');
-    const fixedNow = 1_700_000_000_000;
-    const now = () => fixedNow;
 
-    const lockPath = lockPathFor(providers);
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.ppid, host: hostname(), token: 'live-holder', at: now() }) + '\n', {
-      mode: 0o600,
-    });
-
-    expect(() =>
-      commitBundle({
-        dir,
-        bundleId: 'providers',
-        entries: [
-          { path: providers, data: '{"version":1,"providers":[]}\n', expected: missing, private: false },
-          { path: creds, data: '{"version":1,"keys":{}}\n', expected: missing, private: true },
-        ],
-        lock: { timeoutMs: 0, now },
-      }),
-    ).toThrow(LockTimeoutError);
+    const holder = acquireExclusiveLock(lockPathFor(providers), { timeoutMs: 0 });
+    try {
+      expect(() =>
+        commitBundle({
+          dir,
+          bundleId: 'providers',
+          entries: [
+            { path: providers, data: '{"version":1,"providers":[]}\n', expected: missing, private: false },
+            { path: creds, data: '{"version":1,"keys":{}}\n', expected: missing, private: true },
+          ],
+          lock: { timeoutMs: 0 },
+        }),
+      ).toThrow(LockTimeoutError);
+    } finally {
+      holder.release();
+    }
 
     expect(fs.existsSync(providers)).toBe(false);
     expect(fs.existsSync(creds)).toBe(false);
@@ -460,7 +464,7 @@ describe('commitBundle & recoverBundle', () => {
     expect(rec).toEqual({ status: 'committed', files: [a, b] });
     expect(fs.readFileSync(a, 'utf8')).toBe('{"v":2}\n');
     expect(fs.readFileSync(b, 'utf8')).toBe('{"v":2}\n');
-    expect(fs.readdirSync(dir).sort()).toEqual(['a.json', 'b.json']);
+    expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'a.json', 'b.json']);
   });
 
   test('recoverBundle aborts cleanly when no target was published and staged files are missing, and reports conflict on unrecoverable partial state', () => {
@@ -632,5 +636,118 @@ describe('commitBundle & recoverBundle', () => {
     expect(finalA.gen).toBe(16);
     expect(stat(a, { private: true }).exists).toBe(true);
     expect(fs.existsSync(bundleJournalPath(dir, 'pair'))).toBe(false);
+  });
+});
+
+describe('pruneStagedTemps', () => {
+  const FIXED_NOW = Date.parse('2026-12-17T12:00:00Z');
+  const OLD_TIME = new Date(FIXED_NOW - DEFAULT_STAGED_TEMP_MAX_AGE_MS - 60_000);
+  const FRESH_TIME = new Date(FIXED_NOW - 10_000);
+
+  function writeAt(path: string, content: string, at: Date, mode = 0o600): void {
+    fs.writeFileSync(path, content, { mode });
+    if (process.platform !== 'win32') fs.chmodSync(path, mode);
+    fs.utimesSync(path, at, at);
+  }
+
+  test('removes aged 0600 createTemp leftovers while preserving fresh, journal-referenced, non-0600, symlinked, and unrelated files', () => {
+    const dir = temp();
+    const keepTarget = join(dir, 'ai-credentials.json');
+    writeAt(keepTarget, '{"version":1,"keys":{}}\n', OLD_TIME);
+
+    // Aged unreferenced createTemp leftovers (secret files + commit journal temp) -> should be removed.
+    const oldCreds = '.ai-credentials.json-0123456789ab';
+    const oldKey = '.databases.key-abcdef012345';
+    const oldId = '.hub-identity.json-fedcba987654';
+    const oldJournalTmp = '..providers.commit.json-112233445566';
+    for (const name of [oldCreds, oldKey, oldId, oldJournalTmp]) {
+      writeAt(join(dir, name), 'stale', OLD_TIME);
+    }
+
+    // Fresh staged temp -> must stay.
+    const freshCreds = '.ai-credentials.json-aaaaaaaaaaaa';
+    writeAt(join(dir, freshCreds), 'in-flight', FRESH_TIME);
+
+    // Aged staged temp referenced by a valid bundle journal -> must stay.
+    const journalStaged = '.databases-credentials.json-bbbbbbbbbbbb';
+    writeAt(join(dir, journalStaged), '{"v":2}\n', OLD_TIME);
+    const stRef = fs.lstatSync(join(dir, journalStaged), { bigint: true });
+    writeAt(
+      bundleJournalPath(dir, 'databases'),
+      JSON.stringify({
+        version: 1,
+        bundle: 'databases',
+        entries: [
+          {
+            target: 'databases-credentials.json',
+            staged: journalStaged,
+            stagedDev: stRef.dev.toString(),
+            stagedIno: stRef.ino.toString(),
+            sha256: sha256('{"v":2}\n'),
+            prior: { kind: 'missing' },
+            private: true,
+          },
+        ],
+      }),
+      OLD_TIME,
+    );
+
+    // Non-matching names -> must stay.
+    const unrelatedHex = '.notes-0123456789ab';
+    const badSuffix = '.ai-credentials.json-NOTHEX123456';
+    writeAt(join(dir, unrelatedHex), 'user', OLD_TIME);
+    writeAt(join(dir, badSuffix), 'user', OLD_TIME);
+
+    // Loose permissions (0644) and symlink on POSIX -> must stay.
+    const looseMode = '.hub-wss.json-cccccccccccc';
+    const symName = '.hub-cloud.json-dddddddddddd';
+    if (process.platform !== 'win32') {
+      writeAt(join(dir, looseMode), 'loose', OLD_TIME, 0o644);
+      fs.symlinkSync(keepTarget, join(dir, symName));
+    }
+
+    const removed = pruneStagedTemps(dir, { now: () => FIXED_NOW });
+    expect(removed).toEqual([oldJournalTmp, oldCreds, oldKey, oldId].sort());
+
+    for (const gone of [oldCreds, oldKey, oldId, oldJournalTmp]) {
+      expect(fs.existsSync(join(dir, gone))).toBe(false);
+    }
+    for (const kept of ['ai-credentials.json', freshCreds, journalStaged, '.databases.commit.json', unrelatedHex, badSuffix]) {
+      expect(fs.existsSync(join(dir, kept))).toBe(true);
+    }
+    if (process.platform !== 'win32') {
+      expect(fs.existsSync(join(dir, looseMode))).toBe(true);
+      expect(fs.lstatSync(join(dir, symName)).isSymbolicLink()).toBe(true);
+    }
+  });
+
+  test('fails closed when any surviving bundle journal is corrupt or unreadable', () => {
+    const dir = temp();
+    const oldCreds = '.ai-credentials.json-0123456789ab';
+    writeAt(join(dir, oldCreds), 'stale', OLD_TIME);
+    writeAt(bundleJournalPath(dir, 'providers'), '{corrupt', OLD_TIME);
+
+    expect(pruneStagedTemps(dir, { now: () => FIXED_NOW })).toEqual([]);
+    expect(fs.existsSync(join(dir, oldCreds))).toBe(true);
+  });
+
+  test('skips cleanly when the directory commit lock is held, and fast-paths without creating a lock when no aged candidate exists', () => {
+    const cleanDir = temp();
+    writeAt(join(cleanDir, '.ai-credentials.json-0123456789ab'), 'fresh', FRESH_TIME);
+    expect(pruneStagedTemps(cleanDir, { now: () => FIXED_NOW })).toEqual([]);
+    expect(fs.existsSync(join(cleanDir, COMMIT_LOCK_NAME))).toBe(false);
+
+    const busyDir = temp();
+    const oldCreds = '.ai-credentials.json-0123456789ab';
+    writeAt(join(busyDir, oldCreds), 'stale', OLD_TIME);
+    const holder = acquireExclusiveLock(lockPathFor(join(busyDir, 'settings.json')), { timeoutMs: 0 });
+    try {
+      expect(pruneStagedTemps(busyDir, { now: () => FIXED_NOW, lock: { timeoutMs: 0 } })).toEqual([]);
+      expect(fs.existsSync(join(busyDir, oldCreds))).toBe(true);
+    } finally {
+      holder.release();
+    }
+    expect(pruneStagedTemps(busyDir, { now: () => FIXED_NOW })).toEqual([oldCreds]);
+    expect(fs.existsSync(join(busyDir, oldCreds))).toBe(false);
   });
 });

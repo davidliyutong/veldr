@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, jest, test } from 'bun:test';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -560,16 +560,28 @@ describe('pricingFeature routes, guards, settings, and PricingService', () => {
       expect(after.revision).toMatch(/^[a-f0-9]{64}$/);
     }
 
-    expect(pricing.aiCost('openai', 'my-custom-v2', 1000, 500)).toEqual({
+    const firstCustom = pricing.aiCost('openai', 'my-custom-v2', 1000, 500);
+    expect(firstCustom).toEqual({
       costStatus: 'estimated',
       costUsdMicros: 8000,
-      priceVersion: PRICE_VERSION,
+      priceVersion: after.revision,
     });
+    expect(firstCustom.priceVersion).not.toBe(PRICE_VERSION);
     expect(pricing.aiCost('custom_provider', 'free-custom', 1000, 500)).toEqual({
       costStatus: 'free',
       costUsdMicros: 0,
-      priceVersion: PRICE_VERSION,
+      priceVersion: after.revision,
     });
+    // Updating custom rates changes priceVersion so daily rows do not merge across rate edits
+    settingsStore.set(PricingKey.Prices, '', ['my-custom 6 0.5 12', 'free-custom 0 0 0']);
+    const afterUpdate = pricing.active();
+    const secondCustom = pricing.aiCost('openai', 'my-custom-v2', 1000, 500);
+    expect(secondCustom).toEqual({
+      costStatus: 'estimated',
+      costUsdMicros: 12000,
+      priceVersion: afterUpdate.revision,
+    });
+    expect(secondCustom.priceVersion).not.toBe(firstCustom.priceVersion);
     expect(pricing.aiCost('local_llama', 'my-custom', 1000, 500)).toEqual({
       costStatus: 'not_applicable',
       costUsdMicros: 0,
@@ -647,5 +659,137 @@ describe('pricingFeature routes, guards, settings, and PricingService', () => {
       'pricing.prices': ['gpt-x 2 2 2'],
     });
     expect(settingsStore.state().problems).toEqual([]);
+  });
+
+  test('updates service lifecycle: settings trigger subscription, offline never fetches, autoUpdate and plugin switch stop/resume checks', async () => {
+    // Drains the entire microtask queue in one macrotask turn without advancing
+    // fake timers or depending on a fixed microtask count.
+    const realSetImmediate = globalThis.setImmediate;
+    const drainMicrotasks = () => new Promise<void>((resolve) => realSetImmediate(resolve));
+    jest.useFakeTimers();
+    try {
+      // 1. Offline hub never fetches even when pricing.url and pricing.autoUpdate are enabled.
+      const offlineCalls: string[] = [];
+      const offlineHub = makePricingHub({
+        pricing: {
+          offline: true,
+          autoCheckIntervalMs: 1000,
+          fetch: async (url: string) => {
+            offlineCalls.push(url);
+            return new Response('unreachable', { status: 500 });
+          },
+        },
+      });
+      offlineHub.settingsStore.set(PricingKey.Url, '', 'https://prices.example.org/pricing.json');
+      offlineHub.settingsStore.set(PricingKey.AutoUpdate, '', true);
+      jest.advanceTimersByTime(5000);
+      await drainMicrotasks();
+      expect(offlineCalls).toEqual([]);
+
+      // 2. Online hub: starts with no fetches; enabling URL + autoUpdate via settings triggers immediate check,
+      //    then repeats on autoCheckIntervalMs.
+      let seq = 1;
+      let remote = price(seq, 9);
+      const calls: string[] = [];
+      const { pricing, settingsStore, hub } = makePricingHub({
+        pricing: {
+          autoCheckIntervalMs: 1000,
+          fetch: async (url: string) => {
+            calls.push(url);
+            return new Response(url.endsWith('.sig') ? remote.signature : remote.raw);
+          },
+        },
+      });
+
+      // Observe post-check `changed` broadcasts emitted right before `schedule(updates.delay(intervalMs))`.
+      let pendingCheck: { activated: boolean; done: PromiseWithResolvers<void> } | undefined;
+      const unsubActivated = pricing.onChanged(() => {
+        if (pendingCheck) pendingCheck.activated = true;
+      });
+      const pageHandlers = hub.pages.connect(
+        {
+          send(data: string) {
+            if (!pendingCheck?.activated) return;
+            const msg = JSON.parse(data) as { t?: string; plugin?: string; data?: { t?: string } };
+            if (msg.t === 'plugin' && msg.plugin === 'pricing' && msg.data?.t === 'changed') {
+              const finished = pendingCheck;
+              pendingCheck = undefined;
+              // Resolve on the next microtask so the synchronous `schedule(...)`
+              // call immediately following `ctx.broadcast({ t: 'changed' })` has run.
+              queueMicrotask(() => finished.done.resolve());
+            }
+          },
+          buffered: 0,
+          close() {},
+        },
+        { client: 'desktop', who: { user: 'test' } },
+      );
+      cleanups.push(() => {
+        unsubActivated();
+        pageHandlers.close?.(1000, 'test');
+      });
+
+      const expectScheduledCheck = (): Promise<void> => {
+        const done = Promise.withResolvers<void>();
+        pendingCheck = { activated: false, done };
+        return done.promise;
+      };
+
+      jest.advanceTimersByTime(5000);
+      await drainMicrotasks();
+      expect(calls).toEqual([]);
+
+      // Changing settings alone starts the subscription check.
+      const check1 = expectScheduledCheck();
+      settingsStore.set(PricingKey.Url, '', 'https://prices.example.org/pricing.json');
+      settingsStore.set(PricingKey.AutoUpdate, '', true);
+      jest.advanceTimersByTime(0);
+      await check1;
+      expect(calls).toEqual(['https://prices.example.org/pricing.json', 'https://prices.example.org/pricing.json.sig']);
+      expect(pricing.active().selected?.info.sequence).toBe(1);
+
+      // Next scheduled cadence fires after autoCheckIntervalMs.
+      remote = price(++seq, 11);
+      const check2 = expectScheduledCheck();
+      jest.advanceTimersByTime(1000);
+      await check2;
+      expect(calls).toHaveLength(4);
+      expect(pricing.active().selected?.info.sequence).toBe(2);
+
+      // 3. Disabling pricing.autoUpdate stops further scheduled checks.
+      settingsStore.set(PricingKey.AutoUpdate, '', false);
+      jest.advanceTimersByTime(5000);
+      await drainMicrotasks();
+      expect(calls).toHaveLength(4);
+
+      // Re-enabling pricing.autoUpdate resumes checks immediately.
+      remote = price(++seq, 12);
+      const check3 = expectScheduledCheck();
+      settingsStore.set(PricingKey.AutoUpdate, '', true);
+      jest.advanceTimersByTime(0);
+      await check3;
+      expect(calls).toHaveLength(6);
+      expect(pricing.active().selected?.info.sequence).toBe(3);
+
+      // 4. Disabling the pricing plugin stops scheduled checks; re-enabling resumes them.
+      settingsStore.set('plugins.pricing.enabled', '', false);
+      await drainMicrotasks();
+      jest.advanceTimersByTime(5000);
+      await drainMicrotasks();
+      expect(calls).toHaveLength(6);
+
+      remote = price(++seq, 13);
+      settingsStore.set('plugins.pricing.enabled', '', true);
+      await drainMicrotasks();
+      const check4 = expectScheduledCheck();
+      jest.advanceTimersByTime(0);
+      await check4;
+      expect(calls).toHaveLength(8);
+      expect(pricing.active().selected?.info.sequence).toBe(4);
+    } finally {
+      // Stop hubs before restoring real timers so service shutdown runs cleanly.
+      for (const c of cleanups.splice(0).reverse()) await c();
+      jest.useRealTimers();
+    }
   });
 });

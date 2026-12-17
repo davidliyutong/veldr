@@ -37,7 +37,8 @@ export interface AiOptions {
   fetch?: FetchLike;
   /** Override persistence (MemoryAiStore in unit tests). */
   store?: AiPersistence;
-  pricing?: PricingService;
+  /** Model pricing service (required; owns enabled/disabled and custom overrides). */
+  pricing: PricingService;
   /** Hub-host one-shot subscription runner (macOS/Linux Bun host; undefined on Windows). */
   subscriptions?: SubscriptionRunner;
   /** Directory containing Hub-only native AI worker executables. */
@@ -86,7 +87,7 @@ export interface AiOptions {
   onCacheCleared?: AiRoutesDeps['onCacheCleared'];
 }
 
-export function aiFeature(o: AiOptions = {}): FeatureDef {
+export function aiFeature(o: AiOptions): FeatureDef {
   return defineFeature({
     id: 'ai',
     operation: 'ai',
@@ -102,6 +103,7 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
         maxOutputTokens: { ...DEFAULT_AI_LIMITS.maxOutputTokens, ...o.limits?.maxOutputTokens },
       };
       if (!o.registry) throw new Error('ai: the AI provider registry is missing');
+      if (!o.pricing) throw new Error('ai: the pricing service is missing');
       const registry = o.registry();
 
       let llama!: LlamaWorkerManager;
@@ -224,6 +226,7 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
           void Promise.all([llama.stopWorker(), speech.stopWorker()]).catch(() => {});
         }
         runtime.cancelIfStale?.();
+        models.cancelIfStale();
         for (const kind of SUBSCRIPTION_KINDS) {
           const nextGate = gateKey(kind);
           const changed = nextGate !== lastGates.get(kind);

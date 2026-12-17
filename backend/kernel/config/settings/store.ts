@@ -598,9 +598,9 @@ export class Settings<S extends Defs = Defs> {
   /** Moves the global value the file keeps under an unknown key (a setting
    * that was renamed) to the registered key `to`, once: when `to` already
    * has a value in the file, the old value is moved to `<from> (not migrated)`
-   * for review (unless that key already exists) so it is never migrated later;
-   * otherwise it moves only when the value validates for `to`. Returns whether
-   * it moved to `to`. Throws as set. */
+   * (or `<from> (not migrated N)` if taken) for review so it is never migrated
+   * later; otherwise it moves only when the value validates for `to` and
+   * satisfies its bounds. Returns whether it moved to `to`. Throws as set. */
   moveUnknown(from: string, to: string): boolean {
     const d = this.#known(to);
     this.#fresh(true);
@@ -610,8 +610,8 @@ export class Settings<S extends Defs = Defs> {
     if (!entry) return false;
     const top = members(tree);
     if (top?.has(to)) {
-      const parked = `${from} (not migrated)`;
-      if (top.has(parked)) return false;
+      let parked = `${from} (not migrated)`;
+      for (let n = 2; top.has(parked); n++) parked = `${from} (not migrated ${n})`;
       let text = removeValue(this.#text, [from]);
       text = setValue(text, [parked], getNodeValue(entry), globalSlot(parked));
       this.#save(text, []);
@@ -619,6 +619,11 @@ export class Settings<S extends Defs = Defs> {
     }
     const r = validate(d, getNodeValue(entry));
     if (!r.ok) return false;
+    try {
+      this.#bounded(d, '', r.value);
+    } catch {
+      return false;
+    }
     let text = removeValue(this.#text, [from]);
     text = setValue(text, [to], r.value, globalSlot(to));
     this.#save(text, [{ key: to, machine: '' }]);

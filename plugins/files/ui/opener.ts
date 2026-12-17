@@ -20,7 +20,7 @@ import { isMac, keyLabel } from '@workspace/input/keys';
 import { parentOf, relativePath } from '@host/paths';
 import { hasSqliteExtension } from '@host/sqliteSniff';
 import { showPanel } from '@host/panelPanes';
-import { unsavedPanes } from '@host/panes';
+import { hasUnsaved } from '@host/unsaved';
 import { withView } from '@workspace/terminal/panes';
 import { loadPref, savePref, useStore } from '@host/windowState';
 import type { PanelDef } from '@host/contributions';
@@ -228,7 +228,7 @@ async function openEditorPane(m: string, path: string, o: OpenEditorOptions): Pr
       ...place,
     });
   }
-  const replaceable = (v: L.PluginView) => preview && v.preview === true && !unsavedPanes(m, [L.viewKey(v.id)]).length;
+  const replaceable = (v: L.PluginView) => preview && v.preview === true && !hasUnsaved(m, L.viewKey(v.id));
   return actions.openView(m, { ...view, preview }, { reuse: replaceable, ...place });
 }
 
@@ -283,7 +283,9 @@ const askingRevealable = new Set<string>();
  * the system's file manager; another machine than the hub's own cannot. */
 export function loadRevealable(m: string | undefined): void {
   if (!m || m in useRevealable.getState() || askingRevealable.has(m)) return;
-  if (useStore.getState().machines[m]?.kind !== 'local') {
+  const machine = useStore.getState().machines[m];
+  if (!machine) return;
+  if (machine.kind !== 'local') {
     useRevealable.setState({ [m]: false });
     return;
   }

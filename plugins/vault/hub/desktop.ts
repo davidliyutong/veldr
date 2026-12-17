@@ -49,8 +49,7 @@ export function desktopOf(verifyKey: string): Desktop | undefined {
 }
 
 /** What the shell signs for a proof: the nonce with its purpose. */
-export const proofMessage = (nonce: string, p: { for: string; request?: string; answer?: string }) =>
-  Buffer.from(`vault-proof\n${nonce}\n${p.for}\n${p.request ?? ''}\n${p.answer ?? ''}`);
+export const proofMessage = (nonce: string, p: { for: string }) => Buffer.from(`vault-proof\n${nonce}\n${p.for}\n\n`);
 
 /** A relay's additional data: its purpose, the nonce and the entry ("" for
  * a registration). */

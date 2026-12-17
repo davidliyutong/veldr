@@ -7,7 +7,7 @@ import type { FolderProblem } from '../lib/paths';
 import { startDownload } from '../plugin-host/platform/transfers';
 import { FileIcon } from '@workspace/session-views/fileIcons';
 import { formatSize } from '../lib/files';
-import { join, parentOf, tildePath } from '../lib/paths';
+import { join, parentOf } from '../lib/paths';
 import { useStore } from '../state/store';
 import { forgetDir, recentDirs, rememberDir, rememberWorkspaceMachine } from '../state/recentDirs';
 import { t } from '../i18n';
@@ -42,7 +42,6 @@ function Request({ req }: { req: DialogRequest }) {
   if (req.kind === 'confirm') return <ConfirmDialog req={req} />;
   if (req.kind === 'download') return <DownloadDialog req={req} />;
   if (req.kind === 'unsaved') return <UnsavedDialog req={req} />;
-  if (req.kind === 'saveAs') return <SaveAsDialog req={req} />;
   if (req.kind === 'undoHistory') return <UndoHistoryDialog req={req} />;
   return <WorkspaceDialog req={req} />;
 }
@@ -449,129 +448,6 @@ function DownloadDialog({ req }: { req: Extract<DialogRequest, { kind: 'download
         <Tooltip disabledReason={why}>
           <button type="button" className="primary" onClick={download} {...disabledTriggerProps(why)}>
             {t('download.button')}
-          </button>
-        </Tooltip>
-      </div>
-    </Frame>
-  );
-}
-
-/** Whether a name can be a file's in a folder: no slash, not . or .., no
- * control characters. */
-const fileNameOk = (name: string) => !!name && name !== '.' && name !== '..' && !/[/\x00-\x1f\x7f]/.test(name);
-
-/** Where a new file goes on a machine: its name, and its folder, typed (the
- * folders that complete it offered) or browsed below (folders entered, a
- * file's name taken, Up and the crumbs as everywhere); resolves with the
- * file's path. A name that is there already is noted. */
-function SaveAsDialog({ req }: { req: Extract<DialogRequest, { kind: 'saveAs' }> }) {
-  const machine = useStore((s) => s.machines[req.m]?.label ?? req.m);
-  const home = useStore((s) => s.machines[req.m]?.info?.home);
-  const [dirText, setDirText] = useState(() => tildePath(req.dir, home));
-  const [name, setName] = useState(req.name);
-  const [failed, setFailed] = useState<{ path: string; problem: FolderProblem }>();
-  // The folder listed: the typed one once the machine resolved it.
-  const [shown, setShown] = useState(req.dir);
-  const checked = useFolderCheck(req.m, dirText);
-  useEffect(() => {
-    if (checked?.resolved) setShown(checked.resolved);
-  }, [checked?.resolved]);
-  const folder = useFolder(req.m, shown);
-  const nameRef = useRef<HTMLInputElement>(null);
-  // The name's stem is selected, as save dialogs do.
-  useEffect(() => {
-    const el = nameRef.current;
-    if (!el) return;
-    el.focus();
-    const dot = req.name.lastIndexOf('.');
-    el.setSelectionRange(0, dot > 0 ? dot : req.name.length);
-  }, [req]);
-  const typed = typedFolder(dirText);
-  const check = failed?.path === typed ? { path: typed, problem: failed.problem } : checked;
-  const trimmed = name.trim();
-  const nameOk = fileNameOk(trimmed);
-  const entries = (folder.entries ?? []).filter((e) => !e.name.startsWith('.'));
-  const there = entries.some((e) => !e.is_dir && e.name === trimmed) && checked?.resolved === folder.path;
-  const go = (p: string) => {
-    setDirText(tildePath(p, home));
-    setShown(p);
-  };
-
-  const done = (path: string | undefined) => {
-    closeDialog(req);
-    req.resolve(path);
-  };
-  // Save says why it cannot save now; Enter in a field asks the same.
-  const why: DisabledReason | undefined = !nameOk
-    ? { text: trimmed ? t('saveAs.badName') : t('saveAs.nameFirst') }
-    : check?.problem
-      ? { text: folderProblemText(check.problem) }
-      : undefined;
-  const submit = async () => {
-    if (why) return;
-    try {
-      done(join(await resolveFolder(req.m, typed || '~'), trimmed));
-    } catch (err) {
-      setFailed({ path: typed, problem: problemOf(err) });
-    }
-  };
-
-  return (
-    <Frame title={t('saveAs.title', { machine })} onCancel={() => done(undefined)} onSubmit={() => void submit()}>
-      <div className="dialog-body form" data-form="save-as">
-        <label>
-          <span>{t('saveAs.name')}</span>
-          <input ref={nameRef} spellCheck={false} value={name} onChange={(e) => setName(e.target.value)} />
-        </label>
-        {trimmed && !nameOk && <div className="error small">{t('saveAs.badName')}</div>}
-        {nameOk && there && <div className="muted small">{t('saveAs.there', { name: trimmed })}</div>}
-        <label>
-          <span>{t('saveAs.folder')}</span>
-          <PathInput m={req.m} value={dirText} onChange={setDirText} />
-        </label>
-        <FolderCheckNote check={check} typed={dirText} />
-        <div className="save-as-browser">
-          <PathBar path={folder.path} home={home} onGo={go} />
-          <div
-            className="save-as-list"
-            role="listbox"
-            aria-label={folder.path}
-            onKeyDown={(e) => {
-              const k = folderKey(e.nativeEvent);
-              const row = (e.target as HTMLElement).closest<HTMLElement>('[data-dir]');
-              if (k === 'up') go(parentOf(folder.path));
-              else if (k === 'into' && row?.dataset.dir) go(join(folder.path, row.dataset.dir));
-              else return;
-              e.preventDefault();
-            }}
-          >
-            {entries.map((e) => (
-              <button
-                key={e.name}
-                type="button"
-                role="option"
-                aria-selected={!e.is_dir && e.name === trimmed}
-                className={`save-as-row${e.is_dir ? '' : ' file'}`}
-                data-dir={e.is_dir ? e.name : undefined}
-                onClick={() => (e.is_dir ? go(join(folder.path, e.name)) : setName(e.name))}
-              >
-                <FileIcon name={e.name} kind={e.is_dir ? 'dir' : 'file'} />
-                <Truncate text={e.name} />
-              </button>
-            ))}
-            {!folder.entries && !folder.error && <div className="muted small pad">{t('saveAs.loading')}</div>}
-            {folder.entries && entries.length === 0 && <div className="muted small pad">{t('saveAs.empty')}</div>}
-            {folder.error && <div className="error small pad">{folder.error}</div>}
-          </div>
-        </div>
-      </div>
-      <div className="dialog-actions">
-        <button type="button" onClick={() => done(undefined)}>
-          {t('dialog.cancel')}
-        </button>
-        <Tooltip disabledReason={why}>
-          <button type="submit" className="primary" {...disabledTriggerProps(why)}>
-            {t('saveAs.save')}
           </button>
         </Tooltip>
       </div>

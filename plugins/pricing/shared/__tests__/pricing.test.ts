@@ -165,14 +165,34 @@ describe('user prices parsing, overrides, and cost calculation', () => {
     expect(builtInLonger.key).toBe('gpt-4.1-mini');
 
     // estimateAiCost uses custom overrides and reports 'free' for zero rates
-    expect(estimateAiCost(bundledPricing, own, 'openai', 'gpt-5-custom-v2', 1000, 500)).toEqual({
+    const customQuote = estimateAiCost(bundledPricing, own, 'openai', 'gpt-5-custom-v2', 1000, 500);
+    expect(customQuote).toMatchObject({
       costStatus: 'estimated',
       costUsdMicros: 8000,
-      priceVersion: PRICE_VERSION,
     });
-    expect(estimateAiCost(bundledPricing, own, 'custom-provider', 'free-model', 1000, 500)).toEqual({
+    expect(customQuote.priceVersion).toMatch(/^[a-f0-9]{64}$/);
+    expect(customQuote.priceVersion).not.toBe(PRICE_VERSION);
+
+    const freeQuote = estimateAiCost(bundledPricing, own, 'custom-provider', 'free-model', 1000, 500);
+    expect(freeQuote).toMatchObject({
       costStatus: 'free',
       costUsdMicros: 0,
+      priceVersion: customQuote.priceVersion,
+    });
+
+    // Changing a custom rate produces a distinct priceVersion so daily rows do not merge across rate edits
+    const updatedOwn = parsePrices(['gpt-5 9 1 18', 'gpt-5-custom 6 0.5 12', 'free-model 0 0 0']);
+    const updatedQuote = estimateAiCost(bundledPricing, updatedOwn, 'openai', 'gpt-5-custom-v2', 1000, 500);
+    expect(updatedQuote.costUsdMicros).toBe(12000);
+    expect(updatedQuote.priceVersion).toMatch(/^[a-f0-9]{64}$/);
+    expect(updatedQuote.priceVersion).not.toBe(customQuote.priceVersion);
+    expect(updatedQuote.priceVersion).not.toBe(PRICE_VERSION);
+
+    // Table-matched models keep snapshot.version even when unrelated custom overrides exist
+    const tableMatched = estimateAiCost(bundledPricing, ownShort, 'openai', 'gpt-4.1-mini', 1000, 500);
+    expect(tableMatched).toEqual({
+      costStatus: 'estimated',
+      costUsdMicros: 1200,
       priceVersion: PRICE_VERSION,
     });
   });

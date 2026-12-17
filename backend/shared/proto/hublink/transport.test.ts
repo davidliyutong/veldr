@@ -8,7 +8,7 @@ import { extended } from '../../testdata/extended';
 import { ByteStreamFramer, FramingError, byteStreamTransport, encodeLengthPrefixed } from './framing';
 import { createMemoryTransportPair } from './memory';
 import { DIAL_RELAY_MAGIC, canUseSocketOwner, connectSocket, isSocketOwnerOp, listenSocket } from './socket';
-import { remoteDialCommand, remoteHubCommand, shQuote, sshControlArgs, sshDialArgs, sshHubArgs, sshTransport } from './ssh';
+import { remoteHubCommand, shQuote, sshControlArgs, sshHubArgs, sshTransport } from './ssh';
 import { stdioTransport } from './stdio';
 import { MIN_MAX_MESSAGE, isSinglePipe, firstControl } from './transport';
 
@@ -208,7 +208,7 @@ describe('L0 socket transport & socket-owner scope', () => {
 
 describe('L0 ssh transport', () => {
   test('builds safe ssh arguments with ControlMaster, -- separator, and instance quoting', () => {
-    const args = sshDialArgs({ target: 'dev@box.example', instance: 'lab-1', controlDir: '/tmp/ctl' });
+    const args = sshHubArgs('dial', { target: 'dev@box.example', instance: 'lab-1', controlDir: '/tmp/ctl' });
     expect(args[0]).toBe('-T');
     expect(args).toContain('ControlMaster=auto');
     expect(args).toContain(`ControlPath=${join('/tmp/ctl', '%C')}`);
@@ -232,8 +232,8 @@ describe('L0 ssh transport', () => {
     expect(plain).not.toContain('ControlMaster=auto');
     expect(plain).toEqual(expect.arrayContaining(['ForwardAgent=no', 'ForwardX11=no', 'ClearAllForwardings=yes']));
     expect(plain).toContain('BatchMode=no');
-    expect(remoteDialCommand({ bin: 'custom-bin' })).toContain(`exec 'custom-bin' dial`);
-    expect(remoteDialCommand({ bin: 'custom-bin' })).not.toContain('--instance');
+    expect(remoteHubCommand('dial', { bin: 'custom-bin' })).toContain(`exec 'custom-bin' dial`);
+    expect(remoteHubCommand('dial', { bin: 'custom-bin' })).not.toContain('--instance');
 
     // Shared hub subcommand builder covers both `dial` and `pair`
     expect(remoteHubCommand('pair', { bin: 'custom-bin', instance: 'lab-1' })).toContain(`exec 'custom-bin' pair --instance 'lab-1'`);
@@ -242,9 +242,9 @@ describe('L0 ssh transport', () => {
     expect(pairArgs.at(-1)).toContain('pair --instance');
 
     // Rejects invalid target / instance / bin
-    expect(() => sshDialArgs({ target: 'bad\nhost' })).toThrow();
+    expect(() => sshHubArgs('dial', { target: 'bad\nhost' })).toThrow();
     expect(() => sshHubArgs('pair', { target: 'bad\nhost' })).toThrow();
-    expect(() => remoteDialCommand({ instance: 'BAD_INST' })).toThrow();
+    expect(() => remoteHubCommand('dial', { instance: 'BAD_INST' })).toThrow();
     expect(() => remoteHubCommand('pair', { bin: 'bad\nbin' })).toThrow();
     expect(shQuote("a'b")).toBe(`'a'"'"'b'`);
   });

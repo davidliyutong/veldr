@@ -42,6 +42,7 @@ import {
   materializeFullCell,
   normalizeRow,
   normalizeRowsBounded,
+  parseSignedInt64,
   QueryFailCode,
   sameCellValue,
   sameStringKeys,
@@ -104,6 +105,7 @@ interface TableInfoRow {
 interface TableListRow {
   schema: string;
   name: string;
+  type: string;
   strict: number;
 }
 
@@ -124,18 +126,13 @@ function sqliteAffinity(declaredType: string, strict: boolean): SqliteAffinity {
   return 'numeric';
 }
 
-const INT64_MIN = -9223372036854775808n;
-const INT64_MAX = 9223372036854775807n;
-const CANONICAL_INT_RE = /^-?(?:0|[1-9]\d{0,18})$/;
-
-function parseSignedInt64(v: unknown): bigint | undefined {
-  if (typeof v !== 'string' || !CANONICAL_INT_RE.test(v)) return undefined;
-  const n = BigInt(v);
-  return n >= INT64_MIN && n <= INT64_MAX ? n : undefined;
-}
-
-function parseLongTag(v: LongTag, column: string, meta: Pick<SqliteTableMeta, 'intColumns' | 'untyped'>): bigint {
-  if (!meta.untyped.has(column) && !meta.intColumns.has(column)) {
+function parseLongTag(
+  v: LongTag,
+  column: string,
+  meta: Pick<SqliteTableMeta, 'intColumns' | 'untyped'>,
+  allowAffinityMismatch = false,
+): bigint {
+  if (!allowAffinityMismatch && !meta.untyped.has(column) && !meta.intColumns.has(column)) {
     throw new Fail('bad_request', 400, `long tag is only valid on integer or untyped columns: ${column}`);
   }
   const n = parseSignedInt64(v.value);
@@ -163,12 +160,13 @@ function wireRow(raw: Record<string, unknown>, meta: Pick<SqliteTableMeta, 'unty
 function coerceSqliteIntParams(
   record: Record<string, unknown>,
   meta: Pick<SqliteTableMeta, 'intColumns' | 'untyped'>,
+  opts: { allowAffinityMismatch?: boolean } = {},
 ): Record<string, unknown> {
   let changed = false;
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(record)) {
     if (isLongTag(v)) {
-      out[k] = parseLongTag(v, k, meta);
+      out[k] = parseLongTag(v, k, meta, opts.allowAffinityMismatch);
       changed = true;
       continue;
     }
@@ -372,14 +370,17 @@ export class SqliteDriver implements DbDriver {
       .get(name) as MasterRow | undefined;
     if (!row) throw new Fail('not_found', 404, `unknown table: ${name}`);
 
-    const virtual = row.type === 'table' && /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(row.sql ?? '');
     const table = quoteSqlIdent('sqlite', row.name);
     const info = visibleColumns(db, table);
     const columns = info.map(column);
-    const strict =
+    const tableList =
+      row.type === 'table'
+        ? (db.prepare(`PRAGMA table_list(${table})`).all() as unknown as TableListRow[]).find((t) => t.schema === 'main')
+        : undefined;
+    const virtual =
       row.type === 'table' &&
-      !virtual &&
-      (db.prepare(`PRAGMA table_list(${table})`).all() as unknown as TableListRow[]).some((t) => t.schema === 'main' && t.strict !== 0);
+      (/^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(row.sql ?? '') || tableList?.type === 'virtual' || tableList?.type === 'shadow');
+    const strict = row.type === 'table' && !virtual && Boolean(tableList && tableList.strict !== 0);
     const intColumns = new Set<string>();
     const untyped = new Set<string>();
     for (const c of info) {
@@ -535,15 +536,16 @@ export class SqliteDriver implements DbDriver {
       const meta = this.#introspectTable(input.table);
       assertWriteCapability(meta.capabilities, 'update');
       checkAssignments(meta, input.changes, 'update');
-      const coercedKey = coerceSqliteIntParams(input.key, meta);
+      const coercedChanges = coerceSqliteIntParams(input.changes, meta);
+      const coercedKey = coerceSqliteIntParams(input.key, meta, { allowAffinityMismatch: true });
       // Validate inputs before opening the write transaction.
       const built = buildUpdateQuery('sqlite', {
         table: meta.name,
         knownColumns: meta.knownColumns,
         primaryKeys: meta.primaryKeys,
         key: coercedKey,
-        original: coerceSqliteIntParams(input.original, meta),
-        changes: coerceSqliteIntParams(input.changes, meta),
+        original: coerceSqliteIntParams(input.original, meta, { allowAffinityMismatch: true }),
+        changes: coercedChanges,
         returning: true,
         sqliteRowId: meta.rowId,
       });
@@ -571,13 +573,13 @@ export class SqliteDriver implements DbDriver {
       assertWriteCapability(meta.capabilities, input.rows.length > 1 ? 'deleteMany' : 'delete');
       // Every row's statements first: a bad key refuses them all before any runs.
       const prepared = input.rows.map((row) => {
-        const coercedKey = coerceSqliteIntParams(row.key, meta);
+        const coercedKey = coerceSqliteIntParams(row.key, meta, { allowAffinityMismatch: true });
         const del = buildDeleteQuery('sqlite', {
           table: meta.name,
           knownColumns: meta.knownColumns,
           primaryKeys: meta.primaryKeys,
           key: coercedKey,
-          original: coerceSqliteIntParams(row.original, meta),
+          original: coerceSqliteIntParams(row.original, meta, { allowAffinityMismatch: true }),
           sqliteRowId: meta.rowId,
         });
         return { del, truncatedRefs: extractTruncatedRefs(row.original), key: row.key, original: row.original, coercedKey };

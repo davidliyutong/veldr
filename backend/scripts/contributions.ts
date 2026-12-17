@@ -339,8 +339,7 @@ function validateDesktopContract(root: string, id: string, path: string, seenCha
       throw Error(`desktop plugin channel outside namespace '${prefix}*': ${channel}`);
     if (seenChannels.has(channel)) throw Error('duplicate desktop plugin channel: ' + channel);
     seenChannels.add(channel);
-    if (kind !== 'call' && kind !== 'send' && kind !== 'event')
-      throw Error('invalid desktop plugin endpoint kind: ' + kind + ' in ' + path);
+    if (kind !== 'call' && kind !== 'send') throw Error('invalid desktop plugin endpoint kind: ' + kind + ' in ' + path);
     if (kind === 'call' && !fields.has('result')) throw Error('desktop plugin call endpoint requires result schema: ' + name);
   }
 }

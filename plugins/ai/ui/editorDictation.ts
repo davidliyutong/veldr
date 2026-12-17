@@ -1,6 +1,6 @@
 // Monaco editors as places dictation writes to: each editable editor of a
-// file, a working tree diff's right side or a scratchpad registers here
-// (through the editors' hook, monacoHooks.ts) with the time it last had the
+// file or a working tree diff's right side registers here (through the
+// editors' hook, monacoHooks.ts) with the time it last had the
 // keyboard. Dictated text goes in at the cursor (the end of a selection,
 // which stays) as one step of the editor's own undo; taking it back works
 // while the model is still as the dictation left it (its alternative
@@ -31,7 +31,7 @@ export interface EditorDictationTarget {
   registration: symbol;
   id: string;
   surface: MonacoSurface;
-  /** The file's name (or "Scratchpad"). */
+  /** The file's name, or the generic editor label when unnamed. */
   readonly label: string;
   /** The editor's element: the keyboard is in it while it has focus. */
   el: HTMLElement | null;
@@ -67,7 +67,7 @@ interface EditorTargetsState {
 export const useEditorDictationTargets = create<EditorTargetsState>(() => ({ targets: {} }));
 
 /** The surfaces dictation writes to (a diff's left side is the old text). */
-export const DICTATION_SURFACES: ReadonlySet<MonacoSurface> = new Set<MonacoSurface>(['file', 'diff-right', 'scratch']);
+export const DICTATION_SURFACES: ReadonlySet<MonacoSurface> = new Set<MonacoSurface>(['file', 'diff-right']);
 
 let nextId = 0;
 
@@ -115,7 +115,6 @@ export function attachEditorDictation(mount: MonacoEditorMount): EditorDictation
     surface: mount.surface,
     registration: Symbol(),
     get label() {
-      if (mount.surface === 'scratch') return t('ai.speech.target.scratch');
       const path = editor.getModel()?.uri?.path ?? '';
       return path.split('/').filter(Boolean).pop() || t('ai.speech.target.editor');
     },

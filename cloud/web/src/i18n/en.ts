@@ -63,15 +63,10 @@ export const en = {
   // Error codes
   'err.network': 'Network error — unable to reach the server.',
   'err.bad_request': 'Invalid request.',
-  'err.unauthorized': 'Please sign in again.',
   'err.mfa_required': 'Two-factor verification is required.',
-  'err.invalid_credentials': 'Wrong username or password.',
-  'err.invalid_code': 'Invalid verification code.',
-  'err.mfa_attempts_exceeded': 'Too many invalid codes. Please sign in again.',
   'err.csrf_origin_mismatch': 'Cross-origin request rejected.',
   'err.invalid_oidc_issuer': 'OIDC issuer must be a public HTTPS URL.',
   'err.forbidden': 'You do not have permission to perform this action.',
-  'err.account_disabled': 'Your account has been disabled.',
   'err.invalid_secret': 'Invalid bootstrap secret.',
   'err.invalid_password': 'Current password is incorrect.',
   'err.not_found': 'Resource not found.',
@@ -97,7 +92,6 @@ export const en = {
   'err.oidc_email_link_disabled': 'Linking an existing account by email is disabled.',
   'err.last_admin': 'Cannot remove or disable the last active administrator.',
   'err.cannot_delete_self': 'You cannot delete your own account.',
-  'err.rate_limited': 'Too many attempts. Please wait a moment and try again.',
   'err.internal': 'Internal server error.',
 
   // Setup page

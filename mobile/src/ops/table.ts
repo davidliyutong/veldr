@@ -17,6 +17,7 @@ export type TerminalDataPayload = { readonly data: string } | { readonly bytes: 
 /** Compile-time parameter contract for every permitted mobile v1 operation. */
 export interface MobileOpParams {
   'hub.info': Record<string, never>;
+  'hub.settings': Record<string, never>;
   'machines.list': Record<string, never>;
   'inbox.list': { readonly machineId?: string };
   'inbox.subscribe': Record<string, never>;
@@ -305,10 +306,11 @@ function permissionOp(allow: boolean): MobileOpSpec {
   );
 }
 
-/** Single authoritative registry of all 42 permitted mobile v1 operations. */
+/** Single authoritative registry of all 43 permitted mobile v1 operations. */
 const _MOBILE_OP_TABLE = {
   // ---- Hub & machine discovery ----
   'hub.info': httpOp('GET', () => '/api/backend/config'),
+  'hub.settings': httpOp('GET', () => '/api/backend/settings'),
   'machines.list': httpOp('GET', () => '/api/machines'),
 
   // ---- Attention inbox ----

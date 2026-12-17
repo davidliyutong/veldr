@@ -32,7 +32,7 @@ import { openMenu, type MenuEntry } from '@workspace/ui/contextMenu';
 import { locale, t } from '@host/i18n';
 import { isMac } from '@workspace/input/keys';
 import { useStore } from '@host/windowState';
-import { DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, SQLITE_ROWID_COL } from '../shared/contract.ts';
+import { DEFAULT_PAGE_SIZE, isSignedInt64Literal, MAX_PAGE_SIZE, SQLITE_ROWID_COL } from '../shared/contract.ts';
 import {
   Engine,
   formatCellValue,
@@ -141,16 +141,6 @@ export function formatRowsTsv(rows: readonly Record<string, unknown>[], columns:
 
 const hexOf = (base64: string): string => Array.from(atob(base64), (c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
 
-const INT64_MIN = -9223372036854775808n;
-const INT64_MAX = 9223372036854775807n;
-const CANONICAL_INT64_RE = /^(?:0|-?[1-9]\d{0,18})$/;
-
-function isSignedInt64Literal(s: string): boolean {
-  if (!CANONICAL_INT64_RE.test(s)) return false;
-  const n = BigInt(s);
-  return n >= INT64_MIN && n <= INT64_MAX;
-}
-
 /** Formats rows as INSERT statements of the table in the engine's SQL;
  * undefined for MongoDB, which has none. */
 export function formatRowsInsert(
@@ -257,7 +247,7 @@ function cellItems(value: unknown, onFilter?: (exclude: boolean) => void): MenuE
       run: () => copyWithToast(formatCellCopy(value), t('databases.rows.copiedCell')),
     },
   ];
-  const comparable = value === null || ['string', 'number', 'boolean'].includes(typeof value);
+  const comparable = value === null || ['string', 'number', 'boolean'].includes(typeof value) || isBsonScalarTag(value);
   if (onFilter && comparable)
     items.push(
       { label: t('databases.rows.filterBy'), icon: <Filter />, run: () => onFilter(false) },

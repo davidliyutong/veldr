@@ -9,7 +9,8 @@ import { useStore } from '../../state/store';
 import { actions, followShown } from '../../actions';
 import { commandEnabled, runCommand } from '../../commands/keymap';
 import '../../commands/commands';
-import { MAX_REOPEN, resetClosed, takeClosed } from '../../workbench/closedPanes';
+import { hasClosed, MAX_REOPEN, resetClosed, takeClosed } from '../../workbench/closedPanes';
+import { resetUndoHistory } from '@workspace/ui/undoHistory';
 import { readPersistent } from '@workspace/ui/persistentState';
 import { useDialog } from '@workspace/ui/dialogState';
 import {
@@ -145,6 +146,7 @@ describe('closing with a way back, and going back, with a terminal core', () => 
   const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
 
   const setup = async (extra: ReturnType<typeof running>[] = []) => {
+    resetUndoHistory();
     resetClosed(300);
     resetHistory();
     hub = new FakeHub();
@@ -163,6 +165,7 @@ describe('closing with a way back, and going back, with a terminal core', () => 
     return setup();
   });
   afterEach(() => {
+    resetUndoHistory();
     resetClosed();
     vi.useRealTimers();
     document.body.innerHTML = '';
@@ -272,6 +275,37 @@ describe('closing with a way back, and going back, with a terminal core', () => 
     expect(takeClosed(Date.now(), 0).tabs).toEqual([]);
     const kept = readPersistent('closedTabs', [], { backing: 'session' });
     expect(kept).toMatchObject(many.slice(2).map(({ name }) => ({ tab: { tab: { name } } })));
+  });
+
+  it('persists closed views to session history and keeps hasClosed() consistent immediately on undo expiry', async () => {
+    const view = { view: { id: 'v-exp', plugin: 'files', kind: 'editor', path: '/srv/a/readme.md' } };
+    hub.model.mutate('m', (l) => ({
+      ...l,
+      workspaces: [
+        {
+          ...l.workspaces[0],
+          tabs: [
+            { root: view, focused: 'view:v-exp', name: 'readme.md' },
+            { root: t('t1'), focused: 't1', name: 'term' },
+          ],
+          selected: 1,
+        },
+      ],
+    }));
+    await tick();
+    useStore.setState({ toasts: [] });
+
+    await actions.closeTab('m', 'wwwwwwww', 0);
+    await tick();
+    expect(useStore.getState().toasts).toHaveLength(1);
+    expect(readPersistent('closedTabs', [], { backing: 'session' })).toEqual([]);
+
+    // Advance past undo TTL without invoking takeClosed() or closing anything else.
+    await tick(350);
+    expect(readPersistent('closedTabs', [], { backing: 'session' })).toMatchObject([{ tab: { tab: { name: 'readme.md' } } }]);
+    expect(hasClosed()).toBe(true);
+    expect(commandEnabled('pane.undoClose')).toBe(true);
+    expect(useStore.getState().toasts).toEqual([]);
   });
 
   it('closing the shown tab shows the tab seen before it', async () => {

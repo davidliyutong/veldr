@@ -5,24 +5,12 @@ import { duplexPair } from 'node:stream';
 import { dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import { Reader } from '#shared/lib/streamio.ts';
-import { HCCode, Op, readLine, type CoreInventory, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
+import { HCCode, Op, readLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Hello } from '#shared/proto/hc/index.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { TerminalCore } from './core.ts';
 import { serveHC } from './coreop.ts';
-import {
-  abortCoreMigration,
-  beginCoreMigration,
-  completeCoreMigration,
-  decideCoreStart,
-  observeTakeoverState,
-  probeCoreTakeover,
-  recordVerifiedMigration,
-  socketIdentity,
-  verifyReconnectContinuity,
-  type CoreTakeoverState,
-  type ReconnectContinuitySnapshot,
-} from './coretakeover.ts';
+import { decideCoreStart, observeTakeoverState, probeCoreTakeover, socketIdentity, type CoreTakeoverState } from './coretakeover.ts';
 import { dialWithHello } from './hidden.ts';
 import { dialUnix, listenUnix } from './sockets.ts';
 import { startToken } from './sys/proc.ts';
@@ -63,24 +51,6 @@ const internalHello: Hello = {
   features: ['internal'],
 };
 
-const drainedInventory: CoreInventory = {
-  instance: 'it',
-  host: 'h1',
-  state: 'legacy-empty',
-  live: 0,
-  chatHosts: 0,
-  layoutVersion: 3,
-};
-
-const occupiedInventory: CoreInventory = {
-  instance: 'it',
-  host: 'h1',
-  state: 'legacy-occupied',
-  live: 1,
-  chatHosts: 0,
-  layoutVersion: 3,
-};
-
 test('observeTakeoverState classifies absent, occupied, internal and legacy observations', () => {
   expect(observeTakeoverState({ kind: 'absent', hasHolders: true })).toEqual({ phase: 'absent', hasHolders: true });
   expect(observeTakeoverState({ kind: 'occupied-unknown', socketId: '1/2/3', reason: 'socket-changed' })).toEqual({
@@ -112,7 +82,6 @@ test('observeTakeoverState classifies absent, occupied, internal and legacy obse
       pid: 4242,
       startToken: 'tok-1',
       hostedHere: false,
-      occupancy: drainedInventory,
     }),
   ).toEqual({
     phase: 'adopted-legacy',
@@ -121,7 +90,6 @@ test('observeTakeoverState classifies absent, occupied, internal and legacy obse
     pid: 4242,
     startToken: 'tok-1',
     socketId: '1/2/3',
-    occupancy: drainedInventory,
   });
   // Missing core id or invalid legacy PID collapses to occupied-unknown.
   expect(
@@ -146,80 +114,10 @@ test('observeTakeoverState classifies absent, occupied, internal and legacy obse
   ).toEqual({ phase: 'occupied-unknown', socketId: '1/2/3', reason: 'inconclusive-handshake' });
 });
 
-test('migration state transitions enforce invariants and reject illegal transitions', () => {
-  const drainedLegacy: CoreTakeoverState = {
-    phase: 'adopted-legacy',
-    coreId: 'legacy-1',
-    version: '0.9.0',
-    pid: 5555,
-    startToken: 'boot:100',
-    socketId: '1/2/3',
-    occupancy: drainedInventory,
-  };
-
-  // Happy path: adopted-legacy (drained) -> migrating -> verified -> migrated.
-  const migrating = beginCoreMigration(drainedLegacy, 'a'.repeat(64));
-  expect(migrating).toEqual({
-    phase: 'migrating',
-    from: { coreId: 'legacy-1', version: '0.9.0', pid: 5555, startToken: 'boot:100', socketId: '1/2/3' },
-    snapshotHash: 'a'.repeat(64),
-    verified: false,
-  });
-  expect(() => completeCoreMigration(migrating)).toThrow('unverified');
-
-  const verified = recordVerifiedMigration(migrating, 42);
-  expect(verified).toEqual({ ...migrating, addressFloor: 42, verified: true });
-
-  const migrated = completeCoreMigration(verified);
-  expect(migrated).toEqual({ phase: 'migrated', snapshotHash: 'a'.repeat(64), addressFloor: 42 });
-
-  // Abort path retains the original adopted legacy core (with occupancy cleared).
-  const aborted = abortCoreMigration(migrating);
-  expect(aborted).toEqual({
-    phase: 'adopted-legacy',
-    coreId: 'legacy-1',
-    version: '0.9.0',
-    pid: 5555,
-    startToken: 'boot:100',
-    socketId: '1/2/3',
-  });
-  // Re-migrating without re-observing drained occupancy is rejected.
-  expect(() => beginCoreMigration(aborted, 'b'.repeat(64))).toThrow('not drained');
-
-  // Illegal beginCoreMigration inputs.
-  expect(() => beginCoreMigration({ ...drainedLegacy, occupancy: occupiedInventory }, 'a'.repeat(64))).toThrow('not drained');
-  expect(() =>
-    beginCoreMigration(
-      { ...drainedLegacy, occupancy: { instance: 'it', host: 'h1', state: 'unknown', reason: 'incomplete' } },
-      'a'.repeat(64),
-    ),
-  ).toThrow('not drained');
-  expect(() => beginCoreMigration(drainedLegacy, '')).toThrow('snapshot hash');
-  expect(() => beginCoreMigration({ phase: 'absent', hasHolders: false }, 'a'.repeat(64))).toThrow('phase absent');
-  expect(() =>
-    beginCoreMigration({ phase: 'occupied-unknown', socketId: '1/2/3', reason: 'inconclusive-handshake' }, 'a'.repeat(64)),
-  ).toThrow('phase occupied-unknown');
-  expect(() =>
-    beginCoreMigration(
-      { phase: 'adopted-internal', coreId: 'i1', version: 'internal-1', socketId: '1/2/3', hostedHere: true },
-      'a'.repeat(64),
-    ),
-  ).toThrow('phase adopted-internal');
-  expect(() => beginCoreMigration(migrating, 'a'.repeat(64))).toThrow('phase migrating');
-  expect(() => beginCoreMigration(migrated, 'a'.repeat(64))).toThrow('phase migrated');
-
-  // Illegal record/complete/abort inputs.
-  expect(() => recordVerifiedMigration(drainedLegacy, 1)).toThrow('phase adopted-legacy');
-  expect(() => recordVerifiedMigration(migrating, -1)).toThrow('address floor');
-  expect(() => completeCoreMigration(drainedLegacy)).toThrow('phase adopted-legacy');
-  expect(() => abortCoreMigration(drainedLegacy)).toThrow('phase adopted-legacy');
-  expect(() => abortCoreMigration(migrated)).toThrow('phase migrated');
-});
-
-test('decideCoreStart adopts running cores, refuses occupied/migrating, and only starts from absent or migrated', () => {
+test('decideCoreStart adopts running cores, refuses occupied-unknown, and only starts from absent', () => {
   const caps = { internalEmbedded: true, internalAvailable: true };
 
-  // Adopted legacy: always adopts herdr-core (never starts internal in parallel); refuses when allowAdopt=false.
+  // Adopted legacy: always adopts herdr-core (never starts internal in parallel).
   const legacy: CoreTakeoverState = {
     phase: 'adopted-legacy',
     coreId: 'legacy-1',
@@ -230,13 +128,9 @@ test('decideCoreStart adopts running cores, refuses occupied/migrating, and only
   };
   for (const pref of ['auto', 'internal', 'herdr-core'] as const) {
     expect(decideCoreStart(legacy, pref, caps)).toEqual({ action: 'adopt', kind: 'herdr-core' });
-    expect(decideCoreStart(legacy, pref, { ...caps, allowAdopt: false })).toEqual({
-      action: 'refuse-occupied',
-      reason: 'adopted-legacy',
-    });
   }
 
-  // Adopted internal: adopts internal; refuses when allowAdopt=false.
+  // Adopted internal: adopts internal.
   const internal: CoreTakeoverState = {
     phase: 'adopted-internal',
     coreId: 'int-1',
@@ -246,40 +140,15 @@ test('decideCoreStart adopts running cores, refuses occupied/migrating, and only
   };
   for (const pref of ['auto', 'internal', 'herdr-core'] as const) {
     expect(decideCoreStart(internal, pref, caps)).toEqual({ action: 'adopt', kind: 'internal' });
-    expect(decideCoreStart(internal, pref, { ...caps, allowAdopt: false })).toEqual({
-      action: 'refuse-occupied',
-      reason: 'adopted-internal',
-    });
   }
 
-  // Occupied-unknown & migrating always refuse.
+  // Occupied-unknown always refuses.
   expect(decideCoreStart({ phase: 'occupied-unknown', socketId: '1/2/3', reason: 'inconclusive-handshake' }, 'internal', caps)).toEqual({
     action: 'refuse-occupied',
     reason: 'inconclusive-handshake',
   });
-  expect(
-    decideCoreStart(
-      {
-        phase: 'migrating',
-        from: { coreId: 'legacy-1', version: '0.9.0', pid: 5555, startToken: null, socketId: '1/2/3' },
-        snapshotHash: 'a'.repeat(64),
-        verified: false,
-      },
-      'internal',
-      caps,
-    ),
-  ).toEqual({ action: 'refuse-occupied', reason: 'migration-in-progress' });
 
-  // Absent & migrated are the only phases that authorize a start.
-  expect(
-    decideCoreStart({ phase: 'migrated', snapshotHash: 'a'.repeat(64), addressFloor: 10 }, 'herdr-core', {
-      internalEmbedded: false,
-      internalAvailable: false,
-    }),
-  ).toEqual({
-    action: 'start',
-    kind: 'internal',
-  });
+  // Absent is the only phase that authorizes a start.
   expect(
     decideCoreStart({ phase: 'absent', hasHolders: true }, 'herdr-core', { internalEmbedded: false, internalAvailable: false }),
   ).toEqual({
@@ -412,38 +281,6 @@ test('InternalCore.start and serveHC forbid parallel internal core start alongsi
   }
 });
 
-test('verifyReconnectContinuity checks core, socket, address, state, pid, startToken and continuous output', () => {
-  const before: ReconnectContinuitySnapshot = {
-    coreId: 'core-1',
-    socketId: '1/2/3',
-    address: 't1',
-    pid: 12345,
-    startToken: 'boot:123',
-    state: 'live',
-    output: 'ready\nline-1\n',
-  };
-  const after: ReconnectContinuitySnapshot = {
-    ...before,
-    output: 'ready\nline-1\nline-2\n',
-  };
-
-  expect(verifyReconnectContinuity(before, after)).toEqual({ ok: true });
-  // When both sides lack startToken, verification still succeeds.
-  expect(verifyReconnectContinuity({ ...before, startToken: null }, { ...after, startToken: null })).toEqual({ ok: true });
-
-  expect(verifyReconnectContinuity(before, { ...after, coreId: 'core-2' })).toEqual({ ok: false, mismatch: 'core' });
-  expect(verifyReconnectContinuity(before, { ...after, socketId: '1/9/3' })).toEqual({ ok: false, mismatch: 'core' });
-  expect(verifyReconnectContinuity(before, { ...after, address: 't2' })).toEqual({ ok: false, mismatch: 'address' });
-  expect(verifyReconnectContinuity(before, { ...after, state: 'finished' })).toEqual({ ok: false, mismatch: 'state' });
-  expect(verifyReconnectContinuity({ ...before, state: 'finished' }, after)).toEqual({ ok: false, mismatch: 'state' });
-  expect(verifyReconnectContinuity(before, { ...after, pid: 12346 })).toEqual({ ok: false, mismatch: 'pid' });
-  expect(verifyReconnectContinuity(before, { ...after, startToken: 'boot:999' })).toEqual({ ok: false, mismatch: 'start-token' });
-  expect(verifyReconnectContinuity(before, { ...after, startToken: null })).toEqual({ ok: false, mismatch: 'start-token' });
-  // Unchanged output or lost prior output fails output continuity.
-  expect(verifyReconnectContinuity(before, { ...after, output: before.output })).toEqual({ ok: false, mismatch: 'output' });
-  expect(verifyReconnectContinuity(before, { ...after, output: 'line-2\n' })).toEqual({ ok: false, mismatch: 'output' });
-});
-
 test('reconnect over adopted FakeCore preserves core identity, pid, startToken, address and continuous output', async () => {
   const core = isolatedCore();
   const legacy = new FakeCore();
@@ -459,7 +296,7 @@ test('reconnect over adopted FakeCore preserves core identity, pid, startToken, 
   legacy.terminals.set('t1', term);
   await legacy.listen(core.socket);
   try {
-    const capture = async (): Promise<ReconnectContinuitySnapshot> => {
+    const capture = async () => {
       const takeover = await core.takeoverState();
       if (takeover.phase !== 'adopted-legacy') throw new Error(`unexpected phase ${takeover.phase}`);
       const { conn } = await dialWithHello(core.socket);
@@ -488,7 +325,10 @@ test('reconnect over adopted FakeCore preserves core identity, pid, startToken, 
     // Program continues producing output on the same terminal.
     term.screen += 'step-2\n';
     const after = await capture();
-    expect(verifyReconnectContinuity(before, after)).toEqual({ ok: true });
+    expect(after).toEqual({
+      ...before,
+      output: 'boot\nstep-1\nstep-2\n',
+    });
   } finally {
     legacy.close();
     await core.close();

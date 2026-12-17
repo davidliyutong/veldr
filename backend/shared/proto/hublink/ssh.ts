@@ -97,21 +97,10 @@ export function sshHubArgs(subcommand: RemoteHubSubcommand, opts: SshDialOptions
   return ['-T', ...sshControlArgs(opts), '--', opts.target, remoteSh(remoteHubCommand(subcommand, opts))];
 }
 
-/** Builds the remote POSIX shell script that runs `<slug> dial [--instance X]`. */
-export function remoteDialCommand(opts: Pick<SshDialOptions, 'bin' | 'instance'> = {}): string {
-  return remoteHubCommand('dial', opts);
-}
-
-/** Builds the complete argument list passed to `ssh`. `--` precedes target so
- * ssh never interprets a target starting with `-` as an option. */
-export function sshDialArgs(opts: SshDialOptions): string[] {
-  return sshHubArgs('dial', opts);
-}
-
 /** Spawns system `ssh` running `<slug> dial [--instance X]` and wraps its
  * stdin/stdout as a single-pipe hublink L0 Transport. */
 export function sshTransport(opts: SshTransportOptions): SshTransport {
-  const args = sshDialArgs(opts);
+  const args = sshHubArgs('dial', opts);
   const proc = spawn(opts.sshBin ?? 'ssh', args, {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,

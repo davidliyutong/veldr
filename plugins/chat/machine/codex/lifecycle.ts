@@ -11,10 +11,15 @@ import type { Message } from './protocol.ts';
  * - 'drain': keep queued prompts and immediately drain the front message (Delivery.Interrupt) */
 export type InterruptQueuePolicy = 'cancel' | 'keep' | 'drain';
 
-/** Delivery state of a mid-turn turn/steer request on an active prompt turn:
+/** An in-flight steer whose turn/steer RPC reply has not yet settled:
  * - 'sending': turn/steer sent, RPC reply not yet read;
- * - 'accepted': server accepted the steer, userMessage echo not yet seen. */
-export type Steer = { readonly msg: Message; readonly state: 'sending' | 'accepted' };
+ * - 'cancelling': cancel() was called while turn/steer was in flight; a server
+ *   rejection withdraws the steer as Cancelled instead of starting a new turn. */
+export type InFlightSteer = { readonly msg: Message; readonly state: 'sending' } | { readonly msg: Message; readonly state: 'cancelling' };
+
+/** Delivery state of a mid-turn turn/steer request on an active prompt turn:
+ * in-flight ('sending' | 'cancelling') or 'accepted' (server accepted, echo pending). */
+export type Steer = InFlightSteer | { readonly msg: Message; readonly state: 'accepted' };
 
 /** Mutually exclusive single-turn states of a Codex session. */
 export type CodexTurn =
@@ -56,7 +61,7 @@ export interface CompletedCodexTurn {
   /** Accepted steers whose echo was not seen before turn completion (to be told Taken). */
   readonly taken: readonly Message[];
   /** Steers whose turn/steer RPC reply has not arrived yet (settled by their own RPC). */
-  readonly unanswered: readonly Message[];
+  readonly unanswered: readonly InFlightSteer[];
   readonly interruptPolicy: InterruptQueuePolicy;
 }
 
@@ -117,6 +122,16 @@ export function setCodexTurnInterruptPolicy(turn: CodexTurn, policy: InterruptQu
   return { ...turn, interruptPolicy: policy };
 }
 
+/** Cancels the active turn with the given queue policy and marks every
+ * in-flight ('sending') steer as 'cancelling' so a subsequent server rejection
+ * withdraws it instead of starting a new turn. */
+export function cancelCodexTurn(turn: CodexTurn, policy: 'cancel' | 'keep'): CodexTurn {
+  if (turn.kind === 'idle') return turn;
+  if (turn.kind === 'compact') return { ...turn, interruptPolicy: policy };
+  const steers = turn.steers.map((s) => (s.state === 'sending' ? { msg: s.msg, state: 'cancelling' as const } : s));
+  return { ...turn, interruptPolicy: policy, steers };
+}
+
 /** Appends a mid-turn steered message in 'sending' state onto an active prompt turn. */
 export function recordCodexTurnSteer(turn: CodexTurn, msg: Message): CodexTurn {
   if (turn.kind !== 'prompt') return turn;
@@ -135,14 +150,20 @@ export function acceptCodexTurnSteer(turn: CodexTurn, messageId: string): { read
   return { next: { ...turn, steers }, matched: true };
 }
 
-/** Removes a steered message by id from an active prompt turn when turn/steer fails.
- * Returns removed=false if the turn already ended or an echo already consumed it. */
-export function rejectCodexTurnSteer(turn: CodexTurn, messageId: string): { readonly next: CodexTurn; readonly removed: boolean } {
-  if (turn.kind !== 'prompt') return { next: turn, removed: false };
+/** Removes an in-flight steered message by id from an active prompt turn when
+ * turn/steer fails, returning its prior delivery state ('sending' or
+ * 'cancelling'), or 'none' if the turn already ended or an echo consumed it. */
+export function rejectCodexTurnSteer(
+  turn: CodexTurn,
+  messageId: string,
+): { readonly next: CodexTurn; readonly outcome: 'none' | 'sending' | 'cancelling' } {
+  if (turn.kind !== 'prompt') return { next: turn, outcome: 'none' };
   const idx = turn.steers.findIndex((s) => s.msg.message === messageId);
-  if (idx < 0) return { next: turn, removed: false };
+  if (idx < 0) return { next: turn, outcome: 'none' };
+  const entry = turn.steers[idx]!;
+  if (entry.state === 'accepted') return { next: turn, outcome: 'none' };
   const steers = [...turn.steers.slice(0, idx), ...turn.steers.slice(idx + 1)];
-  return { next: { ...turn, steers }, removed: true };
+  return { next: { ...turn, steers }, outcome: entry.state };
 }
 
 /** Matches an incoming main-thread userMessage item against the turn's expected
@@ -179,11 +200,11 @@ export function completeCodexTurn(turn: CodexTurn): CompletedCodexTurn {
     return { next: IDLE_CODEX_TURN, wasActive: false, turnId: '', taken: [], unanswered: [], interruptPolicy: 'cancel' };
   }
   const taken: Message[] = [];
-  const unanswered: Message[] = [];
+  const unanswered: InFlightSteer[] = [];
   if (turn.kind === 'prompt') {
     for (const s of turn.steers) {
       if (s.state === 'accepted') taken.push(s.msg);
-      else unanswered.push(s.msg);
+      else unanswered.push(s);
     }
   }
   return {
@@ -244,7 +265,7 @@ export class CodexTurnLifecycle implements ReadonlyCodexTurnLifecycle {
   /** Steers whose turn/steer RPC reply has not yet arrived after their turn
    * ended, keyed by message id. A turn/steer RPC may outlive its turn, so
    * this stays outside the single-turn discriminated union. */
-  private readonly unanswered = new Map<string, Message>();
+  private readonly unanswered = new Map<string, InFlightSteer>();
 
   get state(): CodexTurn {
     return this._state;
@@ -294,6 +315,16 @@ export class CodexTurnLifecycle implements ReadonlyCodexTurnLifecycle {
     this._state = setCodexTurnInterruptPolicy(this._state, policy);
   }
 
+  /** Cancels the active turn (setting its interrupt policy) and marks every
+   * in-flight steer—both on the active turn and still unanswered after a turn
+   * that just ended—as 'cancelling'. */
+  cancel(policy: 'cancel' | 'keep'): void {
+    this._state = cancelCodexTurn(this._state, policy);
+    for (const [id, entry] of this.unanswered) {
+      if (entry.state === 'sending') this.unanswered.set(id, { msg: entry.msg, state: 'cancelling' });
+    }
+  }
+
   recordSteer(msg: Message): void {
     this._state = recordCodexTurnSteer(this._state, msg);
   }
@@ -312,15 +343,20 @@ export class CodexTurnLifecycle implements ReadonlyCodexTurnLifecycle {
     return 'told';
   }
 
-  /** Settles a failed turn/steer RPC reply. Returns true if removed from the
-   * active turn or unanswered map; false if an echo already told it Taken. */
-  rejectSteer(messageId: string): boolean {
+  /** Settles a failed turn/steer RPC reply:
+   * - 'told': echo already arrived and emitted Taken;
+   * - 'sending': removed normally (caller may fall back to starting a turn or queuing);
+   * - 'cancelling': cancel() raced with the steer (caller withdraws as Cancelled). */
+  rejectSteer(messageId: string): 'told' | 'sending' | 'cancelling' {
     const res = rejectCodexTurnSteer(this._state, messageId);
-    if (res.removed) {
+    if (res.outcome !== 'none') {
       this._state = res.next;
-      return true;
+      return res.outcome;
     }
-    return this.unanswered.delete(messageId);
+    const entry = this.unanswered.get(messageId);
+    if (!entry) return 'told';
+    this.unanswered.delete(messageId);
+    return entry.state;
   }
 
   matchUserMessage(
@@ -334,7 +370,7 @@ export class CodexTurnLifecycle implements ReadonlyCodexTurnLifecycle {
   complete(): Omit<CompletedCodexTurn, 'next' | 'unanswered'> {
     const res = completeCodexTurn(this._state);
     this._state = res.next;
-    for (const m of res.unanswered) this.unanswered.set(m.message, m);
+    for (const entry of res.unanswered) this.unanswered.set(entry.msg.message, entry);
     return { wasActive: res.wasActive, turnId: res.turnId, taken: res.taken, interruptPolicy: res.interruptPolicy };
   }
 }

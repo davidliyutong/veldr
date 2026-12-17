@@ -913,9 +913,9 @@ export function setViewFields(layout: Layout, key: string, fields: Extra): Layou
   return replaceView(layout, key, leaf, { ...leaf.view, ...fields, id: leaf.view.id, plugin: leaf.view.plugin, kind: leaf.view.kind });
 }
 
-/** Makes a plugin's pane another view in its place (a scratchpad saved as
- * a file becomes its editor): its id stays, so does its place, focus and
- * history; its other fields are view's. */
+/** Makes a plugin's pane another view in its place (a text editor opening a
+ * SQLite file becomes a database viewer): its id stays, so does its place,
+ * focus and history; its other fields are view's. */
 export function setViewKind(
   layout: Layout,
   key: string,

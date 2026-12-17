@@ -18,37 +18,37 @@ const unsupported = async (): Promise<never> => {
 const STOP = { grace: 2000, term: 5000 };
 
 /** Mutually exclusive single-turn phases of a Pi session. */
-export type PiTurn =
+type PiTurn =
   | { readonly kind: 'idle' }
   | { readonly kind: 'running'; readonly stopReason: string; readonly message: string }
   | { readonly kind: 'cancelling'; readonly message: string };
 
 const IDLE_PI_TURN: Extract<PiTurn, { kind: 'idle' }> = { kind: 'idle' };
 
-export function createPiTurn(): PiTurn {
+function createPiTurn(): PiTurn {
   return IDLE_PI_TURN;
 }
 
-export function beginPiTurn(message: string = randomUUID()): Extract<PiTurn, { kind: 'running' }> {
+function beginPiTurn(message: string = randomUUID()): Extract<PiTurn, { kind: 'running' }> {
   return { kind: 'running', stopReason: 'end_turn', message };
 }
 
-export function rotatePiTurnMessage(turn: PiTurn, message: string = randomUUID()): PiTurn {
+function rotatePiTurnMessage(turn: PiTurn, message: string = randomUUID()): PiTurn {
   if (turn.kind === 'idle') return turn;
   return { ...turn, message };
 }
 
-export function notePiTurnStopReason(turn: PiTurn, stopReason: string): PiTurn {
+function notePiTurnStopReason(turn: PiTurn, stopReason: string): PiTurn {
   if (turn.kind !== 'running') return turn;
   return { ...turn, stopReason };
 }
 
-export function beginPiTurnCancel(turn: PiTurn): PiTurn {
+function beginPiTurnCancel(turn: PiTurn): PiTurn {
   if (turn.kind !== 'running') return turn;
   return { kind: 'cancelling', message: turn.message };
 }
 
-export function finishPiTurn(turn: PiTurn): { readonly next: Extract<PiTurn, { kind: 'idle' }>; readonly reason: string } | null {
+function finishPiTurn(turn: PiTurn): { readonly next: Extract<PiTurn, { kind: 'idle' }>; readonly reason: string } | null {
   if (turn.kind === 'idle') return null;
   return { next: IDLE_PI_TURN, reason: turn.kind === 'cancelling' ? 'cancelled' : turn.stopReason };
 }

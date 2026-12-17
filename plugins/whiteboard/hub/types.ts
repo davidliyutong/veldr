@@ -1,12 +1,11 @@
-// Whiteboard domain types, bounds, schemas, and conflict error (PLAN.md §11.3).
+// Whiteboard domain types, bounds and schemas.
 // Node-only: runs in both Bun and Electron's Node hub hosts.
 import { z } from '../../../backend/shared/vendor/zod.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
 
 import { WHITEBOARD_MAX_TITLE_CHARS, type WorkspaceRef, type WhiteboardSummary } from '../shared/contract.ts';
 export { WHITEBOARD_MAX_TITLE_CHARS, sanitizeTitle, type WorkspaceRef, type WhiteboardSummary } from '../shared/contract.ts';
 
-/** Hard per-save payload cap (16 MiB). */
+/** Hard cap on a board's stored scene (16 MiB). */
 export { WHITEBOARD_MAX_PAYLOAD_BYTES } from '../shared/contract.ts';
 /** Defensive cap on total whiteboards per hub database. */
 export const WHITEBOARD_MAX_BOARDS = 500;
@@ -16,6 +15,8 @@ export const WHITEBOARD_MAX_WORKSPACES_PER_BOARD = 64;
 export const WHITEBOARD_MAX_META_BODY_BYTES = 64 * 1024;
 
 const BOARD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+/** Excalidraw names an image by its SHA-1 or a random id. */
+const FILE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const WORKSPACE_REF_RE = /^[^\x00-\x1f\x7f]{1,128}$/;
 
 export interface WhiteboardData {
@@ -47,10 +48,11 @@ export interface CreateBoardInput {
   nowMs?: number;
 }
 
+/** A scene write of a board's live session (live.ts), the only writer of
+ * scenes: version is the one it read or last wrote. */
 export interface SaveBoardInput {
   version: number;
-  title?: string;
-  data?: WhiteboardData;
+  data: WhiteboardData;
   nowMs?: number;
 }
 
@@ -83,6 +85,8 @@ export type DeleteBoardResult = { ok: true; id: string } | { ok: false; reason: 
 export interface WhiteboardPersistence {
   list(filter?: WhiteboardListFilter): Promise<WhiteboardSummary[]>;
   get(id: string): Promise<WhiteboardRecord | undefined>;
+  /** The board without its scene. */
+  summary(id: string): Promise<WhiteboardSummary | undefined>;
   create(input: CreateBoardInput): Promise<CreateBoardResult>;
   save(id: string, input: SaveBoardInput): Promise<SaveBoardResult>;
   setWorkspaces(id: string, input: BindWorkspacesInput): Promise<BindWorkspacesResult>;
@@ -93,25 +97,12 @@ export interface WhiteboardPersistence {
   close?(): Promise<void>;
 }
 
-/** Raised when a save arrives with a stale optimistic concurrency version.
- * Carries the current server version in the 409 response body. */
-export class VersionConflictFail extends Fail {
-  readonly currentVersion: number;
-  readonly updatedAt: number;
-
-  constructor(currentVersion: number, updatedAt: number) {
-    super('version_conflict', 409, `whiteboard version conflict (current version: ${currentVersion})`);
-    this.currentVersion = currentVersion;
-    this.updatedAt = updatedAt;
-  }
-
-  override body(): { error: string; message: string; version: number; updatedAt: number } {
-    return { ...super.body(), version: this.currentVersion, updatedAt: this.updatedAt };
-  }
-}
-
 export function isValidBoardId(id: string): boolean {
   return BOARD_ID_RE.test(id);
+}
+
+export function isValidFileId(id: string): boolean {
+  return FILE_ID_RE.test(id);
 }
 
 export const workspaceRefSchema = z.object({
@@ -136,18 +127,15 @@ export const createBoardBodySchema = z.object({
   workspaces: z.array(workspaceRefSchema).max(WHITEBOARD_MAX_WORKSPACES_PER_BOARD).optional(),
 });
 
-export const saveBoardBodySchema = z
+/** An image of a board (Excalidraw's BinaryFileData). */
+export const boardFileSchema = z
   .object({
-    version: z.number().int().min(1),
-    title: z
-      .string()
-      .max(WHITEBOARD_MAX_TITLE_CHARS * 2)
-      .optional(),
-    data: whiteboardDataSchema.optional(),
+    id: z.string().regex(FILE_ID_RE),
+    mimeType: z.string().max(128),
+    dataURL: z.string().startsWith('data:'),
+    created: z.number(),
   })
-  .refine((v) => v.title !== undefined || v.data !== undefined, {
-    message: 'at least one of title or data must be provided',
-  });
+  .passthrough();
 
 export const renameBoardBodySchema = z.object({
   title: z.string().max(WHITEBOARD_MAX_TITLE_CHARS * 2),

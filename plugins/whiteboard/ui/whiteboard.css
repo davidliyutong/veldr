@@ -11,7 +11,7 @@
   background: var(--bg);
 }
 
-/* Beside the title: whether what is drawn is saved, and as which version. */
+/* Beside the title: who draws, when this window may only look. */
 .whiteboard-status {
   flex: none;
   display: inline-flex;
@@ -27,15 +27,8 @@
   width: var(--ic-sm);
   height: var(--ic-sm);
 }
-.whiteboard-status:is(
-  [data-save-state='conflict'],
-  [data-save-state='too_large'],
-  [data-save-state='unconfirmed'],
-  [data-save-state='error']
-) {
-  color: var(--error);
-}
-.whiteboard-status[data-save-state='dirty'] {
+.whiteboard-status[data-drawer='offline'],
+.whiteboard-status[data-drawer='unsaved'] {
   color: var(--warning);
 }
 

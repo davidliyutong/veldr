@@ -2,7 +2,7 @@
 // and close-reason classification helpers.
 import { spawn } from 'node:child_process';
 import tls from 'node:tls';
-import { remoteHubCommand, sshHubArgs, type HublinkSession, type Transport } from '../../../backend/shared/proto/hublink/index';
+import { sshHubArgs, type HublinkSession, type Transport } from '../../../backend/shared/proto/hublink/index';
 // The WSS client directly: the transports' barrel pulls in WebRTC.
 import { connectWssTransport, WssTransportError } from '../../../backend/shared/proto/hublink-transports/wss';
 import { isValidSpkiPin, isValidWssHubUrl, type KnownHubAddress } from '@workspace/desktop-contract';
@@ -126,19 +126,14 @@ export async function dialWss(address: Extract<KnownHubAddress, { kind: 'wss' }>
 
 // ---- SSH Pairing (`<slug> pair --instance X`) ----
 
-/** Builds the remote POSIX shell script running `<slug> pair [--instance X]`. */
-export function remotePairCommand(opts: { bin?: string; instance?: string } = {}): string {
-  return remoteHubCommand('pair', opts);
-}
-
-/** Builds the argv list passed to system `ssh` for `<slug> pair [--instance X]`. */
-export function sshPairArgs(opts: { target: string; instance?: string; controlDir?: string; bin?: string }): string[] {
-  return sshHubArgs('pair', { target: opts.target, instance: opts.instance, controlDir: opts.controlDir, bin: opts.bin });
-}
-
 /** Default runner executing system `ssh` `<slug> pair` with `{ pubkey, name, deviceClass }` on stdin. */
 export function runSystemSshPair(opts: Parameters<SshPairRunner>[0]): Promise<SshPairCommandResult> {
-  const args = sshPairArgs(opts);
+  const args = sshHubArgs('pair', {
+    target: opts.target,
+    instance: opts.instance,
+    controlDir: opts.controlDir,
+    bin: opts.bin,
+  });
   const timeoutMs = opts.timeoutMs ?? DEFAULT_PAIR_TIMEOUT_MS;
   return new Promise<SshPairCommandResult>((resolveResult) => {
     let stdout = '';

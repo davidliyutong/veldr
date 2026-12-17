@@ -17,9 +17,6 @@ export interface UnsavedGuard {
   save(): Promise<boolean>;
   /** Changes even when a dirty document stays dirty. */
   revision?(): number;
-  /** Its text outlives the page (a scratchpad's, in the browser's storage):
-   * closing its pane asks, leaving the page or quitting does not. */
-  kept?: boolean;
   /** Canonical resource URI (file://, git-index://, whiteboard://) shared across
    * panes displaying the same WorkingCopy, used to deduplicate prompts and skip
    * prompting when another open pane still holds the dirty buffer. */
@@ -40,7 +37,7 @@ export function setUnsaved(m: string, pane: string, guard: UnsavedGuard | undefi
   const prev = guards.get(k)?.guard;
   if (guard) guards.set(k, { m, pane, guard });
   else guards.delete(k);
-  if (!!prev !== !!guard || prev?.resource !== guard?.resource || prev?.kept !== guard?.kept) {
+  if (!!prev !== !!guard || prev?.resource !== guard?.resource) {
     for (const fn of unsavedListeners) fn();
   }
 }
@@ -52,8 +49,8 @@ export function onUnsavedChange(fn: () => void): () => void {
   return () => unsavedListeners.delete(fn);
 }
 
-/** Every pane of the page with unsaved changes that leaving the page would
- * lose (not kept): its machine and key, deduplicated by shared resource URI. */
+/** Every pane of the page with unsaved changes: its machine and key,
+ * deduplicated by shared resource URI. */
 export interface LocatedGuard {
   m: string;
   pane: string;
@@ -64,7 +61,6 @@ export function allUnsaved(include?: (m: string, pane: string) => boolean): Loca
   const seen = new Set<string>();
   const out: LocatedGuard[] = [];
   for (const { m, pane, guard: g } of guards.values()) {
-    if (g.kept) continue;
     if (include && !include(m, pane)) continue;
     if (g.resource) {
       if (seen.has(g.resource)) continue;
@@ -98,9 +94,8 @@ export function unsavedPanes(m: string, panes: readonly string[]): UnsavedGuard[
   return out;
 }
 
-/** Whether any pane on the page has unsaved changes that leaving the page
- * would lose. */
-export const anyUnsaved = () => [...guards.values()].some(({ guard }) => !guard.kept);
+/** Whether any pane on the page has unsaved changes. */
+export const anyUnsaved = () => guards.size > 0;
 
 // A confirmation covers these exact revisions. A successful save can
 // remove entries. A new guard or another edit needs its own decision.

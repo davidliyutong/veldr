@@ -14,7 +14,7 @@ import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { makeRun, type Dirs } from '#shared/host/hostdirs.ts';
 import { HCCode } from '#shared/proto/agentproto/index.ts';
-import { decideCoreStart, probeCoreTakeover } from '../coretakeover.ts';
+import { prepareCoreSocket } from '../coresocket.ts';
 import { carriedFile, ExecutableFile, type Carried } from '../exefile.ts';
 import { tryLock, unlock } from '../sys/fs.ts';
 import { removeExitRecords, stopHolderAt } from './holder.ts';
@@ -120,22 +120,9 @@ export class InternalCore {
     makeRun(this.o.dirs.run);
     await this.lock();
     try {
-      // Never start a parallel internal core (or touch pty-holder / hc.sock)
-      // while a legacy herdr-core or inconclusive owner occupies hc.sock.
-      const takeover = await probeCoreTakeover(this.o.socket, {
-        hostedHere: false,
-        hasHolders: false,
-        timeoutMs: 1000,
-      });
-      const decision = decideCoreStart(takeover, 'internal', {
-        internalEmbedded: true,
-        internalAvailable: true,
-        allowAdopt: false,
-      });
-      if (decision.action !== 'start') {
-        const reason = decision.action === 'refuse-occupied' ? decision.reason : decision.kind;
-        throw new Fail(HCCode.StartFailed, 409, `terminal core socket is occupied (${reason})`);
-      }
+      // Reject an occupied socket (live core or inconclusive occupant) before
+      // touching pty-holder or pruning exec sockets.
+      await prepareCoreSocket(this.o.socket);
       const bin = await this.binary();
       if (!bin) throw new Fail(HCCode.NotInstalled, 400, 'pty-holder is not installed');
       await this.pruneExec();

@@ -90,7 +90,7 @@ export const WriteDenyReason = {
   Transactions: 'transactions',
   /** Table has no unique, non-null row identity for single-row writes. */
   NoPrimaryKey: 'no_primary_key',
-  /** SQLite virtual table cannot guarantee safe row-level mutations. */
+  /** SQLite virtual table or its backing shadow table cannot guarantee safe row-level mutations. */
   VirtualTable: 'virtual_table',
   /** MongoDB time-series or capped collection restricts mutations. */
   UnsupportedCollection: 'unsupported_collection',
@@ -266,6 +266,20 @@ export interface QueryRowsInput {
   filters?: RowFilter[];
   sort?: RowSort[];
 }
+
+export const INT64_MIN = -9223372036854775808n;
+export const INT64_MAX = 9223372036854775807n;
+const CANONICAL_INT64_RE = /^(?:0|-?[1-9]\d{0,18})$/;
+
+/** Parses a canonical signed 64-bit decimal integer string (no leading zeroes or `-0`). */
+export function parseSignedInt64(v: unknown): bigint | undefined {
+  if (typeof v !== 'string' || !CANONICAL_INT64_RE.test(v)) return undefined;
+  const n = BigInt(v);
+  return n >= INT64_MIN && n <= INT64_MAX ? n : undefined;
+}
+
+/** Whether `v` is a canonical signed 64-bit decimal integer string. */
+export const isSignedInt64Literal = (v: unknown): v is string => parseSignedInt64(v) !== undefined;
 
 export interface QueryRowsResult {
   fileId?: string;

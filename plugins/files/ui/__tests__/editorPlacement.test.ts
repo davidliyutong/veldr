@@ -5,6 +5,7 @@ import * as L from '@host/layout';
 import { actions } from '@host/workspace';
 import { type FakeHub, settle, terminalWorkspace } from '@test/hub';
 import { definePlugins } from '../../../../renderer/src/plugin-host/registry';
+import { fileCopyUri, workingCopies } from '../../../../renderer/src/editor/workingCopy';
 import { useTree } from '../tree';
 import { openEditor, openToSide } from '../ops';
 import { filesApi } from '../api';
@@ -43,6 +44,22 @@ describe('opening files', () => {
     await openEditor('a', '/home/u/w1/b.go');
     expect(editorTabs()).toHaveLength(4);
     expect(ws().selected).toBe(1);
+  });
+
+  it('keeps a preview with unsaved edits when another split holds the same file', async ({ onTestFinished }) => {
+    await openEditor('a', '/home/u/w1/a.go', { preview: true });
+    const preview = L.pluginViews(ws(), 'files', 'editor')[0].view;
+    hub.model.mutate('a', (l) =>
+      L.splitPane(l, L.viewKey(preview.id), 'horizontal', { view: { id: 'kept', plugin: 'files', kind: 'editor', path: preview.path } }),
+    );
+    const uri = fileCopyUri('a', '/home/u/w1/a.go');
+    for (const pane of [L.viewKey(preview.id), 'view:kept']) {
+      const { copy, release } = workingCopies.acquire({ uri, m: 'a', path: '/home/u/w1/a.go', name: 'a.go' }, pane);
+      copy.updateContent({ dirty: true, hydrated: true });
+      onTestFinished(() => release({ keepIfDirty: false }));
+    }
+    await openEditor('a', '/home/u/w1/b.go', { preview: true });
+    expect(editorTabs()).toEqual([['s1'], ['editor:/home/u/w1/a.go', 'editor:/home/u/w1/a.go'], ['editor:/home/u/w1/b.go']]);
   });
 
   it("opens what a terminal's command asks for in editors to keep, in that terminal's workspace", async () => {

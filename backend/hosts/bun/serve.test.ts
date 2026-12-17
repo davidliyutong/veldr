@@ -281,13 +281,14 @@ describe('serve', () => {
             headers: { Host: host },
           });
           expect(states.status).toBe(200);
+          // No device-class gate: under --machine none, mobile receives the same 404 unknown as desktop.
           const files = await sendHublinkRequest(session, {
             method: 'GET',
             url: `https://${host}/api/m/local/list?path=/`,
             headers: { Host: host },
           });
-          expect(files.status).toBe(403);
-          expect(((await files.json()) as { error: string }).error).toBe('device_class_denied');
+          expect(files.status).toBe(404);
+          expect(((await files.json()) as { error: string }).error).toBe('unknown');
         } finally {
           session.close();
         }

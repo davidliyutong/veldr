@@ -10,8 +10,13 @@
 //
 // Removing a hub forgets what the modules keep in its scope
 // (forgetClientScope): each module that keeps something registers how
-// (onForgetClientScope). Clients load persistent owners before removal,
-// even if the user never opens the corresponding view in this session.
+// (onForgetClientScope), and the removal is broadcast to other windows of this
+// client so they run the same forget and any window showing that hub leaves it.
+// Clients load persistent owners before removal, even if the user never opens
+// the corresponding view in this session.
+import { APP_SLUG } from './brand';
+
+export type ForgetOrigin = 'local' | 'remote';
 
 let current = '';
 let lifetime = new AbortController();
@@ -20,10 +25,38 @@ let lifetime = new AbortController();
 export function clientScopeSignal(): AbortSignal {
   return lifetime.signal;
 }
-const forgetters = new Set<(scope: string) => void>();
+const forgetters = new Set<(scope: string, origin: ForgetOrigin) => void>();
 
 /** The separator after a scope in a key: no id holds it. */
 const SEP = '\u001f';
+
+let scopeChannel: BroadcastChannel | undefined;
+let scopeChannelUnavailable = false;
+
+function applyForget(scope: string, origin: ForgetOrigin): void {
+  if (scope === current) setClientScope('');
+  for (const forget of [...forgetters]) forget(scope, origin);
+}
+
+function getScopeChannel(): BroadcastChannel | undefined {
+  if (scopeChannel || scopeChannelUnavailable) return scopeChannel;
+  if (typeof BroadcastChannel === 'undefined') {
+    scopeChannelUnavailable = true;
+    return undefined;
+  }
+  try {
+    scopeChannel = new BroadcastChannel(`${APP_SLUG}:client-scope`);
+    scopeChannel.onmessage = (ev: MessageEvent<unknown>) => {
+      const data = ev.data as { scope?: unknown } | null;
+      if (!data || typeof data !== 'object' || typeof data.scope !== 'string' || !data.scope) return;
+      applyForget(data.scope, 'remote');
+    };
+    return scopeChannel;
+  } catch {
+    scopeChannelUnavailable = true;
+    return undefined;
+  }
+}
 
 /** The scope in use; '' for none. */
 export function clientScope(): string {
@@ -33,6 +66,7 @@ export function clientScope(): string {
 /** Sets the scope in use (the client's switch of hub; '' for none): what
  * the modules keep under another stays apart. */
 export function setClientScope(scope: string): void {
+  if (scope) getScopeChannel();
   if (current === scope) return;
   const previous = lifetime;
   lifetime = new AbortController();
@@ -51,14 +85,19 @@ export function inClientScope(key: string, scope: string): boolean {
 }
 
 /** Registers how a module forgets what it keeps in a scope. */
-export function onForgetClientScope(forget: (scope: string) => void): () => void {
+export function onForgetClientScope(forget: (scope: string, origin: ForgetOrigin) => void): () => void {
   forgetters.add(forget);
   return () => forgetters.delete(forget);
 }
 
-/** Forgets what every module keeps in scope (a hub removed). */
+/** Forgets what every module keeps in scope (a hub removed) and notifies peer
+ * windows of this client. */
 export function forgetClientScope(scope: string): void {
   if (!scope) return;
-  if (scope === current) setClientScope('');
-  for (const forget of [...forgetters]) forget(scope);
+  applyForget(scope, 'local');
+  try {
+    getScopeChannel()?.postMessage({ scope });
+  } catch {
+    // Ignore channel send errors.
+  }
 }

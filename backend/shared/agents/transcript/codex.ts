@@ -385,7 +385,7 @@ function codexItem(it: Obj, o: LineOut): void {
       break;
     }
     case 'todolist': {
-      const entries = planEntries(asArr(it.items), 'text', o);
+      const entries = planEntries(asArr(it.items), 'text', o, { acceptCompletedBool: true });
       if (entries) o.update({ sessionUpdate: 'plan', entries });
       break;
     }
@@ -626,7 +626,7 @@ function codexCall(name: string, id: string, a: Obj | null, args: string, o: Lin
       break;
     }
     case 'update_plan': {
-      const entries = planEntries(asArr(a?.plan), 'step', o);
+      const entries = planEntries(asArr(a?.plan), 'step', o, { acceptCompletedBool: true });
       if (entries) o.update({ sessionUpdate: 'plan', entries });
       break;
     }

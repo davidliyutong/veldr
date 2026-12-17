@@ -40,10 +40,10 @@ export type SessionMuxOptions = Omit<MuxOptions, 'role' | 'singlePipe' | 'maxFra
 
 export interface ClientSessionOptions {
   readonly hello: Hello;
-  /** Client static X25519 keypair (required for Noise IK). */
-  readonly staticKeyPair?: X25519KeyPair;
-  /** Server's pinned static X25519 public key (32 bytes; required for Noise IK). */
-  readonly serverStaticPubKey?: Uint8Array;
+  /** Client static X25519 keypair for Noise IK. */
+  readonly staticKeyPair: X25519KeyPair;
+  /** Server's pinned static X25519 public key (32 bytes) for Noise IK. */
+  readonly serverStaticPubKey: Uint8Array;
   /** Deterministic ephemeral keypair override for test vectors only. */
   readonly ephemeralKeyPair?: X25519KeyPair;
   /** Handshake timeout in milliseconds. Default: 15000. */
@@ -53,10 +53,10 @@ export interface ClientSessionOptions {
 
 export interface ServerSessionOptions {
   readonly hello: Hello;
-  /** Server's static X25519 keypair (required for Noise IK). */
-  readonly staticKeyPair?: X25519KeyPair;
-  /** Static pubkey lookup against paired_devices (required for Noise IK). */
-  readonly lookupDevice?: LookupDevice;
+  /** Server's static X25519 keypair for Noise IK. */
+  readonly staticKeyPair: X25519KeyPair;
+  /** Static pubkey lookup against paired_devices for Noise IK. */
+  readonly lookupDevice: LookupDevice;
   /** Deterministic ephemeral keypair override for test vectors only. */
   readonly ephemeralKeyPair?: X25519KeyPair;
   /** Handshake timeout in milliseconds. Default: 15000. */
@@ -218,21 +218,7 @@ export async function openClientSession(transport: Transport, opts: ClientSessio
       ),
     );
   }
-  if (!opts.staticKeyPair || !opts.serverStaticPubKey) {
-    throw abortHandshake(
-      transport,
-      'missing noise keys',
-      new HublinkHandshakeError('handshake_failed', 'Noise IK requires staticKeyPair and serverStaticPubKey'),
-    );
-  }
-  // Never carry a plaintext verifyKey inside a Noise hello; remote mode derives it from handshake hash.
-  const helloWithoutKey: Hello = {
-    proto: opts.hello.proto,
-    api: opts.hello.api,
-    caps: opts.hello.caps,
-    build: opts.hello.build,
-  };
-  const clientHelloBytes = encodeHello(helloWithoutKey);
+  const clientHelloBytes = encodeHello(opts.hello);
 
   const noise = new NoiseIKInitiator({
     staticKeyPair: opts.staticKeyPair,
@@ -317,13 +303,6 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
         'handshake_failed',
         'hublink L2 session requires a Noise IK transport; stdio uses the L1 multiplexer directly',
       ),
-    );
-  }
-  if (!opts.staticKeyPair || !opts.lookupDevice) {
-    throw abortHandshake(
-      transport,
-      'missing server noise config',
-      new HublinkHandshakeError('handshake_failed', 'Noise IK server requires staticKeyPair and lookupDevice'),
     );
   }
 

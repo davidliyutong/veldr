@@ -25,6 +25,8 @@ import * as L from '@host/layout';
 import { resumeArgv } from '@workspace/client-core/agents';
 import { resumeInTerminal, sessionTerminal } from '../agentTerminal';
 import { canContinueInTerminal, continueInTerminal, HANDOFF_SETTLE_MS } from '../handoff';
+import { chatPlugin } from '..';
+import { PluginHost } from '../../../../renderer/src/plugin-host/platform';
 import { actions } from '@host/workspace';
 import { chatTarget } from '../../../agents/ui/ContinueInChat';
 import { replaceTerminal, resumeSession } from '@host/restore';
@@ -421,5 +423,52 @@ describe('a chat continued in a terminal', () => {
     expect(chats.requests.at(-1)).toBe(`POST /api/m/m/p/chat/handoff?chat=${CHAT}`);
     expect(runs(hub)).toEqual([]);
     expect(L.focusedPane(model.layout('m')!)).toBe('b');
+  });
+
+  it('finishes settleHandoff early and releases the claim when the write context invalidates', async () => {
+    await setup();
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      await continueInTerminal('m', VIEW);
+      await settle();
+      expect(chats.requests).toHaveLength(2);
+      expect(timers.mock.calls.some((c) => c[1] === HANDOFF_SETTLE_MS)).toBe(true);
+
+      // Disconnect and reconnect invalidates the original write context -> claim releases immediately without waiting 15s.
+      useStore.setState({ connected: false });
+      useStore.setState({ connected: true });
+
+      chats.handoff = () => new Response('{"error":"handed_off","message":""}', { status: 409 });
+      await continueInTerminal('m', VIEW);
+      await settle();
+      expect(chats.requests).toHaveLength(4);
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
+  it('finishes settleHandoff early and releases the claim when the chat plugin deactivates', async () => {
+    await setup();
+    const host = new PluginHost();
+    host.register({
+      id: 'chat',
+      activate: (ctx) => chatPlugin.activate?.(ctx),
+    });
+    await host.activate('chat');
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      await continueInTerminal('m', VIEW);
+      await settle();
+      expect(chats.requests).toHaveLength(2);
+      expect(timers.mock.calls.some((c) => c[1] === HANDOFF_SETTLE_MS)).toBe(true);
+
+      await host.deactivate('chat');
+      chats.handoff = () => new Response('{"error":"handed_off","message":""}', { status: 409 });
+      await continueInTerminal('m', VIEW);
+      await settle();
+      expect(chats.requests).toHaveLength(4);
+    } finally {
+      timers.mockRestore();
+    }
   });
 });

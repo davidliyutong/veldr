@@ -10,9 +10,11 @@ import { statfs as statfsAsync } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
 import {
+  systemWatchClock,
   WatchScope,
   type CoalescedRunContext,
   type CoalescedTask,
+  type WatchClock,
   type WatchDisposerSlot,
 } from '../../../backend/shared/lib/watch-scheduler.ts';
 import { DirWatches, NETWORK_FS_TYPES, WatchRefused, type DirWatcher } from '../../../backend/machine/dirwatch.ts';
@@ -68,6 +70,7 @@ export interface GitWatchSessionOptions {
   metaThrottleMs?: number;
   worktreeCoalesceMs?: number;
   worktreeThrottleMs?: number;
+  clock?: WatchClock;
 }
 
 interface WatchedRepo {
@@ -96,6 +99,7 @@ export class GitWatchSession {
       metaThrottleMs: GIT_THROTTLE_MS,
       worktreeCoalesceMs: WORKTREE_COALESCE_MS,
       worktreeThrottleMs: WORKTREE_THROTTLE_MS,
+      clock: systemWatchClock,
       platform,
       readTokens: async (abs) => (await readWatchTokens(abs)) as { token: string; refs: string; config: string },
       resolveGitDirs: (abs) => gitDirs(abs),
@@ -132,7 +136,7 @@ export class GitWatchSession {
       return;
     }
 
-    const scope = new WatchScope();
+    const scope = new WatchScope(this.o.clock);
     const w: WatchedRepo = {
       repo,
       abs,

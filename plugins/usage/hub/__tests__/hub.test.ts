@@ -34,7 +34,7 @@ afterEach(async () => {
 
 test('guards', async () => {
   const hub = testHub({
-    features: [usageFeature()],
+    features: [usageFeature({ pricing: fakePricing() })],
     machines: testMachines([sshSpec('x', 'x', 'x', false)]),
     settings: { [SWITCH]: true },
   });
@@ -83,7 +83,8 @@ async function withHub(
     }
   };
   const machines = testMachines([sshSpec('box'), sshSpec('gpu'), sshSpec('far', 'far', 'far', false)], { dial: agentDialer({ serve }) });
-  const st = new Settings('', { modules: hubModules([usageFeature()]) });
+  const pricing = opts.pricing ?? fakePricing();
+  const st = new Settings('', { modules: hubModules([usageFeature({ pricing })]) });
   const audit = memoryAudit();
   const hub = createHub({
     guard: new Guard(),
@@ -94,7 +95,7 @@ async function withHub(
     features: [
       usageFeature({
         offline: opts.offline,
-        pricing: opts.pricing,
+        pricing,
         ...(opts.useEventDriven ? {} : { tickMs: 20 }),
         ...(opts.now ? { now: opts.now } : {}),
         status: () => Promise.reject(new Error('no status pages in tests')),

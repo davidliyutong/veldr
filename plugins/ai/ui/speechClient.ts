@@ -112,11 +112,8 @@ export async function startSpeechSession(
   let silentGain: GainNode | undefined;
   let ws: WebSocket | undefined;
   let lifecycle = createSpeechClientLifecycle();
-  const stoppedStreams = new WeakSet<MediaStream>();
 
   const stopStream = (s: MediaStream) => {
-    if (stoppedStreams.has(s)) return;
-    stoppedStreams.add(s);
     for (const track of s.getTracks()) {
       try {
         track.stop();
@@ -197,9 +194,9 @@ export async function startSpeechSession(
   signal?.addEventListener('abort', onAbort, { once: true });
   const raceAbort = <T>(p: Promise<T>): Promise<T> => (abortPromise ? Promise.race([p, abortPromise]) : p);
 
-  let mediaPromise: Promise<MediaStream>;
+  let resolved: MediaStream;
   try {
-    mediaPromise = getUserMedia({
+    const adoptedMedia = getUserMedia({
       audio: {
         channelCount: 1,
         echoCancellation: true,
@@ -207,38 +204,20 @@ export async function startSpeechSession(
         autoGainControl: true,
       },
       video: false,
+    }).then((s) => {
+      if (lifecycle.phase === 'closed') {
+        stopStream(s);
+        throw abortError();
+      }
+      stream = s;
+      return s;
     });
+    adoptedMedia.catch(() => {});
+    resolved = await raceAbort(adoptedMedia);
+    if (signal?.aborted || lifecycle.phase === 'closed') throw abortError();
   } catch (e) {
     signal?.removeEventListener('abort', onAbort);
-    const name = e instanceof Error ? e.name : '';
-    const code = name === 'NotAllowedError' || name === 'PermissionDeniedError' ? 'mic_denied' : 'mic_unavailable';
-    throw new AiError(code, aiErrorText(new AiError(code, code)));
-  }
-  void mediaPromise.then(
-    (s) => {
-      if (signal?.aborted || lifecycle.phase === 'closed') stopStream(s);
-      else stream = s;
-    },
-    () => {},
-  );
-
-  try {
-    const resolved = await raceAbort(mediaPromise);
-    if (signal?.aborted || lifecycle.phase === 'closed') {
-      stopStream(resolved);
-      signal?.removeEventListener('abort', onAbort);
-      cleanupAll(true);
-      releaseMic();
-      throw abortError();
-    }
-    stream = resolved;
-  } catch (e) {
-    signal?.removeEventListener('abort', onAbort);
-    if (signal?.aborted) {
-      cleanupAll(true);
-      releaseMic();
-      throw abortError();
-    }
+    if (signal?.aborted) throw abortError();
     const name = e instanceof Error ? e.name : '';
     const code = name === 'NotAllowedError' || name === 'PermissionDeniedError' ? 'mic_denied' : 'mic_unavailable';
     throw new AiError(code, aiErrorText(new AiError(code, code)));
@@ -299,7 +278,7 @@ export async function startSpeechSession(
       cleanupAll(false);
     };
 
-    sourceNode = audioCtx.createMediaStreamSource(stream);
+    sourceNode = audioCtx.createMediaStreamSource(resolved);
     workletNode = new AudioWorkletNode(audioCtx, 'ai-pcm-worklet', { numberOfInputs: 1, numberOfOutputs: 1 });
     workletNode.port.onmessage = (ev: MessageEvent<{ pcm?: ArrayBuffer; rms?: number }>) => {
       if (lifecycle.phase !== 'streaming') return;

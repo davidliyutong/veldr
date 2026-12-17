@@ -1,8 +1,9 @@
-// Whiteboard plugin (PLAN.md §11.3): Excalidraw tab backed by hub SQLite
-// storage with local bundled fonts, debounced autosave, version conflict
-// detection, light/dark theme sync, and multi-workspace bindings; a new tab
-// starts on a landing (a new board or a recent one), and a right sidebar
-// panel lists, opens, renames and deletes every board of the hub.
+// Whiteboard plugin: Excalidraw tabs of boards the hub holds and stores in
+// its SQLite database, drawn live in every window that shows them with one
+// window drawing at a time (board.ts), with local bundled fonts, light/dark
+// theme sync and multi-workspace bindings; a new tab starts on a landing (a
+// new board or a recent one), and a right sidebar panel lists, opens,
+// renames and deletes every board of the hub.
 import { createElement } from 'react';
 import { Pencil } from 'lucide-react';
 import { t } from '@host/i18n';
@@ -12,6 +13,7 @@ import { manifestBase } from '@host/manifest';
 import { startRename, WhiteboardHeader } from './Header';
 import { whiteboardManifest } from './manifest';
 import { retainBoardSummaries, openWhiteboardLanding, useWhiteboards } from './state';
+import { dropBoards } from './board';
 import { boardIdOf, WHITEBOARD_OPEN_COMMAND, WHITEBOARD_VIEW } from './view';
 import { WhiteboardPane } from './paneBody';
 import { updatePanelCommand, updatePaneBody } from '@host/registry';
@@ -21,6 +23,7 @@ export let whiteboardPlugin: PluginDef = {
   ...manifestBase(whiteboardManifest),
   activate(ctx) {
     ctx.onDeactivate(retainBoardSummaries());
+    ctx.onDeactivate(dropBoards);
   },
   panels: [{ ...whiteboardManifest.panels[0], component: WhiteboardsPanel }],
   paneViews: {
@@ -31,7 +34,7 @@ export let whiteboardPlugin: PluginDef = {
         const gone = useWhiteboards((s) => !!id && !!s.deleted[id]);
         return gone ? t('whiteboard.deleted') : undefined;
       },
-      // The title, renamed in place, and the board's save state.
+      // The title, renamed in place, and who draws.
       header: WhiteboardHeader,
       startRename,
       menu(m, v) {

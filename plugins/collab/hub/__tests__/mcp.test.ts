@@ -1220,15 +1220,6 @@ describe('agents made, shown, ended and watched', () => {
     expect(status('chat_3')).toBe('idle');
     // Sessions of other clients are not chats': a listing ends none.
     expect(status('lead')).toBe('idle');
-    // An ended session is kept a week (as its messages), then goes with its
-    // agent object when retention prunes closed sessions.
-    r.advance(7 * 24 * 60 * 60_000 + 1);
-    follow('local', [{ id: 'chat_3', state: 'deleted' }], { full: false, stale: false });
-    expect(status('chat_3')).toBe('closed');
-    r.service.store.pruneClosedSessions();
-    expect(r.service.store.getSession('chat_1')).toBeUndefined();
-    expect(r.service.store.getObject('chat_1')).toBeUndefined();
-    expect(status('chat_3')).toBe('closed');
   });
 
   test("any agent's messages go into an agent's work once it is idle; with its wake off they wait for it to check them", async () => {

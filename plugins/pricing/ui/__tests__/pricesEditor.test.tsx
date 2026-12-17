@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { create } from 'zustand';
 import { withTestRoot } from '@test/teardown';
 import { fakeSettingsApi } from '@test/settings';
-import { withPlugins } from '@test/plugins';
+import { flushMicrotasks, withPlugins } from '@test/plugins';
 import { t } from '@host/i18n';
 import { UnpricedModelsService, type UnpricedModelsState } from '@host/services';
 import { serviceRegistry } from '../../../../renderer/src/plugin-host/platform/services';
@@ -77,6 +77,13 @@ describe('PricesEditor', () => {
   const enter = async (el: HTMLInputElement) =>
     act(async () => el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
   const savedPrices = () => useSettings.getState().values['pricing.prices']?.value;
+  const runUndoAction = async (action: { run(): void } | undefined) => {
+    expect(action).toBeDefined();
+    await act(async () => {
+      action!.run();
+      await flushMicrotasks();
+    });
+  };
   const menuOn = async (el: Element) => {
     await act(
       async () => void el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })),
@@ -248,12 +255,7 @@ describe('PricesEditor', () => {
     expect(savedPrices()).toEqual(['a-model 1 1 1']);
 
     const undo = useStore.getState().toasts.find((toast) => toast.kind === 'undo')?.action;
-    expect(undo).toBeDefined();
-    await act(async () => {
-      undo!.run();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    await runUndoAction(undo);
     expect(savedPrices()).toEqual(['a-model 1 1 1', 'b-model 2 2 2']);
   });
 
@@ -270,34 +272,25 @@ describe('PricesEditor', () => {
       });
       return [...useStore.getState().toasts].reverse().find((toast) => toast.kind === 'undo')?.action;
     };
-    const runUndo = async (action: { run(): void } | undefined) => {
-      expect(action).toBeDefined();
-      await act(async () => {
-        action!.run();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-    };
-
     // Delete b-model, then save edits to a-model and add c-model; Undo merges b-model back without clobbering them.
     const undoEdit = await deleteRow(1);
     expect(savedPrices()).toEqual(['a-model 1 1 1']);
     await act(async () => void (await setSetting('pricing.prices', ['a-model 9 9 9', 'c-model 3 3 3'])));
-    await runUndo(undoEdit);
+    await runUndoAction(undoEdit);
     expect(savedPrices()).toEqual(['a-model 9 9 9', 'b-model 2 2 2', 'c-model 3 3 3']);
 
     // If b-model was already re-added before Undo, Undo does not duplicate or overwrite it.
     const undoDup = await deleteRow(1);
     expect(savedPrices()).toEqual(['a-model 9 9 9', 'c-model 3 3 3']);
     await act(async () => void (await setSetting('pricing.prices', ['a-model 9 9 9', 'b-model 7 7 7', 'c-model 3 3 3'])));
-    await runUndo(undoDup);
+    await runUndoAction(undoDup);
     expect(savedPrices()).toEqual(['a-model 9 9 9', 'b-model 7 7 7', 'c-model 3 3 3']);
 
     // If the table is already at MAX_PRICES, Undo fails and reports the full error toast.
     const undoFull = await deleteRow(1);
     const full = Array.from({ length: MAX_PRICES }, (_, i) => `m${i} 1 1 1`);
     await act(async () => void (await setSetting('pricing.prices', full)));
-    await runUndo(undoFull);
+    await runUndoAction(undoFull);
     expect(savedPrices()).toEqual(full);
     expect(
       useStore
@@ -325,11 +318,7 @@ describe('PricesEditor', () => {
     expect(q('[data-prices-editor]')).toBeNull();
     await act(async () => void (await setSetting('pricing.prices', ['a-model 9 9 9', 'c-model 3 3 3'])));
 
-    await act(async () => {
-      undo!.run();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    await runUndoAction(undo);
     expect(savedPrices()).toEqual(['a-model 9 9 9', 'b-model 2 2 2', 'c-model 3 3 3']);
   });
 
@@ -346,15 +335,6 @@ describe('PricesEditor', () => {
       });
       return [...useStore.getState().toasts].reverse().find((toast) => toast.kind === 'undo')?.action;
     };
-    const runUndo = async (action: { run(): void } | undefined) => {
-      expect(action).toBeDefined();
-      await act(async () => {
-        action!.run();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-    };
-
     // Add an incomplete draft row (only model name filled).
     await act(async () => pricesRow().querySelector<HTMLButtonElement>('[data-prices-add]')!.click());
     await fillInput(cell(2, 'model'), 'x-model');
@@ -363,7 +343,7 @@ describe('PricesEditor', () => {
     const undoSaved = await deleteRow(1);
     expect(savedPrices()).toEqual(['a-model 1 1 1', 'b-model 2 2 2']);
     expect(models()).toEqual(['a-model', 'x-model']);
-    await runUndo(undoSaved);
+    await runUndoAction(undoSaved);
     expect(models()).toEqual(['a-model', 'b-model', 'x-model']);
     expect(savedPrices()).toEqual(['a-model 1 1 1', 'b-model 2 2 2']);
 
@@ -390,13 +370,7 @@ describe('PricesEditor', () => {
     });
     expect(models()).toEqual(['a-model', 'b-model']);
     const undo = [...useStore.getState().toasts].reverse().find((toast) => toast.kind === 'undo')?.action;
-    expect(undo).toBeDefined();
-
-    await act(async () => {
-      undo!.run();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    await runUndoAction(undo);
     expect(models()).toEqual(['a-model', 'b-model', 'x-model']);
     expect(savedPrices()).toEqual(['a-model 1 1 1', 'b-model 2 2 2']);
     expect(useStore.getState().toasts.some((toast) => toast.kind === 'error')).toBe(false);
@@ -423,11 +397,7 @@ describe('PricesEditor', () => {
       await act(async () => useStore.setState({ connected: false }));
       await act(async () => useStore.setState({ connected: true }));
 
-      await act(async () => {
-        undo!.run();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+      await runUndoAction(undo);
       expect(savedPrices()).toEqual(['a-model 1 1 1']);
       expect(useStore.getState().toasts.some((toast) => toast.kind === 'error' && toast.msg.includes(t('pricing.prices.undoStale')))).toBe(
         true,

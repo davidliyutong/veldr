@@ -36,7 +36,7 @@ A canonical resource owns its text, undo history, dirty state, disk baseline and
 
 A reload may replace only the revision the user saw. Dismissing a conflict applies only to that disk revision. Failed reads leave conflict actions available. Concurrent initial reads adopt the first hydrated copy. File comparison is read-only to avoid a second writer with an independent conflict decision.
 
-A scratchpad saved to another machine opens there in a new tab because the source pane belongs to its original machine's layout. Keep newer edits in the scratchpad if they arrive during the save. If a disconnect interrupts creation of the pane, open a scratchpad again on that machine in the same browser to recover the local draft.
+Scratchpad panes were removed because drafts lived only in browser-local storage while panes are shared across clients through the hub layout. Converting a scratchpad in place into a file editor on Save As was also a recurring source of data-loss races.
 
 ### Guarded saves
 

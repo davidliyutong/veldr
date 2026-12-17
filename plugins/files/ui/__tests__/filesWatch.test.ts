@@ -440,4 +440,31 @@ describe('polls', () => {
     await vi.advanceTimersByTimeAsync(GONE_GRACE_MS);
     expect(heard.at(-1)).toEqual({ exists: false, size: 0, mtime: 0 });
   });
+
+  it('does not record orphan gone markers for unfollowed paths via noteFile', () => {
+    noteFile('m', '/unfollowed.txt', false);
+    expect(useGoneFiles.getState().gone).toEqual({});
+
+    const off = follow('/followed.txt');
+    noteFile('m', '/followed.txt', false);
+    expect(useGoneFiles.getState().gone).toEqual({ 'm\n/followed.txt': true });
+
+    off();
+    expect(useGoneFiles.getState().gone).toEqual({});
+  });
+
+  it('clears useGoneFiles when the file watch provider deactivates', async () => {
+    const host = createPluginHost({ services: createServiceRegistry() });
+    host.register({
+      id: 'files',
+      activate(ctx) {
+        createFileWatchApi(ctx);
+      },
+    });
+    await host.activate('files');
+    useGoneFiles.setState({ gone: { 'm\n/stale.txt': true } });
+    host.deactivate('files');
+    expect(useGoneFiles.getState().gone).toEqual({});
+    host.reset();
+  });
 });

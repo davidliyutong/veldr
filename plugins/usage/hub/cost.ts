@@ -8,7 +8,7 @@
 // an unchanged machine answers notModified without its rows, and a
 // disabled or offline machine's last report stays in the total until the
 // machine is removed.
-import type { UserPrice } from '../../pricing/shared/index.ts';
+import type { ActivePricing } from '../../pricing/hub/index.ts';
 import type { VerifiedPricing } from '../../pricing/shared/signed.ts';
 import { createHash } from 'node:crypto';
 import { waitForResult } from '../../../backend/shared/lib/wait.ts';
@@ -73,24 +73,6 @@ interface Entry {
   at: number;
 }
 
-export type EffectivePricing =
-  | {
-      readonly enabled: false;
-      readonly key: 'disabled';
-      readonly version: '';
-      readonly revision: '';
-      readonly own?: undefined;
-      readonly selected?: undefined;
-    }
-  | {
-      readonly enabled: true;
-      readonly own?: Readonly<Record<string, UserPrice>>;
-      readonly key: string;
-      readonly selected?: VerifiedPricing;
-      readonly version: string;
-      readonly revision: string;
-    };
-
 /** What the spend uses of the feature. */
 export interface SpendDeps {
   cost(m: string, p: CostParams, signal: AbortSignal, selected?: VerifiedPricing): Promise<CostReport>;
@@ -103,15 +85,12 @@ export interface SpendDeps {
   /** The providers on and the Codex homes. */
   options(): { providers: string[]; codexHomes: string[] };
   /** Effective pricing state and the cache key that tells versions/overrides apart. */
-  prices(): EffectivePricing;
+  prices(): ActivePricing;
   store: UsageStore;
   now(): number;
   /** Ends the scans when the hub stops. */
   life: AbortSignal;
 }
-
-// The table version alone cannot identify estimates made with local rates.
-export const priceRevision = (key: string) => createHash('sha256').update(key).digest('hex');
 
 export const jsonETag = (prefix: string, v: unknown) =>
   `"${prefix}-${createHash('sha256').update(JSON.stringify(v)).digest('hex').slice(0, 16)}"`;

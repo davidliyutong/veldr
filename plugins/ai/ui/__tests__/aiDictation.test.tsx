@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-// Dictation into Monaco editors: editable editors of files, working tree
-// diffs and scratchpads register as targets (read-only ones take nothing,
+// Dictation into Monaco editors: editable editors of files and working tree
+// diffs register as targets (read-only ones take nothing,
 // checked again at the insert); the target of a dictation without one is
 // the editor the keyboard is in (its hidden field inside the editor's
 // element), else the target focused last; the text goes in at the cursor
@@ -349,17 +349,15 @@ afterEach(async () => {
 });
 
 describe('editors as dictation targets', () => {
-  it('registers editable surfaces (files, a diff’s right side, scratchpads) and unregisters them', () => {
+  it('registers editable surfaces (files, a diff’s right side) and unregisters them', () => {
     const file = editorTarget(new FakeModel('a', '/repo/src/main.ts'), 'file');
     const right = editorTarget(new FakeModel('b', '/repo/lib/util.go', 'model-2'), 'diff-right');
-    const scratch = editorTarget(new FakeModel('c', '/1', 'model-3'), 'scratch');
     const left = editorTarget(new FakeModel('d', '/repo/old.ts', 'model-4'), 'diff-left');
     expect(left.h).toBeUndefined();
     const targets = useEditorDictationTargets.getState().targets;
-    expect(Object.keys(targets)).toHaveLength(3);
+    expect(Object.keys(targets)).toHaveLength(2);
     expect(targets[file.h!.target.id].label).toBe('main.ts');
     expect(targets[right.h!.target.id].label).toBe('util.go');
-    expect(targets[scratch.h!.target.id].label).toBe('Scratchpad');
     file.h!.dispose();
     expect(useEditorDictationTargets.getState().targets[file.h!.target.id]).toBeUndefined();
   });
@@ -551,9 +549,9 @@ describe('the host bridge in editors', () => {
     expect(useDictation.getState().phase).toBe('idle');
   });
 
-  it('puts Explain and Translate in the menu of every editor (files, scratchpads, both sides of a diff) and its command palette', async () => {
+  it('puts Explain and Translate in the menu of every editor (files, both sides of a diff) and its command palette', async () => {
     vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>(() => {}));
-    for (const surface of ['file', 'scratch', 'diff-left', 'diff-right'] as const) {
+    for (const surface of ['file', 'diff-left', 'diff-right'] as const) {
       const f = fakeEditor(new FakeModel('one\ntwo words\nthree'));
       editors.push(f);
       await act(async () => {
@@ -1078,6 +1076,113 @@ describe('a dictation session', () => {
       await Promise.all([pauseDone, finishDone]);
     });
     expect(term.pasted).toEqual(['last words']);
+    expect(useDictation.getState().phase).toBe('idle');
+  });
+
+  it('disables the Insert button and textarea Enter during flushing, switching, and ending phases', async () => {
+    const termA = terminal('busy-insert-a', 'zsh', 10, true);
+    const termB = terminal('busy-insert-b', 'bash', 20, true);
+    await act(async () => useDictation.getState().start(termA.target));
+    await say('echo hi');
+    let release!: () => void;
+    speech.recordings.at(-1)!.holdStop = new Promise<void>((r) => {
+      release = r;
+    });
+
+    const insertBtn = () =>
+      [...document.querySelectorAll<HTMLButtonElement>('.ai-dictation-foot > button')].find(
+        (btn) => btn.textContent?.trim() === t('ai.speech.insert'),
+      )!;
+    const pressEnterInTextarea = () => {
+      const area = document.querySelector<HTMLTextAreaElement>('.ai-dictation-edit')!;
+      area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    };
+
+    let pauseDone!: Promise<void>;
+    await act(async () => {
+      pauseDone = useDictation.getState().pause();
+    });
+    expect(useDictation.getState().phase).toBe('flushing');
+    expect(insertBtn().getAttribute('aria-disabled')).toBe('true');
+    await act(async () => {
+      insertBtn().click();
+      pressEnterInTextarea();
+    });
+    expect(termA.pasted).toEqual([]);
+
+    let switchDone!: Promise<void>;
+    await act(async () => {
+      switchDone = useDictation.getState().start(termB.target);
+    });
+    expect(useDictation.getState().phase).toBe('switching');
+    expect(insertBtn().getAttribute('aria-disabled')).toBe('true');
+    await act(async () => {
+      insertBtn().click();
+      pressEnterInTextarea();
+    });
+    expect(termA.pasted).toEqual([]);
+    expect(termB.pasted).toEqual([]);
+
+    let finishDone!: Promise<void>;
+    await act(async () => {
+      finishDone = useDictation.getState().finish();
+    });
+    expect(useDictation.getState().phase).toBe('ending');
+    expect(insertBtn().getAttribute('aria-disabled')).toBe('true');
+    await act(async () => {
+      insertBtn().click();
+      pressEnterInTextarea();
+    });
+    expect(termA.pasted).toEqual([]);
+    expect(termB.pasted).toEqual([]);
+
+    await act(async () => {
+      release();
+      await Promise.all([pauseDone, switchDone, finishDone]);
+    });
+    expect(termA.pasted).toEqual(['echo hi']);
+    expect(useDictation.getState().phase).toBe('idle');
+
+    // Once paused (not busy), Insert is enabled again and inserts into the terminal.
+    await act(async () => useDictation.getState().start(termA.target));
+    await say('pwd');
+    await act(async () => useDictation.getState().pause());
+    expect(useDictation.getState().phase).toBe('paused');
+    expect(insertBtn().getAttribute('aria-disabled')).toBeNull();
+    await act(async () => insertBtn().click());
+    expect(termA.pasted).toEqual(['echo hi', 'pwd']);
+  });
+
+  it('cancels an in-flight stopping recording immediately when Esc ends dictation during pause-flushing', async () => {
+    const term = terminal('esc-flushing', 'zsh', 10, true);
+    await act(async () => useDictation.getState().start(term.target));
+    let release!: () => void;
+    const rec = speech.recordings.at(-1)!;
+    rec.tail = 'late words';
+    rec.holdStop = new Promise<void>((r) => {
+      release = r;
+    });
+
+    let pauseDone!: Promise<void>;
+    await act(async () => {
+      pauseDone = useDictation.getState().pause();
+    });
+    expect(useDictation.getState().phase).toBe('flushing');
+    expect(rec.stopped).toBe(true);
+    expect(rec.cancelled).toBe(false);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(useDictation.getState().phase).toBe('idle');
+    expect(rec.cancelled).toBe(true);
+
+    await act(async () => {
+      release();
+      await pauseDone;
+    });
+    expect(term.pasted).toEqual([]);
+    expect(useDictation.getState().buffer).toBe('');
     expect(useDictation.getState().phase).toBe('idle');
   });
 

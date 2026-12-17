@@ -12,6 +12,7 @@ import { installMessages } from '@workspace/session-i18n';
 import { sharedEn } from '@workspace/session-i18n/en';
 import { sharedZhCN } from '@workspace/session-i18n/zh-CN';
 import {
+  assertNoUnexpectedConsole,
   consoleMethods,
   formattedConsole,
   scoped,
@@ -62,18 +63,6 @@ afterEach((ctx) => {
       }
     }
   } finally {
-    guard.restore();
-    const caught = guard.drain();
-    if (!testFailed && caught.length > 0) {
-      const preview = caught
-        .slice(0, 6)
-        .map((r) => `  [console.${r.method}] ${r.text.split('\n')[0]!.slice(0, 200)}`)
-        .join('\n');
-      const more = caught.length > 6 ? `\n  ... and ${caught.length - 6} more` : '';
-      throw new Error(
-        `Unexpected console output (${caught.length} call${caught.length === 1 ? '' : 's'}):\n${preview}${more}\n` +
-          'Fix the warning/error, or opt in explicitly with expectConsole() / silenceConsole() / withExpectedConsole().',
-      );
-    }
+    assertNoUnexpectedConsole(guard, testFailed);
   }
 });

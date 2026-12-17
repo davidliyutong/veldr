@@ -652,14 +652,70 @@ describe('settings', () => {
     expect(s.state().problems.some((p) => p.code === 'unknown' && p.key === 'old.bad')).toBe(true);
     expect(changes).toHaveLength(beforeBad);
 
-    // If a parked review key already exists, leave the file untouched.
+    // If a parked review key already exists, number the new reconciliation key
+    // so the source key is always moved out and cannot resurrect later.
     const existingText = `{"old.mode": "y", "a.mode": "x", "old.mode (not migrated)": "earlier"}`;
     const { s: kept, path: keptPath } = newStore(existingText);
     const keptChanges: Change[][] = [];
     kept.onChange((cs) => keptChanges.push(cs));
     expect(kept.moveUnknown('old.mode', 'a.mode')).toBe(false);
-    expect(readFileSync(keptPath, 'utf8')).toBe(existingText);
-    expect(keptChanges).toEqual([]);
+    expect(readFile(keptPath)).toEqual({
+      'a.mode': 'x',
+      'old.mode (not migrated)': 'earlier',
+      'old.mode (not migrated 2)': 'y',
+    });
+    expect(kept.state().problems.some((p) => p.code === 'unknown' && p.key === 'old.mode')).toBe(false);
+    expect(kept.state().problems.some((p) => p.code === 'unknown' && p.key === 'old.mode (not migrated 2)')).toBe(true);
+    expect(keptChanges).toEqual([[]]);
+    // Resetting a.mode cannot revive the old key.
+    kept.reset('a.mode', '');
+    expect(kept.moveUnknown('old.mode', 'a.mode')).toBe(false);
+    expect(kept.state().values['a.mode']).toEqual({ value: 'x', source: 'default' });
+  });
+
+  test('moveUnknown enforces atMost bounds and skips numbering past taken reconciliation keys', () => {
+    const bounded = defineModule({
+      sections: [{ id: 'r', order: 1 }],
+      settings: {
+        'r.fast': int({ owner: 'backend', default: 5, min: 1, max: 60, section: 'r', order: 1, atMost: 'r.slow' }),
+        'r.slow': int({ owner: 'backend', default: 10, min: 1, max: 60, section: 'r', order: 2 }),
+      },
+    });
+    const path = join(tempDir(), 'bounded', 'settings.json');
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path,
+      JSON.stringify({
+        'old.fast': 20,
+        'old.slow': 3,
+        'r.slow': 10,
+        'old.slow (not migrated)': 1,
+        'old.slow (not migrated 2)': 2,
+      }),
+      { mode: 0o600 },
+    );
+    const s = new Settings(path, { modules: [bounded] }).of(bounded);
+    s.load();
+
+    // old.fast = 20 validates against min/max (1..60) but exceeds r.slow (10).
+    expect(s.moveUnknown('old.fast', 'r.fast')).toBe(false);
+    expect(s.get('r.fast')).toBe(5);
+    expect((readFile(path) as Record<string, unknown>)['old.fast']).toBe(20);
+
+    // Raising r.slow allows migrating old.fast = 20.
+    s.set('r.slow', '', 30);
+    expect(s.moveUnknown('old.fast', 'r.fast')).toBe(true);
+    expect(s.get('r.fast')).toBe(20);
+
+    // Repeat collision skips both (not migrated) and (not migrated 2) to use (not migrated 3).
+    expect(s.moveUnknown('old.slow', 'r.slow')).toBe(false);
+    expect(readFile(path)).toEqual({
+      'r.fast': 20,
+      'r.slow': 30,
+      'old.slow (not migrated)': 1,
+      'old.slow (not migrated 2)': 2,
+      'old.slow (not migrated 3)': 3,
+    });
   });
 
   test('state and definitions as JSON', () => {

@@ -54,6 +54,7 @@ const LLAMA_WORKER_NAME = process.platform === 'win32' ? `${SLUG}-llama-worker.e
 const SPEECH_WORKER_NAME = process.platform === 'win32' ? `${SLUG}-speech-worker.exe` : `${SLUG}-speech-worker`;
 
 import type { RuntimeInstallState, RuntimeInstallStatus } from '../contract.ts';
+import { isSpecCurrent, runtimeArtifactSpec, type PinnedArtifactSpec } from '../artifact-spec.ts';
 export type { RuntimeInstallState, RuntimeInstallStatus };
 
 export interface RuntimeDownloadEvent {
@@ -106,6 +107,7 @@ interface ActiveRuntimeRun {
   ac: AbortController;
   rel: AiRuntimeRelease;
   art: AiRuntimeArtifact;
+  spec: PinnedArtifactSpec;
   state: 'downloading' | 'verifying';
   received: number;
   total: number;
@@ -541,6 +543,7 @@ export class RuntimeManager {
       ac,
       rel,
       art,
+      spec: runtimeArtifactSpec(rel, this.platform)!,
       state: 'downloading',
       received: 0,
       total: art.sizeBytes ?? 0,
@@ -795,9 +798,8 @@ export class RuntimeManager {
   cancelIfStale(): { cancelled: boolean } {
     const run = this.active;
     if (!run) return { cancelled: false };
-    const rel = this.currentRelease();
-    const art = this.artifact(rel);
-    if (rel.repo === run.rel.repo && rel.version === run.rel.version && art?.name === run.art.name && art?.sha256 === run.art.sha256) {
+    const current = runtimeArtifactSpec(this.currentRelease(), this.platform);
+    if (isSpecCurrent(run.spec, current)) {
       return { cancelled: false };
     }
     return this.cancelInstall();

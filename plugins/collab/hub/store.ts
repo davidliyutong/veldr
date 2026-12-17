@@ -41,6 +41,7 @@ export class CollabStore {
   private readonly dbPath: string;
   private readonly fixedHubId?: string;
   private readonly now: () => number;
+  private readonly onRetention?: (timestamp: number) => void;
   private db: DB | null = null;
   private cachedHubId: string | null = null;
   private readonly ctx: StoreContext;
@@ -49,6 +50,7 @@ export class CollabStore {
     this.dbPath = opts.dbPath ?? '';
     this.fixedHubId = opts.hubId;
     this.now = opts.now ?? Date.now;
+    this.onRetention = opts.onRetention;
     this.ctx = {
       open: () => this.open(),
       hubId: () => this.hubId(),
@@ -257,15 +259,20 @@ export class CollabStore {
   }
 
   supersedeSessionTx(input: SupersedeSessionInput): sessionsStore.SupersedeTxResult {
-    return sessionsStore.supersedeSessionTx(this.ctx, input);
+    const tx = sessionsStore.supersedeSessionTx(this.ctx, input);
+    if (!tx.idempotent) this.onRetention?.(tx.from.updatedAt);
+    return tx;
   }
 
   setSessionStatus(sessionId: string, status: CollabSession['status']): void {
     sessionsStore.setSessionStatus(this.ctx, sessionId, status);
+    if (status === 'closed') this.onRetention?.(this.now());
   }
 
   deleteSession(sessionId: string): boolean {
-    return sessionsStore.deleteSession(this.ctx, sessionId);
+    const deleted = sessionsStore.deleteSession(this.ctx, sessionId);
+    if (deleted) this.onRetention?.(this.now());
+    return deleted;
   }
 
   // --- Tracked Objects (Workspace Ownership) ---
@@ -302,7 +309,9 @@ export class CollabStore {
   }
 
   sendMessage(input: SendMessageInput): SendMessageResult {
-    return messagesStore.sendMessage(this.ctx, input);
+    const res = messagesStore.sendMessage(this.ctx, input);
+    if (!res.deduplicated) this.onRetention?.(res.message.createdAt);
+    return res;
   }
 
   getMessage(messageId: string): CollabMessage | undefined {

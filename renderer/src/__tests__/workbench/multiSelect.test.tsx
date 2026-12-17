@@ -25,7 +25,7 @@ import { Sidebar } from '../../components/Sidebar';
 import { ContextMenu } from '@workspace/ui/Menu';
 import { useMenu, isItem, type MenuItem } from '@workspace/ui/contextMenu';
 import { useDialog } from '@workspace/ui/dialogState';
-import { clearMulti, ofWsKey, selectedIds, useMulti, WORKSPACES, wsKey } from '../../workbench/multiSelect';
+import { clearMulti, clickRow, ofWsKey, selectedIds, useMulti, WORKSPACES, wsKey } from '../../workbench/multiSelect';
 import { blockSlot } from '../../workbench/reorderDrag';
 import { actions } from '../../actions';
 import { resetClosed } from '../../workbench/closedPanes';
@@ -261,6 +261,7 @@ describe('workspaces and machines selected together', () => {
     });
     expect(useDialog.getState().current).toBeUndefined();
     expect(hub.layout('m')!.workspaces.map((w) => w.name)).toEqual(['one']);
+    expect(useMulti.getState().sel).toBeUndefined();
     expect(useStore.getState().toasts.at(-1)?.msg).toBe('2 workspaces closed.');
     // Their terminals run until the time to undo is over.
     expect(hub.calls.filter((c) => c.method === 'terminal.kill')).toEqual([]);
@@ -269,6 +270,7 @@ describe('workspaces and machines selected together', () => {
       await settle();
     });
     expect(hub.layout('m')!.workspaces).toEqual(before);
+    expect(useMulti.getState().sel).toBeUndefined();
   });
 
   it('selects workspaces of several machines, mutes them, and closes them asking once, with one Undo', async () => {
@@ -305,6 +307,7 @@ describe('workspaces and machines selected together', () => {
     expect(req.message).toContain('“one”, “two”, “train”');
     expect(hub.layout('m')!.workspaces.map((w) => w.name)).toEqual(['three']);
     expect(hub.layout('gpu')!.workspaces).toEqual([]);
+    expect(useMulti.getState().sel).toBeUndefined();
     expect(useStore.getState().toasts.filter((x) => x.msg === '3 workspaces closed.')).toHaveLength(1);
     await act(async () => {
       actions.undoClose();
@@ -312,6 +315,7 @@ describe('workspaces and machines selected together', () => {
     });
     expect(hub.layout('m')!.workspaces.map((w) => w.name)).toEqual(['one', 'two', 'three']);
     expect(hub.layout('gpu')!.workspaces.map((w) => w.name)).toEqual(['train']);
+    expect(useMulti.getState().sel).toBeUndefined();
   });
 
   it('acts on several machines from their menu, asking once, and removes the SSH ones', async () => {
@@ -477,6 +481,35 @@ describe('a selection made with the mouse', () => {
     await mouse(rows()[1], { ctrlKey: true });
     await down(terminal);
     expect(useMulti.getState().sel).toBeUndefined();
+  });
+
+  it('removes the capture-phase pointerdown listener when selection becomes empty', () => {
+    const addSpy = vi.spyOn(document, 'addEventListener');
+    const removeSpy = vi.spyOn(document, 'removeEventListener');
+    try {
+      const k1 = wsKey('m', 'w1w1w1w1');
+      // Toggle one row on: capture-phase pointerdown listener attaches.
+      clickRow({ shiftKey: false, metaKey: false, ctrlKey: true }, WORKSPACES, k1);
+      expect(addSpy).toHaveBeenCalledWith('pointerdown', expect.any(Function), true);
+      const handler = addSpy.mock.calls.find(([type, , capture]) => type === 'pointerdown' && capture === true)?.[1];
+      expect(handler).toBeTypeOf('function');
+
+      // Toggle the last selected row off: selection clears and listener detaches.
+      clickRow({ shiftKey: false, metaKey: false, ctrlKey: true }, WORKSPACES, k1);
+      expect(useMulti.getState().sel).toBeUndefined();
+      expect(removeSpy).toHaveBeenCalledWith('pointerdown', handler, true);
+
+      // Even a direct empty selection state detaches the capture-phase listener.
+      addSpy.mockClear();
+      removeSpy.mockClear();
+      useMulti.setState({ sel: { kind: 'workspace', selection: [k1] } });
+      expect(addSpy).toHaveBeenCalledWith('pointerdown', handler, true);
+      useMulti.setState({ sel: { kind: 'workspace', selection: [] } });
+      expect(removeSpy).toHaveBeenCalledWith('pointerdown', handler, true);
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+    }
   });
 });
 

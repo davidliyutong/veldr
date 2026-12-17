@@ -1187,6 +1187,7 @@ test('nextWakeMs computes exact deadlines and run() wakes immediately on events'
   const paramsSeen: Array<{ m: string; kc?: boolean; force?: boolean }> = [];
   const u = new Usage({
     settings: t.st,
+    pricing: fakePricing(),
     limits: async (m, p) => {
       polls++;
       paramsSeen.push({ m, kc: p.claudeKeychain, force: p.force });

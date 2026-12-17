@@ -380,7 +380,7 @@ export interface MonacoFindOptions {
    * keyboard, else the one searched last, else the first (a diff gives its
    * modified side first). */
   source(): { monaco: Monaco; editors: readonly CodeEditor[] } | undefined;
-  /** Text can be replaced here (a file's editor, a scratchpad). */
+  /** Text can be replaced here (a file's editor). */
   replace?: boolean;
   /** Why nothing can be replaced now. */
   replaceDisabled?: DisabledReason;

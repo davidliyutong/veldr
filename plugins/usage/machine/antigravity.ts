@@ -151,7 +151,7 @@ export async function antigravityAccounts(e: UsageEnv, o: LimitsOptions): Promis
   const lsTtl = Math.min(e.t.agyEveryMs, LS_MEMO_MS);
   if (memo && !o.force && memo.stamp === stamp && e.now() >= memo.at && e.now() - memo.at < lsTtl && memo.endpoints.length > 0) {
     const results = await mapLimit(memo.endpoints, LS_PROBE_CONCURRENCY, async (ep) => {
-      const r = await userStatus(ep.host, ep.port, ep.csrf, ep.scheme, e.signal);
+      const r = await userStatus(e, ep.host, ep.port, ep.csrf, ep.scheme, e.signal);
       return r.ok ? answered(r.data) : null;
     });
     if (results.every((r): r is Account => r !== null) && results.length > 0) {
@@ -186,7 +186,7 @@ export async function antigravityAccounts(e: UsageEnv, o: LimitsOptions): Promis
       const state: { matched: MatchedEndpoint | null; fail: ProbeFailure | undefined } = { matched: null, fail: undefined };
       await mapLimit(candidates, LS_PROBE_CONCURRENCY, async (cand) => {
         if (sig.aborted) return;
-        const r = await userStatus(cand.host, cand.port, p.csrf, cand.scheme, sig);
+        const r = await userStatus(e, cand.host, cand.port, p.csrf, cand.scheme, sig);
         if (state.matched || procAbort.signal.aborted) return;
         if (r.ok) {
           const acc = answered(r.data);
@@ -399,6 +399,7 @@ export async function procPorts(root: string, pid: number): Promise<LoopbackAddr
 /** GetUserStatus of the language server on loopback host:port over scheme,
  * returning structured ok/failure diagnostics. */
 async function userStatus(
+  e: UsageEnv,
   host: LoopbackHost,
   port: number,
   csrf: string,
@@ -406,11 +407,12 @@ async function userStatus(
   signal: AbortSignal,
 ): Promise<ProbeResult> {
   const headers = { 'X-Codeium-Csrf-Token': csrf, 'Connect-Protocol-Version': '1', 'Content-Type': 'application/json' };
+  const post = e.localPost ?? localPost;
   let fail: ProbeFailure = 'no_answer';
   for (const body of ['{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}', '{}']) {
     if (signal.aborted) return { ok: false, kind: 'no_answer' };
     try {
-      const data = await localPost(port, scheme, STATUS_PATH, headers, body, LOCAL_MS, signal, host);
+      const data = await post(port, scheme, STATUS_PATH, headers, body, LOCAL_MS, signal, host);
       return { ok: true, data };
     } catch (err) {
       if (signal.aborted) return { ok: false, kind: 'no_answer' };

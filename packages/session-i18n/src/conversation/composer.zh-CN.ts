@@ -103,6 +103,8 @@ export const composerZhCN: Record<keyof typeof composerEn, string> = {
   'conversation.send.changed': '消息已发送。发送期间草稿有变动，已保留，请核对后再发送。',
   // 跨窗口草稿冲突与未保存恢复。
   'conversation.draft.conflict': '另一窗口修改了此草稿。你在这里的编辑尚未保存。',
+  'conversation.draft.conflictStorageRemoved':
+    '另一窗口修改了此草稿，且存储中的版本已被移除。在你选择保留哪一版之前，当前窗口的本地版本尚未保存，仅留在内存中。',
   'conversation.draft.conflictTitle': '处理草稿冲突',
   'conversation.draft.conflictDesc': '另一窗口为此对话保留了不同的草稿。请选择保留哪一版，或先复制其中一方的内容。',
   'conversation.draft.compare': '对比',

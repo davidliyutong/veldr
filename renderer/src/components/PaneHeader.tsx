@@ -17,10 +17,10 @@ import { isMenuKey, isRenameKey } from '../platform/rowKeys';
 import { PaneActions, paneOwnActions } from './PaneActions';
 import { PluginBoundary } from '../plugin-host/PluginBoundary';
 import { t } from '../i18n';
-import { FileTitle, LeafIcon, paneHeaderKey, pluginName, ViewTitle } from './PluginPane';
+import { FileTitle, LeafIcon, paneHeaderKey, ViewTitle } from './PluginPane';
 import { isHeaderActionEntry, type PluginDef, type TerminalHeaderProps } from '../plugin-host/api';
 import { PanelPanePlace } from '../plugin-host/panelHeader';
-import { leafView, paneView, useActivePlugins, useDescribeView, useViewsOf, useViewStatus } from '../plugin-host/registry';
+import { leafView, paneView, pluginName, useActivePlugins, useDescribeView, useViewsOf, useViewStatus } from '../plugin-host/registry';
 import { moveToSidebar, panelOfView } from '../workbench/panelPanes';
 import {
   copyWithFeedback,

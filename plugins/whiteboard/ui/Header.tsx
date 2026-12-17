@@ -1,10 +1,9 @@
 // The header of a whiteboard's pane (PaneViewDef.header): its mark, the
 // board's title, renamed there in place (a double click on it, F2 or Enter
 // on the header, Rename in the pane's or the tab's menu); the pane's header
-// draws what its body says after it (its save state, PaneHeaderSlot). The
-// title is the hub's: a rename goes by its own route at once
-// (BoardRename), so it never waits on the scene's autosave and never
-// moves the version.
+// draws what its body says after it (who draws, PaneHeaderSlot). The title
+// is the hub's: a rename goes by its own route at once (BoardRename) and
+// never moves the version.
 import { PenTool } from 'lucide-react';
 import { create } from 'zustand';
 import { t } from '@host/i18n';

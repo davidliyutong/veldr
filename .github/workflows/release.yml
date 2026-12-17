@@ -60,7 +60,7 @@ jobs:
           WITH_WINDOWS: 1
           SKIP_AI_RUNTIME: 1
       - name: Verify transition release artifacts
-        run: bun backend/scripts/release-verify.ts --check-repo --native-dir dist/native --release-dir dist/release
+        run: bun backend/scripts/release-verify.ts --check-repo --release-dir dist/release
       - name: Run the packaged Linux node and terminal
         run: bash e2e/machines/payloads/machine-node/archive.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

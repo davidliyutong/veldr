@@ -42,6 +42,11 @@ const same = (a: FileState, b: FileState) =>
 /** The paths gone, by machine and path (key). */
 export const useGoneFiles = create<{ gone: Record<string, true> }>(() => ({ gone: {} }));
 
+/** Clears all gone-file markers when the files plugin deactivates. */
+export function resetGoneFiles(): void {
+  if (Object.keys(useGoneFiles.getState().gone).length) useGoneFiles.setState({ gone: {} });
+}
+
 interface ListenerEntry {
   fn: (s: FileState) => void;
   notifyGone: boolean;
@@ -170,7 +175,9 @@ export function noteFile(m: string, path: string, exists: boolean) {
     else if (pending?.kind === 'checking') wait(m, path, f, pending.want, SETTLE_MS);
     if (exists && f.settled?.exists === false) f.settled = undefined;
   }
-  mark(k, exists);
+  // Only mark actively followed paths gone so unfollowed reads cannot leave
+  // orphan markers without a release path.
+  if (exists || (f && f.count > 0)) mark(k, exists);
 }
 
 /** A state of path seen by a poll or told by the hub: the gone mark, and
@@ -489,6 +496,8 @@ export const isPushed = (m: string, path: string): boolean => followed.get(key(m
 // Both lifetimes release the same subscription, whichever ends first.
 export function createFileWatchApi(ctx: PluginContext): FileWatchApi {
   const live = () => !ctx.signal.aborted && !ctx.disposables.isDisposed;
+  if (live()) ctx.onDeactivate(resetGoneFiles);
+  else resetGoneFiles();
   const own = (subscribe: () => () => void) => {
     if (!live()) return () => {};
     const subscription = ctx.onDeactivate(subscribe());

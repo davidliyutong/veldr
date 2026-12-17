@@ -1,7 +1,6 @@
 // Hub feature for Model Pricing (/api/p/pricing/*): manages bundled, signed,
 // and custom model price tables, exposes PricingService for AI Assistant and
 // AI Usage, and runs opt-in daily signed price checks while enabled.
-import { createHash } from 'node:crypto';
 import { z } from '../../../backend/shared/vendor/zod.ts';
 import { PINNED_MANIFEST_PUBKEYS, type ManifestPublicKey } from '../../../backend/shared/artifacts/manifest.ts';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
@@ -9,7 +8,15 @@ import type { FetchLike } from '../../../backend/shared/lib/http.ts';
 import { hubDBBeside } from '../../../backend/shared/store/index.ts';
 import { defineFeature, type FeatureContext, type FeatureDef } from '../../../backend/kernel/feature.ts';
 import { jsonBody } from '../../../backend/kernel/http/app.ts';
-import { bundledPricing, estimateAiCost, parsePrices, type AiCostResult, type PricingSnapshot, type UserPrice } from '../shared/index.ts';
+import {
+  bundledPricing,
+  estimateAiCost,
+  parsePrices,
+  pricingKey,
+  type AiCostResult,
+  type PricingSnapshot,
+  type UserPrice,
+} from '../shared/index.ts';
 import { publication, type VerifiedPricing } from '../shared/signed.ts';
 import { PricingKey, settings } from './settings.ts';
 import { PricingStore } from './store.ts';
@@ -82,8 +89,17 @@ const applyBodySchema = z.strictObject({
   revision: z.union([z.literal('bundled'), z.string().regex(/^[a-f0-9]{64}$/)]),
 });
 
-function sha256Hex(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
+/** Single authoritative AI request cost quote against a request-start ActivePricing snapshot. */
+export function quoteAiCost(
+  active: ActivePricing,
+  provider: string,
+  model: string,
+  inputTokens?: number,
+  outputTokens?: number,
+): AiCostResult {
+  return active.enabled
+    ? estimateAiCost(active.snapshot, active.own, provider, model, inputTokens, outputTokens, active.revision)
+    : estimateAiCost(undefined, undefined, provider, model, inputTokens, outputTokens);
 }
 
 export function pricingFeature(o: PricingOptions = {}): PricingFeature {
@@ -140,9 +156,7 @@ export function pricingFeature(o: PricingOptions = {}): PricingFeature {
     const selected = readSelected();
     const snapshot = selected?.snapshot ?? bundledPricing;
     const own = readOwn();
-    const ownTag = own ? `"own-${sha256Hex(JSON.stringify(own)).slice(0, 16)}"` : '';
-    const key = snapshot.version + ownTag;
-    const revision = sha256Hex(key);
+    const { key, revision } = pricingKey(snapshot, own);
     return {
       enabled: true,
       snapshot,
@@ -155,17 +169,7 @@ export function pricingFeature(o: PricingOptions = {}): PricingFeature {
   }
 
   function aiCost(provider: string, model: string, inputTokens?: number, outputTokens?: number): AiCostResult {
-    if (!provider || provider === 'local_llama' || provider === 'local_speech') {
-      return { costStatus: 'not_applicable', costUsdMicros: 0, priceVersion: '' };
-    }
-    if (inputTokens == null || outputTokens == null || ![inputTokens, outputTokens].every((n) => Number.isSafeInteger(n) && n >= 0)) {
-      return { costStatus: 'missing_tokens', costUsdMicros: 0, priceVersion: '' };
-    }
-    const cur = active();
-    if (!cur.enabled) {
-      return { costStatus: 'missing_price', costUsdMicros: 0, priceVersion: '' };
-    }
-    return estimateAiCost(cur.snapshot, cur.own, provider, model, inputTokens, outputTokens);
+    return quoteAiCost(active(), provider, model, inputTokens, outputTokens);
   }
 
   const def = defineFeature({

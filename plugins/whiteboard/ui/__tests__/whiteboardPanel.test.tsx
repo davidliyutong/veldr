@@ -55,6 +55,9 @@ describe('whiteboards panel', () => {
   let root: Root;
   let boards: Record<string, WhiteboardSummary>;
   let calls: Array<{ method: string; url: string; body?: unknown }>;
+  /** Hold each read of the list until the test lets it answer (with the boards as they were when it was asked). */
+  let holdList: boolean;
+  let listHolds: Array<() => void>;
   const now = Date.now();
 
   const summary = (
@@ -103,6 +106,8 @@ describe('whiteboards panel', () => {
       gamma: summary('gamma', '', now - 86_400_000, []),
     };
     calls = [];
+    holdList = false;
+    listHolds = [];
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -111,7 +116,9 @@ describe('whiteboards panel', () => {
         const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
         calls.push({ method, url, ...(body ? { body } : {}) });
         if (url === '/api/p/whiteboard/boards' && method === 'GET') {
-          return jsonResponse({ boards: Object.values(boards).sort((a, b) => b.updatedAt - a.updatedAt) });
+          const res = jsonResponse({ boards: Object.values(boards).sort((a, b) => b.updatedAt - a.updatedAt) });
+          if (holdList) await new Promise<void>((r) => listHolds.push(r));
+          return res;
         }
         if (url === '/api/p/whiteboard/boards' && method === 'POST') {
           const id = `copy${Object.keys(boards).length}`;
@@ -461,7 +468,55 @@ describe('whiteboards panel', () => {
     expect(host.querySelector('.empty-note button[data-action="new-board"]')!.textContent).toBe('New Whiteboard');
   });
 
-  it('follows the hub’s broadcasts: renames, deletions, new boards', async () => {
+  it('keeps the title a read of the list brings when a stored scene is announced while it is under way', async () => {
+    await render();
+    holdList = true;
+    try {
+      // Another device renames Beta while someone draws on it: its scene is stored during the read.
+      boards.beta = { ...boards.beta, title: 'Beta Prime', revision: boards.beta.revision + 1, updatedAt: now };
+      await act(async () => applyWhiteboardMessage({ t: 'changed', kind: 'renamed', boardId: 'beta', version: 3, updatedAt: now }));
+      await settle();
+      expect(listHolds).toHaveLength(1);
+      await act(async () => applyWhiteboardMessage({ t: 'changed', kind: 'updated', boardId: 'beta', version: 4, updatedAt: now + 1 }));
+      await act(async () => listHolds.shift()!());
+      await settle();
+      expect(titles()).toContain('Beta Prime');
+      expect(titles()).not.toContain('Beta');
+    } finally {
+      holdList = false;
+      await act(async () => {
+        for (const answer of listHolds.splice(0)) answer();
+      });
+      await settle();
+    }
+  });
+
+  it('lists a board created and drawn on while the list is first read', async () => {
+    holdList = true;
+    try {
+      await render();
+      expect(listHolds).toHaveLength(1);
+      // Created meanwhile: the first read may be older, so the list is read again.
+      boards.delta = summary('delta', 'Delta', now + 2, [], 1);
+      await act(async () => applyWhiteboardMessage({ t: 'changed', kind: 'created', boardId: 'delta', version: 1 }));
+      await act(async () => listHolds.shift()!());
+      await settle();
+      expect(listHolds).toHaveLength(1);
+      // Drawn on while that read is under way: its scene is stored.
+      await act(async () => applyWhiteboardMessage({ t: 'changed', kind: 'updated', boardId: 'delta', version: 2, updatedAt: now + 3 }));
+      await act(async () => listHolds.shift()!());
+      await settle();
+      expect(titles()).toContain('Delta');
+    } finally {
+      holdList = false;
+      await act(async () => {
+        for (const answer of listHolds.splice(0)) answer();
+      });
+      await settle();
+    }
+  });
+
+  it('follows the hub’s broadcasts: stored scenes, renames, deletions, new boards', async () => {
     await render();
     let before = calls.length;
     boards.beta = { ...boards.beta, title: 'Beta Prime', revision: boards.beta.revision + 1, updatedAt: now };
@@ -480,5 +535,13 @@ describe('whiteboards panel', () => {
     await act(async () => applyWhiteboardMessage({ t: 'changed', kind: 'created', boardId: 'delta', version: 1 }));
     await settle();
     expect(titles()).toEqual(['Delta', 'Beta Prime', 'Untitled Whiteboard']);
+    // A stored scene (every second while someone draws) moves the board up without reading the list.
+    before = calls.length;
+    await act(async () =>
+      applyWhiteboardMessage({ t: 'changed', kind: 'updated', boardId: 'gamma', version: boards.gamma.version + 1, updatedAt: now + 2 }),
+    );
+    await settle();
+    expect(calls.length).toBe(before);
+    expect(titles()).toEqual(['Untitled Whiteboard', 'Delta', 'Beta Prime']);
   });
 });

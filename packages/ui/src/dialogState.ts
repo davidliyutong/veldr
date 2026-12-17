@@ -50,15 +50,6 @@ export type DialogRequest =
     }
   | { kind: 'download'; m: string; dir: string; resolve(v: undefined): void }
   | {
-      kind: 'saveAs';
-      m: string;
-      /** The folder it starts in, and the name it offers. */
-      dir: string;
-      name: string;
-      /** The new file's path, or undefined when cancelled. */
-      resolve(path: string | undefined): void;
-    }
-  | {
       /** The window's undo history (ui/undoHistory.ts), its entries to
        * undo; resolves when it closes. */
       kind: 'undoHistory';
@@ -200,11 +191,4 @@ export function downloadDialog(m: string, dir: string): Promise<undefined> {
  * cannot; resolves when the dialog closes. */
 export function undoHistoryDialog(): Promise<undefined> {
   return new Promise((resolve) => show({ kind: 'undoHistory', resolve }));
-}
-
-/** Asks where on machine m a new file goes: a folder (starting at dir) and
- * a name (offering name); resolves with its path, undefined when
- * cancelled. Whether a file is there already is the caller's to ask. */
-export function saveAsDialog(m: string, dir: string, name: string): Promise<string | undefined> {
-  return new Promise((resolve) => show({ kind: 'saveAs', m, dir, name, resolve }));
 }

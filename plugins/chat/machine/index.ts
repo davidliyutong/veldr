@@ -96,6 +96,17 @@ export const CHAT_MACHINE_TIMING: ChatMachineTiming = {
 /** The longest first line taken from a host. */
 const MAX_HELLO = 64 << 10;
 
+/** Timer scheduler used by watchIdle for deferred upgrade retries (tests). */
+export interface IdleScheduler {
+  setTimeout(fn: () => void, ms: number): ReturnType<typeof setTimeout>;
+  clearTimeout(id: ReturnType<typeof setTimeout> | undefined): void;
+}
+
+const DEFAULT_IDLE_SCHEDULER: IdleScheduler = {
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (id) => clearTimeout(id),
+};
+
 export interface ChatMachineOptions {
   timing?: Partial<ChatMachineTiming>;
   /** The command that runs this build (selfCommand): the host is its
@@ -110,6 +121,10 @@ export interface ChatMachineOptions {
   /** The times of the housekeeping's end of the groups a killed host left
    * (tests). */
   groupsTiming?: Partial<SweepTiming>;
+  /** Timer scheduler for watchIdle's idle-grace countdown (tests). */
+  idleScheduler?: IdleScheduler;
+  /** Observer invoked right before a deferred upgrade sends Op.Shutdown (tests). */
+  onDeferredShutdown?: () => void;
 }
 
 /** A connection to a chat host that said who it is. */
@@ -216,20 +231,37 @@ function sameHost(h: HostConn, pending: DeferredHost) {
 // Observe just the host that refused an authorized upgrade. Its initial
 // snapshot closes the gap between the refusal and attaching this watch.
 // State changes are hints only. Shutdown still checks the live chats.
-async function watchIdle(path: string, pending: DeferredHost, t: ChatMachineTiming, signal: AbortSignal, retry: () => Promise<boolean>) {
+async function watchIdle(
+  path: string,
+  pending: DeferredHost,
+  t: ChatMachineTiming,
+  signal: AbortSignal,
+  retry: () => Promise<boolean>,
+  scheduler: IdleScheduler = DEFAULT_IDLE_SCHEDULER,
+) {
   const h = await dial(path, t);
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let helloTimer: ReturnType<typeof setTimeout> | undefined;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearIdle = () => {
+    if (idleTimer !== undefined) {
+      scheduler.clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
   const close = () => {
-    clearTimeout(timer);
+    clearTimeout(helloTimer);
+    helloTimer = undefined;
+    clearIdle();
     h.sock.destroy();
   };
   try {
     if (signal.aborted || !sameHost(h, pending)) return;
     signal.addEventListener('abort', close, { once: true });
-    timer = setTimeout(close, t.helloMs);
+    helloTimer = setTimeout(close, t.helloMs);
     await write(h.sock, chat.line({ op: chat.Op.Watch }));
     const reply: chat.Response = JSON.parse((await chat.readLine(h.reader)).toString('utf8'));
-    clearTimeout(timer);
+    clearTimeout(helloTimer);
+    helloTimer = undefined;
     if (!reply.ok || !Array.isArray(reply.states)) return;
     const busy = new Set<string>();
     const update = ({ id, state }: chat.ChatState) => {
@@ -242,12 +274,14 @@ async function watchIdle(path: string, pending: DeferredHost, t: ChatMachineTimi
     // without changing the public state. Back off only on an explicit
     // busy reply. A new turn owns the next idle edge.
     const schedule = (delay = t.idleGraceMs) => {
-      timer = setTimeout(async () => {
-        timer = undefined;
-        if (!(await retry())) return close();
-        if (signal.aborted || h.sock.destroyed || busy.size || timer) return;
-        if (delay >= t.startMs) return close();
-        schedule(Math.min(t.startMs, Math.max(1, delay * 2)));
+      idleTimer = scheduler.setTimeout(() => {
+        idleTimer = undefined;
+        void (async () => {
+          if (!(await retry())) return close();
+          if (signal.aborted || h.sock.destroyed || busy.size || idleTimer !== undefined) return;
+          if (delay >= t.startMs) return close();
+          schedule(Math.min(t.startMs, Math.max(1, delay * 2)));
+        })();
       }, delay);
     };
     for (const state of reply.states) update(state);
@@ -256,8 +290,7 @@ async function watchIdle(path: string, pending: DeferredHost, t: ChatMachineTimi
       const wasBusy = busy.size > 0;
       update(JSON.parse((await chat.readLine(h.reader)).toString('utf8')));
       if (busy.size) {
-        clearTimeout(timer);
-        timer = undefined;
+        clearIdle();
       } else if (wasBusy) schedule();
     }
   } finally {
@@ -351,7 +384,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       deferred = pending;
       if (info.proto !== chat.PROTO) return;
       const signal = AbortSignal.any([env.signal, pending.stop.signal]);
-      void watchIdle(path, pending, t, signal, () => retryDeferred(pending))
+      void watchIdle(path, pending, t, signal, () => retryDeferred(pending), o.idleScheduler)
         .catch(() => {
           // Older or disconnected hosts may lack a usable watch. Housekeeping
           // can still retry the already authorized replacement.
@@ -396,6 +429,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
             cancelDeferred();
             return;
           }
+          o.onDeferredShutdown?.();
           const result = await shutdown(host, t);
           if (result === 'busy') return true;
           if (result === 'accepted') (await replace(host)).sock.destroy();

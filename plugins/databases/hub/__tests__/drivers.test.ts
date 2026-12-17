@@ -1307,6 +1307,74 @@ describe('SQLite fidelity', () => {
     expect(withSqlite(path, (db) => db.prepare('SELECT typeof(u) AS ut FROM t WHERE id = 1').get())).toEqual({ ut: 'integer' });
   });
 
+  test('returns 409 conflict when previous original or key carries LongTag after column affinity changed to TEXT, while keeping 400 for changes and values', async () => {
+    const id993 = '9007199254740993';
+    const long993 = { $type: 'long', value: id993 };
+    const path = tempSqlite(`
+      CREATE TABLE t (id INTEGER PRIMARY KEY, val, note TEXT NOT NULL);
+      INSERT INTO t VALUES (1, ${id993}, 'orig');
+      CREATE TABLE pk_t (k NOT NULL PRIMARY KEY, note TEXT NOT NULL);
+      INSERT INTO pk_t VALUES (${id993}, 'orig');
+    `);
+    const drv = sqlite(path, { readOnly: false });
+    const row = (await drv.queryRows({ table: 't' })).rows[0]!;
+    const pkRow = (await drv.queryRows({ table: 'pk_t' })).rows[0]!;
+    expect(row).toEqual({ id: 1, val: long993, note: 'orig' });
+    expect(pkRow).toEqual({ k: long993, note: 'orig' });
+
+    // Schema changes out-of-band while editor is open: untyped columns become TEXT.
+    withSqlite(path, (db) => {
+      db.exec(`
+        DROP TABLE t;
+        CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT, note TEXT NOT NULL);
+        INSERT INTO t VALUES (1, '${id993}', 'orig');
+        DROP TABLE pk_t;
+        CREATE TABLE pk_t (k TEXT NOT NULL PRIMARY KEY, note TEXT NOT NULL);
+        INSERT INTO pk_t VALUES ('${id993}', 'orig');
+      `);
+    });
+
+    // Stale `original` LongTag on non-PK column conflicts (409) with current row on update and delete.
+    expect(await conflict(drv.updateRow({ table: 't', key: { id: 1 }, original: row, changes: { note: 'edited' } }))).toEqual({
+      id: 1,
+      val: id993,
+      note: 'orig',
+    });
+    expect(await conflict(drv.deleteRow({ table: 't', key: { id: 1 }, original: row }))).toEqual({
+      id: 1,
+      val: id993,
+      note: 'orig',
+    });
+
+    // Stale `key` + `original` LongTag on PK column conflicts (409) with current row on update and delete.
+    expect(await conflict(drv.updateRow({ table: 'pk_t', key: { k: pkRow.k }, original: pkRow, changes: { note: 'edited' } }))).toEqual({
+      k: id993,
+      note: 'orig',
+    });
+    expect(await conflict(drv.deleteRow({ table: 'pk_t', key: { k: pkRow.k }, original: pkRow }))).toEqual({
+      k: id993,
+      note: 'orig',
+    });
+
+    // Writing a LongTag in `changes` or `values` (`next`) still fails with 400 bad_request.
+    await expect(
+      drv.updateRow({ table: 't', key: { id: 1 }, original: { id: 1, val: id993, note: 'orig' }, changes: { val: long993 } }),
+    ).rejects.toMatchObject({ code: 'bad_request', status: 400 });
+    await expect(drv.insertRow({ table: 't', values: { id: 2, val: long993, note: 'x' } })).rejects.toMatchObject({
+      code: 'bad_request',
+      status: 400,
+    });
+    // Malformed LongTag in `original` still fails with 400 bad_request.
+    await expect(
+      drv.updateRow({
+        table: 't',
+        key: { id: 1 },
+        original: { id: 1, val: { $type: 'long', value: 'not-an-int' }, note: 'orig' },
+        changes: { note: 'edited' },
+      }),
+    ).rejects.toMatchObject({ code: 'bad_request', status: 400 });
+  });
+
   test('rejects float64-rounded 64-bit integer key mismatch (9007199254740992 for 9007199254740993) on Postgres and MySQL fetchCell and updateRow', async () => {
     const id992 = '9007199254740992';
     const id993 = '9007199254740993';

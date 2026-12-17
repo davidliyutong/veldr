@@ -33,6 +33,9 @@ import {
 } from '../../../../renderer/src/plugin-host/platform';
 import { notifyFileActivity } from '../../../files/ui/gone';
 import { gitPlugin } from '..';
+import { lastShown, panelMemory } from '../memory';
+import { useStore } from '../../../../renderer/src/state/store';
+import { readyMachine } from '@test/hub';
 import { errorText, GitError, limitGitRead, MAX_CONCURRENT_GIT_READS } from '../api';
 import { leaseCount, repoOf } from '../follow';
 import {
@@ -876,5 +879,20 @@ describe('following a repository', () => {
     notifyFileActivity('m', '/plain/newrepo/.git', true);
     await expect(repoOf('m', '/plain/newrepo')).resolves.toBe('/plain/newrepo');
     expect(count('repo', '/plain/newrepo')).toBe(2);
+  });
+
+  it('releases panel memory on plugin deactivation and drops lastShown entries when a machine is removed', () => {
+    useStore.getState().setMachines([readyMachine('m'), readyMachine('other')]);
+    panelMemory('m', root).scroll = 42;
+    lastShown.set('m\0w1', [root]);
+    lastShown.set('other\0w1', ['/other']);
+
+    useStore.getState().setMachines([readyMachine('other')]);
+    expect(lastShown.has('m\0w1')).toBe(false);
+    expect(lastShown.get('other\0w1')).toEqual(['/other']);
+
+    pluginHost.deactivate('git');
+    expect(lastShown.size).toBe(0);
+    expect(panelMemory('m', root).scroll).toBe(0);
   });
 });

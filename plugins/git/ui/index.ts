@@ -17,6 +17,7 @@ import { diffMenu } from './diffMenu';
 import { GitPanel } from './GitPanel';
 import { GraphPane } from './GraphPane';
 import { diffOf, gitManifest } from './manifest';
+import { bindPanelMemory } from './memory';
 import { openDiff, openGraph } from './ops';
 import { getRepoBranch, watchRepoBranch, getReposOf, watchReposOf, gitWatchMessage, followGitActivity } from './state';
 
@@ -45,6 +46,7 @@ export const gitPlugin: PluginDef = {
       readDiff: (m, view, other, maxBytes) => loadSides(m, view, requestSignal(other), { maxBytes }),
     });
     provideGitAiHooks(ctx);
+    bindPanelMemory(ctx);
     followGitActivity(ctx);
     followFiles(ctx);
   },

@@ -51,17 +51,8 @@ export const shellEn = {
   // macOS the system shows "<App> is trying to <text>."
   'desktop.verify.session': 'open the variable vault',
   'desktop.verify.register': 'turn on Touch ID for the variable vault',
-  'desktop.verify.once': 'allow {machine} to read {names} once',
-  'desktop.verify.always': 'allow {machine} to always read {names}',
   'desktop.verify.win.session': 'Confirm to open the variable vault.',
   'desktop.verify.win.register': 'Confirm to turn on Windows Hello for the variable vault.',
-  'desktop.verify.win.once': 'Confirm to allow {machine} to read {names} once.',
-  'desktop.verify.win.always': 'Confirm to allow {machine} to always read {names}.',
-  'desktop.verify.reveal': 'show the value of {name} in the variable vault',
-  'desktop.verify.change': 'let more machines read {name} in the variable vault',
-  'desktop.verify.more': 'and {count} more',
-  'desktop.verify.win.reveal': 'Confirm to show the value of {name} in the variable vault.',
-  'desktop.verify.win.change': 'Confirm to let more machines read {name} in the variable vault.',
   // Dialogs and notifications the shell shows itself.
   'notify.blocked': '{who} needs your input',
   'notify.done': '{who} finished',

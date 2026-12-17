@@ -77,9 +77,10 @@ const foregroundPid = (r: TerminalRecord | undefined): number | undefined => {
 };
 
 /** Resolves true once pred holds for the page's terminals, false when ms
- * pass first. */
-function until(pred: () => boolean, ms: number): Promise<boolean> {
+ * pass first or signal aborts. */
+function until(pred: () => boolean, ms: number, signal?: AbortSignal): Promise<boolean> {
   if (pred()) return Promise.resolve(true);
+  if (signal?.aborted) return Promise.resolve(false);
   return new Promise((resolve) => {
     let done = false;
     const finish = (ok: boolean) => {
@@ -87,16 +88,33 @@ function until(pred: () => boolean, ms: number): Promise<boolean> {
       done = true;
       window.clearTimeout(timer);
       unsub();
+      signal?.removeEventListener('abort', onAbort);
       resolve(ok);
     };
+    const onAbort = () => finish(false);
     const unsub = useTerms.subscribe(() => {
       if (pred()) finish(true);
     });
+    signal?.addEventListener('abort', onAbort, { once: true });
     const timer = window.setTimeout(() => finish(pred()), ms);
   });
 }
 
-const pause = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    signal?.addEventListener('abort', finish, { once: true });
+    const timer = window.setTimeout(finish, ms);
+  });
+}
 
 /** Makes the agent in terminal of machine m exit (the module's header):
  * resolves to the failure, undefined once the machine reports it gone. */
@@ -105,13 +123,14 @@ async function exitAgent(
   terminal: string,
   pid: number | undefined,
   pane: () => PaneHandle | undefined,
-  o: { interruptMs?: number; exitMs?: number; gapMs?: number },
+  o: { interruptMs?: number; exitMs?: number; gapMs?: number; signal?: AbortSignal },
 ): Promise<ExitFailure | undefined> {
+  const { signal } = o;
   const gone = () => {
     const r = recordOf(m, terminal);
     return !r || !isLive(r) || !agentOf(r);
   };
-  if (gone()) return undefined;
+  if (gone() || signal?.aborted) return undefined;
   /** The agent still holds the terminal's foreground: keys reach it. */
   const holds = () => !gone() && (pid === undefined || foregroundPid(recordOf(m, terminal)) === pid);
   const press = (text: string): boolean => {
@@ -122,7 +141,10 @@ async function exitAgent(
     return true;
   };
   const gap = o.gapMs ?? KEY_GAP_MS;
-  const waitGone = async (ms: number): Promise<ExitFailure | undefined> => ((await until(gone, ms)) ? undefined : 'timeout');
+  const waitGone = async (ms: number): Promise<ExitFailure | undefined> => {
+    const ok = await until(gone, ms, signal);
+    return ok || signal?.aborted ? undefined : 'timeout';
+  };
 
   if (!pane()) return 'no_terminal';
   const busy = () => {
@@ -132,22 +154,22 @@ async function exitAgent(
   if (!holds()) return waitGone(o.exitMs ?? EXIT_WAIT_MS);
   if (busy()) {
     if (!press('\x03')) return 'no_terminal';
-    const settled = await until(() => gone() || !busy(), o.interruptMs ?? INTERRUPT_WAIT_MS);
-    if (gone()) return undefined;
+    const settled = await until(() => gone() || !busy(), o.interruptMs ?? INTERRUPT_WAIT_MS, signal);
+    if (gone() || signal?.aborted) return undefined;
     if (!settled) return 'still_working';
   }
   const exitMs = o.exitMs ?? EXIT_WAIT_MS;
   const menu = () => screenShowsMenu(pane()?.screenText() ?? '');
   if (!holds()) return waitGone(exitMs);
   if (!press('\x03')) return 'no_terminal';
-  await pause(Math.min(gap, CLEAR_GAP_MS));
-  if (gone()) return undefined;
+  await pause(Math.min(gap, CLEAR_GAP_MS), signal);
+  if (gone() || signal?.aborted) return undefined;
   if (!holds()) return waitGone(exitMs);
   if (!pane()) return 'no_terminal';
   if (menu()) return 'menu';
   if (!press(EXIT_COMMAND)) return 'no_terminal';
-  await pause(gap);
-  if (gone()) return undefined;
+  await pause(gap, signal);
+  if (gone() || signal?.aborted) return undefined;
   if (!holds()) return waitGone(exitMs);
   if (menu()) return 'menu';
   if (!press('\r')) return 'no_terminal';
@@ -214,17 +236,27 @@ async function transfer(m: string, terminal: string, target: Target, live: boole
   // confirmation is open. Sampling only after the await would miss it.
   let retired = false;
   let departed = false;
-  const observe = () => {
-    if (retired) return;
-    const record = recordOf(m, terminal);
-    if (!sameProgram()) retired = true;
-    else if (live && !agentOf(record)) departed = true;
-    else if (departed || !matches()) retired = true;
+  const retire = new AbortController();
+  const checkRetired = () => {
+    if (retired || !claim.current() || terms !== model || !sameProgram()) {
+      retired = true;
+      retire.abort();
+    }
   };
-  const stop = useTerms.subscribe(observe);
+  const observe = () => {
+    if (!retired) {
+      const record = recordOf(m, terminal);
+      if (!sameProgram()) retired = true;
+      else if (live && !agentOf(record)) departed = true;
+      else if (departed || !matches()) retired = true;
+    }
+    checkRetired();
+  };
+  const stopTerms = useTerms.subscribe(observe);
+  const stopStore = useStore.subscribe(checkRetired);
   try {
     if (!matches() || !sameProgram()) return;
-    const chatImport = receiver.peek() ?? (await receiver.resolve());
+    const chatImport = receiver.peek() ?? (await receiver.resolve(retire.signal));
     if (!chatImport) return;
     const current = () => !retired && claim.current() && terms === model && (!live || !hadPane || !!pane()) && sameProgram();
     const rec = recordOf(m, terminal);
@@ -234,13 +266,29 @@ async function transfer(m: string, terminal: string, target: Target, live: boole
       const agentName = agentKind(target.kind)?.title ?? target.kind;
       const status = agentStatus(rec);
       if (status === 'working' || status === 'blocked') {
-        const ok = await confirmDialog({
-          title: t('agents.switchToChat.confirmTitle', { agent: agentName }),
-          message: t('agents.switchToChat.confirmMessage', {
-            agent: agentName,
-          }),
-          confirm: t('agents.switchToChat.confirmButton'),
+        const confirmAc = new AbortController();
+        const abortConfirm = () => confirmAc.abort();
+        retire.signal.addEventListener('abort', abortConfirm, { once: true });
+        const stopConfirmWatch = useTerms.subscribe(() => {
+          if (!current() || !matches()) confirmAc.abort();
         });
+        let ok: boolean;
+        try {
+          if (!current() || !matches()) confirmAc.abort();
+          ok = await confirmDialog(
+            {
+              title: t('agents.switchToChat.confirmTitle', { agent: agentName }),
+              message: t('agents.switchToChat.confirmMessage', {
+                agent: agentName,
+              }),
+              confirm: t('agents.switchToChat.confirmButton'),
+            },
+            confirmAc.signal,
+          );
+        } finally {
+          retire.signal.removeEventListener('abort', abortConfirm);
+          stopConfirmWatch();
+        }
         if (!ok || !current() || !matches()) return;
       }
       const exitMs = opts.exitTimeoutMs ?? EXIT_WAIT_MS;
@@ -248,6 +296,7 @@ async function transfer(m: string, terminal: string, target: Target, live: boole
         exitMs,
         interruptMs: opts.interruptMs,
         gapMs: opts.gapMs,
+        signal: retire.signal,
       });
       if (!current() || (agentOf(recordOf(m, terminal)) && !matches())) return;
       if (failed) {
@@ -271,7 +320,8 @@ async function transfer(m: string, terminal: string, target: Target, live: boole
     if (!current() || agentOf(recordOf(m, terminal))) return;
     return await chatImport.importSession(m, { ...target, cwd }, terminal);
   } finally {
-    stop();
+    stopTerms();
+    stopStore();
     claim.release();
   }
 }

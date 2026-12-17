@@ -65,7 +65,7 @@ The protocol between clients and hubs, in three layers ([46](features/46-remote-
 
 The [pairing protocol](../backend/shared/proto/pairing/request.ts) runs over a request stream. An unknown key can only request pairing. Approval registers the key. Only a new handshake can open a workspace session, so pending requests never inherit workspace access.
 
-Paired sessions share the HTTP and WebSocket router used by the built-in desktop. Hub API 3 moves model pricing routes under `/api/p/pricing` ([57](features/57-model-pricing.md)); Hub API 2 removed user and resource grants. The Noise handshake and wire framing remain at protocol version 1.
+Paired sessions share the HTTP and WebSocket router used by the built-in desktop. Hub API 3 removed user and resource grants and moved model pricing routes under `/api/p/pricing` ([57](features/57-model-pricing.md)). Hub API 4 replaced saving a whiteboard's scene with its live session: `whiteboard.*` messages on `/ws` and routes for its images ([51](features/51-whiteboard.md)). The Noise handshake and wire framing remain at protocol version 1.
 
 ## Hub ↔ node protocol
 

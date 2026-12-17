@@ -380,7 +380,7 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
     }
   });
 
-  test('rejects stdio transports and missing Noise IK keys', async () => {
+  test('rejects stdio transports', async () => {
     const c2s = new PassThrough();
     const s2c = new PassThrough();
     const clientStdio = stdioTransport(s2c, c2s);
@@ -399,10 +399,6 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
         lookupDevice: () => ({ status: 'ok', deviceId: 'd1' }),
       }),
     ).rejects.toMatchObject({ code: 'handshake_failed' });
-
-    const { client, server } = createMemoryTransportPair();
-    await expect(openClientSession(client, { hello: baseHello() })).rejects.toThrow(HublinkHandshakeError);
-    await expect(acceptServerSession(server, { hello: baseHello() })).rejects.toThrow(HublinkHandshakeError);
   });
 
   test('rejects encrypted server accept reply with out-of-range proto or api', async () => {

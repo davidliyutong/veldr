@@ -1,4 +1,4 @@
-// @state pane-retention | Machine and pane in the current browser | Pane closes or machine leaves | Recheck on list, layout and write settlement | Remove known records only after confirmed absence or explicit save and cap | Local scratch text and pinned results
+// @state pane-retention | Machine and pane in the current browser | Pane closes or machine leaves | Recheck on list, layout and write settlement | Remove known records only after confirmed absence and cap | Pinned results
 // @state-input terminal-layout | A cached or pending layout cannot prove a pane has gone
 // @state-input machine-list | Only a complete machine list proves removal
 // @state-input browser-preferences | Read current records on every operation and preserve unknown data

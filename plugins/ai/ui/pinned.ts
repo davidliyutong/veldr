@@ -1,10 +1,10 @@
 // Explain and Translate results pinned as panes (Pin as Pane on the result
 // card): the pane's leaf names only what it is ({task, lang}); the result
-// itself is kept in this browser's storage by machine and pane, as a
-// scratchpad's text is, since a layout goes to every client on each change
-// and a result may be tens of kilobytes. A result goes once its pane leaves
-// its machine's layout (closed, its tab or workspace closed) or the machine
-// is removed, and at most MAX_PINNED are kept (the oldest go first).
+// itself is kept in this browser's storage by machine and pane, since a
+// layout goes to every client on each change and a result may be tens of
+// kilobytes. A result goes once its pane leaves its machine's layout
+// (closed, its tab or workspace closed) or the machine is removed, and at
+// most MAX_PINNED are kept (the oldest go first).
 import { paneRecords } from '@host/documents';
 import type { OverlayState } from './state';
 

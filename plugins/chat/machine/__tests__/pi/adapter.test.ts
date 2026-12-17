@@ -9,7 +9,7 @@ import { extended } from '../../../../../backend/shared/testdata/extended.ts';
 import { tempDir } from '../../../../../backend/shared/testdata/tempdir.ts';
 import type { StartParams } from '../../adapter.ts';
 import { RecordingSink } from '../adapterFixture.ts';
-import { AgentProcesses } from '../../agentproc.ts';
+import { AgentProcesses, type AgentProcess } from '../../agentproc.ts';
 import { piAdapter } from '../../pi/adapter.ts';
 
 function fixture() {
@@ -60,6 +60,131 @@ test('Pi guards the spawn even for trusted projects, non-Full modes and resume',
   }
 });
 
+/** Lightweight in-process Pi RPC stub implementing AgentProcesses without
+ * spawning a child process or using timers. */
+function inProcessPiProcs(
+  onReq: (
+    req: Record<string, unknown>,
+    send: (frame: Record<string, unknown>) => void,
+    ctx: { sessionId: string; sessionFile: string },
+  ) => void,
+): AgentProcesses {
+  let nextPid = 95_000;
+  return {
+    spawn: async (argv: string[]) => {
+      const sessionFile = argv.at(-1)!;
+      const sessionId = sessionFile.split('/').at(-1)!.slice(0, -6);
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
+      const stdout = new ReadableStream<Uint8Array>({
+        start(c) {
+          stdoutCtrl = c;
+        },
+      });
+      let gone = false;
+      let resolveExited!: () => void;
+      const exited = new Promise<void>((r) => (resolveExited = r));
+      const finish = () => {
+        if (gone) return;
+        gone = true;
+        try {
+          stdoutCtrl.close();
+        } catch {
+          // already closed
+        }
+        resolveExited();
+      };
+      const send = (frame: Record<string, unknown>) => {
+        if (gone) return;
+        stdoutCtrl.enqueue(encoder.encode(JSON.stringify(frame) + '\n'));
+      };
+      let buf = '';
+      const stdin = new WritableStream<Uint8Array>({
+        write(chunk) {
+          buf += decoder.decode(chunk, { stream: true });
+          for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line) continue;
+            onReq(JSON.parse(line) as Record<string, unknown>, send, { sessionId, sessionFile });
+          }
+        },
+        close: finish,
+        abort: finish,
+      });
+      return {
+        pid: ++nextPid,
+        stdout,
+        stdin,
+        exited,
+        get gone() {
+          return gone;
+        },
+        stderr: () => '',
+        status: () => (gone ? 'exit status 0' : ''),
+        closeInput: finish,
+        signal: finish,
+        stop: async () => {
+          finish();
+          await exited;
+        },
+      } as unknown as AgentProcess;
+    },
+    close: async () => {},
+    get size() {
+      return 0;
+    },
+  } as unknown as AgentProcesses;
+}
+
+test('in-process Pi turn lifecycle: streaming replacement, max_tokens stopReason, and late message_end after cancel stays cancelled', async () => {
+  const { p, sink, events, state, adapter } = fixture();
+  const signal = new AbortController().signal;
+  p.procs = inProcessPiProcs((req, send, { sessionId, sessionFile }) => {
+    const reply = (data: Record<string, unknown>) => send({ type: 'response', command: req.type, id: req.id, success: true, data });
+    if (req.type === 'get_state') reply({ sessionId, sessionFile, messageCount: 0, isStreaming: false });
+    if (req.type === 'prompt') {
+      send({ type: 'message_start' });
+      send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'part', contentIndex: 0 } });
+      if (req.message === 'max') {
+        send({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'full' }], stopReason: 'length' } });
+        send({ type: 'agent_end' });
+      }
+      reply({ disposition: 'started' });
+    }
+    if (req.type === 'abort') {
+      // Late assistant stopReason while cancelling must never override 'cancelled'.
+      send({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'late' }], stopReason: 'stop' } });
+      send({ type: 'agent_end' });
+      reply({});
+    }
+  });
+
+  const s = await adapter.start(p, sink, signal);
+  try {
+    expect(state.config?.[0]?.options).toEqual([{ name: 'full', value: 'full', full: true }]);
+    const prompt = (text: string) =>
+      s.prompt({ message: 'id', content: [{ type: 'text', text }], clientId: 'page', recorded: false }, signal);
+
+    await prompt('max');
+    const updates = events.filter((e) => e.t === 'update');
+    expect(updates).toHaveLength(2);
+    expect(updates[0]?.live).toBe(true);
+    expect(updates[1]?.live).toBeUndefined();
+    expect(updates[0]?.item).toBe(updates[1]?.item);
+    expect(events.at(-1)).toMatchObject({ t: 'turn', state: 'end', stopReason: 'max_tokens' });
+
+    await prompt('wait');
+    await expect(prompt('busy')).rejects.toMatchObject({ code: 'busy' });
+    await s.cancel(signal);
+    expect(events.at(-1)).toMatchObject({ t: 'turn', state: 'end', stopReason: 'cancelled' });
+  } finally {
+    await s.close(signal);
+  }
+  expect(await s.done).toBeUndefined();
+});
+
 const fake = String.raw`
 const send=f=>console.log(JSON.stringify(f))
 const sessionFile=process.argv.at(-1);const sessionId=sessionFile.split('/').at(-1).slice(0,-6);
@@ -74,7 +199,7 @@ for await(const line of console){
    if(req.message==='finish')send({type:'agent_end'});
    reply({disposition:'started'});
  }
- if(req.type==='abort'){send({type:'agent_end'});reply({})}
+ if(req.type==='abort'){send({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'late'}],stopReason:'stop'}});send({type:'agent_end'});reply({})}
 }
 `;
 

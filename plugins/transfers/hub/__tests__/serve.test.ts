@@ -6,7 +6,7 @@ import { Reader } from '../../../../backend/shared/lib/streamio.ts';
 import type { Transfer } from '../../../../backend/kernel/http/body.ts';
 import type { Machine } from '../../../../backend/kernel/machines/machine.ts';
 import type { AgentStream } from '../../../../backend/kernel/machines/transport/session.ts';
-import { attachment, fileEtag, matchesIfNoneMatch, matchesIfRange, parseRange, serveFile } from '../serve.ts';
+import { attachment, fileEtag, matchesIfNoneMatch, matchesIfRange, parseRange, serveFile, TransferFail } from '../serve.ts';
 
 test('parseRange', () => {
   const cases: Array<[string, number, { start: number; length: number } | null]> = [
@@ -318,5 +318,94 @@ test('serveFile clamps or returns 416 against opened reply.stat when Range witho
     expect(ranges).toEqual([]);
     expect(ended).toEqual(['broken']);
     expect(failed).toEqual(['changed']);
+  }
+});
+
+test('matchesIfRange rejects HTTP-date If-Range for legacy weak ETags and for recent mtimes per RFC 9110 §8.8.2.2', async () => {
+  const mtime = 1_700_000_000_000;
+  const dateHeader = new Date(mtime).toUTCString();
+  const legacyStat: Stat = { name: 'a.bin', path: '/a.bin', size: 10, mode: 0o644, mtime, is_dir: false };
+  const weakEtag = fileEtag(legacyStat);
+  expect(weakEtag.startsWith('W/')).toBe(true);
+
+  // Legacy node (weak ETag): HTTP-date If-Range fails closed even when mtime is old.
+  expect(matchesIfRange(dateHeader, weakEtag, mtime, mtime + 120_000)).toBe(false);
+
+  // Strong ETag: HTTP-date If-Range requires mtime at least 60 s old.
+  const strongEtag = fileEtag({ ...legacyStat, stamp: 'a'.repeat(32) });
+  expect(matchesIfRange(dateHeader, strongEtag, mtime, mtime + 59_999)).toBe(false);
+  expect(matchesIfRange(dateHeader, strongEtag, mtime, mtime + 60_000)).toBe(true);
+
+  // End-to-end through serveFile: Range + HTTP-date If-Range on a legacy node falls back to full 200.
+  const { machine, opens } = fakeFsReadMachine([{ stat: legacyStat, body: '0123456789' }]);
+  const req = new Request('http://hub/download', { headers: { Range: 'bytes=5-', 'If-Range': dateHeader } });
+  const { transfer, ranges, ended, failed } = recordTransfer(req);
+  const res = await serveFile(machine, req, legacyStat, true, transfer);
+  expect(res.status).toBe(200);
+  expect(res.headers.get('Content-Range')).toBeNull();
+  expect(await res.text()).toBe('0123456789');
+  expect(opens).toEqual([{ op: Op.FsRead, path: '/a.bin', offset: 0, length: 0 }]);
+  expect(ranges).toEqual([[0, 10, 10]]);
+  expect(ended).toEqual(['complete']);
+  expect(failed).toEqual([]);
+});
+
+test('serveFile enforces maxSize against opened reply.stat when a file grows past the limit before openRead', async () => {
+  const statSmall: Stat = {
+    name: 'grow.txt',
+    path: '/grow.txt',
+    size: 10,
+    mode: 0o644,
+    mtime: 1_700_000_000_000,
+    stamp: 'a'.repeat(32),
+    is_dir: false,
+  };
+  const statTooLarge: Stat = {
+    ...statSmall,
+    size: 15,
+    mtime: 1_700_000_005_000,
+    stamp: 'b'.repeat(32),
+  };
+
+  // 1. Conditional GET (If-None-Match miss) where the file grows past maxSize before openRead.
+  {
+    const { machine, conns } = fakeFsReadMachine([{ stat: statTooLarge, body: '0123456789abcde' }]);
+    const req = new Request('http://hub/file', { headers: { 'If-None-Match': '"other-etag"' } });
+    const { transfer, failed } = recordTransfer(req);
+    let caught: unknown;
+    try {
+      await serveFile(machine, req, statSmall, false, transfer, 10);
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(TransferFail);
+    expect(caught).toMatchObject({ status: 413, code: 'too_large' });
+    expect(conns[0]).toMatchObject({ released: true });
+    expect(conns[0].stream.destroyed).toBe(true);
+    expect(failed).toEqual(['too_large']);
+  }
+
+  // 2. Range + If-Range fallback to full 200 where the second open exceeds maxSize.
+  {
+    const statChangedSameSize: Stat = { ...statSmall, stamp: 'c'.repeat(32) };
+    const { machine, conns } = fakeFsReadMachine([
+      { stat: statChangedSameSize, body: '0123456789' },
+      { stat: statTooLarge, body: '0123456789abcde' },
+    ]);
+    const req = new Request('http://hub/file', { headers: { Range: 'bytes=5-', 'If-Range': fileEtag(statSmall) } });
+    const { transfer, failed } = recordTransfer(req);
+    let caught: unknown;
+    try {
+      await serveFile(machine, req, statSmall, false, transfer, 10);
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(TransferFail);
+    expect(caught).toMatchObject({ status: 413, code: 'too_large' });
+    expect(conns[0]).toMatchObject({ released: true });
+    expect(conns[0].stream.destroyed).toBe(true);
+    expect(conns[1]).toMatchObject({ released: true });
+    expect(conns[1].stream.destroyed).toBe(true);
+    expect(failed).toEqual(['too_large']);
   }
 });

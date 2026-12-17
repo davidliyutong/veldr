@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
+import { cloudAccountErrorsEn, cloudAccountErrorsZhCN, type CloudAccountErrorCode } from '@workspace/ui/cloudErrors';
 import { kitEn } from '@workspace/ui/kit.en';
 import { kitZhCN } from '@workspace/ui/kit.zh-CN';
 import { ApiError } from '../api/client.ts';
 import { APP_NAME, APP_SLUG } from '../brand.ts';
 import { en, type PortalMessageKey } from '../i18n/en.ts';
-import { formatErrorMessage, translate } from '../i18n/index.tsx';
+import { formatErrorMessage, translate, translateErrorCode } from '../i18n/index.tsx';
 import { zhCN } from '../i18n/zh-CN.ts';
 import { resolveSafeRedirect } from '../pages/Login.tsx';
 
@@ -33,6 +34,16 @@ describe('i18n parity and brand hygiene', () => {
     expect(translate('en', 'ui.language')).toBe(kitEn['ui.language']);
     expect(translate('zh-CN', 'ui.language')).toBe(kitZhCN['ui.language']);
     expect(translate('zh-CN', 'dialog.cancel')).toBe(kitZhCN['dialog.cancel']);
+
+    for (const code of Object.keys(cloudAccountErrorsEn) as CloudAccountErrorCode[]) {
+      const key = `err.${code}` as const;
+      expect(Object.hasOwn(en, key), `duplicate cloud account error in portal en: ${key}`).toBe(false);
+      expect(Object.hasOwn(zhCN, key), `duplicate cloud account error in portal zh-CN: ${key}`).toBe(false);
+      expect(translate('en', key)).toBe(cloudAccountErrorsEn[code]);
+      expect(translate('zh-CN', key)).toBe(cloudAccountErrorsZhCN[code]);
+      expect(translateErrorCode('en', code)).toBe(cloudAccountErrorsEn[code]);
+      expect(translateErrorCode('zh-CN', code)).toBe(cloudAccountErrorsZhCN[code]);
+    }
   });
 
   it('formats API errors in both languages', () => {

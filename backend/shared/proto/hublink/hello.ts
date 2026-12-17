@@ -1,15 +1,14 @@
 // L2 Hello payload encoding, validation, and version/capability negotiation
 // (PLAN.md §6.2).
 //
-// Wire format: UTF-8 JSON inside the Noise IK handshake payload (or plaintext
-// control handshake for stdio sessions).
+// Wire format: UTF-8 JSON inside the Noise IK handshake payload.
 
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder('utf-8', { ignoreBOM: true });
 
 export const HUBLINK_PROLOGUE = UTF8_ENCODER.encode('hublink/1');
 export const HUBLINK_PROTO_VERSION = 1;
-export const HUBLINK_API_VERSION = 3;
+export const HUBLINK_API_VERSION = 4;
 /** The hub preserves file digests and staged modes through node dispatch. */
 export const SAVE_PRECONDITIONS_CAPABILITY = 'save.preconditions';
 
@@ -30,8 +29,6 @@ export interface Hello {
   readonly api: VersionRange;
   readonly caps: readonly string[];
   readonly build: string;
-  /** Optional verify key carried in plaintext stdio hello only (never used over Noise). */
-  readonly verifyKey?: string;
 }
 
 export type HandshakeErrorCode = 'proto_mismatch' | 'api_mismatch' | 'device_unknown' | 'device_revoked' | 'bad_hello' | 'handshake_failed';
@@ -107,15 +104,11 @@ export function validateHello(raw: unknown): Hello | null {
     }
   }
   if (typeof o.build !== 'string' || o.build.length > MAX_BUILD_LEN) return null;
-  if (o.verifyKey !== undefined) {
-    if (typeof o.verifyKey !== 'string' || !/^[0-9a-f]{64}$/.test(o.verifyKey)) return null;
-  }
   return {
     proto: { min: o.proto.min, max: o.proto.max },
     api: { min: o.api.min, max: o.api.max },
     caps,
     build: o.build,
-    ...(o.verifyKey !== undefined ? { verifyKey: o.verifyKey } : {}),
   };
 }
 
@@ -194,7 +187,6 @@ export function encodeHello(hello: Hello): Uint8Array {
     caps: [...valid.caps],
     build: valid.build,
   };
-  if (valid.verifyKey !== undefined) obj.verifyKey = valid.verifyKey;
   const bytes = UTF8_ENCODER.encode(JSON.stringify(obj));
   if (bytes.byteLength > MAX_HELLO_BYTES) {
     throw new HublinkHandshakeError('bad_hello', `Hello payload ${bytes.byteLength} exceeds ${MAX_HELLO_BYTES}`);

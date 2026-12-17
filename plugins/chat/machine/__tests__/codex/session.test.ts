@@ -230,7 +230,7 @@ describe('the app-server and its requests', () => {
       `close ends the app-server gracefully: its input first, SIGTERM after the grace, SIGKILL after more (${tc.mode || 'exits'})`,
       async () => {
         const sc = Script.thread();
-        const f = new FakeRun(tc.mode, HANDSHAKE, sc.file());
+        const f = new FakeRun(tc.mode, HANDSHAKE, { realProcess: true }, sc.file());
         const { s } = await start(f);
         const began = Date.now();
         await s.close(AbortSignal.timeout(10_000));
@@ -297,7 +297,7 @@ describe('prompts, queues and plans', () => {
     sc.reply(sc.request('thread/compact/start'), {});
     sc.turnStarted('t1');
     sc.item(true, { type: 'contextCompaction', id: 'c1' });
-    sc.line({ dir: 'in', sleep: 500 });
+    sc.gate('compact-done');
     sc.item(false, { type: 'contextCompaction', id: 'c1' });
     sc.turnCompleted('t1', 'completed');
     sc.completeTurn('t2');
@@ -309,6 +309,7 @@ describe('prompts, queues and plans', () => {
     await s.cancelQueued('m1');
     expect(await codeOf(s.cancelQueued('m1'))).toBe(chat.Code.NotFound);
     expect(f.requests(1, 'turn/steer').length).toBe(0);
+    f.release('compact-done');
     await k.wait("the next turn's end", turnEnds(2));
     expect(queued(k)).toEqual(['queued:m1', 'queued:m2', 'cancelled:m1', 'taken:m2']);
     const ts = f.requests(1, 'turn/start');
@@ -571,12 +572,13 @@ describe('prompts, queues and plans', () => {
       const sc = Script.thread();
       sc.startTurn('t1');
       sc.reply(sc.request('turn/steer'), { turnId: 't1' });
-      sc.line({ dir: 'in', sleep: 100 });
+      sc.gate('steer-exit');
       sc.line({ dir: 'in', exit: 3 });
-      const { s, k } = await start(sc);
+      const { f, s, k } = await start(sc);
       await prompt(s, 'm1', 'go');
       await k.wait("the turn's start", () => state(s).turn === 't1');
       await prompt(s, 'm2', 'more', chat.Delivery.Steer);
+      f.release('steer-exit');
       await s.done;
       expect(queued(k)).toEqual(['queued:m2', 'taken:m2']);
     }
@@ -1081,10 +1083,10 @@ describe('async questions, models, FIFO queue/steer/interrupt, fork/rewind, and 
   test('default prompts queue FIFO one-by-one, support per-message withdrawal, and never auto-steer', async () => {
     const sc = Script.thread();
     sc.startTurn('t1');
-    sc.line({ dir: 'in', sleep: 250 });
+    sc.gate('t1-done');
     sc.turnCompleted('t1', 'completed');
     sc.startTurn('t2');
-    sc.line({ dir: 'in', sleep: 150 });
+    sc.gate('t2-done');
     sc.turnCompleted('t2', 'completed');
     sc.completeTurn('t3');
     const { f, s, k } = await start(sc);
@@ -1096,9 +1098,11 @@ describe('async questions, models, FIFO queue/steer/interrupt, fork/rewind, and 
     // Withdraw m3 before t1 finishes.
     await s.cancelQueued('m3');
     expect(f.requests(1, 'turn/steer').length).toBe(0);
+    f.release('t1-done');
     // Wait for t2 to start; m4 should STILL be queued (not concatenated into t2!).
     await k.wait('t2 started', () => state(s).turn === 't2');
     expect(queued(k)).toEqual(['queued:m2', 'queued:m3', 'queued:m4', 'cancelled:m3', 'taken:m2']);
+    f.release('t2-done');
     await k.wait('t3 completed', turnEnds(3));
     const starts = f.requests(1, 'turn/start');
     expect(starts.map((x) => x.clientUserMessageId)).toEqual(['m1', 'm2', 'm4']);

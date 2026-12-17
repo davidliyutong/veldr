@@ -74,6 +74,7 @@ function useDesktopPrompt(): 'touchid' | 'hello' | null {
 export function BiometricsSettings() {
   const status = useVault((s) => s.status);
   const guard = useVault((s) => s.guard);
+  const unlock = useVault((s) => s.unlock);
   const unlocked = isVaultUnlocked(status);
   const prompt = useDesktopPrompt();
   const canUnlock = useCanUnlock();
@@ -161,9 +162,11 @@ export function BiometricsSettings() {
   // The desktop app uses the system prompt: WebAuthn credentials are only
   // listed there so they can be removed.
   const inApp = !!verifyUser();
-  const desktopOn = guard.authenticators.find((a) => a.kind === 'desktop');
+  const desktopAuth = guard.authenticators.find((a) => a.kind === 'desktop');
+  const desktopWay = prompt === 'touchid' ? 'enclave' : prompt === 'hello' ? 'hello' : null;
+  const desktopUsable = !!desktopAuth && !!desktopWay && !!unlock?.ways.includes(desktopWay);
   const switchable = !!prompt && canUnlock;
-  const listed = guard.authenticators.filter((a) => a.kind === 'webauthn' || !switchable);
+  const listed = guard.authenticators.filter((a) => a.kind === 'webauthn' || !switchable || !desktopUsable);
 
   const addWebAuthn = async () => {
     const ok = await run(async () => {
@@ -194,12 +197,12 @@ export function BiometricsSettings() {
           title={t('vault.guard.desktop', { way: wayName(prompt) })}
           control={
             <Switch
-              checked={!!desktopOn || ask?.action === 'desktop-confirm'}
+              checked={desktopUsable || ask?.action === 'desktop-confirm'}
               disabled={off}
               aria-label={t('vault.guard.desktop', { way: wayName(prompt) })}
               onChange={(next) => {
                 if (!next) {
-                  if (desktopOn) void remove(desktopOn);
+                  if (desktopUsable && desktopAuth) void remove(desktopAuth);
                   else close();
                   return;
                 }

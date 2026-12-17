@@ -7,24 +7,13 @@ import { tempDir } from '../../../../../backend/shared/testdata/tempdir.ts';
 import {
   AgySubagentTracker,
   agyDataDirs,
-  beginSubagentCompletion,
-  createParentReceiptState,
-  createSubagentTaskState,
   decodeTranscriptArgs,
-  finishSubagentCompletion,
-  hasParentReceipt,
   isAgySubagentCall,
-  isSubagentActive,
   loadAgySubagentHistory,
   mapTranscriptToolCall,
-  markSubagentFinalResponse,
   normalizeAgySubagentCall,
   parseChildMessage,
   parseSubagentCreated,
-  recordChildReceiptSent,
-  recordParentReceiptReceived,
-  settleSubagentTask,
-  subagentStatus,
   transcriptPath,
 } from '../../acp/agysubagents.ts';
 
@@ -493,50 +482,6 @@ describe('AgySubagentTracker', () => {
     }
     expect(tracker.tracks('call_cap_69')).toBe(true);
     expect(tracker.tracks('call_cap_0')).toBe(false);
-  });
-
-  test('SubagentTaskState and ParentReceiptState enforce explicit, independent transitions', () => {
-    let task = createSubagentTaskState();
-    expect(isSubagentActive(task)).toBe(true);
-    expect(subagentStatus(task)).toBe('in_progress');
-
-    task = markSubagentFinalResponse(task);
-    expect(task).toEqual({ phase: 'running', finalResponse: true });
-
-    const begun = beginSubagentCompletion(task);
-    expect(begun.started).toBe(true);
-    expect(begun.state).toEqual({ phase: 'completing' });
-    // Re-entrant completion and settling while completing are refused.
-    expect(beginSubagentCompletion(begun.state)).toEqual({ state: begun.state, started: false });
-    expect(settleSubagentTask(begun.state, 'cancelled')).toEqual({ state: begun.state, changed: false });
-
-    const completed = finishSubagentCompletion(begun.state);
-    expect(completed).toEqual({ phase: 'settled', status: 'completed' });
-    expect(isSubagentActive(completed)).toBe(false);
-    expect(subagentStatus(completed)).toBe('completed');
-    // Terminal state never changes.
-    expect(settleSubagentTask(completed, 'failed')).toEqual({ state: completed, changed: false });
-    expect(markSubagentFinalResponse(completed)).toBe(completed);
-
-    const receipt = createParentReceiptState();
-    expect(hasParentReceipt(receipt)).toBe(false);
-
-    const sent = recordChildReceiptSent(receipt, 'child reply');
-    expect(sent.changed).toBe(true);
-    expect(sent.state).toEqual({ status: 'sent', message: 'child reply' });
-    expect(hasParentReceipt(sent.state)).toBe(true);
-
-    // Parent receipt upgrades sent -> received and is idempotent thereafter.
-    const received = recordParentReceiptReceived(sent.state, 'parent copy');
-    expect(received.changed).toBe(true);
-    expect(received.state).toEqual({ status: 'received', message: 'parent copy' });
-    expect(recordParentReceiptReceived(received.state, 'duplicate')).toEqual({ state: received.state, changed: false });
-    // Child send never regresses received -> sent.
-    expect(recordChildReceiptSent(received.state, 'late')).toEqual({ state: received.state, changed: false });
-
-    // Empty parent receipt preserves previously sent child payload.
-    const preserved = recordParentReceiptReceived(sent.state, '');
-    expect(preserved.state).toEqual({ status: 'received', message: 'child reply' });
   });
 
   test('tracks child send_message receipt separately from completion, completes once on final response, and ignores late parent receipt or ACP cancel', () => {

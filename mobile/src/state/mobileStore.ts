@@ -65,6 +65,24 @@ export interface LiveNotificationBanner {
 
 export const sessionKey = (machineId: string, id: string): string => `${machineId}:${id}`;
 
+const PLUGIN_SWITCH_RE = /^plugins\.([a-z][a-z0-9]*)\.enabled$/;
+
+/** Extracts plugin enabled switches (`plugins.<id>.enabled`) from a `/api/backend/settings` reply or `/ws` `settings` payload. */
+export function pluginSwitchesOfSettings(raw: unknown): Record<string, boolean> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const values = obj.values && typeof obj.values === 'object' ? (obj.values as Record<string, unknown>) : obj;
+  let found: Record<string, boolean> | undefined;
+  for (const [key, entry] of Object.entries(values)) {
+    const match = PLUGIN_SWITCH_RE.exec(key);
+    if (!match) continue;
+    if (entry && typeof entry === 'object' && 'value' in entry && typeof (entry as { value?: unknown }).value === 'boolean') {
+      (found ??= {})[match[1]!] = (entry as { value: boolean }).value;
+    }
+  }
+  return found;
+}
+
 export interface MobileAppState {
   locale: Locale;
   /** Where the user is: the places entered, the home list at the bottom
@@ -84,6 +102,8 @@ export interface MobileAppState {
   syncError: string | null;
 
   // Live Hub data (strictly cleared on Hub / Account switch)
+  /** Hub plugin switches (`plugins.<id>.enabled`) keyed by plugin id. */
+  pluginSwitches: Readonly<Record<string, boolean>>;
   machines: readonly HubMachineState[];
   layouts: Readonly<Record<string, readonly ParsedLayoutWorkspace[]>>;
   /** The ready machines on which no terminal core runs, as the layout's
@@ -124,6 +144,7 @@ export interface MobileAppState {
   }) => void;
   setSyncing: (syncing: boolean) => void;
   setSyncError: (err: string | null) => void;
+  applyHubSettings: (raw: unknown) => void;
 
   setMachines: (machines: readonly HubMachineState[], retired: ReadonlySet<string>) => void;
   setMachineLayout: (machineId: string, workspaces: readonly ParsedLayoutWorkspace[]) => void;
@@ -166,6 +187,7 @@ function disconnectedHub() {
 
 function emptyHubData() {
   return {
+    pluginSwitches: {} as Readonly<Record<string, boolean>>,
     syncing: false,
     inboxPending: false,
     syncError: null as string | null,
@@ -253,6 +275,10 @@ export const useMobileStore = create<MobileAppState>((set) => ({
   },
   setSyncError(syncError) {
     set({ syncError });
+  },
+  applyHubSettings(raw) {
+    const switches = pluginSwitchesOfSettings(raw);
+    if (switches) set((s) => ({ pluginSwitches: { ...s.pluginSwitches, ...switches } }));
   },
 
   setMachines(machines, retired) {

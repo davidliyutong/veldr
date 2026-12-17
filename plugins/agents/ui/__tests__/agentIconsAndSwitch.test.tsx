@@ -344,6 +344,75 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
     ]);
   });
 
+  it('passes an AbortSignal to confirmDialog that aborts immediately when the terminal retires', async () => {
+    vi.mocked(confirmDialog).mockClear();
+    let capturedSignal: AbortSignal | undefined;
+    let forceResolve: ((ok: boolean) => void) | undefined;
+    vi.mocked(confirmDialog).mockImplementationOnce(
+      (_opts, signal) =>
+        new Promise((resolve) => {
+          capturedSignal = signal;
+          forceResolve = resolve;
+          signal?.addEventListener('abort', () => resolve(false), { once: true });
+        }),
+    );
+    hub.event('m', 'agent', 't1', { agent: 'claude', agent_status: 'working', agent_session: S1, agent_session_source: 'pid' });
+    await vi.advanceTimersByTimeAsync(0);
+    fakeCli();
+    const posts = chatRoutes();
+
+    const p = switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST);
+    try {
+      await Promise.resolve();
+      expect(confirmDialog).toHaveBeenCalledTimes(1);
+      expect(capturedSignal).toBeInstanceOf(AbortSignal);
+      expect(capturedSignal!.aborted).toBe(false);
+
+      // Switching sessions retires the transfer and aborts confirmDialog immediately.
+      hub.event('m', 'agent', 't1', {
+        agent: 'claude',
+        agent_status: 'working',
+        agent_session: '33333333-3333-4333-8333-333333333333',
+        agent_session_source: 'pid',
+      });
+      expect(capturedSignal!.aborted).toBe(true);
+      expect(await p).toBeUndefined();
+      expect(posts).toEqual([]);
+    } finally {
+      forceResolve?.(false);
+      await p;
+    }
+  });
+
+  it('wakes exitAgent early without waiting for exitTimeoutMs when retired mid-exit', async () => {
+    const chunks = fakeCli({ exits: false });
+    const posts = chatRoutes();
+    const p = switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, { ...FAST, exitTimeoutMs: 12_000 });
+    // Advance past the two small key gaps so exitAgent is blocked in waitGone(12_000).
+    await vi.advanceTimersByTimeAsync(FAST.gapMs * 2 + 5);
+    expect(chunks).toEqual(['\x03', EXIT_COMMAND, '\r']);
+
+    let settled = false;
+    void p.then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    // Switching sessions keeps an agent live (gone() is false) while retiring this transfer.
+    hub.event('m', 'agent', 't1', {
+      agent: 'claude',
+      agent_status: 'idle',
+      agent_session: '33333333-3333-4333-8333-333333333333',
+      agent_session_source: 'pid',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(true);
+    expect(await p).toBeUndefined();
+    expect(posts).toEqual([]);
+    expect(toasts()).toEqual([]);
+  });
+
   it('Chat -> Local CLI renders direct one-click header button when session is resumable', async () => {
     applyStates(
       'm',

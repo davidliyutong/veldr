@@ -65,15 +65,10 @@ export const zhCN: Messages = {
   // Error codes
   'err.network': '网络错误，无法连接服务器。',
   'err.bad_request': '请求参数无效。',
-  'err.unauthorized': '请重新登录。',
   'err.mfa_required': '需要完成两步验证。',
-  'err.invalid_credentials': '用户名或密码错误。',
-  'err.invalid_code': '验证码无效。',
-  'err.mfa_attempts_exceeded': '验证码错误次数过多，请重新登录。',
   'err.csrf_origin_mismatch': '跨来源请求已被拒绝。',
   'err.invalid_oidc_issuer': 'OIDC Issuer 必须是公网 HTTPS 地址。',
   'err.forbidden': '没有权限执行此操作。',
-  'err.account_disabled': '你的账户已被停用。',
   'err.invalid_secret': '引导密钥错误。',
   'err.invalid_password': '当前密码不正确。',
   'err.not_found': '请求的资源不存在。',
@@ -99,7 +94,6 @@ export const zhCN: Messages = {
   'err.oidc_email_link_disabled': '已禁用通过邮箱关联现有账户。',
   'err.last_admin': '不能移除或停用最后一位活跃管理员。',
   'err.cannot_delete_self': '不能删除你自己的账户。',
-  'err.rate_limited': '操作过于频繁，请稍后再试。',
   'err.internal': '服务器内部错误。',
 
   // Setup page

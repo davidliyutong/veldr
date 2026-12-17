@@ -16,7 +16,7 @@ Builds are reproducible for a given commit and toolchain, so a local `VERSION=vX
 
 Version numbers follow semantic versioning. Changes that require users to act (flags removed or renamed, data directories moved without migration, protocol changes between clients and the hub) are breaking.
 
-For the hublink API 2 upgrade, tell users to update the hub, desktop clients and Mobile PWA together. Existing pairings remain valid. Every paired device gains full control of the hub and its machines. Users should revoke any pairing they no longer trust before upgrading.
+For the hublink API 3 upgrade (which removes earlier device/user grants and moves model pricing routes under `/api/p/pricing`), tell users to update the hub, desktop clients and Mobile PWA together. Existing pairings remain valid. Every paired device gains full control of the hub and its machines. Users should revoke any pairing they no longer trust before upgrading.
 
 ## Terminal core transition
 
@@ -28,12 +28,9 @@ For the hublink API 2 upgrade, tell users to update the hub, desktop clients and
 
 ### Pre-release verification
 
-Run `bun backend/scripts/release-verify.ts` locally and in `.github/workflows/release.yml`:
+Run `bun backend/scripts/release-verify.ts` (see `--help` for checks and flags) locally before tagging (`--check-repo`) and automatically in `.github/workflows/release.yml` (Stage 1 archives, macOS desktop signing/notarization, and `publish` with `--expect-desktop`). Any failure blocks tagging or publishing until fixed and re-verified.
 
-- **Repository and native holders:** `--check-repo --native-dir dist/native` verifies `pty-holder` against `dist/native/SHA256SUMS` across all 6 POSIX targets (`darwin-arm64`, `darwin-amd64`, `linux-amd64`, `linux-arm64`, `linux-amd64-musl`, `linux-arm64-musl`), `hcdist.ts` pins and workflow coverage.
-- **Release archives and installers:** `--release-dir dist/release` (with `--expect-desktop` in `publish`) verifies all 6 POSIX archives with their embedded executables and all 9 desktop installers across the 5 targets against `SHA256SUMS`.
-- **macOS signing and notarization:** `--macos-target <App.app>` requires at least a valid ad-hoc signature on both `arm64` and `x64`, and Developer ID signing or notarization when the corresponding secrets are configured ([macOS deployment](docs/deployment.md#macos)).
-- **Live scenarios:** verify live `herdr-core` adoption across reconnect, drained migration (`veldr node migrate-terminal-core`), and upgrading a formal desktop package while a chat host is busy.
+Before tagging, also verify the live scenarios manually: live `herdr-core` adoption across reconnect, drained migration (`veldr node migrate-terminal-core`), and upgrading a formal desktop package while a chat host is busy.
 
 ### Stop-cutover and rollback conditions
 

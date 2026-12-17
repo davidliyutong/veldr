@@ -141,23 +141,10 @@
   outline: none;
 }
 /* What an editor says of its file beside its title in its pane's header
-   (editor/EditorToolbar.tsx): unsaved, read only; a scratchpad's that it is
-   not saved to a machine yet (ScratchPane.tsx). */
+   (editor/EditorToolbar.tsx): unsaved, read only. */
 .files-dirty {
   flex: none;
   color: var(--fg);
-}
-/* Save To's machine (ScratchPane.tsx), as wide as the form's fields. */
-.picker-button.files-scratch-machine {
-  width: 100%;
-}
-.files-scratch-unsaved {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg-mute);
 }
 /* What an editor shows instead of a file (kit states, centered). */
 .files-editor-note {

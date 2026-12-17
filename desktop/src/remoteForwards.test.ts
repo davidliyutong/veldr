@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { RemoteForwardsChangedEvent } from '@workspace/desktop-contract';
 import { FORWARD_STREAM_CAPABILITY, listenLocalLoopback, RemoteForwardsManager, type RemoteForwardsOptions } from './remoteForwards';
+import { COMMIT_LOCK_NAME } from '../../backend/shared/host/filelock';
 import { hooks } from '../../backend/shared/host/userfile';
 import { preferredLocalPort } from './remoteForwards/loopback';
 import {
@@ -457,7 +458,7 @@ test('the file of the kept forwards: private, checked when read', () => {
       assert.equal(statSync(file).mode & 0o777, 0o600);
       assert.equal(statSync(dirname(file)).mode & 0o777, 0o700);
     }
-    assert.deepEqual(readdirSync(dirname(file)), ['remote-forwards.json']);
+    assert.deepEqual(readdirSync(dirname(file)).sort(), [COMMIT_LOCK_NAME, 'remote-forwards.json']);
 
     // Written by another program: what is no forward is left out.
     const many = Array.from({ length: MAX_SAVED_REMOTE_FORWARDS + 5 }, (_, i) => saved(6000 + i));
@@ -544,5 +545,5 @@ test('a stale forward writer never overwrites an intervening edit or a same-cont
   });
   assert.throws(() => store.save([]));
   assert.equal(readFileSync(file, 'utf8'), original);
-  assert.deepEqual(readdirSync(dir), ['remote-forwards.json']);
+  assert.deepEqual(readdirSync(dir).sort(), [COMMIT_LOCK_NAME, 'remote-forwards.json']);
 });

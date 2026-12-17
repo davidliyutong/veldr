@@ -301,7 +301,7 @@ export interface PluginSettingsDef {
 /** The groups of the new-tab menu that gather several plugins' items
  * (NewTabItem.group). */
 export const NewTabGroup = {
-  /** The scratchpad and the whiteboard. */
+  /** The whiteboard and other note-taking tabs. */
   Notes: 'notes',
 } as const;
 export type NewTabGroup = (typeof NewTabGroup)[keyof typeof NewTabGroup];
@@ -316,7 +316,7 @@ export interface NewTabItem {
   label?: string;
   icon: IconComponent;
   /** Shows the item together with the items of other plugins naming the
-   * same group (NewTabGroup.Notes: the scratchpad and the whiteboard),
+   * same group (NewTabGroup.Notes: the whiteboard),
    * where the first of them is in plugin order, instead of with its
    * plugin's others. */
   group?: NewTabGroup;
@@ -636,7 +636,7 @@ export interface PluginDef {
   panels?: PanelDef[];
   /** Collapsible sections rendered at the bottom of the left sidebar. */
   sidebar?: SidebarSectionDef[];
-  /** By kind. */
+  /** By kind; `panel` is the core's (a panel shown as a pane). */
   paneViews?: Record<string, PaneViewDef>;
   /** By command id. */
   commands?: Record<string, CommandDef>;

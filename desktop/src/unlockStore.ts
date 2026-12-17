@@ -75,27 +75,36 @@ export async function readSmall(file: string): Promise<string | undefined> {
   }
 }
 
+export interface WrittenFileIdentity {
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
 /** Writes body to file: beside it and renamed over it, so a failed write
  * leaves the old one; created 0600, never through an existing file or
- * link. */
+ * link. Returns the staged file's dev/ino captured before closing it. */
 export async function writeAtomic(
   file: string,
   body: string,
   random: (n: number) => Buffer = randomBytes,
   beforeCommit?: () => Promise<void>,
-): Promise<void> {
+): Promise<WrittenFileIdentity> {
   const tmp = `${file}.${random(6).toString('hex')}.tmp`;
   const handle = await open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+  let identity: WrittenFileIdentity;
   try {
     try {
       await handle.writeFile(body);
       await handle.chmod(0o600);
       await handle.sync();
+      const st = await handle.stat({ bigint: true });
+      identity = { dev: st.dev, ino: st.ino };
     } finally {
       await handle.close();
     }
     await beforeCommit?.();
     await rename(tmp, file);
+    return identity;
   } catch (error) {
     await rm(tmp, { force: true });
     throw error;
@@ -120,8 +129,8 @@ export async function readUnlockFile(file: string): Promise<{ install?: string; 
 }
 
 /** Writes a file of install and a secret's ciphertext. */
-export function writeUnlockFile(file: string, install: string, sealed: Buffer, random?: (n: number) => Buffer): Promise<void> {
-  return writeAtomic(file, JSON.stringify({ v: 1, install, secret: sealed.toString('base64') }) + '\n', random);
+export async function writeUnlockFile(file: string, install: string, sealed: Buffer, random?: (n: number) => Buffer): Promise<void> {
+  await writeAtomic(file, JSON.stringify({ v: 1, install, secret: sealed.toString('base64') }) + '\n', random);
 }
 
 /** The secret a decrypted text holds: base64url of 32 bytes, else none. */

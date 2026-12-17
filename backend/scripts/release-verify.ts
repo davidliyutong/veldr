@@ -1,5 +1,5 @@
-// Verifies release repository invariants, native pty-holder digests, packaged
-// release archives / SHA256SUMS, and macOS Developer ID signing & notarization
+// Verifies release repository invariants, packaged release archives /
+// SHA256SUMS, and macOS Developer ID signing & notarization
 // (RELEASING.md#terminal-core-transition).
 //
 // Zero npm dependencies so it runs directly in minimal CI publish jobs as well
@@ -7,7 +7,6 @@
 //
 // Usage:
 //   bun backend/scripts/release-verify.ts --check-repo [--root DIR]
-//   bun backend/scripts/release-verify.ts --native-dir dist/native
 //   bun backend/scripts/release-verify.ts --release-dir dist/release [--expect-desktop]
 //   bun backend/scripts/release-verify.ts --macos-target path/to/App.app [--require-developer-id] [--require-notarized]
 //   bun backend/scripts/release-verify.ts ... [--json]
@@ -20,7 +19,7 @@ import { createGunzip } from 'node:zlib';
 import { MACHINE_KEYS } from '../kernel/machines/transport/builds.ts';
 import { NAME, SLUG } from '../shared/lib/brand.ts';
 import { forPlatform as hcForPlatform, PLATFORMS as HC_PLATFORMS } from './hcdist.ts';
-import { checkNative, NATIVE_PLATFORMS, nativeFile, readNativeSums, REPO, verified } from './native.ts';
+import { checkNative, NATIVE_PLATFORMS, REPO } from './native.ts';
 
 const HEX_64 = /^[0-9a-f]{64}$/;
 const SUM_LINE = /^([0-9a-fA-F]{64}) [ *](.+)$/;
@@ -86,13 +85,6 @@ const REQUIRED_DESKTOP_SUFFIXES: readonly string[] = REQUIRED_DESKTOP_MATRIX.fla
 export interface RepoCheckResult {
   ok: boolean;
   root: string;
-  errors: string[];
-}
-
-export interface NativeHoldersResult {
-  ok: boolean;
-  dir: string;
-  checked: string[];
   errors: string[];
 }
 
@@ -171,54 +163,32 @@ export function checkTransitionRepo(root = REPO): RepoCheckResult {
     errors.push(`checkNative failed: ${(e as Error).message}`);
   }
 
-  // 4. Release workflow covers all desktop targets, includes -rtc in SHA256SUMS,
-  // and runs release-verify.ts.
+  // 4. Release workflow desktop matrix covers all 5 targets.
   const wfPath = join(root, '.github', 'workflows', 'release.yml');
   if (!existsSync(wfPath)) {
     errors.push('.github/workflows/release.yml is missing');
   } else {
-    const wf = readFileSync(wfPath, 'utf8');
-    for (const { platform, arch } of REQUIRED_DESKTOP_MATRIX) {
-      const re = new RegExp(`platform:\\s*${platform}\\b[^\\n}]*\\barch:\\s*${arch}\\b`);
-      if (!re.test(wf)) {
-        errors.push(`.github/workflows/release.yml desktop matrix is missing ${platform}/${arch}`);
+    try {
+      const parsed = Bun.YAML.parse(readFileSync(wfPath, 'utf8')) as {
+        jobs?: { desktop?: { strategy?: { matrix?: { include?: Array<{ platform?: unknown; arch?: unknown }> } } } };
+      };
+      const include = parsed?.jobs?.desktop?.strategy?.matrix?.include;
+      const present = new Set(
+        Array.isArray(include)
+          ? include.filter((e) => typeof e?.platform === 'string' && typeof e?.arch === 'string').map((e) => `${e.platform}/${e.arch}`)
+          : [],
+      );
+      for (const { platform, arch } of REQUIRED_DESKTOP_MATRIX) {
+        if (!present.has(`${platform}/${arch}`)) {
+          errors.push(`.github/workflows/release.yml desktop matrix is missing ${platform}/${arch}`);
+        }
       }
-    }
-    const publishIdx = wf.indexOf('\n  publish:');
-    const publishSection = publishIdx >= 0 ? wf.slice(publishIdx) : wf;
-    if (!/\$slug-rtc|\$\{slug\}-rtc/.test(publishSection)) {
-      errors.push('.github/workflows/release.yml publish Checksums step does not include $slug-rtc in SHA256SUMS');
-    }
-    if (!wf.includes('backend/scripts/release-verify.ts')) {
-      errors.push('.github/workflows/release.yml does not run backend/scripts/release-verify.ts');
+    } catch (e) {
+      errors.push(`.github/workflows/release.yml could not be parsed: ${(e as Error).message}`);
     }
   }
 
   return { ok: errors.length === 0, root, errors };
-}
-
-/** Verifies dist/native/SHA256SUMS and every pty-holder-<platform> across all 6 POSIX targets. */
-export function verifyNativeHolders(nativeDir: string): NativeHoldersResult {
-  const checked: string[] = [];
-  const errors: string[] = [];
-  let sums: Map<string, string>;
-  try {
-    sums = readNativeSums(nativeDir);
-  } catch (e) {
-    return { ok: false, dir: nativeDir, checked, errors: [(e as Error).message] };
-  }
-
-  for (const platform of NATIVE_PLATFORMS['pty-holder']) {
-    const file = nativeFile('pty-holder', platform);
-    try {
-      verified(nativeDir, file, sums);
-      checked.push(file);
-    } catch (e) {
-      errors.push((e as Error).message);
-    }
-  }
-
-  return { ok: errors.length === 0, dir: nativeDir, checked, errors };
 }
 
 /** Parses a SHA256SUMS manifest into path -> lowercase hex digest, rejecting malformed or duplicate entries. */
@@ -481,9 +451,8 @@ async function hashTarGzMembers(
 }
 
 function isDesktopInstaller(name: string, slug: string): boolean {
-  if (name.endsWith('.dmg') || name.endsWith('.exe') || name.endsWith('.deb') || name.endsWith('.AppImage')) return true;
-  if (name.endsWith('.zip') && !name.startsWith(`${slug}-ai-runtime-`)) return true;
-  return false;
+  if (name.startsWith(`${slug}-ai-runtime-`)) return false;
+  return name.endsWith('.dmg') || name.endsWith('.exe') || name.endsWith('.deb') || name.endsWith('.AppImage') || name.endsWith('.zip');
 }
 
 function parseDesktopInstallerVersion(filename: string, productName: string, slug: string): string | null {
@@ -610,12 +579,19 @@ export async function verifyReleaseDir(
       if (file === 'SHA256SUMS') continue;
       const st = lstatSync(join(releaseDir, file), { throwIfNoEntry: false });
       if (!st || !st.isFile()) continue;
+      const installer = isDesktopInstaller(file, slug);
       if (!entries.has(file)) {
-        const label = isDesktopInstaller(file, slug) ? 'desktop installer' : 'release file';
+        const label = installer ? 'desktop installer' : 'release file';
         errors.push(`${label} ${file} is not listed in SHA256SUMS`);
       }
-      const ver = parseDesktopInstallerVersion(file, productName, slug);
-      if (ver !== null) versions.add(ver);
+      if (installer) {
+        const ver = parseDesktopInstallerVersion(file, productName, slug);
+        if (ver === null) {
+          errors.push(`unexpected desktop installer filename ${file} (expected ${productName}-<version>-<target>)`);
+        } else {
+          versions.add(ver);
+        }
+      }
     }
 
     if (versions.size === 0) {
@@ -748,9 +724,8 @@ export function inspectMacSigning(targetPath: string, opts: MacSigningOptions = 
 const USAGE = `usage: bun backend/scripts/release-verify.ts [options]
 
 Options:
-  --check-repo               Verify repository transition invariants (pty-holder matrix, hcdist pins, native checks, release workflow)
+  --check-repo               Verify repository transition invariants (pty-holder matrix, hcdist pins, native checks, desktop matrix)
   --root DIR                 Repository root for --check-repo (default: repository root)
-  --native-dir DIR           Verify dist/native/SHA256SUMS and all 6 POSIX pty-holder binaries
   --release-dir DIR          Verify SHA256SUMS, all 6 POSIX machine archives and embedded executables
   --expect-desktop           With --release-dir, also require all 9 verified desktop installers across the 5 targets
   --macos-target PATH        Verify macOS target has a valid ad-hoc or Developer ID signature (codesign, spctl, stapler)
@@ -765,7 +740,6 @@ if (import.meta.main) {
     options: {
       'check-repo': { type: 'boolean', default: false },
       root: { type: 'string' },
-      'native-dir': { type: 'string' },
       'release-dir': { type: 'string' },
       'expect-desktop': { type: 'boolean', default: false },
       'macos-target': { type: 'string' },
@@ -783,7 +757,7 @@ if (import.meta.main) {
     process.exit(0);
   }
 
-  if (!o['check-repo'] && !o['native-dir'] && !o['release-dir'] && !o['macos-target']) {
+  if (!o['check-repo'] && !o['release-dir'] && !o['macos-target']) {
     console.error(USAGE);
     process.exit(2);
   }
@@ -791,7 +765,6 @@ if (import.meta.main) {
   const report: {
     ok: boolean;
     repo?: RepoCheckResult;
-    native?: NativeHoldersResult;
     release?: ReleaseDirResult;
     macos?: MacSigningResult;
   } = { ok: true };
@@ -799,10 +772,6 @@ if (import.meta.main) {
   if (o['check-repo']) {
     report.repo = checkTransitionRepo(o.root ? resolve(o.root) : REPO);
     if (!report.repo.ok) report.ok = false;
-  }
-  if (o['native-dir']) {
-    report.native = verifyNativeHolders(resolve(o['native-dir']));
-    if (!report.native.ok) report.ok = false;
   }
   if (o['release-dir']) {
     report.release = await verifyReleaseDir(resolve(o['release-dir']), { expectDesktop: o['expect-desktop'] });
@@ -822,12 +791,6 @@ if (import.meta.main) {
     if (report.repo) {
       console.log(`repo: ${report.repo.ok ? 'ok' : `FAILED (${report.repo.errors.length})`}`);
       for (const e of report.repo.errors) console.error(`  - ${e}`);
-    }
-    if (report.native) {
-      console.log(
-        `native pty-holder (${report.native.checked.length}/${NATIVE_PLATFORMS['pty-holder'].length}): ${report.native.ok ? 'ok' : 'FAILED'}`,
-      );
-      for (const e of report.native.errors) console.error(`  - ${e}`);
     }
     if (report.release) {
       console.log(

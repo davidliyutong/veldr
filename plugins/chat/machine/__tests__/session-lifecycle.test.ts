@@ -1,5 +1,5 @@
 // Unit tests for shared adapter SessionLifecycle and adapter-specific single-turn
-// lifecycle transitions (Codex, Claude, Pi).
+// lifecycle transitions (Codex, Claude).
 import { describe, expect, test } from 'bun:test';
 import { Code } from '../../../../backend/shared/proto/chatproto/index.ts';
 import {
@@ -41,7 +41,6 @@ import {
   isClaudeTurnActive,
   isClaudeTurnConfirmed,
 } from '../claude/lifecycle.ts';
-import { beginPiTurn, beginPiTurnCancel, createPiTurn, finishPiTurn, notePiTurnStopReason, rotatePiTurnMessage } from '../pi/adapter.ts';
 
 describe('SessionLifecycle', () => {
   test('live -> restarting -> live and close during restart aborts and transitions to closing on completion', () => {
@@ -133,11 +132,11 @@ describe('CodexTurnLifecycle', () => {
     expect(turn.matchUserMessage('m2')).toEqual({ action: 'steer', message: msg2 });
     expect(turn.steerCount).toBe(1);
     expect(turn.acceptSteer('m2')).toBe('told');
-    expect(turn.rejectSteer('m2')).toBe(false);
+    expect(turn.rejectSteer('m2')).toBe('told');
 
-    // Failed steer removal reports true once, then false once already absent.
-    expect(turn.rejectSteer('m1')).toBe(true);
-    expect(turn.rejectSteer('m1')).toBe(false);
+    // Failed steer removal reports 'sending' once, then 'told' once already absent.
+    expect(turn.rejectSteer('m1')).toBe('sending');
+    expect(turn.rejectSteer('m1')).toBe('told');
 
     // Accepted steers without echo report in taken on completion; unanswered steers stay out of taken and settle on their own RPC.
     turn.recordSteer(msg1);
@@ -163,8 +162,8 @@ describe('CodexTurnLifecycle', () => {
     // Unanswered steers settle after turn completion via acceptSteer/rejectSteer.
     expect(turn.acceptSteer('m3')).toBe('turn-ended');
     expect(turn.acceptSteer('m3')).toBe('told');
-    expect(turn.rejectSteer('m4')).toBe(true);
-    expect(turn.rejectSteer('m4')).toBe(false);
+    expect(turn.rejectSteer('m4')).toBe('sending');
+    expect(turn.rejectSteer('m4')).toBe('told');
 
     // Subsequent turns and unsolicited notifications allocate strictly increasing distinct seqs.
     turn.beginCompact();
@@ -198,7 +197,7 @@ describe('CodexTurnLifecycle', () => {
     expect(setCodexTurnInterruptPolicy(t, 'keep').kind).toBe('compact');
     expect(recordCodexTurnSteer(t, { content: [], message: 'm', clientId: '' })).toBe(t);
     expect(acceptCodexTurnSteer(t, 'm').matched).toBe(false);
-    expect(rejectCodexTurnSteer(t, 'm').removed).toBe(false);
+    expect(rejectCodexTurnSteer(t, 'm').outcome).toBe('none');
     expect(matchCodexTurnUserMessage(t, 'x').action).toBe('user');
     expect(completeCodexTurn(t)).toEqual({
       next: { kind: 'idle' },
@@ -262,25 +261,5 @@ describe('ClaudeTurnLifecycle', () => {
     s = confirmClaudeTurn(s).next;
     expect(isClaudeTurnConfirmed(s)).toBe(true);
     expect(endClaudeTurn(s).ended).toBe(true);
-  });
-});
-
-describe('PiTurn', () => {
-  test('running -> cancelling overrides stopReason and rotates message ids only while active', () => {
-    let t = createPiTurn();
-    expect(finishPiTurn(t)).toBeNull();
-    expect(rotatePiTurnMessage(t, 'ignored')).toBe(t);
-
-    t = beginPiTurn('m1');
-    t = rotatePiTurnMessage(t, 'm2');
-    t = notePiTurnStopReason(t, 'max_tokens');
-    expect(finishPiTurn(t)).toEqual({ next: { kind: 'idle' }, reason: 'max_tokens' });
-
-    t = beginPiTurn('m3');
-    t = notePiTurnStopReason(t, 'max_tokens');
-    t = beginPiTurnCancel(t);
-    // Late assistant stopReason while cancelling does not override cancelled.
-    t = notePiTurnStopReason(t, 'end_turn');
-    expect(finishPiTurn(t)).toEqual({ next: { kind: 'idle' }, reason: 'cancelled' });
   });
 });

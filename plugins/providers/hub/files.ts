@@ -13,6 +13,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { z } from '../../../backend/shared/vendor/zod.ts';
 import { Fail } from '../../../backend/kernel/fail.ts';
 import { changedOnDisk, missing, read, readPrivateJson, sameSig, write, type Sig } from '../../../backend/shared/host/userfile.ts';
+import type { FileLockOptions } from '../../../backend/shared/host/filelock.ts';
 import type { Logger } from '../../../backend/shared/lib/log.ts';
 import { defaultRedactor } from '../../../backend/shared/lib/redact.ts';
 import { AGENT_KINDS, API_TYPES, FIM_STYLES, ID_RE, LOCAL_ID, MAX_MODELS, MAX_NAME, MODEL_ID_RE, type Entry } from '../shared/types.ts';
@@ -113,6 +114,11 @@ export class ProvidersFile {
     return this.#problems;
   }
 
+  /** Whether ai-providers.json currently exists on disk (as last loaded or written). */
+  get exists(): boolean {
+    return Boolean(this.#sig?.exists);
+  }
+
   entries(): readonly Entry[] {
     return this.#entries;
   }
@@ -186,11 +192,17 @@ export class ProvidersFile {
   }
 
   /** Replaces the entries and writes them. */
-  save(entries: Entry[], beforeCommit?: () => void): void {
+  save(entries: Entry[], beforeCommit?: () => void, opts?: { lock?: false | FileLockOptions }): void {
     const { text, expected } = this.prepareSave(entries);
     let sig: Sig = expected;
-    if (this.path) sig = write(this.path, text, { expected, beforeCommit, changed: providerChanged });
-    else beforeCommit?.();
+    if (this.path) {
+      sig = write(this.path, text, {
+        expected,
+        beforeCommit,
+        changed: providerChanged,
+        ...(opts?.lock !== undefined ? { lock: opts.lock } : {}),
+      });
+    } else beforeCommit?.();
     this.commitPrepared(entries, text, sig);
   }
 }
@@ -247,6 +259,15 @@ export class Credentials {
   assertWritable(): Sig {
     if (this.#source?.state !== 'ready' || changedOnDisk(this.path, this.#source.sig, { private: true })) throw providerChanged();
     return this.#source.sig;
+  }
+
+  isWritable(): boolean {
+    return this.#source?.state === 'ready' && !changedOnDisk(this.path, this.#source.sig, { private: true });
+  }
+
+  /** Stored credential provider IDs (keys only, never secrets). */
+  keys(): readonly string[] {
+    return [...this.#keys.keys()];
   }
 
   reload(): boolean {
@@ -333,7 +354,7 @@ export class Credentials {
     if (this.#source) this.#source = { state: this.#source.state, sig };
   }
 
-  #save(id: string, change: CredentialChange): boolean {
+  #save(id: string, change: CredentialChange, opts?: { lock?: false | FileLockOptions }): boolean {
     const prep = this.prepareChange(id, change);
     if (!prep.changed) return false;
     let sig: Sig | undefined;
@@ -343,10 +364,43 @@ export class Credentials {
         private: true,
         beforeCommit: () => this.#providers.assertWritable(),
         changed: providerChanged,
+        ...(opts?.lock !== undefined ? { lock: opts.lock } : {}),
       });
     }
     this.commitPrepared(id, prep.next, prep.record, sig);
     return true;
+  }
+
+  /** Removes every stored key whose provider id is not in keepIds. */
+  prune(keepIds: ReadonlySet<string>, opts?: { lock?: false | FileLockOptions }): string[] {
+    const expected = this.assertWritable();
+    this.#providers.assertWritable();
+    const next = new Map<string, KeyRecord>();
+    const removed: string[] = [];
+    for (const [id, rec] of this.#keys) {
+      if (keepIds.has(id)) next.set(id, rec);
+      else removed.push(id);
+    }
+    if (removed.length === 0) return [];
+    removed.sort();
+    const text = encodeCredentials(next);
+    let sig: Sig | undefined;
+    if (this.path) {
+      sig = write(this.path, text, {
+        expected,
+        private: true,
+        beforeCommit: () => this.#providers.assertWritable(),
+        changed: providerChanged,
+        ...(opts?.lock !== undefined ? { lock: opts.lock } : {}),
+      });
+    }
+    if (sig) this.#source = { state: 'ready', sig };
+    this.#keys = next;
+    for (const id of removed) {
+      this.#redactions.get(id)?.();
+      this.#redactions.delete(id);
+    }
+    return removed;
   }
 
   /** Resolves the stored key for id only when the provider's normalized
@@ -404,11 +458,11 @@ export class Credentials {
     return k.length >= 12 ? `${k.slice(0, 3)}…${k.slice(-4)}` : '••••';
   }
 
-  set(id: string, apiKey: string, baseUrl: string): void {
-    this.#save(id, { kind: 'set', apiKey, baseUrl });
+  set(id: string, apiKey: string, baseUrl: string, opts?: { lock?: false | FileLockOptions }): void {
+    this.#save(id, { kind: 'set', apiKey, baseUrl }, opts);
   }
 
-  delete(id: string): boolean {
-    return this.#save(id, { kind: 'delete' });
+  delete(id: string, opts?: { lock?: false | FileLockOptions }): boolean {
+    return this.#save(id, { kind: 'delete' }, opts);
   }
 }

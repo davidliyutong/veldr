@@ -12,9 +12,7 @@ import { PUSH_TO_TALK } from './pushToTalk';
 /** Pauses or resumes the dictation into target, else starts one there. */
 export function toggleDictation(target: DictationTargetInfo): void {
   const st = useDictation.getState();
-  if (st.phase === 'ending') return;
   if (hasDictationSession(st.phase) && st.target?.kind === target.kind && st.target.id === target.id) {
-    if (st.phase === 'switching') return;
     void st.toggle();
   } else {
     void st.start(target);

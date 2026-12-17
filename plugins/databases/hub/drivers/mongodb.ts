@@ -36,6 +36,7 @@ import {
   MAX_ROWS_RESPONSE_BYTES,
   normalizeRow,
   normalizeRowsBounded,
+  parseSignedInt64,
   QueryFailCode,
   sanitizeDbError,
   verifyTruncatedColumns,
@@ -106,9 +107,6 @@ export interface MongoClientLike {
 }
 
 const MONGO_NORMALIZE_OPTS = { preserveDates: true } as const;
-const INT64_MIN = -9223372036854775808n;
-const INT64_MAX = 9223372036854775807n;
-const CANONICAL_INT_RE = /^-?(?:0|[1-9]\d{0,18})$/;
 
 /** Converts JSON wire tags ({ $oid }, { $type: 'bytes' | 'date' | 'decimal128' | 'long' }) back into BSON values. */
 export function coerceMongoValue(_field: string, v: unknown): unknown {
@@ -128,9 +126,7 @@ export function coerceMongoValue(_field: string, v: unknown): unknown {
     }
   }
   if (isLongTag(v)) {
-    if (!CANONICAL_INT_RE.test(v.value)) throw new Fail('bad_request', 400, 'invalid MongoDB Long value');
-    const n = BigInt(v.value);
-    if (n < INT64_MIN || n > INT64_MAX) throw new Fail('bad_request', 400, 'invalid MongoDB Long value');
+    if (parseSignedInt64(v.value) === undefined) throw new Fail('bad_request', 400, 'invalid MongoDB Long value');
     return BSON.Long.fromString(v.value);
   }
   if (Array.isArray(v)) return v.map((item) => coerceMongoValue('', item));

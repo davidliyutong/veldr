@@ -7,19 +7,18 @@ export const en = {
   'command.view.panel.whiteboard': 'Show Whiteboards',
   'whiteboard.title': 'Whiteboard',
   'whiteboard.description':
-    'Excalidraw whiteboards in tabs, kept on the server, saved as you draw without overwriting changes made elsewhere, and linked to any workspaces.',
+    'Excalidraw whiteboards in tabs, kept on the server as you draw, shown live in every window with one window drawing at a time, and linked to any workspaces.',
   'whiteboard.newTab': 'Whiteboard',
   'whiteboard.untitled': 'Untitled Whiteboard',
   'whiteboard.deleted': 'Whiteboard deleted',
   'command.whiteboard.open': 'New Whiteboard Tab',
 
-  // Toolbar & switcher
+  // Toolbar
   'whiteboard.boards': 'Boards',
   'whiteboard.boardsHere': 'In this workspace',
   'whiteboard.boardsOther': 'Other boards',
   'whiteboard.boardsEmpty': 'No whiteboards yet.',
   'whiteboard.newBoard': 'New Whiteboard',
-  'whiteboard.newBoardInTab': 'Open in new tab',
   'whiteboard.renamePlaceholder': 'Whiteboard title…',
   'whiteboard.titleGone': '{title} · deleted',
   'whiteboard.toolbar': 'Whiteboard actions',
@@ -69,34 +68,32 @@ export const en = {
   'whiteboard.workspacesEmpty': 'No workspaces available.',
   'whiteboard.workspacesCurrent': 'Current',
 
-  // Save status & optimistic concurrency conflict
+  // Who draws
   'whiteboard.status.loading': 'Loading…',
-  'whiteboard.status.saved': 'Saved · v{version}',
-  'whiteboard.status.saving': 'Saving…',
-  'whiteboard.status.dirty': 'Unsaved changes…',
-  'whiteboard.status.conflict': 'Version conflict',
-  'whiteboard.status.tooLarge': 'Over 16 MiB limit',
-  'whiteboard.status.unconfirmed': 'Save unconfirmed',
-  'whiteboard.unconfirmed': 'The hub did not confirm this save. Your edits are still here. Check the saved version before saving again.',
-  'whiteboard.checkSave': 'Check saved version',
-  'whiteboard.status.error': 'Save failed',
-  'whiteboard.saveNow': 'Save now',
-
-  'whiteboard.conflict.banner':
-    'This whiteboard changed elsewhere (server is at v{serverVersion}, your edits are based on v{baseVersion}).',
-  'whiteboard.conflict.reload': 'Reload latest',
-  'whiteboard.conflict.overwrite': 'Keep mine & overwrite',
+  'whiteboard.drawing': '{name} is drawing',
+  'whiteboard.drawHere': 'Draw Here',
+  'whiteboard.taking': 'Taking over…',
+  'whiteboard.releasing': 'Handing over…',
+  'whiteboard.reconnecting': 'Reconnecting…',
+  'whiteboard.offline': 'Offline · view only',
+  'whiteboard.unsaved': 'Waiting for the hub to save · view only',
+  'whiteboard.drawer.hubComputer': 'The hub’s computer',
+  'whiteboard.drawer.otherDevice': 'Another device',
+  'whiteboard.discarded': 'Some strokes drawn here could not be added: the board changed before they reached it.',
+  'whiteboard.dismiss': 'Dismiss',
 
   // Missing / error states
   'whiteboard.notFoundTitle': 'Whiteboard not found',
   'whiteboard.notFoundHint': 'This whiteboard was deleted or does not exist on the current hub.',
-  'whiteboard.retry': 'Retry',
+  'whiteboard.readFailed': 'Could not read this whiteboard',
 
   // Error codes
-  'whiteboard.error.payload_too_large': 'Whiteboard exceeds the 16 MiB save limit. Remove large images or elements before saving.',
+  'whiteboard.error.payload_too_large':
+    'That change would take this whiteboard past its 16 MiB limit, so it was not added. Remove large images or elements first.',
   'whiteboard.error.bindings_conflict': 'The linked workspaces changed elsewhere. Review the current list before trying again.',
-  'whiteboard.error.version_conflict': 'This whiteboard was updated elsewhere (now v{version}). Reload or overwrite to continue.',
   'whiteboard.error.not_found': 'The whiteboard could not be found.',
+  'whiteboard.error.not_open': 'The whiteboard is not open on the hub.',
+  'whiteboard.error.plugin_disabled': 'Whiteboards are turned off on the hub.',
   'whiteboard.error.read_only': 'The hub database is read-only.',
   'whiteboard.error.limit_exceeded': 'Maximum number of whiteboards reached.',
   'whiteboard.error.network': 'Could not reach the hub.',

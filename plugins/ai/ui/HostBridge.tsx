@@ -146,7 +146,7 @@ export function AiHostBridge() {
             },
           }),
         );
-      // Dictation into the editor (file, working tree diff, scratchpad):
+      // Dictation into the editor (file, working tree diff):
       // a target, and "Dictate" in the palette and in the editor's menu
       // after Explain and Translate while voice dictation is on and the
       // editor takes text.

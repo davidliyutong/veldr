@@ -15,7 +15,7 @@ import { isItem, useMenu } from '@workspace/ui/contextMenu';
 import { t } from '@host/i18n';
 import { ApiError, errorText as hostErrorText } from '@host/http';
 import { inPanel } from '@test/panel';
-import { withPlugins } from '@test/plugins';
+import { createIsolatedPlatform, withPlugins } from '@test/plugins';
 import { vaultPlugin } from '..';
 import { VaultPanel, passStrength } from '../VaultPanel';
 import { VaultDialogs } from '../Transfer';
@@ -544,5 +544,38 @@ describe('vault', () => {
     hold = undefined;
     release();
     await flush();
+  });
+
+  it('deactivating the vault plugin aborts in-flight loads and resets client vault state', async () => {
+    const platform = createIsolatedPlatform();
+    try {
+      platform.host.register(vaultPlugin);
+      await platform.host.activate('vault');
+
+      await loadVault();
+      expect(useVault.getState().loaded).toBe(true);
+      expect(useVault.getState().variables.map((v) => v.name)).toEqual(['GITHUB_TOKEN', 'DB_PASS']);
+
+      // Start an in-flight load, then deactivate before it completes.
+      let release!: () => void;
+      hold = new Promise((r) => (release = r));
+      const pending = loadVault();
+      await platform.host.deactivate('vault');
+
+      expect(useVault.getState().loaded).toBe(false);
+      expect(useVault.getState().status).toBeUndefined();
+      expect(useVault.getState().variables).toEqual([]);
+      expect(useVault.getState().guard).toBeUndefined();
+      expect(useVault.getState().log).toEqual([]);
+
+      // When the aborted load settles, it must not repopulate vault state.
+      hold = undefined;
+      release();
+      await pending;
+      expect(useVault.getState().loaded).toBe(false);
+      expect(useVault.getState().variables).toEqual([]);
+    } finally {
+      platform.dispose();
+    }
   });
 });

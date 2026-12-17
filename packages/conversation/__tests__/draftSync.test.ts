@@ -6,7 +6,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { APP_SLUG } from '@workspace/client-core/brand';
-import { forgetClientScope } from '@workspace/client-core/clientScope';
+import { forgetClientScope, setClientScope } from '@workspace/client-core/clientScope';
 import {
   acknowledgeDraft,
   addToDraft,
@@ -19,6 +19,7 @@ import {
   flushKeptDrafts,
   isEmptyDraft,
   keepDraft,
+  MAX_KEPT_CHARS,
   MAX_KEPT_DRAFT_CHARS,
   MAX_KEPT_DRAFTS,
   resolveDraftConflict,
@@ -50,6 +51,7 @@ const keptRows = () => {
 function stubBroadcastChannel() {
   const channels = new Set<{ name: string; onmessage: ((ev: MessageEvent) => void) | null }>();
   const posted: unknown[] = [];
+  const postedByChannel: Array<{ name: string; data: unknown }> = [];
   class FakeBroadcastChannel {
     onmessage: ((ev: MessageEvent) => void) | null = null;
     constructor(readonly name: string) {
@@ -57,6 +59,7 @@ function stubBroadcastChannel() {
     }
     postMessage(data: unknown) {
       posted.push(data);
+      postedByChannel.push({ name: this.name, data });
       for (const ch of channels) {
         if (ch !== this && ch.name === this.name) ch.onmessage?.({ data } as MessageEvent);
       }
@@ -66,11 +69,12 @@ function stubBroadcastChannel() {
     }
   }
   vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
-  return { posted, FakeBroadcastChannel };
+  return { posted, postedByChannel, FakeBroadcastChannel };
 }
 
 beforeEach(() => clearDrafts());
 afterEach(() => {
+  setClientScope('');
   clearDrafts();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -911,5 +915,441 @@ describe('cross-window draft conflict & persistence state machine', () => {
     expect(acknowledgeDraft(src as never, sent, sent)).toEqual(emptyDraft());
     expect(beforeFirstSend()).toBe(false);
     expect(afterFirstSend()).toBe(true);
+  });
+
+  it('allows flushing local edits built on an adopted unpersisted broadcast chain without false conflicts', () => {
+    vi.useFakeTimers();
+    const { FakeBroadcastChannel } = stubBroadcastChannel();
+    const peer = new FakeBroadcastChannel(`${APP_SLUG}:composer-drafts`);
+    const src = { id: 'chat-rev-chain' };
+    const off = subscribeDraft(src.id, vi.fn());
+    try {
+      // Storage starts at rev0.
+      keepDraft(src, { ...emptyDraft(), text: 'v0' }, false);
+      flushKeptDrafts();
+      const rev0 = getStoredDraft(src.id)!.revision as string;
+
+      // Peer sends unpersisted broadcasts rev1 (base rev0) -> rev2 (base rev1).
+      peer.postMessage({
+        type: 'draft',
+        id: src.id,
+        draft: { text: 'v1', attachments: [], attachedFiles: [], mentions: [] },
+        revision: 'rev-1',
+        base: rev0,
+        omitAttachments: true,
+      });
+      peer.postMessage({
+        type: 'draft',
+        id: src.id,
+        draft: { text: 'v2', attachments: [], attachedFiles: [], mentions: [] },
+        revision: 'rev-2',
+        base: 'rev-1',
+        omitAttachments: true,
+      });
+      expect(draftOf(src).text).toBe('v2');
+
+      // Local user edits on top of adopted rev2 BEFORE peer flushes rev1/rev2 to storage.
+      keepDraft(src, { ...emptyDraft(), text: 'v2 + local' }, false);
+      expect(draftSyncStateOf(src)).toEqual({ kind: 'saving' });
+
+      // Peer now flushes rev1 (and then rev2) to storage and fires StorageEvent.
+      setStoredDraft(src.id, { text: 'v1', files: [], mentions: [], at: Date.now(), revision: 'rev-1' });
+      window.dispatchEvent(new StorageEvent('storage', { key: draftKey(src.id) }));
+      expect(draftSyncStateOf(src)).toEqual({ kind: 'saving' });
+
+      setStoredDraft(src.id, { text: 'v2', files: [], mentions: [], at: Date.now(), revision: 'rev-2' });
+      window.dispatchEvent(new StorageEvent('storage', { key: draftKey(src.id) }));
+      expect(draftSyncStateOf(src)).toEqual({ kind: 'saving' });
+
+      // Flushing local edits MUST succeed cleanly over rev2 without a false conflict.
+      flushKeptDrafts();
+      expect(draftSyncStateOf(src)).toEqual({ kind: 'saved' });
+      expect(getStoredDraft(src.id)).toMatchObject({ text: 'v2 + local' });
+
+      // An unrelated third revision outside the chain MUST still trigger a real conflict.
+      const revLocal = getStoredDraft(src.id)!.revision as string;
+      peer.postMessage({
+        type: 'draft',
+        id: src.id,
+        draft: { text: 'v3', attachments: [], attachedFiles: [], mentions: [] },
+        revision: 'rev-3',
+        base: revLocal,
+        omitAttachments: true,
+      });
+      keepDraft(src, { ...emptyDraft(), text: 'v3 + local' }, false);
+      setStoredDraft(src.id, { text: 'unrelated C', files: [], mentions: [], at: Date.now(), revision: 'rev-c' });
+      flushKeptDrafts();
+      expect(draftSyncStateOf(src)).toMatchObject({
+        kind: 'conflict',
+        remote: { source: 'storage', revision: 'rev-c', draft: { text: 'unrelated C' } },
+      });
+      expect(getStoredDraft(src.id)).toMatchObject({ text: 'unrelated C', revision: 'rev-c' });
+    } finally {
+      off();
+      peer.close();
+    }
+  });
+
+  it('forgets legacy composerDrafts entries when forgetClientScope runs before initial hydration', () => {
+    const now = Date.now();
+    // Module is unhydrated right after beforeEach(clearDrafts).
+    localStorage.setItem(
+      legacyKeptKey,
+      JSON.stringify([
+        ['hubA\u001fchat-1', { text: 'hub A secret', files: [], mentions: [], at: now, revision: 'rev-a' }],
+        ['hubB\u001fchat-2', { text: 'hub B keep', files: [], mentions: [], at: now, revision: 'rev-b' }],
+      ]),
+    );
+
+    forgetClientScope('hubA');
+
+    expect(localStorage.getItem(legacyKeptKey)).toBeNull();
+    expect(getStoredDraft('hubA\u001fchat-1')).toBeNull();
+    expect(draftOf({ id: 'hubA\u001fchat-1' }).text).toBe('');
+    expect(draftOf({ id: 'hubB\u001fchat-2' }).text).toBe('hub B keep');
+    expect(getStoredDraft('hubB\u001fchat-2')).toMatchObject({ text: 'hub B keep', revision: 'rev-b' });
+  });
+
+  it('removes each migrated row from legacy composerDrafts so partial failure never re-imports sent drafts', async () => {
+    const now = Date.now();
+    localStorage.setItem(
+      legacyKeptKey,
+      JSON.stringify([
+        ['chat-a', { text: 'draft A', files: [], mentions: [], at: now - 3000, revision: 'rev-a' }],
+        ['chat-b', { text: 'draft B', files: [], mentions: [], at: now - 2000, revision: 'rev-b' }],
+        ['chat-c', { text: 'draft C', files: [], mentions: [], at: now - 1000, revision: 'rev-c' }],
+      ]),
+    );
+
+    // Fail migration on chat-b while allowing chat-a and legacy array shrink writes.
+    const realSetItem = Storage.prototype.setItem;
+    const quotaSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key === draftKey('chat-b')) throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      return realSetItem.call(this, key, value);
+    });
+    try {
+      expect(draftOf({ id: 'chat-a' }).text).toBe('draft A');
+    } finally {
+      quotaSpy.mockRestore();
+    }
+
+    // chat-a is already migrated and MUST already be removed from the legacy array.
+    expect(getStoredDraft('chat-a')).toMatchObject({ text: 'draft A', revision: 'rev-a' });
+    const remaining = JSON.parse(localStorage.getItem(legacyKeptKey) ?? '[]') as Array<[string, unknown]>;
+    expect(remaining.map(([id]) => id)).toEqual(['chat-b', 'chat-c']);
+
+    // User sends/clears chat-a, deleting its per-id key.
+    keepDraft({ id: 'chat-a' }, emptyDraft(), false);
+    expect(getStoredDraft('chat-a')).toBeNull();
+
+    // Simulate a fresh page reload once storage recovers: chat-a MUST NOT be re-imported.
+    vi.resetModules();
+    const reloaded = await import('@workspace/conversation/drafts');
+    try {
+      expect(reloaded.draftOf({ id: 'chat-a' }).text).toBe('');
+      expect(getStoredDraft('chat-a')).toBeNull();
+      expect(reloaded.draftOf({ id: 'chat-b' }).text).toBe('draft B');
+      expect(reloaded.draftOf({ id: 'chat-c' }).text).toBe('draft C');
+      expect(localStorage.getItem(legacyKeptKey)).toBeNull();
+    } finally {
+      reloaded.clearDrafts();
+    }
+  });
+
+  it('maintains an in-memory index so enforceKeptLimits skips full storage scans when within limits', () => {
+    const baseAt = Date.now() - 20_000;
+    for (let i = 0; i < 15; i++) {
+      setStoredDraft(`chat-idx-${i}`, { text: `draft ${i}`, files: [], mentions: [], at: baseAt + i * 100, revision: `ri-${i}` });
+    }
+    // Hydrate once to build the in-memory index.
+    expect(draftOf({ id: 'chat-idx-0' }).text).toBe('draft 0');
+
+    const keySpy = vi.spyOn(Storage.prototype, 'key');
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem');
+    try {
+      // Editing an existing draft and creating a new draft while well under limits must NOT scan storage.
+      keepDraft({ id: 'chat-idx-0' }, { ...emptyDraft(), text: 'draft 0 updated' }, false);
+      flushKeptDrafts();
+      keepDraft({ id: 'chat-idx-new' }, { ...emptyDraft(), text: 'brand new draft' }, false);
+      flushKeptDrafts();
+
+      expect(keySpy).not.toHaveBeenCalled();
+      const readKeys = getItemSpy.mock.calls.map(([k]) => k);
+      expect(readKeys).toEqual([draftKey('chat-idx-0'), draftKey('chat-idx-new')]);
+    } finally {
+      keySpy.mockRestore();
+      getItemSpy.mockRestore();
+    }
+
+    // Exceeding MAX_KEPT_CHARS via local writes MUST still scan and evict oldest entries.
+    const chunk = 'a'.repeat(95_000);
+    const needed = Math.floor(MAX_KEPT_CHARS / chunk.length) + 1;
+    for (let i = 0; i < needed; i++) {
+      keepDraft({ id: `chat-big-${i}` }, { ...emptyDraft(), text: chunk }, false);
+      flushKeptDrafts();
+    }
+    expect(getStoredDraft('chat-idx-1')).toBeNull();
+    expect(getStoredDraft(`chat-big-${needed - 1}`)).not.toBeNull();
+  });
+
+  it('broadcasts forgetClientScope across windows so peer tabs do not write removed hub drafts back', async () => {
+    vi.useFakeTimers();
+    const { postedByChannel } = stubBroadcastChannel();
+    const hubASrc = { id: 'hubA\u001fchat-1' };
+    const hubBSrc = { id: 'hubB\u001fchat-2' };
+
+    vi.resetModules();
+    const scopeA = await import('@workspace/client-core/clientScope');
+    const winA = await import('@workspace/conversation/drafts');
+    winA.keepDraft(hubASrc, { ...emptyDraft(), text: 'hub A draft' }, false);
+    winA.keepDraft(hubBSrc, { ...emptyDraft(), text: 'hub B draft' }, false);
+    winA.flushKeptDrafts();
+
+    vi.resetModules();
+    const peerScope = await import('@workspace/client-core/clientScope');
+    const peer = await import('@workspace/conversation/drafts');
+    peerScope.setClientScope('hubA');
+    const peerForgot = vi.fn();
+    const offPeerScope = peerScope.onForgetClientScope(peerForgot);
+    const peerHeard = vi.fn();
+    const offPeerDraft = peer.subscribeDraft(hubASrc.id, peerHeard);
+    try {
+      expect(peer.draftOf(hubASrc).text).toBe('hub A draft');
+      expect(peer.draftOf(hubBSrc).text).toBe('hub B draft');
+
+      // Window A forgets hubA; browser also delivers a StorageEvent for the removed key.
+      const oldValue = localStorage.getItem(draftKey(hubASrc.id));
+      scopeA.forgetClientScope('hubA');
+      window.dispatchEvent(new StorageEvent('storage', { key: draftKey(hubASrc.id), oldValue, newValue: null }));
+
+      await vi.advanceTimersByTimeAsync(600);
+
+      // Peer executed forgetClientScope('hubA') once with remote origin, cleared its draft, and did NOT write it back.
+      expect(peerForgot).toHaveBeenCalledTimes(1);
+      expect(peerForgot).toHaveBeenCalledWith('hubA', 'remote');
+      expect(peer.draftOf(hubASrc).text).toBe('');
+      expect(getStoredDraft(hubASrc.id)).toBeNull();
+      expect(peerHeard).toHaveBeenCalledWith({ kind: 'clear' });
+      // No re-broadcast loop: exactly one { scope: 'hubA' } message on client-scope channel.
+      expect(postedByChannel.filter((m) => m.name === `${APP_SLUG}:client-scope`).map((m) => m.data)).toEqual([{ scope: 'hubA' }]);
+      // Unrelated hubB draft stays intact everywhere.
+      expect(peer.draftOf(hubBSrc).text).toBe('hub B draft');
+      expect(getStoredDraft(hubBSrc.id)).toMatchObject({ text: 'hub B draft' });
+    } finally {
+      offPeerDraft();
+      offPeerScope();
+      peer.clearDrafts();
+      winA.clearDrafts();
+    }
+  });
+
+  it('marks conflict state with storageRemoved when the storage row is deleted during an unresolved conflict', () => {
+    vi.useFakeTimers();
+    const { FakeBroadcastChannel } = stubBroadcastChannel();
+    const peer = new FakeBroadcastChannel(`${APP_SLUG}:composer-drafts`);
+    const src = { id: 'chat-conflict-row-deleted' };
+    const syncChanges = vi.fn();
+    const offDraft = subscribeDraft(src.id, vi.fn());
+    const offSync = subscribeDraftSync(src.id, syncChanges);
+    try {
+      keepDraft(src, { ...emptyDraft(), text: 'mine' }, false);
+      flushKeptDrafts();
+
+      peer.postMessage({
+        type: 'draft',
+        id: src.id,
+        draft: { text: 'theirs', attachments: [], attachedFiles: [], mentions: [] },
+        revision: 'rev-theirs',
+        base: 'stale-base',
+        omitAttachments: true,
+      });
+      expect(draftSyncStateOf(src)).toMatchObject({
+        kind: 'conflict',
+        remote: { source: 'window', revision: 'rev-theirs', draft: { text: 'theirs' } },
+      });
+      expect((draftSyncStateOf(src) as { storageRemoved?: boolean }).storageRemoved).toBeFalsy();
+      syncChanges.mockClear();
+
+      // Another window deletes the storage row while this window is in conflict.
+      const oldValue = localStorage.getItem(draftKey(src.id));
+      localStorage.removeItem(draftKey(src.id));
+      window.dispatchEvent(new StorageEvent('storage', { key: draftKey(src.id), oldValue, newValue: null }));
+
+      // Conflict stays unresolved (no silent write-back), and now signals storageRemoved: true.
+      expect(syncChanges).toHaveBeenCalledTimes(1);
+      expect(draftSyncStateOf(src)).toMatchObject({
+        kind: 'conflict',
+        storageRemoved: true,
+        remote: { source: 'window', revision: 'rev-theirs', draft: { text: 'theirs' } },
+      });
+      vi.advanceTimersByTime(500);
+      expect(getStoredDraft(src.id)).toBeNull();
+
+      // Continued local edits keep storageRemoved: true until the user explicitly resolves.
+      keepDraft(src, { ...emptyDraft(), text: 'mine updated' }, false);
+      expect(draftSyncStateOf(src)).toMatchObject({ kind: 'conflict', storageRemoved: true });
+
+      // Resolving with 'mine' persists the local draft and clears conflict + storageRemoved.
+      const resolved = resolveDraftConflict(src, 'mine');
+      expect(resolved.sync).toEqual({ kind: 'saved' });
+      expect(draftSyncStateOf(src)).toEqual({ kind: 'saved' });
+      expect(getStoredDraft(src.id)).toMatchObject({ text: 'mine updated' });
+    } finally {
+      offSync();
+      offDraft();
+      peer.close();
+    }
+  });
+
+  it('ignores late BroadcastChannel drafts for a forgotten scope until the window re-enters that scope', () => {
+    const { FakeBroadcastChannel } = stubBroadcastChannel();
+    const peer = new FakeBroadcastChannel(`${APP_SLUG}:composer-drafts`);
+    const src = { id: 'hubA\u001fchat-late-bc' };
+    const off = subscribeDraft(src.id, vi.fn());
+    try {
+      keepDraft(src, { ...emptyDraft(), text: 'before removal' }, false);
+      flushKeptDrafts();
+      expect(getStoredDraft(src.id)).toMatchObject({ text: 'before removal' });
+
+      forgetClientScope('hubA');
+      expect(getStoredDraft(src.id)).toBeNull();
+
+      // Late peer broadcasts (regular draft and reply) arriving after forgetClientScope MUST be ignored.
+      peer.postMessage({
+        type: 'draft',
+        id: src.id,
+        draft: { text: 'late peer draft', attachments: [], attachedFiles: [], mentions: [] },
+        revision: 'rev-late-1',
+        base: null,
+        omitAttachments: true,
+      });
+      peer.postMessage({
+        type: 'draft',
+        id: src.id,
+        draft: { text: 'late peer reply', attachments: [], attachedFiles: [], mentions: [] },
+        revision: 'rev-late-2',
+        reply: true,
+        omitAttachments: true,
+      });
+      flushKeptDrafts();
+      expect(getStoredDraft(src.id)).toBeNull();
+      expect(draftOf(src).text).toBe('');
+
+      // Once this window re-enters hubA (e.g. re-paired), peer broadcasts sync normally again.
+      setClientScope('hubA');
+      peer.postMessage({
+        type: 'draft',
+        id: src.id,
+        draft: { text: 're-paired peer draft', attachments: [], attachedFiles: [], mentions: [] },
+        revision: 'rev-repaired',
+        base: null,
+        omitAttachments: true,
+      });
+      expect(draftOf(src).text).toBe('re-paired peer draft');
+      flushKeptDrafts();
+      expect(getStoredDraft(src.id)).toMatchObject({ text: 're-paired peer draft', revision: 'rev-repaired' });
+
+      // Forgetting again ignores stale local writes (e.g. unmounting composer flush) until the window re-enters hubA.
+      forgetClientScope('hubA');
+      keepDraft(src, { ...emptyDraft(), text: 'stale local write' }, false);
+      flushKeptDrafts();
+      expect(getStoredDraft(src.id)).toBeNull();
+      expect(draftOf(src).text).toBe('');
+
+      // Re-entering hubA allows normal local writes and persistence again.
+      setClientScope('hubA');
+      keepDraft(src, { ...emptyDraft(), text: 'local after re-pair' }, false);
+      flushKeptDrafts();
+      expect(draftOf(src).text).toBe('local after re-pair');
+      expect(getStoredDraft(src.id)).toMatchObject({ text: 'local after re-pair' });
+    } finally {
+      off();
+      peer.close();
+    }
+  });
+
+  it('drops forgotten-scope rows directly from legacy composerDrafts even when migration fails with quota error', async () => {
+    const now = Date.now();
+    // Module is unhydrated after beforeEach(clearDrafts).
+    localStorage.setItem(
+      legacyKeptKey,
+      JSON.stringify([
+        ['hubA\u001fchat-1', { text: 'hub A secret', files: [], mentions: [], at: now - 2000, revision: 'rev-a' }],
+        ['hubB\u001fchat-2', { text: 'hub B keep', files: [], mentions: [], at: now - 1000, revision: 'rev-b' }],
+      ]),
+    );
+
+    // Standalone key writes fail with QuotaExceededError while legacy shrinking still works.
+    const realSetItem = Storage.prototype.setItem;
+    const quotaSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key.startsWith(draftKeyPrefix)) throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      return realSetItem.call(this, key, value);
+    });
+    try {
+      forgetClientScope('hubA');
+    } finally {
+      quotaSpy.mockRestore();
+    }
+
+    // Legacy array MUST contain only hubB (hubA removed despite migration failure).
+    const remaining = JSON.parse(localStorage.getItem(legacyKeptKey) ?? '[]') as Array<[string, unknown]>;
+    expect(remaining.map(([id]) => id)).toEqual(['hubB\u001fchat-2']);
+    expect(getStoredDraft('hubA\u001fchat-1')).toBeNull();
+
+    // Once storage recovers and a fresh module hydrates, hubA is NOT imported while hubB is.
+    vi.resetModules();
+    const reloaded = await import('@workspace/conversation/drafts');
+    try {
+      expect(reloaded.draftOf({ id: 'hubA\u001fchat-1' }).text).toBe('');
+      expect(getStoredDraft('hubA\u001fchat-1')).toBeNull();
+      expect(reloaded.draftOf({ id: 'hubB\u001fchat-2' }).text).toBe('hub B keep');
+      expect(localStorage.getItem(legacyKeptKey)).toBeNull();
+    } finally {
+      reloaded.clearDrafts();
+    }
+  });
+
+  it('deduplicates superseded rows from legacy composerDrafts before migrating so an earlier write failure never revives them', async () => {
+    const now = Date.now();
+    // Standalone key for A is newer; legacy array has [B, A] so B is attempted first.
+    setStoredDraft('chat-a', { text: 'current', files: [], mentions: [], at: now, revision: 'rev-cur' });
+    localStorage.setItem(
+      legacyKeptKey,
+      JSON.stringify([
+        ['chat-b', { text: 'legacy B', files: [], mentions: [], at: now - 2000, revision: 'rev-b' }],
+        ['chat-a', { text: 'stale', files: [], mentions: [], at: now - 3000, revision: 'rev-stale' }],
+      ]),
+    );
+
+    const realSetItem = Storage.prototype.setItem;
+    const quotaSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key === draftKey('chat-b')) throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      return realSetItem.call(this, key, value);
+    });
+    try {
+      expect(draftOf({ id: 'chat-a' }).text).toBe('current');
+    } finally {
+      quotaSpy.mockRestore();
+    }
+
+    // Superseded row A MUST already be dropped from legacy array even though B failed first.
+    const remaining = JSON.parse(localStorage.getItem(legacyKeptKey) ?? '[]') as Array<[string, unknown]>;
+    expect(remaining.map(([id]) => id)).toEqual(['chat-b']);
+
+    // User sends/clears A, removing its standalone key.
+    keepDraft({ id: 'chat-a' }, emptyDraft(), false);
+    expect(getStoredDraft('chat-a')).toBeNull();
+
+    // After storage recovers and module reloads, A MUST stay empty (stale legacy A is never revived).
+    vi.resetModules();
+    const reloaded = await import('@workspace/conversation/drafts');
+    try {
+      expect(reloaded.draftOf({ id: 'chat-a' }).text).toBe('');
+      expect(getStoredDraft('chat-a')).toBeNull();
+      expect(reloaded.draftOf({ id: 'chat-b' }).text).toBe('legacy B');
+      expect(localStorage.getItem(legacyKeptKey)).toBeNull();
+    } finally {
+      reloaded.clearDrafts();
+    }
   });
 });

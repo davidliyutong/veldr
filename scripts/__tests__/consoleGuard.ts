@@ -144,6 +144,22 @@ export function plainConsole() {
   return testConsole((method, args) => ({ method, text: args.map(arg).join(' ') }), 'inner');
 }
 
+/** Asserts that a formatted console guard recorded no unexpected calls (unless the test already failed). */
+export function assertNoUnexpectedConsole(guard: { restore(): void; drain(): readonly Call[] }, testFailed: boolean): void {
+  guard.restore();
+  const caught = guard.drain();
+  if (testFailed || caught.length === 0) return;
+  const preview = caught
+    .slice(0, 6)
+    .map((r) => `  [console.${r.method}] ${r.text.split('\n')[0]!.slice(0, 200)}`)
+    .join('\n');
+  const more = caught.length > 6 ? `\n  ... and ${caught.length - 6} more` : '';
+  throw new Error(
+    `Unexpected console output (${caught.length} call${caught.length === 1 ? '' : 's'}):\n${preview}${more}\n` +
+      'Fix the warning/error, or opt in explicitly with expectConsole() / silenceConsole() / withExpectedConsole().',
+  );
+}
+
 /** React diagnostics include printf placeholders in the format argument. */
 export function formattedConsole(precedence: 'inner' | 'outer') {
   const guard = testConsole((method, args) => ({ method, args, text: format(args) }), precedence);

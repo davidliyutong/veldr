@@ -168,8 +168,8 @@ export const vaultApi = {
   unlockByEntry: (unlock: UnlockBody) => call<Unlocked>('POST', '/unlock', { unlock }),
   /** A nonce for biometric unlock ('session') or enrollment ('register'). */
   proof: (purpose: ProofPurpose) => call<ProofChallenge>('POST', '/proof', purpose),
-  addAuthenticator: (body: NewAuthenticator) => call<{ guard: VaultGuard | null }>('POST', '/authenticators', body),
-  removeAuthenticator: (id: string) => call<{ guard: VaultGuard | null }>('DELETE', `/authenticators/${enc(id)}`),
+  addAuthenticator: (body: NewAuthenticator) => call<{ guard: VaultGuard | null; unlock?: VaultUnlock }>('POST', '/authenticators', body),
+  removeAuthenticator: (id: string) => call<{ guard: VaultGuard | null; unlock?: VaultUnlock }>('DELETE', `/authenticators/${enc(id)}`),
   passphrase: (passphrase: string, old?: string) =>
     call<Unlocked>('POST', '/passphrase', old === undefined ? { passphrase } : { old, passphrase }),
   /** Locks the vault, which forgets its key; with forget, also locked, the
@@ -313,7 +313,7 @@ const initialVaultState = (): VaultState => ({
 
 export const useVault = create<VaultState>(initialVaultState);
 
-/** Resets client-side vault state (tests). */
+/** Resets client-side vault state and aborts any in-flight load. */
 export function resetVaultState(): void {
   loadAbort?.abort();
   loadAbort = undefined;
@@ -339,11 +339,13 @@ export async function unlockVaultWithEntry(unlock: UnlockBody) {
 
 /** Adds an authenticator. */
 export async function addAuthenticator(body: NewAuthenticator) {
-  useVault.setState({ guard: (await vaultApi.addAuthenticator(body)).guard });
+  const res = await vaultApi.addAuthenticator(body);
+  useVault.setState(res.unlock !== undefined ? { guard: res.guard, unlock: res.unlock } : { guard: res.guard });
 }
 
 export async function removeAuthenticator(id: string) {
-  useVault.setState({ guard: (await vaultApi.removeAuthenticator(id)).guard });
+  const res = await vaultApi.removeAuthenticator(id);
+  useVault.setState(res.unlock !== undefined ? { guard: res.guard, unlock: res.unlock } : { guard: res.guard });
 }
 
 /** Sets the first passphrase or, with old, changes it; either unlocks the vault. */
@@ -378,20 +380,31 @@ export async function loadVault(): Promise<void> {
     const list = await vaultApi.list(ac.signal);
     if (seq !== loadSeq || ac.signal.aborted) return;
     const unlocked = isVaultUnlocked(list.status);
-    const log = unlocked ? await vaultApi.log(ac.signal).catch(() => ({ log: [] })) : { log: [] };
+    let log: VaultAccess[] = [];
+    let lockedDuringLoad = false;
+    if (unlocked) {
+      try {
+        log = (await vaultApi.log(ac.signal)).log ?? [];
+      } catch (e) {
+        if (seq !== loadSeq || ac.signal.aborted) return;
+        if (e instanceof VaultError && e.code === 'vault_locked') lockedDuringLoad = true;
+      }
+    }
     if (seq !== loadSeq || ac.signal.aborted) return;
+    const effectiveUnlocked = unlocked && !lockedDuringLoad;
+    const status = lockedDuringLoad ? { ...list.status, locked: true } : list.status;
     const variables = list.variables ?? [];
     const groups = list.groups ?? [];
     const presets = list.presets ?? [];
     const workspaceLinks = list.workspaceLinks ?? [];
-    const guard = list.guard ?? null;
+    const guard = effectiveUnlocked ? (list.guard ?? null) : null;
     useVault.setState({
-      status: list.status,
+      status,
       variables,
       groups,
       presets,
       workspaceLinks,
-      log: unlocked ? (log.log ?? []) : [],
+      log: effectiveUnlocked ? log : [],
       guard,
       autoLock: list.autoLock,
       unlock: list.unlock,

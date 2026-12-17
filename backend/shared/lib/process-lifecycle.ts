@@ -11,21 +11,21 @@ export type LifecycleState =
   | { readonly phase: 'stopping'; readonly reason: ExitReason; readonly done: Promise<void> }
   | { readonly phase: 'stopped'; readonly reason: ExitReason };
 
-export function createLifecycleState(): LifecycleState {
+function createLifecycleState(): LifecycleState {
   return { phase: 'running' };
 }
 
-export function isLifecycleRunning(state: LifecycleState): state is { readonly phase: 'running' } {
+function isLifecycleRunning(state: LifecycleState): state is { readonly phase: 'running' } {
   return state.phase === 'running';
 }
 
-export function lifecycleExitReason(state: LifecycleState): ExitReason | undefined {
+function lifecycleExitReason(state: LifecycleState): ExitReason | undefined {
   return state.phase === 'running' ? undefined : state.reason;
 }
 
 /** Transitions `running` -> `stopping` once. Repeated calls while `stopping` or
  * `stopped` are no-ops and preserve the original exit reason and promise. */
-export function beginLifecycleStop(
+function beginLifecycleStop(
   state: LifecycleState,
   reason: ExitReason,
   done: Promise<void>,
@@ -35,16 +35,13 @@ export function beginLifecycleStop(
 }
 
 /** Transitions `stopping` -> `stopped`, preserving the exit reason. */
-export function finishLifecycleStop(state: LifecycleState): LifecycleState {
+function finishLifecycleStop(state: LifecycleState): LifecycleState {
   if (state.phase !== 'stopping') return state;
   return { phase: 'stopped', reason: state.reason };
 }
 
 /** Transitions `running` -> `stopped` synchronously in one step. */
-export function stopLifecycleSync(
-  state: LifecycleState,
-  reason: ExitReason,
-): { readonly state: LifecycleState; readonly stopped: boolean } {
+function stopLifecycleSync(state: LifecycleState, reason: ExitReason): { readonly state: LifecycleState; readonly stopped: boolean } {
   if (state.phase !== 'running') return { state, stopped: false };
   return { state: { phase: 'stopped', reason }, stopped: true };
 }

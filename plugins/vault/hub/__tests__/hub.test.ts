@@ -524,10 +524,12 @@ describe('authenticators (unlock-only)', () => {
     const reg = await v.call('POST', '/proof', { for: 'register' }, desk);
     // What a nonce is for is the desktop shell's to read only.
     expect((await v.call('GET', `/proof/${reg.json.nonce}`)).status).toBe(404);
-    expect((await v.call('GET', `/proof/${reg.json.nonce}`, undefined, desk)).json).toMatchObject({
+    const regPeek = await v.call('GET', `/proof/${reg.json.nonce}`, undefined, desk);
+    expect(regPeek.json).toEqual({
       for: 'register',
       register: { challenge: expect.any(String) },
     });
+    expect(Object.hasOwn(regPeek.json, 'answer')).toBe(false);
     const enroll = relay(`vault-relay\nregister\n${reg.json.nonce}\n`, {
       kind: 'enclave',
       install: 'install-0123456789ab',
@@ -566,6 +568,7 @@ describe('authenticators (unlock-only)', () => {
       desk,
     );
     expect(added.json.guard.authenticators).toMatchObject([{ kind: 'desktop', label: 'Touch ID' }]);
+    expect(added.json.unlock.ways).toContain('enclave');
 
     // Locked: the shell reads its entry and relays the ECDH secret.
     await v.call('POST', '/lock', undefined, desk);

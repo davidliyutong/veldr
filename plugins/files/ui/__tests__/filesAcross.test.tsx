@@ -274,15 +274,15 @@ describe('copying from another machine', () => {
     await copy();
     expect(there['/r/run']).toBe(true);
     expect(there['/r/run/out']).toBe(true);
-    const copied = (name: string, size: number) =>
+    const copied = (name: string, index: number) =>
       expect.objectContaining({
         from: 'gpu',
         fromPath: `/data/${name}`,
         path: `/r/${name}`,
-        uploadId: expect.any(String),
-        sourceFingerprint: `remote:gpu:/data/${name}:${size}`,
+        uploadId: `fake-id:${index}`,
+        sourceFingerprint: `fake-fp:${name.slice(name.lastIndexOf('/') + 1)}`,
       });
-    expect(directCopies).toEqual([copied('run/out/b.png', 3), copied('run/a.csv', 2), copied('log.txt', 4)]);
+    expect(directCopies).toEqual([copied('run/out/b.png', 1), copied('run/a.csv', 2), copied('log.txt', 3)]);
     expect(uploads()).toEqual([]);
     expect(reads).toEqual([]);
     expect(transfers.placed.map((x) => [x.name, x.m, x.dir, x.path, x.sizes])).toEqual([
