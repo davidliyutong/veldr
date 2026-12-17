@@ -34,16 +34,15 @@ type ListenInfo struct {
 	SPKISHA256 string
 }
 
-// Callbacks receives lifecycle, stream, and datagram notifications from a Session.
+// Callbacks receives lifecycle and stream notifications from a Session.
 type Callbacks struct {
 	OnListening    func(info ListenInfo)
-	OnConnected    func(remoteAddr string, datagrams bool)
+	OnConnected    func(remoteAddr string)
 	OnStreamOpened func(streamID uint32, initiator string, reqID *uint32)
 	OnStreamData   func(streamID uint32, data []byte)
 	OnStreamFin    func(streamID uint32)
 	OnStreamReset  func(streamID uint32, code string)
 	OnStreamCredit func(streamID, grantBytes uint32)
-	OnDatagram     func(data []byte)
 	OnClosed       func(reason string)
 	OnError        func(reqID *uint32, code, message string)
 	OnFinished     func()
@@ -185,8 +184,7 @@ func (ms *muxStream) claimRemoteResetEmit() bool {
 	return true
 }
 
-// Session manages a single QUIC listener or connection, its multiplexed streams,
-// and RFC 9221 datagrams.
+// Session manages a single QUIC listener or connection and its multiplexed streams.
 type Session struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -205,7 +203,7 @@ type Session struct {
 	streams       map[uint32]*muxStream
 	lastRejectErr error
 
-	// ioWG tracks stream reader/writer loops, openStream, acceptStreams, and receiveDatagrams.
+	// ioWG tracks stream reader/writer loops, openStream, and acceptStreams.
 	// watchWG tracks background acceptLoop, dialLoop, and watchConnCloseLoop.
 	// Keeping watchWG separate allows watchConnCloseLoop to wait on ioWG before emitting closed.
 	ioWG    sync.WaitGroup
@@ -250,11 +248,6 @@ func newTransport(pc net.PacketConn) *quic.Transport {
 		ConnectionIDLength: 8,
 		StatelessResetKey:  &resetKey,
 	}
-}
-
-func datagramsSupported(conn *quic.Conn) bool {
-	cs := conn.ConnectionState()
-	return cs.SupportsDatagrams.Local && cs.SupportsDatagrams.Remote
 }
 
 // Listen binds an ephemeral UDP port, emits OnListening synchronously, and begins
@@ -560,26 +553,19 @@ func (s *Session) activateConn(conn *quic.Conn) {
 	s.ln = nil
 	s.conn = conn
 	s.state = stateConnected
-	hasDatagrams := datagramsSupported(conn)
 	remoteAddr := conn.RemoteAddr().String()
 	// Reserve ioWG and watchWG counts while holding s.mu so Close() cannot call Wait() early.
-	s.ioWG.Add(1) // acceptStreamsLoop
-	if hasDatagrams {
-		s.ioWG.Add(1) // receiveDatagramsLoop
-	}
+	s.ioWG.Add(1)    // acceptStreamsLoop
 	s.watchWG.Add(1) // watchConnCloseLoop
 	s.mu.Unlock()
 
-	// Emit connected synchronously BEFORE launching accept/datagram loops so
-	// connected strictly precedes any remote streamOpened or DATAGRAM frame.
+	// Emit connected synchronously BEFORE launching accept loop so
+	// connected strictly precedes any remote streamOpened frame.
 	if s.cb.OnConnected != nil {
-		s.cb.OnConnected(remoteAddr, hasDatagrams)
+		s.cb.OnConnected(remoteAddr)
 	}
 
 	go s.acceptStreamsLoop(conn)
-	if hasDatagrams {
-		go s.receiveDatagramsLoop(conn)
-	}
 	go s.watchConnCloseLoop(conn)
 }
 
@@ -592,20 +578,6 @@ func (s *Session) acceptStreamsLoop(conn *quic.Conn) {
 			return
 		}
 		s.registerStream(qs, "remote", nil)
-	}
-}
-
-func (s *Session) receiveDatagramsLoop(conn *quic.Conn) {
-	defer s.ioWG.Done()
-
-	for {
-		data, err := conn.ReceiveDatagram(s.ctx)
-		if err != nil {
-			return
-		}
-		if s.cb.OnDatagram != nil {
-			s.cb.OnDatagram(data)
-		}
 	}
 }
 
@@ -652,7 +624,7 @@ func (s *Session) watchConnCloseLoop(conn *quic.Conn) {
 		_ = pc.Close()
 	}
 
-	// Wait for all stream/datagram I/O goroutines to finish before emitting closed.
+	// Wait for all stream I/O goroutines to finish before emitting closed.
 	s.ioWG.Wait()
 
 	s.notifyFinished()
@@ -898,21 +870,6 @@ func (s *Session) ResetStream(streamID uint32) {
 	ms.signalReset()
 	ms.qstream.CancelRead(StreamErrReset)
 	ms.qstream.CancelWrite(StreamErrReset)
-}
-
-// SendDatagram transmits an unreliable RFC 9221 datagram if connected and supported.
-func (s *Session) SendDatagram(data []byte) {
-	s.mu.Lock()
-	if s.closed || s.state != stateConnected || s.conn == nil {
-		s.mu.Unlock()
-		return
-	}
-	conn := s.conn
-	s.mu.Unlock()
-
-	if err := conn.SendDatagram(data); err != nil {
-		s.logf("quic-helper: send datagram failed: %v\n", err)
-	}
 }
 
 func (s *Session) popWriteOp(ms *muxStream) (writeOp, bool) {

@@ -4,9 +4,9 @@
 // Wire layout of every frame on stdin and stdout:
 //
 //	[0..3]  length   : uint32be  (5 + len(body); 5 <= length <= 5 + MaxFramePayload)
-//	[4]     type     : uint8     (0x01=CMD, 0x02=EVENT, 0x03=STREAM_DATA, 0x04=STREAM_FIN, 0x05=STREAM_RESET, 0x06=DATAGRAM, 0x07=STREAM_CREDIT)
-//	[5..8]  streamId : uint32be  (0 for CMD/EVENT/DATAGRAM; logical u32 ID >= 1 for stream frames)
-//	[9..]   body     : []byte    (UTF-8 JSON for CMD/EVENT, raw bytes for STREAM_DATA/DATAGRAM, optional UTF-8 code for STREAM_RESET, uint32be grantBytes for STREAM_CREDIT)
+//	[4]     type     : uint8     (0x01=CMD, 0x02=EVENT, 0x03=STREAM_DATA, 0x04=STREAM_FIN, 0x05=STREAM_RESET, 0x07=STREAM_CREDIT; 0x06 unused)
+//	[5..8]  streamId : uint32be  (0 for CMD/EVENT; logical u32 ID >= 1 for stream frames)
+//	[9..]   body     : []byte    (UTF-8 JSON for CMD/EVENT, raw bytes for STREAM_DATA, optional UTF-8 code for STREAM_RESET, uint32be grantBytes for STREAM_CREDIT)
 package frame
 
 import (
@@ -56,19 +56,19 @@ const (
 type Type uint8
 
 const (
-	TypeCmd          Type = 0x01
-	TypeEvent        Type = 0x02
-	TypeStreamData   Type = 0x03
-	TypeStreamFin    Type = 0x04
-	TypeStreamReset  Type = 0x05
-	TypeDatagram     Type = 0x06
+	TypeCmd         Type = 0x01
+	TypeEvent       Type = 0x02
+	TypeStreamData  Type = 0x03
+	TypeStreamFin   Type = 0x04
+	TypeStreamReset Type = 0x05
+	// 0x06 unused
 	TypeStreamCredit Type = 0x07
 )
 
 // Valid reports whether t is a defined frame type.
 func (t Type) Valid() bool {
 	switch t {
-	case TypeCmd, TypeEvent, TypeStreamData, TypeStreamFin, TypeStreamReset, TypeDatagram, TypeStreamCredit:
+	case TypeCmd, TypeEvent, TypeStreamData, TypeStreamFin, TypeStreamReset, TypeStreamCredit:
 		return true
 	default:
 		return false
@@ -174,7 +174,6 @@ type Event struct {
 	Port       uint16  `json:"port,omitempty"`
 	Addr       string  `json:"addr,omitempty"`
 	RemoteAddr string  `json:"remoteAddr,omitempty"`
-	Datagrams  *bool   `json:"datagrams,omitempty"`
 	StreamID   uint32  `json:"streamId,omitempty"`
 	Initiator  string  `json:"initiator,omitempty"`
 	ReqID      *uint32 `json:"reqId,omitempty"`
@@ -182,9 +181,6 @@ type Event struct {
 	Code       string  `json:"code,omitempty"`
 	Message    string  `json:"message,omitempty"`
 }
-
-// BoolPtr returns a pointer to v for optional JSON booleans such as Event.Datagrams.
-func BoolPtr(v bool) *bool { return &v }
 
 // Uint32Ptr returns a pointer to v for optional JSON uint32s such as Event.ReqID.
 func Uint32Ptr(v uint32) *uint32 { return &v }
@@ -388,15 +384,6 @@ func (fw *Writer) WriteStreamCredit(streamID, grantBytes uint32) error {
 		Type:     TypeStreamCredit,
 		StreamID: streamID,
 		Body:     EncodeStreamCredit(grantBytes),
-	})
-}
-
-// WriteDatagram writes a raw RFC 9221 datagram frame on stream 0.
-func (fw *Writer) WriteDatagram(data []byte) error {
-	return fw.Write(Frame{
-		Type:     TypeDatagram,
-		StreamID: 0,
-		Body:     data,
 	})
 }
 

@@ -60,7 +60,7 @@ type readResult struct {
 }
 
 // Run generates the helper's ephemeral Ed25519 identity, emits the ready event,
-// and serves commands, streams, and datagrams until stdin EOF, ctx cancellation,
+// and serves commands and streams until stdin EOF, ctx cancellation,
 // or an explicit shutdown command.
 func (r *Runner) Run(ctx context.Context) error {
 	defer r.closeAll("helper_shutdown")
@@ -178,11 +178,6 @@ func (r *Runner) dispatch(ctx context.Context, f frame.Frame) (shutdown bool) {
 			sess.GrantStreamCredit(f.StreamID, grant)
 		}
 		return false
-	case frame.TypeDatagram:
-		if sess := r.getActive(); sess != nil {
-			sess.SendDatagram(f.Body)
-		}
-		return false
 	default:
 		r.sendError(nil, "unexpected_frame_type", fmt.Sprintf("host sent unexpected frame type 0x%02x", byte(f.Type)))
 		return false
@@ -276,11 +271,10 @@ func (r *Runner) sessionCallbacks(slot *activeSlot) Callbacks {
 				SPKISHA256: info.SPKISHA256,
 			})
 		},
-		OnConnected: func(remoteAddr string, datagrams bool) {
+		OnConnected: func(remoteAddr string) {
 			_ = r.fw.WriteEvent(frame.Event{
 				Event:      "connected",
 				RemoteAddr: remoteAddr,
-				Datagrams:  frame.BoolPtr(datagrams),
 			})
 		},
 		OnStreamOpened: func(streamID uint32, initiator string, reqID *uint32) {
@@ -302,9 +296,6 @@ func (r *Runner) sessionCallbacks(slot *activeSlot) Callbacks {
 		},
 		OnStreamCredit: func(streamID, grantBytes uint32) {
 			_ = r.fw.WriteStreamCredit(streamID, grantBytes)
-		},
-		OnDatagram: func(data []byte) {
-			_ = r.fw.WriteDatagram(data)
 		},
 		OnClosed: func(reason string) {
 			_ = r.fw.WriteEvent(frame.Event{

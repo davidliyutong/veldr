@@ -108,11 +108,11 @@ async function ready(options: QuicMuxOptions = {}) {
   return { h, mux };
 }
 
-async function connected(options: QuicMuxOptions = {}, datagrams = true) {
+async function connected(options: QuicMuxOptions = {}) {
   const { h, mux } = await ready(options);
-  h.onCommand((c) => c.op === 'dial' && h.emitEvent({ event: 'connected', remoteAddr: c.addr, datagrams }));
+  h.onCommand((c) => c.op === 'dial' && h.emitEvent({ event: 'connected', remoteAddr: c.addr }));
   const addr = '127.0.0.1:41234';
-  expect(await mux.dial({ ...auth, addr, timeoutMs: 3000 })).toEqual({ remoteAddr: addr, datagrams });
+  expect(await mux.dial({ ...auth, addr, timeoutMs: 3000 })).toEqual({ remoteAddr: addr });
   return { h, mux };
 }
 
@@ -219,7 +219,7 @@ describe('QuicMux binary framing', () => {
       { type: QuicFrameType.StreamData, streamId: 42, body: Buffer.from([1, 2, 3, 4, 5]) },
       { type: QuicFrameType.StreamFin, streamId: 42, body: Buffer.alloc(0) },
       { type: QuicFrameType.StreamReset, streamId: 99, body: Buffer.alloc(0) },
-      { type: QuicFrameType.Datagram, streamId: 0, body: Buffer.from('dgram') },
+      { type: QuicFrameType.StreamCredit, streamId: 42, body: Buffer.from([0, 0, 4, 0]) },
     ];
     const wire = Buffer.concat(frames.map((f) => encodeQuicFrame(f)));
 
@@ -255,7 +255,8 @@ describe('QuicMux binary framing', () => {
       QuicFramingError,
     );
 
-    // Unknown frame type encode rejected
+    // Unused (0x06) and unknown frame type encode rejected
+    expect(() => encodeQuicFrame({ type: 0x06 as typeof QuicFrameType.Cmd, streamId: 0, body: Buffer.alloc(0) })).toThrow(QuicFramingError);
     expect(() => encodeQuicFrame({ type: 0x08 as typeof QuicFrameType.Cmd, streamId: 0, body: Buffer.alloc(0) })).toThrow(QuicFramingError);
 
     // STREAM_CREDIT codec round-trip and min-charge accounting
@@ -282,12 +283,14 @@ describe('QuicMux binary framing', () => {
     smallHdr.writeUInt32BE(4, 0);
     expect(() => decSmall.push(smallHdr, () => {})).toThrow(QuicFramingError);
 
-    // Unknown frame type decode rejected
-    const decUnknown = new QuicFrameDecoder();
-    const badType = Buffer.alloc(9);
-    badType.writeUInt32BE(5, 0);
-    badType[4] = 0x09;
-    expect(() => decUnknown.push(badType, () => {})).toThrow(QuicFramingError);
+    // Unused (0x06) and unknown frame type decode rejected
+    for (const bad of [0x06, 0x09]) {
+      const decUnknown = new QuicFrameDecoder();
+      const badType = Buffer.alloc(9);
+      badType.writeUInt32BE(5, 0);
+      badType[4] = bad;
+      expect(() => decUnknown.push(badType, () => {})).toThrow(QuicFramingError);
+    }
   });
 });
 
@@ -316,7 +319,7 @@ describe('QuicMux lifecycle & streams', () => {
     const { h, mux } = await ready({ acceptBacklog: 1 });
     const options = { ...auth, bind: '0.0.0.0:0', acceptTimeoutMs: 5000 };
     const bound = mux.listen(options);
-    const info = { remoteAddr: '192.0.2.9:55555', datagrams: true };
+    const info = { remoteAddr: '192.0.2.9:55555' };
     h.emitRaw(Buffer.concat([encodeQuicEvent(listening), encodeQuicEvent({ event: 'connected', ...info })]));
     const res = await bound;
     expect(res).toMatchObject({ port: 41234, addr: '0.0.0.0:41234', spkiSha256: SPKI_A });
@@ -419,10 +422,8 @@ describe('QuicMux lifecycle & streams', () => {
     mux.close();
   });
 
-  test('per-stream receive credit isolates paused Stream A from Stream B, datagrams, and StreamReset without pausing stdout', async () => {
+  test('per-stream receive credit isolates paused Stream A from Stream B and StreamReset without pausing stdout', async () => {
     const { h, mux } = await connected({ streamCreditWindow: 8192, streamCreditBatch: 2048 });
-    const dgrams: string[] = [];
-    mux.onDatagram((d) => dgrams.push(Buffer.from(d).toString('utf8')));
 
     h.emitEvent({ event: 'streamOpened', streamId: 20, initiator: 'remote' });
     h.emitEvent({ event: 'streamOpened', streamId: 24, initiator: 'remote' });
@@ -438,14 +439,11 @@ describe('QuicMux lifecycle & streams', () => {
     // Zero credit granted for Stream A while paused.
     expect(h.frames(QuicFrameType.StreamCredit, 20).length).toBe(0);
 
-    // Sibling Stream B and DATAGRAM remain completely unblocked bidirectionally.
+    // Sibling Stream B remains completely unblocked.
     const bRead = readAll(streamB);
     h.emitFrame({ type: QuicFrameType.StreamData, streamId: 24, body: Buffer.from('sibling-ok') });
     h.emitFrame({ type: QuicFrameType.StreamFin, streamId: 24, body: Buffer.alloc(0) });
-    h.emitFrame({ type: QuicFrameType.Datagram, streamId: 0, body: Buffer.from('dg-while-A-paused') });
     expect((await bRead).toString()).toBe('sibling-ok');
-    expect(dgrams).toEqual(['dg-while-A-paused']);
-    expect(mux.sendDatagram(Buffer.from('dg-out'))).toBe(true);
 
     // Consuming Stream A while open emits batched STREAM_CREDIT frames totaling the charged bytes.
     const aChunks: Buffer[] = [];
@@ -492,15 +490,13 @@ describe('QuicMux lifecycle & streams', () => {
     const fifth = write(a, Buffer.from([99]));
     expect(sizes(a)).toEqual([1, 1, 1, 1]);
 
-    // B and datagrams still move while A waits for credit. A large first
+    // B still moves while A waits for credit. A large first
     // write must send the part that fits before it can earn more credit.
     const large = write(b, Buffer.alloc(4097));
     expect(sizes(b)).toEqual([4096]);
     h.emitRaw(encodeQuicStreamCredit(b.id, 1024));
     await large;
     expect(sizes(b)).toEqual([4096, 1]);
-    expect(mux.sendDatagram(Buffer.from('dg-not-blocked'))).toBe(true);
-    expect(h.frames(QuicFrameType.Datagram)).toHaveLength(1);
     expect(await Promise.race([fifth, Promise.resolve('pending')])).toBe('pending');
 
     h.emitRaw(encodeQuicStreamCredit(a.id, 1024));
@@ -516,20 +512,20 @@ describe('QuicMux lifecycle & streams', () => {
     h.emitRaw(encodeQuicStreamCredit(b.id, 1024));
     await write(b, Buffer.from('b-after-reset'));
     expect(sizes(b)).toHaveLength(3);
-    expect(mux.sendDatagram(Buffer.from('dg-after-reset'))).toBe(true);
-    expect(h.frames(QuicFrameType.Datagram)).toHaveLength(2);
     mux.close();
   });
 
   test('a pipe drain cannot revive a cancelled write or strand its sibling', async () => {
     const { h, mux } = await connected();
-    for (const streamId of [4, 8]) h.emitEvent({ event: 'streamOpened', streamId, initiator: 'remote' });
+    for (const streamId of [4, 8, 12]) h.emitEvent({ event: 'streamOpened', streamId, initiator: 'remote' });
     const a = await mux.accept();
     const b = await mux.accept();
+    const filler = await mux.accept();
+    filler.on('error', () => {});
     const pipe = h.proc.stdin;
     function fillPipe() {
       pipe.cork();
-      expect(mux.sendDatagram(Buffer.alloc(pipe.writableHighWaterMark))).toBe(true);
+      filler.write(Buffer.alloc(pipe.writableHighWaterMark));
     }
     fillPipe();
     a.on('error', () => {});
@@ -539,7 +535,7 @@ describe('QuicMux lifecycle & streams', () => {
     await expect(cancelled).rejects.toMatchObject({ code: 'ECONNRESET' });
     pipe.uncork();
     await sibling;
-    expect(h.frames(QuicFrameType.StreamData).map((f) => f.streamId)).toEqual([b.id]);
+    expect(h.frames(QuicFrameType.StreamData).map((f) => f.streamId)).toEqual([filler.id, b.id]);
     expect(h.frames(QuicFrameType.StreamReset)).toHaveLength(0);
 
     fillPipe();
@@ -548,34 +544,6 @@ describe('QuicMux lifecycle & streams', () => {
     pipe.destroy();
     await expect(broken).rejects.toBeInstanceOf(Error);
     expect(mux.closed).toBe(true);
-  });
-
-  test('RFC 9221 datagrams send, receive, unsubscribe, and respect datagrams capability', async () => {
-    const { h, mux } = await connected();
-    const received: string[] = [];
-    const off = mux.onDatagram((d) => received.push(Buffer.from(d).toString('utf8')));
-
-    expect(mux.sendDatagram(Buffer.from('ping-1'))).toBe(true);
-    const sentDgrams = h.frames(QuicFrameType.Datagram);
-    expect(sentDgrams.length).toBe(1);
-    expect(sentDgrams[0]!.streamId).toBe(0);
-    expect(Buffer.from(sentDgrams[0]!.body).toString('utf8')).toBe('ping-1');
-
-    h.emitFrame({ type: QuicFrameType.Datagram, streamId: 0, body: Buffer.from('pong-1') });
-    off();
-    h.emitFrame({ type: QuicFrameType.Datagram, streamId: 0, body: Buffer.from('pong-2') });
-    expect(received).toEqual(['pong-1']);
-
-    // Oversized datagram rejected
-    expect(mux.sendDatagram(Buffer.alloc(QUIC_MAX_FRAME_BODY + 1))).toBe(false);
-
-    mux.close();
-    expect(mux.sendDatagram(Buffer.from('after-close'))).toBe(false);
-
-    // When helper reports datagrams: false, sendDatagram returns false
-    const { mux: mux2 } = await connected({}, false);
-    expect(mux2.sendDatagram(Buffer.from('nope'))).toBe(false);
-    mux2.close();
   });
 
   test('startup, bind and connection failures settle the current request and stop the helper', async () => {

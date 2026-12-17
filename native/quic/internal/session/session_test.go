@@ -169,12 +169,6 @@ func connectPair(t *testing.T, ctx context.Context) (srv, cli *testHelper, liste
 
 	srvConn := srv.expectEvent(5*time.Second, "connected")
 	cliConn := cli.expectEvent(5*time.Second, "connected")
-	if srvConn.Datagrams == nil || !*srvConn.Datagrams {
-		t.Fatalf("server expected datagrams=true, got %+v", srvConn)
-	}
-	if cliConn.Datagrams == nil || !*cliConn.Datagrams {
-		t.Fatalf("client expected datagrams=true, got %+v", cliConn)
-	}
 	if srvConn.RemoteAddr == "" || cliConn.RemoteAddr == "" {
 		t.Fatalf("expected non-empty remoteAddr: srv=%+v cli=%+v", srvConn, cliConn)
 	}
@@ -773,34 +767,6 @@ func TestStreamResetIsolatesSiblingStream(t *testing.T) {
 	}
 }
 
-func TestRFC9221DatagramsBidirectional(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	srv, cli, _ := connectPair(t, ctx)
-
-	// Send 5 datagrams client -> server and 5 server -> client (typical GUI video packets).
-	for i := range 5 {
-		c2s := []byte(fmt.Sprintf("gui-frame-c2s-%d", i))
-		if err := cli.fw.WriteDatagram(c2s); err != nil {
-			t.Fatal(err)
-		}
-		got := srv.nextFrame(5 * time.Second)
-		if got.Type != frame.TypeDatagram || got.StreamID != 0 || !bytes.Equal(got.Body, c2s) {
-			t.Fatalf("c2s datagram %d mismatch: %+v", i, got)
-		}
-
-		s2c := []byte(fmt.Sprintf("gui-frame-s2c-%d", i))
-		if err := srv.fw.WriteDatagram(s2c); err != nil {
-			t.Fatal(err)
-		}
-		got2 := cli.nextFrame(5 * time.Second)
-		if got2.Type != frame.TypeDatagram || got2.StreamID != 0 || !bytes.Equal(got2.Body, s2c) {
-			t.Fatalf("s2c datagram %d mismatch: %+v", i, got2)
-		}
-	}
-}
-
 func TestAcceptDeadlineCleanupReleasesUDPSocket(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1108,7 +1074,7 @@ stalled:
 		t.Fatalf("expected paused Stream A charged bytes in (0, %d], got %d", frame.StreamCreditInitialBytes, cliACharged)
 	}
 
-	// While Stream A is credit-stalled on client, open Stream B and exchange data + datagrams.
+	// While Stream A is credit-stalled on client, open Stream B and exchange data.
 	if err := cli.fw.WriteCommand(frame.Command{Op: "openStream", ReqID: frame.Uint32Ptr(2)}); err != nil {
 		t.Fatal(err)
 	}
@@ -1130,9 +1096,6 @@ stalled:
 	if err := cli.fw.WriteStreamData(cliB, []byte("hello-B")); err != nil {
 		t.Fatal(err)
 	}
-	if err := cli.fw.WriteDatagram([]byte("dg-while-stalled")); err != nil {
-		t.Fatal(err)
-	}
 
 	// Stop server bulk pusher so we can inspect server frames cleanly.
 	close(srvStop)
@@ -1151,18 +1114,10 @@ stalled:
 	}
 
 	gotBData := false
-	gotDG := false
-	for !(gotBData && gotDG) {
+	for !gotBData {
 		f := readSrvFrame()
-		switch f.Type {
-		case frame.TypeStreamData:
-			if string(f.Body) == "hello-B" {
-				gotBData = true
-			}
-		case frame.TypeDatagram:
-			if string(f.Body) == "dg-while-stalled" {
-				gotDG = true
-			}
+		if f.Type == frame.TypeStreamData && string(f.Body) == "hello-B" {
+			gotBData = true
 		}
 	}
 
@@ -1259,19 +1214,36 @@ func TestStreamWriteCreditOverflowSmallChunksDoesNotBlockRunner(t *testing.T) {
 	}
 
 afterOverflow:
-	// Runner must still be responsive and healthy for datagrams after Stream A overflowed.
-	if err := cli.fw.WriteDatagram([]byte("alive-after-overflow")); err != nil {
+	// Runner must still be responsive and healthy for sibling streams after Stream A overflowed.
+	if err := cli.fw.WriteCommand(frame.Command{Op: "openStream", ReqID: frame.Uint32Ptr(2)}); err != nil {
 		t.Fatal(err)
 	}
+	var cliB uint32
 	deadline := time.After(5 * time.Second)
+	for cliB == 0 {
+		select {
+		case f := <-cli.frames:
+			if f.Type == frame.TypeEvent {
+				ev := decodeEvent(t, f)
+				if ev.Event == "streamOpened" && ev.ReqID != nil && *ev.ReqID == 2 {
+					cliB = ev.StreamID
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out opening sibling stream after credit overflow")
+		}
+	}
+	if err := cli.fw.WriteStreamData(cliB, []byte("alive-after-overflow")); err != nil {
+		t.Fatal(err)
+	}
 	for {
 		select {
 		case f := <-srv.frames:
-			if f.Type == frame.TypeDatagram && string(f.Body) == "alive-after-overflow" {
+			if f.Type == frame.TypeStreamData && string(f.Body) == "alive-after-overflow" {
 				return
 			}
 		case <-deadline:
-			t.Fatal("timed out waiting for datagram after credit overflow")
+			t.Fatal("timed out waiting for sibling stream data after credit overflow")
 		}
 	}
 }

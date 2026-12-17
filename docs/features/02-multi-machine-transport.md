@@ -16,7 +16,7 @@ A machine without internet access can receive its [verified build](42-typescript
 
 Only attempt an optional UDP upgrade for a direct SSH destination. `ProxyJump` and `ProxyCommand` can reach a different network. Negotiate temporary key pins and a single-use token over the authenticated SSH session. Limit the UDP listener to one connection and a deadline. A failed upgrade leaves yamux available.
 
-Streams and datagrams share the [QUIC helper's](../../native/quic/README.md) stdio pipe. Bound writes by bytes per stream in both directions and charge a minimum per frame. Pausing the shared pipe for one slow consumer would stall unrelated traffic and cancellation.
+Streams share the [QUIC helper's](../../native/quic/README.md) stdio pipe. Bound writes by bytes per stream in both directions and charge a minimum per frame. Pausing the shared pipe for one slow consumer would stall sibling streams and cancellation.
 
 ### SSH login
 

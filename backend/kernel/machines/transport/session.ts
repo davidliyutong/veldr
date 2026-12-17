@@ -44,8 +44,6 @@ export class AgentError extends Error {
 export class Session {
   private readonly mux: StreamMux;
   readonly transport: TransportKind;
-  readonly sendDatagram?: (data: Uint8Array) => boolean;
-  readonly onDatagram?: (fn: (data: Uint8Array) => void) => () => void;
   private ended = false;
   private readonly retirement = new AbortController();
   /** Operations tied to the current peer must stop on replacement, even
@@ -68,14 +66,6 @@ export class Session {
     this.lost = lost;
     this.mux = isStreamMux(conn) ? conn : new Yamux(conn, true);
     this.transport = this.mux.kind;
-    if (this.mux.sendDatagram) {
-      const send = this.mux.sendDatagram.bind(this.mux);
-      this.sendDatagram = (data: Uint8Array) => (this.ended ? false : send(data));
-    }
-    if (this.mux.onDatagram) {
-      const on = this.mux.onDatagram.bind(this.mux);
-      this.onDatagram = (fn: (data: Uint8Array) => void) => on(fn);
-    }
     this.mux.onClose(() => void this.finish(new Error('agent session closed'), this.lostSuppressed ? undefined : lost));
   }
 

@@ -21,7 +21,7 @@ import { closeStream, Session } from './transport/session.ts';
 
 /** Creates an in-memory connected pair of QuicMux instances (client + server)
  * wired over two cross-connected PassThrough helpers for deterministic tests. */
-async function quicMuxPair(datagrams = true): Promise<{ client: QuicMux; server: QuicMux; kill: () => void }> {
+async function quicMuxPair(): Promise<{ client: QuicMux; server: QuicMux; kill: () => void }> {
   const clientStdin = new PassThrough();
   const clientStdout = new PassThrough();
   const serverStdin = new PassThrough();
@@ -44,8 +44,8 @@ async function quicMuxPair(datagrams = true): Promise<{ client: QuicMux; server:
           if (cmd.op === 'listen') {
             toOwnStdout.write(encodeQuicEvent({ event: 'listening', port: 40000, addr: '127.0.0.1:40000', spkiSha256: 'b'.repeat(64) }));
           } else if (cmd.op === 'dial') {
-            toOwnStdout.write(encodeQuicEvent({ event: 'connected', remoteAddr: '127.0.0.1:40000', datagrams }));
-            toPeerStdout.write(encodeQuicEvent({ event: 'connected', remoteAddr: '127.0.0.1:50000', datagrams }));
+            toOwnStdout.write(encodeQuicEvent({ event: 'connected', remoteAddr: '127.0.0.1:40000' }));
+            toPeerStdout.write(encodeQuicEvent({ event: 'connected', remoteAddr: '127.0.0.1:50000' }));
           } else if (cmd.op === 'openStream') {
             const streamId = allocStreamId();
             toOwnStdout.write(encodeQuicEvent({ event: 'streamOpened', reqId: cmd.reqId, streamId, initiator: 'local' }));
@@ -57,7 +57,7 @@ async function quicMuxPair(datagrams = true): Promise<{ client: QuicMux; server:
             toPeerStdout.end();
           }
         } else {
-          // STREAM_DATA, STREAM_FIN, STREAM_RESET, DATAGRAM forward directly to peer
+          // STREAM_DATA, STREAM_FIN, STREAM_RESET, STREAM_CREDIT forward directly to peer
           toPeerStdout.write(encodeQuicFrame(frame));
         }
       });
@@ -117,7 +117,7 @@ async function makeAgent(kind: 'yamux' | 'quic', o: FakeAgentOptions = {}): Prom
 }
 
 describe('Session with StreamMux', () => {
-  test('exposes transport kind, forwards datagrams for QUIC, and suppresses lost when marked superseded', async () => {
+  test('exposes transport kind and suppresses lost when marked superseded', async () => {
     // Yamux session over raw Duplex
     const [a, b] = duplexPair();
     let yamuxLost = 0;
@@ -128,8 +128,6 @@ describe('Session with StreamMux', () => {
       () => void yamuxLost++,
     );
     expect(ys.transport).toBe('yamux');
-    expect(ys.sendDatagram).toBeUndefined();
-    expect(ys.onDatagram).toBeUndefined();
     expect(ys.retired.aborted).toBe(false);
     ys.suppressLost();
     expect(ys.retired.aborted).toBe(true);
@@ -139,27 +137,11 @@ describe('Session with StreamMux', () => {
     expect(yamuxClosed).toBe(1);
 
     // QUIC session over StreamMux
-    const { client, server } = await quicMuxPair(true);
+    const { client } = await quicMuxPair();
     const qs = new Session(client);
     expect(qs.transport).toBe('quic');
-    expect(qs.sendDatagram).toBeDefined();
-    expect(qs.onDatagram).toBeDefined();
-
-    const gotOnServer: string[] = [];
-    const gotOnClient: string[] = [];
-    server.onDatagram((d) => gotOnServer.push(Buffer.from(d).toString('utf8')));
-    const unsub = qs.onDatagram!((d) => gotOnClient.push(Buffer.from(d).toString('utf8')));
-
-    expect(qs.sendDatagram!(Buffer.from('hub->node'))).toBe(true);
-    expect(server.sendDatagram(Buffer.from('node->hub'))).toBe(true);
-    await waitFor('datagrams exchanged', () => gotOnServer.length === 1 && gotOnClient.length === 1);
-    expect(gotOnServer).toEqual(['hub->node']);
-    expect(gotOnClient).toEqual(['node->hub']);
-
-    unsub();
     qs.close();
     await qs.done();
-    expect(qs.sendDatagram!(Buffer.from('after-close'))).toBe(false);
   });
 });
 

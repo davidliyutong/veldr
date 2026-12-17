@@ -10,7 +10,7 @@ A pure-Go helper on quic-go that carries a hub ↔ node session over UDP once th
 
 ## Flow-control decisions
 
-- **Bidirectional per-stream byte credit across stdio.** Because every QUIC stream and datagram shares one stdio pipe between TypeScript and Go, both directions carry `STREAM_CREDIT` grants (`0x07`), each frame charges at least 1 KiB so small chunks cannot exhaust slots while credit remains, and Go enqueues outbound writes onto a non-blocking, byte-bounded per-stream queue (resetting only an offending stream on credit violation). Rejected: fixed-slot per-stream channels and pausing the shared `stdout` pipe, under which a slow consumer blocked sibling streams, datagrams, and `STREAM_RESET` cancellations.
+- **Bidirectional per-stream byte credit across stdio.** Because every QUIC stream shares one stdio pipe between TypeScript and Go, both directions carry `STREAM_CREDIT` grants (`0x07`), each frame charges at least 1 KiB so small chunks cannot exhaust slots while credit remains, and Go enqueues outbound writes onto a non-blocking, byte-bounded per-stream queue (resetting only an offending stream on credit violation). Rejected: fixed-slot per-stream channels and pausing the shared `stdout` pipe, under which a slow consumer blocked sibling streams and `STREAM_RESET` cancellations.
 - **256 KiB stdio buffers and pooled frame buffers.** Sized above a full data frame plus header so large transfers do not split every frame across two writes or churn the heap.
 
 Built and tested by [`native/build.sh`](../README.md).

@@ -235,7 +235,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
     if (tmpBinDir) rmSync(tmpBinDir, { recursive: true, force: true, maxRetries: 5 });
   });
 
-  test('upgrades real Machine + Agent from Yamux to QUIC over real UDP, runs Op.Hello/Op.FsStat + RFC 9221 datagrams, and cleans up with zero leaked helpers', async () => {
+  test('upgrades real Machine + Agent from Yamux to QUIC over real UDP, runs Op.Hello/Op.FsStat, and cleans up with zero leaked helpers', async () => {
     const h = tempHome();
     const dirs = dirsOf(`${h.home}/${DATA_DIR_NAME}`);
     makeDirs(dirs);
@@ -316,26 +316,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
       expect(statRep.stat?.size).toBe(11);
       expect(statRep.stat?.is_dir).toBe(false);
 
-      // Bidirectional RFC 9221 unreliable datagram delivery over real UDP.
       await waitFor('node quic session registered', () => agent.liveSessions().some((s) => s.mux.kind === 'quic'));
-      const nodeQuicSession = agent.liveSessions().find((s) => s.mux.kind === 'quic')!;
-      expect(quicSession!.sendDatagram).toBeDefined();
-      expect(quicSession!.onDatagram).toBeDefined();
-      expect(nodeQuicSession.mux.sendDatagram).toBeDefined();
-      expect(nodeQuicSession.mux.onDatagram).toBeDefined();
-
-      const gotOnNode: string[] = [];
-      const gotOnHub: string[] = [];
-      const offNode = nodeQuicSession.mux.onDatagram!((data) => gotOnNode.push(Buffer.from(data).toString('utf8')));
-      const offHub = quicSession!.onDatagram!((data) => gotOnHub.push(Buffer.from(data).toString('utf8')));
-
-      expect(quicSession!.sendDatagram!(Buffer.from('hub-to-node-dgram'))).toBe(true);
-      expect(nodeQuicSession.mux.sendDatagram!(Buffer.from('node-to-hub-dgram'))).toBe(true);
-      await waitFor('bidirectional QUIC datagrams delivered', () => gotOnNode.length >= 1 && gotOnHub.length >= 1);
-      expect(gotOnNode[0]).toBe('hub-to-node-dgram');
-      expect(gotOnHub[0]).toBe('node-to-hub-dgram');
-      offNode();
-      offHub();
     } finally {
       ac.abort();
       await runDone;

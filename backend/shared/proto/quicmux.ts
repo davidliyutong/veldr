@@ -4,9 +4,9 @@
 //
 // Wire layout on stdin (TS host -> Go helper) and stdout (Go helper -> TS host):
 //   [0..3]  length   : uint32be  (5 + len(body), max body 1 MiB)
-//   [4]     type     : uint8     (0x01=CMD, 0x02=EVENT, 0x03=STREAM_DATA, 0x04=STREAM_FIN, 0x05=STREAM_RESET, 0x06=DATAGRAM, 0x07=STREAM_CREDIT)
-//   [5..8]  streamId : uint32be  (0 for CMD/EVENT/DATAGRAM; u32 ID for streams)
-//   [9..]   body     : bytes     (UTF-8 JSON for CMD/EVENT; raw bytes for STREAM_DATA/DATAGRAM; u32be grantBytes for STREAM_CREDIT)
+//   [4]     type     : uint8     (0x01=CMD, 0x02=EVENT, 0x03=STREAM_DATA, 0x04=STREAM_FIN, 0x05=STREAM_RESET, 0x07=STREAM_CREDIT; 0x06 unused)
+//   [5..8]  streamId : uint32be  (0 for CMD/EVENT; u32 ID for streams)
+//   [9..]   body     : bytes     (UTF-8 JSON for CMD/EVENT; raw bytes for STREAM_DATA; u32be grantBytes for STREAM_CREDIT)
 //
 // Node APIs only: runs under both Bun and Electron (Node).
 import { spawn } from 'node:child_process';
@@ -41,7 +41,7 @@ export const QuicFrameType = {
   StreamData: 0x03,
   StreamFin: 0x04,
   StreamReset: 0x05,
-  Datagram: 0x06,
+  // 0x06 unused
   StreamCredit: 0x07,
 } as const;
 
@@ -63,7 +63,7 @@ export type QuicCommand =
 export type QuicEvent =
   | { event: 'ready'; version: number; spkiSha256: string }
   | { event: 'listening'; port: number; addr: string; spkiSha256: string }
-  | { event: 'connected'; remoteAddr: string; datagrams: boolean }
+  | { event: 'connected'; remoteAddr: string }
   | { event: 'streamOpened'; reqId?: number; streamId: number; initiator: 'local' | 'remote' }
   | { event: 'error'; reqId?: number; code: string; message: string }
   | { event: 'closed'; reason: string };
@@ -95,7 +95,7 @@ const errQuicReset = (): QuicMuxError => new QuicMuxError('ECONNRESET', 'quic st
 const errQuicStreamClosed = (): QuicMuxError => new QuicMuxError('ESTREAMCLOSED', 'quic stream closed');
 
 export function isValidQuicFrameType(v: number): v is QuicFrameTypeValue {
-  return v >= QuicFrameType.Cmd && v <= QuicFrameType.StreamCredit;
+  return (v >= QuicFrameType.Cmd && v <= QuicFrameType.StreamReset) || v === QuicFrameType.StreamCredit;
 }
 
 /** Credit charge for one STREAM_DATA frame (0 for empty, at least 1 KiB otherwise). */
@@ -238,7 +238,6 @@ export interface QuicListenOptions {
 
 export interface QuicConnectedInfo {
   readonly remoteAddr: string;
-  readonly datagrams: boolean;
 }
 
 export interface QuicListenResult {
@@ -438,7 +437,6 @@ export class QuicMux implements StreamMux {
   // A blocked pipe has at most one pending write per live stream.
   private blocked?: Map<QuicStream, Deferred<void>>;
   private readonly closeListeners: Array<(err?: Error) => void> = [];
-  private readonly datagramListeners = new Set<(data: Uint8Array) => void>();
 
   private killTimer?: NodeJS.Timeout;
   private exitTimer?: NodeJS.Timeout;
@@ -476,10 +474,6 @@ export class QuicMux implements StreamMux {
 
   get remoteAddr(): string {
     return this.remote?.remoteAddr ?? '';
-  }
-
-  get datagramsEnabled(): boolean {
-    return this.remote?.datagrams ?? false;
   }
 
   get numStreams(): number {
@@ -572,18 +566,6 @@ export class QuicMux implements StreamMux {
     return new Promise<QuicStream>((resolve, reject) => {
       this.acceptWaiters.push({ resolve, reject });
     });
-  }
-
-  sendDatagram(data: Uint8Array): boolean {
-    if (this.phase.kind !== 'connected' || !this.datagramsEnabled || data.byteLength > this.maxBodyBytes) return false;
-    return this.writeRaw(encodeQuicFrame({ type: QuicFrameType.Datagram, streamId: 0, body: data }));
-  }
-
-  onDatagram(fn: (data: Uint8Array) => void): () => void {
-    if (!this.closed) this.datagramListeners.add(fn);
-    return () => {
-      this.datagramListeners.delete(fn);
-    };
   }
 
   onClose(fn: (err?: Error) => void): void {
@@ -758,13 +740,6 @@ export class QuicMux implements StreamMux {
         }
         break;
       }
-      case QuicFrameType.Datagram: {
-        if (this.datagramListeners.size > 0) {
-          const copy = frame.body;
-          for (const fn of [...this.datagramListeners]) fn(copy);
-        }
-        break;
-      }
       case QuicFrameType.StreamCredit: {
         const grant = decodeQuicStreamCredit(frame.body);
         if (grant === null) {
@@ -816,7 +791,7 @@ export class QuicMux implements StreamMux {
 
       case 'connected': {
         if (phase.kind !== 'listening' && phase.kind !== 'dialing') return;
-        this.remote = { remoteAddr: ev.remoteAddr, datagrams: Boolean(ev.datagrams) };
+        this.remote = { remoteAddr: ev.remoteAddr };
         this.transition({ kind: 'connected' });
         phase.request.resolve({ ...this.remote });
         break;
@@ -920,7 +895,6 @@ export class QuicMux implements StreamMux {
     this.acceptQueue.length = 0;
     for (const stream of this.streams.values()) stream.destroy();
     this.streams.clear();
-    this.datagramListeners.clear();
     for (const fn of this.closeListeners.splice(0)) fn(error);
   }
 }

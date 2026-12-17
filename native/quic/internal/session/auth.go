@@ -1,7 +1,7 @@
 // Package session implements the pure-Go quic-go Hub <-> Node transport session,
 // including mutual SPKI TLS 1.3 pinning, internal stream-0 token authentication,
 // single-use ephemeral UDP listener teardown, bidirectional stream multiplexing,
-// RFC 9221 unreliable datagrams, and the stdio Runner loop.
+// and the stdio Runner loop.
 package session
 
 import (
@@ -46,11 +46,10 @@ var (
 	ErrAuthRejected = errors.New("auth token rejected by peer")
 )
 
-// defaultQUICConfig returns a tuned quic.Config supporting RFC 9221 datagrams,
-// Connection ID roaming, high per-stream throughput, and zero incoming unistreams.
+// defaultQUICConfig returns a tuned quic.Config supporting Connection ID roaming,
+// high per-stream throughput, and zero incoming unistreams.
 func defaultQUICConfig() *quic.Config {
 	return &quic.Config{
-		EnableDatagrams:                true,
 		KeepAlivePeriod:                15 * time.Second,
 		MaxIdleTimeout:                 60 * time.Second,
 		HandshakeIdleTimeout:           5 * time.Second,
