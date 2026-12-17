@@ -27,7 +27,9 @@ import { defineFeature } from '../../../backend/kernel/feature.ts';
 import { Fail, offline } from '../../../backend/kernel/fail.ts';
 import { readBody } from '../../../backend/kernel/http/app.ts';
 import type { Ctx } from '../../../backend/kernel/http/env.ts';
-import { ERROR_CODES, usageProtocol } from '../protocol.ts';
+import type { PricingService } from '../../pricing/hub/index.ts';
+import type { VerifiedPricing } from '../../pricing/shared/signed.ts';
+import { ERROR_CODES, usageProtocol, type UserPrice } from '../protocol.ts';
 import { SESSION_PROVIDERS } from '../shared/providers.ts';
 import { settings } from './settings.ts';
 import { hubDBFile } from './store.ts';
@@ -69,8 +71,7 @@ export function validSessionCwd(cwd: string): boolean {
 
 export interface UsageOptions {
   offline?: boolean;
-  pricing?: UsageDeps['pricing'];
-  onPricingChanged?: (fn: () => void) => () => void;
+  pricing?: PricingService;
   /** The scheduler's clock, tick and status pages (tests). */
   now?: () => number;
   tickMs?: number;
@@ -93,7 +94,7 @@ export const usageFeature = (o: UsageOptions = {}) =>
       };
       const withPricing = async <T>(
         m: ReturnType<typeof machine>,
-        selected: ReturnType<NonNullable<UsageDeps['pricing']>>,
+        selected: VerifiedPricing | undefined,
         request: AbortSignal,
         run: (signal: AbortSignal, revision?: string) => Promise<T>,
       ): Promise<T> => {
@@ -164,7 +165,7 @@ export const usageFeature = (o: UsageOptions = {}) =>
         status: o.status,
       });
       ctx.service('scheduler', async (signal) => {
-        const offPrices = o.onPricingChanged?.(() => {
+        const offPrices = o.pricing?.onChanged(() => {
           usage.spend.invalidate();
           sessionCache.invalidatePrefix('', { abort: true });
           usage.broadcast();
@@ -292,16 +293,26 @@ export const usageFeature = (o: UsageOptions = {}) =>
                 cwd?: string;
                 pid?: number;
                 codexHomes?: string[];
-                prices?: typeof prices.own;
+                prices?: Record<string, UserPrice>;
+                pricingDisabled?: boolean;
               } = { kind, session };
               if (hasCwd) params.cwd = cwd;
               if (pid !== undefined) params.pid = pid;
               if (codexHomes) params.codexHomes = codexHomes;
-              if (prices.own) params.prices = prices.own;
-              const result = await withPricing(m, prices.selected, shared, (signal, revision) =>
+              if (!prices.enabled) {
+                params.pricingDisabled = true;
+              } else if (prices.own) {
+                params.prices = { ...prices.own };
+              }
+              const selected = prices.enabled ? prices.selected : undefined;
+              const result = await withPricing(m, selected, shared, (signal, revision) =>
                 ctx.call(m, usageProtocol, 'session', revision ? { ...params, pricingRevision: revision } : params, { signal }),
               );
-              if (prices.selected && prices.selected.snapshot.version !== result.priceVersion) return { ...result, priced: false, cost: 0 };
+              if (!prices.enabled) {
+                const { priceVersion: _, ...rest } = result;
+                return { ...rest, priced: false, cost: 0 };
+              }
+              if (selected && selected.snapshot.version !== result.priceVersion) return { ...result, priced: false, cost: 0 };
               return result;
             } finally {
               const left = (reads.get(m.id) ?? 1) - 1;

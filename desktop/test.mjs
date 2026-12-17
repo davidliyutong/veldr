@@ -7,16 +7,46 @@ import { spawnSync } from 'node:child_process';
 
 // Use the same relative source names for discovery, building and reporting.
 // Do not follow links or flatten identically named suites under subdirectories.
-async function discover(dir = 'src', prefix = '') {
+async function discover(dir, outPrefix = '', entryPrefix = dir + '/') {
   const found = [];
-  for (const entry of await readdir(dir, { withFileTypes: true })) {
-    const file = prefix + entry.name;
-    if (entry.isDirectory()) found.push(...(await discover(join(dir, entry.name), file + '/')));
-    else if (entry.isFile() && /\.test\.tsx?$/.test(file)) found.push({ file, name: file.replace(/\.test\.tsx?$/, '') });
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') return found;
+    throw err;
+  }
+  for (const entry of entries) {
+    if (entry.name === 'node_modules' || entry.name === 'dist') continue;
+    const out = outPrefix + entry.name;
+    const src = entryPrefix + entry.name;
+    if (entry.isDirectory()) found.push(...(await discover(join(dir, entry.name), out + '/', src + '/')));
+    else if (entry.isFile() && /\.test\.tsx?$/.test(entry.name))
+      found.push({ file: out, entry: src, name: out.replace(/\.test\.tsx?$/, '') });
   }
   return found;
 }
-const tests = (await discover()).sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+
+async function discoverPluginDesktopTests() {
+  const found = [];
+  let plugins;
+  try {
+    plugins = await readdir('../plugins', { withFileTypes: true });
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') return found;
+    throw err;
+  }
+  for (const plugin of plugins) {
+    if (!plugin.isDirectory()) continue;
+    const dir = `../plugins/${plugin.name}/desktop`;
+    found.push(...(await discover(dir, `plugins/${plugin.name}/desktop/`, `${dir}/`)));
+  }
+  return found;
+}
+
+const tests = [...(await discover('src')), ...(await discoverPluginDesktopTests())].sort((a, b) =>
+  a.file < b.file ? -1 : a.file > b.file ? 1 : 0,
+);
 // One group at a time: pnpm test -- hub runs the files whose name holds hub.
 // Pass --exact for exact stem matching (used by scripts/test-all.ts and test-changed.ts).
 const rawArgs = process.argv.slice(2);
@@ -41,10 +71,11 @@ if (selected.length === 0) {
 const dir = await mkdtemp(join(tmpdir(), 'desktop-tests-'));
 try {
   await build({
-    entryPoints: Object.fromEntries(selected.map(({ file }) => [file, 'src/' + file])),
+    entryPoints: Object.fromEntries(selected.map(({ file, entry }) => [file, entry])),
     inject: ['src/testConsoleGuard.ts'],
     outdir: dir,
     bundle: true,
+    nodePaths: ['node_modules'],
     alias: {
       // The preload's test runs it against a stand-in for Electron.
       electron: './src/fakeElectron.ts',

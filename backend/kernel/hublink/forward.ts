@@ -2,6 +2,7 @@
 // owns the connection, including cancellation on disable.
 import type { Readable, Writable } from 'node:stream';
 import { z } from 'zod';
+import { DuplexEndTracker } from '#shared/proto/hublink/duplex.ts';
 import { CancelCode } from '#shared/proto/hublink/frame.ts';
 import type { MuxStream } from '#shared/proto/hublink/mux.ts';
 import type { Audit } from '../audit.ts';
@@ -92,8 +93,7 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
   let remoteConn: ForwardTargetStream | undefined;
   const done = new Promise<void>((resolve) => abort.signal.addEventListener('abort', () => resolve(), { once: true }));
 
-  const cleanup = (cancelStream: boolean, code: (typeof CancelCode)[keyof typeof CancelCode] = CancelCode.CANCELLED, reason = '') => {
-    if (abort.signal.aborted) return;
+  const tracker = new DuplexEndTracker((outcome) => {
     stopWatching?.();
     deps.sessionSignal.removeEventListener('abort', onSessionAbort);
     abort.abort();
@@ -102,31 +102,31 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
     } catch {
       // ignore close errors
     }
-    if (cancelStream && !stream.closed) {
-      stream.cancel(code, reason);
+    if (outcome.kind === 'cancelled' && outcome.cancelStream && !stream.closed) {
+      stream.cancel(outcome.code, outcome.reason);
     }
-  };
+  });
 
-  const onSessionAbort = () => cleanup(true, CancelCode.CANCELLED, 'session closed');
+  const onSessionAbort = () => tracker.cancel({ cancelStream: true, code: CancelCode.CANCELLED, reason: 'session closed' });
   if (deps.sessionSignal.aborted) {
-    cleanup(true, CancelCode.CANCELLED, 'session closed');
+    onSessionAbort();
     return;
   }
   deps.sessionSignal.addEventListener('abort', onSessionAbort, { once: true });
 
   stopWatching = provider.onEnabledChange((enabled) => {
-    if (!enabled) cleanup(true, CancelCode.REFUSED, 'plugin_disabled');
+    if (!enabled) tracker.cancel({ cancelStream: true, code: CancelCode.REFUSED, reason: 'plugin_disabled' });
   });
-  stream.onCancel(() => cleanup(false));
+  stream.onCancel(() => tracker.cancel({ cancelStream: false, reason: 'stream cancelled' }));
 
   try {
     remoteConn = await provider.dial(machine, target.port, abort.signal);
-    if (abort.signal.aborted) {
+    if (tracker.finished) {
       remoteConn.close();
       return;
     }
   } catch (err) {
-    if (abort.signal.aborted) return;
+    if (tracker.finished) return;
     const f = failOf(err);
     deps.audit.log(who, provider.owner + '.forward', {
       machine: target.m,
@@ -136,12 +136,12 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
       status: f.status,
       error: f.code,
     });
-    cleanup(true, CancelCode.REFUSED, f.code);
+    tracker.cancel({ cancelStream: true, code: CancelCode.REFUSED, reason: f.code });
     return;
   }
 
   if (stream.closed) {
-    cleanup(true, CancelCode.CANCELLED, 'aborted');
+    tracker.cancel({ cancelStream: true, code: CancelCode.CANCELLED, reason: 'aborted' });
     return;
   }
 
@@ -154,60 +154,51 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
   });
 
   const conn = remoteConn;
-  let localEnded = false;
-  let remoteEnded = false;
-
-  const maybeFinish = () => {
-    if (localEnded && remoteEnded) cleanup(false);
-  };
 
   // Hublink stream -> machine loopback socket
   stream.onMessage((chunk) => {
-    if (abort.signal.aborted || chunk.byteLength === 0) return;
+    if (tracker.finished || chunk.byteLength === 0) return;
     try {
       const ok = conn.writable.write(chunk);
       if (!ok) {
         stream.pause();
         conn.writable.once('drain', () => {
-          if (!abort.signal.aborted) stream.resume();
+          if (!tracker.finished) stream.resume();
         });
       }
     } catch {
-      cleanup(true, CancelCode.CANCELLED, 'write failed');
+      tracker.cancel({ cancelStream: true, code: CancelCode.CANCELLED, reason: 'write failed' });
     }
   });
 
   stream.onEnd(() => {
-    remoteEnded = true;
-    try {
-      conn.writable.end();
-    } catch {
-      // ignore
-    }
-    maybeFinish();
+    tracker.endRemote(() => {
+      try {
+        conn.writable.end();
+      } catch {
+        // ignore
+      }
+    });
   });
 
-  conn.writable.on('error', () => cleanup(true, CancelCode.CANCELLED, 'target write error'));
+  conn.writable.on('error', () => tracker.cancel({ cancelStream: true, code: CancelCode.CANCELLED, reason: 'target write error' }));
 
   // Machine loopback socket -> hublink stream (chunked for flow control)
   const pumpOutbound = async () => {
     try {
-      for await (const raw of conn.readable) {
-        if (abort.signal.aborted) break;
+      const iterable = typeof conn.readable.iterator === 'function' ? conn.readable.iterator({ destroyOnReturn: false }) : conn.readable;
+      for await (const raw of iterable) {
+        if (tracker.finished) break;
         const buf = raw instanceof Uint8Array ? raw : Buffer.from(String(raw));
         for (let off = 0; off < buf.byteLength; off += MAX_CHUNK_BYTES) {
-          if (abort.signal.aborted) break;
+          if (tracker.finished) break;
           const slice = buf.subarray(off, Math.min(off + MAX_CHUNK_BYTES, buf.byteLength));
           await stream.send(slice);
         }
       }
-      if (!abort.signal.aborted) {
-        localEnded = true;
-        stream.end();
-        maybeFinish();
-      }
+      tracker.endLocal(() => stream.end());
     } catch {
-      if (!abort.signal.aborted) cleanup(true, CancelCode.CANCELLED, 'target read error');
+      tracker.cancel({ cancelStream: true, code: CancelCode.CANCELLED, reason: 'target read error' });
     }
   };
 

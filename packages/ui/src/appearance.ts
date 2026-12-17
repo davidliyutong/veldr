@@ -1,7 +1,26 @@
 // @state system-appearance | Browser window | Media query change | Read current preferences on attachment | Unsubscribe on disposal | Operating system display preferences
+import { t } from './i18n/kit';
+import { accentAttribute } from './themes';
+
 export const THEME_CHOICES = ['system', 'light', 'dark'] as const;
 export type ThemeChoice = (typeof THEME_CHOICES)[number];
 export type ThemeKind = Exclude<ThemeChoice, 'system'>;
+
+export function themeChoiceLabel(choice: ThemeChoice): string {
+  return t(`ui.theme.${choice}`);
+}
+
+export function themeOptions(): { value: ThemeChoice; label: string }[] {
+  return THEME_CHOICES.map((value) => ({ value, label: themeChoiceLabel(value) }));
+}
+
+export function applyThemeAttributes(kind: ThemeKind, colorTheme?: string, doc: Document = document) {
+  const root = doc.documentElement;
+  root.dataset.theme = kind;
+  const accent = accentAttribute(colorTheme);
+  if (accent) root.dataset.accent = accent;
+  else delete root.dataset.accent;
+}
 
 const media = (q: string) => (typeof matchMedia === 'function' ? matchMedia(q) : undefined);
 

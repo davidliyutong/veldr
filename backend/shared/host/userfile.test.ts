@@ -4,7 +4,20 @@ import * as fs from 'node:fs';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { join } from 'node:path';
 import { extended } from '#shared/testdata/extended.ts';
-import { changedOnDisk, hooks, missing, poll, read, readPrivateJson, sameSig, stat, watchFile, watchFiles, write } from './userfile.ts';
+import {
+  changedOnDisk,
+  hooks,
+  missing,
+  poll,
+  read,
+  readPrivateJson,
+  remove,
+  sameSig,
+  stat,
+  watchFile,
+  watchFiles,
+  write,
+} from './userfile.ts';
 
 const temp = () => tempDir('userfile-');
 const original = { ...hooks };
@@ -46,7 +59,10 @@ test('creation neither publishes nor unlinks a substitute at the staging path', 
   const dir = temp();
   const path = join(dir, 'private.key');
   const beforeCommit = () => {
-    const staged = join(dir, fs.readdirSync(dir)[0]!);
+    const staged = join(
+      dir,
+      fs.readdirSync(dir).find((name) => name.startsWith('.private.key-') && !name.endsWith('.lock'))!,
+    );
     fs.renameSync(staged, join(dir, 'moved'));
     fs.writeFileSync(staged, 'substitute');
   };
@@ -437,5 +453,40 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
     write(join(link, 'machines.json'), '{}');
     expect(fs.statSync(target).mode & 0o777).toBe(0o755);
     expect(fs.statSync(join(target, 'machines.json')).mode & 0o777).toBe(0o600);
+  });
+
+  test('private stat, changedOnDisk, write, and remove detect symlink swaps even to the same inode', () => {
+    const dir = temp();
+    const secret = join(dir, 'secret.json');
+    const moved = join(dir, 'moved.json');
+    const sig = write(secret, '{"k":1}', { private: true });
+    expect(changedOnDisk(secret, sig, { private: true })).toBe(false);
+
+    // Move the file aside and put a symlink pointing back to the exact same inode.
+    fs.renameSync(secret, moved);
+    fs.symlinkSync(moved, secret);
+
+    // Ordinary stat follows the symlink; private stat & changedOnDisk refuse/detect it.
+    expect(() => stat(secret, { private: true })).toThrow(expect.objectContaining({ code: 'ELOOP' }));
+    expect(changedOnDisk(secret, sig, { private: true })).toBe(true);
+    expect(() => write(secret, '{"k":2}', { expected: sig, private: true })).toThrow(/non-regular file/);
+    expect(() => remove(secret, { private: true })).toThrow(/non-regular file/);
+    expect(fs.readFileSync(moved, 'utf8')).toBe('{"k":1}');
+
+    // Restoring a regular file allows conditional remove and rejects stale expected Sig.
+    fs.unlinkSync(secret);
+    const sig2 = write(secret, '{"k":3}', { private: true });
+    expect(() => remove(secret, { private: true, expected: sig })).toThrow('file changed');
+    expect(remove(secret, { private: true, expected: sig2 })).toBe(true);
+    expect(fs.existsSync(secret)).toBe(false);
+    expect(remove(secret, { private: true })).toBe(false);
+  });
+
+  test('read enforces optional maxBytes bound', () => {
+    const dir = temp();
+    const path = join(dir, 'bounded.json');
+    write(path, '0123456789');
+    expect(read(path, { maxBytes: 10 }).data?.toString()).toBe('0123456789');
+    expect(() => read(path, { maxBytes: 5 })).toThrow(/larger than 5 bytes/);
   });
 });

@@ -11,8 +11,9 @@ import { useMenu } from '@workspace/ui/contextMenu';
 import { IconButton } from '@workspace/ui/IconButton';
 import { Segmented } from '@workspace/ui/Segmented';
 import { Dropdown } from '@workspace/ui/Dropdown';
+import { LANGUAGE_CHOICES, languageOptions, ownLocaleName } from '@workspace/ui/locale';
 import type { SelectItem } from '@workspace/ui/Select';
-import { LOCALES, localeName, systemLocale, useI18n, type LanguageChoice } from '../i18n/index.tsx';
+import { useI18n, type LanguageChoice } from '../i18n/index.tsx';
 import { THEME_CHOICES, useAppearance, type ThemeChoice } from '../lib/appearance.tsx';
 import { useActions, type Command, type CommandEntry } from '../lib/commands.tsx';
 import { displayName, initials } from '../lib/format.ts';
@@ -22,14 +23,7 @@ import { FIRST_PLACE } from './nav.ts';
 /** The language's options, as the desktop app's display language. */
 export function useLanguageItems(): SelectItem<LanguageChoice>[] {
   const { t, locale } = useI18n();
-  const own = (id: string) => LOCALES.find((l) => l.id === id)?.label ?? id;
-  return [
-    { value: 'auto', label: t('language.auto', { language: own(systemLocale()) }) },
-    ...LOCALES.map((l) => {
-      const here = localeName(l.id, locale);
-      return { value: l.id, label: l.label, ...(here !== l.label ? { description: here } : {}), keywords: l.id };
-    }),
-  ];
+  return languageOptions(LANGUAGE_CHOICES, locale, (language) => t('ui.language.auto', { language }));
 }
 
 /** The language, its button naming the language shown (the list says
@@ -37,15 +31,15 @@ export function useLanguageItems(): SelectItem<LanguageChoice>[] {
 export function LanguageSelect() {
   const { t, choice, locale, setLanguage } = useI18n();
   const items = useLanguageItems();
-  const shown = LOCALES.find((l) => l.id === locale)!.label;
+  const shown = ownLocaleName(locale);
   return (
     <Dropdown<LanguageChoice>
       items={items}
       value={choice}
       onChange={(v) => void setLanguage(v)}
       keepOrder
-      label={t('nav.language')}
-      aria-label={t('nav.language')}
+      label={t('ui.language')}
+      aria-label={t('ui.language')}
       display={{ label: shown, icon: <Globe aria-hidden /> }}
       className="portal-language"
     />
@@ -60,7 +54,7 @@ export function useThemeCommands(): Command[] {
   const { choice, setChoice } = useAppearance();
   return THEME_CHOICES.map((c) => {
     const Icon = THEME_ICON[c];
-    return { id: `theme-${c}`, label: t(`theme.${c}`), icon: <Icon aria-hidden />, checked: c === choice, run: () => setChoice(c) };
+    return { id: `theme-${c}`, label: t(`ui.theme.${c}`), icon: <Icon aria-hidden />, checked: c === choice, run: () => setChoice(c) };
   });
 }
 
@@ -70,10 +64,10 @@ export function ThemeSegmented() {
   const { choice, setChoice } = useAppearance();
   return (
     <Segmented<ThemeChoice>
-      aria-label={t('nav.theme')}
+      aria-label={t('ui.theme')}
       value={choice}
       onChange={setChoice}
-      options={THEME_CHOICES.map((c) => ({ value: c, label: t(`theme.${c}`) }))}
+      options={THEME_CHOICES.map((c) => ({ value: c, label: t(`ui.theme.${c}`) }))}
     />
   );
 }
@@ -89,10 +83,10 @@ export function ThemeButton() {
     <IconButton
       ref={expanded.ref}
       icon={theme === 'light' ? <Sun aria-hidden /> : <Moon aria-hidden />}
-      label={t('nav.theme')}
+      label={t('ui.theme')}
       hasPopup="menu"
       expanded={expanded.open}
-      onPress={(e) => open(t('nav.theme'), commands, e.currentTarget)}
+      onPress={(e) => open(t('ui.theme'), commands, e.currentTarget)}
       data-theme-menu=""
     />
   );

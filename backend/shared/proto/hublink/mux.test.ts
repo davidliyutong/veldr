@@ -19,6 +19,7 @@ import {
 import { createMemoryTransportPair } from './memory';
 import { MAX_PENDING_MESSAGES } from './transport';
 import {
+  DEFAULT_MAX_OUT_OF_ORDER_IDS,
   DEFAULT_MAX_SESSION_REASSEMBLY_BYTES,
   DEFAULT_MAX_SESSION_RECV_BYTES,
   DEFAULT_MAX_STREAM_RECV_BYTES,
@@ -315,14 +316,21 @@ describe('L1 Multiplexer', () => {
     sMux.close();
   });
 
-  test('handles cancel-before-open, bounded pre-open cancel table, and drops frames arriving after cancel', () => {
+  test('handles cancel-before-open without echoing CANCEL and drops frames arriving after cancel', () => {
     const { client, server, link } = createMemoryTransportPair({ manualDelivery: true });
     const acceptedIds: number[] = [];
     const receivedData: number[] = [];
+    const serverCancels: number[] = [];
+    link.intercept((from, _lane, msg) => {
+      if (from === 'server') {
+        const d = decodeFrame(msg);
+        if (d.type === FrameType.CANCEL) serverCancels.push(d.streamId);
+      }
+      return msg;
+    });
 
     const sMux = new Multiplexer(server, {
       role: 'responder',
-      maxPreOpenCancels: 3,
       onStream(st) {
         acceptedIds.push(st.id);
         st.onMessage(() => receivedData.push(st.id));
@@ -337,31 +345,34 @@ describe('L1 Multiplexer', () => {
 
     // Deliver control (CANCEL for stream 1) BEFORE bulk (OPEN + DATA for stream 1)!
     link.flushLane('client', 'control');
-    expect(sMux.stats().preOpenCancels).toBe(1);
 
-    // Now deliver bulk (OPEN + DATA for stream 1): OPEN must be rejected and DATA dropped!
+    // Now deliver bulk (OPEN + DATA for stream 1): OPEN must be ignored, DATA dropped, and no CANCEL echoed back!
     link.flushLane('client', 'bulk');
+    link.flushLane('server', 'control');
     expect(acceptedIds).toEqual([]);
     expect(receivedData).toEqual([]);
+    expect(serverCancels).toEqual([]);
     expect(sMux.stats().openStreams).toBe(0);
-    expect(sMux.stats().preOpenCancels).toBe(0);
 
-    // Verify pre-open cancel table is strictly bounded to maxPreOpenCancels (3)
-    for (const fakeId of [3, 5, 7, 9, 11]) {
+    // Pre-open CANCELs on high odd IDs mark them seen so late OPEN + DATA are ignored without echoing CANCEL.
+    const preOpenIds = [1001, 1003, 1005, 1007, 1009];
+    for (const fakeId of preOpenIds) {
       client.lanes.control.send(encodeFrame(FrameType.CANCEL, 0, fakeId, CancelCode.CANCELLED));
     }
     link.flushLane('client', 'control');
-    expect(sMux.stats().preOpenCancels).toBe(3);
 
-    // Stream IDs 7, 9, 11 remain in pre-open cancel table and reject subsequent OPEN
-    for (const id of [7, 9, 11]) {
+    for (const id of preOpenIds) {
       client.lanes.bulk.send(encodeFrame(FrameType.OPEN, 0, id, encodeOpenAux('upload'), Buffer.from('late')));
+      client.lanes.bulk.send(encodeFrame(FrameType.DATA, 0, id, 0, Buffer.from('late-data')));
     }
     link.flushLane('client', 'bulk');
+    link.flushLane('server', 'control');
     expect(acceptedIds).toEqual([]);
+    expect(receivedData).toEqual([]);
+    expect(serverCancels).toEqual([]);
 
     // Frames arriving on bulk AFTER an already-open stream is cancelled on control are dropped cleanly
-    const sLive = cMux.openStream({ kind: 'upload' }); // id 3 (not in bounded table)
+    const sLive = cMux.openStream({ kind: 'upload' }); // id 3 (distinct from high forged IDs)
     link.flushAll();
     expect(acceptedIds).toEqual([3]);
 
@@ -372,12 +383,57 @@ describe('L1 Multiplexer', () => {
     expect(sMux.stats().openStreams).toBe(0);
     link.flushLane('client', 'bulk');
     expect(receivedData).toEqual([]);
+    expect(serverCancels).toEqual([]);
     expect(sMux.closed).toBe(false);
 
     // Attempting to reuse already-seen stream ID 3 is ignored (never calls onStream twice)
     client.lanes.bulk.send(encodeFrame(FrameType.OPEN, 0, 3, encodeOpenAux('upload'), Buffer.from('reuse')));
     link.flushAll();
     expect(acceptedIds).toEqual([3]);
+    expect(serverCancels).toEqual([]);
+
+    cMux.close();
+    sMux.close();
+  });
+
+  test('cancelling a stream whose OPEN was never sent fills the peer ID hole instead of stalling the watermark', () => {
+    const { client, server, link } = createMemoryTransportPair({
+      singlePipe: true,
+      highWaterMark: 1,
+      manualDelivery: true,
+    });
+    const acceptedIds: number[] = [];
+    const sMux = new Multiplexer(server, {
+      role: 'responder',
+      onStream(st) {
+        if (acceptedIds.length < 4) acceptedIds.push(st.id);
+        st.end();
+      },
+    });
+    const cMux = new Multiplexer(client, { role: 'initiator' });
+
+    // Stream A's OPEN saturates highWaterMark: 1 and blocks the single-pipe writer.
+    const streamA = cMux.openStream({ kind: 'request' });
+    expect(link.pendingCount('client', 'control')).toBe(1);
+    // Stream B's OPEN stays queued behind the blocked writer and is dropped on cancel,
+    // while CANCEL is still sent so the responder fills the stream ID hole.
+    const streamB = cMux.openStream({ kind: 'request' });
+    streamB.cancel(CancelCode.CANCELLED, 'cancelled before open sent');
+    link.flushAll();
+    expect(acceptedIds).toEqual([streamA.id]);
+
+    // Opening > DEFAULT_MAX_OUT_OF_ORDER_IDS (65536) subsequent streams must not trip
+    // the out-of-order ID limit and close the session.
+    const followUpStreams = DEFAULT_MAX_OUT_OF_ORDER_IDS + 1;
+    for (let i = 0; i < followUpStreams; i++) {
+      cMux.openStream({ kind: 'request', fin: true });
+      link.flushAll();
+    }
+
+    expect(cMux.closed).toBe(false);
+    expect(sMux.closed).toBe(false);
+    expect(cMux.stats().openStreams).toBe(1);
+    expect(sMux.stats().openStreams).toBe(1);
 
     cMux.close();
     sMux.close();
@@ -556,5 +612,314 @@ describe('L1 Multiplexer', () => {
     expect(received).toEqual([4000]);
     expect(sMux.stats().sessionReassemblyBytes).toBe(0);
     sMux.close();
+  });
+
+  test('rejects abnormal multi-frame OPEN sequences without leaking openingStreams or reassembly bytes', () => {
+    const { client, server, link } = createMemoryTransportPair({ manualDelivery: true });
+    const accepted: number[] = [];
+    const sentCancels: Array<{ id: number; code: number }> = [];
+    link.intercept((from, _lane, msg) => {
+      if (from === 'server') {
+        const d = decodeFrame(msg);
+        if (d.type === FrameType.CANCEL) sentCancels.push({ id: d.streamId, code: d.aux & 0xff });
+      }
+      return msg;
+    });
+
+    const sMux = new Multiplexer(server, {
+      role: 'responder',
+      maxFrameBytes: 512,
+      maxStreamRecvBytes: 1000,
+      maxSessionReassemblyBytes: 2000,
+      maxConcurrentStreams: 4,
+      onStream: (st) => accepted.push(st.id),
+    });
+
+    const uploadAux = encodeOpenAux('upload');
+    const requestAux = encodeOpenAux('request');
+    const channelAux = encodeOpenAux('channel');
+
+    // 1. Continuation OPEN fragment with invalid aux must release partial reassembly & mark ID seen.
+    client.lanes.bulk.send(encodeFrame(FrameType.OPEN, FrameFlag.MORE, 1, uploadAux, new Uint8Array(200)));
+    link.flushAll();
+    expect(sMux.stats()).toMatchObject({ openingStreams: 1, sessionReassemblyBytes: 200 });
+    client.lanes.bulk.send(encodeFrame(FrameType.OPEN, 0, 1, 0x0f00, new Uint8Array(50)));
+    link.flushAll();
+    expect(sMux.stats()).toMatchObject({ openStreams: 0, openingStreams: 0, sessionReassemblyBytes: 0 });
+    expect(sentCancels).toEqual([{ id: 1, code: CancelCode.PROTOCOL_ERROR }]);
+    // Subsequent valid OPEN for rejected ID 1 is ignored.
+    client.lanes.bulk.send(encodeFrame(FrameType.OPEN, 0, 1, uploadAux, new Uint8Array(10)));
+    link.flushAll();
+    expect(accepted).toEqual([]);
+
+    // 2. Continuation OPEN fragment on wrong lane releases partial reassembly.
+    client.lanes.bulk.send(encodeFrame(FrameType.OPEN, FrameFlag.MORE, 3, uploadAux, new Uint8Array(150)));
+    link.flushAll();
+    client.lanes.control.send(encodeFrame(FrameType.OPEN, 0, 3, uploadAux, new Uint8Array(50)));
+    link.flushAll();
+    expect(sMux.stats()).toMatchObject({ openStreams: 0, openingStreams: 0, sessionReassemblyBytes: 0 });
+    expect(sentCancels.at(-1)).toEqual({ id: 3, code: CancelCode.PROTOCOL_ERROR });
+
+    // 3. Continuation OPEN fragment changing aux/kind on same lane is rejected cleanly.
+    client.lanes.control.send(encodeFrame(FrameType.OPEN, FrameFlag.MORE, 5, requestAux, new Uint8Array(120)));
+    link.flushAll();
+    client.lanes.control.send(encodeFrame(FrameType.OPEN, 0, 5, channelAux, new Uint8Array(40)));
+    link.flushAll();
+    expect(sMux.stats()).toMatchObject({ openStreams: 0, openingStreams: 0, sessionReassemblyBytes: 0 });
+    expect(sentCancels.at(-1)).toEqual({ id: 5, code: CancelCode.PROTOCOL_ERROR });
+
+    // 4. OPEN setting both MORE and FIN is rejected cleanly without leaking partial state.
+    client.lanes.control.send(encodeFrame(FrameType.OPEN, FrameFlag.MORE | FrameFlag.FIN, 7, requestAux, new Uint8Array(100)));
+    link.flushAll();
+    expect(sMux.stats()).toMatchObject({ openStreams: 0, openingStreams: 0, sessionReassemblyBytes: 0 });
+    expect(sentCancels.at(-1)).toEqual({ id: 7, code: CancelCode.PROTOCOL_ERROR });
+
+    // 5. DATA arriving before multi-frame OPEN completes cancels the pending open and frees reassembly.
+    client.lanes.bulk.send(encodeFrame(FrameType.OPEN, FrameFlag.MORE, 9, uploadAux, new Uint8Array(180)));
+    link.flushAll();
+    expect(sMux.stats()).toMatchObject({ openingStreams: 1, sessionReassemblyBytes: 180 });
+    client.lanes.bulk.send(encodeFrame(FrameType.DATA, 0, 9, 0, new Uint8Array(20)));
+    link.flushAll();
+    expect(sMux.stats()).toMatchObject({ openStreams: 0, openingStreams: 0, sessionReassemblyBytes: 0 });
+    expect(sentCancels.at(-1)).toEqual({ id: 9, code: CancelCode.PROTOCOL_ERROR });
+    // Trailing OPEN final fragment after DATA rejection is dropped cleanly.
+    client.lanes.bulk.send(encodeFrame(FrameType.OPEN, 0, 9, uploadAux, new Uint8Array(20)));
+    link.flushAll();
+    expect(accepted).toEqual([]);
+
+    // 6. CANCEL arriving mid-multi-frame OPEN frees reassembly and drops later fragments.
+    client.lanes.bulk.send(encodeFrame(FrameType.OPEN, FrameFlag.MORE, 11, uploadAux, new Uint8Array(160)));
+    link.flushAll();
+    client.lanes.control.send(encodeFrame(FrameType.CANCEL, 0, 11, CancelCode.CANCELLED));
+    link.flushAll();
+    expect(sMux.stats()).toMatchObject({ openStreams: 0, openingStreams: 0, sessionReassemblyBytes: 0 });
+    client.lanes.bulk.send(encodeFrame(FrameType.OPEN, 0, 11, uploadAux, new Uint8Array(20)));
+    link.flushAll();
+    expect(accepted).toEqual([]);
+
+    // 7. Pre-open CANCEL marks the ID seen so late multi-frame OPEN and DATA are dropped without echoing CANCEL.
+    const cancelsBeforePreOpen = sentCancels.length;
+    client.lanes.control.send(encodeFrame(FrameType.CANCEL, 0, 13, CancelCode.CANCELLED));
+    link.flushAll();
+    client.lanes.bulk.send(encodeFrame(FrameType.OPEN, FrameFlag.MORE, 13, uploadAux, new Uint8Array(80)));
+    link.flushAll();
+    expect(sMux.stats()).toMatchObject({ openStreams: 0, openingStreams: 0, sessionReassemblyBytes: 0 });
+    client.lanes.bulk.send(encodeFrame(FrameType.OPEN, 0, 13, uploadAux, new Uint8Array(20)));
+    client.lanes.bulk.send(encodeFrame(FrameType.DATA, 0, 13, 0, new Uint8Array(20)));
+    link.flushAll();
+    expect(accepted).toEqual([]);
+    expect(sentCancels.length).toBe(cancelsBeforePreOpen);
+
+    // 8. Duplicate OPEN for an already-open stream (even with bad aux) does not disturb the live stream.
+    let live!: MuxStream;
+    const sMux2Pair = createMemoryTransportPair({ manualDelivery: true });
+    const liveCancels: number[] = [];
+    const sMux2 = new Multiplexer(sMux2Pair.server, {
+      role: 'responder',
+      onStream: (st) => {
+        live = st;
+        st.onCancel((c) => liveCancels.push(c));
+      },
+    });
+    sMux2Pair.client.lanes.control.send(encodeFrame(FrameType.OPEN, 0, 1, requestAux, Buffer.from('ok')));
+    sMux2Pair.link.flushAll();
+    expect(live.id).toBe(1);
+    sMux2Pair.client.lanes.control.send(encodeFrame(FrameType.OPEN, 0, 1, 0x0f00, Buffer.from('dup-bad')));
+    sMux2Pair.link.flushAll();
+    expect(live.closed).toBe(false);
+    expect(liveCancels).toEqual([]);
+
+    sMux.close();
+    sMux2.close();
+  });
+
+  test('enforces parity, maxConcurrentStreams across opening/open, no-handler refusal, and goaway closing phase', () => {
+    // 1. Invalid peer stream ID parity closes the mux and frees openingStreams.
+    const p1 = createMemoryTransportPair({ manualDelivery: true });
+    let closeReason = '';
+    const r1 = new Multiplexer(p1.server, {
+      role: 'responder',
+      onStream: () => {},
+      onClose: (reason) => (closeReason = reason),
+    });
+    p1.client.lanes.control.send(encodeFrame(FrameType.OPEN, FrameFlag.MORE, 1, encodeOpenAux('request'), new Uint8Array(64)));
+    p1.link.flushAll();
+    expect(r1.stats()).toMatchObject({ openingStreams: 1, sessionReassemblyBytes: 64 });
+    // Even stream ID from initiator violates responder's expected odd parity.
+    p1.client.lanes.control.send(encodeFrame(FrameType.OPEN, 0, 2, encodeOpenAux('request'), new Uint8Array(8)));
+    p1.link.flushAll();
+    expect(r1.closed).toBe(true);
+    expect(closeReason).toContain('parity');
+    expect(r1.stats()).toMatchObject({ openStreams: 0, openingStreams: 0, sessionReassemblyBytes: 0 });
+
+    // 2. Inbound OPEN without an onStream handler is refused without leaking streams.
+    const p2 = createMemoryTransportPair({ manualDelivery: true });
+    const r2 = new Multiplexer(p2.server, { role: 'responder' });
+    const c2 = new Multiplexer(p2.client, { role: 'initiator' });
+    const s = c2.openStream({ kind: 'request' });
+    const cancelled: Array<[number, string]> = [];
+    s.onCancel((code, reason) => cancelled.push([code, reason]));
+    p2.link.flushAll();
+    expect(cancelled).toEqual([[CancelCode.REFUSED, 'no stream handler']]);
+    expect(r2.stats().openStreams).toBe(0);
+    expect(c2.stats().openStreams).toBe(0);
+    c2.close();
+    r2.close();
+
+    // 3. GOAWAY grace period rejects new outbound and inbound OPENs and clears timer on early close.
+    const p3 = createMemoryTransportPair({ manualDelivery: true });
+    const accepted: number[] = [];
+    const serverFrames: Array<{ type: number; streamId: number; aux: number }> = [];
+    const origSend = p3.server.lanes.control.send.bind(p3.server.lanes.control);
+    p3.server.lanes.control.send = (msg) => {
+      const d = decodeFrame(msg);
+      serverFrames.push({ type: d.type, streamId: d.streamId, aux: d.aux });
+      return origSend(msg);
+    };
+    const r3 = new Multiplexer(p3.server, {
+      role: 'responder',
+      onStream: (st) => accepted.push(st.id),
+    });
+    const c3 = new Multiplexer(p3.client, { role: 'initiator' });
+    r3.goaway(0, 'draining', 60_000);
+    r3.goaway(0, 'duplicate', 60_000); // idempotent during closing
+    expect(() => r3.openStream()).toThrow('multiplexer closing');
+    const rejected = c3.openStream({ kind: 'request' });
+    // Deliver client->server OPEN before delivering server->client GOAWAY so r3 sees OPEN while closing.
+    p3.link.flushLane('client', 'control');
+    expect(accepted).toEqual([]);
+    expect(r3.stats().openStreams).toBe(0);
+    expect(serverFrames).toEqual([
+      { type: FrameType.GOAWAY, streamId: 0, aux: 0 },
+      { type: FrameType.CANCEL, streamId: rejected.id, aux: CancelCode.REFUSED },
+    ]);
+    p3.link.flushLane('server', 'control');
+    expect(c3.closed).toBe(true);
+    r3.close('done');
+    expect(r3.closed).toBe(true);
+  });
+
+  test('cancels stream without leaking when onStream throws synchronously or rejects asynchronously', async () => {
+    const { client, server, link } = createMemoryTransportPair({ manualDelivery: true });
+    let mode: 'sync-throw' | 'cancel-then-throw' | 'async-reject' | 'ok' = 'sync-throw';
+    const cancelsSent: number[] = [];
+    link.intercept((from, _lane, msg) => {
+      if (from === 'server') {
+        const d = decodeFrame(msg);
+        if (d.type === FrameType.CANCEL) cancelsSent.push(d.streamId);
+      }
+      return msg;
+    });
+
+    const sMux = new Multiplexer(server, {
+      role: 'responder',
+      onStream: ((stream: MuxStream) => {
+        if (mode === 'sync-throw') {
+          throw new Error('sync boom');
+        }
+        if (mode === 'cancel-then-throw') {
+          stream.cancel(CancelCode.REFUSED, 'explicit');
+          throw new Error('after cancel');
+        }
+        if (mode === 'async-reject') {
+          return Promise.reject(new Error('async boom'));
+        }
+        stream.onMessage((m) => void stream.send(m, { fin: true }));
+      }) as (stream: MuxStream) => void,
+    });
+    const cMux = new Multiplexer(client, { role: 'initiator' });
+
+    const s1 = cMux.openStream({ kind: 'request' });
+    const s1Cancel = cancellations(s1);
+    link.flushAll();
+    expect(s1Cancel).toEqual([[s1.id, CancelCode.CANCELLED]]);
+    expect(sMux.stats().openStreams).toBe(0);
+
+    // Handler cancelling before throwing must not double-send CANCEL.
+    mode = 'cancel-then-throw';
+    const s2 = cMux.openStream({ kind: 'request' });
+    const s2Cancel = cancellations(s2);
+    link.flushAll();
+    expect(s2Cancel).toEqual([[s2.id, CancelCode.REFUSED]]);
+    expect(cancelsSent.filter((id) => id === s2.id)).toHaveLength(1);
+    expect(sMux.stats().openStreams).toBe(0);
+
+    // Async rejection cancels stream cleanly once settled.
+    mode = 'async-reject';
+    const s3 = cMux.openStream({ kind: 'request' });
+    const s3Cancel = cancellations(s3);
+    link.flushAll();
+    await Promise.resolve();
+    await Promise.resolve();
+    link.flushAll();
+    expect(s3Cancel).toEqual([[s3.id, CancelCode.CANCELLED]]);
+    expect(sMux.stats().openStreams).toBe(0);
+
+    // Sibling stream still works normally after handler errors.
+    mode = 'ok';
+    const s4 = cMux.openStream({ kind: 'request' });
+    const got: string[] = [];
+    s4.onMessage((m) => got.push(Buffer.from(m).toString()));
+    s4.trySend(Buffer.from('alive'), { fin: true });
+    link.flushAll();
+    expect(got).toEqual(['alive']);
+    expect(sMux.stats().openStreams).toBe(0);
+    expect(cMux.stats().openStreams).toBe(0);
+
+    // Cancelling a cleanly closed stream is a no-op (no spurious CANCEL frame or onCancel).
+    const lateCancel = cancellations(s4);
+    s4.cancel(CancelCode.CANCELLED, 'too late');
+    link.flushAll();
+    await Promise.resolve();
+    expect(lateCancel).toEqual([]);
+    expect(cancelsSent.filter((id) => id === s4.id)).toEqual([]);
+
+    cMux.close();
+    sMux.close();
+  });
+
+  test('close isolates throwing onCancel callbacks and transport send failure during openStream closes mux cleanly', () => {
+    // 1. Throwing onCancel on stream 1 still terminates stream 2, releases openingStreams, and invokes onClose.
+    const { open, client, server, link, sMux } = manualStreams();
+    const a = open();
+    const b = open();
+    // Add an opening stream with buffered reassembly bytes.
+    client.lanes.control.send(encodeFrame(FrameType.OPEN, FrameFlag.MORE, 99, encodeOpenAux('request'), new Uint8Array(100)));
+    link.flushAll();
+    expect(sMux.stats()).toMatchObject({ openStreams: 2, openingStreams: 1, sessionReassemblyBytes: 100 });
+
+    const seen: string[] = [];
+    a.peer.onCancel(() => {
+      seen.push('a');
+      throw new Error('listener error');
+    });
+    b.peer.onCancel(() => seen.push('b'));
+    let transportClosed = false;
+    const origClose = server.close.bind(server);
+    server.close = (reason?: string) => {
+      transportClosed = true;
+      origClose(reason);
+    };
+
+    expect(() => sMux.close('shutdown')).toThrow('listener error');
+    expect(seen).toEqual(['a', 'b']);
+    expect(transportClosed).toBe(true);
+    expect(sMux.stats()).toMatchObject({ openStreams: 0, openingStreams: 0, sessionReassemblyBytes: 0, sessionRecvBytes: 0 });
+
+    // 2. Synchronous transport.send() error during openStream tears down the mux with zero leaked streams.
+    const brokenPair = createMemoryTransportPair({ manualDelivery: true });
+    brokenPair.client.lanes.control.send = () => {
+      throw new Error('broken pipe');
+    };
+    const closedReasons: string[] = [];
+    const cBroken = new Multiplexer(brokenPair.client, {
+      role: 'initiator',
+      onClose: (r) => closedReasons.push(r),
+    });
+    const st = cBroken.openStream({ kind: 'request' });
+    expect(cBroken.closed).toBe(true);
+    expect(st.closed).toBe(true);
+    expect(cBroken.stats().openStreams).toBe(0);
+    expect(closedReasons).toEqual(['broken pipe']);
   });
 });

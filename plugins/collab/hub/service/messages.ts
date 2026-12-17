@@ -19,7 +19,6 @@ import { assertNoTransferableSecretsOrApprovals } from '../policy.ts';
 import {
   DEFAULT_REPLY_WAIT_SECONDS,
   MAX_REPLY_WAIT_SECONDS,
-  isMessagePriority,
   type CollabMessage,
   type CollabSession,
   type EffectiveDelivery,
@@ -29,7 +28,8 @@ import {
   validCollabId,
 } from '../../shared/types.ts';
 import { agentView } from './agents.ts';
-import { clampWaitMs, type ServiceContext } from './types.ts';
+import { enforceTargetPolicy, resolveTargetSession } from './approvals.ts';
+import { clampWaitMs, priorityOf, type ServiceContext } from './types.ts';
 
 const WITHDRAWN = Symbol('withdrawn');
 
@@ -257,12 +257,6 @@ async function waitForReply(
   return { replied: false, interruptedBy: shown(got), elapsedMs };
 }
 
-function priorityOf(v: unknown): MessagePriority {
-  if (v === undefined || v === null || v === '') return 'normal';
-  if (!isMessagePriority(v)) throw new Fail('invalid_params', 400, 'priority: normal, priority or urgent');
-  return v;
-}
-
 /** Refuses what may not go with a message: approvals, credentials. */
 function assertTransferable(args: Record<string, unknown>, text: string): void {
   assertNoTransferableSecretsOrApprovals({
@@ -330,29 +324,20 @@ export async function toolMessageAgent(ctx: ServiceContext, session: CollabSessi
   const resolved = ctx.resolveActiveSessionId(rawToSessionId);
   if (resolved.targetId === session.sessionId) throw new Fail('invalid_params', 400, 'an agent cannot message itself');
 
-  const receiver = ctx.store.getSession(resolved.targetId);
-  if (!receiver) {
-    throw new Fail('recipient_not_found', 404, 'recipient agent session not found');
-  }
-  if (receiver.ownerUser !== session.ownerUser) {
-    throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
-  }
-  if (receiver.status === 'closed') {
-    throw new Fail('recipient_not_found', 404, 'recipient agent session not found');
-  }
+  const receiver = resolveTargetSession(ctx, session, resolved.targetId, 'recipient agent session not found');
 
-  await ctx.enforcePolicy({
+  await enforceTargetPolicy(
+    ctx,
     session,
-    targetNodeId: receiver.nodeId,
-    targetWorkspaceId: receiver.workspaceId,
-    objectId: receiver.sessionId,
-    objectKind: 'agent',
-    action: 'message_agent',
-
-    targetSession: receiver,
-    detail: { toSessionId: receiver.sessionId, subject, priority },
-    signal,
-  });
+    {
+      nodeId: receiver.nodeId,
+      workspaceId: receiver.workspaceId,
+      objectId: receiver.sessionId,
+      objectKind: 'agent',
+      targetSession: receiver,
+    },
+    { action: 'message_agent', detail: { toSessionId: receiver.sessionId, subject, priority }, signal },
+  );
 
   // Snapshot busy state before send() submits to DeliveryQueue (which marks an
   // idle receiver as running synchronously on launch).

@@ -1,7 +1,18 @@
 // Derived window.desktopShell TypeScript interfaces built strictly from
 // HOST_ENDPOINTS type definitions.
 
-import type { CallEndpointName, EndpointParams, EndpointResult, EventEndpointName, SendEndpointName } from './endpoints';
+import type {
+  CallEndpointName,
+  CallSpecKey,
+  EndpointParams,
+  EndpointResult,
+  EndpointSpecTable,
+  EventEndpointName,
+  SendEndpointName,
+  SendSpecKey,
+  SpecParams,
+  SpecResult,
+} from './endpoints';
 import type { HostMode } from './schema';
 import type { DesktopTitlebarMeta } from './window';
 
@@ -127,13 +138,21 @@ export interface DesktopDiagnostics {
   onCleared?: EventMethod<'diagnostics.cleared'>;
 }
 
-export interface DesktopInspection {
-  allow: CallMethod<'inspection.allow'>;
-  offer: CallMethod<'inspection.offer'>;
-  next: CallMethod<'inspection.next'>;
-  claimAction: CallMethod<'inspection.claimAction'>;
-  stop: SendMethod<'inspection.stop'>;
+/** Generic preload bridge for a compiled-in desktop plugin's declared IPC
+ * endpoints, filtered by window kind, hub mode and OS platform. */
+export interface DesktopPluginBridge {
+  call(name: string, params?: unknown): Promise<unknown>;
+  send(name: string, params?: unknown): void;
 }
+
+/** Strongly typed view of a DesktopPluginBridge derived from a plugin's endpoint table. */
+export type TypedPluginBridge<T extends EndpointSpecTable> = {
+  call<K extends CallSpecKey<T>>(
+    name: K,
+    ...args: SpecParams<T[K]> extends void ? [] : [params: SpecParams<T[K]>]
+  ): Promise<SpecResult<T[K]>>;
+  send<K extends SendSpecKey<T>>(name: K, ...args: SpecParams<T[K]> extends void ? [] : [params: SpecParams<T[K]>]): void;
+};
 
 /** Preload bridge exposed on window.desktopShell in the main window (derived
  * from HOST_ENDPOINTS). Only renderer/src/host/desktop/ may access this directly. */
@@ -160,7 +179,8 @@ export interface DesktopShell {
   hubs?: DesktopHubs;
   forwards?: DesktopForwards;
   downloads?: DesktopDownloads;
-  inspection?: DesktopInspection;
+  /** Plugin-scoped IPC bridge; returns undefined when no endpoints of `id` are permitted here. */
+  plugin?: (id: string) => DesktopPluginBridge | undefined;
   diagnostics?: DesktopDiagnostics;
   metrics?: CallMethod<'metrics.sample'>;
   notifications?: DesktopNotifications;
@@ -189,6 +209,7 @@ export type DetachedDesktopShell = Pick<
   | 'vscode'
   | 'forwards'
   | 'downloads'
+  | 'plugin'
   | 'diagnostics'
   | 'materials'
 >;

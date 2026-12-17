@@ -1,11 +1,11 @@
 /* The variable vault (plugins/vault/ui): its panel, its page of
-   Settings, the editor's dialog and the approval prompts. */
+   Settings and the editor's dialog. */
 .vault {
   display: flex;
   flex-direction: column;
   min-height: 100%;
 }
-/* Under the gate's bar: requests, then the tab shown. */
+/* Under the gate's bar: the tab shown. */
 .vault-body {
   display: flex;
   flex-direction: column;
@@ -174,7 +174,7 @@
 .vault-list .ui-collection-row + .ui-collection-row {
   border-top: 1px solid var(--line);
 }
-/* A variable's row: its name, then what it is for, then who reads it. */
+/* A variable's row: its name, then its group and description. */
 .vault-row,
 .vault-preset-row {
   display: flex;
@@ -233,12 +233,6 @@
 .vault-row-meta .vault-desc {
   min-width: 0;
 }
-/* Who may read without asking (a Badge): its machines' names cut short. */
-.vault-access {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 /* Badges' icons keep the badge's size, not the panel's. */
 .vault .ui-badge > .lucide {
   width: 1.1em;
@@ -261,8 +255,7 @@
   font-size: var(--fs-md);
   user-select: text;
 }
-.vault-row .callout,
-.vault-row .vault-request-actions {
+.vault-row .callout {
   align-self: stretch;
 }
 /* The group filtered by: its name, what it is for, and its buttons. */
@@ -345,32 +338,6 @@
   flex: 1;
   min-width: 0;
 }
-.vault-mode-hint {
-  color: var(--fg-dim);
-  font-size: var(--fs-sm);
-  line-height: 1.35;
-}
-/* The machines that may read without asking: a searchable choice. */
-.vault-machines-picker {
-  margin-top: 6px;
-}
-.vault-switch-row {
-  flex-direction: row;
-  align-items: center;
-  gap: 12px;
-}
-.vault-switch-text {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: var(--fs-md);
-}
-.vault-switch-text small {
-  color: var(--fg-dim);
-  font-size: var(--fs-sm);
-  line-height: 1.4;
-}
 .vault-editor .dialog-actions .danger .lucide {
   width: var(--ic-sm);
   height: var(--ic-sm);
@@ -428,8 +395,7 @@
 .vault-entry-names {
   gap: 4px;
 }
-.vault-entry-names code,
-.vault-request-names code {
+.vault-entry-names code {
   padding: 0 5px;
   border-radius: var(--radius-sm);
   background: var(--bg-3);
@@ -470,51 +436,8 @@
   user-select: text;
 }
 
-/* ---- approval prompts: the content of the kit's request cards (RequestCard) ---- */
-.vault-pending {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.vault-request-names {
-  gap: 4px;
-}
-.vault-request-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  color: var(--fg-dim);
-  font-size: var(--fs-sm);
-  line-height: 1.4;
-}
-.vault-request-meta .lucide {
-  flex: none;
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-}
-.vault-request-actions {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.vault-request-buttons {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-/* The prompt's choice between biometrics and the passphrase. */
-.vault-request-proof {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: var(--fs-sm);
-}
-
-/* ---- biometrics and exempt apps (the vault's page of Settings) ---- */
-/* A row's passphrase, label or app with its buttons: one line, the fields
+/* ---- biometrics (the vault's page of Settings) ---- */
+/* A row's passphrase or label with its buttons: one line, the fields
    taking the room left. */
 .vault-guard-form {
   display: flex;
@@ -526,13 +449,9 @@
 .vault-guard-form > * {
   flex: none;
 }
-.vault-guard-form > .input,
-.vault-guard-form > .vault-exempt-app {
+.vault-guard-form > .input {
   flex: 1 1 8rem;
   min-width: 6rem;
-}
-.vault-exempt-app > .input {
-  width: 100%;
 }
 
 /* ---- export and import ---- */
@@ -587,12 +506,6 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-}
-.vault-import-access {
-  font-size: var(--fs-sm);
-}
-.vault-import-unknown {
-  color: var(--warning);
 }
 
 /* ---- presets ---- */

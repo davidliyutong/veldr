@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, renameSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fakeWatch, tempHome, until } from '../../../../backend/machine/testing.ts';
 import { DirWatchError, DirWatches } from '../../../../backend/machine/dirwatch.ts';
@@ -102,5 +102,209 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
 
   test('a directory refused is told with a code of the git watch protocol', () => {
     expect(DirWatchError).toEqual({ Unsupported: GitWatchError.Unsupported, Limit: GitWatchError.Limit });
+  });
+
+  test('keeps meta and worktree timers independent and discards stale in-flight token reads on remove', async () => {
+    const root = makeRepoDir();
+    const fake = fakeWatch();
+    const dirs = new DirWatches({ watch: fake.watch, platform: 'darwin', rewatchMs: 10, throttleMs: 0 });
+    const sent: GitWatchEvent[] = [];
+    let readCount = 0;
+    let release!: () => void;
+    let gate: Promise<void> | undefined;
+    let onReadFinished: (() => void) | undefined;
+    const s = new GitWatchSession({
+      dirs,
+      expand: (p) => p,
+      send: (ev) => sent.push(ev),
+      platform: 'darwin',
+      recursiveWatch: fake.watch,
+      readTokens: async () => {
+        readCount++;
+        try {
+          if (gate) await gate;
+          return { token: `t${readCount}`, refs: `r${readCount}`, config: 'c1' };
+        } finally {
+          onReadFinished?.();
+        }
+      },
+      metaCoalesceMs: 10,
+      metaThrottleMs: 10,
+      worktreeCoalesceMs: 0,
+      worktreeThrottleMs: 0,
+    });
+    sessions.push(s);
+
+    await s.add(root);
+    expect(sent).toHaveLength(1);
+
+    // Block meta check while firing a worktree event: worktree still emits independently.
+    gate = new Promise<void>((r) => (release = r));
+    const readFinished = new Promise<void>((r) => (onReadFinished = r));
+    fake.fire(join(root, '.git', 'refs', 'heads'), 'main');
+    await until(() => readCount === 2, 'meta read started');
+    fake.fire(root, 'src/index.ts');
+    await until(() => sent.length === 2, 'independent worktree emit while meta read in flight');
+    expect(sent[1]).toMatchObject({ repo: root, token: 't1', worktreeRev: 1 });
+
+    // Remove the repo while meta read is still pending: stale read emits nothing and closes watchers.
+    s.remove(root);
+    release();
+    await readFinished;
+    await Promise.resolve();
+    expect(sent).toHaveLength(2);
+    expect(fake.watching()).toBe(0);
+    expect(dirs.size).toBe(0);
+  });
+
+  test('discards in-flight add when closed or removed while resolveGitDirs is pending', async () => {
+    const root = makeRepoDir();
+    const gitDir = join(root, '.git');
+
+    for (const mode of ['close', 'remove', 'remove-reject'] as const) {
+      const fake = fakeWatch();
+      const dirs = new DirWatches({ watch: fake.watch, platform: 'darwin', rewatchMs: 10, throttleMs: 0 });
+      const sent: GitWatchEvent[] = [];
+      let entered!: () => void;
+      const inResolve = new Promise<void>((r) => (entered = r));
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const s = new GitWatchSession({
+        dirs,
+        expand: (p) => p,
+        send: (ev) => sent.push(ev),
+        platform: 'darwin',
+        recursiveWatch: fake.watch,
+        resolveGitDirs: async () => {
+          entered();
+          await gate;
+          if (mode === 'remove-reject') throw new Error('resolve failed');
+          return { gitDir, common: gitDir };
+        },
+        metaCoalesceMs: 0,
+        metaThrottleMs: 0,
+        worktreeCoalesceMs: 0,
+        worktreeThrottleMs: 0,
+      });
+      sessions.push(s);
+
+      const adding = s.add(root);
+      await inResolve;
+      expect(s.size).toBe(1);
+
+      if (mode === 'close') s.close();
+      else s.remove(root);
+      expect(s.size).toBe(0);
+
+      release();
+      await adding;
+
+      expect(sent).toEqual([]);
+      expect(fake.watching()).toBe(0);
+      expect(dirs.size).toBe(0);
+      expect(s.size).toBe(0);
+    }
+  });
+
+  test('enforces maxRepos across concurrent add calls while resolveGitDirs is pending', async () => {
+    const r1 = makeRepoDir();
+    const r2 = makeRepoDir();
+    const r3 = makeRepoDir();
+    const fake = fakeWatch();
+    const dirs = new DirWatches({ watch: fake.watch, platform: 'darwin', rewatchMs: 10, throttleMs: 0 });
+    const sent: GitWatchEvent[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let resolveCalls = 0;
+    const s = new GitWatchSession({
+      dirs,
+      expand: (p) => p,
+      send: (ev) => sent.push(ev),
+      platform: 'darwin',
+      recursiveWatch: fake.watch,
+      maxRepos: 1,
+      resolveGitDirs: async (abs) => {
+        resolveCalls++;
+        await gate;
+        const gitDir = join(abs, '.git');
+        return { gitDir, common: gitDir };
+      },
+      metaCoalesceMs: 0,
+      metaThrottleMs: 0,
+      worktreeCoalesceMs: 0,
+      worktreeThrottleMs: 0,
+    });
+    sessions.push(s);
+
+    const all = Promise.all([s.add(r1), s.add(r2), s.add(r3)]);
+    expect(s.size).toBe(1);
+    expect(resolveCalls).toBe(1);
+    expect(sent).toEqual([
+      { repo: r2, error: GitWatchError.Limit },
+      { repo: r3, error: GitWatchError.Limit },
+    ]);
+
+    release();
+    await all;
+
+    expect(s.size).toBe(1);
+    expect(sent).toHaveLength(3);
+    expect(sent.filter((ev) => ev.error === GitWatchError.Limit)).toEqual([
+      { repo: r2, error: GitWatchError.Limit },
+      { repo: r3, error: GitWatchError.Limit },
+    ]);
+    expect(sent.find((ev) => ev.repo === r1)).toMatchObject({ repo: r1, worktreeRev: 0 });
+    expect(sent.find((ev) => ev.repo === r1)?.token).toBeTruthy();
+
+    s.close();
+    expect(fake.watching()).toBe(0);
+    expect(dirs.size).toBe(0);
+    expect(s.size).toBe(0);
+  });
+
+  test('detects same-length same-mtime ref/index replacements and mode-only changes in git watch tokens', async () => {
+    const root = makeRepoDir();
+    const fixed = new Date(1_700_000_000_000);
+    const refPath = join(root, '.git', 'refs', 'heads', 'main');
+    const idxPath = join(root, '.git', 'index');
+    const cfgPath = join(root, '.git', 'config');
+    writeFileSync(idxPath, Buffer.alloc(64, 0x11));
+    writeFileSync(cfgPath, '[core]\n\tfilemode = true\n', { mode: 0o644 });
+    for (const f of [refPath, idxPath, cfgPath]) utimesSync(f, fixed, fixed);
+
+    const { s, sent, fake } = session();
+    await s.add(root);
+    expect(sent).toHaveLength(1);
+    const initial = sent[0]!;
+
+    // 1. Atomic same-length, same-mtime replacement of a loose branch ref (41 bytes -> 41 bytes).
+    const refLock = `${refPath}.new`;
+    writeFileSync(refLock, '2222222222222222222222222222222222222222\n');
+    utimesSync(refLock, fixed, fixed);
+    renameSync(refLock, refPath);
+    fake.fire(join(root, '.git', 'refs', 'heads'), 'main');
+    await until(() => sent.length === 2, 'same-length same-mtime ref update');
+    expect(sent[1]!.refs).not.toBe(initial.refs);
+    expect(sent[1]!.token).not.toBe(initial.token);
+
+    // 2. Atomic same-length, same-mtime replacement of .git/index (as in `git update-index --chmod=+x` or same-length staged rewrite).
+    const idxLock = `${idxPath}.new`;
+    writeFileSync(idxLock, Buffer.alloc(64, 0x22));
+    utimesSync(idxLock, fixed, fixed);
+    renameSync(idxLock, idxPath);
+    fake.fire(join(root, '.git'), 'index');
+    await until(() => sent.length === 3, 'same-length same-mtime index update');
+    expect(sent[2]!.token).not.toBe(sent[1]!.token);
+    expect(sent[2]!.refs).toBe(sent[1]!.refs);
+
+    // 3. Permission-bit-only chmod with restored mtime on .git/config advances config & token.
+    chmodSync(cfgPath, 0o600);
+    utimesSync(cfgPath, fixed, fixed);
+    fake.fire(join(root, '.git'), 'config');
+    await until(() => sent.length === 4, 'mode-only config update');
+    expect(sent[3]!.config).not.toBe(sent[2]!.config);
+    expect(sent[3]!.token).not.toBe(sent[2]!.token);
+
+    s.close();
   });
 });

@@ -12,7 +12,14 @@
     "skipLibCheck": true,
     "esModuleInterop": true,
     "resolveJsonModule": true,
-    "types": ["node"]
+    "types": ["node"],
+    "paths": {
+      "@workspace/desktop-contract": ["../packages/desktop-contract/src/contract.ts"],
+      "@workspace/desktop-contract/*": ["../packages/desktop-contract/src/*"],
+      "@workspace/input/*": ["../packages/input/src/*"],
+      "@workspace/redaction": ["../packages/redaction/src/index.ts"],
+      "electron": ["./node_modules/electron"]
+    }
   },
-  "include": ["src"]
+  "include": ["src", "../plugins/*/desktop/**/*.ts"]
 }

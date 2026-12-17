@@ -7,11 +7,13 @@ import type { ManagedConfigRepo } from '../../shared/managedConfig.ts';
 import type { QuestionManager, SensitiveActionGate } from '../policy.ts';
 import type { CollabStore } from '../store.ts';
 import {
+  isMessagePriority,
   MAX_WAIT_SECONDS,
   type BrowserCdpBridge,
   type BrowserExtractorBridge,
   type ChatBridge,
   type CollabSession,
+  type MessagePriority,
   type ObjectKind,
   type SupersedeSessionInput,
   type SupersedeSessionResult,
@@ -201,6 +203,18 @@ export function clampWaitMs(timeoutSec: number | undefined, defaultSec: number, 
   }
   const bounded = Math.min(maxSec, sec);
   return Math.round(bounded * 1000);
+}
+
+export function resolveTargetWorkspace(session: CollabSession, args: Record<string, unknown>): { nodeId: string; workspaceId: string } {
+  const nodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId;
+  const workspaceId = typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId;
+  return { nodeId, workspaceId };
+}
+
+export function priorityOf(v: unknown): MessagePriority {
+  if (v === undefined || v === null || v === '') return 'normal';
+  if (!isMessagePriority(v)) throw new Fail('invalid_params', 400, 'priority: normal, priority or urgent');
+  return v;
 }
 
 export async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {

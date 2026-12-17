@@ -251,7 +251,7 @@ export function diffGutterActions(): DiffGutterAction[] {
 export function followed(version: number, d: DiffView, files: StatusFile[]): string {
   if (d.mode !== 'worktree') return String(version);
   const f = files?.find((x) => x.path === d.path);
-  return `${version}\u0000${f ? `${f.x}${f.y}\u0000${f.mtime ?? ''}\u0000${f.size ?? ''}` : '-'}`;
+  return `${version}\u0000${f ? `${f.x}${f.y}\u0000${f.mtime ?? ''}\u0000${f.size ?? ''}${f.stamp ? `\u0000${f.stamp}` : ''}` : '-'}`;
 }
 
 /** The lines of selections (a selection ending at a line's start does
@@ -301,7 +301,7 @@ function savedSide(copy: WorkingCopy, worktree: boolean): Blob {
   if (worktree) {
     const v = copy.fileVersion;
     const text = (v?.bom ? BOM : '') + copy.raw;
-    return { exists: !!v, text, size: v?.size ?? text.length, mtime: v?.mtime };
+    return { exists: !!v, text, size: v?.size ?? text.length, mtime: v?.mtime, ...(v?.stamp ? { stamp: v.stamp } : {}) };
   }
   const index = indexBaseline(copy);
   return { exists: index?.exists ?? true, text: copy.raw, size: index?.size ?? copy.raw.length, oid: index?.oid, mode: index?.mode };
@@ -496,6 +496,9 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
             curR.exists &&
             !curR.binary &&
             !curR.tooLarge &&
+            curR.stamp &&
+            f.stamp &&
+            curR.stamp === f.stamp &&
             curR.mtime !== undefined &&
             f.mtime === curR.mtime &&
             f.size === curR.size
@@ -545,9 +548,9 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       if (
         keepDirty &&
         d.mode === 'staged' &&
-        s.right.oid !== undefined &&
-        prevRight.oid !== undefined &&
-        (s.right.oid !== prevRight.oid || (s.right.mode && prevRight.mode && s.right.mode !== prevRight.mode))
+        (s.right.exists !== prevRight.exists ||
+          (s.right.oid !== undefined && prevRight.oid !== undefined && s.right.oid !== prevRight.oid) ||
+          (s.right.mode && prevRight.mode && s.right.mode !== prevRight.mode))
       ) {
         setConflict({ kind: 'index', detail: s.right.oid });
       }
@@ -573,7 +576,9 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
             if (copy && d.mode === 'worktree') {
               copy.markLoaded({
                 raw: displayRight,
-                fileVersion: s.right.exists ? { size: s.right.size, mtime: s.right.mtime ?? 0, bom: hasBom } : undefined,
+                fileVersion: s.right.exists
+                  ? { size: s.right.size, mtime: s.right.mtime ?? 0, ...(s.right.stamp ? { stamp: s.right.stamp } : {}), bom: hasBom }
+                  : undefined,
                 savedAt: savedAt.current,
               });
             } else if (copy && d.mode === 'staged') {
@@ -581,7 +586,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
                 raw: s.right.text,
                 indexMeta: {
                   exists: s.right.exists,
-                  oid: s.right.oid ?? '',
+                  oid: s.right.oid,
                   mode: s.right.mode,
                   size: s.right.size,
                   binary: s.right.binary,
@@ -938,9 +943,14 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       try {
         const [entry] = await explorer.stat(m, [join(d.repo, d.path)]);
         if (entry && !entry.error) {
-          const unchanged = entry.exists === r.exists && !entry.is_dir && (!r.exists || (entry.size === r.size && entry.mtime === r.mtime));
-          if (unchanged) return true;
-          return await notifyChanged();
+          if (entry.exists !== r.exists || entry.is_dir) return await notifyChanged();
+          if (!r.exists) return true;
+          if (entry.size !== r.size || entry.mtime !== r.mtime) return await notifyChanged();
+          if (entry.stamp && r.stamp) {
+            if (entry.stamp === r.stamp) return true;
+            return await notifyChanged();
+          }
+          // Older node omitted stamp: fall through to verify bytes via gitApi.blob.
         }
       } catch {
         // Fall back to gitApi.blob when FileExplorerService.stat is unavailable.

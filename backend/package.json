@@ -9,8 +9,8 @@
     "test": "bun scripts/test-backend.ts",
     "test:hub": "bun scripts/test-backend.ts --hub",
     "typecheck": "tsc -p tsconfig.node.json && tsc -p tsconfig.bun.json",
-    "format": "prettier --config .prettierrc.json --write . \"../plugins/*/{hub,machine,shared,tests}/**/*.ts\" \"../plugins/*/protocol.ts\" \"!../plugins/*/tests/*.spec.ts\"",
-    "format:check": "prettier --config .prettierrc.json --check . \"../plugins/*/{hub,machine,shared,tests}/**/*.ts\" \"../plugins/*/protocol.ts\" \"!../plugins/*/tests/*.spec.ts\"",
+    "format": "prettier --config .prettierrc.json --write . \"../plugins/*/{hub,machine,shared,tests}/**/*.ts\" \"../plugins/*/protocol.ts\" \"!../plugins/*/tests/*.spec.ts\" \"!../plugins/*/tests/harness/**/*.ts\"",
+    "format:check": "prettier --config .prettierrc.json --check . \"../plugins/*/{hub,machine,shared,tests}/**/*.ts\" \"../plugins/*/protocol.ts\" \"!../plugins/*/tests/*.spec.ts\" \"!../plugins/*/tests/harness/**/*.ts\"",
     "registry": "bun scripts/registry.ts"
   },
   "devDependencies": {

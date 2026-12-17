@@ -167,7 +167,7 @@ export function RefreshAction({ busy, onPress }: { busy: boolean; onPress(): voi
   return (
     <IconButton
       icon={<RefreshCw className={busy ? 'spin' : undefined} aria-hidden />}
-      label={t('common.refresh')}
+      label={t('ui.refresh')}
       busy={busy}
       disabledReason={busy ? 'running' : undefined}
       onPress={onPress}

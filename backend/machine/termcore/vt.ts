@@ -14,6 +14,8 @@ const MAX_OSC_BYTES = 4096;
 const MAX_CSI_BYTES = 128;
 const MAX_STATUS_RECORDS = 32;
 const MAX_FIELD_LEN = 512;
+// DEC Special Graphics charset (0x60..0x7e), matching libghostty-vt.
+const DEC_GRAPHICS = '◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·';
 
 const ParseMode = {
   Ground: 0,
@@ -51,6 +53,10 @@ interface GridState {
   lines: string[][];
   pendingWrap: boolean;
   autoWrap: boolean;
+  originMode: boolean;
+  insertMode: boolean;
+  scrollTop: number;
+  scrollBottom: number;
   // A wrapped row continues on the next row after this many cells.
   wraps: WeakMap<string[], number>;
   row: number;
@@ -58,12 +64,17 @@ interface GridState {
   savedRow: number;
   savedCol: number;
   savedWrap: boolean;
+  savedOrigin: boolean;
 }
 
 const blankRow = (cols: number): string[] => new Array<string>(cols).fill(' ');
 const makeGrid = (cols: number, rows: number): GridState => ({
   pendingWrap: false,
   autoWrap: true,
+  originMode: false,
+  insertMode: false,
+  scrollTop: 0,
+  scrollBottom: Math.max(0, rows - 1),
   wraps: new WeakMap(),
   lines: Array.from({ length: rows }, () => blankRow(cols)),
   row: 0,
@@ -71,21 +82,58 @@ const makeGrid = (cols: number, rows: number): GridState => ({
   savedRow: 0,
   savedCol: 0,
   savedWrap: false,
+  savedOrigin: false,
 });
+const makeTabStops = (cols: number, prev?: Uint8Array): Uint8Array => {
+  const stops = new Uint8Array(cols);
+  const keep = prev ? Math.min(prev.length, cols) : 0;
+  for (let i = 0; i < keep; i++) stops[i] = prev![i]!;
+  for (let i = keep; i < cols; i++) stops[i] = i > 0 && i % 8 === 0 ? 1 : 0;
+  return stops;
+};
 const clampField = (s: string): string => (s.length > MAX_FIELD_LEN ? s.slice(0, MAX_FIELD_LEN) : s);
 const clampDim = (n: number, fallback: number): number => Math.max(1, Math.min(65535, Math.trunc(n) || fallback));
 
 // Erasing either half of a wide glyph clears both cells.
 function erase(row: string[], start: number, end: number) {
+  if (start >= end) return;
   if (row[start] === '') start--;
   if (row[end] === '') end++;
-  row.fill(' ', Math.max(0, start), end);
+  row.fill(' ', Math.max(0, start), Math.min(row.length, end));
 }
 
 function trimLine(row: readonly string[]): string {
   let end = row.length;
   while (end > 0 && row[end - 1] === ' ') end--;
   return end === 0 ? '' : row.slice(0, end).join('');
+}
+
+function wrappedText(row: readonly string[], wrapLen: number): string {
+  return wrapLen <= 0 ? '' : row.slice(0, Math.min(wrapLen, row.length)).join('');
+}
+
+function stringToCells(text: string): string[] {
+  const cells: string[] = [];
+  for (const ch of text) {
+    const code = ch.codePointAt(0)!;
+    const width = code < 128 ? 1 : Bun.stringWidth(ch);
+    if (code >= 128 && cells.length > 0) {
+      let at = cells.length - 1;
+      if (cells[at] === '') at--;
+      const prev = cells[at];
+      if (prev && (!width || code === 0x20e3 || (code >= 0x1f3fb && code <= 0x1f3ff) || prev.endsWith('\u200d'))) {
+        const cluster = prev + ch;
+        const wasWide = cells[at + 1] === '';
+        cells[at] = cluster;
+        if (!wasWide && Bun.stringWidth(cluster) >= 2) cells.push('');
+        continue;
+      }
+      if (!width) continue;
+    }
+    cells.push(ch);
+    if (width === 2) cells.push('');
+  }
+  return cells;
 }
 
 /** Parses OSC 7 `file://<host><path>` into a decoded absolute path, or null. */
@@ -174,10 +222,18 @@ export class VtTracker {
   private alt: GridState | null = null;
   private parked: GridState | null = null;
   private readonly scrollback: string[] = [];
+  private readonly scrollbackWrap: boolean[] = [];
   private historyStart = 0;
   private historyCount = 0;
   private scrollbackBytes = 0;
+  private tabStops: Uint8Array;
+  private lnm = false;
+  private g0DecGfx = false;
+  private g1DecGfx = false;
+  private useG1 = false;
+  private lastGraphic = '';
   private mode: ParseMode = ParseMode.Ground;
+  private escInter = '';
   private csiBuf = '';
   private oscBuf = '';
   private oscDropped = false;
@@ -193,6 +249,7 @@ export class VtTracker {
     this.cols = clampDim(cols, 80);
     this.rows = clampDim(rows, 24);
     this.primary = makeGrid(this.cols, this.rows);
+    this.tabStops = makeTabStops(this.cols);
     this.title = initial.title ?? '';
     this.cwd = initial.cwd ?? '';
   }
@@ -220,12 +277,14 @@ export class VtTracker {
     if (nextCols === this.cols && nextRows === this.rows) return;
     this.cols = nextCols;
     this.rows = nextRows;
+    this.tabStops = makeTabStops(nextCols, this.tabStops);
     this.resizeGrid(this.primary, nextCols, nextRows);
     const alternate = this.alt ?? this.parked;
     if (alternate) this.resizeGrid(alternate, nextCols, nextRows);
   }
 
   private resizeGrid(g: GridState, cols: number, rows: number): void {
+    const oldRows = g.lines.length;
     const resized: string[][] = [];
     let cursor = -1;
     let start = 0;
@@ -235,15 +294,49 @@ export class VtTracker {
     const append = (line: string[]) => {
       if (count - start === rows) {
         if (start === cursor) return;
-        if (g === this.primary) this.pushScrollback(trimLine(resized[start % rows]!));
+        const removed = resized[start % rows]!;
+        if (g === this.primary) {
+          const wrapLen = g.wraps.get(removed);
+          this.pushScrollback(wrapLen !== undefined ? wrappedText(removed, wrapLen) : trimLine(removed), wrapLen !== undefined);
+        }
         start++;
       }
       resized[count++ % rows] = line;
     };
     let column = 0;
     let pending = false;
-    let used = g.lines.length;
+    let used = oldRows;
     while (used > g.row + 1 && !trimLine(g.lines[used - 1]!)) used--;
+
+    const srcLines: string[][] = [];
+    let cursorRow = g.row;
+    if (g === this.primary && this.historyCount > 0) {
+      const pulled: Array<{ line: string; wrapped: boolean }> = [];
+      if (rows > oldRows && g.row === oldRows - 1) {
+        let want = rows - oldRows;
+        while (want > 0 && this.historyCount > 0) {
+          const item = this.popScrollback();
+          if (!item) break;
+          pulled.push(item);
+          want--;
+        }
+      }
+      // Pull any soft-wrapped prefix continuing into the topmost row so reflow unwraps whole lines.
+      while (this.historyCount > 0 && this.peekScrollbackWrap()) {
+        const item = this.popScrollback();
+        if (!item) break;
+        pulled.push(item);
+      }
+      for (let i = pulled.length - 1; i >= 0; i--) {
+        const item = pulled[i]!;
+        const cells = stringToCells(item.line);
+        if (item.wrapped) g.wraps.set(cells, cells.length);
+        srcLines.push(cells);
+      }
+      cursorRow += pulled.length;
+    }
+    for (let r = 0; r < used; r++) srcLines.push(g.lines[r]!);
+
     let out = blankRow(cols);
     let x = 0;
     const wrap = () => {
@@ -252,12 +345,12 @@ export class VtTracker {
       out = blankRow(cols);
       x = 0;
     };
-    for (let r = 0; r < used; r++) {
-      const old = g.lines[r]!;
+    for (let r = 0; r < srcLines.length; r++) {
+      const old = srcLines[r]!;
       const continued = g === this.primary ? g.wraps.get(old) : undefined;
       let length = continued ?? old.length;
       if (continued === undefined) while (length && old[length - 1] === ' ') length--;
-      const caret = r === g.row ? g.col + Number(g.pendingWrap) : -1;
+      const caret = r === cursorRow ? g.col + Number(g.pendingWrap) : -1;
       length = Math.max(length, caret);
       for (let c = 0; c <= length; c++) {
         const wide = old[c + 1] === '';
@@ -275,7 +368,7 @@ export class VtTracker {
         out[x++] = cell;
         if (width === 2) out[x++] = '';
       }
-      if (continued === undefined || r === used - 1) {
+      if (continued === undefined || r === srcLines.length - 1) {
         append(out);
         out = blankRow(cols);
         x = 0;
@@ -285,6 +378,8 @@ export class VtTracker {
     g.row = Math.max(0, cursor - start);
     g.col = column;
     g.pendingWrap = pending;
+    g.scrollTop = 0;
+    g.scrollBottom = Math.max(0, rows - 1);
     g.savedRow = Math.min(g.savedRow, rows - 1);
     g.savedWrap = g.savedWrap && g.savedCol === cols - 1;
     g.savedCol = Math.min(g.savedCol, cols - 1);
@@ -305,11 +400,28 @@ export class VtTracker {
       if (this.mode === ParseMode.Ground) this.handleGround(ch, code);
       else if (this.mode === ParseMode.Esc) this.handleEsc(ch, code);
       else if (this.mode === ParseMode.EscIntermediate) {
-        if (code < 0x20 || code > 0x2f) this.mode = ParseMode.Ground;
+        if (code === 0x1b) {
+          this.escInter = '';
+          this.mode = ParseMode.Esc;
+        } else if (code === 0x18 || code === 0x1a) {
+          this.escInter = '';
+          this.mode = ParseMode.Ground;
+        } else if (code < 0x20) {
+          this.handleControl(this.active(), code);
+        } else if (code >= 0x20 && code <= 0x2f) {
+          if (this.escInter.length < 4) this.escInter += ch;
+        } else {
+          if (this.escInter === '(') this.g0DecGfx = ch === '0';
+          else if (this.escInter === ')') this.g1DecGfx = ch === '0';
+          this.escInter = '';
+          this.mode = ParseMode.Ground;
+        }
       } else if (this.mode === ParseMode.Csi) {
         if (code === 0x18 || code === 0x1a || code === 0x1b) {
           this.csiBuf = '';
           this.mode = code === 0x1b ? ParseMode.Esc : ParseMode.Ground;
+        } else if (code < 0x20) {
+          this.handleControl(this.active(), code);
         } else if (code >= 0x40 && code <= 0x7e) {
           this.executeCsi(this.csiBuf, ch);
           this.csiBuf = '';
@@ -340,17 +452,111 @@ export class VtTracker {
           this.oscBuf = '';
           this.oscDropped = false;
           this.mode = ParseMode.Esc;
-          this.handleEsc(ch, code);
+          if (code !== 0x1b) this.handleEsc(ch, code);
         }
       } else if (this.mode === ParseMode.StringSkip) {
-        if (code === 0x07 || code === 0x18 || code === 0x1a) this.mode = ParseMode.Ground;
+        // DCS, SOS, PM and APC end on ST (ESC \), CAN or SUB — never BEL.
+        if (code === 0x18 || code === 0x1a) this.mode = ParseMode.Ground;
         else if (code === 0x1b) this.mode = ParseMode.StringSkipEsc;
       } else if (this.mode === ParseMode.StringSkipEsc) {
         if (ch === '\\') this.mode = ParseMode.Ground;
-        else if (code !== 0x1b) this.mode = ParseMode.StringSkip;
+        else {
+          this.mode = ParseMode.Esc;
+          if (code !== 0x1b) this.handleEsc(ch, code);
+        }
       }
     }
     return delta;
+  }
+
+  private handleControl(g: GridState, code: number): void {
+    if (code === 0x0d) {
+      g.pendingWrap = false;
+      g.col = 0;
+    } else if (code === 0x0a || code === 0x0b || code === 0x0c) {
+      g.pendingWrap = false;
+      if (this.lnm) g.col = 0;
+      this.lineFeed(g);
+    } else if (code === 0x08) {
+      g.pendingWrap = false;
+      g.col = Math.max(0, g.col - 1);
+    } else if (code === 0x09) {
+      this.tabForward(g, 1);
+    } else if (code === 0x0e) {
+      this.useG1 = true;
+    } else if (code === 0x0f) {
+      this.useG1 = false;
+    }
+  }
+
+  private tabForward(g: GridState, count: number): void {
+    if (g.pendingWrap) return;
+    for (let n = 0; n < count; n++) {
+      let next = this.cols - 1;
+      for (let c = g.col + 1; c < this.cols; c++) {
+        if (this.tabStops[c]) {
+          next = c;
+          break;
+        }
+      }
+      g.col = next;
+      if (g.col >= this.cols - 1) break;
+    }
+  }
+
+  private tabBackward(g: GridState, count: number): void {
+    if (g.pendingWrap) return;
+    for (let n = 0; n < count; n++) {
+      let prev = 0;
+      for (let c = g.col - 1; c >= 0; c--) {
+        if (this.tabStops[c]) {
+          prev = c;
+          break;
+        }
+      }
+      g.col = prev;
+      if (g.col === 0) break;
+    }
+  }
+
+  private insertBlankChars(row: string[], col: number, count: number): void {
+    if (count <= 0) return;
+    const n = Math.min(count, this.cols - col);
+    if (row[col] === '') erase(row, col, col + 1);
+    if (row[this.cols - n] === '') erase(row, this.cols - n, this.cols);
+    row.splice(col, 0, ...blankRow(n));
+    row.length = this.cols;
+  }
+
+  private writeGraphic(g: GridState, ch: string, width: number): void {
+    if (width > this.cols) {
+      // A two-cell glyph cannot fit in a one-column terminal. Ghostty writes a
+      // blank placeholder cell (wrapping first if pending) and sets pendingWrap.
+      if (g.pendingWrap) {
+        g.wraps.set(g.lines[g.row]!, this.cols);
+        g.col = 0;
+        this.lineFeed(g);
+      }
+      g.lines[g.row]![0] = ' ';
+      g.col = 0;
+      g.pendingWrap = g.autoWrap;
+      return;
+    }
+    if (g.pendingWrap || g.col + width > this.cols) {
+      if (!g.autoWrap && width > 1) return;
+      g.wraps.set(g.lines[g.row]!, g.pendingWrap ? this.cols : g.col);
+      g.col = 0;
+      this.lineFeed(g);
+    }
+    const row = g.lines[g.row]!;
+    if (g.insertMode) this.insertBlankChars(row, g.col, width);
+    if (row[g.col] === '' && g.col > 0) row[g.col - 1] = ' ';
+    if (row[g.col + width] === '') row[g.col + width] = ' ';
+    row[g.col] = ch;
+    if (width === 2) row[g.col + 1] = '';
+    g.col += width;
+    g.pendingWrap = g.autoWrap && g.col === this.cols;
+    g.col = Math.min(g.col, this.cols - 1);
   }
 
   private handleGround(ch: string, code: number): void {
@@ -359,56 +565,57 @@ export class VtTracker {
       this.mode = ParseMode.Esc;
       return;
     }
-    if (code >= 0x08 && code <= 0x0d) g.pendingWrap = false;
-    if (code === 0x0d) g.col = 0;
-    else if (code === 0x0a || code === 0x0b || code === 0x0c) this.lineFeed(g);
-    else if (code === 0x08) g.col = Math.max(0, g.col - 1);
-    else if (code === 0x09) g.col = Math.min(this.cols - 1, ((g.col >> 3) + 1) << 3);
-    else if (code >= 0x20 && code !== 0x7f) {
-      let width = code < 128 ? 1 : Bun.stringWidth(ch);
-      if (code >= 128) {
-        const line = g.lines[g.row]!;
-        let at = g.pendingWrap ? g.col : g.col - 1;
-        if (line[at] === '') at--;
-        const prev = line[at];
-        if (prev && (!width || (code >= 0x1f3fb && code <= 0x1f3ff) || prev.endsWith('\u200d'))) {
-          if (prev.length + ch.length > MAX_FIELD_LEN) return;
-          const cluster = prev + ch;
-          const wasWide = line[at + 1] === '';
-          if (wasWide || Bun.stringWidth(cluster) < 2) {
-            line[at] = cluster;
-            return;
-          }
-          // A presentation selector can widen the preceding cell. Repaint
-          // it through the same wrap and continuation logic as a wide glyph.
-          line[at] = ' ';
-          g.col = at;
-          g.pendingWrap = false;
-          ch = cluster;
-          width = 2;
-        }
-        if (!width) return;
-      }
-      if (width > this.cols) return;
-      if (g.pendingWrap || g.col + width > this.cols) {
-        if (!g.autoWrap && width > 1) return;
-        g.wraps.set(g.lines[g.row]!, g.pendingWrap ? this.cols : g.col);
-        g.col = 0;
-        this.lineFeed(g);
-      }
-      const row = g.lines[g.row]!;
-      if (row[g.col] === '' && g.col > 0) row[g.col - 1] = ' ';
-      if (row[g.col + width] === '') row[g.col + width] = ' ';
-      row[g.col] = ch;
-      if (width === 2) row[g.col + 1] = '';
-      g.col += width;
-      g.pendingWrap = g.autoWrap && g.col === this.cols;
-      g.col = Math.min(g.col, this.cols - 1);
+    if (code < 0x20) {
+      this.handleControl(g, code);
+      return;
     }
+    if (code === 0x7f) return;
+    if (code < 128) {
+      if (code >= 0x60 && code <= 0x7e && (this.useG1 ? this.g1DecGfx : this.g0DecGfx)) {
+        ch = DEC_GRAPHICS[code - 0x60]!;
+      }
+      this.lastGraphic = ch;
+      this.writeGraphic(g, ch, 1);
+      return;
+    }
+    let width = Bun.stringWidth(ch);
+    const line = g.lines[g.row]!;
+    let at = g.pendingWrap ? g.col : g.col - 1;
+    if (line[at] === '') at--;
+    const prev = line[at];
+    if (prev && (!width || code === 0x20e3 || (code >= 0x1f3fb && code <= 0x1f3ff) || prev.endsWith('\u200d'))) {
+      if (prev.length + ch.length > MAX_FIELD_LEN) return;
+      const cluster = prev + ch;
+      const wasWide = line[at + 1] === '';
+      if (wasWide || Bun.stringWidth(cluster) < 2) {
+        line[at] = cluster;
+        return;
+      }
+      // A presentation selector or enclosing keycap can widen the preceding cell.
+      // Repaint it through the same wrap and continuation logic as a wide glyph.
+      line[at] = ' ';
+      g.col = at;
+      g.pendingWrap = false;
+      ch = cluster;
+      width = 2;
+    } else {
+      if (!width) return;
+      this.lastGraphic = ch;
+    }
+    this.writeGraphic(g, ch, width);
   }
 
   private handleEsc(ch: string, code: number): void {
     const g = this.active();
+    if (code === 0x1b) return;
+    if (code === 0x18 || code === 0x1a) {
+      this.mode = ParseMode.Ground;
+      return;
+    }
+    if (code < 0x20) {
+      this.handleControl(g, code);
+      return;
+    }
     if (ch === '[') {
       this.csiBuf = '';
       this.mode = ParseMode.Csi;
@@ -424,60 +631,122 @@ export class VtTracker {
     } else if (ch === '8') {
       this.restoreCursor(g);
       this.mode = ParseMode.Ground;
+    } else if (ch === 'D') {
+      g.pendingWrap = false;
+      this.lineFeed(g);
+      this.mode = ParseMode.Ground;
+    } else if (ch === 'E') {
+      g.pendingWrap = false;
+      g.col = 0;
+      this.lineFeed(g);
+      this.mode = ParseMode.Ground;
+    } else if (ch === 'H') {
+      this.tabStops[g.col] = 1;
+      this.mode = ParseMode.Ground;
     } else if (ch === 'M') {
-      if (g.row > 0) g.row--;
-      else this.scrollDown(g, 1);
+      g.pendingWrap = false;
+      if (g.row === g.scrollTop) this.scrollDown(g, 1);
+      else if (g.row > 0) g.row--;
       this.mode = ParseMode.Ground;
     } else if (ch === 'c') {
       this.alt = null;
       this.parked = null;
       this.clearHistory();
       this.primary = makeGrid(this.cols, this.rows);
+      this.tabStops = makeTabStops(this.cols);
+      this.lnm = false;
+      this.g0DecGfx = false;
+      this.g1DecGfx = false;
+      this.useG1 = false;
+      this.lastGraphic = '';
       this.mode = ParseMode.Ground;
+    } else if (code >= 0x20 && code <= 0x2f) {
+      this.escInter = ch;
+      this.mode = ParseMode.EscIntermediate;
     } else {
-      this.mode = code >= 0x20 && code <= 0x2f ? ParseMode.EscIntermediate : ParseMode.Ground;
+      this.mode = ParseMode.Ground;
     }
   }
 
   private lineFeed(g: GridState): void {
-    if (g.row < this.rows - 1) g.row++;
-    else this.scrollUp(g, 1);
+    if (g.row === g.scrollBottom) this.scrollUp(g, 1);
+    else if (g.row < this.rows - 1) g.row++;
   }
 
   private scrollUp(g: GridState, count: number): void {
-    for (let i = 0; i < Math.min(count, this.rows); i++) {
-      const removed = g.lines.shift()!;
-      if (g === this.primary) this.pushScrollback(trimLine(removed));
+    const top = g.scrollTop;
+    const bottom = g.scrollBottom;
+    const height = bottom - top + 1;
+    const n = Math.min(count, height);
+    const fullTop = top === 0 && g === this.primary;
+    const fullScreen = top === 0 && bottom === this.rows - 1;
+    for (let i = 0; i < n; i++) {
+      const removed = fullScreen ? g.lines.shift()! : g.lines.splice(top, 1)[0]!;
+      const wrapLen = g.wraps.get(removed);
+      if (fullTop) {
+        this.pushScrollback(wrapLen !== undefined ? wrappedText(removed, wrapLen) : trimLine(removed), wrapLen !== undefined);
+      }
       g.wraps.delete(removed);
-      g.lines.push(removed.fill(' '));
+      removed.fill(' ');
+      if (fullScreen) g.lines.push(removed);
+      else g.lines.splice(bottom, 0, removed);
     }
   }
 
   private scrollDown(g: GridState, count: number): void {
-    for (let i = 0; i < Math.min(count, this.rows); i++) {
-      const removed = g.lines.pop()!;
+    const top = g.scrollTop;
+    const bottom = g.scrollBottom;
+    const height = bottom - top + 1;
+    const n = Math.min(count, height);
+    const fullScreen = top === 0 && bottom === this.rows - 1;
+    for (let i = 0; i < n; i++) {
+      const removed = fullScreen ? g.lines.pop()! : g.lines.splice(bottom, 1)[0]!;
       g.wraps.delete(removed);
-      g.lines.unshift(removed.fill(' '));
+      removed.fill(' ');
+      if (fullScreen) g.lines.unshift(removed);
+      else g.lines.splice(top, 0, removed);
     }
   }
 
-  private pushScrollback(line: string): void {
+  private pushScrollback(line: string, wrapped = false): void {
     const bytes = Buffer.byteLength(line, 'utf8') + 1;
     while (this.historyCount && (this.historyCount === MAX_SCROLLBACK_LINES || this.scrollbackBytes + bytes > MAX_SCROLLBACK_BYTES)) {
       const dropped = this.scrollback[this.historyStart]!;
       this.scrollbackBytes -= Buffer.byteLength(dropped, 'utf8') + 1;
       this.scrollback[this.historyStart] = '';
+      this.scrollbackWrap[this.historyStart] = false;
       this.historyStart = (this.historyStart + 1) % MAX_SCROLLBACK_LINES;
       this.historyCount--;
     }
     if (bytes > MAX_SCROLLBACK_BYTES) return;
-    this.scrollback[(this.historyStart + this.historyCount) % MAX_SCROLLBACK_LINES] = line;
+    const idx = (this.historyStart + this.historyCount) % MAX_SCROLLBACK_LINES;
+    this.scrollback[idx] = line;
+    this.scrollbackWrap[idx] = wrapped;
     this.historyCount++;
     this.scrollbackBytes += bytes;
   }
 
+  private peekScrollbackWrap(): boolean {
+    if (!this.historyCount) return false;
+    const idx = (this.historyStart + this.historyCount - 1) % MAX_SCROLLBACK_LINES;
+    return this.scrollbackWrap[idx] === true;
+  }
+
+  private popScrollback(): { line: string; wrapped: boolean } | null {
+    if (!this.historyCount) return null;
+    const idx = (this.historyStart + this.historyCount - 1) % MAX_SCROLLBACK_LINES;
+    const line = this.scrollback[idx]!;
+    const wrapped = this.scrollbackWrap[idx] === true;
+    this.scrollback[idx] = '';
+    this.scrollbackWrap[idx] = false;
+    this.historyCount--;
+    this.scrollbackBytes = Math.max(0, this.scrollbackBytes - (Buffer.byteLength(line, 'utf8') + 1));
+    return { line, wrapped };
+  }
+
   private clearHistory() {
     this.scrollback.length = 0;
+    this.scrollbackWrap.length = 0;
     this.historyStart = this.historyCount = this.scrollbackBytes = 0;
   }
 
@@ -485,25 +754,30 @@ export class VtTracker {
     g.savedRow = g.row;
     g.savedCol = g.col;
     g.savedWrap = g.pendingWrap;
+    g.savedOrigin = g.originMode;
   }
 
   private restoreCursor(g: GridState) {
-    g.row = g.savedRow;
-    g.col = g.savedCol;
-    g.pendingWrap = g.savedWrap;
+    g.row = Math.min(g.savedRow, this.rows - 1);
+    g.col = Math.min(g.savedCol, this.cols - 1);
+    g.pendingWrap = g.savedWrap && g.col === this.cols - 1;
+    g.originMode = g.savedOrigin;
   }
 
   private switchScreen(mode: number, on: boolean) {
     const from = this.active();
     if (on) {
+      if (mode === 1049 && !this.alt) this.saveCursor(this.primary);
       this.alt = mode === 1049 ? makeGrid(this.cols, this.rows) : (this.alt ?? this.parked ?? makeGrid(this.cols, this.rows));
       this.parked = null;
     } else {
       if (!this.alt) return;
       this.parked = mode === 1047 ? null : this.alt;
       this.alt = null;
-      // 1049 restores the primary cursor, including any pending wrap.
-      if (mode === 1049) return;
+      if (mode === 1049) {
+        this.restoreCursor(this.primary);
+        return;
+      }
     }
     const to = this.active();
     to.row = from.row;
@@ -514,18 +788,46 @@ export class VtTracker {
 
   private executeCsi(raw: string, final: string): void {
     const g = this.active();
-    if (raw.startsWith('?')) {
+    // Parse VT500 CSI structure: optional private prefix (<=>?), parameter bytes (0-9;:),
+    // optional intermediate bytes (0x20..0x2f). Never strip private prefixes or
+    // intermediates onto unrelated standard CSI handlers (e.g. Kitty `CSI > 1 u` vs `CSI u`).
+    let idx = 0;
+    let prefix = '';
+    if (idx < raw.length) {
+      const c = raw.charCodeAt(idx);
+      if (c >= 0x3c && c <= 0x3f) {
+        prefix = raw[idx++]!;
+      }
+    }
+    const paramStart = idx;
+    while (idx < raw.length) {
+      const c = raw.charCodeAt(idx);
+      if (c >= 0x30 && c <= 0x3b) idx++;
+      else break;
+    }
+    const paramStr = raw.slice(paramStart, idx);
+    const interStart = idx;
+    while (idx < raw.length) {
+      const c = raw.charCodeAt(idx);
+      if (c >= 0x20 && c <= 0x2f) idx++;
+      else return; // Malformed byte inside CSI.
+    }
+    const inter = raw.slice(interStart);
+
+    if (prefix === '?' && inter === '') {
       if (final === 'h' || final === 'l') {
         const on = final === 'h';
-        for (const m of raw
-          .slice(1)
-          .split(';')
-          .map((s) => Number.parseInt(s, 10))) {
+        for (const m of paramStr.split(';').map((s) => Number.parseInt(s, 10))) {
           const grid = this.active();
           if (m === 1049 || m === 1047 || m === 47) this.switchScreen(m, on);
           else if (m === 1048) {
             if (on) this.saveCursor(grid);
             else this.restoreCursor(grid);
+          } else if (m === 6) {
+            grid.originMode = on;
+            grid.row = on ? grid.scrollTop : 0;
+            grid.col = 0;
+            grid.pendingWrap = false;
           } else if (m === 7) {
             grid.autoWrap = on;
             grid.pendingWrap = false;
@@ -534,8 +836,25 @@ export class VtTracker {
       }
       return;
     }
-    const clean = raw.replace(/^[^0-9;]*/, '');
-    const nums = clean === '' ? [] : clean.split(';').map((s) => (s === '' ? 0 : Number.parseInt(s, 10) || 0));
+    if (prefix === '' && inter === '!' && final === 'p') {
+      // DECSTR: soft terminal reset (preserves current cursor position).
+      g.scrollTop = 0;
+      g.scrollBottom = Math.max(0, this.rows - 1);
+      g.originMode = false;
+      g.autoWrap = true;
+      g.insertMode = false;
+      g.savedRow = 0;
+      g.savedCol = 0;
+      g.savedWrap = false;
+      g.savedOrigin = false;
+      this.g0DecGfx = false;
+      this.g1DecGfx = false;
+      this.useG1 = false;
+      return;
+    }
+    if (prefix !== '' || inter !== '') return;
+
+    const nums = paramStr === '' ? [] : paramStr.split(';').map((s) => (s === '' ? 0 : Number.parseInt(s, 10) || 0));
     const p1 = (def: number) => (nums[0] && nums[0] > 0 ? nums[0] : def);
     const p2 = (def: number) => (nums[1] && nums[1] > 0 ? nums[1] : def);
     const row = g.lines[g.row]!;
@@ -544,26 +863,67 @@ export class VtTracker {
       if (g === this.primary) this.clearHistory();
       return;
     }
-    if ('ABCDEFGdfHJKLMP@XSTu'.includes(final)) g.pendingWrap = false;
-    if (final === 'J' || final === 'K') g.wraps.delete(row);
-    if (final === 'A') g.row = Math.max(0, g.row - p1(1));
-    else if (final === 'B') g.row = Math.min(this.rows - 1, g.row + p1(1));
-    else if (final === 'C') g.col = Math.min(this.cols - 1, g.col + p1(1));
-    else if (final === 'D') g.col = Math.max(0, g.col - p1(1));
-    else if (final === 'E') {
-      g.row = Math.min(this.rows - 1, g.row + p1(1));
+    if ('ABCDEFG`adefHJKLMP@XSTru'.includes(final)) g.pendingWrap = false;
+    if (final === 'h' || final === 'l') {
+      const on = final === 'h';
+      for (const m of nums) {
+        if (m === 4) g.insertMode = on;
+        else if (m === 20) this.lnm = on;
+      }
+    } else if (final === 'A') {
+      const minRow = g.row >= g.scrollTop ? g.scrollTop : 0;
+      g.row = Math.max(minRow, g.row - p1(1));
+    } else if (final === 'B' || final === 'e') {
+      const maxRow = g.row <= g.scrollBottom ? g.scrollBottom : this.rows - 1;
+      g.row = Math.min(maxRow, g.row + p1(1));
+    } else if (final === 'C' || final === 'a') {
+      g.col = Math.min(this.cols - 1, g.col + p1(1));
+    } else if (final === 'D') {
+      g.col = Math.max(0, g.col - p1(1));
+    } else if (final === 'E') {
+      const maxRow = g.row <= g.scrollBottom ? g.scrollBottom : this.rows - 1;
+      g.row = Math.min(maxRow, g.row + p1(1));
       g.col = 0;
     } else if (final === 'F') {
-      g.row = Math.max(0, g.row - p1(1));
+      const minRow = g.row >= g.scrollTop ? g.scrollTop : 0;
+      g.row = Math.max(minRow, g.row - p1(1));
       g.col = 0;
-    } else if (final === 'G') g.col = Math.max(0, Math.min(this.cols - 1, p1(1) - 1));
-    else if (final === 'd') g.row = Math.max(0, Math.min(this.rows - 1, p1(1) - 1));
-    else if (final === 'H' || final === 'f') {
-      g.row = Math.max(0, Math.min(this.rows - 1, p1(1) - 1));
+    } else if (final === 'G' || final === '`') {
+      g.col = Math.max(0, Math.min(this.cols - 1, p1(1) - 1));
+    } else if (final === 'd') {
+      const targetRow = g.originMode ? Math.min(g.scrollBottom, g.scrollTop + p1(1) - 1) : Math.min(this.rows - 1, p1(1) - 1);
+      g.row = Math.max(0, targetRow);
+    } else if (final === 'H' || final === 'f') {
+      const targetRow = g.originMode ? Math.min(g.scrollBottom, g.scrollTop + p1(1) - 1) : Math.min(this.rows - 1, p1(1) - 1);
+      g.row = Math.max(0, targetRow);
       g.col = Math.max(0, Math.min(this.cols - 1, p2(1) - 1));
+    } else if (final === 'I') {
+      this.tabForward(g, p1(1));
+    } else if (final === 'Z') {
+      this.tabBackward(g, p1(1));
+    } else if (final === 'g') {
+      const mode = nums[0] ?? 0;
+      if (mode === 0) this.tabStops[g.col] = 0;
+      else if (mode === 3) this.tabStops.fill(0);
+    } else if (final === 'b') {
+      if (this.lastGraphic) {
+        const repeat = Math.min(p1(1), this.cols * this.rows);
+        const w = this.lastGraphic.codePointAt(0)! < 128 ? 1 : Bun.stringWidth(this.lastGraphic);
+        if (w > 0) for (let i = 0; i < repeat; i++) this.writeGraphic(g, this.lastGraphic, w);
+      }
+    } else if (final === 'r') {
+      const top = Math.max(0, p1(1) - 1);
+      const bottom = Math.min(this.rows - 1, (nums[1] && nums[1] > 0 ? nums[1] : this.rows) - 1);
+      if (top < bottom) {
+        g.scrollTop = top;
+        g.scrollBottom = bottom;
+        g.row = g.originMode ? top : 0;
+        g.col = 0;
+      }
     } else if (final === 'J') {
       const mode = nums[0] ?? 0;
       if (mode === 0) {
+        g.wraps.delete(row);
         erase(row, g.col, this.cols);
         for (let r = g.row + 1; r < this.rows; r++) g.lines[r] = blankRow(this.cols);
       } else if (mode === 1) {
@@ -574,34 +934,43 @@ export class VtTracker {
       }
     } else if (final === 'K') {
       const mode = nums[0] ?? 0;
+      if (mode !== 1) g.wraps.delete(row);
       const start = mode === 0 ? g.col : 0;
       const end = mode === 1 ? Math.min(g.col + 1, this.cols) : this.cols;
       erase(row, start, end);
     } else if (final === 'L') {
-      for (let i = 0; i < Math.min(p1(1), this.rows - g.row); i++) {
-        g.lines.pop();
-        g.lines.splice(g.row, 0, blankRow(this.cols));
+      if (g.row >= g.scrollTop && g.row <= g.scrollBottom) {
+        const n = Math.min(p1(1), g.scrollBottom - g.row + 1);
+        for (let i = 0; i < n; i++) {
+          const removed = g.lines.splice(g.scrollBottom, 1)[0]!;
+          g.wraps.delete(removed);
+          g.lines.splice(g.row, 0, blankRow(this.cols));
+        }
       }
     } else if (final === 'M') {
-      const n = Math.min(p1(1), this.rows - g.row);
-      g.lines.splice(g.row, n);
-      for (let i = 0; i < n; i++) g.lines.push(blankRow(this.cols));
+      if (g.row >= g.scrollTop && g.row <= g.scrollBottom) {
+        const n = Math.min(p1(1), g.scrollBottom - g.row + 1);
+        const removed = g.lines.splice(g.row, n);
+        for (const r of removed) g.wraps.delete(r);
+        for (let i = 0; i < n; i++) g.lines.splice(g.scrollBottom - n + 1 + i, 0, blankRow(this.cols));
+      }
     } else if (final === 'P') {
+      g.wraps.delete(row);
       const n = Math.min(p1(1), this.cols - g.col);
       erase(row, g.col, g.col + n);
       row.splice(g.col, n);
       for (let i = 0; i < n; i++) row.push(' ');
     } else if (final === '@') {
-      if (row[g.col] === '') erase(row, g.col, g.col + 1);
-      const count = Math.min(p1(1), this.cols - g.col);
-      if (row[this.cols - count] === '') erase(row, this.cols - count, this.cols);
-      row.splice(g.col, 0, ...blankRow(count));
-      row.length = this.cols;
+      this.insertBlankChars(row, g.col, p1(1));
     } else if (final === 'X') {
+      g.wraps.delete(row);
       erase(row, g.col, Math.min(this.cols, g.col + p1(1)));
-    } else if (final === 'S') this.scrollUp(g, p1(1));
-    else if (final === 'T') this.scrollDown(g, p1(1));
-    else if (final === 's') {
+    } else if (final === 'S') {
+      this.scrollUp(g, p1(1));
+    } else if (final === 'T') {
+      // CSI Ps;Ps;Ps;Ps;Ps T is highlight mouse tracking, not Scroll Down.
+      if (nums.length <= 1) this.scrollDown(g, p1(1));
+    } else if (final === 's') {
       this.saveCursor(g);
     } else if (final === 'u') {
       this.restoreCursor(g);
@@ -675,7 +1044,7 @@ export class VtTracker {
     const start = (this.historyStart + this.historyCount - count) % MAX_SCROLLBACK_LINES;
     const lines = this.scrollback.slice(start, start + count);
     if (lines.length < count) lines.push(...this.scrollback.slice(0, count - lines.length));
-    const hist = lines.join('\n');
+    const hist = lines.map((l) => l.trimEnd()).join('\n');
     return screen ? `${hist}\n${screen}` : hist;
   }
 

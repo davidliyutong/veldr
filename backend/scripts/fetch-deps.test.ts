@@ -1,12 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import * as tar from 'tar';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SLUG } from '../shared/lib/brand.ts';
 import { tempDir } from '../shared/testdata/tempdir.ts';
 import type { DownloadTransport } from './download.ts';
+import { createTestRepo } from './test-repo.ts';
 import {
   AI_RUNTIME,
   AI_RUNTIME_PLATFORMS,
@@ -187,167 +187,157 @@ describe('submodule release pins', () => {
   });
 
   test('stageDeps and checkDeps verify core submodules and ai-runtime dirs/archives offline', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'deps-check-'));
-    try {
-      const cacheDir = join(root, 'dist', 'deps', 'cache');
-      mkdirSync(cacheDir, { recursive: true });
+    const repo = createTestRepo({}, { prefix: 'deps-check-', dirs: ['dist/deps/cache'] });
+    const { root } = repo;
+    const cacheDir = repo.path('dist', 'deps', 'cache');
 
-      const vtTgz = await makeTarGz({
-        'ghostty-vt.wasm': new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]),
-        LICENSE: 'MIT\n',
-      });
-      const encFiles: Record<string, string | Uint8Array> = { encoder: new Uint8Array([1, 2, 3]) };
-      for (const lic of ENCODER_LICENSES) encFiles[lic] = `license ${lic}\n`;
-      // One archive per platform, glibc's and musl's.
-      const encs = Object.fromEntries(
-        await Promise.all(
-          ENCODER_PLATFORMS.map(async (p, i) => [p, await makeTarGz({ ...encFiles, encoder: new Uint8Array([i, i, i]) })] as const),
-        ),
-      );
-      const aiMac = await makeTarGz({
-        'veldr-llama-worker': new Uint8Array([0xcf, 0xfa, 0xed, 0xfe, 1]),
-        'veldr-speech-worker': new Uint8Array([0xcf, 0xfa, 0xed, 0xfe, 2]),
-        LICENSE: 'MIT\n',
-        'THIRD_PARTY_NOTICES.txt': 'llama.cpp + sherpa-onnx\n',
-      });
+    const vtTgz = await makeTarGz({
+      'ghostty-vt.wasm': new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]),
+      LICENSE: 'MIT\n',
+    });
+    const encFiles: Record<string, string | Uint8Array> = { encoder: new Uint8Array([1, 2, 3]) };
+    for (const lic of ENCODER_LICENSES) encFiles[lic] = `license ${lic}\n`;
+    // One archive per platform, glibc's and musl's.
+    const encs = Object.fromEntries(
+      await Promise.all(
+        ENCODER_PLATFORMS.map(async (p, i) => [p, await makeTarGz({ ...encFiles, encoder: new Uint8Array([i, i, i]) })] as const),
+      ),
+    );
+    const aiMac = await makeTarGz({
+      'veldr-llama-worker': new Uint8Array([0xcf, 0xfa, 0xed, 0xfe, 1]),
+      'veldr-speech-worker': new Uint8Array([0xcf, 0xfa, 0xed, 0xfe, 2]),
+      LICENSE: 'MIT\n',
+      'THIRD_PARTY_NOTICES.txt': 'llama.cpp + sherpa-onnx\n',
+    });
 
-      const submodules: Record<SubmoduleKind, SubmoduleRelease> = {
-        vt: { repo: 'veldr-vt', version: '0.1.0', artifacts: { wasm: { name: 'vt.tar.gz', sha256: sha256(vtTgz) } } },
-        encoder: {
-          repo: 'veldr-encoder',
-          version: '0.1.0',
-          artifacts: Object.fromEntries(ENCODER_PLATFORMS.map((p) => [p, { name: `enc-${p}.tar.gz`, sha256: sha256(encs[p]!) }])),
+    const submodules: Record<SubmoduleKind, SubmoduleRelease> = {
+      vt: { repo: 'veldr-vt', version: '0.1.0', artifacts: { wasm: { name: 'vt.tar.gz', sha256: sha256(vtTgz) } } },
+      encoder: {
+        repo: 'veldr-encoder',
+        version: '0.1.0',
+        artifacts: Object.fromEntries(ENCODER_PLATFORMS.map((p) => [p, { name: `enc-${p}.tar.gz`, sha256: sha256(encs[p]!) }])),
+      },
+      'ai-runtime': {
+        repo: 'veldr-ai-runtime',
+        version: '0.1.0',
+        artifacts: {
+          'darwin-arm64': { name: 'veldr-ai-runtime-darwin-arm64.tar.gz', sha256: sha256(aiMac) },
         },
-        'ai-runtime': {
-          repo: 'veldr-ai-runtime',
-          version: '0.1.0',
-          artifacts: {
-            'darwin-arm64': { name: 'veldr-ai-runtime-darwin-arm64.tar.gz', sha256: sha256(aiMac) },
-          },
-        },
-      };
+      },
+    };
 
-      const seed = (rel: SubmoduleRelease, key: string, bytes: Uint8Array) => {
-        const a = rel.artifacts[key]!;
-        writeFileSync(join(cacheDir, `${rel.repo}-v${rel.version}-${a.name}`), bytes);
-      };
-      seed(submodules.vt, 'wasm', vtTgz);
-      for (const p of ENCODER_PLATFORMS) seed(submodules.encoder, p, encs[p]!);
+    const seed = (rel: SubmoduleRelease, key: string, bytes: Uint8Array) => {
+      const a = rel.artifacts[key]!;
+      writeFileSync(join(cacheDir, `${rel.repo}-v${rel.version}-${a.name}`), bytes);
+    };
+    seed(submodules.vt, 'wasm', vtTgz);
+    for (const p of ENCODER_PLATFORMS) seed(submodules.encoder, p, encs[p]!);
 
-      // Core staging + checkDeps passes without downloading ai-runtime when not staged on disk.
-      const blocked = async () => {
-        throw new Error('unexpected network call');
-      };
-      const offline = { lookup: blocked, fetch: blocked };
-      const local = { repoRoot: root, submodules };
-      await stageDeps(['vt', 'encoder'], { ...local, quiet: true, transport: offline });
-      await checkDeps(local);
+    // Core staging + checkDeps passes without downloading ai-runtime when not staged on disk.
+    const blocked = async () => {
+      throw new Error('unexpected network call');
+    };
+    const offline = { lookup: blocked, fetch: blocked };
+    const local = { repoRoot: root, submodules };
+    await stageDeps(['vt', 'encoder'], { ...local, quiet: true, transport: offline });
+    await checkDeps(local);
 
-      // A missing archive makes --check fail locally even if the stamp is
-      // current. Re-staging repairs only that cache entry.
-      const vt = submodules.vt;
-      const wasm = vt.artifacts.wasm!;
-      const cache = join(cacheDir, `${vt.repo}-v${vt.version}-${wasm.name}`);
-      const restore = streamSource(depUrlOf(vt, wasm), vtTgz);
-      rmSync(cache);
-      await expect(checkDeps(local)).rejects.toThrow('make deps');
-      await stageDeps(['vt', 'encoder'], { ...local, quiet: true, transport: restore.transport });
-      expect(restore.calls).toEqual([depUrlOf(vt, wasm)]);
-      await checkDeps(local);
+    // A missing archive makes --check fail locally even if the stamp is
+    // current. Re-staging repairs only that cache entry.
+    const vt = submodules.vt;
+    const wasm = vt.artifacts.wasm!;
+    const cache = join(cacheDir, `${vt.repo}-v${vt.version}-${wasm.name}`);
+    const restore = streamSource(depUrlOf(vt, wasm), vtTgz);
+    rmSync(cache);
+    await expect(checkDeps(local)).rejects.toThrow('make deps');
+    await stageDeps(['vt', 'encoder'], { ...local, quiet: true, transport: restore.transport });
+    expect(restore.calls).toEqual([depUrlOf(vt, wasm)]);
+    await checkDeps(local);
 
-      // Stage ai-runtime via streamed local mock fetch into dist/deps/ai-runtime/darwin-arm64.
-      const aiUrl = depUrlOf(submodules['ai-runtime'], submodules['ai-runtime'].artifacts['darwin-arm64']!);
-      const aiMock = streamSource(aiUrl, aiMac);
-      await stageDeps(['ai-runtime'], {
-        repoRoot: root,
-        submodules,
-        aiRuntimePlatforms: 'darwin-arm64',
-        quiet: true,
-        transport: aiMock.transport,
-      });
-      expect(aiMock.calls).toEqual([aiUrl]);
-      // Stamp stays beside <plat>/, never inside it (keeps Contents/Helpers/ai-runtime clean for macOS codesign).
-      const stagedEntries = readdirSync(join(root, 'dist', 'deps', 'ai-runtime', 'darwin-arm64')).sort();
-      expect(stagedEntries).toEqual(['LICENSE', 'THIRD_PARTY_NOTICES.txt', 'veldr-llama-worker', 'veldr-speech-worker']);
-      expect(existsSync(join(root, 'dist', 'deps', 'ai-runtime', '.staged-darwin-arm64.json'))).toBe(true);
-      await checkDeps(local);
+    // Stage ai-runtime via streamed local mock fetch into dist/deps/ai-runtime/darwin-arm64.
+    const aiUrl = depUrlOf(submodules['ai-runtime'], submodules['ai-runtime'].artifacts['darwin-arm64']!);
+    const aiMock = streamSource(aiUrl, aiMac);
+    await stageDeps(['ai-runtime'], {
+      repoRoot: root,
+      submodules,
+      aiRuntimePlatforms: 'darwin-arm64',
+      quiet: true,
+      transport: aiMock.transport,
+    });
+    expect(aiMock.calls).toEqual([aiUrl]);
+    // Stamp stays beside <plat>/, never inside it (keeps Contents/Helpers/ai-runtime clean for macOS codesign).
+    const stagedEntries = readdirSync(repo.path('dist', 'deps', 'ai-runtime', 'darwin-arm64')).sort();
+    expect(stagedEntries).toEqual(['LICENSE', 'THIRD_PARTY_NOTICES.txt', 'veldr-llama-worker', 'veldr-speech-worker']);
+    expect(existsSync(repo.path('dist', 'deps', 'ai-runtime', '.staged-darwin-arm64.json'))).toBe(true);
+    await checkDeps(local);
 
-      // Tampering with or injecting a file in staged ai-runtime fails checkDeps; re-staging restores it.
-      writeFileSync(join(root, 'dist', 'deps', 'ai-runtime', 'darwin-arm64', 'extra.txt'), 'injected');
-      await expect(checkDeps(local)).rejects.toThrow(/dist\/deps\/ai-runtime\/darwin-arm64 does not match/);
-      await stageDeps(['ai-runtime'], {
-        repoRoot: root,
-        submodules,
-        aiRuntimePlatforms: 'darwin-arm64',
-        quiet: true,
-        transport: offline,
-      });
-      await checkDeps(local);
+    // Tampering with or injecting a file in staged ai-runtime fails checkDeps; re-staging restores it.
+    repo.write('dist/deps/ai-runtime/darwin-arm64/extra.txt', 'injected');
+    await expect(checkDeps(local)).rejects.toThrow(/dist\/deps\/ai-runtime\/darwin-arm64 does not match/);
+    await stageDeps(['ai-runtime'], {
+      repoRoot: root,
+      submodules,
+      aiRuntimePlatforms: 'darwin-arm64',
+      quiet: true,
+      transport: offline,
+    });
+    await checkDeps(local);
 
-      // --archives-only stages verified archive without re-downloading.
-      await stageDeps(['ai-runtime'], {
-        repoRoot: root,
-        submodules,
-        aiRuntimePlatforms: 'darwin-arm64',
-        archivesOnly: true,
-        quiet: true,
-        transport: offline,
-      });
-      const stagedArchive = join(root, 'dist', 'deps', 'ai-runtime-archives', `${SLUG}-ai-runtime-darwin-arm64.tar.gz`);
-      expect(readFileSync(stagedArchive)).toEqual(Buffer.from(aiMac));
-      await checkDeps(local);
+    // --archives-only stages verified archive without re-downloading.
+    await stageDeps(['ai-runtime'], {
+      repoRoot: root,
+      submodules,
+      aiRuntimePlatforms: 'darwin-arm64',
+      archivesOnly: true,
+      quiet: true,
+      transport: offline,
+    });
+    const stagedArchive = repo.path('dist', 'deps', 'ai-runtime-archives', `${SLUG}-ai-runtime-darwin-arm64.tar.gz`);
+    expect(readFileSync(stagedArchive)).toEqual(Buffer.from(aiMac));
+    await checkDeps(local);
 
-      // Corrupt staged archive fails checkDeps.
-      writeFileSync(stagedArchive, 'corrupt');
-      await expect(checkDeps(local)).rejects.toThrow(/ai-runtime-archives/);
-      rmSync(stagedArchive);
+    // Corrupt staged archive fails checkDeps.
+    writeFileSync(stagedArchive, 'corrupt');
+    await expect(checkDeps(local)).rejects.toThrow(/ai-runtime-archives/);
+    rmSync(stagedArchive);
 
-      // Corrupt vt wasm -> fails checkDeps; re-staging restores it.
-      writeFileSync(join(root, 'packages', 'terminal', 'src', 'vt', 'ghostty-vt.wasm'), 'corrupted');
-      await expect(checkDeps(local)).rejects.toThrow(/ghostty-vt\.wasm does not match/);
-      rmSync(join(root, 'dist', 'deps', '.staged-vt.json'), { force: true });
-      await stageDeps(['vt'], { repoRoot: root, submodules, quiet: true, transport: offline });
-      await checkDeps(local);
+    // Corrupt vt wasm -> fails checkDeps; re-staging restores it.
+    repo.write('packages/terminal/src/vt/ghostty-vt.wasm', 'corrupted');
+    await expect(checkDeps(local)).rejects.toThrow(/ghostty-vt\.wasm does not match/);
+    rmSync(repo.path('dist', 'deps', '.staged-vt.json'), { force: true });
+    await stageDeps(['vt'], { repoRoot: root, submodules, quiet: true, transport: offline });
+    await checkDeps(local);
 
-      // Remove vt wasm -> fails checkDeps offline immediately.
-      rmSync(join(root, 'packages', 'terminal', 'src', 'vt', 'ghostty-vt.wasm'));
-      await expect(checkDeps(local)).rejects.toThrow(/ghostty-vt\.wasm is missing/);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+    // Remove vt wasm -> fails checkDeps offline immediately.
+    rmSync(repo.path('packages', 'terminal', 'src', 'vt', 'ghostty-vt.wasm'));
+    await expect(checkDeps(local)).rejects.toThrow(/ghostty-vt\.wasm is missing/);
   });
 
   test.skipIf(process.platform === 'win32')('stageDeps rejects an ai-runtime archive containing a symlink escaping destDir', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'deps-symlink-'));
-    try {
-      const src = join(root, 'src');
-      mkdirSync(src, { recursive: true });
-      writeFileSync(join(src, 'LICENSE'), 'MIT\n');
-      symlinkSync('../../outside', join(src, 'escape'));
-      const badTgzPath = join(root, 'bad.tar.gz');
-      await tar.create({ gzip: true, cwd: src, file: badTgzPath }, ['.']);
-      const badBytes = readFileSync(badTgzPath);
+    const repo = createTestRepo({ 'src/LICENSE': 'MIT\n' }, { prefix: 'deps-symlink-' });
+    const src = repo.path('src');
+    symlinkSync('../../outside', join(src, 'escape'));
+    const badTgzPath = repo.path('bad.tar.gz');
+    await tar.create({ gzip: true, cwd: src, file: badTgzPath }, ['.']);
+    const badBytes = readFileSync(badTgzPath);
 
-      const rel: SubmoduleRelease = {
-        repo: 'veldr-ai-runtime',
-        version: '0.1.0',
-        artifacts: { 'darwin-arm64': { name: 'bad.tar.gz', sha256: sha256(badBytes) } },
-      };
-      const submodules: Record<SubmoduleKind, SubmoduleRelease> = { ...ALL_SUBMODULES, 'ai-runtime': rel };
-      const mock = streamSource(depUrlOf(rel, rel.artifacts['darwin-arm64']!), badBytes);
-      await expect(
-        stageDeps(['ai-runtime'], {
-          repoRoot: root,
-          submodules,
-          aiRuntimePlatforms: 'darwin-arm64',
-          quiet: true,
-          transport: mock.transport,
-        }),
-      ).rejects.toThrow(/escapes extraction root/);
-      expect(existsSync(join(root, 'dist', 'deps', 'ai-runtime', 'darwin-arm64'))).toBe(false);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+    const rel: SubmoduleRelease = {
+      repo: 'veldr-ai-runtime',
+      version: '0.1.0',
+      artifacts: { 'darwin-arm64': { name: 'bad.tar.gz', sha256: sha256(badBytes) } },
+    };
+    const submodules: Record<SubmoduleKind, SubmoduleRelease> = { ...ALL_SUBMODULES, 'ai-runtime': rel };
+    const mock = streamSource(depUrlOf(rel, rel.artifacts['darwin-arm64']!), badBytes);
+    await expect(
+      stageDeps(['ai-runtime'], {
+        repoRoot: repo.root,
+        submodules,
+        aiRuntimePlatforms: 'darwin-arm64',
+        quiet: true,
+        transport: mock.transport,
+      }),
+    ).rejects.toThrow(/escapes extraction root/);
+    expect(existsSync(repo.path('dist', 'deps', 'ai-runtime', 'darwin-arm64'))).toBe(false);
   });
 
   test('scripts/desktop.sh has no sibling ../*-ai-runtime probe and delegates auto-fetch to fetch-deps.ts', () => {

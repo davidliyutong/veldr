@@ -26,11 +26,12 @@ import {
   type TrackedBrowserViewHandle,
   type TrackedBrowserViewSummary,
 } from './browser/hostTypes';
-import { BrowserSessionPolicy, clearSiteData } from './browser/sessionPolicy';
+import { BrowserSessionPolicy } from './browser/sessionPolicy';
 import { pushNavState, wireBrowserWebContents, type BrowserViewWiringContext } from './browser/viewWiring';
 import {
   BROWSER_PARTITION,
   browserViewPreferences,
+  isValidProfileId,
   popupGate,
   PROFILE_PARTITION_PREFIX,
   safeWebUrl,
@@ -104,15 +105,16 @@ export class BrowserHost extends NativeViewHost<BrowserWebContentsViewLike, Brow
     for (const entry of toDestroy) this.release(entry, 'close');
   }
 
-  async clearProfile(profileId: string): Promise<void> {
+  async clearProfile(profileId: string): Promise<boolean> {
     this.disableProfile(profileId);
-    await this.sessions.clearProfileSession(profileId);
+    return this.sessions.clearProfileSession(profileId);
   }
 
   /** Clears site storage & cache for `profileId` (`''` for Default) and unloads
    * hidden views / reloads visible views in that partition so in-memory state
    * cannot re-persist cleared data. */
   async clearPartitionData(profileId: string): Promise<boolean> {
+    if (profileId !== '' && !isValidProfileId(profileId)) return false;
     const targetProfile = profileId === '' ? undefined : profileId;
     const partition = profileId === '' ? BROWSER_PARTITION : `${PROFILE_PARTITION_PREFIX}${profileId}`;
     const visibleToReload: BrowserViewEntry[] = [];
@@ -125,7 +127,7 @@ export class BrowserHost extends NativeViewHost<BrowserWebContentsViewLike, Brow
         visibleToReload.push(entry);
       }
     }
-    const cleared = await clearSiteData(this.deps.getSession(partition));
+    const cleared = await this.sessions.clearPartitionSession(partition);
     for (const entry of visibleToReload) {
       if (!entry.life.view || entry.life.view.webContents.isDestroyed()) continue;
       if (entry.life.kind === 'frozen') await this.unfreezeEntry(entry);

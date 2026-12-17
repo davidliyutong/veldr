@@ -36,6 +36,8 @@ export function sources(dir) {
       if (existsSync(entry)) out.push(...sources(entry));
       const contract = join(packages, id, 'shared/contract.ts');
       if (existsSync(contract)) out.push(contract);
+      const desktopContract = join(packages, id, 'desktop/contract.ts');
+      if (existsSync(desktopContract)) out.push(desktopContract);
     }
   }
   return out;

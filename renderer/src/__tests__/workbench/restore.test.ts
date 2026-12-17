@@ -13,16 +13,19 @@ import {
   takeResume,
 } from '../../core/restore';
 import { FakeHub, settle } from '../fakeTerms';
+import { layoutOf as makeLayout, viewTab, workspaceOf } from '../layoutFixtures';
 
 afterEach(() => {
   vi.useRealTimers();
 });
 
-const layoutOf = (...leaves: L.TerminalLeaf[]): L.Layout => ({
-  version: 2,
-  workspaces: [{ id: 'wwwwwwww', name: '', cwd: '', tabs: leaves.map((leaf) => ({ root: leaf, focused: leaf.terminal })), selected: 0 }],
-  selected: 0,
-});
+const layoutOf = (...leaves: L.TerminalLeaf[]): L.Layout =>
+  makeLayout(
+    workspaceOf(
+      leaves.map((leaf) => ({ root: leaf, focused: leaf.terminal })),
+      { name: '' },
+    ),
+  );
 const leaves = (l: L.Layout) => l.workspaces.flatMap((w) => w.tabs.flatMap((t) => L.leavesOf(t.root)));
 const never = () => false;
 /** A terminal's pane, attached, that records what is typed into it. */
@@ -342,23 +345,16 @@ describe('restore', () => {
     const S1 = '0b6f5c1e-8d3a-4c2b-9e1f-2a3b4c5d6e7f';
     const editorLeaf: L.PluginLeaf = { view: { id: 'e1', plugin: 'files', kind: 'editor', path: '/srv/proj/a.ts' } };
     const previewLeaf: L.PreviewLeaf = { preview: { id: 'p1', path: '/srv/proj/README.md' } };
-    const initial: L.Layout = {
-      version: 2,
-      workspaces: [
-        {
-          id: 'w1',
-          name: 'proj',
-          cwd: '/srv/proj',
-          tabs: [
-            { root: { terminal: 't1', agent: 'claude', pid: 7, session: S1 }, focused: 't1' },
-            { root: editorLeaf, focused: 'view:e1' },
-            { root: previewLeaf, focused: 'preview:p1' },
-          ],
-          selected: 0,
-        },
-      ],
-      selected: 0,
-    };
+    const initial = makeLayout(
+      workspaceOf(
+        [
+          { root: { terminal: 't1', agent: 'claude', pid: 7, session: S1 }, focused: 't1' },
+          viewTab(editorLeaf.view),
+          { root: previewLeaf, focused: 'preview:p1' },
+        ],
+        { id: 'w1', name: 'proj', cwd: '/srv/proj' },
+      ),
+    );
     const hub = new FakeHub();
     const fm = hub.machine('m', [FakeHub.term('t1', { pid: 7, agent: 'claude', agent_session: S1, agent_session_source: 'pid' })], initial);
     const model = hub.install();
@@ -398,22 +394,13 @@ describe('restore', () => {
   it('restores terminals on an empty core (e.g. >24h disable/reboot) in workspace cwd, keeps file tabs, and recovers if doc is null', async () => {
     const S1 = '0b6f5c1e-8d3a-4c2b-9e1f-2a3b4c5d6e7f';
     const editorLeaf: L.PluginLeaf = { view: { id: 'e1', plugin: 'files', kind: 'editor', path: '/srv/proj/a.ts' } };
-    const initial: L.Layout = {
-      version: 2,
-      workspaces: [
-        {
-          id: 'w1',
-          name: 'proj',
-          cwd: '/srv/proj',
-          tabs: [
-            { root: { terminal: 't1', agent: 'claude', pid: 7, session: S1 }, focused: 't1' },
-            { root: editorLeaf, focused: 'view:e1' },
-          ],
-          selected: 0,
-        },
-      ],
-      selected: 0,
-    };
+    const initial = makeLayout(
+      workspaceOf([{ root: { terminal: 't1', agent: 'claude', pid: 7, session: S1 }, focused: 't1' }, viewTab(editorLeaf.view)], {
+        id: 'w1',
+        name: 'proj',
+        cwd: '/srv/proj',
+      }),
+    );
     expect(missingOnEmptyCore(initial, [])).toEqual(['t1']);
     expect(missingOnEmptyCore(initial, [FakeHub.term('t1')])).toEqual([]);
 
@@ -509,22 +496,15 @@ describe('restore', () => {
   it('does not prune sibling terminals when loadLayout runs mid-restore on an empty core', async () => {
     const hub = new FakeHub();
     hub.next = 3;
-    const initial: L.Layout = {
-      version: 2,
-      workspaces: [
-        {
-          id: 'w1',
-          name: 'proj',
-          cwd: '/srv/proj',
-          tabs: [
-            { root: { terminal: 't1', agent: 'claude', pid: 7 }, focused: 't1' },
-            { root: { terminal: 't2', agent: 'codex', pid: 8 }, focused: 't2' },
-          ],
-          selected: 0,
-        },
-      ],
-      selected: 0,
-    };
+    const initial = makeLayout(
+      workspaceOf(
+        [
+          { root: { terminal: 't1', agent: 'claude', pid: 7 }, focused: 't1' },
+          { root: { terminal: 't2', agent: 'codex', pid: 8 }, focused: 't2' },
+        ],
+        { id: 'w1', name: 'proj', cwd: '/srv/proj' },
+      ),
+    );
     const fm = hub.machine('m', [], initial);
     const handle = hub.handle.bind(hub);
     const heldRuns: Array<Record<string, unknown>> = [];

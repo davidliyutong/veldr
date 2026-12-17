@@ -125,12 +125,14 @@ export function applySnapshot(s: UsageSnapshot, etag?: string) {
   snapshotRead?.abort();
   snapshotRead = undefined;
   // Older hubs report the table version alone. Never compare the digest
-  // of effective prices with the public version of a table.
-  const differs = (prior?: UsageSnapshot | CostReport) =>
-    !!prior &&
-    (s.priceRevision && prior.priceRevision
-      ? s.priceRevision !== prior.priceRevision
-      : !!s.priceVersion && !!prior.priceVersion && s.priceVersion !== prior.priceVersion);
+  // of effective prices with the public version of a table, and treat
+  // toggling pricing on or off as a price change.
+  const differs = (prior?: UsageSnapshot | CostReport) => {
+    if (!prior) return false;
+    if (s.priceRevision && prior.priceRevision) return s.priceRevision !== prior.priceRevision;
+    if (s.priceVersion && prior.priceVersion) return s.priceVersion !== prior.priceVersion;
+    return !!(s.priceRevision || s.priceVersion) !== !!(prior.priceRevision || prior.priceVersion);
+  };
   const firstPrice = s.priceRevision ? !prev?.priceRevision : !!s.priceVersion && !prev?.priceVersion;
   if (differs(prev) || differs(old.cost)) {
     useUsage.setState({ snapshot: s, priceEpoch: old.priceEpoch + 1, sessions: {}, ...discardCost() });

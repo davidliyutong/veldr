@@ -21,6 +21,35 @@ import { boardDraft, whiteboardCopyUri, setBoardDraft } from './draft';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, ExternalLink, FolderKanban, PenTool, Plus, Save, Trash2 } from 'lucide-react';
 import { loadScene, makeDetachedWhiteboardSaver, saveScene, reconcileScene, UnconfirmedSave } from './save';
+import {
+  applyReconciled,
+  applyReloaded,
+  beginSave,
+  canAcceptRestoredBaseline,
+  canFlushOnUnmount,
+  canScheduleAutosave,
+  createSaveLifecycle,
+  hydrateLoadedSave,
+  inFlightSave,
+  isConflict,
+  isSaving,
+  markConflict as transitionConflict,
+  markError,
+  markSaved,
+  markTooLarge,
+  noteLocalEdit,
+  noteReconnect,
+  noteRemoteVersion,
+  overwriteConflictVersion,
+  sameDisplayedSaveState,
+  SAVE_LOADING,
+  settleSave,
+  syncExternalDraft,
+  type BoardSaveState,
+  type SaveConflict,
+  type SaveLifecycle,
+  type SaveOutcome,
+} from './saveLifecycle';
 import { useThemeKind } from '@host/appearance';
 import { t } from '@host/i18n';
 import { workingCopies, type WorkingCopy } from '@host/documents';
@@ -84,31 +113,14 @@ import {
 import { boardIdOf, whiteboardViewFields } from './view';
 import './whiteboard.css';
 
-type SaveState =
-  | { kind: 'loading' }
-  | { kind: 'saved' }
-  | { kind: 'dirty' }
-  | { kind: 'saving' }
-  | { kind: 'conflict'; serverVersion: number; updatedAt?: number }
-  | { kind: 'unconfirmed' }
-  | { kind: 'too_large' }
-  | { kind: 'error'; message: string };
-
-// The save states without data, one object each: setting the one the pane is
-// in renders nothing. Excalidraw's onChange, called on each update of the
-// editor (a pointer move, a selection), sets SAVED or DIRTY.
-const LOADING: SaveState = { kind: 'loading' };
-const SAVED: SaveState = { kind: 'saved' };
-const DIRTY: SaveState = { kind: 'dirty' };
-const SAVING: SaveState = { kind: 'saving' };
-const TOO_LARGE: SaveState = { kind: 'too_large' };
-
 type LoadState =
   | { kind: 'empty' }
   | { kind: 'loading' }
   | { kind: 'ready'; record: WhiteboardRecord; generation: number }
   | { kind: 'not_found' }
   | { kind: 'error'; message: string };
+
+type SettleDecision = { kind: 'stay' } | { kind: 'clean' } | { kind: 'discard'; copy: WorkingCopy; fingerprint: string };
 
 interface WorkspaceOption {
   machine: string;
@@ -125,6 +137,18 @@ export interface WhiteboardPaneExtraProps {
 
 const summaryOf = ({ data: _data, ...summary }: WhiteboardRecord): WhiteboardSummary => summary;
 
+/** Clears the shared working-copy draft only when it holds no draft or matches
+ * the scene this editor wrote or saw, leaving another view's unsaved edit intact. */
+function dropOwnDraft(copy: WorkingCopy | undefined, expectedFingerprint: string, name?: string): boolean {
+  const current = boardDraft(copy);
+  if (!current || current.fingerprint === expectedFingerprint) {
+    setBoardDraft(copy, undefined, false, name);
+    return true;
+  }
+  if (name && copy && !copy.disposed) copy.setName(name);
+  return false;
+}
+
 /** A workspace binding as one value of the workspaces' dropdown. */
 const bindingKey = (w: WorkspaceRef) => `${w.machine}\u0000${w.workspace}`;
 const bindingOf = (key: string): WorkspaceRef => {
@@ -135,7 +159,13 @@ const bindingOf = (key: string): WorkspaceRef => {
 /** How long the header's actions stay before folding into its "⋯": the
  * boards and the workspaces (what the pane shows and where it belongs)
  * last, Delete first. */
-const PRIORITY = { save: 50, workspaces: 40, boards: 30, create: 20, remove: 0 } as const;
+const PRIORITY = {
+  save: 50,
+  workspaces: 40,
+  boards: 30,
+  create: 20,
+  remove: 0,
+} as const;
 
 export function WhiteboardPane(props: PaneViewProps & WhiteboardPaneExtraProps) {
   const user = useAccess((s) => s.user);
@@ -206,24 +236,19 @@ function BoardEditor({
   }, [termMachines, machines, m, currentWorkspaceId]);
 
   const [loadState, setLoadState] = useState<LoadState>(() => (boardId ? { kind: 'loading' } : { kind: 'empty' }));
-  const [saveState, setSaveState] = useState<SaveState>(LOADING);
+  const lifecycleRef = useRef<SaveLifecycle>(createSaveLifecycle());
+  const [saveState, setSaveState] = useState<BoardSaveState>(SAVE_LOADING);
   const [version, setVersion] = useState(1);
   const summary = boardId ? boardsMap[boardId] : undefined;
   const pending = useWhiteboards((s) => (boardId ? s.bindingWrites[boardId] : undefined));
   const bindings = pending && pending.bindingsVersion === summary?.bindingsVersion ? pending.next : (summary?.workspaces ?? []);
   const [reloadTick, setReloadTick] = useState(0);
 
-  // Mutable refs for debounced autosave, version tracking, and in-flight queueing.
+  // Mutable refs for debounced autosave, baseline fingerprints, and mount/load identity.
   const versionRef = useRef(1);
   const latestFingerprintRef = useRef(fingerprintStoredScene(EMPTY_WHITEBOARD_DATA));
   const savedFingerprintRef = useRef(fingerprintStoredScene(EMPTY_WHITEBOARD_DATA));
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  /** The save in flight, resolving true once saved. */
-  const savingRef = useRef<Promise<boolean> | null>(null);
-  const queuedRef = useRef(false);
-  const reconnectedDuringSave = useRef(false);
-  const conflictRef = useRef(false);
-  const latestRemoteRevRef = useRef(0);
   const mountedRef = useRef(true);
   const apiRef = useRef<ExcalidrawCanvasHandle | null>(null);
   const generationRef = useRef(0);
@@ -234,11 +259,20 @@ function BoardEditor({
   const copyRef = useRef<WorkingCopy | undefined>(undefined);
   const titleRef = useRef(title);
   titleRef.current = title;
-  const tooLargeRef = useRef(false);
-  const discardedRef = useRef(false);
+  /** Set once this board is deleted (locally or remotely), retiring in-flight reads and drafts. */
+  const deletedRef = useRef(false);
+  /** Confirmed switch-discard scoped to the working copy and scene the user saw; applied only on switch unmount. */
+  const pendingDiscardRef = useRef<{ copy: WorkingCopy; fingerprint: string } | undefined>(undefined);
   const performSaveRef = useRef<(overrideBaseVersion?: number) => Promise<boolean>>(() => Promise.resolve(false));
   /** Whether the editor's scene changed since its last onChange (most of its updates change nothing saved). */
   const [watcher] = useState(sceneWatcher);
+
+  const commitLifecycle = useCallback((next: SaveLifecycle) => {
+    lifecycleRef.current = next;
+    if (mountedRef.current) {
+      setSaveState((prev) => (sameDisplayedSaveState(prev, next.state) ? prev : next.state));
+    }
+  }, []);
 
   const clearTimer = useCallback(() => {
     if (timerRef.current !== undefined) {
@@ -250,7 +284,6 @@ function BoardEditor({
   // Acquire the resource-level WorkingCopy for this board so unsaved edits
   // outlive pane unmount (tab switch / eviction) and flush immediately in background.
   useEffect(() => {
-    discardedRef.current = false;
     if (!boardId) {
       copyRef.current = undefined;
       return;
@@ -271,27 +304,42 @@ function BoardEditor({
     const unsub = copy.subscribe(() => {
       if (!mountedRef.current || copyRef.current !== copy) return;
       const st = boardDraft(copy);
-      if (st?.unconfirmed) {
-        clearTimer();
-        setSaveState({ kind: 'unconfirmed' });
-      } else if (!copy.dirty && st && st.savedFingerprint === latestFingerprintRef.current) {
+      const result = syncExternalDraft(lifecycleRef.current, {
+        dirty: copy.dirty,
+        unconfirmed: !!st?.unconfirmed,
+        matchesLatest: !!st && st.savedFingerprint === latestFingerprintRef.current,
+        conflict: st?.conflict,
+      });
+      if (result.effect === 'adopt_saved' && st) {
         versionRef.current = st.version;
         savedFingerprintRef.current = st.savedFingerprint;
-        conflictRef.current = false;
         setVersion(st.version);
-        setSaveState(SAVED);
-      } else if (copy.dirty && st?.conflict && !conflictRef.current) {
-        conflictRef.current = true;
-        setSaveState({ kind: 'conflict', serverVersion: st.conflict.serverVersion, updatedAt: st.conflict.updatedAt });
+      } else if (result.effect === 'cancel_timer') {
+        clearTimer();
       }
+      commitLifecycle(result.lifecycle);
     });
     return () => {
       unsub();
       clearTimer();
       if (copyRef.current === copy) copyRef.current = undefined;
-      const keep = !discardedRef.current && copy.dirty && !!boardDraft(copy);
+      const pendingDiscard = pendingDiscardRef.current;
+      if (pendingDiscard?.copy === copy) pendingDiscardRef.current = undefined;
+      if (deletedRef.current) {
+        setBoardDraft(copy, undefined, false);
+        release({ keepIfDirty: false });
+        return;
+      }
+      if (pendingDiscard !== undefined && pendingDiscard.copy === copy && pendingDiscard.fingerprint === latestFingerprintRef.current) {
+        const cleared = dropOwnDraft(copy, pendingDiscard.fingerprint);
+        if (cleared || !copy.dirty) {
+          release({ keepIfDirty: false });
+          return;
+        }
+      }
+      const keep = copy.dirty && !!boardDraft(copy);
       if (keep) {
-        const shouldFlush = canEditBoards(user) && !conflictRef.current && !tooLargeRef.current && !boardDraft(copy)?.unconfirmed;
+        const shouldFlush = canEditBoards(user) && canFlushOnUnmount(lifecycleRef.current) && !boardDraft(copy)?.unconfirmed;
         release({
           keepIfDirty: true,
           detachedSave: makeDetachedWhiteboardSaver(copy, boardId, user),
@@ -301,23 +349,15 @@ function BoardEditor({
         release({ keepIfDirty: false });
       }
     };
-  }, [m, pane, boardId, clearTimer]);
+  }, [m, pane, boardId, clearTimer, commitLifecycle]);
 
   // Keep the WorkingCopy name synced with board renames.
   useEffect(() => {
     if (copyRef.current && title) copyRef.current.setName(title);
   }, [title]);
 
-  const scheduleSave = useCallback(() => {
-    if (!boardId || conflictRef.current || boardDraft(copyRef.current)?.unconfirmed) return;
-    if (savePayloadBytes(versionRef.current, latestFingerprintRef.current) > WHITEBOARD_MAX_PAYLOAD_BYTES) {
-      clearTimer();
-      tooLargeRef.current = true;
-      setSaveState(TOO_LARGE);
-      return;
-    }
-    tooLargeRef.current = false;
-    setSaveState(DIRTY);
+  const scheduleTimer = useCallback(() => {
+    if (!boardId || !canScheduleAutosave(lifecycleRef.current) || boardDraft(copyRef.current)?.unconfirmed) return;
     clearTimer();
     timerRef.current = setTimeout(() => {
       timerRef.current = undefined;
@@ -325,17 +365,8 @@ function BoardEditor({
     }, debounceMs);
   }, [boardId, debounceMs, clearTimer]);
 
-  const markConflict = useCallback(
-    (serverVersion: number, updatedAt?: number) => {
-      latestRemoteRevRef.current = Math.max(latestRemoteRevRef.current, serverVersion);
-      queuedRef.current = false;
-      conflictRef.current = true;
-      clearTimer();
-      const conflict = {
-        serverVersion: latestRemoteRevRef.current,
-        updatedAt: serverVersion === latestRemoteRevRef.current ? updatedAt : undefined,
-      };
-      setSaveState({ kind: 'conflict', ...conflict });
+  const persistConflictDraft = useCallback(
+    (conflict: SaveConflict) => {
       const draft = boardDraft(copyRef.current);
       if (draft?.conflict && draft.conflict.serverVersion === conflict.serverVersion && draft.conflict.updatedAt === conflict.updatedAt)
         return;
@@ -345,71 +376,80 @@ function BoardEditor({
           fingerprint: latestFingerprintRef.current,
           savedFingerprint: savedFingerprintRef.current,
           version: versionRef.current,
-          conflict,
+          conflict: {
+            serverVersion: conflict.serverVersion,
+            updatedAt: conflict.updatedAt,
+          },
         },
         true,
         titleRef.current || boardTitleOf(boardId),
       );
     },
-    [boardId, clearTimer],
+    [boardId],
   );
 
   // Load the active board whenever boardId or reloadTick changes.
   useEffect(() => {
     mountedRef.current = true;
+    deletedRef.current = false;
     clearTimer();
     watcher.reset();
     loadRef.current += 1;
-    savingRef.current = null;
-    queuedRef.current = false;
-    conflictRef.current = false;
-    tooLargeRef.current = false;
-    latestRemoteRevRef.current = 0;
     if (!boardId) {
       setLoadState({ kind: 'empty' });
-      setSaveState(SAVED);
+      commitLifecycle(createSaveLifecycle('saved'));
       return;
     }
     const ac = new AbortController();
     const publish = boardSummaryWriter();
     setLoadState({ kind: 'loading' });
-    setSaveState(LOADING);
+    commitLifecycle(createSaveLifecycle('loading'));
     loadScene(copyRef.current, boardId, ac.signal)
       .then((rec) => {
         if (ac.signal.aborted || !mountedRef.current) return;
         const copy = copyRef.current;
         if (copy && boardDraft(copy)?.unconfirmed) reconcileScene(copy, boardId, rec);
         const pending = copy?.dirty ? boardDraft(copy) : undefined;
-        if (pending && (pending.unconfirmed || pending.conflict || pending.fingerprint !== pending.savedFingerprint)) {
-          const pendingData = JSON.parse(pending.fingerprint) as WhiteboardData;
-          versionRef.current = pending.version;
-          latestFingerprintRef.current = pending.fingerprint;
-          savedFingerprintRef.current = pending.savedFingerprint;
+        const hydrated = hydrateLoadedSave({
+          loadedVersion: rec.version,
+          loadedUpdatedAt: rec.updatedAt,
+          pending,
+          tooLarge: pending ? savePayloadBytes(pending.version, pending.fingerprint) > WHITEBOARD_MAX_PAYLOAD_BYTES : false,
+        });
+        if (hydrated.source === 'draft') {
+          const pendingData = JSON.parse(hydrated.pending.fingerprint) as WhiteboardData;
+          versionRef.current = hydrated.pending.version;
+          latestFingerprintRef.current = hydrated.pending.fingerprint;
+          savedFingerprintRef.current = hydrated.pending.savedFingerprint;
           generationRef.current += 1;
-          setVersion(pending.version);
-          setLoadState({ kind: 'ready', record: { ...rec, data: pendingData }, generation: generationRef.current });
-          if (pending.unconfirmed) setSaveState({ kind: 'unconfirmed' });
-          else if (pending.conflict || rec.version > pending.version) {
-            if (pending.conflict && pending.conflict.serverVersion >= rec.version) {
-              markConflict(pending.conflict.serverVersion, pending.conflict.updatedAt);
-            } else markConflict(rec.version, rec.updatedAt);
-          } else {
-            setSaveState(DIRTY);
-            if (pending.resumeAutosave && rec.version === pending.version) scheduleSave();
+          setVersion(hydrated.pending.version);
+          setLoadState({
+            kind: 'ready',
+            record: { ...rec, data: pendingData },
+            generation: generationRef.current,
+          });
+          commitLifecycle(hydrated.lifecycle);
+          if (hydrated.lifecycle.state.kind === 'conflict') {
+            clearTimer();
+            persistConflictDraft(hydrated.lifecycle.state);
+          } else if (hydrated.effect === 'schedule_save') {
+            scheduleTimer();
           }
-          publish(summaryOf(rec));
-          noteBoardOpened(rec.id);
-          return;
+        } else {
+          const fp = fingerprintStoredScene(rec.data);
+          versionRef.current = rec.version;
+          latestFingerprintRef.current = fp;
+          savedFingerprintRef.current = fp;
+          generationRef.current += 1;
+          setVersion(rec.version);
+          setLoadState({
+            kind: 'ready',
+            record: rec,
+            generation: generationRef.current,
+          });
+          commitLifecycle(hydrated.lifecycle);
+          setBoardDraft(copy, undefined, false, rec.title || t('whiteboard.untitled'));
         }
-        const fp = fingerprintStoredScene(rec.data);
-        versionRef.current = rec.version;
-        latestFingerprintRef.current = fp;
-        savedFingerprintRef.current = fp;
-        generationRef.current += 1;
-        setVersion(rec.version);
-        setLoadState({ kind: 'ready', record: rec, generation: generationRef.current });
-        setSaveState(SAVED);
-        setBoardDraft(copy, undefined, false, rec.title || t('whiteboard.untitled'));
         publish(summaryOf(rec));
         noteBoardOpened(rec.id);
       })
@@ -418,18 +458,18 @@ function BoardEditor({
         if (e instanceof WhiteboardError && e.code === WhiteboardCode.NotFound) {
           noteBoardDeleted(boardId);
           setLoadState({ kind: 'not_found' });
-          setSaveState({ kind: 'error', message: whiteboardErrorText(e) });
+          commitLifecycle(markError(lifecycleRef.current, whiteboardErrorText(e)));
           return;
         }
         const msg = whiteboardErrorText(e);
         setLoadState({ kind: 'error', message: msg });
-        setSaveState({ kind: 'error', message: msg });
+        commitLifecycle(markError(lifecycleRef.current, msg));
       });
     return () => {
       ac.abort();
       clearTimer();
     };
-  }, [boardId, reloadTick, clearTimer, watcher, scheduleSave, markConflict]);
+  }, [boardId, reloadTick, clearTimer, watcher, commitLifecycle, persistConflictDraft, scheduleTimer]);
 
   useEffect(() => {
     return () => {
@@ -446,40 +486,41 @@ function BoardEditor({
   const performSave = useCallback(
     (overrideBaseVersion?: number): Promise<boolean> => {
       if (loadState.kind !== 'ready' || loadState.record.id !== boardId || !canEditBoards(user)) return Promise.resolve(false);
-      if (savingRef.current) {
-        queuedRef.current = true;
-        return Promise.resolve(false);
-      }
+      const currentLifecycle = lifecycleRef.current;
+      if (isSaving(currentLifecycle)) return Promise.resolve(false);
       const copy = copyRef.current;
       if (!copy || copy.disposed) return Promise.resolve(false);
-      if (boardDraft(copy)?.unconfirmed) {
+      if (currentLifecycle.state.kind === 'unconfirmed' || boardDraft(copy)?.unconfirmed) {
         return reloadLatestRef.current().then(() => !copy.disposed && !copy.dirty);
       }
-      if (conflictRef.current && overrideBaseVersion === undefined) return Promise.resolve(false);
+      if (isConflict(currentLifecycle) && overrideBaseVersion === undefined) return Promise.resolve(false);
       const baseVersion = overrideBaseVersion ?? versionRef.current;
       const nextFp = latestFingerprintRef.current;
       if (overrideBaseVersion === undefined && nextFp === savedFingerprintRef.current) {
-        setSaveState(SAVED);
+        commitLifecycle(markSaved(currentLifecycle));
         return Promise.resolve(true);
       }
       // A scene over the limit is not sent.
       if (savePayloadBytes(baseVersion, nextFp) > WHITEBOARD_MAX_PAYLOAD_BYTES) {
-        conflictRef.current = false;
-        tooLargeRef.current = true;
-        setSaveState(TOO_LARGE);
+        clearTimer();
+        commitLifecycle(markTooLarge(currentLifecycle));
         return Promise.resolve(false);
       }
 
-      queuedRef.current = false;
-      conflictRef.current = false;
-      tooLargeRef.current = false;
-      setSaveState(SAVING);
-      const load = loadRef.current;
       const publish = boardSummaryWriter();
-      reconnectedDuringSave.current = false;
       const current = captureBoardWrite(user);
-      const running = save(copy);
-      savingRef.current = running;
+      let resolveRunning!: (ok: boolean) => void;
+      const running = new Promise<boolean>((resolve) => {
+        resolveRunning = resolve;
+      });
+      commitLifecycle(
+        beginSave(currentLifecycle, {
+          inFlight: running,
+          baseVersion,
+          submittedFingerprint: nextFp,
+        }),
+      );
+      void save(copy).then(resolveRunning);
       return running;
 
       async function save(submittedCopy: WorkingCopy): Promise<boolean> {
@@ -491,65 +532,56 @@ function BoardEditor({
           failure = e;
         }
         if (saved) publish(saved);
-        // The pane has loaded a board since (another, or this one again): the refs are that load's.
-        if (loadRef.current !== load) return failure === undefined;
-        savingRef.current = null;
-        if (!mountedRef.current) return failure === undefined;
-        if (saved) onSaved(saved);
-        if (failure !== undefined) return onFailed(failure);
-        return onSettled();
-      }
+        // Only the load that started this save owns its lifecycle slot.
+        if (inFlightSave(lifecycleRef.current) !== running) return failure === undefined;
 
-      function onSaved(saved: WhiteboardSummary): void {
-        versionRef.current = saved.version;
-        savedFingerprintRef.current = nextFp;
-        setVersion(saved.version);
-      }
-
-      /** Everything asked was saved: saves again what changed meanwhile, or
-       * pulls in a remote version that arrived while our save was in flight. */
-      function onSettled(): boolean {
-        if (latestRemoteRevRef.current > versionRef.current) {
-          if (queuedRef.current || isDirty()) {
-            markConflict(latestRemoteRevRef.current);
-            return true;
-          }
-          void reloadLatestRef.current();
-          return true;
-        }
-        if (queuedRef.current || isDirty()) {
-          queuedRef.current = false;
-          scheduleSave();
+        let outcome: SaveOutcome;
+        if (saved) {
+          versionRef.current = saved.version;
+          savedFingerprintRef.current = nextFp;
+          const latestFingerprint = latestFingerprintRef.current;
+          const tooLarge =
+            latestFingerprint !== nextFp && savePayloadBytes(saved.version, latestFingerprint) > WHITEBOARD_MAX_PAYLOAD_BYTES;
+          outcome = {
+            kind: 'saved',
+            version: saved.version,
+            latestFingerprint,
+            tooLarge,
+          };
+        } else if (failure instanceof UnconfirmedSave) {
+          outcome = { kind: 'unconfirmed' };
+        } else if (failure instanceof WhiteboardError && failure.code === WhiteboardCode.VersionConflict) {
+          outcome = {
+            kind: 'conflict',
+            serverVersion: failure.currentVersion ?? baseVersion + 1,
+            updatedAt: failure.updatedAt,
+          };
+        } else if (failure instanceof WhiteboardError && failure.code === WhiteboardCode.PayloadTooLarge) {
+          outcome = { kind: 'too_large' };
         } else {
-          setSaveState(SAVED);
+          outcome = { kind: 'error', message: whiteboardErrorText(failure) };
         }
-        return true;
-      }
 
-      function onFailed(e: unknown): boolean {
-        if (e instanceof UnconfirmedSave) {
+        const settled = settleSave(lifecycleRef.current, outcome);
+        commitLifecycle(settled.lifecycle);
+        if (!mountedRef.current) return failure === undefined;
+
+        if (saved) setVersion(saved.version);
+        if (settled.lifecycle.state.kind === 'conflict') {
           clearTimer();
-          queuedRef.current = false;
-          setSaveState({ kind: 'unconfirmed' });
-          if (reconnectedDuringSave.current) void reloadLatestRef.current();
-          return false;
-        }
-        if (e instanceof WhiteboardError && e.code === WhiteboardCode.VersionConflict) {
-          markConflict(e.currentVersion ?? baseVersion + 1, e.updatedAt);
-          return false;
-        }
-        if (e instanceof WhiteboardError && e.code === WhiteboardCode.PayloadTooLarge) {
+          persistConflictDraft(settled.lifecycle.state);
+        } else if (settled.lifecycle.state.kind === 'unconfirmed' || settled.lifecycle.state.kind === 'too_large') {
           clearTimer();
-          queuedRef.current = false;
-          tooLargeRef.current = true;
-          setSaveState(TOO_LARGE);
-          return false;
         }
-        setSaveState({ kind: 'error', message: whiteboardErrorText(e) });
-        return false;
+        if (settled.effect === 'schedule_save') {
+          scheduleTimer();
+        } else if (settled.effect === 'reload_latest') {
+          void reloadLatestRef.current();
+        }
+        return failure === undefined;
       }
     },
-    [boardId, loadState, scheduleSave, clearTimer, isDirty, user, markConflict],
+    [boardId, loadState, clearTimer, commitLifecycle, persistConflictDraft, scheduleTimer, user],
   );
   performSaveRef.current = performSave;
 
@@ -567,29 +599,36 @@ function BoardEditor({
   // A binding or rename can follow a scene update before React renders.
   // Each carries the scene version, as does the authorized list.
   const remoteVersion = Math.max(lastChange?.version ?? 0, summary?.version ?? 0);
+  const remoteUpdatedAt = summary?.version === remoteVersion ? summary.updatedAt : lastChange?.updatedAt;
+  const remoteUpdatedAtRef = useRef(remoteUpdatedAt);
+  remoteUpdatedAtRef.current = remoteUpdatedAt;
   const removed = lastChange?.kind === WhiteboardChange.Deleted;
   useEffect(() => {
     if (!boardId || loadState.kind !== 'ready') return;
     if (removed) {
       clearTimer();
-      discardedRef.current = true;
+      deletedRef.current = true;
       setBoardDraft(copyRef.current, undefined, false);
       setLoadState({ kind: 'not_found' });
       return;
     }
     if (remoteVersion > versionRef.current) {
-      latestRemoteRevRef.current = Math.max(latestRemoteRevRef.current, remoteVersion);
-      if (savingRef.current) return;
-      if (boardDraft(copyRef.current)?.unconfirmed) {
-        void reloadLatestRef.current();
-      } else if (isDirty()) {
-        markConflict(remoteVersion, summary?.version === remoteVersion ? summary.updatedAt : lastChange?.updatedAt);
-      } else {
-        // Clean local pane: update scene in place without unmounting canvas.
+      const result = noteRemoteVersion(lifecycleRef.current, {
+        remoteVersion,
+        updatedAt: remoteUpdatedAtRef.current,
+        currentVersion: versionRef.current,
+        hasUncommittedEdits: isDirty(),
+      });
+      commitLifecycle(result.lifecycle);
+      if (result.lifecycle.state.kind === 'conflict') {
+        clearTimer();
+        persistConflictDraft(result.lifecycle.state);
+      }
+      if (result.effect === 'reload_latest') {
         void reloadLatestRef.current();
       }
     }
-  }, [boardId, remoteVersion, removed, loadState.kind, clearTimer, isDirty, markConflict]);
+  }, [boardId, remoteVersion, removed, loadState.kind, clearTimer, isDirty, commitLifecycle, persistConflictDraft]);
 
   // A freshly restored canvas can differ from the bytes on the hub.
   // Compare edits and undo against the live baseline, while receipt
@@ -598,7 +637,7 @@ function BoardEditor({
     (elements: readonly unknown[], appState: Record<string, unknown>, files: Record<string, unknown>) => {
       watcher.changed(elements, appState, files);
       const copy = copyRef.current;
-      if (!copy || copy.disposed || copy.dirty || savingRef.current || conflictRef.current) return;
+      if (!copy || copy.disposed || copy.dirty || !canAcceptRestoredBaseline(lifecycleRef.current)) return;
       const { fingerprint } = serializeScene(elements, appState, files);
       latestFingerprintRef.current = savedFingerprintRef.current = fingerprint;
     },
@@ -609,17 +648,28 @@ function BoardEditor({
     (elements: readonly unknown[], appState: Record<string, unknown>, files: Record<string, unknown>) => {
       if (!canEditBoards(user) || !watcher.changed(elements, appState, files)) return;
       const { fingerprint } = serializeScene(elements, appState, files);
+      const previousFingerprint = latestFingerprintRef.current;
       latestFingerprintRef.current = fingerprint;
       const unconfirmed = boardDraft(copyRef.current)?.unconfirmed;
-      if (fingerprint === savedFingerprintRef.current && !unconfirmed && !savingRef.current && !conflictRef.current) {
+      const result = noteLocalEdit(lifecycleRef.current, {
+        matchesSaved: fingerprint === savedFingerprintRef.current,
+        unconfirmed: !!unconfirmed,
+        tooLarge: savePayloadBytes(versionRef.current, fingerprint) > WHITEBOARD_MAX_PAYLOAD_BYTES,
+      });
+      commitLifecycle(result.lifecycle);
+      if (result.effect === 'clear_clean') {
         clearTimer();
-        tooLargeRef.current = false;
-        setSaveState(SAVED);
-        setBoardDraft(copyRef.current, undefined, false);
+        dropOwnDraft(copyRef.current, previousFingerprint);
         return;
       }
       if (boardId) {
-        const prevConflict = boardDraft(copyRef.current)?.conflict;
+        const conflict =
+          result.lifecycle.state.kind === 'conflict'
+            ? {
+                serverVersion: result.lifecycle.state.serverVersion,
+                updatedAt: result.lifecycle.state.updatedAt,
+              }
+            : undefined;
         setBoardDraft(
           copyRef.current,
           {
@@ -627,15 +677,19 @@ function BoardEditor({
             savedFingerprint: savedFingerprintRef.current,
             version: versionRef.current,
             unconfirmed,
-            conflict: conflictRef.current ? prevConflict : undefined,
+            conflict,
           },
           true,
           titleRef.current || boardTitleOf(boardId),
         );
       }
-      scheduleSave();
+      if (result.effect === 'schedule_save') {
+        scheduleTimer();
+      } else if (result.effect === 'cancel_timer') {
+        clearTimer();
+      }
     },
-    [boardId, clearTimer, scheduleSave, watcher, user],
+    [boardId, clearTimer, commitLifecycle, scheduleTimer, watcher, user],
   );
 
   const refreshRef = useRef<AbortController | undefined>(undefined);
@@ -657,14 +711,14 @@ function BoardEditor({
       const owner = copyRef.current;
       const submitted = boardDraft(owner)?.unconfirmed;
       const publish = boardSummaryWriter();
-      const current = () => mountedRef.current && loadRef.current === load && refreshRef.current === refresh && !discardedRef.current;
+      const current = () => mountedRef.current && loadRef.current === load && refreshRef.current === refresh && !deletedRef.current;
       try {
         const fresh = await whiteboardApi.get(boardId, refresh.signal);
-        if (!current() || fresh.version < Math.max(versionRef.current, latestRemoteRevRef.current)) return;
+        if (!current() || fresh.version < Math.max(versionRef.current, lifecycleRef.current.latestRemoteVersion)) return;
         // A read started before an ambiguous write cannot resolve it.
         if (owner !== copyRef.current || submitted !== boardDraft(owner)?.unconfirmed) return;
         if (!discard && submitted && owner) {
-          if (savingRef.current) return;
+          if (isSaving(lifecycleRef.current)) return;
           reconcileScene(owner, boardId, fresh);
           const state = boardDraft(owner);
           if (!state || state.unconfirmed) return;
@@ -672,29 +726,42 @@ function BoardEditor({
           versionRef.current = state.version;
           savedFingerprintRef.current = state.savedFingerprint;
           setVersion(state.version);
-          if (state.conflict) markConflict(state.conflict.serverVersion, state.conflict.updatedAt);
-          else {
-            setSaveState(owner.dirty ? DIRTY : SAVED);
-            if (owner.dirty && state.resumeAutosave) scheduleSave();
+          const reconciled = applyReconciled(lifecycleRef.current, {
+            dirty: owner.dirty,
+            conflict: state.conflict,
+            resumeAutosave: state.resumeAutosave,
+            tooLarge: savePayloadBytes(state.version, latestFingerprintRef.current) > WHITEBOARD_MAX_PAYLOAD_BYTES,
+          });
+          commitLifecycle(reconciled.lifecycle);
+          if (reconciled.lifecycle.state.kind === 'conflict') {
+            clearTimer();
+            persistConflictDraft(reconciled.lifecycle.state);
+          } else if (reconciled.effect === 'schedule_save') {
+            scheduleTimer();
           }
           return;
         }
         // A reconnect or a remote save can start this read while the canvas is
         // clean. Even an explicit reload applies only to the edit it confirmed.
-        if (savingRef.current || latestFingerprintRef.current !== before || (!discard && isDirty())) {
-          if (!savingRef.current && isDirty() && fresh.version > versionRef.current) markConflict(fresh.version, fresh.updatedAt);
+        if (isSaving(lifecycleRef.current) || latestFingerprintRef.current !== before || (!discard && isDirty())) {
+          if (!isSaving(lifecycleRef.current) && isDirty() && fresh.version > versionRef.current) {
+            const next = transitionConflict(lifecycleRef.current, fresh.version, fresh.updatedAt);
+            commitLifecycle(next);
+            if (next.state.kind === 'conflict') {
+              clearTimer();
+              persistConflictDraft(next.state);
+            }
+          }
           return;
         }
         clearTimer();
-        conflictRef.current = false;
-        tooLargeRef.current = false;
         const fp = fingerprintStoredScene(fresh.data);
         versionRef.current = fresh.version;
         latestFingerprintRef.current = fp;
         savedFingerprintRef.current = fp;
         setVersion(fresh.version);
-        setSaveState(SAVED);
-        setBoardDraft(copyRef.current, undefined, false, fresh.title || t('whiteboard.untitled'));
+        commitLifecycle(applyReloaded(lifecycleRef.current, fresh.version));
+        dropOwnDraft(copyRef.current, before, fresh.title || t('whiteboard.untitled'));
         publish(summaryOf(fresh));
         if (apiRef.current) {
           watcher.reset();
@@ -706,16 +773,21 @@ function BoardEditor({
           if (fileList.length > 0) apiRef.current.addFiles(fileList);
         } else {
           generationRef.current += 1;
-          setLoadState({ kind: 'ready', record: fresh, generation: generationRef.current });
+          setLoadState({
+            kind: 'ready',
+            record: fresh,
+            generation: generationRef.current,
+          });
         }
       } catch (e) {
-        if (!current() || latestFingerprintRef.current !== before || savingRef.current || (!discard && isDirty())) return;
-        setSaveState({ kind: 'error', message: whiteboardErrorText(e) });
+        if (!current() || latestFingerprintRef.current !== before || isSaving(lifecycleRef.current) || (!discard && isDirty())) return;
+        // Read failures report via toast and never enter the save-error phase, whose Retry issues a PUT.
+        useStore.getState().toast(whiteboardErrorText(e), undefined, undefined, 'error');
       } finally {
         if (refreshRef.current === refresh) refreshRef.current = undefined;
       }
     },
-    [boardId, clearTimer, watcher, isDirty, markConflict, scheduleSave],
+    [boardId, clearTimer, watcher, isDirty, commitLifecycle, persistConflictDraft, scheduleTimer],
   );
 
   const reloadLatestRef = useRef(handleReloadLatest);
@@ -733,47 +805,54 @@ function BoardEditor({
       setReloadTick((n) => n + 1);
       return;
     }
-    if (savingRef.current) {
-      reconnectedDuringSave.current = true;
-      return;
+    const result = noteReconnect(lifecycleRef.current);
+    commitLifecycle(result.lifecycle);
+    if (result.effect === 'reload_latest') {
+      void reloadLatestRef.current();
     }
-    void reloadLatestRef.current();
-  }, [boardId, loadState.kind, reconnect]);
+  }, [boardId, loadState.kind, reconnect, commitLifecycle]);
 
   const handleOverwriteConflict = useCallback(() => {
-    if (saveState.kind !== 'conflict') return;
-    conflictRef.current = false;
-    void performSave(saveState.serverVersion);
-  }, [saveState, performSave]);
+    const serverVersion = overwriteConflictVersion(lifecycleRef.current);
+    if (serverVersion === undefined) return;
+    void performSave(serverVersion);
+  }, [performSave]);
 
   /** Before the pane shows another board, whose load cancels the debounced
    * autosave and replaces the edit: saves this board's unsaved edit now
    * (after the save in flight). One that cannot be saved (a conflict, too
-   * large, a failed save) is asked about as closing the pane would be; false
-   * keeps this board. */
-  const settleEdits = useCallback(async (): Promise<boolean> => {
-    if (!boardId || loadState.kind !== 'ready') return true;
+   * large, a failed save) is asked about as closing the pane would be; `stay`
+   * keeps this board and `discard` scopes disposal to the confirmed scene. */
+  const settleEdits = useCallback(async (): Promise<SettleDecision> => {
+    if (!boardId || loadState.kind !== 'ready') return { kind: 'clean' };
     for (;;) {
       clearTimer();
-      if (savingRef.current) {
-        await savingRef.current;
+      const pendingSave = inFlightSave(lifecycleRef.current);
+      if (pendingSave) {
+        await pendingSave;
         continue;
       }
-      if (!mountedRef.current) return false;
-      if (conflictRef.current || !isDirty() || !(await performSave())) break;
+      if (!mountedRef.current) return { kind: 'stay' };
+      if (isConflict(lifecycleRef.current) || !isDirty() || !(await performSave())) break;
     }
-    if (!conflictRef.current && !isDirty()) return true;
+    if (!mountedRef.current) return { kind: 'stay' };
+    if (!isConflict(lifecycleRef.current) && !isDirty()) return { kind: 'clean' };
     const confirmed = latestFingerprintRef.current;
     const owner = copyRef.current;
+    if (!owner) return { kind: 'stay' };
     const writable = captureWrite();
     const current = () => writable() && mountedRef.current && copyRef.current === owner && latestFingerprintRef.current === confirmed;
-    const ok = await askUnsaved([{ name: boardTitleOf(boardId), save: async () => current() && (await performSave()) && !isDirty() }]);
-    if (!current()) return false;
-    if (ok && (conflictRef.current || isDirty())) {
-      discardedRef.current = true;
-      setBoardDraft(copyRef.current, undefined, false);
+    const ok = await askUnsaved([
+      {
+        name: boardTitleOf(boardId),
+        save: async () => current() && (await performSave()) && !isDirty(),
+      },
+    ]);
+    if (!ok || !current()) return { kind: 'stay' };
+    if (isConflict(lifecycleRef.current) || isDirty()) {
+      return { kind: 'discard', copy: owner, fingerprint: confirmed };
     }
-    return ok;
+    return { kind: 'clean' };
   }, [boardId, loadState.kind, clearTimer, isDirty, performSave]);
 
   /** Shows the board `next` names in this pane once this board's edit is settled. */
@@ -785,23 +864,35 @@ function BoardEditor({
       const owner = copyRef.current;
       const current = () => writable() && mountedRef.current && copyRef.current === owner;
       try {
-        if (!current() || !(await settleEdits()) || !current()) return;
-        const before = latestFingerprintRef.current;
+        if (!current()) return;
+        const settled = await settleEdits();
+        if (settled.kind === 'stay' || !current()) return;
+        const before = settled.kind === 'discard' ? settled.fingerprint : latestFingerprintRef.current;
         const id = await next();
         if (id === undefined || !current() || before !== latestFingerprintRef.current) return;
-        // A layout retry may find an entirely different board under this key.
-        terms.mutate(m, (l) => {
-          const leaf = L.findLeaf(l, pane);
-          if (
-            !leaf ||
-            !L.isPluginLeaf(leaf) ||
-            leaf.view.plugin !== view.plugin ||
-            leaf.view.kind !== view.kind ||
-            boardIdOf(leaf.view) !== boardId
-          )
-            return l;
-          return L.setViewFields(l, pane, whiteboardViewFields(id));
-        });
+        let switched = false;
+        if (settled.kind === 'discard') {
+          pendingDiscardRef.current = { copy: settled.copy, fingerprint: settled.fingerprint };
+        }
+        try {
+          // A layout retry may find an entirely different board under this key.
+          switched = terms.mutate(m, (l) => {
+            const leaf = L.findLeaf(l, pane);
+            if (
+              !leaf ||
+              !L.isPluginLeaf(leaf) ||
+              leaf.view.plugin !== view.plugin ||
+              leaf.view.kind !== view.kind ||
+              boardIdOf(leaf.view) !== boardId
+            )
+              return l;
+            return L.setViewFields(l, pane, whiteboardViewFields(id));
+          });
+        } finally {
+          if (!switched && settled.kind === 'discard') {
+            pendingDiscardRef.current = undefined;
+          }
+        }
       } finally {
         switchingRef.current = false;
       }
@@ -826,7 +917,7 @@ function BoardEditor({
     if (!(await deleteWhiteboard(boardId, useWhiteboards.getState().boards[boardId]?.title ?? ''))) return;
     if (!mountedRef.current || owner !== copyRef.current) return;
     clearTimer();
-    discardedRef.current = true;
+    deletedRef.current = true;
     setBoardDraft(copyRef.current, undefined, false);
     setLoadState({ kind: 'not_found' });
   }, [boardId, clearTimer]);
@@ -862,7 +953,11 @@ function BoardEditor({
     }));
     const others: DropdownItem[] = bindings
       .filter((b) => !workspaceOptions.some((o) => o.machine === b.machine && o.workspace === b.workspace))
-      .map((b) => ({ value: bindingKey(b), label: b.workspace, group: machines[b.machine]?.label || b.machine }));
+      .map((b) => ({
+        value: bindingKey(b),
+        label: b.workspace,
+        group: machines[b.machine]?.label || b.machine,
+      }));
     return [...shown, ...others];
   }, [workspaceOptions, bindings, machines]);
 
@@ -1013,7 +1108,10 @@ function BoardEditor({
         <NoticeBar
           tone="warning"
           data-whiteboard-conflict=""
-          text={t('whiteboard.conflict.banner', { serverVersion: saveState.serverVersion, baseVersion: version })}
+          text={t('whiteboard.conflict.banner', {
+            serverVersion: saveState.serverVersion,
+            baseVersion: version,
+          })}
           actions={conflictActions}
         />
       )}
@@ -1028,7 +1126,13 @@ function BoardEditor({
           tone="warning"
           data-whiteboard-unconfirmed=""
           text={t('whiteboard.unconfirmed')}
-          actions={[{ label: t('whiteboard.checkSave'), primary: true, onPress: () => void handleReloadLatest() }]}
+          actions={[
+            {
+              label: t('whiteboard.checkSave'),
+              primary: true,
+              onPress: () => void handleReloadLatest(),
+            },
+          ]}
         />
       )}
 

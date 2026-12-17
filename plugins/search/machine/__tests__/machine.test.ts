@@ -106,6 +106,142 @@ async function engineCases(rg: string) {
   expect(res.reason).toBe('max_results');
 }
 
+/** Shared word-boundary, Unicode, CRLF, and regex+wholeWord parity matrix. */
+async function semanticsCases(rg: string) {
+  const rr = await start({ findRg: () => rg });
+  const dir = join(rr.home, 'sem');
+  tree(dir, {
+    'unicode.txt':
+      [
+        'foo bar foobar _foo foo_ foo1 1foo',
+        'cafe\u0301 cafe cafe\u0301x',
+        '文件 其他文件 文件。「文件」、文件！',
+        'foo\u203fbar foo² fooⅢ foo\u200dbar foo',
+        'foo—bar foo\u00a0bar foo😀 😀foo 𐐀foo 𐐀',
+        'a++ b++c ++ a+++ a,a,a $foo a$foo ($foo)',
+        'foobar foo xfoo foo bar aa b a',
+        'K k \u212A 𐐀 𐐨',
+      ].join('\n') + '\n',
+    'crlf.txt': 'one\r\nend needle\r\n',
+  });
+  const extract = async (p: Partial<SearchParams>) => {
+    const res = await search({ dir, ...p });
+    return (res.files ?? []).flatMap((f) =>
+      (f.matches ?? []).map((m) => ({
+        path: f.path,
+        line: m.line,
+        col: m.col,
+        texts: m.ranges.map(([s, e]) => m.preview.slice(s, e)),
+      })),
+    );
+  };
+  const cases: Array<[string, Partial<SearchParams>, Array<{ path: string; line: number; col: number; texts: string[] }>]> = [
+    [
+      'ASCII wholeWord',
+      { query: 'foo', wholeWord: true, include: 'unicode.txt' },
+      [
+        { path: 'unicode.txt', line: 1, col: 1, texts: ['foo'] },
+        { path: 'unicode.txt', line: 4, col: 9, texts: ['foo', 'foo'] },
+        { path: 'unicode.txt', line: 5, col: 1, texts: ['foo', 'foo', 'foo', 'foo'] },
+        { path: 'unicode.txt', line: 6, col: 25, texts: ['foo', 'foo', 'foo'] },
+        { path: 'unicode.txt', line: 7, col: 8, texts: ['foo', 'foo'] },
+      ],
+    ],
+    [
+      'combining mark base excluded',
+      { query: 'cafe', wholeWord: true, include: 'unicode.txt' },
+      [{ path: 'unicode.txt', line: 2, col: 7, texts: ['cafe'] }],
+    ],
+    [
+      'combining mark full',
+      { query: 'cafe\u0301', wholeWord: true, include: 'unicode.txt' },
+      [{ path: 'unicode.txt', line: 2, col: 1, texts: ['cafe\u0301'] }],
+    ],
+    [
+      'CJK with punctuation',
+      { query: '文件', wholeWord: true, include: 'unicode.txt' },
+      [{ path: 'unicode.txt', line: 3, col: 1, texts: ['文件', '文件', '文件', '文件'] }],
+    ],
+    [
+      'symbol ++ wholeWord incl a+++',
+      { query: '++', wholeWord: true, include: 'unicode.txt' },
+      [{ path: 'unicode.txt', line: 6, col: 10, texts: ['++', '++'] }],
+    ],
+    [
+      'adjacent comma-separated wholeWord',
+      { query: 'a', wholeWord: true, include: 'unicode.txt' },
+      [
+        { path: 'unicode.txt', line: 6, col: 1, texts: ['a', 'a', 'a', 'a', 'a', 'a'] },
+        { path: 'unicode.txt', line: 7, col: 30, texts: ['a'] },
+      ],
+    ],
+    [
+      'leading symbol $foo wholeWord',
+      { query: '$foo', wholeWord: true, include: 'unicode.txt' },
+      [{ path: 'unicode.txt', line: 6, col: 24, texts: ['$foo', '$foo'] }],
+    ],
+    [
+      'regex alternation + wholeWord',
+      { query: 'foo|foobar', regex: true, wholeWord: true, include: 'unicode.txt' },
+      [
+        { path: 'unicode.txt', line: 1, col: 1, texts: ['foo', 'foobar'] },
+        { path: 'unicode.txt', line: 4, col: 9, texts: ['foo', 'foo'] },
+        { path: 'unicode.txt', line: 5, col: 1, texts: ['foo', 'foo', 'foo', 'foo'] },
+        { path: 'unicode.txt', line: 6, col: 25, texts: ['foo', 'foo', 'foo'] },
+        { path: 'unicode.txt', line: 7, col: 1, texts: ['foobar', 'foo', 'foo'] },
+      ],
+    ],
+    [
+      'regex greedy + wholeWord',
+      { query: 'f.*', regex: true, wholeWord: true, include: 'unicode.txt' },
+      [
+        { path: 'unicode.txt', line: 1, col: 1, texts: ['foo bar foobar _foo foo_ foo1 1foo'] },
+        { path: 'unicode.txt', line: 4, col: 1, texts: ['foo\u203fbar foo² fooⅢ foo\u200dbar foo'] },
+        { path: 'unicode.txt', line: 5, col: 1, texts: ['foo—bar foo\u00a0bar foo😀 😀foo 𐐀foo 𐐀'] },
+        { path: 'unicode.txt', line: 6, col: 25, texts: ['foo a$foo ($foo)'] },
+        { path: 'unicode.txt', line: 7, col: 1, texts: ['foobar foo xfoo foo bar aa b a'] },
+      ],
+    ],
+    [
+      'regex a* + wholeWord skips zero-length',
+      { query: 'a*', regex: true, wholeWord: true, include: 'unicode.txt' },
+      [
+        { path: 'unicode.txt', line: 6, col: 1, texts: ['a', 'a', 'a', 'a', 'a', 'a'] },
+        { path: 'unicode.txt', line: 7, col: 25, texts: ['aa', 'a'] },
+      ],
+    ],
+    [
+      'Unicode case folding Kelvin',
+      { query: 'k', caseSensitive: false, wholeWord: true, include: 'unicode.txt' },
+      [{ path: 'unicode.txt', line: 8, col: 1, texts: ['K', 'k', '\u212A'] }],
+    ],
+    [
+      'astral case folding Deseret',
+      { query: '𐐀', caseSensitive: false, wholeWord: true, include: 'unicode.txt' },
+      [
+        { path: 'unicode.txt', line: 5, col: 35, texts: ['𐐀'] },
+        { path: 'unicode.txt', line: 8, col: 7, texts: ['𐐀', '𐐨'] },
+      ],
+    ],
+    [
+      'CRLF line-end anchor $',
+      { query: 'needle$', regex: true, include: 'crlf.txt' },
+      [{ path: 'crlf.txt', line: 2, col: 5, texts: ['needle'] }],
+    ],
+  ];
+  const observed: Record<string, unknown> = {};
+  for (const [name, p, want] of cases) {
+    const got = await extract(p);
+    expect([name, got]).toEqual([name, want]);
+    observed[name] = got;
+  }
+  // Unbalanced regex must fail with bad_regex even when wholeWord is true (walker).
+  if (!rg) expect(await codeOf(search({ dir, query: 'a)(b', regex: true, wholeWord: true }))).toBe('bad_regex');
+  await rr.close();
+  r = undefined;
+  return observed;
+}
+
 describe('search', () => {
   test('the walker', () => engineCases(''));
 
@@ -175,9 +311,18 @@ describe('search', () => {
 
   test('noIgnore includes .gitignore and node_modules in the walker while keeping .git skipped', () => noIgnoreCases(''));
 
+  test('the walker aligns Unicode whole-word, symbol, and regex+wholeWord semantics with ripgrep', async () => {
+    await semanticsCases('');
+  });
+
   extendedDescribe('ripgrep on host', () => {
     const rg = lookPath('rg');
     test.skipIf(!rg)('ripgrep, when the machine running the tests has it', () => engineCases(rg));
+    test.skipIf(!rg)('ripgrep and walker agree on Unicode whole-word, symbol, CRLF, and regex parity matrix', async () => {
+      const rgResults = await semanticsCases(rg);
+      const walkResults = await semanticsCases('');
+      expect(rgResults).toEqual(walkResults);
+    });
     test.skipIf(!rg)('noIgnore includes .gitignore and node_modules in ripgrep while keeping .git skipped', () => noIgnoreCases(rg));
     test.skipIf(!rg)('ripgrep skips huge minified lines safely and reports long_line truncation', async () => {
       const rr = await start({ findRg: () => rg });
@@ -388,6 +533,12 @@ describe('ripgrep', () => {
     expect(one.res.files).toHaveLength(1);
     // Nothing searched (a refused regex prints no JSON).
     expect(parse('').seen).toBe(false);
+    // A submatch strictly inside stripped trailing CRLF bytes is dropped rather than clamped to a zero-length span.
+    const crlfOnly = parse(
+      '{"type":"match","data":{"path":{"text":"./crlf.txt"},"lines":{"text":"hello\\r\\n"},"line_number":1,"submatches":[{"match":{"text":"\\r"},"start":5,"end":6}]}}\n',
+    ).c;
+    expect(crlfOnly.res.matchCount).toBe(0);
+    expect(crlfOnly.res.files).toEqual([]);
   });
 
   test('a line over the limit is skipped', () => {
@@ -420,7 +571,7 @@ describe('ripgrep', () => {
   test('its arguments: the query after --, no configuration, the globs, and noIgnore', () => {
     const args = rgArgs({ query: '-e', includes: [], excludes: [] });
     expect(args.slice(-3)).toEqual(['--', '-e', '.']);
-    for (const a of ['--no-config', '--fixed-strings', '--ignore-case', '--json', '--max-filesize']) expect(args).toContain(a);
+    for (const a of ['--no-config', '--crlf', '--fixed-strings', '--ignore-case', '--json', '--max-filesize']) expect(args).toContain(a);
     expect(args).not.toContain('--no-ignore');
     for (const d of SKIPPED) expect(args).toContain(`--glob=!${d}`);
     expect(rgEnviron({ A: '1', RIPGREP_CONFIG_PATH: '/x' })).toEqual({ A: '1' });

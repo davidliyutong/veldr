@@ -13,13 +13,10 @@ export const vaultProtocol = defineProtocol('vault', {});
 
 /** Public HTTP/protocol error codes emitted by the variable vault feature. */
 export const ERROR_CODES = [
-  'app_generic',
-  'app_too_long',
   'bad_file',
   'bad_request',
   'busy',
   'corrupt',
-  'denied',
   'exists',
   'failed',
   'file_passphrase',
@@ -32,7 +29,6 @@ export const ERROR_CODES = [
   'no_passphrase',
   'not_found',
   'passphrase_due',
-  'passphrase_required',
   'plugin_disabled',
   'prf_required',
   'too_large',
@@ -42,9 +38,7 @@ export const ERROR_CODES = [
   'value_required',
   'vault_changed',
   'vault_locked',
-  VaultCode.Passphrase,
   VaultCode.Proof,
-  VaultCode.Session,
   'version',
   'wait',
   'weak_export_passphrase',

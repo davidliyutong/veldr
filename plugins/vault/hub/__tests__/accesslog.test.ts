@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openShared } from '../../../../backend/shared/store/index.ts';
+import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import { AccessLog, hubDBBeside, noisy, released, type Access } from '../accesslog.ts';
 
 const dirs: string[] = [];
@@ -53,8 +54,8 @@ test('records survive a restart; releases are never merged, repeated refusals ar
 
 test('releases and the others are bounded apart', () => {
   const l = new AccessLog({ db: dbOf(), logger: () => {}, maxReleases: 2, maxOthers: 1 });
-  for (const r of ['allowed', 'denied', 'approved', 'denied', 'exempted']) add(l, rec(r, [r]));
-  expect(l.list().map((a) => a.result)).toEqual(['exempted', 'denied', 'approved']);
+  for (const r of ['allowed', 'vault_locked', 'revealed', 'not_found', 'exported']) add(l, rec(r, [r]));
+  expect(l.list().map((a) => a.result)).toEqual(['exported', 'not_found', 'revealed']);
   l.close();
 });
 
@@ -98,4 +99,26 @@ test('a log that cannot be read keeps its records in memory and tries again', ()
   expect(l.list()[0].result).toBe('log_failed');
   expect(add(l, rec('listed')).ok).toBe(true);
   expect(logs.length).toBeGreaterThan(0);
+});
+
+test('pre-upgrade release records are retained as releases across reopen', () => {
+  const db = hubDBBeside(join(tempDir('tw-vault-'), 'vault-dev.json'));
+  const fixed = (result: string, names: string[]): Omit<Access, 'id'> => ({
+    time: '2026-01-01T00:00:00.000Z',
+    m: 'm1',
+    tool: 'get',
+    names,
+    result,
+  });
+  const l = new AccessLog({ db, logger: () => {}, maxReleases: 10, maxOthers: 2 });
+  for (const r of ['approved', 'approved_always', 'exempted']) {
+    expect(l.add(fixed(r, [r]), false, true).ok).toBe(true);
+  }
+  for (const name of ['L1', 'L2', 'L3']) {
+    expect(add(l, fixed('vault_locked', [name])).ok).toBe(true);
+  }
+  l.close();
+  const again = new AccessLog({ db, logger: () => {}, maxReleases: 10, maxOthers: 2 });
+  expect(again.list().map((a) => a.result)).toEqual(['vault_locked', 'vault_locked', 'exempted', 'approved_always', 'approved']);
+  again.close();
 });

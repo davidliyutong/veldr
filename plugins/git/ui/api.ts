@@ -81,6 +81,8 @@ export interface StatusFile {
    * edited again. */
   mtime?: number;
   size?: number;
+  /** Worktree file identity stamp (omitted by older nodes). */
+  stamp?: string;
 }
 
 export interface Status {
@@ -160,6 +162,8 @@ export interface Shown {
 
 export interface Blob extends GitBlob {
   mtime?: number;
+  /** Worktree file identity stamp (omitted by older nodes). */
+  stamp?: string;
   /** A binary file's contents' SHA-256 (a node of an earlier release says
    * nothing). */
   digest?: string;
@@ -187,7 +191,7 @@ export interface WriteIndexResult {
   oid: string;
   mode: '100644' | '100755';
   worktreeSync: WorktreeSync;
-  worktreeStat?: { size: number; mtime: number };
+  worktreeStat?: { size: number; mtime: number; stamp?: string };
 }
 
 export interface Branch {

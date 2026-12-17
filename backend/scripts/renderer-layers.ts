@@ -77,12 +77,43 @@ for (const [name, lower] of Object.entries(layers)) {
       process.exitCode = 1;
     }
   }
+  const testsDir = join(REPO_ROOT, root, '__tests__');
+  for (const file of collectTsFiles(testsDir)) {
+    const source = root + '/__tests__/' + file;
+    for (const { specifier, line } of extractImports(readFileSync(join(REPO_ROOT, source), 'utf8'))) {
+      const targetPath = specifier.startsWith('.') ? posix.join(posix.dirname(source), specifier) : specifier;
+      if (
+        specifier.startsWith('@host/') ||
+        specifier.startsWith('@test/') ||
+        targetPath.startsWith('renderer/') ||
+        targetPath.startsWith('plugins/')
+      ) {
+        console.error(source, line, 'shared package tests cannot import renderer or plugins', specifier);
+        process.exitCode = 1;
+      }
+    }
+  }
+}
+const packageSetup = 'packages/test-setup.ts';
+for (const { specifier, line } of extractImports(readFileSync(join(REPO_ROOT, packageSetup), 'utf8'))) {
+  const targetPath = specifier.startsWith('.') ? posix.join(posix.dirname(packageSetup), specifier) : specifier;
+  if (
+    specifier.startsWith('@host/') ||
+    specifier.startsWith('@test/') ||
+    targetPath.startsWith('renderer/') ||
+    targetPath.startsWith('plugins/')
+  ) {
+    console.error(packageSetup, line, 'shared package test setup cannot import renderer or plugins', specifier);
+    process.exitCode = 1;
+  }
 }
 
 // TypeScript paths resolve code outside a client's node_modules. They must
 // never grant a client more exports than a normal package import would.
-for (const dir of ['renderer', 'mobile', 'desktop', 'cloud/web', 'plugins']) {
-  const consumer = dir === 'plugins' ? 'renderer' : dir;
+for (const dir of ['renderer', 'mobile', 'desktop', 'cloud/web', 'plugins', 'plugins-desktop']) {
+  const isPluginUi = dir === 'plugins';
+  const isPluginDesktop = dir === 'plugins-desktop';
+  const consumer = isPluginUi ? 'renderer' : isPluginDesktop ? 'desktop' : dir;
   const manifest = JSON.parse(readFileSync(join(REPO_ROOT, consumer, 'package.json'), 'utf8'));
   const allowed = new Set(Object.keys({ ...manifest.dependencies, ...manifest.devDependencies }));
   for (const dependency of allowed) {
@@ -91,9 +122,10 @@ for (const dir of ['renderer', 'mobile', 'desktop', 'cloud/web', 'plugins']) {
       throw Error(consumer + ' cannot directly depend on ' + dependency);
   }
   const blocked = dir === 'mobile' || dir === 'cloud/web' ? blockedClientModule(dir) : undefined;
-  const root = dir === 'plugins' ? dir : dir + '/src';
+  const root = isPluginUi || isPluginDesktop ? 'plugins' : dir + '/src';
   for (const file of collectTsFiles(join(REPO_ROOT, root))) {
-    if (dir === 'plugins' && !/^[^/]+\/ui\//.test(file)) continue;
+    if (isPluginUi && !/^[^/]+\/ui\//.test(file)) continue;
+    if (isPluginDesktop && !/^[^/]+\/desktop\//.test(file)) continue;
     const source = root + '/' + file;
     const text = readFileSync(join(REPO_ROOT, source), 'utf8');
 
@@ -140,7 +172,7 @@ for (const dir of ['renderer', 'mobile', 'desktop', 'cloud/web', 'plugins']) {
         process.exitCode = 1;
         continue;
       }
-      if (dir !== 'renderer' && dir !== 'plugins' && targetPath.startsWith('renderer/')) {
+      if (dir !== 'renderer' && !isPluginUi && targetPath.startsWith('renderer/')) {
         console.error(source, line, 'private desktop renderer import', specifier);
         process.exitCode = 1;
         continue;

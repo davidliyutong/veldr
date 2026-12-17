@@ -15,10 +15,8 @@ import {
   type SetOverrideInput,
 } from '../../../backend/shared/artifacts/index.ts';
 import { randomUUID } from 'node:crypto';
-import { lstatSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
-import { readRegularSync } from '../../../backend/shared/host/regular.ts';
-import { write as writeUserFile } from '../../../backend/shared/host/userfile.ts';
+import { changedOnDisk, missing, read as readUserFile, write as writeUserFile, type Sig } from '../../../backend/shared/host/userfile.ts';
 import type { Logger } from '../../../backend/shared/lib/log.ts';
 
 export type { DepOverrideRecord, DepOverrideSnapshot, SetOverrideInput };
@@ -108,7 +106,7 @@ export class OverridesStore {
   private revision: string = randomUUID();
   private announced: string;
   private unreadable = false;
-  private stamp?: string;
+  private sig?: Sig;
   private saved: Buffer | null = null;
 
   constructor(o: { readonly path: string; readonly logger?: Logger; readonly now?: () => number }) {
@@ -122,22 +120,19 @@ export class OverridesStore {
   private load(force = false): boolean {
     if (!this.path) return false;
     try {
-      const stat = lstatSync(this.path, { bigint: true, throwIfNoEntry: false });
-      const stamp = stat ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('/') : 'missing';
-      if (!force && stamp === this.stamp) return false;
-      if (stat && (!stat.isFile() || stat.size > BigInt(MAX_OVERRIDE_BYTES))) throw invalid();
-      const bytes = stat ? readRegularSync(this.path, MAX_OVERRIDE_BYTES, { noFollow: true }) : null;
-      if (!bytes && (stat || this.saved || this.unreadable)) throw invalid();
+      if (!force && this.sig !== undefined && !changedOnDisk(this.path, this.sig, { private: true })) return false;
+      const { data: bytes, sig } = readUserFile(this.path, { private: true, maxBytes: MAX_OVERRIDE_BYTES });
+      if (!bytes && (this.saved || this.unreadable)) throw invalid();
       if (!this.unreadable && (bytes === this.saved || (bytes && this.saved?.equals(bytes)))) {
-        this.stamp = stamp;
+        this.sig = sig;
         return false;
       }
       const records = bytes ? parseOverrides(bytes) : new Map();
-      this.stamp = stamp;
+      this.sig = sig;
       this.publish(records, bytes);
       return true;
     } catch {
-      this.stamp = undefined;
+      this.sig = undefined;
       if (this.unreadable) return false;
       this.unreadable = true;
       this.revision = randomUUID();
@@ -180,8 +175,9 @@ export class OverridesStore {
     const bytes = Buffer.from(JSON.stringify({ version: 1, overrides: sorted }, null, 2) + '\n');
     if (bytes.length > MAX_OVERRIDE_BYTES) throw bad('override file too large');
     this.requireRevision(expected);
-    if (this.path) writeUserFile(this.path, bytes);
-    this.stamp = undefined;
+    if (this.path) {
+      this.sig = writeUserFile(this.path, bytes, { expected: this.sig ?? missing, private: true, changed });
+    }
     this.publish(next, bytes);
     this.announced = this.revision;
   }

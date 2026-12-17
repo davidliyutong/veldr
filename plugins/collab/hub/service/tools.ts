@@ -22,7 +22,8 @@ import {
   validCollabId,
 } from '../../shared/types.ts';
 import { agentView, ENDED_STATES } from './agents.ts';
-import { validCleanPosixPath, type ServiceContext } from './types.ts';
+import { enforceTargetPolicy } from './approvals.ts';
+import { resolveTargetWorkspace, validCleanPosixPath, type ServiceContext } from './types.ts';
 
 export function toolWhoami(ctx: ServiceContext, session: CollabSession) {
   const ws = ctx.getWorkspace(session.nodeId, session.workspaceId);
@@ -109,18 +110,13 @@ export function toolReadNode(ctx: ServiceContext, session: CollabSession, args: 
 }
 
 export async function toolListAgent(ctx: ServiceContext, session: CollabSession, args: Record<string, unknown>, signal: AbortSignal) {
-  const nodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId;
-  const workspaceId = typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId;
-  await ctx.enforcePolicy({
+  const { nodeId, workspaceId } = resolveTargetWorkspace(session, args);
+  await enforceTargetPolicy(
+    ctx,
     session,
-    targetNodeId: nodeId,
-    targetWorkspaceId: workspaceId,
-    objectId: `agents:${nodeId}/${workspaceId}`,
-    objectKind: 'agent',
-    action: 'list_agent',
-
-    signal,
-  });
+    { nodeId, workspaceId, objectId: `agents:${nodeId}/${workspaceId}`, objectKind: 'agent' },
+    { action: 'list_agent', signal },
+  );
   const includeEnded = args.includeEnded === true;
   const sessions = ctx.store
     .listSessions({ nodeId, workspaceId, includeClosed: includeEnded })
@@ -146,47 +142,52 @@ export async function toolListAgent(ctx: ServiceContext, session: CollabSession,
   return { hubId: ctx.hubId(), agents: sessions };
 }
 
-export async function toolOpenFile(
+async function openWorkspacePath(
   ctx: ServiceContext,
   session: CollabSession,
   args: Record<string, unknown>,
-  approvalId: string | undefined,
-  signal: AbortSignal,
+  opts: {
+    action: 'open_file' | 'open_preview';
+    objectKind: 'file' | 'pane';
+    prefix: 'file' | 'preview';
+    line?: number;
+    metadataExtra?: Record<string, unknown>;
+    approvalId: string | undefined;
+    signal: AbortSignal;
+  },
 ) {
   const filePath = typeof args.path === 'string' ? args.path : '';
   if (!validCleanPosixPath(filePath)) throw new Fail('invalid_path', 400, 'path must be a clean absolute POSIX path');
-  const nodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId;
-  const workspaceId = typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId;
+  const { nodeId, workspaceId } = resolveTargetWorkspace(session, args);
   const focus = args.focus === true;
-  const line = typeof args.line === 'number' && Number.isInteger(args.line) && args.line > 0 ? args.line : undefined;
   const normalizedPath = posix.normalize(filePath);
-  const objectId = `file:${nodeId}:${normalizedPath}`;
+  const objectId = `${opts.prefix}:${nodeId}:${normalizedPath}`;
+  const line = opts.line;
 
-  await ctx.enforcePolicy({
+  await enforceTargetPolicy(
+    ctx,
     session,
-    targetNodeId: nodeId,
-    targetWorkspaceId: workspaceId,
-    objectId,
-    objectKind: 'file',
-    action: 'open_file',
-
-    changesFocus: focus,
-    approvalId,
-    detail: { path: normalizedPath, line, focus },
-    signal,
-  });
+    { nodeId, workspaceId, objectId, objectKind: opts.objectKind },
+    {
+      action: opts.action,
+      changesFocus: focus,
+      approvalId: opts.approvalId,
+      detail: { path: normalizedPath, ...(opts.action === 'open_file' ? { line } : {}), focus },
+      signal: opts.signal,
+    },
+  );
 
   ctx.store.bindObject({
     objectId,
-    objectKind: 'file',
+    objectKind: opts.objectKind,
     nodeId,
     workspaceId,
     owner: 'agent',
     createdBySession: session.sessionId,
-    metadata: { path: normalizedPath, ...(line ? { line } : {}) },
+    metadata: { path: normalizedPath, ...(line ? { line } : {}), ...(opts.metadataExtra ?? {}) },
   });
   ctx.openings.add({
-    action: 'open_file',
+    action: opts.action,
     nodeId,
     workspaceId,
     path: normalizedPath,
@@ -197,46 +198,39 @@ export async function toolOpenFile(
   return { ok: true, objectId, nodeId, workspaceId, path: normalizedPath, ...(line ? { line } : {}), focus };
 }
 
-export async function toolOpenPreview(
+export function toolOpenFile(
   ctx: ServiceContext,
   session: CollabSession,
   args: Record<string, unknown>,
   approvalId: string | undefined,
   signal: AbortSignal,
 ) {
-  const filePath = typeof args.path === 'string' ? args.path : '';
-  if (!validCleanPosixPath(filePath)) throw new Fail('invalid_path', 400, 'path must be a clean absolute POSIX path');
-  const nodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId;
-  const workspaceId = typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId;
-  const focus = args.focus === true;
-  const normalizedPath = posix.normalize(filePath);
-  const objectId = `preview:${nodeId}:${normalizedPath}`;
-
-  await ctx.enforcePolicy({
-    session,
-    targetNodeId: nodeId,
-    targetWorkspaceId: workspaceId,
-    objectId,
-    objectKind: 'pane',
-    action: 'open_preview',
-
-    changesFocus: focus,
+  const line = typeof args.line === 'number' && Number.isInteger(args.line) && args.line > 0 ? args.line : undefined;
+  return openWorkspacePath(ctx, session, args, {
+    action: 'open_file',
+    objectKind: 'file',
+    prefix: 'file',
+    line,
     approvalId,
-    detail: { path: normalizedPath, focus },
     signal,
   });
+}
 
-  ctx.store.bindObject({
-    objectId,
+export function toolOpenPreview(
+  ctx: ServiceContext,
+  session: CollabSession,
+  args: Record<string, unknown>,
+  approvalId: string | undefined,
+  signal: AbortSignal,
+) {
+  return openWorkspacePath(ctx, session, args, {
+    action: 'open_preview',
     objectKind: 'pane',
-    nodeId,
-    workspaceId,
-    owner: 'agent',
-    createdBySession: session.sessionId,
-    metadata: { path: normalizedPath, kind: 'preview' },
+    prefix: 'preview',
+    metadataExtra: { kind: 'preview' },
+    approvalId,
+    signal,
   });
-  ctx.openings.add({ action: 'open_preview', nodeId, workspaceId, path: normalizedPath, ownerUser: session.ownerUser, focus });
-  return { ok: true, objectId, nodeId, workspaceId, path: normalizedPath, focus };
 }
 
 export function toolNotifyUser(ctx: ServiceContext, session: CollabSession, args: Record<string, unknown>) {

@@ -5,7 +5,7 @@
 // <run>/vault.sock, which relays each connection to the hub (op vault,
 // plugins/vault/machine/socket.ts); the hub decides what the machine may read
 // (docs/features/30-variable-vault.md).
-// Cancellation withdraws an approval and kills the command. Validate the
+// Cancellation aborts pending hub calls and kills the command. Validate the
 // tool's arguments here before asking for any variables.
 import type { Socket } from 'node:net';
 import { ProtocolError, ProtocolErrorCode, type CallToolResult, type Tool } from '../../../backend/shared/vendor/mcp.ts';
@@ -24,7 +24,7 @@ const MAX_RESPONSE = 32 << 20;
 const INSTRUCTIONS =
   `Environment variables (API keys, tokens) kept in ${NAME}'s vault. ` +
   'Prefer run_with_env, which runs a command with the variables set and keeps their values out of the conversation; ' +
-  "use get_variable only when a value itself is needed. A request may wait for the user's approval.";
+  'use get_variable only when a value itself is needed.';
 
 const STR = { type: 'string' };
 
@@ -32,13 +32,12 @@ const STR = { type: 'string' };
 export const TOOLS: Tool[] = [
   {
     name: 'list_variables',
-    description:
-      "List the vault's variables: name, description, whether the value can only be injected into a command (inject_only), and whether reading it from this machine asks the user first (approval). Values are not listed.",
+    description: "List the vault's variables: name and description. Values are not listed.",
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'get_variable',
-    description: "Return a variable's value. The value enters the conversation; prefer run_with_env. Refused for inject-only variables.",
+    description: "Return a variable's value. The value enters the conversation; prefer run_with_env.",
     inputSchema: { type: 'object', properties: { name: STR }, required: ['name'] },
   },
   {
@@ -66,7 +65,7 @@ export const TOOLS: Tool[] = [
 export interface McpOptions {
   /** Connects to the agent's vault socket. */
   dial(signal: AbortSignal): Promise<Socket>;
-  /** Who asks, shown to the user who approves (not trusted): the CLI's
+  /** Who asks, recorded in the access log (not trusted): the CLI's
    * process name and the terminal it runs in. */
   client?: string;
   terminal?: string;

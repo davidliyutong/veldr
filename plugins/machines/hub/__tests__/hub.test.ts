@@ -711,12 +711,12 @@ describe('pages', () => {
     const t = testHub({ features: [machinesFeature({ home: () => '', controlDir: '' })], machines });
     stops.push(running(machines));
     const m = machines.get('x')!;
-    await waitFor('auto-retrying', () => dials >= 1 && m.state().status === 'error' && m.state().retrying === true);
+    await waitFor('auto-retrying', () => dials >= 1 && m.state().status === 'error' && m.state().recovery === 'retrying');
     const send = phone(t);
     send({ t: 'stop', m: 'nope' });
     send({ t: 'stop' });
     send({ t: 'stop', m: 'x' });
-    await waitFor('stopped', () => m.state().status === 'error' && m.state().stopped === true && m.state().retrying === undefined);
+    await waitFor('stopped', () => m.state().status === 'error' && m.state().recovery === 'stopped');
     const count = dials;
     await new Promise((r) => setTimeout(r, 0));
     expect([dials, m.state().enabled]).toEqual([count, true]);

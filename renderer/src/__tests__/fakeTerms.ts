@@ -7,8 +7,20 @@ import { TermConnection, type Socket } from '@workspace/terminal/connection';
 import { onTestFinished } from 'vitest';
 import { TermModel, setTermModel, terms, useTerms } from '../state/terms';
 import { useStore } from '../state/store';
-import type { MachineState } from '../lib/machine';
+import {
+  transitionMachineConnection,
+  type AgentInfo,
+  type MachineDeploy,
+  type MachineErrorRecovery,
+  type MachineHC,
+  type MachineState,
+  type MachineStateBase,
+  type MachineStatus,
+  type MachineTransport,
+  type UnusableCode,
+} from '../lib/machine';
 import type { Layout } from '../core/layout';
+import { layoutOf, termTab, viewTab, workspaceOf } from './layoutFixtures';
 
 export interface FakeMachine {
   terminals: Array<Record<string, unknown> & { address: string }>;
@@ -16,28 +28,113 @@ export interface FakeMachine {
   version: number;
 }
 
+export interface ReadyMachineOptions {
+  label?: string;
+  kind?: MachineState['kind'];
+  home?: string;
+  target?: string;
+  platform?: string;
+  os?: string;
+  arch?: string;
+  hc?: MachineHC;
+  enabled?: boolean;
+  updated_at?: number;
+  info?: Partial<AgentInfo> | null;
+}
+
 export function readyMachine(
   id: string,
-  { label = id, kind = 'ssh', home = '/home/u' }: { label?: string; kind?: MachineState['kind']; home?: string } = {},
-): MachineState {
+  {
+    label = id,
+    kind = 'ssh',
+    home = '/home/u',
+    target,
+    platform,
+    os = 'linux',
+    arch = 'x64',
+    hc,
+    enabled = true,
+    updated_at = 0,
+    info,
+  }: ReadyMachineOptions = {},
+): MachineStateBase & { status: 'ready' } {
+  const resolvedInfo = info === null ? undefined : { home, version: 'test', os, arch, hostname: id, user: 'u', ...info };
   return {
     id,
     label,
     kind,
+    ...(target !== undefined ? { target } : {}),
+    ...(platform !== undefined ? { platform } : {}),
+    ...(hc !== undefined ? { hc } : {}),
     status: 'ready',
-    enabled: true,
-    updated_at: 0,
-    info: { home, version: 'test', os: 'linux', arch: 'x64', hostname: id, user: 'u' },
+    enabled,
+    updated_at,
+    ...(resolvedInfo !== undefined ? { info: resolvedInfo } : {}),
   };
+}
+
+export interface MachineStateOptions extends ReadyMachineOptions {
+  status?: MachineStatus;
+  deploy?: MachineDeploy;
+  code?: UnusableCode;
+  error?: string;
+  failure?: string;
+  recovery?: MachineErrorRecovery;
+  transport?: MachineTransport;
+}
+
+/** Builds a valid MachineState in any connection phase through the real
+ * transition function, avoiding unsafe casts in tests. */
+export function machineState(id: string, opts: MachineStateOptions = {}): MachineState {
+  const { status = 'ready', deploy, code, error, failure, recovery, transport, enabled, ...baseOpts } = opts;
+  const base = readyMachine(id, { ...baseOpts, enabled: enabled ?? status !== 'disabled' });
+  const nextEnabled = enabled ?? status !== 'disabled';
+  if (status === 'ready') {
+    return transitionMachineConnection(base, transport !== undefined ? { status: 'ready', transport } : { status: 'ready' }, {
+      enabled: nextEnabled,
+    });
+  }
+  if (status === 'connecting') {
+    return transitionMachineConnection(base, deploy !== undefined ? { status: 'connecting', deploy } : { status: 'connecting' }, {
+      enabled: nextEnabled,
+    });
+  }
+  if (status === 'auth_required') {
+    return transitionMachineConnection(base, error !== undefined ? { status: 'auth_required', error } : { status: 'auth_required' }, {
+      enabled: nextEnabled,
+    });
+  }
+  if (status === 'error') {
+    if (code !== undefined) return transitionMachineConnection(base, { status: 'error', code }, { enabled: nextEnabled });
+    return transitionMachineConnection(
+      base,
+      {
+        status: 'error',
+        recovery: recovery ?? 'stopped',
+        ...(error !== undefined ? { error } : {}),
+        ...(failure !== undefined ? { failure } : {}),
+      },
+      { enabled: nextEnabled },
+    );
+  }
+  return transitionMachineConnection(base, { status: 'disabled' }, { enabled: nextEnabled });
+}
+
+/** Builds a `machines` record keyed by id for store state updates. */
+export function machineMap(...list: MachineState[]): Record<string, MachineState> {
+  return Object.fromEntries(list.map((m) => [m.id, m]));
+}
+
+/** Seeds the store's machine catalog (and optionally selects a machine). */
+export function seedMachines(list: readonly MachineState[], selected?: string): void {
+  const store = useStore.getState();
+  store.setMachines([...list]);
+  if (selected !== undefined) store.selectMachine(selected);
 }
 
 export async function terminalWorkspace(m: string, terminal: string, id: string, cwd: string) {
   const hub = new FakeHub();
-  hub.machine(m, [FakeHub.term(terminal, { cwd })], {
-    version: 2,
-    selected: 0,
-    workspaces: [{ id, cwd, name: '', selected: 0, tabs: [{ root: { terminal }, focused: terminal }] }],
-  });
+  hub.machine(m, [FakeHub.term(terminal, { cwd })], layoutOf(workspaceOf([termTab(terminal)], { id, name: '', cwd })));
   await hub.mount(readyMachine(m));
   return hub;
 }
@@ -61,8 +158,8 @@ export class FakeHub {
 
   /** Editor views in separate tabs, the first selected. */
   static editorLayout(...ids: string[]): Layout {
-    const tabs = ids.map((id) => ({ root: { view: { id, plugin: 'files', kind: 'editor' } }, focused: 'view:' + id }));
-    return { version: 2, workspaces: [{ id: 'w', name: '', cwd: '', tabs, selected: 0 }], selected: 0 };
+    const tabs = ids.map((id) => viewTab({ id, plugin: 'files', kind: 'editor' }));
+    return layoutOf(workspaceOf(tabs, { id: 'w', name: '' }));
   }
 
   /** A live terminal record. */

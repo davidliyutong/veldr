@@ -22,12 +22,17 @@ import { providerCommands } from '../commands';
 import { installDiscovery } from '../discovery';
 import { purposeTitle } from '@host/aiLabels';
 import {
+  beginModelsLoad,
+  beginModelsRefresh,
+  discoveredModels,
+  failModels,
   invalidateProviderModels,
   modelKey,
   ProviderError,
   providerErrorText,
   providersApi,
   providersMessage,
+  receiveModels,
   useProviders,
 } from '@host/owned/providers';
 import { ProviderPanels } from '../ProviderPanels';
@@ -40,7 +45,7 @@ import { useSettings } from '@host/settings';
 import { isItem, useMenu } from '@workspace/ui/contextMenu';
 import { useDialog } from '@workspace/ui/dialogState';
 import { useStore } from '../../../../renderer/src/state/store';
-import { settle } from '@test/hub';
+import { machineState, seedMachines, settle } from '@test/hub';
 import { agent, testProvider } from '@test/providers';
 import { stubPlugin, withPlugins } from '@test/plugins';
 import { tooltipText } from '@workspace/ui/testing';
@@ -308,6 +313,30 @@ describe('ModelChecklist', () => {
     expect(onRemoveManual).toHaveBeenCalledWith('mine');
     // Its click is the button's, not the row's.
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('reads loading, refreshing, fetchedAt and error directly from catalog state', async () => {
+    const onChange = vi.fn();
+    const onRefresh = vi.fn();
+    const models = [{ id: 'gpt-5' }];
+    const ready = receiveModels({ models, discoveredCount: 1, fetchedAt: '2026-01-02T03:04:00Z' });
+
+    await ui.renderAsync(createElement(ModelChecklist, { models: [], catalog: beginModelsLoad(), visible: [], onChange, onRefresh }));
+    expect(ui.host.textContent).toContain(t('providers.models.loading'));
+
+    const refreshing = beginModelsRefresh(ready);
+    await ui.renderAsync(createElement(ModelChecklist, { models, catalog: refreshing, visible: [], onChange, onRefresh }));
+    const refreshBtn = ui.host.querySelector<HTMLButtonElement>('.model-checklist-head button')!;
+    expect(refreshBtn.textContent).toContain(t('providers.models.refreshing'));
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(ui.host.querySelector('.model-checklist-meta')?.textContent).toContain(t('providers.models.count', { shown: 1, total: 1 }));
+    expect(ui.host.querySelector('[role=alert]')).toBeNull();
+
+    const errored = failModels(refreshing, 'upstream failed');
+    await ui.renderAsync(createElement(ModelChecklist, { models, catalog: errored, visible: [], onChange, onRefresh }));
+    expect(ui.host.querySelector('[role=alert]')?.textContent).toBe('upstream failed');
+    expect(ui.host.querySelector<HTMLButtonElement>('.model-checklist-head button')?.textContent).toContain(t('providers.models.refresh'));
+    expect(ui.host.querySelector('.model-checklist-meta')?.textContent).toContain(t('providers.models.count', { shown: 1, total: 1 }));
   });
 });
 
@@ -647,9 +676,9 @@ describe('AiPage', () => {
       await useProviders.getState().load(true);
     };
     await select('first');
-    useProviders.setState({ models: { same: { models: [{ id: 'kept' }] } } });
+    useProviders.setState({ models: { same: { status: 'ready', models: [{ id: 'kept' }] } } });
     await select('first');
-    expect(useProviders.getState().models.same?.models).toEqual([{ id: 'kept' }]);
+    expect(discoveredModels(useProviders.getState().models.same)).toEqual([{ id: 'kept' }]);
     await select('second');
     expect(useProviders.getState().models.same).toBeUndefined();
   });
@@ -805,7 +834,7 @@ function pendingModels() {
 it('drops cached models on reconnect and refreshes a catalog overtaken by a change', async () => {
   const release = mountResidents(installDiscovery);
   try {
-    useProviders.setState({ loaded: true, rev: 8, models: { work: { models: [] } } });
+    useProviders.setState({ loaded: true, rev: 8, models: { work: { status: 'ready', models: [] } } });
     const read = vi
       .spyOn(providersApi, 'list')
       .mockResolvedValueOnce(list)
@@ -828,7 +857,10 @@ it('a late model read cannot undo invalidation or an explicit refresh', async ()
   const reads = vi.spyOn(providersApi, 'models').mockReturnValueOnce(forgotten.promise).mockReturnValueOnce(replaced.promise);
   const seen: string[] = [];
   const stop = useProviders.subscribe(({ models }) => {
-    for (const list of Object.values(models)) if (list.models) seen.push(...list.models.map((row) => row.id));
+    for (const entry of Object.values(models)) {
+      const items = discoveredModels(entry);
+      if (items) seen.push(...items.map((row) => row.id));
+    }
   });
   try {
     const { ensureModels } = useProviders.getState();
@@ -860,15 +892,33 @@ it('a picker retries failed or unavailable reads only on new demand, and remembe
     await flush();
   };
   await open('first');
-  expect(useProviders.getState().models.claude?.error).toBeTruthy();
+  expect(useProviders.getState().models.claude).toMatchObject({ status: 'error', error: expect.any(String) });
   await open('first');
   expect(read).toHaveBeenCalledTimes(1);
   await open('next');
-  expect(useProviders.getState().models.claude?.unavailable).toBe(true);
+  expect(useProviders.getState().models.claude).toEqual({ status: 'unavailable', models: [] });
   await open('ready');
   await open('again');
   expect(read).toHaveBeenCalledTimes(3);
-  expect(useProviders.getState().models.claude).toEqual({ models: [] });
+  expect(useProviders.getState().models.claude).toEqual({ status: 'ready', models: [] });
+});
+
+it('preserves prior discovered models across refreshing and refresh errors without triggering ensureModels retries', async () => {
+  const ready = receiveModels({ models: [{ id: 'gpt-5' }], discoveredCount: 1, fetchedAt: '2026-01-02T03:04:00Z' });
+  useProviders.setState({ loaded: true, providers: [list.providers[0]!], models: { work: ready } });
+  const pending = pendingModels();
+  const read = vi.spyOn(providersApi, 'models');
+  const refreshing = useProviders.getState().refreshModels('work', undefined, () => pending.promise);
+  expect(useProviders.getState().models.work).toEqual({ status: 'refreshing', previous: ready });
+  useProviders.getState().ensureModels('work');
+  expect(read).not.toHaveBeenCalled();
+
+  pending.reject(new Error('network down'));
+  await refreshing;
+  expect(useProviders.getState().models.work).toEqual({ status: 'error', error: 'network down', previous: ready });
+  expect(discoveredModels(useProviders.getState().models.work)).toEqual([{ id: 'gpt-5' }]);
+  useProviders.getState().ensureModels('work');
+  expect(read).not.toHaveBeenCalled();
 });
 
 describe('per-machine model discovery', () => {
@@ -876,10 +926,10 @@ describe('per-machine model discovery', () => {
   it('uses a ready host and retires only its models through target reuse, removal and return to ready', async () => {
     const release = mountResidents(installDiscovery);
     const { machines, order } = useStore.getState();
-    const localHost: MachineState = { id: 'local', kind: 'local', status: 'disabled', label: 'Host', enabled: false, updated_at: 1 };
-    const machine = (target?: string, status: MachineState['status'] = 'ready') => {
-      const gpu: MachineState = { id: 'gpu', kind: 'ssh', target, status, label: 'GPU', enabled: true, updated_at: 1 };
-      useStore.getState().setMachines(target ? [localHost, gpu] : [localHost]);
+    const localHost = machineState('local', { kind: 'local', status: 'disabled', label: 'Host', updated_at: 1, info: null });
+    const machine = (target?: string, status: Exclude<MachineState['status'], 'error'> = 'ready') => {
+      const gpu = machineState('gpu', { target, status, label: 'GPU', updated_at: 1, info: null });
+      seedMachines(target ? [localHost, gpu] : [localHost]);
     };
     const key = modelKey('claude', 'gpu');
     const local = modelKey('claude', 'local');
@@ -893,12 +943,13 @@ describe('per-machine model discovery', () => {
     const seen: string[] = [];
     const stop = useProviders.subscribe(({ models }) => {
       const row = models[key];
-      if (row?.error) seen.push(row.error);
-      if (row?.models) seen.push(...row.models.map((model) => model.id));
+      if (row?.status === 'error') seen.push(row.error);
+      const items = discoveredModels(row);
+      if (items) seen.push(...items.map((model) => model.id));
     });
     try {
       machine('A');
-      useProviders.setState({ models: { [local]: { models: [{ id: 'local-only' }] } } });
+      useProviders.setState({ models: { [local]: { status: 'ready', models: [{ id: 'local-only' }] } } });
       await renderPage('provider:claude');
       expect(read.mock.calls[0]?.[1]).toBe('gpu');
       await act(async () => machine('B'));
@@ -916,7 +967,7 @@ describe('per-machine model discovery', () => {
       expect(read).toHaveBeenCalledTimes(3);
       await act(async () => machine('A'));
       expect(read).toHaveBeenCalledTimes(4);
-      expect(useProviders.getState().models[local]?.models).toEqual([{ id: 'local-only' }]);
+      expect(discoveredModels(useProviders.getState().models[local])).toEqual([{ id: 'local-only' }]);
     } finally {
       stop();
       await ui.renderAsync(null);

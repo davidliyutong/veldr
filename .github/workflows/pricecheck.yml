@@ -24,9 +24,9 @@ jobs:
         id: comparison
         shell: bash
         run: |
-          sha256sum spec/pricing/pricing.json > review.txt
+          sha256sum plugins/pricing/data/pricing.json > review.txt
           result=0
-          bun backend/scripts/pricecheck.ts --json > review.json || result=$?
+          bun plugins/pricing/scripts/pricecheck.ts --json > review.json || result=$?
           if [[ -s review.json ]]; then
             jq '{status,reason,coverage,baseline,candidate,skipped,differ,missing,prefixConflicts,unclassified,incomplete}' review.json | tee -a review.txt
           fi

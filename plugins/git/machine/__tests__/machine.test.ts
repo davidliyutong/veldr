@@ -10,6 +10,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -1921,6 +1922,75 @@ describe.skipIf(!process.env.EXTENDED_TESTS || !hasGit)('writeIndex staged editi
       });
       expect(res.worktreeSync).toBe('index_only_changed');
       expect(readFileSync(hookPath, 'utf8')).toBe('#!/bin/sh\necho original\n');
+    },
+    SLOW,
+  );
+
+  test(
+    'worktree stamps detect same-length same-mtime replacement and chmod, and writeIndex returns worktreeStat.stamp while rejecting exec-bit conflicts',
+    async () => {
+      g = await gitRig();
+      const dir = g.newRepo('stamp-repo');
+      const filePath = join(dir, 'script.sh');
+      write(filePath, 'echo one\n');
+      g.sh(dir, 'add', 'script.sh');
+      g.sh(dir, 'commit', '-q', '-m', 'add script');
+      write(filePath, 'echo two\n');
+      const t0 = new Date(1_700_000_000_000);
+      utimesSync(filePath, t0, t0);
+
+      const st1 = (await g.call('status', { repo: dir })).files.find((f: { path: string }) => f.path === 'script.sh');
+      const wt1 = await g.call('blob', { repo: dir, source: 'worktree', path: 'script.sh' });
+      expect(st1?.stamp).toMatch(/^[a-f0-9]{32}$/);
+      expect(wt1.stamp).toBe(st1.stamp);
+
+      // Atomic replacement with the exact same byte length and restored mtime changes stamp.
+      const tmp = join(dir, 'script.sh.tmp');
+      write(tmp, 'echo six\n');
+      utimesSync(tmp, t0, t0);
+      renameSync(tmp, filePath);
+      const st2 = (await g.call('status', { repo: dir })).files.find((f: { path: string }) => f.path === 'script.sh');
+      const wt2 = await g.call('blob', { repo: dir, source: 'worktree', path: 'script.sh' });
+      expect(wt2.stamp).toBe(st2.stamp);
+      expect(wt2.stamp).not.toBe(wt1.stamp);
+
+      // Exec-bit-only chmod with restored mtime also changes stamp.
+      chmodSync(filePath, 0o755);
+      utimesSync(filePath, t0, t0);
+      const wt3 = await g.call('blob', { repo: dir, source: 'worktree', path: 'script.sh' });
+      expect(wt3.stamp).not.toBe(wt2.stamp);
+
+      // Concurrent exec-bit-only change in the index (identical blob OID) triggers index_conflict.
+      const idxBefore = await g.call('blob', { repo: dir, source: 'index', path: 'script.sh' });
+      expect(idxBefore.mode).toBe('100644');
+      write(filePath, idxBefore.text);
+      g.sh(dir, 'update-index', '--chmod=+x', 'script.sh');
+      const idxAfterChmod = await g.call('blob', { repo: dir, source: 'index', path: 'script.sh' });
+      expect(idxAfterChmod.oid).toBe(idxBefore.oid);
+      expect(idxAfterChmod.mode).toBe('100755');
+      expect(
+        await g.fails('writeIndex', {
+          repo: dir,
+          path: 'script.sh',
+          text: 'echo new\n',
+          expectedOid: idxBefore.oid,
+          expectedMode: '100644',
+        }),
+      ).toBe('index_conflict');
+
+      // Matching expectedMode commits and returns worktreeStat.stamp matching fresh worktree blob.
+      const res = await g.call('writeIndex', {
+        repo: dir,
+        path: 'script.sh',
+        text: 'echo run\n',
+        expectedOid: idxBefore.oid,
+        expectedMode: '100755',
+      });
+      expect(res.mode).toBe('100755');
+      expect(res.worktreeSync).toBe('synced_equal');
+      expect(res.worktreeStat?.stamp).toMatch(/^[a-f0-9]{32}$/);
+      const wtAfter = await g.call('blob', { repo: dir, source: 'worktree', path: 'script.sh' });
+      expect(res.worktreeStat?.stamp).toBe(wtAfter.stamp);
     },
     SLOW,
   );

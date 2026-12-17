@@ -9,8 +9,8 @@ import { createRoot } from 'react-dom/client';
 
 import { useStore } from '../../state/store';
 import * as detached from '../../workbench/detachedWindow';
-import type { MachineState } from '../../lib/machine';
-import { FakeHub, settle } from '../fakeTerms';
+import { FakeHub, readyMachine, seedMachines, settle } from '../fakeTerms';
+import { layoutOf, termTab, workspaceOf } from '../layoutFixtures';
 import { closeMenu, isItem, openMenu, stepIndex, tidy, useMenu, type MenuEntry, type MenuItem } from '@workspace/ui/contextMenu';
 import { allTabsMenu, paneMenu, sidebarMenu, surfaceMenu, tabMenu, tabsMenu, workspaceMenu } from '../../commands/menus';
 import { rememberWorkspaceMachine } from '../../state/recentDirs';
@@ -48,24 +48,15 @@ describe('menu entries', () => {
   });
 });
 
-const layout = () => ({
-  version: 2,
-  workspaces: [
-    {
+const layout = () =>
+  layoutOf([
+    workspaceOf([termTab('p1', { name: 'a' }), termTab('p2', { name: 'b' }), termTab('p3', { name: 'd' })], {
       id: 'w1w1w1w1',
       name: 'one',
       cwd: '/src',
-      tabs: [
-        { root: { terminal: 'p1' }, focused: 'p1', name: 'a' },
-        { root: { terminal: 'p2' }, focused: 'p2', name: 'b' },
-        { root: { terminal: 'p3' }, focused: 'p3', name: 'd' },
-      ],
-      selected: 0,
-    },
-    { id: 'w2w2w2w2', name: 'two', cwd: '', tabs: [{ root: { terminal: 'p4' }, focused: 'p4' }], selected: 0 },
-  ],
-  selected: 0,
-});
+    }),
+    workspaceOf([termTab('p4')], { id: 'w2w2w2w2', name: 'two' }),
+  ]);
 
 const labels = (e: MenuEntry[]) => e.filter(isItem).map((i) => i.label);
 const find = (e: MenuEntry[], label: string) => e.filter(isItem).find((i) => i.label === label)!;
@@ -78,9 +69,7 @@ describe('menus', () => {
     const term = (a: string, cwd: string) => FakeHub.term(a, { cwd });
     hub.machine('m', [term('p1', '/src'), term('p2', '/src'), term('p3', '/src'), term('p4', '/tmp')], layout());
     hub.install();
-    const s = useStore.getState();
-    s.setMachines([{ id: 'm', label: 'm', kind: 'local', status: 'ready' } as unknown as MachineState]);
-    s.selectMachine('m');
+    seedMachines([readyMachine('m', { kind: 'local' })], 'm');
     hub.model.subscribe('m');
     await settle();
   });

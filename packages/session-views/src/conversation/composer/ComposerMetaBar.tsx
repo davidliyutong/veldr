@@ -23,6 +23,7 @@ export function ComposerMetaBar({
   compactDisabledReason,
   compacting,
   compactOptions,
+  pricingEnabled,
   onSetConfig,
   onCompact,
   onProjectMenu,
@@ -42,6 +43,7 @@ export function ComposerMetaBar({
   compactDisabledReason?: string;
   compacting: boolean;
   compactOptions?: boolean;
+  pricingEnabled?: boolean;
   onSetConfig: (id: string, value: string) => Promise<void>;
   onCompact: (instructions?: string) => void;
   onProjectMenu?: (e: MouseEvent) => void;
@@ -116,6 +118,7 @@ export function ComposerMetaBar({
             compactDisabledReason={compactDisabledReason}
             compacting={compacting}
             compactOptions={compactOptions}
+            pricingEnabled={pricingEnabled}
             onCompact={onCompact}
           />
         )}

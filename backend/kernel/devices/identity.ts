@@ -72,7 +72,7 @@ export function loadOrCreateHubIdentity(filePath: string, now: () => number = ()
     createdAt: id.createdAt,
   };
   try {
-    write(filePath, JSON.stringify(persisted, null, 2) + '\n', { mode: 'create' });
+    write(filePath, JSON.stringify(persisted, null, 2) + '\n', { mode: 'create', private: true });
     return id;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;

@@ -111,6 +111,7 @@ export function Conversation({
   agentIcon,
   modelPicker,
   compactOptions,
+  pricingEnabled,
   onFork,
   onSideChat,
   findKey,
@@ -507,6 +508,7 @@ export function Conversation({
           activity={conv.activity}
           modelPicker={modelPicker}
           compactOptions={compactOptions}
+          pricingEnabled={pricingEnabled}
           chat={conv.chat}
           usage={conv.usage}
           queued={conv.queued ?? EMPTY_QUEUED}

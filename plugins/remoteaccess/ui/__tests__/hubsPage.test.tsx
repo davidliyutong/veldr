@@ -10,6 +10,8 @@ import { withTestRoot } from '@test/teardown';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { closeMenu, isItem, useMenu } from '@workspace/ui/contextMenu';
 import { useDialog } from '@workspace/ui/dialogState';
+import { t } from '@host/i18n';
+import { useStore } from '../../../../renderer/src/state/store';
 import { installHubShell } from '@test/desktop';
 import type { HubListSnapshot, PairedHubSummary } from '@workspace/desktop-contract';
 import { HubsPage } from '../HubsPage';
@@ -106,5 +108,39 @@ describe('Settings › Paired Hubs', () => {
     await vi.waitFor(() => expect(asked).toContain('remove lab'));
     const blank = await menuOn(ui.host.querySelector('[data-collection-rows]')!);
     expect(blank.map((e) => e.label)).toEqual(['Refresh']);
+  });
+
+  it('aborts removal on cancel and surfaces an error toast when the shell refuses removal', async () => {
+    const asked: string[] = [];
+    uninstall = installHubShell(
+      { activeHubId: 'local', devicePubkey: '', hubs: [hub('lab')] },
+      {
+        remove: async (id) => {
+          asked.push(`remove ${id}`);
+          return false;
+        },
+      },
+    ).uninstall;
+    useStore.setState({ toasts: [] });
+    await render();
+
+    const items = await menuOn(rowOf('lab')!);
+    await act(async () => items.at(-1)!.run!());
+    let ask = useDialog.getState().current;
+    expect(ask).toMatchObject({ kind: 'confirm', danger: true, title: t('hubs.removeTitle', { hub: 'Lab Box' }) });
+    await act(async () => {
+      if (ask?.kind === 'confirm') ask.resolve(false);
+    });
+    expect(asked).toEqual([]);
+
+    await act(async () => items.at(-1)!.run!());
+    ask = useDialog.getState().current;
+    await act(async () => {
+      if (ask?.kind === 'confirm') ask.resolve(true);
+    });
+    await vi.waitFor(() => expect(asked).toEqual(['remove lab']));
+    await vi.waitFor(() =>
+      expect(useStore.getState().toasts.some((toast) => toast.msg === t('hubs.failed.remove', { hub: 'Lab Box' }))).toBe(true),
+    );
   });
 });

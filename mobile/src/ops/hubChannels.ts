@@ -13,11 +13,22 @@
 // one of them, with `terminal.channelClosed`, when it closed the whole
 // channel (the codes `channel_closed`).
 import { uncertainChatAck } from '@workspace/conversation/chatProtocol';
+import { decodeFrame, encodeFrame, frameGrid, FrameKind } from '@workspace/terminal/protocol';
 import { ChannelPermissions, optionDecision, preferredOption } from '../model/approvals.ts';
 import type { HublinkChannel } from '../transport/bridge.ts';
+import {
+  AttachmentTable,
+  createOpeningChannelPhase,
+  createTimedWaiter,
+  PendingRequests,
+  transitionChannelClosed,
+  transitionChannelOpen,
+  type AttachmentEntry,
+  type ChannelPhase,
+  type DetachedAttachment,
+  type TimedWaiter,
+} from './hubChannelsState.ts';
 import { HubOpError, LinkLostError, type MobileOpEventName } from './hubTypes.ts';
-
-import { decodeFrame, encodeFrame, frameGrid, FrameKind } from '@workspace/terminal/protocol';
 
 /** Output is acknowledged once per frame (the hub takes an ack of several
  * output frames' bytes at once, docs/features/22): what a stream's view drew
@@ -38,28 +49,17 @@ export interface HubChannelHost {
   emit(event: MobileOpEventName, data: Record<string, unknown>): void;
 }
 
-interface Waiter<T> {
-  resolve(v: T): void;
-  reject(e: Error): void;
-  timer?: ReturnType<typeof setTimeout>;
-}
+const key = (machine: string, id: string) => `${machine}\u0000${id}`;
 
-function settle<T>(w: Waiter<T> | undefined, fn: (w: Waiter<T>) => void): void {
-  if (!w) return;
-  if (w.timer !== undefined) clearTimeout(w.timer);
-  fn(w);
+function closeIfOpen(ch: HublinkChannel): void {
+  if (ch.state !== 'closed') ch.close();
 }
-
-type ChannelPhase =
-  | { kind: 'opening'; readonly pending: Set<(channel?: HublinkChannel) => void> }
-  | { kind: 'open'; readonly channel: HublinkChannel }
-  | { kind: 'closed' };
 
 /** A channel whose messages are JSON text, opened on first use; what is sent
  * before it opened waits for it, in order. */
 abstract class JsonChannel {
   protected readonly link: HubChannelHost;
-  private phase: ChannelPhase = { kind: 'opening', pending: new Set() };
+  private phase: ChannelPhase = createOpeningChannelPhase();
 
   get dead(): boolean {
     return this.phase.kind === 'closed';
@@ -72,21 +72,29 @@ abstract class JsonChannel {
       (data) => {
         if (!this.dead) this.receive(data);
       },
-      (reason) => this.closedByHub(reason),
+      (reason) => {
+        if (!this.dead) this.closedByHub(reason);
+      },
     );
     opening.then(
       (ch) => {
-        if (ch.state !== 'open') this.closedByHub(CHANNEL_CLOSED);
-        if (this.phase.kind === 'opening') {
-          // A send can synchronously close the channel or enqueue another send.
-          const { pending } = this.phase;
-          for (const write of pending) {
-            pending.delete(write);
-            write(ch);
-          }
+        if (this.phase.kind !== 'opening') {
+          closeIfOpen(ch);
+          return;
         }
-        if (!this.dead) this.phase = { kind: 'open', channel: ch };
-        else if (ch.state !== 'closed') ch.close();
+        if (ch.state !== 'open') {
+          this.closedByHub(CHANNEL_CLOSED);
+          closeIfOpen(ch);
+          return;
+        }
+        // A send can synchronously close the channel or enqueue another send.
+        const { pending } = this.phase;
+        for (const write of pending) {
+          pending.delete(write);
+          write(ch);
+        }
+        if (this.phase.kind === 'opening') this.phase = transitionChannelOpen(this.phase, ch);
+        else closeIfOpen(ch);
       },
       (e: Error) => this.fail(e.message, e),
     );
@@ -114,14 +122,35 @@ abstract class JsonChannel {
   protected abstract closedByHub(reason: string): void;
 
   protected markDead(): void {
-    const phase = this.phase;
-    this.phase = { kind: 'closed' };
-    if (phase.kind === 'open' && phase.channel.state !== 'closed') phase.channel.close();
-    if (phase.kind === 'opening') {
-      for (const write of phase.pending) write();
-      phase.pending.clear();
-    }
+    const next = transitionChannelClosed(this.phase);
+    this.phase = next.phase;
+    next.closeChannel?.close();
+    for (const write of next.abortedWrites) write();
   }
+}
+
+// ---- Terminal channel ----
+
+type MachineBackendState =
+  | { readonly kind: 'pending'; passive: boolean; readonly waiters: Set<TimedWaiter<void>> }
+  | { readonly kind: 'ready'; passive: boolean }
+  | { readonly kind: 'error'; readonly code: string; passive: boolean };
+
+interface TermAttachmentMeta {
+  readonly machine: string;
+  readonly terminal: string;
+  readonly requestedCols: number;
+  readonly requestedRows: number;
+}
+
+interface TermAttachResult {
+  readonly stream: number;
+  readonly cols: number;
+  readonly rows: number;
+}
+
+function termError(err: { kind?: unknown; message?: unknown }): HubOpError {
+  return new HubOpError(typeof err.kind === 'string' ? err.kind : 'error', typeof err.message === 'string' ? err.message : undefined);
 }
 
 /** One `/api/v1/term` channel: the machines it follows, its calls and the
@@ -130,15 +159,11 @@ export class TermChannel extends JsonChannel {
   private readonly readyTimeoutMs: number;
   private readonly answerTimeoutMs: number;
   private rid = 0;
-  private readonly calls = new Map<number, Waiter<unknown>>();
+  private readonly calls = new PendingRequests<number, unknown>();
   /** The machines followed: their backends' state, and whether the phone
    * follows one only while its terminal core runs (passive). */
-  private readonly machines = new Map<string, { state: string; code: string; passive: boolean; waiters: Set<Waiter<void>> }>();
-  private readonly streams = new Map<number, { machine: string; terminal: string }>();
-  private readonly byTerminal = new Map<string, Promise<number>>();
-  /** Attaches waiting for their answer, by rid: a stream is known from the
-   * answer on, before the frames that follow it. */
-  private readonly attaching = new Map<number, { machine: string; terminal: string }>();
+  private readonly machines = new Map<string, MachineBackendState>();
+  private readonly attachments = new AttachmentTable<TermAttachmentMeta, number, number, TermAttachResult>();
   /** Output bytes shown and not yet acknowledged, by stream. */
   private readonly unacked = new Map<number, number>();
   private ackTimer?: ReturnType<typeof setTimeout>;
@@ -156,30 +181,39 @@ export class TermChannel extends JsonChannel {
    * attach) the Hub brings the core up, also for a machine followed
    * passively until then. */
   ready(m: string, passive = false): Promise<void> {
+    if (this.dead) return Promise.reject(new LinkLostError('terminal channel closed'));
     let entry = this.machines.get(m);
     if (entry && !passive && entry.passive) {
       entry.passive = false;
-      if (entry.state === 'error' && entry.code === NO_CORE) {
-        entry.state = 'pending';
-        entry.code = '';
+      if (entry.kind === 'error' && entry.code === NO_CORE) {
+        entry = { kind: 'pending', passive: false, waiters: new Set() };
+        this.machines.set(m, entry);
       }
-      void this.send(JSON.stringify({ t: 'sub', m })).catch(() => {});
+      this.sendSub(m, entry, false);
     }
-    if (entry?.state === 'ready') return Promise.resolve();
-    if (entry?.state === 'error') return Promise.reject(new HubOpError(entry.code || 'unavailable'));
+    if (entry?.kind === 'ready') return Promise.resolve();
+    if (entry?.kind === 'error') return Promise.reject(new HubOpError(entry.code));
     if (!entry) {
-      entry = { state: 'pending', code: '', passive, waiters: new Set() };
+      entry = { kind: 'pending', passive, waiters: new Set() };
       this.machines.set(m, entry);
-      void this.send(JSON.stringify(passive ? { t: 'sub', m, passive: true } : { t: 'sub', m })).catch(() => {});
+      this.sendSub(m, entry, passive);
     }
-    const waiters = entry.waiters;
-    return new Promise<void>((resolve, reject) => {
-      const w: Waiter<void> = { resolve, reject };
-      w.timer = setTimeout(() => {
-        waiters.delete(w);
-        reject(new HubOpError('unavailable', `machine ${m}: its terminal core did not get ready`));
-      }, this.readyTimeoutMs);
-      waiters.add(w);
+    const pending = entry;
+    const waiter = createTimedWaiter<void>(
+      this.readyTimeoutMs,
+      () => new HubOpError('unavailable', `machine ${m}: its terminal core did not get ready`),
+      () => pending.waiters.delete(waiter),
+    );
+    pending.waiters.add(waiter);
+    return waiter.promise;
+  }
+
+  private sendSub(m: string, entry: MachineBackendState, passive: boolean): void {
+    void this.send(JSON.stringify(passive ? { t: 'sub', m, passive: true } : { t: 'sub', m })).catch((e: Error) => {
+      if (this.machines.get(m) === entry && entry.kind === 'pending') {
+        this.machines.delete(m);
+        for (const w of [...entry.waiters]) w.reject(e);
+      }
     });
   }
 
@@ -188,69 +222,62 @@ export class TermChannel extends JsonChannel {
     const entry = this.machines.get(m);
     if (!entry) return Promise.resolve({});
     this.machines.delete(m);
-    for (const w of entry.waiters) settle(w, (x) => x.reject(new HubOpError('unwatched', `machine ${m} is no longer followed`)));
+    if (entry.kind === 'pending') {
+      const err = new HubOpError('unwatched', `machine ${m} is no longer followed`);
+      for (const w of [...entry.waiters]) w.reject(err);
+    }
     return this.send(JSON.stringify({ t: 'unsub', m }))
       .then(() => ({}))
       .catch(() => ({}));
   }
 
-  private ask(msg: Record<string, unknown>, rid = ++this.rid): Promise<unknown> {
-    const p = new Promise<unknown>((resolve, reject) => {
-      const w: Waiter<unknown> = { resolve, reject };
-      w.timer = setTimeout(() => {
-        this.calls.delete(rid);
-        reject(new LinkLostError(`no answer to ${String(msg.t)} in time`));
-      }, this.answerTimeoutMs);
-      this.calls.set(rid, w);
-    });
-    this.send(JSON.stringify({ ...msg, rid })).catch((e: Error) => {
-      const w = this.calls.get(rid);
-      this.calls.delete(rid);
-      settle(w, (x) => x.reject(e));
-    });
-    return p;
-  }
-
   call(m: string, method: string, params: Record<string, unknown>): Promise<unknown> {
-    return this.ask({ t: 'call', m, method, params });
+    if (this.dead) return Promise.reject(new LinkLostError('terminal channel closed'));
+    const rid = ++this.rid;
+    const promise = this.calls.add(rid, this.answerTimeoutMs, () => new LinkLostError('no answer to call in time'));
+    this.send(JSON.stringify({ t: 'call', m, method, params, rid })).catch((e: Error) => {
+      this.calls.reject(rid, e);
+    });
+    return promise;
   }
 
   /** Attaches a terminal: cols × rows sets its size, 0 × 0 leaves it as it
    * is (docs/features/22-terminal-protocol.md); history lines come above
    * the screen in the first paint. */
   attach(m: string, terminal: string, cols: number, rows: number, history: number): Promise<unknown> {
-    const key = `${m}\u0000${terminal}`;
-    const prev = this.byTerminal.get(key);
-    if (prev) return prev.then((s) => ({ stream: s }));
-    let attachedCols = cols;
-    let attachedRows = rows;
-    const attached = this.ready(m)
-      .then(() => {
-        const rid = ++this.rid;
-        this.attaching.set(rid, { machine: m, terminal });
-        return this.ask({ t: 'attach', m, terminal, cols, rows, ...(history > 0 ? { history } : {}) }, rid).finally(() =>
-          this.attaching.delete(rid),
-        );
-      })
-      .then((res) => {
-        const reply = res as { s?: unknown; cols?: unknown; rows?: unknown };
-        const s = reply.s;
-        if (typeof s !== 'number') throw new HubOpError('protocol', 'attach answered without a stream');
-        if (typeof reply.cols === 'number' && reply.cols > 0) attachedCols = reply.cols;
-        if (typeof reply.rows === 'number' && reply.rows > 0) attachedRows = reply.rows;
-        void this.send(JSON.stringify({ t: 'focus', s, focused: true })).catch(() => {});
-        return s;
-      });
-    this.byTerminal.set(key, attached);
-    attached.catch(() => {
-      if (this.byTerminal.get(key) === attached) this.byTerminal.delete(key);
+    if (this.dead) return Promise.reject(new LinkLostError('terminal channel closed'));
+    const slot = key(m, terminal);
+    const existing = this.attachments.getSlot(slot);
+    if (existing) return existing.ready;
+    const entry = this.attachments.beginPreparing(slot, {
+      machine: m,
+      terminal,
+      requestedCols: cols,
+      requestedRows: rows,
     });
-    return attached.then((s) => ({ stream: s, cols: attachedCols, rows: attachedRows }));
+    this.ready(m).then(
+      () => {
+        if (!this.attachments.isPreparing(entry)) return;
+        const rid = ++this.rid;
+        if (!this.attachments.dispatch(entry, rid, this.answerTimeoutMs, () => new LinkLostError('no answer to attach in time'))) {
+          return;
+        }
+        this.send(JSON.stringify({ t: 'attach', rid, m, terminal, cols, rows, ...(history > 0 ? { history } : {}) })).catch((e: Error) => {
+          this.attachments.failByEntry(entry, e);
+        });
+      },
+      (e: unknown) => {
+        this.attachments.failByEntry(entry, e instanceof Error ? e : new Error(String(e)));
+      },
+    );
+    return entry.ready;
   }
 
   private stream(m: string, terminal: string): Promise<number> {
-    const s = this.byTerminal.get(`${m}\u0000${terminal}`);
-    return s ?? Promise.reject(new HubOpError('not_attached', `terminal ${terminal} is not subscribed`));
+    const entry = this.attachments.getSlot(key(m, terminal));
+    return entry
+      ? entry.ready.then((r) => r.stream)
+      : Promise.reject(new HubOpError('not_attached', `terminal ${terminal} is not subscribed`));
   }
 
   /** Types bytes (or text, as UTF-8) into the terminal's stream. */
@@ -264,7 +291,7 @@ export class TermChannel extends JsonChannel {
   /** The terminal's own answers to its program (device attributes, cursor
    * reports) on stream s, which the terminal core takes as automatic input. */
   answer(s: number, bytes: Uint8Array): Promise<unknown> {
-    if (!this.streams.has(s)) return Promise.resolve({});
+    if (!this.attachments.getByBinding(s)) return Promise.resolve({});
     return this.send(encodeFrame(s, FrameKind.Automatic, bytes)).then(() => ({}));
   }
 
@@ -277,16 +304,14 @@ export class TermChannel extends JsonChannel {
   }
 
   detach(m: string, terminal: string): Promise<unknown> {
-    const key = `${m}\u0000${terminal}`;
-    const s = this.byTerminal.get(key);
-    if (!s) return Promise.resolve({});
-    this.byTerminal.delete(key);
-    return s.then((id) => {
-      this.streams.delete(id);
-      this.unacked.delete(id);
-      void this.send(JSON.stringify({ t: 'focus', s: id, focused: false })).catch(() => {});
-      return this.send(JSON.stringify({ t: 'detach', s: id })).then(() => ({}));
-    });
+    const detached = this.attachments.detachSlot(key(m, terminal), new HubOpError('detached', 'unsubscribed'));
+    if (!detached || detached.binding === undefined) return Promise.resolve({});
+    const s = detached.binding;
+    this.unacked.delete(s);
+    void this.send(JSON.stringify({ t: 'focus', s, focused: false })).catch(() => {});
+    return this.send(JSON.stringify({ t: 'detach', s }))
+      .then(() => ({}))
+      .catch(() => ({}));
   }
 
   protected receive(data: string | Uint8Array): void {
@@ -300,7 +325,6 @@ export class TermChannel extends JsonChannel {
     } catch {
       return;
     }
-    if (m.t === 'attached') this.attachedStream(m);
     switch (m.t) {
       case 'backend': {
         const id = typeof m.m === 'string' ? m.m : '';
@@ -309,12 +333,17 @@ export class TermChannel extends JsonChannel {
         // brings the core up now heard it before it was made one.
         if (entry && !entry.passive && m.state === 'error' && m.code === NO_CORE) return;
         if (entry) {
-          entry.state = typeof m.state === 'string' ? m.state : '';
-          entry.code = typeof m.code === 'string' ? m.code : '';
-          if (entry.state === 'ready' || entry.state === 'error') {
-            for (const w of [...entry.waiters])
-              settle(w, (x) => (entry.state === 'ready' ? x.resolve() : x.reject(new HubOpError(entry.code || 'unavailable'))));
-            entry.waiters.clear();
+          const state = typeof m.state === 'string' ? m.state : '';
+          const code = typeof m.code === 'string' ? m.code : '';
+          if (state === 'ready') {
+            if (entry.kind === 'pending') for (const w of [...entry.waiters]) w.resolve();
+            this.machines.set(id, { kind: 'ready', passive: entry.passive });
+          } else if (state === 'error') {
+            const errCode = code || 'unavailable';
+            if (entry.kind === 'pending') for (const w of [...entry.waiters]) w.reject(new HubOpError(errCode));
+            this.machines.set(id, { kind: 'error', code: errCode, passive: entry.passive });
+          } else if (entry.kind !== 'pending') {
+            this.machines.set(id, { kind: 'pending', passive: entry.passive, waiters: new Set() });
           }
         }
         if (id) this.link.emit('terminal.update', { machineId: id, msg: m });
@@ -326,35 +355,62 @@ export class TermChannel extends JsonChannel {
         if (id) this.link.emit('terminal.update', { machineId: id, msg: m });
         return;
       }
-      case 'res':
+      case 'res': {
+        const rid = typeof m.rid === 'number' ? m.rid : -1;
+        const err = m.error as { kind?: unknown; message?: unknown } | undefined;
+        if (this.attachments.hasRequest(rid)) {
+          this.attachments.failByRequest(rid, err ? termError(err) : new HubOpError('protocol', 'attach answered without a stream'));
+          return;
+        }
+        if (err) this.calls.reject(rid, termError(err));
+        else this.calls.resolve(rid, m.result);
+        return;
+      }
       case 'attached': {
         const rid = typeof m.rid === 'number' ? m.rid : -1;
-        const w = this.calls.get(rid);
-        this.calls.delete(rid);
         const err = m.error as { kind?: unknown; message?: unknown } | undefined;
-        settle(w, (x) =>
-          err
-            ? x.reject(
-                new HubOpError(
-                  typeof err.kind === 'string' ? err.kind : 'error',
-                  typeof err.message === 'string' ? err.message : undefined,
-                ),
-              )
-            : x.resolve(m.t === 'res' ? m.result : m),
-        );
+        if (err) {
+          this.attachments.failByRequest(rid, termError(err));
+          return;
+        }
+        if (typeof m.s !== 'number') {
+          this.attachments.failByRequest(rid, new HubOpError('protocol', 'attach answered without a stream'));
+          return;
+        }
+        const s = m.s;
+        const confirmed = this.attachments.confirmByRequest(rid, s, (meta) => ({
+          stream: s,
+          cols: typeof m.cols === 'number' && m.cols > 0 ? m.cols : meta.requestedCols,
+          rows: typeof m.rows === 'number' && m.rows > 0 ? m.rows : meta.requestedRows,
+        }));
+        if (!confirmed) {
+          // Late attach after timeout, local detach, or re-attach: release an unowned stream on the Hub.
+          if (!this.attachments.getByBinding(s)) void this.send(JSON.stringify({ t: 'detach', s })).catch(() => {});
+          return;
+        }
+        const { entry } = confirmed;
+        // Stream is already bound before emitting so frames in the same read find it.
+        this.link.emit('terminal.attached', {
+          machineId: entry.meta.machine,
+          terminal: entry.meta.terminal,
+          s,
+          ...(typeof m.cols === 'number' ? { cols: m.cols } : {}),
+          ...(typeof m.rows === 'number' ? { rows: m.rows } : {}),
+        });
+        if (entry.phase.kind === 'attached') {
+          void this.send(JSON.stringify({ t: 'focus', s, focused: true })).catch(() => {});
+        }
         return;
       }
       case 'closed': {
         const s = typeof m.s === 'number' ? m.s : -1;
-        const st = this.streams.get(s);
-        if (!st) return;
-        this.streams.delete(s);
+        const evicted = this.attachments.evictByBinding(s);
+        if (!evicted) return;
         this.unacked.delete(s);
-        this.byTerminal.delete(`${st.machine}\u0000${st.terminal}`);
         this.link.emit('session.notice', {
           kind: 'terminal.closed',
-          machineId: st.machine,
-          terminal: st.terminal,
+          machineId: evicted.entry.meta.machine,
+          terminal: evicted.entry.meta.terminal,
           s,
           reason: m.reason,
           ...(typeof m.exit_code === 'number' ? { exitCode: m.exit_code } : {}),
@@ -364,29 +420,6 @@ export class TermChannel extends JsonChannel {
     }
   }
 
-  /** An attach's answer: its stream is known (and told) before the frames
-   * that follow it in the same read; one whose attach was given up meanwhile
-   * is detached. */
-  private attachedStream(m: Record<string, unknown>): void {
-    const rid = typeof m.rid === 'number' ? m.rid : -1;
-    const a = this.attaching.get(rid);
-    if (!a || typeof m.s !== 'number' || m.error) return;
-    this.attaching.delete(rid);
-    const s = m.s;
-    if (!this.calls.has(rid)) {
-      void this.send(JSON.stringify({ t: 'detach', s })).catch(() => {});
-      return;
-    }
-    this.streams.set(s, a);
-    this.link.emit('terminal.attached', {
-      machineId: a.machine,
-      terminal: a.terminal,
-      s,
-      ...(typeof m.cols === 'number' ? { cols: m.cols } : {}),
-      ...(typeof m.rows === 'number' ? { rows: m.rows } : {}),
-    });
-  }
-
   /** A binary frame [stream u32 LE][kind u8][payload]: output goes to the
    * stream's view as it came, which acknowledges it once drawn (ack), so
    * the terminal core sends as fast as the phone draws. */
@@ -394,20 +427,20 @@ export class TermChannel extends JsonChannel {
     const frame = decodeFrame(f);
     if (!frame) return;
     const { stream: s, kind, payload } = frame;
-    const st = this.streams.get(s);
-    if (!st) return;
+    const entry = this.attachments.getByBinding(s);
+    if (!entry) return;
     const grid = frameGrid(frame);
     if (grid) {
-      this.link.emit('terminal.resize', { machineId: st.machine, terminal: st.terminal, s, ...grid });
+      this.link.emit('terminal.resize', { machineId: entry.meta.machine, terminal: entry.meta.terminal, s, ...grid });
       return;
     }
     if (kind !== FrameKind.Data || payload.byteLength === 0) return;
-    this.link.emit('terminal.output', { machineId: st.machine, terminal: st.terminal, s, data: payload });
+    this.link.emit('terminal.output', { machineId: entry.meta.machine, terminal: entry.meta.terminal, s, data: payload });
   }
 
   /** Acknowledges n bytes of stream s drawn, with the frame's others. */
   ack(s: number, n: number): void {
-    if (!this.streams.has(s) || !(n > 0)) return;
+    if (!this.attachments.getByBinding(s) || !(n > 0)) return;
     const total = (this.unacked.get(s) ?? 0) + n;
     this.unacked.set(s, total);
     if (total >= ACK_MAX_BYTES) {
@@ -422,35 +455,48 @@ export class TermChannel extends JsonChannel {
     this.ackTimer = undefined;
     const due = [...this.unacked];
     this.unacked.clear();
-    for (const [s, n] of due) if (this.streams.has(s)) void this.send(JSON.stringify({ t: 'ack', s, n })).catch(() => {});
+    for (const [s, n] of due) {
+      if (this.attachments.getByBinding(s)) void this.send(JSON.stringify({ t: 'ack', s, n })).catch(() => {});
+    }
   }
 
   protected closedByHub(reason: string): void {
     if (this.dead) return;
-    const lost = [...this.streams.values()];
-    this.fail(reason);
-    for (const st of lost) {
-      this.link.emit('session.notice', { kind: 'terminal.closed', machineId: st.machine, terminal: st.terminal, reason: CHANNEL_CLOSED });
+    const lost = this.teardown(reason);
+    for (const { entry, previousPhase } of lost) {
+      if (previousPhase === 'attached') {
+        this.link.emit('session.notice', {
+          kind: 'terminal.closed',
+          machineId: entry.meta.machine,
+          terminal: entry.meta.terminal,
+          reason: CHANNEL_CLOSED,
+        });
+      }
     }
     this.link.emit('session.notice', { kind: 'terminal.channelClosed', reason });
   }
 
   fail(reason: string, cause?: Error): void {
-    if (this.dead) return;
+    this.teardown(reason, cause);
+  }
+
+  private teardown(reason: string, cause?: Error): DetachedAttachment<TermAttachmentMeta, number, number, TermAttachResult>[] {
+    if (this.dead) return [];
     this.markDead();
     if (this.ackTimer !== undefined) clearTimeout(this.ackTimer);
     this.ackTimer = undefined;
     this.unacked.clear();
-    this.attaching.clear();
     const err = cause ?? new LinkLostError(`terminal channel closed: ${reason}`);
-    for (const w of this.calls.values()) settle(w, (x) => x.reject(err));
-    this.calls.clear();
-    for (const entry of this.machines.values()) for (const w of entry.waiters) settle(w, (x) => x.reject(err));
+    this.calls.rejectAll(err);
+    for (const entry of this.machines.values()) {
+      if (entry.kind === 'pending') for (const w of [...entry.waiters]) w.reject(err);
+    }
     this.machines.clear();
-    this.streams.clear();
-    this.byTerminal.clear();
+    return this.attachments.closeAll(err);
   }
 }
+
+// ---- Chat channel ----
 
 /** chatproto.AFTER_ALL (backend/shared/proto/chatproto, which needs Node):
  * an attach after every sequence number a chat reaches, which replays none
@@ -469,7 +515,7 @@ export interface ChatWindow {
 }
 
 /** One of the channel's subscriptions to a chat. */
-interface ChatSub {
+interface ChatSubMeta {
   /** The channel's id of it. */
   readonly sub: string;
   readonly machine: string;
@@ -477,14 +523,15 @@ interface ChatSub {
   /** The client's name of a view's subscription, which its events and its
    * end are told with; none for one that only carries commands. */
   readonly ref?: string;
-  readonly attached: Promise<unknown>;
-  ready: boolean;
   /** Its commands whose ack has not come. */
   pending: number;
   idle?: ReturnType<typeof setTimeout>;
 }
 
-const key = (machine: string, chat: string) => `${machine}\u0000${chat}`;
+type ChatAttachment = AttachmentEntry<ChatSubMeta, string, string, Record<string, unknown>>;
+
+const viewSlot = (ref: string) => `v\u0000${ref}`;
+const commandSlot = (machine: string, chat: string) => `c\u0000${machine}\u0000${chat}`;
 
 /** One `/api/p/chat/ws` channel: the chats it attached, the permissions they
  * ask and its commands' acks.
@@ -498,13 +545,13 @@ const key = (machine: string, chat: string) => `${machine}\u0000${chat}`;
 export class ChatChannel extends JsonChannel {
   private readonly answerTimeoutMs: number;
   private next = 0;
-  private readonly subs = new Map<string, ChatSub>();
-  /** The views' subscriptions by ref. */
-  private readonly views = new Map<string, ChatSub>();
-  /** The subscriptions only commands use, by chat. */
-  private readonly commanders = new Map<string, ChatSub>();
-  private readonly attaching = new Map<string, Waiter<unknown>>();
-  private readonly acks = new Map<string, { w: Waiter<unknown>; sub: ChatSub }>();
+  private readonly attachments = new AttachmentTable<ChatSubMeta, string, string, Record<string, unknown>>((entry) => {
+    if (entry.meta.idle !== undefined) {
+      clearTimeout(entry.meta.idle);
+      entry.meta.idle = undefined;
+    }
+  });
+  private readonly acks = new PendingRequests<string, unknown>();
   private readonly options = new ChannelPermissions();
 
   constructor(link: HubChannelHost, answerTimeoutMs: number) {
@@ -519,68 +566,46 @@ export class ChatChannel extends JsonChannel {
   /** Attaches a chat for a view named ref (by default, one per chat) from
    * where it asks; resolves with the attach's answer. */
   subscribe(machine: string, chat: string, at: ChatWindow = {}, ref = key(machine, chat)): Promise<unknown> {
-    const prev = this.views.get(ref);
-    if (prev) return prev.attached;
+    if (this.dead) return Promise.reject(new LinkLostError('chat channel closed'));
+    const slot = viewSlot(ref);
+    const prev = this.attachments.getSlot(slot);
+    if (prev) return prev.ready;
     const msg: Record<string, unknown> = {};
     if (at.from && at.from > 0) msg.from = at.from;
     else {
       if (at.tail) msg.tail = at.tail;
       if (at.around) msg.around = at.around;
     }
-    const s = this.open(machine, chat, msg, ref);
-    this.views.set(ref, s);
-    return s.attached;
+    return this.open(slot, machine, chat, msg, ref).ready;
   }
 
   /** Ends the view's subscription named ref (by default, the chat's). */
   unsubscribe(machine: string, chat: string, ref = key(machine, chat)): Promise<unknown> {
-    const s = this.views.get(ref);
-    if (!s) return Promise.resolve({});
-    return this.end(s);
+    const entry = this.attachments.getSlot(viewSlot(ref));
+    if (!entry) return Promise.resolve({});
+    return this.end(entry);
   }
 
-  private open(machine: string, chat: string, msg: Record<string, unknown>, ref?: string): ChatSub {
+  private open(slot: string, machine: string, chat: string, msg: Record<string, unknown>, ref?: string): ChatAttachment {
     const sub = this.id('s');
-    const attached = new Promise<unknown>((resolve, reject) => {
-      const w: Waiter<unknown> = { resolve, reject };
-      w.timer = setTimeout(() => {
-        this.attaching.delete(sub);
-        reject(new HubOpError('timeout', `chat ${chat} did not attach in time`));
-      }, this.answerTimeoutMs);
-      this.attaching.set(sub, w);
-    });
-    const s: ChatSub = { sub, machine, chat, ...(ref !== undefined ? { ref } : {}), attached, ready: false, pending: 0 };
-    this.subs.set(sub, s);
-    attached.then(
-      () => {
-        s.ready = true;
-      },
-      () => this.forget(s),
+    const meta: ChatSubMeta = { sub, machine, chat, ...(ref !== undefined ? { ref } : {}), pending: 0 };
+    const entry = this.attachments.beginAwaiting(
+      slot,
+      sub,
+      meta,
+      this.answerTimeoutMs,
+      () => new HubOpError('timeout', `chat ${chat} did not attach in time`),
     );
     this.send(JSON.stringify({ op: 'attach', sub, m: machine, chat, ...msg })).catch((e: Error) => {
-      const w = this.attaching.get(sub);
-      this.attaching.delete(sub);
-      settle(w, (x) => x.reject(e));
+      this.attachments.failByEntry(entry, e);
     });
-    return s;
+    return entry;
   }
 
-  /** Drops s from what the channel has (it ended, or ends). */
-  private forget(s: ChatSub): void {
-    if (this.subs.get(s.sub) === s) this.subs.delete(s.sub);
-    if (s.ref !== undefined && this.views.get(s.ref) === s) this.views.delete(s.ref);
-    if (this.commanders.get(key(s.machine, s.chat)) === s) this.commanders.delete(key(s.machine, s.chat));
-    if (s.idle !== undefined) clearTimeout(s.idle);
-  }
-
-  private end(s: ChatSub): Promise<unknown> {
-    this.forget(s);
-    const w = this.attaching.get(s.sub);
-    if (w) {
-      this.attaching.delete(s.sub);
-      settle(w, (x) => x.reject(new HubOpError('detached', 'unsubscribed')));
-    }
-    return this.send(JSON.stringify({ op: 'detach', sub: s.sub }))
+  private end(entry: ChatAttachment): Promise<unknown> {
+    const detached = this.attachments.detachEntry(entry, new HubOpError('detached', 'unsubscribed'));
+    if (!detached) return Promise.resolve({});
+    return this.send(JSON.stringify({ op: 'detach', sub: entry.meta.sub }))
       .then(() => ({}))
       .catch(() => ({}));
   }
@@ -588,20 +613,20 @@ export class ChatChannel extends JsonChannel {
   /** The subscription a command of the chat goes on: one the channel has
    * (the hub takes a command on any of the chat's), else one attached for
    * commands only, which replays nothing. */
-  private commandSub(machine: string, chat: string): ChatSub {
-    for (const s of this.subs.values()) if (s.machine === machine && s.chat === chat) return s;
-    const s = this.open(machine, chat, { from: AFTER_ALL });
-    this.commanders.set(key(machine, chat), s);
-    return s;
+  private commandSub(machine: string, chat: string): ChatAttachment {
+    const existing = this.attachments.findActive((e) => e.meta.machine === machine && e.meta.chat === chat);
+    if (existing) return existing;
+    return this.open(commandSlot(machine, chat), machine, chat, { from: AFTER_ALL });
   }
 
   /** A subscription only commands use ends once none was sent for a while. */
-  private idle(s: ChatSub): void {
-    if (s.ref !== undefined || s.pending > 0 || this.commanders.get(key(s.machine, s.chat)) !== s) return;
-    if (s.idle !== undefined) clearTimeout(s.idle);
-    s.idle = setTimeout(() => {
-      s.idle = undefined;
-      if (s.pending === 0 && this.commanders.get(key(s.machine, s.chat)) === s) void this.end(s);
+  private idle(entry: ChatAttachment): void {
+    const meta = entry.meta;
+    if (meta.ref !== undefined || meta.pending > 0 || !this.attachments.isActive(entry)) return;
+    if (meta.idle !== undefined) clearTimeout(meta.idle);
+    meta.idle = setTimeout(() => {
+      meta.idle = undefined;
+      if (meta.pending === 0 && this.attachments.isActive(entry)) void this.end(entry);
     }, COMMAND_SUB_IDLE_MS);
   }
 
@@ -636,34 +661,27 @@ export class ChatChannel extends JsonChannel {
   /** Sends a command on a subscription of the chat (attaching one first,
    * which replays nothing), and resolves with its ack. */
   command(machine: string, chat: string, cmd: (id: string) => Record<string, unknown>): Promise<unknown> {
+    if (this.dead) return Promise.reject(new LinkLostError('chat channel closed'));
     const id = this.id('c');
-    const s = this.commandSub(machine, chat);
-    if (s.idle !== undefined) {
-      clearTimeout(s.idle);
-      s.idle = undefined;
+    const entry = this.commandSub(machine, chat);
+    if (entry.meta.idle !== undefined) {
+      clearTimeout(entry.meta.idle);
+      entry.meta.idle = undefined;
     }
-    s.pending++;
+    entry.meta.pending++;
     const done = () => {
-      s.pending--;
-      this.idle(s);
+      entry.meta.pending--;
+      this.idle(entry);
     };
-    return s.attached
+    return entry.ready
       .then(() => {
+        if (this.dead) throw new LinkLostError('chat channel closed');
         const body = cmd(id);
-        const p = new Promise<unknown>((resolve, reject) => {
-          const w: Waiter<unknown> = { resolve, reject };
-          w.timer = setTimeout(() => {
-            this.acks.delete(id);
-            reject(new LinkLostError(`command ${id} was not answered in time`));
-          }, this.answerTimeoutMs);
-          this.acks.set(id, { w, sub: s });
-        });
+        const promise = this.acks.add(id, this.answerTimeoutMs, () => new LinkLostError(`command ${id} was not answered in time`));
         this.send(JSON.stringify({ op: 'command', id, m: machine, chat, cmd: body })).catch((e: Error) => {
-          const a = this.acks.get(id);
-          this.acks.delete(id);
-          settle(a?.w, (x) => x.reject(e));
+          this.acks.reject(id, e);
         });
-        return p;
+        return promise;
       })
       .finally(done);
   }
@@ -679,10 +697,7 @@ export class ChatChannel extends JsonChannel {
     const sub = typeof m.sub === 'string' ? m.sub : '';
     switch (m.t) {
       case 'attached': {
-        const s = this.subs.get(sub);
-        const w = this.attaching.get(sub);
-        this.attaching.delete(sub);
-        const reply = {
+        const reply: Record<string, unknown> = {
           chat: m.chat ?? null,
           first: m.first ?? 0,
           ...(typeof m.replayFrom === 'number' ? { replayFrom: m.replayFrom } : {}),
@@ -690,72 +705,96 @@ export class ChatChannel extends JsonChannel {
           ...(m.hasLater === true ? { hasLater: true } : {}),
           ...(Array.isArray(m.queued) && m.queued.length > 0 ? { queued: m.queued } : {}),
         };
+        const confirmed = this.attachments.confirmByRequest(sub, sub, () => reply);
+        if (!confirmed) {
+          // Late attach after timeout, local detach, or re-attach: release an unowned sub on the Hub.
+          if (sub && !this.attachments.getByBinding(sub)) void this.send(JSON.stringify({ op: 'detach', sub })).catch(() => {});
+          return;
+        }
+        const { entry } = confirmed;
         // A view hears it before the events that follow it.
-        if (s?.ref !== undefined && w) this.link.emit('chat.attached', { machineId: s.machine, chatId: s.chat, ref: s.ref, ...reply });
-        settle(w, (x) => x.resolve(reply));
+        if (entry.meta.ref !== undefined) {
+          this.link.emit('chat.attached', {
+            machineId: entry.meta.machine,
+            chatId: entry.meta.chat,
+            ref: entry.meta.ref,
+            ...reply,
+          });
+        }
         return;
       }
       case 'event': {
-        const s = this.subs.get(sub);
-        if (s && m.ev && typeof m.ev === 'object') this.event(s, m.ev as Record<string, unknown>);
+        const entry = this.attachments.getByBinding(sub);
+        if (entry && m.ev && typeof m.ev === 'object') this.event(entry.meta, m.ev as Record<string, unknown>);
         return;
       }
       case 'detached': {
-        const s = this.subs.get(sub);
-        if (s) this.forget(s);
         const err = m.error as { code?: unknown; message?: unknown } | undefined;
         const code = typeof err?.code === 'string' ? err.code : 'detached';
-        const w = this.attaching.get(sub);
-        this.attaching.delete(sub);
-        settle(w, (x) => x.reject(new HubOpError(code, typeof err?.message === 'string' ? err.message : undefined)));
-        if (s?.ref !== undefined) {
-          this.link.emit('session.notice', { kind: 'chat.detached', machineId: s.machine, chatId: s.chat, ref: s.ref, code });
+        const message = typeof err?.message === 'string' ? err.message : undefined;
+        const evicted = this.attachments.evictByRequestOrBinding(sub, new HubOpError(code, message));
+        if (evicted?.entry.meta.ref !== undefined) {
+          this.link.emit('session.notice', {
+            kind: 'chat.detached',
+            machineId: evicted.entry.meta.machine,
+            chatId: evicted.entry.meta.chat,
+            ref: evicted.entry.meta.ref,
+            code,
+          });
         }
         return;
       }
       case 'ack': {
         const id = typeof m.id === 'string' ? m.id : '';
-        const a = this.acks.get(id);
-        this.acks.delete(id);
         const err = m.error as { code?: unknown; message?: unknown } | undefined;
         if (!err) {
-          settle(a?.w, (x) => x.resolve({}));
+          this.acks.resolve(id, {});
           return;
         }
         const code = typeof err.code === 'string' ? err.code : 'error';
         const msg = typeof err.message === 'string' ? err.message : undefined;
-        settle(a?.w, (x) => x.reject(uncertainChatAck(code) ? new LinkLostError(msg ?? code) : new HubOpError(code, msg)));
+        this.acks.reject(id, uncertainChatAck(code) ? new LinkLostError(msg ?? code) : new HubOpError(code, msg));
         return;
       }
     }
   }
 
-  private event(s: ChatSub, ev: Record<string, unknown>): void {
-    this.options.observe(s.machine, s.chat, ev);
-    this.link.emit('chat.event', { machineId: s.machine, chatId: s.chat, ...(s.ref !== undefined ? { ref: s.ref } : {}), ev });
+  private event(meta: ChatSubMeta, ev: Record<string, unknown>): void {
+    this.options.observe(meta.machine, meta.chat, ev);
+    this.link.emit('chat.event', {
+      machineId: meta.machine,
+      chatId: meta.chat,
+      ...(meta.ref !== undefined ? { ref: meta.ref } : {}),
+      ev,
+    });
   }
 
   protected closedByHub(reason: string): void {
     if (this.dead) return;
-    const lost = [...this.views.values()];
-    this.fail(reason);
-    for (const s of lost) {
-      this.link.emit('session.notice', { kind: 'chat.detached', machineId: s.machine, chatId: s.chat, ref: s.ref, code: CHANNEL_CLOSED });
+    const lost = this.teardown(reason);
+    for (const { entry } of lost) {
+      if (entry.meta.ref !== undefined) {
+        this.link.emit('session.notice', {
+          kind: 'chat.detached',
+          machineId: entry.meta.machine,
+          chatId: entry.meta.chat,
+          ref: entry.meta.ref,
+          code: CHANNEL_CLOSED,
+        });
+      }
     }
   }
 
   fail(reason: string, cause?: Error): void {
-    if (this.dead) return;
+    this.teardown(reason, cause);
+  }
+
+  private teardown(reason: string, cause?: Error): DetachedAttachment<ChatSubMeta, string, string, Record<string, unknown>>[] {
+    if (this.dead) return [];
     this.markDead();
     const err = cause ?? new LinkLostError(`chat channel closed: ${reason}`);
-    for (const w of this.attaching.values()) settle(w, (x) => x.reject(err));
-    for (const a of this.acks.values()) settle(a.w, (x) => x.reject(err));
-    for (const s of this.subs.values()) if (s.idle !== undefined) clearTimeout(s.idle);
-    this.attaching.clear();
-    this.acks.clear();
-    this.subs.clear();
-    this.views.clear();
-    this.commanders.clear();
+    this.acks.rejectAll(err);
     this.options.clear();
+    return this.attachments.closeAll(err);
   }
 }

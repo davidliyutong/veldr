@@ -440,7 +440,7 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
 
     // Back to the home list -> open the Codex terminal agent -> receive ANSI output & answer from the key bar
     await act(async () => {
-      button(container, t('nav.back'))!.click();
+      button(container, t('ui.back'))!.click();
     });
     await until(() => shownPage() === 'home');
     // Leaving the chat ends its subscription.

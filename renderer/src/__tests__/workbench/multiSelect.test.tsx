@@ -16,7 +16,8 @@ vi.mock('../../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn() } 
 vi.mock('../../terminal/desktopView', () => ({ registerTerminalRenderer: () => () => {}, TerminalView: () => null }));
 
 import { useStore } from '../../state/store';
-import { FakeHub, settle } from '../fakeTerms';
+import { FakeHub, machineState, seedMachines, settle } from '../fakeTerms';
+import { layoutOf, termTab, workspaceOf } from '../layoutFixtures';
 import { answerConfirm } from '../answerDialog';
 import type { MachineState } from '../../lib/machine';
 import { Workspace } from '../../components/Workspace';
@@ -39,33 +40,23 @@ const wsIds = (m = 'm') =>
     .filter(([x]) => x === m)
     .map(([, id]) => id);
 
-const layout = () => ({
-  version: 2,
-  workspaces: [
-    {
+const layout = () =>
+  layoutOf([
+    workspaceOf([termTab('p1', { name: 'a' }), termTab('p2', { name: 'b' }), termTab('p3', { name: 'c' }), termTab('p4', { name: 'd' })], {
       id: 'w1w1w1w1',
       name: 'one',
       cwd: '/src',
-      tabs: [
-        { root: { terminal: 'p1' }, focused: 'p1', name: 'a' },
-        { root: { terminal: 'p2' }, focused: 'p2', name: 'b' },
-        { root: { terminal: 'p3' }, focused: 'p3', name: 'c' },
-        { root: { terminal: 'p4' }, focused: 'p4', name: 'd' },
-      ],
-      selected: 0,
-    },
-    { id: 'w2w2w2w2', name: 'two', cwd: '/tmp', tabs: [{ root: { terminal: 'p5' }, focused: 'p5' }], selected: 0 },
-    { id: 'w3w3w3w3', name: 'three', cwd: '/var', tabs: [{ root: { terminal: 'p6' }, focused: 'p6' }], selected: 0 },
-  ],
-  selected: 0,
-});
+    }),
+    workspaceOf([termTab('p5')], { id: 'w2w2w2w2', name: 'two', cwd: '/tmp' }),
+    workspaceOf([termTab('p6')], { id: 'w3w3w3w3', name: 'three', cwd: '/var' }),
+  ]);
 
 let hub: FakeHub;
 const ui = withTestRoot();
 const fetchMock = vi.fn((_url: string, _init?: RequestInit) => Promise.resolve(new Response('{}', { status: 200 })));
 
-const machine = (id: string, kind = 'ssh', status = 'ready') =>
-  ({ id, label: id === 'm' ? 'box' : id, kind, status, enabled: status !== 'disabled', target: `u@${id}` }) as unknown as MachineState;
+const machine = (id: string, kind: MachineState['kind'] = 'ssh', status: MachineState['status'] = 'ready') =>
+  machineState(id, { label: id === 'm' ? 'box' : id, kind, status, target: `u@${id}`, info: null });
 
 beforeAll(() => mountResidents(installMachineSidebar));
 beforeEach(async () => {
@@ -77,10 +68,8 @@ beforeEach(async () => {
   const terms = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map((a) => FakeHub.term(a, { cwd: '/src' }));
   hub.machine('m', terms, layout());
   hub.install();
-  const s = useStore.getState();
-  s.setConnected(true);
-  s.setMachines([machine('m', 'local'), machine('gpu'), machine('db'), machine('web', 'ssh', 'disabled')]);
-  s.selectMachine('m');
+  useStore.getState().setConnected(true);
+  seedMachines([machine('m', 'local'), machine('gpu'), machine('db'), machine('web', 'ssh', 'disabled')], 'm');
   hub.model.subscribe('m');
   await settle();
 });
@@ -283,11 +272,11 @@ describe('workspaces and machines selected together', () => {
   });
 
   it('selects workspaces of several machines, mutes them, and closes them asking once, with one Undo', async () => {
-    hub.machine('gpu', [FakeHub.term('g1', { cwd: '/srv' })], {
-      version: 2,
-      workspaces: [{ id: 'g1g1g1g1', name: 'train', cwd: '/srv', tabs: [{ root: { terminal: 'g1' }, focused: 'g1' }], selected: 0 }],
-      selected: 0,
-    });
+    hub.machine(
+      'gpu',
+      [FakeHub.term('g1', { cwd: '/srv' })],
+      layoutOf(workspaceOf([termTab('g1')], { id: 'g1g1g1g1', name: 'train', cwd: '/srv' })),
+    );
     hub.model.subscribe('gpu');
     await settle();
     await render(() => <Sidebar />);

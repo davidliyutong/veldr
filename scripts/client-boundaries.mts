@@ -218,6 +218,9 @@ export function rendererBoundaries(root: string, pluginImports: PluginImports) {
   const prefix = 'renderer/src/';
   function forbidden(source: string, target: string, dynamic: boolean) {
     if (/^plugins\/[^/]+\/shared\/contract\.ts$/.test(source)) return true;
+    if (/^plugins\/[^/]+\/desktop\/contract\.ts$/.test(source)) {
+      return !target.startsWith('packages/desktop-contract/') || packageEdge(source, target);
+    }
     const catalog = /^plugins\/[^/]+\/ui\/i18n\//.exec(source);
     if (catalog && !target.startsWith(catalog[0])) return true;
     if (target.startsWith(prefix)) {

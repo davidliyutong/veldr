@@ -11,25 +11,11 @@
 //   bun backend/scripts/fetch-deps.ts [--only vt,encoder,ai-runtime] [--platform <plat|host|all>] [--archives-only]
 //   bun backend/scripts/fetch-deps.ts --check
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import {
-  chmodSync,
-  copyFileSync,
-  existsSync,
-  linkSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  readlinkSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gzipSync } from 'node:zlib';
+import { parseCsvList } from '../../scripts/lib/runner-utils.ts';
 import { detectHostAiRuntimePlatform } from '../shared/ai-runtime/manifest.ts';
 import { sha256File } from '../shared/host/checksum.ts';
 import { SLUG } from '../shared/lib/brand.ts';
@@ -47,6 +33,7 @@ import {
 } from './deps.ts';
 import { archivePath, pinnedArchive, readArchive, type DownloadTransport } from './download.ts';
 import type { Artifact } from './hcdist.ts';
+import { linkOrCopyAtomic, runScriptMain, sha256Hex, writeFileAtomic } from './script-utils.ts';
 
 const REPO = join(import.meta.dir, '..', '..');
 export const DEPS_DIR = join(REPO, 'dist', 'deps');
@@ -55,37 +42,8 @@ const CACHE_DIR = join(DEPS_DIR, 'cache');
 export const CORE_SUBMODULES = ['vt', 'encoder'] as const;
 type CoreSubmoduleKind = (typeof CORE_SUBMODULES)[number];
 
-const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
-
 /** Streams a regular file from disk into SHA-256 without buffering large archives in RAM. */
 export { sha256File };
-
-function writeAtomic(path: string, data: Uint8Array, mode = 0o644): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  try {
-    writeFileSync(tmp, data, { mode });
-    chmodSync(tmp, mode);
-    renameSync(tmp, path);
-  } finally {
-    rmSync(tmp, { force: true });
-  }
-}
-
-function linkOrCopyAtomic(src: string, dest: string): void {
-  mkdirSync(dirname(dest), { recursive: true });
-  const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    try {
-      linkSync(src, tmp);
-    } catch {
-      copyFileSync(src, tmp);
-    }
-    renameSync(tmp, dest);
-  } finally {
-    rmSync(tmp, { force: true });
-  }
-}
 
 /** Returns the pinned AI runtime platform key for this host, or undefined if unsupported. */
 export function hostAiRuntimePlatform(
@@ -123,10 +81,7 @@ export function resolveAiRuntimePlatforms(
     return [host];
   }
   if (raw === 'all') return available;
-  const items = raw
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const items = parseCsvList(raw);
   if (items.length === 0) return resolveAiRuntimePlatforms('host', rel, opts);
   const out: string[] = [];
   for (const p of items) {
@@ -316,7 +271,7 @@ function stampValid(
     for (const [k, v] of Object.entries(wantPins)) if (stamp.pins?.[k] !== v) return false;
     for (const [relPath, wantHash] of Object.entries(stamp.files ?? {})) {
       const full = join(repoRoot, relPath);
-      if (!existsSync(full) || sha256(readFileSync(full)) !== wantHash) return false;
+      if (!existsSync(full) || sha256Hex(readFileSync(full)) !== wantHash) return false;
     }
     return Object.keys(stamp.files ?? {}).length > 0;
   } catch {
@@ -424,7 +379,7 @@ export async function stageAiRuntime(
         files: walked.files,
         symlinks: walked.symlinks,
       };
-      writeAtomic(join(aiDir, `.staged-${plat}.json`), Buffer.from(JSON.stringify(stamp, null, 2) + '\n'));
+      writeFileAtomic(join(aiDir, `.staged-${plat}.json`), Buffer.from(JSON.stringify(stamp, null, 2) + '\n'));
       if (!opts.quiet) {
         console.log(`    ${rel.repo} ${rel.version} ${plat} (verified, ${Object.keys(walked.files).length} files)`);
       }
@@ -468,9 +423,9 @@ export async function stageDeps(
       const { extract } = await import('./fetch-hc.ts');
       const recordedFiles: Record<string, string> = {};
       const record = (absPath: string, data: Uint8Array, mode = 0o644) => {
-        writeAtomic(absPath, data, mode);
+        writeFileAtomic(absPath, data, mode);
         const rel = absPath.slice(root.length + 1).replaceAll('\\', '/');
-        recordedFiles[rel] = sha256(data);
+        recordedFiles[rel] = sha256Hex(data);
       };
 
       for (const kind of coreKinds) {
@@ -501,7 +456,7 @@ export async function stageDeps(
         }
       }
 
-      writeAtomic(
+      writeFileAtomic(
         stampPath,
         Buffer.from(JSON.stringify({ pins: pinMap(coreKinds, submodules), files: recordedFiles } satisfies Stamp, null, 2) + '\n'),
       );
@@ -556,7 +511,7 @@ export async function checkDeps(opts: { repoRoot?: string; submodules?: Record<S
   const vtArchive = readArchive(archivePath(cacheDir, vtArt, vt), MAX_DEP_ARCHIVE);
   const wantWasm = await extract(vtArt, vtArchive, 'ghostty-vt.wasm', MAX_DEP_BINARY);
   const wantLic = await extract(vtArt, vtArchive, 'LICENSE', MAX_DEP_LICENSE);
-  if (sha256(wasmBuf) !== sha256(wantWasm) || sha256(licBuf) !== sha256(wantLic)) {
+  if (sha256Hex(wasmBuf) !== sha256Hex(wantWasm) || sha256Hex(licBuf) !== sha256Hex(wantLic)) {
     throw new Error(`packages/terminal/src/vt/ghostty-vt.wasm does not match pinned ${vt.repo} v${vt.version}; run 'make deps'`);
   }
 
@@ -603,17 +558,14 @@ if (import.meta.main) {
       check: { type: 'boolean', default: false },
     },
   });
-  try {
+  await runScriptMain(async () => {
     if (o.check) {
       await checkDeps();
     } else {
       const explicitOnly = o.only.trim().length > 0;
       const skipAi = process.env.SKIP_AI_RUNTIME === '1';
       const kinds: SubmoduleKind[] = explicitOnly
-        ? (o.only
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean) as SubmoduleKind[])
+        ? (parseCsvList(o.only) as SubmoduleKind[])
         : skipAi
           ? [...CORE_SUBMODULES]
           : [...CORE_SUBMODULES, 'ai-runtime'];
@@ -628,8 +580,5 @@ if (import.meta.main) {
         archivesOnly: o['archives-only'],
       });
     }
-  } catch (e) {
-    console.error((e as Error).message);
-    process.exit(1);
-  }
+  });
 }

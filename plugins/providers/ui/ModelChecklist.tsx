@@ -20,6 +20,7 @@ import { locale, t } from '@host/i18n';
 import { disabledReasonText, disabledTriggerProps, IconButton, List, Spinner, Switch, Tooltip, type DisabledReason } from '@workspace/ui';
 import { rangeOf, type Selection } from '@workspace/ui/selection';
 import type { SelectionStore } from '@workspace/ui/useSelection';
+import { modelsFetchedAt, type ModelsState } from '@host/owned/providers';
 import { MODEL_ID_RE, type ModelInfo } from '../shared/contract.ts';
 
 /** Lists longer than this get a filter. */
@@ -42,6 +43,8 @@ function formatTime(iso?: string): string {
 
 export interface ModelChecklistProps {
   models: readonly ModelInfo[];
+  /** The catalog's discovery state (loading, refreshing, timestamp, error). */
+  catalog?: ModelsState;
   /** The models shown; empty shows every one. */
   visible: readonly string[];
   onChange(visible: string[]): void;
@@ -51,10 +54,6 @@ export interface ModelChecklistProps {
   onRemoveManual?(id: string): void;
   disabledReason?: DisabledReason;
   onRefresh?(): void;
-  refreshing?: boolean;
-  loading?: boolean;
-  fetchedAt?: string;
-  error?: string;
   /** Beside Refresh (the machine an agent's list is read on). */
   tools?: ReactNode;
   /** Shown when there are no models. */
@@ -154,8 +153,13 @@ export function ModelChecklist(p: ModelChecklistProps) {
     save(cur);
   };
 
+  const loading = p.catalog?.status === 'loading';
+  const refreshing = p.catalog?.status === 'refreshing';
+  const fetchedAt = modelsFetchedAt(p.catalog);
+  const error = p.catalog?.status === 'error' ? p.catalog.error : undefined;
+
   const addValid = MODEL_ID_RE.test(adding.trim()) && !ids.includes(adding.trim());
-  const refreshReason: DisabledReason | undefined = reason ?? (p.refreshing ? 'running' : undefined);
+  const refreshReason: DisabledReason | undefined = reason ?? (refreshing ? 'running' : undefined);
 
   return (
     <div className="model-checklist" data-model-checklist="">
@@ -166,22 +170,22 @@ export function ModelChecklist(p: ModelChecklistProps) {
         {p.onRefresh && (
           <Tooltip disabledReason={refreshReason}>
             <button type="button" className="sm" onClick={p.onRefresh} {...disabledTriggerProps(refreshReason)}>
-              {p.refreshing ? <Spinner /> : <RefreshCw aria-hidden />}
-              {p.refreshing ? t('providers.models.refreshing') : t('providers.models.refresh')}
+              {refreshing ? <Spinner /> : <RefreshCw aria-hidden />}
+              {refreshing ? t('providers.models.refreshing') : t('providers.models.refresh')}
             </button>
           </Tooltip>
         )}
       </div>
       <div className="setting-desc">{t('providers.models.desc')}</div>
-      {(p.fetchedAt || all.length > 0) && (
+      {(fetchedAt || all.length > 0) && (
         <div className="model-checklist-meta muted small">
           {all.length > 0 && <span className="ellipsis">{t('providers.models.count', { shown: shownCount, total: all.length })}</span>}
-          {p.fetchedAt && <span className="ellipsis">{t('providers.models.readAt', { when: formatTime(p.fetchedAt) })}</span>}
+          {fetchedAt && <span className="ellipsis">{t('providers.models.readAt', { when: formatTime(fetchedAt) })}</span>}
         </div>
       )}
-      {p.error && (
+      {error && (
         <p className="error small" role="alert">
-          {p.error}
+          {error}
         </p>
       )}
       {hint && (
@@ -211,7 +215,7 @@ export function ModelChecklist(p: ModelChecklistProps) {
           onChange={(e) => setFilter(e.target.value)}
         />
       )}
-      {p.loading && all.length === 0 ? (
+      {loading && all.length === 0 ? (
         <p className="muted small">{t('providers.models.loading')}</p>
       ) : all.length === 0 ? (
         <p className="muted small">{p.empty ?? t('providers.models.none')}</p>

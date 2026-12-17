@@ -208,10 +208,11 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       if (answer !== 'confirm') return false;
     }
     // Read again: the dialog took time.
+    if (!terms.layoutSynced(m)) return false;
     const layout = terms.layout(m);
     const live = locateTabByPanes(layout, knownPanesRef.current);
     if (!layout || !live) return true;
-    if (!terms.layoutSynced(m) || !valid(L.tabPanes(live.tab))) return false;
+    if (!valid(L.tabPanes(live.tab))) return false;
     if (!transition(exit, 'closing')) return false;
     const record = rememberClosed(m, layout, L.tabPanes(live.tab));
     terms.mutate(m, (l) => {

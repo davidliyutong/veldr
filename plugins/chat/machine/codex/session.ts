@@ -33,6 +33,7 @@ import {
   type StartParams,
 } from '../adapter.ts';
 import type { AgentProcess } from '../agentproc.ts';
+import { SessionLifecycle } from '../session-lifecycle.ts';
 import {
   coreHarnessConfigFromSettings,
   patchAppliedReport,
@@ -40,6 +41,7 @@ import {
   runtimeCodexModelMaxWindow,
 } from '../../shared/harness/index.ts';
 import { COMMANDS, Models, Opt, hasEffort, isMode, threadParams, userMcpNames, type Settings } from './config.ts';
+import { CodexTurnLifecycle } from './lifecycle.ts';
 import { ItemType, Mapper, Tool, cutText, isObj, noticeEvent } from './mapping.ts';
 import { Conn } from './rpc.ts';
 import { ApprovalBridge, type ApprovalHost } from './approvals.ts';
@@ -61,7 +63,6 @@ import {
   type Message,
   type OpenItem,
   type Pending,
-  type PlanAsk,
 } from './protocol.ts';
 import { BackgroundTasks, type TasksHost } from './tasks.ts';
 import { TurnController, type TurnHost } from './turns.ts';
@@ -108,29 +109,15 @@ export class CodexSession implements Session {
   /** Last non-plan permission mode, restored as the primary choice after a plan. */
   private prevMode: string = Mode.Default;
   private version = '';
-  /** The running turn's id, once known. */
-  private turn = '';
-  /** The mode that started the currently running turn. */
-  private turnMode = '';
-  /** A turn runs (or was asked for). */
-  private active = false;
-  /** The running turn compacts. */
-  private compacting = false;
-  /** The clientUserMessageId of the turn's prompt. */
-  private promptId = '';
-  /** The turn's first user message is its prompt, which the host told. */
-  private skipUser = false;
-  private steers: Message[] = [];
+  /** Authoritative session lifecycle (live / restarting / closing / ended). */
+  private readonly session = new SessionLifecycle();
+  /** Authoritative single-turn lifecycle (idle / prompt / compact). */
+  private readonly turn = new CodexTurnLifecycle();
+  /** Independent FIFO queue of prompts waiting for a turn to end. */
   private queue: Message[] = [];
   private readonly items = new Map<string, OpenItem>();
   private readonly children = new Map<string, Child>();
   private readonly pending = new Map<string, Pending>();
-  private keepQueueOnInterrupt = false;
-  private drainOnInterrupt = false;
-  private restarting = false;
-  private closing = false;
-  private ended = false;
-  private err: ChatError | undefined;
 
   private readonly tasks: BackgroundTasks;
   private readonly approvals: ApprovalBridge;
@@ -148,15 +135,8 @@ export class CodexSession implements Session {
 
     const self = this;
     const host: TasksHost & ApprovalHost & NotificationHost & TurnHost = {
-      get ended() {
-        return self.ended;
-      },
-      get closing() {
-        return self.closing;
-      },
-      get restarting() {
-        return self.restarting;
-      },
+      session: this.session,
+      turn: this.turn,
       get thread() {
         return self.thread;
       },
@@ -181,68 +161,14 @@ export class CodexSession implements Session {
       mapper: this.m,
       items: this.items,
       children: this.children,
-      get ask() {
-        return self.approvals.ask;
-      },
-      get turn() {
-        return self.turn;
-      },
-      set turn(v) {
-        self.turn = v;
-      },
-      get turnMode() {
-        return self.turnMode;
-      },
-      set turnMode(v) {
-        self.turnMode = v;
-      },
-      get active() {
-        return self.active;
-      },
-      set active(v) {
-        self.active = v;
-      },
-      get compacting() {
-        return self.compacting;
-      },
-      set compacting(v) {
-        self.compacting = v;
-      },
-      get promptId() {
-        return self.promptId;
-      },
-      set promptId(v) {
-        self.promptId = v;
-      },
-      get skipUser() {
-        return self.skipUser;
-      },
-      set skipUser(v) {
-        self.skipUser = v;
-      },
-      get steers() {
-        return self.steers;
-      },
-      set steers(v) {
-        self.steers = v;
+      get hasPlanAsk() {
+        return self.approvals.hasPlanAsk;
       },
       get queue() {
         return self.queue;
       },
       set queue(v) {
         self.queue = v;
-      },
-      get keepQueueOnInterrupt() {
-        return self.keepQueueOnInterrupt;
-      },
-      set keepQueueOnInterrupt(v) {
-        self.keepQueueOnInterrupt = v;
-      },
-      get drainOnInterrupt() {
-        return self.drainOnInterrupt;
-      },
-      set drainOnInterrupt(v) {
-        self.drainOnInterrupt = v;
       },
       current: (srv) => this.current(srv),
       parentOf: (thread) => this.parentOf(thread),
@@ -255,6 +181,8 @@ export class CodexSession implements Session {
       steerMessage: (msg, input, emitWaiting, signal, restoreAt) => this.turns.steerMessage(msg, input, emitWaiting, signal, restoreAt),
       sendQueued: (queue) => this.sendQueued(queue),
       startPlanAsk: (planId, text) => this.approvals.startPlanAsk(planId, text),
+      supersedePlanAsk: () => this.approvals.supersedePlanAsk(),
+      cancelPlanAsk: () => this.approvals.cancelPlanAsk(),
       startAsyncAsk: (qs, itemId, parent) => this.approvals.startAsyncAsk(qs, itemId, parent),
       supersedeAsyncAsk: () => this.approvals.supersedeAsyncAsk(),
       takePending: (blockingOnly) => this.approvals.takePending(blockingOnly),
@@ -273,10 +201,6 @@ export class CodexSession implements Session {
     this.turns = new TurnController(host);
   }
 
-  private get ask(): PlanAsk | null {
-    return this.approvals.ask;
-  }
-
   get id(): string {
     return this.thread;
   }
@@ -290,14 +214,14 @@ export class CodexSession implements Session {
   /** Whether a turn runs or a plan waits for its approval: a prompt now is
    * not one the host records (tests). */
   get busy(): boolean {
-    return this.active || this.ask !== null;
+    return this.turn.isActive || this.approvals.hasPlanAsk;
   }
 
   /** The app-server's connection, while it can answer questions (thread
    * lists, turns) for others. */
   get liveConn(): Conn | null {
     const c = this.c;
-    if (this.ended || this.closing || this.restarting || this.thread === '' || !c || c.conn.ended) return null;
+    if (!this.session.isLive || this.thread === '' || !c || c.conn.ended) return null;
     return c.conn;
   }
 
@@ -308,7 +232,7 @@ export class CodexSession implements Session {
 
   /** The session's error, once it ended (tests). */
   get error(): ChatError | undefined {
-    return this.err;
+    return this.session.error;
   }
 
   private logf(line: string): void {
@@ -321,7 +245,7 @@ export class CodexSession implements Session {
 
   /** Whether srv is the session's app-server. */
   private current(srv: AppServer): boolean {
-    return srv === this.c && !this.ended;
+    return srv === this.c && !this.session.isEnded;
   }
 
   /** The tool call of the subagent a thread is, "" for the session's own
@@ -457,9 +381,9 @@ export class CodexSession implements Session {
     }
     await srv.proc.stop(this.t);
     srv.conn.close();
-    if (srv !== this.c || this.restarting) return;
+    if (srv !== this.c || this.session.isRestarting) return;
     let err: ChatError | undefined;
-    if (!this.closing) {
+    if (!this.session.isClosing) {
       const status = srv.proc.status();
       const stderr = srv.proc.stderr();
       err = { code: Code.Ended, message: 'the app-server ended' + (status ? `: ${status}` : ''), ...(stderr ? { stderr } : {}) };
@@ -470,29 +394,27 @@ export class CodexSession implements Session {
   /** Ends the session: what waits is cancelled, a running turn ends
    * (cancelled after close, with the error otherwise). */
   finish(err: ChatError | undefined): void {
-    if (this.ended) return;
-    this.ended = true;
-    this.err = err;
+    const res = this.session.finish(err);
+    if (!res.changed) return;
+    const finalErr = res.error;
     const evs: Event[] = [];
     this.approvals.finishPlanAsk();
     this.approvals.supersedeAsyncAsk();
-    if (this.active) {
+    const endedTurn = this.turn.complete();
+    if (endedTurn.wasActive) {
       evs.push(
-        err === undefined
-          ? { t: EventType.Turn, ...(this.turn ? { item: this.turn } : {}), state: TurnState.End, stopReason: 'cancelled' }
-          : { t: EventType.Turn, ...(this.turn ? { item: this.turn } : {}), state: TurnState.Error, error: err },
+        finalErr === undefined
+          ? { t: EventType.Turn, ...(endedTurn.turnId ? { item: endedTurn.turnId } : {}), state: TurnState.End, stopReason: 'cancelled' }
+          : { t: EventType.Turn, ...(endedTurn.turnId ? { item: endedTurn.turnId } : {}), state: TurnState.Error, error: finalErr },
       );
     }
-    // Steered into the turn, which had them (as a turn's end tells).
-    for (const m of this.steers) evs.push(queuedEvent(m, QueuedState.Taken, false));
+    // Accepted steers never shown as an item. Unanswered steers settle on their
+    // own RPC: watch() calls srv.conn.close() before this.finish(), rejecting
+    // all pending calls with ClosedError so steerMessage emits Cancelled and
+    // rejects prompt.
+    for (const m of endedTurn.taken) evs.push(queuedEvent(m, QueuedState.Taken, false));
     for (const m of this.queue) evs.push(queuedEvent(m, QueuedState.Cancelled, false));
-    this.steers = [];
     this.queue = [];
-    this.keepQueueOnInterrupt = false;
-    this.drainOnInterrupt = false;
-    this.active = false;
-    this.turn = '';
-    this.turnMode = '';
     for (const ch of this.children.values()) {
       if (ch.running) evs.push(this.notifications.finishChild(ch, Tool.Cancelled));
     }
@@ -501,7 +423,7 @@ export class CodexSession implements Session {
     for (const p of pend) p.ac.abort();
     this.ac.abort();
     this.emit(...evs);
-    this.resolveDone(err);
+    this.resolveDone(finalErr);
     this.forget(this);
   }
 
@@ -511,8 +433,9 @@ export class CodexSession implements Session {
   private async restart(): Promise<void> {
     if (!(await this.lock.acquire(this.ac.signal))) return;
     try {
-      if (this.ended || this.closing || this.active || !this.commandRuns()) return;
-      this.restarting = true;
+      if (!this.session.isLive || this.turn.isActive || !this.commandRuns()) return;
+      const started = this.session.beginRestart();
+      if (!started.ok) return;
       const old = this.c!;
       const thread = this.thread;
       const evs: Event[] = [];
@@ -531,16 +454,17 @@ export class CodexSession implements Session {
       this.children.clear();
       this.tasks.resetForRestart();
       let err: ChatError | undefined;
-      if (!this.closing) {
+      if (!this.session.isClosing) {
         try {
-          await this.connect(thread, false, this.ac.signal);
+          await this.connect(thread, false, AbortSignal.any([this.ac.signal, started.abort.signal]));
         } catch (e) {
           err = callError(e);
         }
       }
-      this.restarting = false;
+      const closing = this.session.isClosing;
+      this.session.completeRestart();
       const c = this.c!;
-      if (this.closing) {
+      if (closing) {
         if (c !== old) await c.proc.stop(this.t);
         this.finish(undefined);
       } else if (err) {
@@ -550,7 +474,7 @@ export class CodexSession implements Session {
         this.emit(noticeEvent(Notice.Restarted, '', { mode: this.st.mode }));
       }
     } finally {
-      this.restarting = false;
+      if (this.session.isRestarting) this.session.completeRestart();
       this.lock.release();
     }
   }
@@ -579,7 +503,7 @@ export class CodexSession implements Session {
 
   /** Replaces the session's cached model catalog after an Op.Models refresh. */
   applyModels(ms: Models): void {
-    if (this.ended || this.closing) return;
+    if (this.session.isStopping) return;
     this.models = ms;
     this.st.effort = this.models.effortFor(this.st.model, this.st.effort, '');
     this.sink.update(this.chatUpdate());
@@ -600,7 +524,7 @@ export class CodexSession implements Session {
   /** Sets the model, the effort or the permission mode of the turns to
    * come: Codex takes them with each turn. */
   async setConfig(id: string, value: string): Promise<void> {
-    if (this.ended) throw errEnded();
+    if (this.session.isEnded) throw errEnded();
     const bad = (message: string) => perr(Code.BadRequest, message);
     switch (id) {
       case Opt.Model:
@@ -646,9 +570,9 @@ export class CodexSession implements Session {
   /** Ends the app-server gracefully: its input closed, SIGTERM and SIGKILL
    * only after their waits. Resolves once it is gone or signal ends. */
   async close(signal?: AbortSignal): Promise<void> {
-    if (this.ended) return;
-    this.closing = true;
-    this.ask?.ac.abort();
+    if (this.session.isEnded) return;
+    this.session.beginClose();
+    this.approvals.cancelPlanAsk();
     this.approvals.supersedeAsyncAsk();
     if (!this.c) return this.finish(undefined);
     void this.c.proc.stop(this.t);

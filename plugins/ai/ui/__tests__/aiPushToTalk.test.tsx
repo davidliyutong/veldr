@@ -35,6 +35,7 @@ import { installPushToTalk, KEY_HOLD_MS, PUSH_TO_TALK, usePushToTalk } from '../
 import { PushToTalkSetting } from '../PushToTalkSetting';
 import { collectBrowserShortcuts } from '../../../browser/ui/BrowserLayer';
 import { Palette } from '../../../../renderer/src/components/Palette';
+import { KeyboardShortcuts } from '@host/shortcuts';
 import { unloadedPlugin, withPlugins } from '@test/plugins';
 
 const bound = (...keys: string[]): Binding[] => keys.map((key) => ({ key, command: PUSH_TO_TALK, when: 'always' }));
@@ -551,5 +552,66 @@ describe('push-to-talk’s command, wherever the keyboard is', () => {
     expect(chord('.conv-input')).toEqual({ taken: false, own: 2 });
     handleForwardedShortcut('ctrl+shift+space', 'terminal');
     expect(toggle).not.toHaveBeenCalled();
+  });
+
+  it('leaves its keys to the KeyboardShortcuts recorder and search-by-keys while either has the keyboard', async () => {
+    const savedKeys = useKeys.getState();
+    const st = { starts: 0 };
+    const offPtt = installPushToTalk({
+      bindings: () => [
+        { key: 'alt', command: PUSH_TO_TALK, when: 'always' },
+        { key: 'ctrl+shift+space', command: PUSH_TO_TALK, when: 'always' },
+      ],
+      isEnabled: () => true,
+      onStart: () => st.starts++,
+      onStop: () => {},
+      onCancel: () => {},
+    });
+    const space = { key: ' ', code: 'Space', ctrlKey: true, shiftKey: true };
+    mountRoot();
+    try {
+      document.documentElement.style.fontSize = '16px';
+      useKeys.setState({
+        sections: [{ id: 'app', order: 1 }],
+        commands: [
+          { id: 'x.ptt', section: 'app', when: 'always', gestures: true },
+          { id: 'x.plain', section: 'app', when: 'terminal' },
+        ],
+        effective: [],
+        defaults: [],
+        user: [],
+      } as never);
+      await render(<KeyboardShortcuts query="" />);
+      const row = host.querySelector<HTMLElement>('.keys-table [role="row"][data-sel-id="x.ptt"]')!;
+      await act(async () => {
+        row.focus();
+        row.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      });
+      const recorder = () => host.querySelector<HTMLElement>('.key-recorder')!;
+      const recKey = (type: 'keydown' | 'keyup', init: KeyboardEventInit) =>
+        act(async () => void recorder().dispatchEvent(new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init })));
+      await recKey('keydown', { key: 'Alt', code: 'AltLeft', altKey: true });
+      await act(async () => void vi.advanceTimersByTime(GESTURE_HOLD_MS + 100));
+      await recKey('keyup', { key: 'Alt', code: 'AltLeft' });
+      expect(recorder().textContent).toBe(bindingLabel('alt'));
+      await recKey('keydown', space);
+      expect(recorder().textContent).toBe(bindingLabel('ctrl+shift+space'));
+      expect(st.starts).toBe(0);
+      await recKey('keydown', { key: 'Escape', code: 'Escape' });
+      // The search by keys, while its field has the keyboard.
+      await act(async () => host.querySelector<HTMLButtonElement>('.key-search button')!.click());
+      const field = host.querySelector<HTMLElement>('.key-search .key-recorder')!;
+      expect(document.activeElement).toBe(field);
+      await act(async () => void field.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...space })));
+      expect(field.textContent).toBe(keyLabel('ctrl+shift+space'));
+      expect(st.starts).toBe(0);
+      await act(async () => field.blur());
+      expect(window.dispatchEvent(new KeyboardEvent('keydown', { cancelable: true, ...space }))).toBe(false);
+      expect(st.starts).toBe(1);
+    } finally {
+      offPtt();
+      await unmountRoot();
+      useKeys.setState(savedKeys);
+    }
   });
 });

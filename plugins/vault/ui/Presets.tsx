@@ -5,7 +5,7 @@
 // renames it too), New in the header adds one. The workspaces a preset is
 // linked to are checked in a dialog's list in the selection mode.
 import { MAX_LABEL } from '../shared/contract.ts';
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { AlertTriangle, Folder, Layers, Link2, Pencil, Plus, TextCursorInput, Trash2 } from 'lucide-react';
 import { useStore } from '@host/windowState';
 import { actions } from '@host/workspace';
@@ -14,8 +14,7 @@ import * as L from '@host/layout';
 import { resolvePresetSummary, workspaceKey } from './presetsModel';
 import { confirmDialog } from '@workspace/ui/dialogState';
 import { t } from '@host/i18n';
-import { errorText, loadVault, useVault, vaultApi, VaultCode, VaultError, type VaultPreset } from './api';
-import { FreshPassphrase } from './fields';
+import { errorText, loadVault, useVault, vaultApi, type VaultPreset } from './api';
 import {
   Badge,
   Dialog,
@@ -35,7 +34,7 @@ import {
   type SelectionStore,
 } from '@workspace/ui';
 
-export function Presets({ session }: { session: boolean }) {
+export function Presets({ unlocked }: { unlocked: boolean }) {
   const presets = useVault((s) => s.presets);
   const variables = useVault((s) => s.variables);
   const groups = useVault((s) => s.groups);
@@ -52,7 +51,7 @@ export function Presets({ session }: { session: boolean }) {
 
   const groupNames = useMemo(() => new Map(groups.map((g) => [g.id, g.name])), [groups]);
   /** Why a preset cannot be changed now. */
-  const reason: DisabledReason | undefined = !session ? { text: t('vault.needSession') } : undefined;
+  const reason: DisabledReason | undefined = !unlocked ? { text: t('vault.needSession') } : undefined;
 
   const linksByPreset = useMemo(() => {
     const map = new Map<string, Array<{ machine: string; workspace: string }>>();
@@ -152,13 +151,13 @@ export function Presets({ session }: { session: boolean }) {
         blankMenu={() => [
           { label: t('vault.preset.add'), icon: <Plus />, disabledReason: reason, disabled: !!reason, run: () => setEditing('new') },
         ]}
-        onRename={session ? (id) => setRenamingPreset(id) : undefined}
-        onDelete={session ? ({ items }) => void removePreset(items[0]) : undefined}
+        onRename={unlocked ? (id) => setRenamingPreset(id) : undefined}
+        onDelete={unlocked ? ({ items }) => void removePreset(items[0]) : undefined}
         empty={
           presets.length === 0 ? (
             <EmptyState
               icon={<Layers />}
-              action={session ? { label: t('vault.preset.addFirst'), onPress: () => setEditing('new') } : undefined}
+              action={unlocked ? { label: t('vault.preset.addFirst'), onPress: () => setEditing('new') } : undefined}
             >
               {t('vault.preset.empty')}
             </EmptyState>
@@ -199,7 +198,7 @@ export function Presets({ session }: { session: boolean }) {
           return (
             <div className="vault-preset-row" data-preset={preset.id}>
               <div className="vault-row-head">
-                {renamingPreset === preset.id && session ? (
+                {renamingPreset === preset.id && unlocked ? (
                   <InlineRename
                     value={preset.name}
                     className="vault-name-edit"
@@ -216,11 +215,11 @@ export function Presets({ session }: { session: boolean }) {
                     onDone={() => setRenamingPreset(undefined)}
                   />
                 ) : (
-                  <Tooltip content={session ? t('vault.renameHint') : undefined}>
+                  <Tooltip content={unlocked ? t('vault.renameHint') : undefined}>
                     <span
                       className="vault-preset-name ellipsis"
                       onDoubleClick={(e) => {
-                        if (session && renameClick(e)) setRenamingPreset(preset.id);
+                        if (unlocked && renameClick(e)) setRenamingPreset(preset.id);
                       }}
                     >
                       {preset.name}
@@ -286,15 +285,11 @@ export function Presets({ session }: { session: boolean }) {
 function PresetEditor({ preset, onDone }: { preset?: VaultPreset; onDone(): void }) {
   const variables = useVault((s) => s.variables);
   const groups = useVault((s) => s.groups);
-  const workspaceLinks = useVault((s) => s.workspaceLinks);
-  const guard = useVault((s) => s.guard);
 
   const [name, setName] = useState(preset?.name ?? '');
   const [description, setDescription] = useState(preset?.description ?? '');
   const [pickedGroups, setPickedGroups] = useState<string[]>(preset?.groups ?? []);
   const [pickedVars, setPickedVars] = useState<string[]>(preset?.variables ?? []);
-  const [asking, setAsking] = useState(false);
-  const [pass, setPass] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -330,37 +325,21 @@ function PresetEditor({ preset, onDone }: { preset?: VaultPreset; onDone(): void
     [preset?.id, name, pickedVars, effectiveGroups, variables],
   );
 
-  const isLinked = !!preset && workspaceLinks.some((l) => l.presets.includes(preset.id));
-  const widensLinked =
-    !!preset &&
-    isLinked &&
-    (pickedVars.some((v) => !preset.variables.includes(v)) || effectiveGroups.some((g) => !preset.groups.includes(g)));
-  useEffect(() => {
-    if (asking && !widensLinked) {
-      setAsking(false);
-      setPass('');
-    }
-  }, [asking, widensLinked]);
-
   const trimmed = name.trim();
   const nameOk = trimmed.length > 0 && trimmed.length <= MAX_LABEL;
 
   const save = async () => {
     if (!nameOk) return;
-    if (!!guard?.verifyEachAllow && widensLinked && !asking) {
-      setAsking(true);
-      return;
-    }
     setErr('');
     setBusy(true);
     try {
-      const fresh = asking && pass ? { passphrase: pass } : undefined;
       if (preset) {
-        await vaultApi.updatePreset(
-          preset.id,
-          { name: trimmed, description: description.trim(), variables: pickedVars, groups: effectiveGroups },
-          fresh,
-        );
+        await vaultApi.updatePreset(preset.id, {
+          name: trimmed,
+          description: description.trim(),
+          variables: pickedVars,
+          groups: effectiveGroups,
+        });
       } else {
         await vaultApi.createPreset({
           name: trimmed,
@@ -372,12 +351,7 @@ function PresetEditor({ preset, onDone }: { preset?: VaultPreset; onDone(): void
       await loadVault();
       onDone();
     } catch (e) {
-      if (e instanceof VaultError && e.code === VaultCode.Proof && !asking) {
-        setAsking(true);
-        setErr('');
-      } else {
-        setErr(errorText(e));
-      }
+      setErr(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -481,12 +455,6 @@ function PresetEditor({ preset, onDone }: { preset?: VaultPreset; onDone(): void
             </div>
           )}
         </div>
-        {asking && (
-          <div className="vault-field" data-fresh="preset">
-            <small>{t('vault.preset.freshWiden')}</small>
-            <FreshPassphrase value={pass} onChange={setPass} />
-          </div>
-        )}
         {err && <div className="callout error">{err}</div>}
       </div>
       <div className="dialog-actions">
@@ -499,7 +467,7 @@ function PresetEditor({ preset, onDone }: { preset?: VaultPreset; onDone(): void
         <button type="button" onClick={onDone}>
           {t('dialog.cancel')}
         </button>
-        <button className="primary" type="submit" disabled={busy || !nameOk || (asking && !pass)}>
+        <button className="primary" type="submit" disabled={busy || !nameOk}>
           {t('vault.save')}
         </button>
       </div>
@@ -510,7 +478,6 @@ function PresetEditor({ preset, onDone }: { preset?: VaultPreset; onDone(): void
 /** Links or unlinks a preset across workspaces on all machines. */
 function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(): void }) {
   const workspaceLinks = useVault((s) => s.workspaceLinks);
-  const guard = useVault((s) => s.guard);
   const machines = useStore((s) => s.machines);
   const order = useStore((s) => s.order);
   const termMachines = useTerms((s) => s.machines);
@@ -567,8 +534,6 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
   // Track explicit user toggle overrides over reactive initialSelected so
   // external updates or late-loading machine layouts are never reverted on Save.
   const [overrides, setOverrides] = useState<Map<string, boolean>>(() => new Map());
-  const [asking, setAsking] = useState(false);
-  const [pass, setPass] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -611,31 +576,19 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
     const key = workspaceKey(r.machine, r.workspace);
     return selected.has(key) !== initialSelected.has(key);
   });
-  const widening = changed.some((r) => selected.has(workspaceKey(r.machine, r.workspace)));
-  useEffect(() => {
-    if (asking && !widening) {
-      setAsking(false);
-      setPass('');
-    }
-  }, [asking, widening]);
 
   const save = async () => {
     if (!changed.length) return onDone();
-    if (!!guard?.verifyEachAllow && widening && !asking) {
-      setAsking(true);
-      return;
-    }
     setErr('');
     setBusy(true);
     let savedAny = false;
     let refreshed = false;
     try {
-      const fresh = asking && pass ? { passphrase: pass } : undefined;
       for (const r of changed) {
         const key = workspaceKey(r.machine, r.workspace);
         const cur = initialByWs.get(key) ?? [];
         const next = selected.has(key) ? [...new Set([...cur, preset.id])] : cur.filter((id) => id !== preset.id);
-        await vaultApi.setWorkspacePresets(r.machine, r.workspace, next, fresh);
+        await vaultApi.setWorkspacePresets(r.machine, r.workspace, next);
         savedAny = true;
         setOverrides((curMap) => {
           if (!curMap.has(key)) return curMap;
@@ -648,12 +601,7 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
       refreshed = true;
       onDone();
     } catch (e) {
-      if (e instanceof VaultError && e.code === VaultCode.Proof && !asking) {
-        setAsking(true);
-        setErr('');
-      } else {
-        setErr(errorText(e));
-      }
+      setErr(errorText(e));
     } finally {
       if (savedAny && !refreshed) await loadVault();
       setBusy(false);
@@ -687,12 +635,6 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
             </span>
           )}
         />
-        {asking && (
-          <div className="vault-field" data-fresh="link">
-            <small>{t('vault.preset.freshLink')}</small>
-            <FreshPassphrase value={pass} onChange={setPass} />
-          </div>
-        )}
         {err && <div className="callout error">{err}</div>}
       </div>
       <div className="dialog-actions">
@@ -700,7 +642,7 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
         <button type="button" onClick={onDone}>
           {t('dialog.cancel')}
         </button>
-        <button className="primary" type="submit" disabled={busy || rows.length === 0 || (asking && !pass)}>
+        <button className="primary" type="submit" disabled={busy || rows.length === 0}>
           {t('vault.save')}
         </button>
       </div>

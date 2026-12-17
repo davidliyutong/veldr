@@ -315,6 +315,7 @@ const ROOT = '/r';
 type BlobFixture = {
   text: string;
   mtime?: number;
+  stamp?: string;
   oid?: string;
   mode?: '100644' | '100755' | '120000';
   submodule?: boolean;
@@ -446,6 +447,7 @@ describe('DiffPane', () => {
                 text: b.text,
                 size: new TextEncoder().encode(b.text).length,
                 mtime: b.mtime,
+                ...(b.stamp !== undefined ? { stamp: b.stamp } : {}),
                 ...(b.oid !== undefined ? { oid: b.oid } : {}),
                 ...(b.mode !== undefined ? { mode: b.mode } : {}),
                 ...(b.submodule ? { submodule: true, commit: b.commit } : {}),
@@ -1012,7 +1014,9 @@ describe('DiffPane', () => {
 
   describe('metadata optimization, submodule pointers, and scroll persistence', () => {
     it('checks filesApi.stat first on current() and reuses unchanged sides during hunk stage and unstage', async () => {
-      statEntries = [{ path: `${ROOT}/f.txt`, exists: true, size: blobs.worktree.text.length, mtime: 5000 }];
+      const stamp1 = 'a'.repeat(32);
+      blobs.worktree = { ...original.worktree, stamp: stamp1 };
+      statEntries = [{ path: `${ROOT}/f.txt`, exists: true, size: blobs.worktree.text.length, mtime: 5000, stamp: stamp1 }];
       await render({ mode: 'worktree' });
       gets.length = 0;
 
@@ -1039,11 +1043,34 @@ describe('DiffPane', () => {
       expect(posts.some((p) => p.path.endsWith('/applyPatch'))).toBe(true);
       expect(gets).toEqual(['index:f.txt']);
 
+      // Same-length, same-mtime replacement with a changed stamp blocks stale hunk application and reloads.
+      gets.length = 0;
+      posts.length = 0;
+      const stamp2 = 'b'.repeat(32);
+      statEntries = [{ path: `${ROOT}/f.txt`, exists: true, size: blobs.worktree.text.length, mtime: 5000, stamp: stamp2 }];
+      blobs.worktree = { text: 'a\nZ\nc\nD\n', mtime: 5000, stamp: stamp2 };
+      await act(async () => hunk('stage')!.click());
+      await flush();
+      expect(posts.some((p) => p.path.endsWith('/applyPatch'))).toBe(false);
+      expect(gets.filter((g) => g === 'worktree:f.txt')).toHaveLength(1);
+      expect(editor.model!.modified.getValue()).toBe('a\nZ\nc\nD\n');
+
+      // When an older node omits stamp, current() falls back to reading worktree blob and catches same-length same-mtime edits.
+      gets.length = 0;
+      posts.length = 0;
+      statEntries = [{ path: `${ROOT}/f.txt`, exists: true, size: blobs.worktree.text.length, mtime: 5000 }];
+      blobs.worktree = { text: 'a\nQ\nc\nD\n', mtime: 5000 };
+      await act(async () => hunk('stage')!.click());
+      await flush();
+      expect(posts.some((p) => p.path.endsWith('/applyPatch'))).toBe(false);
+      expect(gets.filter((g) => g === 'worktree:f.txt')).toHaveLength(1);
+      expect(editor.model!.modified.getValue()).toBe('a\nQ\nc\nD\n');
+
       // When stat reports an updated mtime, current() detects the change without double-downloading the blob.
       gets.length = 0;
       posts.length = 0;
-      statEntries = [{ path: `${ROOT}/f.txt`, exists: true, size: 10, mtime: 9000 }];
-      blobs.worktree = { text: 'a\nX\nc\nD\n', mtime: 9000 };
+      statEntries = [{ path: `${ROOT}/f.txt`, exists: true, size: 10, mtime: 9000, stamp: 'c'.repeat(32) }];
+      blobs.worktree = { text: 'a\nX\nc\nD\n', mtime: 9000, stamp: 'c'.repeat(32) };
       await act(async () => hunk('stage')!.click());
       await flush();
       expect(posts.some((p) => p.path.endsWith('/applyPatch'))).toBe(false);
@@ -1274,6 +1301,38 @@ describe('DiffPane', () => {
       expect(writes()).toHaveLength(0);
       expect(editor.model!.modified.getValue()).toBe('pending edit');
       expect(workingCopies.isDirty(gitIndexCopyUri('m', ROOT, 'f.txt'))).toBe(true);
+    });
+
+    it.each([
+      ['missing oid', { text: 'a\nb\nc\n', mode: '100644' as const }],
+      ['missing mode', { text: 'a\nb\nc\n', oid: 'a'.repeat(40) }],
+    ])('fails closed before calling writeIndex when an older node omits staged identity (%s)', async (_label, legacyBlob) => {
+      blobs.index = legacyBlob;
+      await render({ mode: 'staged' });
+      await act(async () => editor.model!.modified.setValue('unsaved edit'));
+      await act(async () => editor.modifiedSide.commands[0]());
+      await flush();
+      expect(posts.filter((p) => p.path.endsWith('/writeIndex'))).toHaveLength(0);
+      expect(editor.model!.modified.getValue()).toBe('unsaved edit');
+      expect(workingCopies.isDirty(gitIndexCopyUri('m', ROOT, 'f.txt'))).toBe(true);
+      expect(useStore.getState().toasts.at(-1)?.msg).toContain(t('git.error.outdated'));
+    });
+
+    it('flags a staged conflict when only the executable bit changes while dirty', async () => {
+      const oid = 'a'.repeat(40);
+      blobs.index = { text: 'a\nb\nc\n', oid, mode: '100644' };
+      await render({ mode: 'staged' });
+      await act(async () => editor.model!.modified.setValue('a\nb\nc\ndirty\n'));
+      await flush();
+      // External chmod +x keeps the exact same blob OID and bytes, changing only mode.
+      blobs.index = { text: 'a\nb\nc\n', oid, mode: '100755' };
+      const k = repoKey('m', ROOT);
+      await act(async () => {
+        useGit.setState({ repos: { [k]: { status: { ahead: 0, behind: 0, files: [] }, version: 99, refs: 1, readAt: Date.now() } } });
+      });
+      await flush();
+      expect(host.querySelector('[data-notice="conflict"]')?.textContent).toContain(t('git.diff.stagedConflict.banner', { name: 'f.txt' }));
+      expect(editor.model!.modified.getValue()).toBe('a\nb\nc\ndirty\n');
     });
 
     it('retries transiently on 409 index_busy with backoff', async () => {

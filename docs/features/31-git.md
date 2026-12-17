@@ -36,7 +36,9 @@ Staged content belongs to the index, including across unmounted panes. Its ident
 
 ### Editing the index
 
-A text edit checks both the blob ID and the original mode. Checking only the blob would allow a concurrent change to the executable bit to be silently undone. Only an explicitly empty baseline denotes a staged deletion, in which case HEAD supplies the displayed mode. Symlinks and submodules are read-only. A distinct checked operation prevents older nodes from silently ignoring the mode condition.
+A text edit checks both the blob ID and the original mode. Checking only the blob would allow a concurrent change to the executable bit to be silently undone. Only an explicitly empty baseline denotes a staged deletion, in which case HEAD supplies the displayed mode; an older node that omits either identity field fails closed before writing rather than degrading to an unchecked update. Symlinks and submodules are read-only. A distinct checked operation prevents older nodes from silently ignoring the mode condition.
+
+Worktree diff reuse and pre-patch checks compare the node's file identity stamp alongside size and modification time; when an older node omits the stamp, the diff falls back to reading the worktree bytes rather than trusting size and time alone.
 
 Hash with the path's clean filters before acquiring Git's index lock. Resolve the actual index path for linked worktrees. Under that lock, compare the current entry with the expected one, reject unmerged entries and commit the updated index atomically. A comparison before taking the lock would race with a concurrent `git add`. A busy lock can be retried briefly while the checked edit is still current. Overwriting a conflict requires an explicit decision.
 

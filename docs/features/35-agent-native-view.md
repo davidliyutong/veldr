@@ -26,7 +26,7 @@ Keep the choice local to the running process. Direct process evidence overrides 
 
 ### Transcripts parsed on the machine
 
-Validate IDs for the agent kind before using them in paths or commands. OpenCode accepts `ses_*` IDs, while layout leaves accept only lowercase UUIDs. Read only user-owned regular files under the agent's session root. Limit record sizes and output, replace images with placeholders and isolate [read-only database access](29-ai-usage.md#other-programs-databases) from the node's event loop.
+Validate IDs for the agent kind before using them in paths or commands. OpenCode accepts `ses_*` IDs, while layout leaves accept only lowercase UUIDs. Read only user-owned regular files under the agent's session root. Limit record sizes and output, replace images with placeholders and isolate [read-only database access](29-ai-usage.md#other-programs-databases) from the node's event loop. Forward transcript tails and cached rollout metadata verify their consumed prefix or SQLite message snapshots (`backend/machine/agents/version.ts`) so in-place rewrites rotate the opaque file identity and reset the cursor while pure appends advance without reloading.
 
 Show an agent's queue read-only when its transcript records it. An in-memory queue cannot be reconstructed safely.
 

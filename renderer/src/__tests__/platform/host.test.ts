@@ -7,20 +7,7 @@
 // - Contract decoders & limits behave consistently on the web side.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  CONTRACT_LIMITS,
-  createDesktopHost,
-  decodeEndpointParams,
-  decodeEndpointResult,
-  endpointPermits,
-  host,
-  HOST_ENDPOINT_LIST,
-  HOST_ENDPOINTS,
-  hostCaps,
-  hostMode,
-  setHostForTest,
-  SPEECH_WS_PATH,
-} from '../../host';
+import { createDesktopHost, desktopPlugin, host, hostCaps, hostMode, setHostForTest, SPEECH_WS_PATH } from '../../host';
 import type { DesktopShell, OpenedFolders } from '@workspace/desktop-contract';
 import * as transport from '../../host/transport';
 
@@ -440,78 +427,16 @@ describe('host adapter layer', () => {
     opened.mockRestore();
   });
 
-  it('supports setHostForTest overrides and contract schema decoding', () => {
+  it('supports setHostForTest overrides', () => {
     const custom = createDesktopHost(fullShell({ materials: [] }));
     setHostForTest(custom);
     expect(host()).toBe(custom);
     expect(hostCaps().material).toBe(false);
     setHostForTest(undefined);
     expect(host().mode).toBe('local');
-
-    expect(HOST_ENDPOINT_LIST.length).toBeGreaterThanOrEqual(30);
-    expect(endpointPermits(HOST_ENDPOINTS['folderQueue.wanted'], 'main', 'local', 'darwin')).toBe(true);
-    expect(endpointPermits(HOST_ENDPOINTS['folderQueue.wanted'], 'main', 'remote', 'darwin')).toBe(false);
-    expect(decodeEndpointParams('closeConfirm.setUnsaved', CONTRACT_LIMITS.maxUnsavedCount).ok).toBe(true);
-    expect(decodeEndpointParams('closeConfirm.setUnsaved', CONTRACT_LIMITS.maxUnsavedCount + 1).ok).toBe(false);
-    expect(decodeEndpointResult('vault.available', 'touchid')).toEqual({ ok: true, value: 'touchid' });
-    expect(decodeEndpointResult('vault.available', 'bogus').ok).toBe(false);
   });
 
-  it('decodes Web App ids on browser views and detected Web App icons (raster data: URLs of at most 32 KiB only)', () => {
-    const png = `data:image/png;base64,${btoa(String.fromCharCode(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a))}`;
-    expect(decodeEndpointParams('browser.create', { viewId: 'v', url: 'https://a.example.com/', isApp: true, app: 'chat' })).toEqual({
-      ok: true,
-      value: { viewId: 'v', url: 'https://a.example.com/', isApp: true, app: 'chat' },
-    });
-    expect(decodeEndpointParams('browser.create', { viewId: 'v', url: 'https://a.example.com/', app: '../x' }).ok).toBe(false);
-
-    expect(decodeEndpointParams('profiles.appIcon', { app: 'chat', icon: png })).toEqual({ ok: true, value: { app: 'chat', icon: png } });
-    expect(decodeEndpointParams('profiles.appIcon', { app: 'chat', icon: '' }).ok).toBe(true);
-    for (const icon of [
-      `data:image/svg+xml;base64,${btoa('<svg/>')}`,
-      'data:image/gif;base64,R0lGODlh',
-      'https://a.example.com/icon.png',
-      `data:image/png;base64,${'A'.repeat(CONTRACT_LIMITS.maxWebAppIconLen)}`,
-      'data:image/png;base64,<script>',
-    ]) {
-      expect([icon.slice(0, 30), decodeEndpointParams('profiles.appIcon', { app: 'chat', icon }).ok]).toEqual([icon.slice(0, 30), false]);
-    }
-    expect(decodeEndpointParams('profiles.appIcon', { app: 'chat', icon: png, extra: 1 }).ok).toBe(false);
-    expect(decodeEndpointResult('profiles.appIcons', { icons: [{ app: 'chat', icon: png }] }).ok).toBe(true);
-    const tooMany = Array.from({ length: CONTRACT_LIMITS.maxWebApps + 1 }, (_, i) => ({ app: `a${i}`, icon: png }));
-    expect(decodeEndpointResult('profiles.appIcons', { icons: tooMany }).ok).toBe(false);
-    expect(HOST_ENDPOINTS['profiles.appIcons'].fallback).toEqual({ icons: [] });
-  });
-
-  it('validates browser.findInPage, browser.stopFindInPage, and browser.foundInPage contract schemas and delegates to preload', () => {
-    expect(
-      decodeEndpointParams('browser.findInPage', { viewId: 'a|p1', text: 'hello', forward: true, findNext: false, matchCase: true }),
-    ).toEqual({
-      ok: true,
-      value: { viewId: 'a|p1', text: 'hello', forward: true, findNext: false, matchCase: true },
-    });
-    expect(decodeEndpointParams('browser.findInPage', { viewId: 'a|p1', text: '' }).ok).toBe(false);
-    expect(decodeEndpointParams('browser.findInPage', { viewId: 'a|p1', text: 'a'.repeat(CONTRACT_LIMITS.maxFindTextLen + 1) }).ok).toBe(
-      false,
-    );
-    expect(decodeEndpointParams('browser.findInPage', { viewId: 'a|p1', text: 'bad\ntext' }).ok).toBe(false);
-    expect(decodeEndpointParams('browser.findInPage', { viewId: 'a|p1', text: 'ok', extra: 1 }).ok).toBe(false);
-
-    expect(decodeEndpointParams('browser.stopFindInPage', { viewId: 'a|p1' })).toEqual({ ok: true, value: { viewId: 'a|p1' } });
-    expect(decodeEndpointParams('browser.stopFindInPage', { viewId: 'a|p1', action: 'keepSelection' })).toEqual({
-      ok: true,
-      value: { viewId: 'a|p1', action: 'keepSelection' },
-    });
-    expect(decodeEndpointParams('browser.stopFindInPage', { viewId: 'a|p1', action: 'bogus' }).ok).toBe(false);
-
-    expect(decodeEndpointParams('browser.foundInPage', { viewId: 'a|p1', activeMatchOrdinal: 1, matches: 3, finalUpdate: true })).toEqual({
-      ok: true,
-      value: { viewId: 'a|p1', activeMatchOrdinal: 1, matches: 3, finalUpdate: true },
-    });
-    expect(decodeEndpointParams('browser.foundInPage', { viewId: 'a|p1', activeMatchOrdinal: -1, matches: 3, finalUpdate: true }).ok).toBe(
-      false,
-    );
-
+  it('delegates browser.findInPage, browser.stopFindInPage, and browser.foundInPage to preload', () => {
     const findSpy = vi.fn();
     const stopSpy = vi.fn();
     let foundCb: ((ev: { viewId: string; activeMatchOrdinal: number; matches: number; finalUpdate: boolean }) => void) | undefined;
@@ -534,5 +459,25 @@ describe('host adapter layer', () => {
     expect(findSpy).toHaveBeenCalledWith({ viewId: 'a|p1', text: 'abc', matchCase: true });
     expect(stopSpy).toHaveBeenCalledWith({ viewId: 'a|p1', action: 'clearSelection' });
     expect(seen).toEqual([{ viewId: 'a|p1', activeMatchOrdinal: 2, matches: 4, finalUpdate: true }]);
+  });
+
+  it('exposes desktopPlugin(id) through shell.plugin and memoizes references across contextBridge clones', async () => {
+    expect(desktopPlugin('sample')).toBeUndefined();
+    const call = vi.fn(async () => true);
+    const send = vi.fn();
+    // Simulate Electron contextBridge returning a fresh wrapper object per call.
+    const rawPlugin = vi.fn((id: string) => (id === 'sample' ? { call, send } : undefined));
+    g.desktopShell = fullShell({ plugin: rawPlugin });
+    expect(desktopPlugin('other')).toBeUndefined();
+    expect(desktopPlugin('other')).toBeUndefined();
+    const first = desktopPlugin('sample');
+    const second = desktopPlugin('sample');
+    expect(first).toBeDefined();
+    expect(second).toBe(first);
+    expect(rawPlugin).toHaveBeenCalledTimes(2);
+    expect(await first!.call('ping')).toBe(true);
+    first!.send('stop');
+    expect(call).toHaveBeenCalledWith('ping');
+    expect(send).toHaveBeenCalledWith('stop');
   });
 });

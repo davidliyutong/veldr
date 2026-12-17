@@ -1,4 +1,5 @@
 // Coding agent session usage parsing, cost/context formatting, and subscription matching.
+import { t } from '@host/i18n';
 import type { CostReport, UsageAccount, UsageSnapshot } from './types';
 import { money, tokensShort } from './format';
 import { tightestWindow } from './windows';
@@ -50,10 +51,10 @@ export function sessionUsageOf(v: unknown): SessionUsage | undefined {
   };
 }
 
-/** A session's cost as the spend shows money; a dash when a model of it
- * has no price. */
+/** A session's cost as the spend shows money; unknown when a model of it
+ * has no price or model pricing is turned off. */
 export function sessionCost(u: SessionUsage): string {
-  return u.priced ? money(u.cost) : '—';
+  return u.priced ? money(u.cost) : t('usage.cost.unknown');
 }
 
 /** The share of the context window in use, a whole percentage; undefined

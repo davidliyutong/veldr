@@ -294,8 +294,9 @@ export function assertRowKey(key: Record<string, unknown>, primaryKeys: readonly
 
 /** Builds a 100% parameterized single-row UPDATE with optimistic concurrency
  * predicates requiring every non-truncated column in `original` to match the
- * current DB row (truncated columns are verified by sha256 inside the same
- * transaction before executing UPDATE). */
+ * current DB row (truncated columns and `skipEqColumns` such as PostgreSQL
+ * `json`/`xml`/geometric types are verified inside the same transaction under
+ * a row lock before executing UPDATE). */
 export function buildUpdateQuery(
   dialect: SqlDialect,
   spec: {
@@ -308,6 +309,8 @@ export function buildUpdateQuery(
     changes: Record<string, unknown>;
     returning?: boolean;
     sqliteRowId?: SqliteRowIdName;
+    /** Columns whose dialect type lacks a SQL `=` operator (verified under row lock instead when non-null). */
+    skipEqColumns?: ReadonlySet<string>;
   },
 ): BuiltSqlMutation {
   assertNoTruncatedKeyOrChanges(spec.key, spec.primaryKeys, spec.original, spec.changes);
@@ -331,12 +334,13 @@ export function buildUpdateQuery(
 
   const keyClauses = buildMatchPredicates(dialect, spec.key, spec.knownColumns, binder, 'key', spec.sqliteRowId);
   // Avoid duplicating key predicates already added above while still verifying
-  // every non-truncated column provided in `original` (truncated columns are
-  // verified by sha256 inside the same transaction).
+  // every non-truncated column provided in `original` (truncated columns and
+  // non-equality-comparable columns are verified under the row lock in the same tx).
   const remainingOrig: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(spec.original)) {
     assertKnownColumn(k, spec.knownColumns, 'original column');
     if (isTruncatedRef(v)) continue;
+    if (v !== null && v !== undefined && spec.skipEqColumns?.has(k)) continue;
     if (!Object.hasOwn(spec.key, k)) remainingOrig[k] = v;
     else if (spec.key[k] !== v) {
       // Include mismatched original value too so conflict triggers rather than silently ignoring it.
@@ -355,8 +359,8 @@ export function buildUpdateQuery(
 
 /** Builds a 100% parameterized single-row DELETE with optimistic concurrency
  * predicates requiring every non-truncated column in `original` to match the
- * current DB row (truncated columns are verified by sha256 inside the same
- * transaction before executing DELETE). */
+ * current DB row (truncated columns and `skipEqColumns` are verified inside
+ * the same transaction under a row lock before executing DELETE). */
 export function buildDeleteQuery(
   dialect: SqlDialect,
   spec: {
@@ -367,6 +371,8 @@ export function buildDeleteQuery(
     key: Record<string, unknown>;
     original: Record<string, unknown>;
     sqliteRowId?: SqliteRowIdName;
+    /** Columns whose dialect type lacks a SQL `=` operator (verified under row lock instead when non-null). */
+    skipEqColumns?: ReadonlySet<string>;
   },
 ): BuiltSqlMutation {
   assertNoTruncatedKeyOrChanges(spec.key, spec.primaryKeys, spec.original);
@@ -381,6 +387,7 @@ export function buildDeleteQuery(
   for (const [k, v] of Object.entries(spec.original)) {
     assertKnownColumn(k, spec.knownColumns, 'original column');
     if (isTruncatedRef(v)) continue;
+    if (v !== null && v !== undefined && spec.skipEqColumns?.has(k)) continue;
     if (!Object.hasOwn(spec.key, k) || spec.key[k] !== v) remainingOrig[k] = v;
   }
   const origClauses =
@@ -417,7 +424,9 @@ export function buildSelectByKeyQuery(
   };
 }
 
-/** Builds a parameterized single-column SELECT by primary key for on-demand full cell fetch. */
+/** Builds a parameterized single-column SELECT by primary key for on-demand full cell fetch.
+ * Projects any string key columns alongside the requested column so callers can
+ * verify exact key equality under case- or space-folding collations. */
 export function buildSelectCellByKeyQuery(
   dialect: SqlDialect,
   spec: {
@@ -436,9 +445,15 @@ export function buildSelectCellByKeyQuery(
   const binder = new ParamBinder(dialect);
   const clauses = buildMatchPredicates(dialect, spec.key, spec.knownColumns, binder, 'key', spec.sqliteRowId);
   const colExpr = sqlColumnExpr(dialect, spec.column, spec.sqliteRowId);
+  const projections = [`${colExpr} AS ${quoteSqlIdent(dialect, spec.column)}`];
+  for (const [pk, val] of Object.entries(spec.key)) {
+    if ((typeof val === 'string' || typeof val === 'bigint') && pk !== spec.column) {
+      projections.push(`${sqlColumnExpr(dialect, pk, spec.sqliteRowId)} AS ${quoteSqlIdent(dialect, pk)}`);
+    }
+  }
   const limitPh = binder.bind(2);
   return {
-    sql: `SELECT ${colExpr} AS ${quoteSqlIdent(dialect, spec.column)} FROM ${target} WHERE ${clauses.join(' AND ')} LIMIT ${limitPh}`,
+    sql: `SELECT ${projections.join(', ')} FROM ${target} WHERE ${clauses.join(' AND ')} LIMIT ${limitPh}`,
     params: binder.params,
   };
 }

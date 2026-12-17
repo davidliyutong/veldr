@@ -1,28 +1,16 @@
-import { afterEach, describe, expect, it } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { describe, expect, it } from 'bun:test';
+import { dirname, resolve } from 'node:path';
 import { KNOWN, checkLayers } from './layers.ts';
+import { createTestRepo } from './test-repo.ts';
 
 const BACKEND = resolve(dirname(import.meta.path), '..');
 
 describe('checkLayers', () => {
-  const dirs: string[] = [];
-
   const makeBackend = (files: Record<string, string>): string => {
-    const root = mkdtempSync(join(tmpdir(), 'veldr-layers-'));
-    dirs.push(root);
-    for (const [rel, content] of Object.entries(files)) {
-      const abs = join(root, 'backend', rel);
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, content, 'utf8');
-    }
-    return join(root, 'backend');
+    const repo = createTestRepo({}, { prefix: 'veldr-layers-' });
+    repo.writeFiles(files, 'backend');
+    return repo.path('backend');
   };
-
-  afterEach(() => {
-    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-  });
 
   it('allows imports of earlier layers, a feature’s protocol, types and the allowed foundations', () => {
     const root = makeBackend({

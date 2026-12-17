@@ -223,7 +223,7 @@ describe('the home list', () => {
         chatStates: { m1: { ...s.chatStates.m1, [IN_PANE]: state(IN_PANE, 'Ship the release', 'working', 'working') } },
       })),
     );
-    await act(async () => button(row(app.container, `chat:m1:${IN_PANE}`)!, t('row.actions', { title: 'Ship the release' }))!.click());
+    await act(async () => button(row(app.container, `chat:m1:${IN_PANE}`)!, t('ui.row.actions', { name: 'Ship the release' }))!.click());
     await sheetAction('stop');
     expect(fake.sent.filter((s) => s.op === 'chat.cancel').map((s) => s.params)).toEqual([{ machineId: 'm1', chatId: IN_PANE }]);
     await until(() => app.container.querySelector('.m-sheet') === null);
@@ -237,7 +237,7 @@ describe('the home list', () => {
     expect(fake.sent.filter((s) => s.op === 'chat.approve')).toHaveLength(1);
     expect(sheetOpen()).toBe(false);
     // The "⋯" held is the button's (a finger's long press shows its name).
-    await holdRow(button(row(app.container, `chat:m1:${IN_PANE}`)!, t('row.actions', { title: 'Ship the release' }))!);
+    await holdRow(button(row(app.container, `chat:m1:${IN_PANE}`)!, t('ui.row.actions', { name: 'Ship the release' }))!);
     expect(sheetOpen()).toBe(false);
     // The row itself held: its sheet.
     await holdRow(row(app.container, `chat:m1:${IN_PANE}`)!);
@@ -248,10 +248,10 @@ describe('the home list', () => {
     const { fake } = await mountHome();
     act(() => useMobileStore.getState().setConnection({ status: 'disconnected' }));
     // The bar's Refresh stays named and focusable, says why, and reads nothing.
-    const refresh = button(app.container, t('hubs.refresh'))!;
+    const refresh = button(app.container, t('ui.refresh'))!;
     expect(refresh.getAttribute('aria-disabled')).toBe('true');
     expect(refresh.disabled).toBe(false);
-    expect(tooltipText(refresh)).toBe(`${t('hubs.refresh')}${t('reason.notConnected')}`);
+    expect(tooltipText(refresh)).toBe(`${t('ui.refresh')}${t('reason.notConnected')}`);
     const sent = fake.sent.length;
     await act(async () => refresh.click());
     expect(fake.sent).toHaveLength(sent);
@@ -311,7 +311,7 @@ describe('the home list', () => {
 
   it('a row sheet’s Open leaves the sheet and shows the page over the home list', async () => {
     await mountHome();
-    await act(async () => button(row(app.container, `chat:m1:${IN_PANE}`)!, t('row.actions', { title: 'Ship the release' }))!.click());
+    await act(async () => button(row(app.container, `chat:m1:${IN_PANE}`)!, t('ui.row.actions', { name: 'Ship the release' }))!.click());
     await sheetAction('open');
     await until(() => useMobileStore.getState().nav.at(-1)?.page === 'chat');
     expect(useMobileStore.getState().nav).toEqual([{ page: 'home' }, { page: 'chat', machineId: 'm1', chatId: IN_PANE }]);
@@ -321,7 +321,7 @@ describe('the home list', () => {
   it('ends a chat’s agent from its sheet, asking first while it works, and archives a chat no pane shows with an Undo', async () => {
     const { fake } = await mountHome();
     // Working (it waits on a permission): asked first, the keyboard on Cancel.
-    await act(async () => button(row(app.container, `chat:m1:${WAITING}`)!, t('row.actions', { title: 'Clean the build' }))!.click());
+    await act(async () => button(row(app.container, `chat:m1:${WAITING}`)!, t('ui.row.actions', { name: 'Clean the build' }))!.click());
     await sheetAction('close');
     const ask = document.querySelector('[data-dialog="stop-agent"]') as HTMLElement;
     expect(ask.textContent).toContain(t('row.stopAgentBody'));
@@ -349,7 +349,7 @@ describe('the home list', () => {
     await until(() => app.container.querySelector('[data-notice="undo"]') !== null);
     const notice = app.container.querySelector('[data-notice="undo"]')!;
     expect(notice.textContent).toContain(t('row.archived', { title: 'An old thread' }));
-    await act(async () => button(notice, t('uncertain.undo'))!.click());
+    await act(async () => button(notice, t('ui.undo'))!.click());
     expect(fake.sent.find((s) => s.op === 'chat.unarchive')!.params).toEqual({ machineId: 'm1', chatId: CLOSED });
     expect(app.container.querySelector('[data-notice="undo"]')).toBeNull();
   });
@@ -394,7 +394,7 @@ describe('the home list', () => {
       const { fake } = await mountHome();
 
       // HomePage header Refresh icon button triggers syncAllHubData(true).
-      const homeRefresh = button(app.container, t('hubs.refresh'))!;
+      const homeRefresh = button(app.container, t('ui.refresh'))!;
       expect(homeRefresh).toBeDefined();
       await act(async () => {
         homeRefresh.click();
@@ -420,7 +420,7 @@ describe('the home list', () => {
       const chatLists = () => fake.sent.filter((s) => s.op === 'chat.list');
       expect(chatLists()).toHaveLength(1);
       await act(async () => chatLists()[0]!.resolve({ chats: [state(CLOSED, 'An old thread', 'closed', 'idle')] }));
-      const notOpenRefresh = button(app.container, t('hubs.refresh'))!;
+      const notOpenRefresh = button(app.container, t('ui.refresh'))!;
       expect(notOpenRefresh).toBeDefined();
       await act(async () => {
         notOpenRefresh.click();
@@ -574,7 +574,7 @@ describe('the agents’ dots', () => {
     expect(dot(`chat:m1:${IN_PANE}`).className).toBe('dot dot-done');
     // Named for a screen reader, in the phone's words.
     expect(dot(`chat:m1:${IN_PANE}`).getAttribute('role')).toBe('img');
-    expect(dot(`chat:m1:${IN_PANE}`).getAttribute('aria-label')).toBe(t('agentStatus.done'));
+    expect(dot(`chat:m1:${IN_PANE}`).getAttribute('aria-label')).toBe(t('ui.agentStatus.done'));
     // No kit tone stands for an agent's state any more.
     expect(row(app.container, `chat:m1:${WAITING}`)!.querySelector('.ui-dot')).toBeNull();
   });

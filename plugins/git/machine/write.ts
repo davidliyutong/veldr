@@ -26,6 +26,7 @@ import { tmpdir } from 'node:os';
 import { posix } from 'node:path';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { failFromSystemError } from '../../../backend/shared/lib/syserr.ts';
+import { fileStamp } from '../../../backend/machine/sys/file-stamp.ts';
 import { closeQuietly, openNoLinks } from '../../../backend/machine/sys/fs.ts';
 import type { Params, Write, WriteIndexResult, WorktreeSync } from '../protocol.ts';
 import { FULL_HASH, MAX_PATHS, badParams, cleanPath, cleanPaths, literal, pathArgs, plainName } from './check.ts';
@@ -635,7 +636,7 @@ export async function writeIndex(r: Repo, p: Params, changeMs: number, hooks?: W
       oid: newOid,
       mode: targetMode,
       worktreeSync: syncKind,
-      worktreeStat: { size: finalSt.size, mtime: Math.floor(finalSt.mtimeMs) },
+      worktreeStat: { size: finalSt.size, mtime: Math.floor(finalSt.mtimeMs), stamp: fileStamp(finalSt) },
     };
   } catch {
     return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };

@@ -156,7 +156,7 @@ describe('usage session model', () => {
   it('formats the cost as the spend does and the context as a share or tokens', () => {
     expect(sessionCost(usage())).toBe('$1.23');
     expect(sessionCost(usage({ cost: 123.4 }))).toBe('$123');
-    expect(sessionCost(usage({ priced: false, cost: 0.4 }))).toBe('—');
+    expect(sessionCost(usage({ priced: false, cost: 0.4 }))).toBe(t('usage.cost.unknown'));
     expect(contextShort(usage())).toBe('42%');
     expect(contextShort(usage({ contextSize: 0 }))).toBe('84k');
     expect(contextShort(usage({ contextSize: 0, contextUsed: 0 }))).toBe('');
@@ -235,7 +235,7 @@ describe('usage session item', () => {
     expect(b.querySelector('.usage-session-ctx')!.textContent).toBe('42% ctx');
     expect(b.getAttribute('aria-label')).toBe('AI usage of the Claude Code session: $1.23, context 42%');
     await set(() => show([rec('t1'), rec('t2', { agent_session: S2 })], 't2'));
-    expect(item()!.querySelector('.usage-session-cost')!.textContent).toBe('—');
+    expect(item()!.querySelector('.usage-session-cost')!.textContent).toBe(t('usage.cost.unknown'));
     expect(item()!.querySelector('.usage-session-ctx')!.textContent).toBe('84k ctx');
     // A session without context yet: the cost alone.
     answers.set(S3, { status: 200, body: usage({ contextUsed: 0, contextSize: 0 }) });
@@ -288,7 +288,7 @@ describe('usage session item', () => {
     const card = document.querySelector<HTMLElement>('[data-session-hover]')!;
     const facts = Object.fromEntries([...card.querySelectorAll('dt')].map((dt) => [dt.textContent, dt.nextElementSibling!.textContent]));
     expect(facts.Model).toBeUndefined();
-    expect(facts['Cost at API prices']).toBe('— · a model has no price');
+    expect(facts['Cost at API prices']).toBe(`${t('usage.cost.unknown')} · a model has no price`);
     expect(facts.Context).toBe('84.0k');
     expect(facts['Reasoning (part of output)']).toBe('300');
     expect(card.querySelector<HTMLElement>('.usage-session-account [data-account]')!.dataset.account).toBe('codex:c');

@@ -9,7 +9,7 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { capturePartition } from './partition';
+import { ProfilePartitionReclaimer, type PartitionConfirmResult, type PartitionReclaimDecision } from './partition';
 import { sniffWebAppIconMime } from '../../plugins/browser/shared/contract';
 import { CONTRACT_LIMITS, type BrowserViewError, type EndpointParams, type ProfileSyncResult } from '@workspace/desktop-contract';
 import {
@@ -117,14 +117,18 @@ export type PartitionResolution =
   | { readonly ok: true; readonly partition: string; readonly profile?: string }
   | { readonly ok: false; readonly error: Extract<BrowserViewError, 'unknown_profile' | 'deleted_profile'> };
 
+const HEX64_RE = /^[0-9a-f]{64}$/;
+
 export interface ProfileWhitelistOptions {
   hub: HubWebAppsLink;
   userDataDir: string;
   platform?: string;
   onProfileDisabled?: (profileId: string) => void;
-  onProfileRemoved?: (profileId: string) => Promise<void> | void;
+  onProfileRemoved?: (profileId: string) => Promise<boolean | void> | boolean | void;
   /** Called after each successful sync with the apps it read (user agents, icons). */
   onAppsSynced?: (apps: readonly SyncedWebApp[]) => void;
+  /** Privacy-safe partition reclamation outcomes (no profile IDs, paths or errors). */
+  onReclaimDecision?: (decision: PartitionReclaimDecision) => void;
 }
 
 /** Authoritative main-process whitelist of browser identity profiles read from
@@ -141,12 +145,13 @@ export class ProfileWhitelist {
     rev?: number;
     removal?: { profileId: string; removalId: string };
   };
-  private attemptedRemoval?: string;
-  private readonly clearing = new Set<string>();
+  private readonly reclaimer: ProfilePartitionReclaimer;
   private syncing?: Promise<ProfileSyncResult>;
   private refreshPending = false;
 
-  constructor(private readonly o: ProfileWhitelistOptions) {}
+  constructor(private readonly o: ProfileWhitelistOptions) {
+    this.reclaimer = new ProfilePartitionReclaimer(o.onReclaimDecision);
+  }
 
   /** Whether the last whitelist refresh succeeded. */
   get isSynced(): boolean {
@@ -177,7 +182,7 @@ export class ProfileWhitelist {
     if (!profileId) return { ok: true, partition: BROWSER_PARTITION };
     const part = profilePartition(profileId);
     if (!part) return { ok: false, error: 'unknown_profile' };
-    if (this.catalog && this.allowed.has(profileId) && !this.clearing.has(profileId))
+    if (this.catalog && this.allowed.has(profileId) && !this.reclaimer.isReclaiming(profileId))
       return { ok: true, partition: part, profile: profileId };
     if (this.deleted.has(profileId)) return { ok: false, error: 'deleted_profile' };
     return { ok: false, error: 'unknown_profile' };
@@ -223,14 +228,15 @@ export class ProfileWhitelist {
       if (!reply || typeof reply !== 'object' || !('version' in reply) || reply.version !== 1 || !('apps' in reply))
         return { ok: false, profiles: this.list() };
       catalog = {
-        digest: 'digest' in reply && typeof reply.digest === 'string' ? reply.digest : undefined,
-        rev: 'rev' in reply && typeof reply.rev === 'number' ? reply.rev : undefined,
+        digest: 'digest' in reply && typeof reply.digest === 'string' && HEX64_RE.test(reply.digest) ? reply.digest : undefined,
+        rev: 'rev' in reply && typeof reply.rev === 'number' && Number.isSafeInteger(reply.rev) && reply.rev >= 0 ? reply.rev : undefined,
         removal:
           'removedProfile' in reply &&
           typeof reply.removedProfile === 'string' &&
+          isValidProfileId(reply.removedProfile) &&
           'removalId' in reply &&
           typeof reply.removalId === 'string' &&
-          /^[0-9a-f]{64}$/.test(reply.removalId)
+          HEX64_RE.test(reply.removalId)
             ? { profileId: reply.removedProfile, removalId: reply.removalId }
             : undefined,
       };
@@ -273,41 +279,50 @@ export class ProfileWhitelist {
     if (target === '') return clear(BROWSER_PARTITION);
     // A remove and recreate can restore the exact same digest.
     const part = profilePartition(target.profileId);
-    if (!part || !(await this.sync()).ok || this.syncing) return false;
-    if (this.catalog?.digest !== target.digest || this.catalog.rev !== target.rev || !this.resolve(target.profileId).ok) return false;
-    return clear(part);
+    if (!part) return false;
+    return this.reclaimer.runExclusive(
+      target.profileId,
+      async () => {
+        while (this.syncing) await this.syncing;
+        const result = await this.sync();
+        if (!result.ok || this.syncing || this.refreshPending || !this.catalog) return false;
+        if (this.catalog.digest !== target.digest || this.catalog.rev !== target.rev || !this.allowed.has(target.profileId)) return false;
+        return clear(part);
+      },
+      false,
+    );
+  }
+
+  private async confirmRemoval(profileId: string, removalId: string): Promise<PartitionConfirmResult> {
+    while (this.syncing) await this.syncing;
+    const result = await this.sync();
+    if (!result.ok || this.syncing || this.refreshPending || !this.catalog) {
+      return { ok: false, reason: 'catalog_unavailable' };
+    }
+    if (result.profiles.includes(profileId)) return { ok: false, reason: 'profile_active' };
+    const lower = profileId.toLowerCase();
+    if (result.profiles.some((id) => id.toLowerCase() === lower)) return { ok: false, reason: 'case_alias' };
+    if (this.catalog.removal?.profileId !== profileId || this.catalog.removal.removalId !== removalId) {
+      return { ok: false, reason: 'receipt_unconfirmed' };
+    }
+    return { ok: true };
   }
 
   /** Confirm the explicit deletion and the partition identity around
-   * asynchronous session cleanup. */
+   * asynchronous session cleanup via the centralized reclaimer. */
   async deletePartition(profileId: string, removalId: string): Promise<boolean> {
-    if (!isValidProfileId(profileId)) return false;
-    if (this.clearing.has(profileId)) return false;
-    const partition = capturePartition(this.o.userDataDir, 'profile', profileId);
-    this.clearing.add(profileId);
-    try {
-      const confirmed = async () => {
-        if (this.syncing) await this.syncing;
-        const result = await this.sync();
-        return (
-          result.ok &&
-          this.catalog?.removal?.profileId === profileId &&
-          this.catalog.removal.removalId === removalId &&
-          !result.profiles.some((id) => id.toLowerCase() === profileId.toLowerCase())
-        );
-      };
-      if (!(await confirmed()) || this.attemptedRemoval === removalId) return false;
-      // The built-in hub exposes only its latest removal. Consume it before
-      // touching storage, even if a replacement made this attempt unsafe.
-      this.attemptedRemoval = removalId;
-      if (!partition?.current()) return false;
-      this.deleted.add(profileId);
-      await this.o.onProfileRemoved?.(profileId);
-      if (!(await confirmed())) return false;
-      return partition.remove();
-    } finally {
-      this.clearing.delete(profileId);
-    }
+    const outcome = await this.reclaimer.reclaim({
+      userDataDir: this.o.userDataDir,
+      profileId,
+      removalId,
+      confirm: () => this.confirmRemoval(profileId, removalId),
+      onConfirmedRemoval: () => {
+        this.deleted.add(profileId);
+        this.o.onProfileDisabled?.(profileId);
+      },
+      clearSession: () => this.o.onProfileRemoved?.(profileId),
+    });
+    return outcome.kind === 'removed';
   }
 }
 

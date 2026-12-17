@@ -6,13 +6,18 @@ import type { MachineState } from '@host/machine';
 import { useDialog } from '@workspace/ui/dialogState';
 import { isItem, tidy, type MenuEntry, type MenuItem } from '@workspace/ui/contextMenu';
 import { expectConsole } from '@test/console';
+import { machineState, readyMachine, seedMachines } from '@test/hub';
 import { flushMicrotasks } from '@test/plugins';
 import '../../../../renderer/src/commands/commands';
 import { installMachineSidebar } from '../sidebar';
 import { mountResidents } from '../../../../renderer/src/plugin-host/platform/resident';
 import { machineMenu, machinesMenu } from '@host/owned/machines';
 
-const connMock = vi.hoisted(() => ({ setTheme: () => {}, retry: vi.fn(), stop: vi.fn() }));
+const connMock = vi.hoisted(() => ({
+  setTheme: () => {},
+  retry: vi.fn(),
+  stop: vi.fn(),
+}));
 vi.mock('../../../../renderer/src/lib/conn', () => ({ conn: connMock }));
 const fetchMock = vi.fn<(_url: string, _init?: RequestInit) => Promise<Response>>();
 const find = (items: MenuEntry[], label: string) => items.filter(isItem).find((item) => item.label === label)!;
@@ -32,18 +37,11 @@ describe('machineMenu', () => {
     vi.restoreAllMocks();
   });
   const labels = (entries: MenuEntry[]) => entries.map((e) => (isItem(e) ? e.label : '-'));
-  const ssh = (status: MachineState['status']): MachineState => ({
-    id: 'gpu',
-    label: 'gpu',
-    kind: 'ssh',
-    status,
-    enabled: status !== 'disabled',
-    updated_at: 0,
-  });
+  const ssh = (status: MachineState['status']): MachineState => machineState('gpu', { status, info: null });
 
   it('moves a machine up or down among the machines, and puts it back when the hub refuses', async () => {
     expectConsole(['warn']);
-    useStore.getState().setMachines([{ ...ssh('ready'), id: 'local', kind: 'local' } as MachineState, ssh('ready')]);
+    seedMachines([readyMachine('local', { label: 'gpu', kind: 'local', info: null }), ssh('ready')]);
     expect(find(machineMenu('local'), 'Move Up').disabled).toBe(true);
     expect(find(machineMenu('gpu'), 'Move Down').disabled).toBe(true);
     find(machineMenu('gpu'), 'Move Up').run!();
@@ -52,7 +50,10 @@ describe('machineMenu', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('/api/machines/order');
     expect(fetchMock.mock.calls[0][1]).toMatchObject({
       method: 'PUT',
-      body: JSON.stringify({ before: ['local', 'gpu'], after: ['gpu', 'local'] }),
+      body: JSON.stringify({
+        before: ['local', 'gpu'],
+        after: ['gpu', 'local'],
+      }),
     });
 
     fetchMock.mockImplementation(() => Promise.resolve(new Response('{"error":"invalid"}', { status: 400 })));
@@ -83,7 +84,10 @@ describe('machineMenu', () => {
     req.resolve(true);
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
     expect(fetchMock.mock.calls[0][0]).toBe('/api/m/gpu/enabled');
-    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'PUT', body: JSON.stringify({ before: true, after: false }) });
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({
+      method: 'PUT',
+      body: JSON.stringify({ before: true, after: false }),
+    });
     // The dialog offers to stop the terminal core too, unchecked.
     expect(req.check).toBe('Also stop its terminal service (ends every terminal there)');
     expect(req.checked).toBe(false);
@@ -107,15 +111,18 @@ describe('machineMenu', () => {
       await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
       expect(useDialog.getState().current).toBeUndefined();
       expect(fetchMock.mock.calls[0][0]).toBe('/api/m/gpu/enabled');
-      expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'PUT', body: JSON.stringify({ before: true, after: false }) });
+      expect(fetchMock.mock.calls[0][1]).toMatchObject({
+        method: 'PUT',
+        body: JSON.stringify({ before: true, after: false }),
+      });
     }
 
     // A menu opened during automatic retry cannot stop a later dial.
-    useStore.getState().setMachines([{ ...ssh('error'), retrying: true }]);
+    seedMachines([machineState('gpu', { status: 'error', recovery: 'retrying', info: null })]);
     const stale = find(machineMenu('gpu'), 'Stop');
     const retry = find(machinesMenu(['gpu']), 'Retry');
-    useStore.getState().setMachines([ssh('ready')]);
-    useStore.getState().setMachines([{ ...ssh('error'), retrying: true }]);
+    seedMachines([ssh('ready')]);
+    seedMachines([machineState('gpu', { status: 'error', recovery: 'retrying', info: null })]);
     stale.run!();
     retry.run!();
     expect(connMock.stop).not.toHaveBeenCalled();
@@ -144,12 +151,14 @@ describe('machineMenu', () => {
     expect((off[0] as MenuItem).disabled).toBe(true);
     find(off, 'Enable Machine').run!();
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    expect(fetchMock.mock.calls[0][1]).toMatchObject({ body: JSON.stringify({ before: false, after: true }) });
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({
+      body: JSON.stringify({ before: false, after: true }),
+    });
     expect(useDialog.getState().current).toBeUndefined();
 
     // A machine whose stored target the hub refuses is never connected:
     // rename and remove only.
-    useStore.getState().setMachines([{ ...ssh('error'), code: 'invalid_target' }]);
+    seedMachines([machineState('gpu', { status: 'error', code: 'invalid_target', info: null })]);
     expect(labels(tidy(machineMenu('gpu')))).toEqual([
       'New Workspace…',
       '-',
@@ -160,12 +169,15 @@ describe('machineMenu', () => {
       'Remove Machine…',
     ]);
     // Nor is the local machine where no agent runs on it (Windows).
-    useStore.getState().setMachines([{ ...ssh('error'), id: 'local', kind: 'local', code: 'local_unsupported' } as MachineState]);
+    seedMachines([machineState('local', { label: 'gpu', kind: 'local', status: 'error', code: 'local_unsupported', info: null })]);
     expect(labels(tidy(machineMenu('local')))).toEqual(['New Workspace…', '-', 'Machine Settings…', 'Rename Machine']);
     // Machine Settings… opens the settings in the machine's scope.
     useStore.getState().setMachines([ssh('ready')]);
     find(machineMenu('gpu'), 'Machine Settings…').run!();
-    expect(useStore.getState().settingsTab).toEqual({ view: { machine: 'gpu' }, active: true });
+    expect(useStore.getState().settingsTab).toEqual({
+      view: { machine: 'gpu' },
+      active: true,
+    });
     useStore.getState().openSettings(false);
   });
 
@@ -245,9 +257,9 @@ describe('machineMenu', () => {
   it('removes an SSH machine after asking, and reports why it could not', async () => {
     expectConsole(['warn']);
     const toast = vi.spyOn(useStore.getState(), 'toast');
-    const saved = (status: MachineState['status']) => ({ ...ssh(status), target: 'u@gpu' }) as unknown as MachineState;
+    const saved = (status: MachineState['status']) => machineState('gpu', { status, target: 'u@gpu', info: null });
     // The local machine keeps its name and stays.
-    useStore.getState().setMachines([{ id: 'local', label: 'mac', kind: 'local', status: 'ready' } as unknown as MachineState]);
+    seedMachines([readyMachine('local', { label: 'mac', kind: 'local', info: null })]);
     expect(labels(machineMenu('local'))).not.toContain('Remove Machine…');
     expect(labels(machineMenu('local'))).toContain('Rename Machine');
 
@@ -306,7 +318,11 @@ describe('machineMenu', () => {
     const toast = vi.spyOn(useStore.getState(), 'toast');
     useStore.getState().setMachines([ssh('ready')]);
     (machineMenu('gpu').find((e) => isItem(e) && e.label === 'Rename Machine') as MenuItem).run!();
-    expect(useStore.getState().renaming).toMatchObject({ kind: 'machine', m: 'gpu', id: 'gpu' });
+    expect(useStore.getState().renaming).toMatchObject({
+      kind: 'machine',
+      m: 'gpu',
+      id: 'gpu',
+    });
     useStore.getState().setRenaming(undefined);
 
     // An unchanged or empty name sends nothing.
@@ -315,7 +331,10 @@ describe('machineMenu', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     await machineActions.renameMachine('gpu', 'gpu', 'GPU box');
     expect(fetchMock.mock.calls[0][0]).toBe('/api/m/gpu/label');
-    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'PUT', body: JSON.stringify({ before: 'gpu', after: 'GPU box' }) });
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({
+      method: 'PUT',
+      body: JSON.stringify({ before: 'gpu', after: 'GPU box' }),
+    });
 
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'label_taken' }), { status: 409 }));
     await machineActions.renameMachine('gpu', 'gpu', 'robot');

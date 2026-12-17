@@ -2,39 +2,6 @@
 import type { shellEn } from './shell.en';
 
 export const shellZhCN: Record<keyof typeof shellEn, string> = {
-  'inspection.pairedTarget': '已配对的 Hub {hub} · 机器 {machine} · 工作区 {workspace}',
-  'inspection.localTarget': '内置 Hub · 机器 {machine} · 工作区 {workspace}',
-  'inspection.allow': '允许 60 秒',
-  'inspection.switchInherit': '允许 {plugin} 跟随应用设置吗？',
-  'inspection.switchMachineDetail':
-    '仅更改内置 Hub 的机器 {machine}。明确开启或关闭后，该机器不再跟随应用设置的变化。选择跟随应用会移除已有覆盖。',
-  'inspection.switchOnce': '允许更改一次',
-  'inspection.switchSkip': '保留当前设置',
-  'inspection.switchOn': '允许启动程序启用 {plugin} 吗？',
-  'inspection.switchOff': '允许启动程序停用 {plugin} 吗？',
-  'inspection.switchDetail': '此操作会修改内置 Hub 所有窗口和机器的应用设置。启用插件可能启动后台任务。关闭管道不会撤销更改。',
-  'inspection.activityAllow': '共享窗格活动状态',
-  'inspection.activitySkip': '不共享窗格活动状态',
-  'inspection.activityTitle': '允许启动程序读取可见窗格的活动状态吗？',
-  'inspection.activityDetail': '共享终端状态、智能体是在工作、等待还是空闲，以及编辑器是否有未保存的更改。不会共享文件名、正文或终端输出。',
-  'inspection.pluginsAllow': '共享插件状态',
-  'inspection.pluginsSkip': '不共享插件状态',
-  'inspection.pluginsTitle': '允许启动程序读取插件状态？',
-  'inspection.pluginsDetail':
-    '共享期间，启动程序可以列出本机可见的界面插件（包括已关闭的插件），查看开关及暂停状态。此权限不允许修改插件。',
-  'inspection.sidebarOnce': '允许展开一次',
-  'inspection.noSidebar': '继续但不允许展开',
-  'inspection.sidebarTitle': '允许启动程序展开一次工作区侧栏？',
-  'inspection.sidebarDetail': '此操作将保存侧栏的显示偏好。你随时可以再次隐藏侧栏。',
-  'inspection.captureOnce': '分享一次截图',
-  'inspection.layoutOnly': '继续但不分享截图',
-  'inspection.captureTitle': '允许启动程序在共享期间截取一次此窗口吗？',
-  'inspection.captureDetail':
-    '启动程序可保存窗口内的全部可见内容，包括终端、消息和文件。将遮挡识别出的凭据和环境变量赋值，仍可能遗漏敏感信息。',
-  'inspection.timing': '同时允许启动程序采样此窗口的帧间隔（仅共享汇总数据）',
-  'inspection.title': '向启动应用的程序共享当前工作区的布局？',
-  'inspection.detail':
-    '请确认你信任启动应用的程序。它可以读取当前工作区的窗格类型、可见插件与视图标识、位置、选中的窗格、键盘焦点所在区域、已选面板、面板位置与大小和面板命令标识，仅凭布局授权无法获取内容、截图或模拟输入。可在标签栏下方停止共享。',
   'desktop.failed': '桌面应用启动失败或与服务器的连接已中断。',
   'desktop.failureHelp': '请退出后重新打开，检查内置服务器能否运行。详情：',
   'desktop.quit': '退出',

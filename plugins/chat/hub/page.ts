@@ -19,6 +19,16 @@ import type { PresenceArbitrator } from '../../../backend/kernel/devices/presenc
 import { auditOf, auditText, type AuditRecord } from './audit.ts';
 import { asChatError, statusOf, TIMEOUT } from './errors.ts';
 import { readError, type HostConn, type Response } from './hostconn.ts';
+import {
+  abortStream,
+  beginDrain,
+  canFlush,
+  canReceive,
+  completeDrain,
+  createStreamLifecycle,
+  isClosed,
+  type StreamLifecycle,
+} from '../shared/stream-lifecycle.ts';
 import type { ChatSwitchboard } from './switchboard.ts';
 import type { Limits, Timing } from './timing.ts';
 import {
@@ -66,6 +76,11 @@ interface Out {
   sub?: Sub;
 }
 
+interface PageClose {
+  readonly code: number;
+  readonly why: string;
+}
+
 let nextChatPresenceSeq = 0;
 
 export class ChatPage {
@@ -80,12 +95,7 @@ export class ChatPage {
   private head = 0;
   private ctrlN = 0;
   private ctrlBytes = 0;
-  /** closing: send what waits, then close with closeCode; closed: nothing
-   * more is sent. */
-  private closing = false;
-  closed = false;
-  private closeCode: number = CloseCode.GoingAway;
-  private closeWhy = '';
+  private lifecycle: StreamLifecycle<PageClose> = createStreamLifecycle();
   /** A deadline for the current stretch without send progress. */
   private blockedTimer: ReturnType<typeof setTimeout> | undefined;
   /** Per audit event, when a refusal of it was last written and how many
@@ -95,6 +105,10 @@ export class ChatPage {
   constructor(ch: Channel, d: PageDeps) {
     this.ch = ch;
     this.d = d;
+  }
+
+  get closed(): boolean {
+    return isClosed(this.lifecycle);
   }
 
   /** The channel's handlers; gone runs once the page ended. */
@@ -110,7 +124,7 @@ export class ChatPage {
   }
 
   private message(data: Message): void {
-    if (this.closed || typeof data !== 'string') return;
+    if (!canReceive(this.lifecycle) || typeof data !== 'string') return;
     if (bytes(data) > MAX_CLIENT_MESSAGE) return this.abort(CloseCode.TooBig, 'message too big');
     let raw: unknown;
     try {
@@ -133,21 +147,21 @@ export class ChatPage {
 
   /** Ends the page: nothing more is sent, every subscription ends. */
   private shut(): void {
-    this.closed = true;
+    this.lifecycle = abortStream(this.lifecycle).state;
     this.d.presence?.removeDesktopSession?.(this.presenceSessionId);
     this.out = [];
     this.head = this.ctrlN = this.ctrlBytes = 0;
     this.unblocked();
     const subs = [...this.subs.values()];
     this.subs.clear();
-    for (const s of subs) s.gone = true;
-    for (const s of subs) s.abort();
+    for (const s of subs) s.detach();
   }
 
   /** Closes the channel now, dropping what waits. */
   private abort(code: number, why: string): void {
-    if (this.closed) return;
-    this.closed = true;
+    const next = abortStream(this.lifecycle);
+    if (!next.transitioned) return;
+    this.lifecycle = next.state;
     this.d.presence?.removeDesktopSession?.(this.presenceSessionId);
     this.out = [];
     this.head = this.ctrlN = this.ctrlBytes = 0;
@@ -162,16 +176,13 @@ export class ChatPage {
     const subs = [...this.subs.values()];
     this.subs.clear();
     for (const s of subs) {
-      s.gone = true;
+      s.detach();
       if (code) this.send(detached(s.id, { code, message: 'the chat plugin is off' }));
     }
-    if (!this.closing && !this.closed) {
-      this.closing = true;
-      this.closeCode = CloseCode.GoingAway;
-      this.closeWhy = code || 'the hub stops';
-      this.flush();
-    }
-    for (const s of subs) s.abort();
+    const next = beginDrain(this.lifecycle, { code: CloseCode.GoingAway, why: code || 'the hub stops' });
+    if (!next.transitioned) return;
+    this.lifecycle = next.state;
+    this.flush();
   }
 
   /** Queues a message of the hub's own. */
@@ -187,7 +198,7 @@ export class ChatPage {
    * own. Of the latter, a page that fell too far behind is disconnected
    * instead; a subscription's are bounded by its share (Sub.relay). */
   enqueue(text: string, sub?: Sub): void {
-    if (this.closed || this.closing) return;
+    if (!canReceive(this.lifecycle)) return;
     const n = bytes(text);
     if (sub) {
       sub.queued += n;
@@ -214,7 +225,7 @@ export class ChatPage {
 
   /** Hands what waits to the channel, in order, while it takes it. */
   private flush(): void {
-    if (this.closed) return;
+    if (!canFlush(this.lifecycle)) return;
     while (this.head < this.out.length) {
       if (this.ch.buffered >= this.d.limits.pageBuffered) return this.blocked();
       const e = this.out[this.head];
@@ -233,9 +244,10 @@ export class ChatPage {
     this.out = [];
     this.head = 0;
     this.unblocked();
-    if (this.closing) {
-      this.closed = true;
-      this.ch.close(this.closeCode, this.closeWhy);
+    const drained = completeDrain(this.lifecycle);
+    if (drained.transitioned) {
+      this.lifecycle = drained.state;
+      this.ch.close(drained.close.code, drained.close.why);
     }
   }
 
@@ -263,23 +275,19 @@ export class ChatPage {
     if (!pageID(m.sub)) return;
     const refuse = (code: string, message: string) => this.send(detached(m.sub, { code, message }));
     if (!pageID(m.m) || !chat.validChatID(m.chat)) return refuse(chat.Code.BadRequest, 'attach names a machine and a chat');
-    if (this.closed || this.closing) return;
     // Attaching under an id the page has replaces that subscription.
     const old = this.subs.get(m.sub);
     if (old) {
-      old.gone = true;
       this.subs.delete(m.sub);
+      old.detach();
     }
     let perMachine = 0;
     for (const s of this.subs.values()) if (s.m === m.m) perMachine++;
-    if (this.subs.size >= MAX_SUBS || perMachine >= MAX_SUBS_PER_MACHINE) {
-      old?.abort();
+    if (this.subs.size >= MAX_SUBS || perMachine >= MAX_SUBS_PER_MACHINE)
       return refuse(HubCode.TooMany, 'the page has as many subscriptions as it may');
-    }
     const tail = m.tail ? Math.min(m.tail, chat.MAX_EVENTS_LIMIT) : 0;
     const s = new Sub(this, m.sub, m.m, m.chat, m.from, tail, m.around);
     this.subs.set(m.sub, s);
-    old?.abort();
     this.d.board.watch.inUse(s.m, 1);
     void s.run();
   }
@@ -290,9 +298,8 @@ export class ChatPage {
       if (pageID(id)) this.send(detached(id, { code: HubCode.UnknownSub, message: 'no such subscription' }));
       return;
     }
-    s.gone = true;
     this.subs.delete(id);
-    s.abort();
+    s.detach();
   }
 
   /** A retired source still accepts cleanup and rename commands. Only
@@ -396,6 +403,49 @@ interface Pending {
   rec?: AuditRecord;
 }
 
+/** Mutually exclusive lifecycle phases of a page's chat subscription. */
+type SubLifecycle =
+  | { readonly phase: 'attaching' }
+  | { readonly phase: 'attached'; readonly conn: HostConn; writing: boolean }
+  | { readonly phase: 'detached' }
+  | { readonly phase: 'ended'; readonly byPage: boolean };
+
+const SUB_ATTACHING: SubLifecycle = Object.freeze({ phase: 'attaching' });
+const SUB_DETACHED: SubLifecycle = Object.freeze({ phase: 'detached' });
+const SUB_ENDED_HOST: Extract<SubLifecycle, { phase: 'ended' }> = Object.freeze({ phase: 'ended', byPage: false });
+const SUB_ENDED_PAGE: Extract<SubLifecycle, { phase: 'ended' }> = Object.freeze({ phase: 'ended', byPage: true });
+
+function createSubLifecycle(): SubLifecycle {
+  return SUB_ATTACHING;
+}
+
+function isSubActive(state: SubLifecycle): boolean {
+  return state.phase === 'attaching' || state.phase === 'attached';
+}
+
+function attachSub(
+  state: SubLifecycle,
+  conn: HostConn,
+):
+  | { readonly transitioned: true; readonly state: Extract<SubLifecycle, { phase: 'attached' }> }
+  | { readonly transitioned: false; readonly state: SubLifecycle } {
+  if (state.phase !== 'attaching') return { transitioned: false, state };
+  return { transitioned: true, state: { phase: 'attached', conn, writing: false } };
+}
+
+function detachSub(state: SubLifecycle): { readonly transitioned: boolean; readonly state: SubLifecycle } {
+  if (!isSubActive(state)) return { transitioned: false, state };
+  return { transitioned: true, state: SUB_DETACHED };
+}
+
+function endSub(state: SubLifecycle): {
+  readonly transitioned: boolean;
+  readonly state: Extract<SubLifecycle, { phase: 'ended' }>;
+} {
+  if (state.phase === 'ended') return { transitioned: false, state };
+  return { transitioned: true, state: state.phase === 'detached' ? SUB_ENDED_PAGE : SUB_ENDED_HOST };
+}
+
 /** A page's subscription to a chat: a connection of its own to the chat
  * host, which carries the chat's events and the page's commands. */
 export class Sub {
@@ -407,26 +457,22 @@ export class Sub {
   private readonly around: number;
   private readonly page: ChatPage;
   private readonly ac = new AbortController();
-  /** The page no longer has the subscription (detached, closed): nothing
-   * more is sent of it. queued and queuedN are the bytes and the messages
-   * of its events that wait to be sent to the page. */
-  gone = false;
+  private lifecycle: SubLifecycle = createSubLifecycle();
+  /** queued and queuedN are the bytes and the messages of this
+   * subscription's events that wait to be sent to the page. */
   queued = 0;
   queuedN = 0;
   /** The page took some of its events: set while nobody waits for it. */
   private roomTaken = false;
   private roomWake: (() => void) | null = null;
-  /** The commands queued to write to the host, and whether a write runs. */
+  /** The commands queued to write to the host. */
   private readonly cmds: QueuedCmd[] = [];
-  private writing = false;
-  private conn: HostConn | undefined;
   /** The chat's workspace id, seeded from watch state and refined by Op.Attach. */
   private workspaceId: string;
-  /** The commands written or to be written, by the hub's id; next numbers
-   * them; ended: the subscription ended, commands are refused. */
+  /** The commands written or to be written, by the hub's id; next numbers them. */
   private pending = new Map<string, Pending>();
   private next = 0;
-  private ended = false;
+
   constructor(page: ChatPage, id: string, m: string, chatID: string, from: number, tail = 0, around = 0) {
     this.page = page;
     this.id = id;
@@ -438,7 +484,11 @@ export class Sub {
     this.workspaceId = page.d.board.workspaceOf(m, chatID) ?? '';
   }
 
-  abort(): void {
+  /** Detaches this subscription on behalf of the page and aborts its host I/O. */
+  detach(): void {
+    const next = detachSub(this.lifecycle);
+    if (!next.transitioned) return;
+    this.lifecycle = next.state;
     this.ac.abort();
   }
 
@@ -451,7 +501,7 @@ export class Sub {
   /** Queues a command for the host under an id of the hub's; an error
    * refuses it at once. */
   submit(cmd: PageCommand, pending: Pending): chat.ChatError | undefined {
-    if (this.ended || this.ac.signal.aborted) return { code: HubCode.NotAttached, message: 'the subscription ended' };
+    if (!isSubActive(this.lifecycle)) return { code: HubCode.NotAttached, message: 'the subscription ended' };
     if (this.pending.size >= this.page.d.limits.maxPending)
       return { code: chat.Code.Busy, message: 'too many commands wait for their answer' };
     const hub = `k${++this.next}`;
@@ -472,11 +522,11 @@ export class Sub {
   /** Only a command sent synchronously from submit can reuse its check.
    * A handover can commit during attach or while the previous write waits. */
   private async write(checked?: string): Promise<void> {
-    const c = this.conn;
-    if (this.writing || !c) return;
-    this.writing = true;
+    if (this.lifecycle.phase !== 'attached' || this.lifecycle.writing) return;
+    const state = this.lifecycle;
+    state.writing = true;
     try {
-      while (this.cmds.length > 0 && !this.ac.signal.aborted) {
+      while (this.cmds.length > 0 && this.lifecycle === state) {
         const next = this.cmds.shift()!;
         if (next.hub !== checked) {
           const pending = this.pending.get(next.hub);
@@ -491,12 +541,12 @@ export class Sub {
         const managed = WAKE_COMMAND_OPS.has(next.cmd.op)
           ? this.page.d.board.managedFor(this.m, this.workspaceId || this.page.d.board.workspaceOf(this.m, this.chat))
           : undefined;
-        await c.write(commandLine(next.cmd, next.hub, managed));
+        await state.conn.write(commandLine(next.cmd, next.hub, managed));
       }
     } catch {
-      c.destroy();
+      state.conn.destroy();
     } finally {
-      this.writing = false;
+      state.writing = false;
     }
   }
 
@@ -509,18 +559,19 @@ export class Sub {
     } catch (err) {
       e = asChatError(err);
     }
+    const ended = endSub(this.lifecycle);
+    this.lifecycle = ended.state;
     this.ac.abort();
-    this.ended = true;
+    const byPage = ended.state.byPage;
     const pending = this.pending;
     this.pending = new Map();
     const pg = this.page;
-    const gone = this.gone;
-    if (!gone && pg.subs.get(this.id) === this) pg.subs.delete(this.id);
+    if (!byPage && pg.subs.get(this.id) === this) pg.subs.delete(this.id);
     e ??= pg.d.board.isReady(this.m)
       ? { code: HubCode.Lost, message: 'the connection to the chat host ended' }
       : { code: HubCode.Offline, message: 'machine not connected' };
-    if (!gone) pg.send(detached(this.id, e));
-    const ackErr = gone ? { code: HubCode.NotAttached, message: 'the page detached the subscription' } : e;
+    if (!byPage) pg.send(detached(this.id, e));
+    const ackErr = byPage ? { code: HubCode.NotAttached, message: 'the page detached the subscription' } : e;
     for (const c of pending.values()) {
       pg.audit(c.rec, ackErr);
       pg.ack(c.id, ackErr);
@@ -540,7 +591,7 @@ export class Sub {
     try {
       c = await board.connect(this.m, { start: true, agent: true, signal });
     } catch (e) {
-      return signal.aborted ? undefined : asChatError(e);
+      return !isSubActive(this.lifecycle) ? undefined : asChatError(e);
     }
     try {
       let timedOut = false;
@@ -560,7 +611,7 @@ export class Sub {
           ...(attachManaged ? { managed: attachManaged } : {}),
         });
       } catch (e) {
-        if (signal.aborted) return undefined;
+        if (!isSubActive(this.lifecycle)) return undefined;
         return timedOut ? TIMEOUT : asChatError(e);
       } finally {
         clearTimeout(timer);
@@ -576,7 +627,7 @@ export class Sub {
         board
           .ensureSdk(this.m, kind, AbortSignal.any([signal, AbortSignal.timeout(pg.d.timing.sdkMs)]), { audit: pg.d.audit })
           .catch((e: unknown) => {
-            if (!signal.aborted) pg.d.board.o.logger(`chat: the Agent SDK on ${this.m}: ${asChatError(e).message}`);
+            if (isSubActive(this.lifecycle)) pg.d.board.o.logger(`chat: the Agent SDK on ${this.m}: ${asChatError(e).message}`);
           });
       const win =
         res.replayFrom || res.replayTo || res.hasLater
@@ -587,8 +638,10 @@ export class Sub {
               ...(res.queued?.length ? { queued: res.queued } : {}),
             }
           : undefined;
-      if (!this.gone) pg.enqueue(attached(this.id, res.chat ?? undefined, res.first ?? 0, win), this);
-      this.conn = c;
+      const attachedNext = attachSub(this.lifecycle, c);
+      if (!attachedNext.transitioned) return undefined;
+      this.lifecycle = attachedNext.state;
+      pg.enqueue(attached(this.id, res.chat ?? undefined, res.first ?? 0, win), this);
       void this.write();
       const prefix = eventPrefix(this.id);
       for (;;) {
@@ -610,7 +663,7 @@ export class Sub {
           this.acked(typeof head.id === 'string' ? head.id : '', readError(head.error));
           continue;
         }
-        if (this.gone) continue;
+        if (this.lifecycle.phase !== 'attached') continue;
         pg.enqueue(prefix + text + '}', this);
         const [n, b] = pg.share();
         if ((this.queuedN > n || this.queued > b) && !(await this.waitRoom())) return undefined;
@@ -627,7 +680,7 @@ export class Sub {
   private async waitRoom(): Promise<boolean> {
     const signal = this.ac.signal;
     for (;;) {
-      if (!this.roomTaken && !signal.aborted)
+      if (!this.roomTaken && isSubActive(this.lifecycle))
         await new Promise<void>((resolve) => {
           const done = () => {
             signal.removeEventListener('abort', done);
@@ -638,7 +691,7 @@ export class Sub {
           signal.addEventListener('abort', done, { once: true });
         });
       this.roomTaken = false;
-      if (signal.aborted || this.gone || this.page.closed) return false;
+      if (!isSubActive(this.lifecycle) || this.page.closed) return false;
       const [n, b] = this.page.share();
       if (this.queuedN <= Math.floor(n / 2) && this.queued <= Math.floor(b / 2)) return true;
     }

@@ -223,26 +223,45 @@ export function startQuery(sdk: SdkModule, args: Parameters<SdkModule['query']>[
   }
 }
 
+/** Lifecycle state of a single Claude Code process run. */
+export type RunState = { readonly kind: 'running' } | { readonly kind: 'over'; readonly err: ChatError };
+
+const RUNNING_RUN: Extract<RunState, { kind: 'running' }> = { kind: 'running' };
+
 /** A run of the program: one query() and its process. */
 export class Run {
   q!: Query;
   spawn: AgentSpawn | null = null;
   readonly prompts = new Prompts();
   readonly ac = new AbortController();
-  /** Every message was taken and the program and its group are gone. */
-  over = false;
-  /** Why it ended, once over. */
-  err: ChatError | undefined;
+  private _state: RunState = RUNNING_RUN;
   readonly done: Promise<void>;
-  resolveDone!: () => void;
+  private resolveDone!: () => void;
 
   constructor() {
     this.done = new Promise((r) => (this.resolveDone = r));
   }
 
+  /** Every message was taken and the program and its group are gone. */
+  get over(): boolean {
+    return this._state.kind === 'over';
+  }
+
+  /** Why it ended, once over. */
+  get err(): ChatError | undefined {
+    return this._state.kind === 'over' ? this._state.err : undefined;
+  }
+
+  /** Marks this run finished with its exit error and resolves done. */
+  finish(err: ChatError): void {
+    if (this._state.kind === 'over') return;
+    this._state = { kind: 'over', err };
+    this.resolveDone();
+  }
+
   /** No answer comes any more: the program's output ended. */
   get silent(): boolean {
-    return this.over || (this.spawn?.outputEnded ?? false);
+    return this._state.kind === 'over' || (this.spawn?.outputEnded ?? false);
   }
 }
 

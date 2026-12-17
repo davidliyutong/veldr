@@ -13,7 +13,7 @@ import {
 import { t } from '../../i18n';
 import { useSettings } from '../../core/settings';
 import { useStore } from '../../state/store';
-import { splitLayout as layout } from '../splitLayout';
+import { splitLayout as layout } from '../layoutFixtures';
 
 const initial = useSettings.getState().values;
 const setUndo = (seconds: number) =>

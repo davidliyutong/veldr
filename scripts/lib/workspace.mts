@@ -67,6 +67,7 @@ export function workspaceExports(root: string) {
 export function pluginUiTarget(id: string, path: string) {
   if (path.startsWith('plugins/' + id + '/ui/')) return 'ui';
   if (path === 'plugins/' + id + '/shared/contract.ts') return 'contract';
+  if (path === 'plugins/' + id + '/desktop/contract.ts' || path === 'plugins/' + id + '/desktop/contract') return 'desktopContract';
   return undefined;
 }
 
@@ -94,8 +95,12 @@ export function pluginScenario(path: string) {
   return /^plugins\/[a-z][a-z0-9]*\/tests\/[a-z][a-z0-9-]*\.spec\.ts$/.test(path);
 }
 
+export function pluginE2eHelper(path: string) {
+  return /^plugins\/[a-z][a-z0-9]*\/tests\/harness\/[A-Za-z0-9_-]+\.ts$/.test(path);
+}
+
 export function backendSource(path: string) {
-  if (pluginScenario(path)) return false;
+  if (pluginScenario(path) || pluginE2eHelper(path)) return false;
   return (
     path.startsWith('backend/') ||
     /^packages\/(?:hub-contract|redaction|text)\/src\//.test(path) ||
@@ -109,6 +114,10 @@ export function pluginBuild(path: string) {
 
 export function pluginClientSource(path: string) {
   return /^plugins\/[^/]+\/ui(?:\/|$)/.test(path) || pluginBuild(path);
+}
+
+export function pluginDesktopSource(path: string) {
+  return /^plugins\/[^/]+\/desktop(?:\/|$)/.test(path);
 }
 
 // Standalone renderer snapshots need the same build helpers as the checkout.
@@ -129,18 +138,19 @@ export function rendererSource(path: string) {
     path.startsWith('renderer/src/') ||
     pluginClientSource(path) ||
     rendererBuildFiles.includes(path) ||
-    /^plugins\/[^/]+\/shared\/contract\.ts$/.test(path)
+    /^plugins\/[^/]+\/(?:shared|desktop)\/contract\.ts$/.test(path)
   );
 }
 
 export function sourceProjects(path: string): string[] {
-  if (pluginScenario(path)) return ['e2e'];
+  if (pluginScenario(path) || pluginE2eHelper(path)) return ['e2e'];
   const pkg = /^packages\/[^/]+\//.exec(path);
   if (pkg) return [pkg[0].slice(0, -1)];
   if (path.startsWith('plugins/')) {
     const projects = [];
     if (backendSource(path)) projects.push('backend');
     if (rendererSource(path)) projects.push('renderer');
+    if (pluginDesktopSource(path)) projects.push('desktop');
     return projects;
   }
   return [path.startsWith('cloud/web/') ? 'cloud/web' : path.split('/')[0]!];

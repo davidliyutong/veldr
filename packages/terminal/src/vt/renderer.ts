@@ -173,7 +173,11 @@ export function drawRowInto(row: Row, y: number, frame: Frame, look: Look, ov: O
     }
     bgs[x] = clear && own ? CLEAR : bg;
     const wide = row.wide[x];
-    if (wide === WIDE_TAIL || wide === WIDE_HEAD) continue;
+    if (wide === WIDE_TAIL) continue;
+    if (wide === WIDE_HEAD) {
+      if (cursorHere && cur.x === x && ov.focused && cur.style === 'block') bgs[x] = cursorColor;
+      continue;
+    }
     const span = wide === WIDE_WIDE ? Math.min(2, cols - x) : 1;
     const onCursor = cursorHere && (cur.x === x || (cur.wideTail && cur.x === x + 1));
     let textColor = fg;
@@ -206,11 +210,14 @@ export function drawRowInto(row: Row, y: number, frame: Frame, look: Look, ov: O
     if (flags & F_OVERLINE) glyphs.push({ col: x, span, glyph: { kind: 'line', style: 'overline' }, color: textColor, alpha });
   }
   if (cursorHere && cur.x < cols && !(ov.focused && cur.style === 'block')) {
-    const span = row.wide[cur.x] === WIDE_WIDE ? Math.min(2, cols - cur.x) : 1;
+    const cStyle = ov.focused ? cur.style : 'hollow';
+    const onTail = cur.wideTail && cur.x > 0 && row.wide[cur.x - 1] === WIDE_WIDE && cStyle !== 'bar';
+    const col = onTail ? cur.x - 1 : cur.x;
+    const span = row.wide[col] === WIDE_WIDE ? Math.min(2, cols - col) : 1;
     glyphs.push({
-      col: cur.x,
+      col,
       span,
-      glyph: { kind: 'cursor', style: ov.focused ? cur.style : 'hollow', width: look.cursorWidth },
+      glyph: { kind: 'cursor', style: cStyle, width: look.cursorWidth },
       color: cursorColor,
       alpha: 1,
     });

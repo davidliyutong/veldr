@@ -64,6 +64,7 @@ const fileSchema = z.object({
         name: z.string().nullish(),
         description: z.string().nullish(),
         group: z.string().nullish(),
+        // Legacy v3 AD fields preserved on untouched entries until re-sealed.
         machines: z.array(z.string()).nullish(),
         injectOnly: z.boolean().nullish(),
         value: sealed.nullish(),
@@ -129,8 +130,6 @@ const guardSchema = z.object({
       }),
     )
     .nullish(),
-  verifyEachAllow: z.boolean().nullish(),
-  exempt: z.array(z.object({ id: z.string(), machine: z.string(), app: z.string(), created: z.string().default(ZERO_TIME) })).nullish(),
 });
 
 /** The vault's file at path as it is now; OpenError when it does not open. */
@@ -138,7 +137,7 @@ export function readVaultFile(path: string): { f: FileState; sig: userfile.Sig }
   let data: Buffer | null;
   let sig: userfile.Sig;
   try {
-    ({ data, sig } = userfile.read(path));
+    ({ data, sig } = userfile.read(path, { private: true }));
   } catch (e) {
     throw new OpenError('failed', `${path}: ${(e as Error).message}`);
   }
@@ -180,7 +179,7 @@ export function readVaultFile(path: string): { f: FileState; sig: userfile.Sig }
       name: e.name ?? '',
       ...(e.description ? { description: e.description } : {}),
       ...(e.group ? { group: e.group } : {}),
-      machines: e.machines ?? [],
+      ...(e.machines !== undefined && e.machines !== null ? { machines: e.machines } : {}),
       ...(e.injectOnly ? { injectOnly: true } : {}),
       value: e.value ?? null,
       created: e.created ?? ZERO_TIME,
@@ -250,7 +249,7 @@ export function saveVaultFile(path: string, f: FileState, expected: userfile.Sig
   if (f.passphraseAt) out.passphraseAt = f.passphraseAt;
   if (f.passphraseHint) out.passphraseHint = f.passphraseHint;
   const sorted = Object.fromEntries(Object.entries(out).sort(([a], [b]) => (a < b ? -1 : 1)));
-  return userfile.write(path, JSON.stringify(sorted, null, 2) + '\n', { expected, changed: err.changed });
+  return userfile.write(path, JSON.stringify(sorted, null, 2) + '\n', { expected, private: true, changed: err.changed });
 }
 
 export async function openGuard(k: Key, s: Sealed | undefined): Promise<Guard> {
@@ -269,13 +268,8 @@ export async function openGuard(k: Key, s: Sealed | undefined): Promise<Guard> {
 
 /** The guard sealed under k; none when it holds nothing. */
 export async function sealGuard(k: Key, g: Guard): Promise<Sealed | undefined> {
-  if (!g.authenticators?.length && !g.verifyEachAllow && !g.exempt?.length) return undefined;
-  const plain: Guard = {
-    ...(g.authenticators?.length ? { authenticators: g.authenticators } : {}),
-    ...(g.verifyEachAllow ? { verifyEachAllow: true } : {}),
-    ...(g.exempt?.length ? { exempt: g.exempt } : {}),
-  };
-  return seal(k, Buffer.from(JSON.stringify(plain)), GUARD_AD);
+  if (!g.authenticators?.length) return undefined;
+  return seal(k, Buffer.from(JSON.stringify({ authenticators: g.authenticators })), GUARD_AD);
 }
 
 /** Canonical form of the policy fields kept in vault.json; undefined when empty. */

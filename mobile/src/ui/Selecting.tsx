@@ -7,7 +7,7 @@
 // first in a dialog that names them.
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Circle, CircleCheck } from 'lucide-react';
-import { Dialog } from '@workspace/ui/Dialog';
+import { ConfirmDialog } from '@workspace/ui/Dialog';
 import { HoldButton } from '@workspace/ui/HoldButton';
 import { useApp } from '../app/context.ts';
 import { batchTargets, endGuard, nameList, outcomeText, runOnRows, stopGuard, type BatchGuard, type SelectedRow } from '../app/batch.ts';
@@ -46,10 +46,10 @@ export function SelectingBar({
           {t('dialog.cancel')}
         </button>
       }
-      title={<span aria-live="polite">{count ? t('select.count', { count }) : t('select.title')}</span>}
+      title={<span aria-live="polite">{count ? t('ui.selection.count', { n: count }) : t('select.title')}</span>}
       actions={
         <button type="button" className="m-bar-text" disabled={total === 0} onClick={() => selection.all(!every)} data-select="all">
-          {every ? t('select.none') : t('select.all')}
+          {every ? t('select.none') : t('ui.selection.all')}
         </button>
       }
       below={below}
@@ -61,7 +61,7 @@ export function SelectingBar({
 export function SelectingFoot({ count, children }: { readonly count: number; readonly children?: ReactNode }) {
   const empty = !children || (Array.isArray(children) && children.every((c) => !c));
   return (
-    <div className="m-select-foot" role="toolbar" aria-label={t('select.actions')}>
+    <div className="m-select-foot" role="toolbar" aria-label={t('ui.selection.actions')}>
       {count === 0 ? (
         <span className="m-select-hint">{t('select.hint')}</span>
       ) : empty ? (
@@ -96,24 +96,18 @@ export function GuardedAction({
 }) {
   const [asking, setAsking] = useState(false);
   const dialog = asking && ask && (
-    <Dialog title={ask.title} onCancel={() => setAsking(false)} data-dialog={id}>
-      <div className="dialog-body">{ask.body}</div>
-      <div className="dialog-actions">
-        <button type="button" autoFocus onClick={() => setAsking(false)}>
-          {t('dialog.cancel')}
-        </button>
-        <button
-          type="button"
-          className="primary danger"
-          onClick={() => {
-            setAsking(false);
-            run();
-          }}
-        >
-          {ask.confirm}
-        </button>
-      </div>
-    </Dialog>
+    <ConfirmDialog
+      title={ask.title}
+      body={ask.body}
+      confirm={ask.confirm}
+      danger
+      onCancel={() => setAsking(false)}
+      onConfirm={() => {
+        setAsking(false);
+        run();
+      }}
+      data-dialog={id}
+    />
   );
   if (guard === 'hold') {
     return (

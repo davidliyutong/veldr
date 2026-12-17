@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { extendedDescribe } from '../../../../backend/shared/testdata/extended.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { duplexPair } from 'node:stream';
 import { Fail } from '../../../../backend/shared/lib/fail.ts';
@@ -10,8 +10,8 @@ import { CHAT_HOST_NAME } from '../../../../backend/shared/proto/agentproto/inde
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import type { Stream } from '../../../../backend/shared/proto/yamux.ts';
 import type { ActionContext, MachineEnv } from '../../../../backend/machine/feature.ts';
-import { chatMachine } from '../index.ts';
-import { Client, eventually, text } from './host/testing.ts';
+import { chatMachine, type ChatMachineTiming } from '../index.ts';
+import { Attached, Client, eventually, text } from './host/testing.ts';
 import { readActiveSdkPin } from '../sdkstore.ts';
 import { fakeSdk } from './testdata/sdk.ts';
 
@@ -113,9 +113,20 @@ const timing = { startMs: 4000, pollMs: 20, askAgainMs: 100, askMaxMs: 400, stop
 
 /** Opens a connection to m's chat host as the hub's stream would: the
  * reply, then the host's lines. */
-async function open(m: FakeMachine, o: { start?: boolean; version?: string } = {}) {
-  const side = chatMachine({ timing, command: () => [process.execPath, HOST], version: o.version ?? 'v1.1.0' });
-  const served = side.start(m.machineEnv());
+async function open(
+  m: FakeMachine,
+  o: {
+    start?: boolean;
+    version?: string;
+    timing?: Partial<ChatMachineTiming>;
+    served?: ReturnType<ReturnType<typeof chatMachine>['start']>;
+  } = {},
+) {
+  const served =
+    o.served ??
+    chatMachine({ timing: { ...timing, ...o.timing }, command: () => [process.execPath, HOST], version: o.version ?? 'v1.1.0' }).start(
+      m.machineEnv(),
+    );
   const [ours, theirs] = duplexPair();
   let reply: unknown = null;
   const ctx = { ...m.machineEnv(), client: 'hub-1', signal: new AbortController().signal } as ActionContext;
@@ -291,6 +302,183 @@ extendedDescribe('the chat feature on a machine (host subprocess lifecycle)', ()
     await waitForReplacement(m, old);
     a.c.close();
     n.c.close();
+  });
+
+  test('deferred upgrade catches up mid-turn disconnects, cancels takeover on re-busy, and preserves session identity and exact-once history', async () => {
+    const m = new FakeMachine(spawnHostChild);
+    machines.push(m);
+    const idleGraceMs = 450;
+    const attach = async (c: Client, chatId: string, from = 0): Promise<Attached> => {
+      await c.send({ op: chat.Op.Attach, chat: chatId, from });
+      const head = (await c.next()) as chat.Response;
+      expect(head.ok).toBe(true);
+      return new Attached(c, head);
+    };
+    const collectUntil = async (att: Attached, pred: (ev: chat.Event) => boolean, what: string): Promise<chat.Event[]> => {
+      const out: chat.Event[] = [];
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        const ev = await att.event(Math.max(deadline - Date.now(), 1)).catch(() => {
+          throw new Error(`no ${what}`);
+        });
+        out.push(ev);
+        if (pred(ev)) return out;
+      }
+    };
+    const replyTexts = (evs: chat.Event[]) =>
+      evs
+        .filter(
+          (e) =>
+            e.t === chat.EventType.Update && (e.update as { sessionUpdate?: string } | undefined)?.sessionUpdate === 'agent_message_chunk',
+        )
+        .map((e) => (e.update as { content?: { text?: string } } | undefined)?.content?.text ?? '');
+    const userTexts = (evs: chat.Event[]) =>
+      evs
+        .filter((e) => e.t === chat.EventType.User)
+        .map((e) => (e.content as Array<{ type?: string; text?: string }> | undefined)?.find((b) => b.type === 'text')?.text ?? '');
+
+    // 1. Start older host v1.0.0 with scripted deterministic turns, create a chat and record initial chat.id + sessionId.
+    await hostOf(m, { TEST_HOST_VERSION: 'v1.0.0', TEST_HOST_SCRIPTED: '1' });
+    const old = m.live(CHAT_HOST_NAME)!;
+    const oldPid = old.child.pid!;
+    // Any replacement spawned by v1.1.0 will start with v1.1.0 + scripted mode.
+    m.env = { TEST_HOST_VERSION: 'v1.1.0', TEST_HOST_SCRIPTED: '1' };
+
+    const creator = await open(m, { version: 'v1.0.0' });
+    await creator.c.send({ op: chat.Op.New, kind: 'fake', cwd: m.home });
+    const created = (await creator.c.next()) as chat.Response;
+    expect(created.ok).toBe(true);
+    const chatId = created.chat!.id;
+    creator.c.close();
+
+    let initialSessionId = '';
+    await eventually('chat idle with sessionId', async () => {
+      const s = await open(m, { start: false });
+      await s.c.send({ op: chat.Op.Chats });
+      const r = (await s.c.next()) as chat.Response;
+      s.c.close();
+      const row = r.chats?.find((x) => x.id === chatId);
+      if (row?.state === chat.State.Idle && row.sessionId) {
+        initialSessionId = row.sessionId;
+        return true;
+      }
+      return false;
+    });
+    expect(initialSessionId).toBeTruthy();
+
+    // 2. Attach on v1.0.0 and start gated busy turn 1.
+    const gate1 = join(m.home, 'gate1');
+    const gate2 = join(m.home, 'gate2');
+    const aOpen = await open(m, { version: 'v1.0.0' });
+    const a = await attach(aOpen.c, chatId, 0);
+    expect(a.head.chat?.id).toBe(chatId);
+    expect(a.head.chat?.sessionId).toBe(initialSessionId);
+    expect(await a.command({ op: chat.CommandOp.Prompt, content: text(`gate:${gate1}:turn-1`) })).toBeUndefined();
+    const turn1StartEvs = await collectUntil(a, (ev) => ev.t === chat.EventType.State && ev.state === chat.State.Working, 'turn 1 working');
+    const lastSeq1 = turn1StartEvs.at(-1)!.seq!;
+    expect(lastSeq1).toBeGreaterThan(0);
+
+    // 3. While busy, open from newer node v1.1.0 -> older host refuses replacement, stays alive, deferred watch arms.
+    const node = chatMachine({
+      timing: { ...timing, idleGraceMs },
+      command: () => [process.execPath, HOST],
+      version: 'v1.1.0',
+    }).start(m.machineEnv());
+    const probe = await open(m, { served: node });
+    expect(probe.c.hello?.host.version).toBe('v1.0.0');
+    expect(probe.c.hello?.host.pid).toBe(oldPid);
+    probe.c.close();
+    expect(m.live(CHAT_HOST_NAME)).toBe(old);
+    expect(m.all).toHaveLength(1);
+
+    // Ensure watchIdle is actively subscribed to the older host before turn 1 completes.
+    await eventually('deferred watch attached', async () => {
+      const s = await open(m, { start: false });
+      await s.c.send({ op: chat.Op.HostStatus });
+      const r = (await s.c.next()) as chat.Response;
+      s.c.close();
+      return (r.hostStatus?.watchers ?? 0) >= 1;
+    });
+
+    // 4. Disconnect client mid-turn, complete turn 1 while disconnected, then reconnect with Attach(from: lastSeq1) to catch up.
+    a.close();
+    writeFileSync(gate1, 'go');
+    await eventually('turn 1 stored while disconnected', async () => {
+      const s = await open(m, { start: false });
+      await s.c.send({ op: chat.Op.Chats });
+      const r = (await s.c.next()) as chat.Response;
+      s.c.close();
+      const row = r.chats?.find((x) => x.id === chatId);
+      return row?.state === chat.State.Idle && (row.seq ?? 0) > lastSeq1;
+    });
+
+    const bOpen = await open(m, { served: node });
+    expect(bOpen.c.hello?.host.version).toBe('v1.0.0');
+    expect(bOpen.c.hello?.host.pid).toBe(oldPid);
+    const b = await attach(bOpen.c, chatId, lastSeq1);
+    expect(b.head.chat?.id).toBe(chatId);
+    expect(b.head.chat?.sessionId).toBe(initialSessionId);
+    const caughtUp = await collectUntil(b, (ev) => ev.t === chat.EventType.State && ev.state === chat.State.Idle, 'turn 1 catch-up idle');
+    expect(caughtUp.map((e) => e.seq)).toEqual(Array.from({ length: caughtUp.length }, (_, i) => lastSeq1 + 1 + i));
+    expect(replyTexts(caughtUp)).toEqual(['Reply: turn-1']);
+    expect(caughtUp.some((e) => e.t === chat.EventType.Turn && e.state === chat.TurnState.End)).toBe(true);
+
+    // 5. Re-busy before idleGraceMs elapses: start turn 2 immediately -> takeover timer must be cancelled.
+    expect(await b.command({ op: chat.CommandOp.Prompt, content: text(`gate:${gate2}:turn-2`) })).toBeUndefined();
+    await collectUntil(b, (ev) => ev.t === chat.EventType.State && ev.state === chat.State.Working, 'turn 2 working');
+    await Bun.sleep(idleGraceMs + 250);
+    expect(m.live(CHAT_HOST_NAME)).toBe(old);
+    expect(old.child.exitCode).toBeNull();
+    expect(m.all).toHaveLength(1);
+    await expect(node.actions.restart({}, { ...m.machineEnv(), client: 'rebusy' } as ActionContext)).rejects.toMatchObject({
+      code: 'busy',
+    });
+
+    // 6. Complete turn 2 on the old host, then let it stay truly idle -> deferred takeover replaces it with v1.1.0.
+    writeFileSync(gate2, 'go');
+    const turn2Evs = await collectUntil(b, (ev) => ev.t === chat.EventType.State && ev.state === chat.State.Idle, 'turn 2 idle');
+    expect(replyTexts(turn2Evs)).toEqual(['Reply: turn-2']);
+    const lastSeq2 = turn2Evs.at(-1)!.seq!;
+    b.close();
+
+    await waitForReplacement(m, old);
+
+    // 7. Attach on the new v1.1.0 host, verify chat.id + sessionId unchanged, run turn 3, and verify full journal history.
+    const cOpen = await open(m, { served: node });
+    expect(cOpen.c.hello?.host.version).toBe('v1.1.0');
+    expect(cOpen.c.hello?.host.pid).not.toBe(oldPid);
+    const c = await attach(cOpen.c, chatId, lastSeq2);
+    expect(c.head.chat?.id).toBe(chatId);
+    expect(c.head.chat?.sessionId).toBe(initialSessionId);
+    if (c.head.chat!.seq > lastSeq2) {
+      const postUpgrade = await collectUntil(c, (ev) => (ev.seq ?? 0) >= c.head.chat!.seq, 'post-upgrade catch-up');
+      expect(postUpgrade.map((e) => e.seq)).toEqual(Array.from({ length: postUpgrade.length }, (_, i) => lastSeq2 + 1 + i));
+    }
+
+    expect(await c.command({ op: chat.CommandOp.Prompt, content: text('reply:turn-3') })).toBeUndefined();
+    let sawTurn3End = false;
+    const turn3Evs = await collectUntil(
+      c,
+      (ev) => {
+        if (ev.t === chat.EventType.Turn && ev.state === chat.TurnState.End) sawTurn3End = true;
+        return sawTurn3End && ev.t === chat.EventType.State && ev.state === chat.State.Idle;
+      },
+      'turn 3 idle',
+    );
+    expect(replyTexts(turn3Evs)).toEqual(['Reply: turn-3']);
+    c.close();
+
+    // Full history replay from seq 0: turns 1, 2, 3 each appear once, contiguous seq, preserved sessionId.
+    const fullOpen = await open(m, { start: false });
+    expect(fullOpen.c.hello?.host.version).toBe('v1.1.0');
+    const full = await attach(fullOpen.c, chatId, 0);
+    expect(full.head.chat?.id).toBe(chatId);
+    expect(full.head.chat?.sessionId).toBe(initialSessionId);
+    const allEvs = await collectUntil(full, (ev) => (ev.seq ?? 0) >= full.head.chat!.seq, 'full history replay');
+    expect(allEvs.map((e) => e.seq)).toEqual(Array.from({ length: allEvs.length }, (_, i) => i + 1));
+    expect(userTexts(allEvs)).toEqual([`gate:${gate1}:turn-1`, `gate:${gate2}:turn-2`, 'reply:turn-3']);
+    expect(replyTexts(allEvs)).toEqual(['Reply: turn-1', 'Reply: turn-2', 'Reply: turn-3']);
+    full.close();
   });
 
   test('a busy refusal after an idle snapshot is retried without a second state change', async () => {

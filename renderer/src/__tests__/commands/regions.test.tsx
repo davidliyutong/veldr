@@ -5,20 +5,17 @@
 // Alt+F6 to the panes; regions not there (no dock, no panel) are passed
 // over; a region gets the keyboard back to what had it last there, else to
 // its initial element or its first one, also when what had it last cannot
-// take it any more; a modal dialog keeps F6; the notification area is in
-// the cycle while it shows something; and F6 in a terminal goes to the
-// regions and never to the program, also with no region to go to.
+// take it any more; a modal dialog keeps F6; and the notification area is in
+// the cycle while it shows something.
 
 import { afterEach, describe, expect, it } from 'vitest';
 import { act, useRef, type ReactNode } from 'react';
 import { withTestRoot } from '@test/teardown';
 
-import { terminalKey } from '../../../../plugins/terminals/ui/TerminalView';
 import { t } from '../../i18n';
 import { NotificationRegion, useOverlay, useRegion, type RegionRole } from '@workspace/ui';
 import { resetNotifications } from '@workspace/ui/notifications';
 import { resetOverlays } from '@workspace/ui/overlay';
-import { PaneInputController, type PaneInputHost } from '@workspace/terminal/vt/pane/inputController';
 
 const ui = withTestRoot();
 const render = ui.render;
@@ -235,62 +232,5 @@ describe('F6 through the regions', () => {
     expect(region.contains(document.activeElement)).toBe(true);
     f6();
     expect(active()).toBe('s1');
-  });
-});
-
-describe('F6 in a terminal', () => {
-  /** A terminal's keyboard as TerminalView wires it: its key handler, then
-   * Ghostty's encoder (faked: the key's code), what it sends recorded. */
-  function terminal(parent: HTMLElement) {
-    const sent: string[] = [];
-    const paneHost = document.createElement('div');
-    const textarea = document.createElement('textarea');
-    paneHost.append(textarea);
-    parent.append(paneHost);
-    const h = {
-      host: paneHost,
-      textarea,
-      o: { appKey: terminalKey },
-      getTerm: () => ({ encodeKey: (k: { code: string }) => new TextEncoder().encode(`<${k.code}>`), hasSelection: false }),
-      getAppearance: () => ({ optionIsMeta: false }),
-      getMetrics: () => undefined,
-      send: (bytes: Uint8Array) => sent.push(new TextDecoder().decode(bytes)),
-      hideMath: () => {},
-      onFocusTransition: () => {},
-    } as unknown as PaneInputHost;
-    const controller = new PaneInputController(h);
-    const stop = new AbortController();
-    controller.install(stop.signal);
-    return { textarea, sent, stop };
-  }
-  const key = (el: HTMLElement, init: KeyboardEventInit) => {
-    const ev = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
-    act(() => void el.dispatchEvent(ev));
-    return ev;
-  };
-
-  it('goes to the next region and never to the program', () => {
-    render(<Shell />);
-    const term = terminal(byId('focused-pane'));
-    act(() => term.textarea.focus());
-    key(term.textarea, { key: 'F6', code: 'F6' });
-    expect(active()).toBe('p1');
-    act(() => term.textarea.focus());
-    key(term.textarea, { key: 'F6', code: 'F6', shiftKey: true });
-    expect(active()).toBe('tab2');
-    expect(term.sent).toEqual([]);
-    term.stop.abort();
-  });
-
-  it('is not the program’s with no region to go to, while other keys are', () => {
-    const term = terminal(ui.host);
-    act(() => term.textarea.focus());
-    const ev = key(term.textarea, { key: 'F6', code: 'F6' });
-    key(term.textarea, { key: 'F6', code: 'F6', shiftKey: true });
-    expect(ev.defaultPrevented).toBe(true);
-    expect(term.sent).toEqual([]);
-    key(term.textarea, { key: 'F5', code: 'F5' });
-    expect(term.sent).toEqual(['<F5>']);
-    term.stop.abort();
   });
 });

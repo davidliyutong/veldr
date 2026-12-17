@@ -88,7 +88,7 @@ describe('the actions', () => {
     expect(await raw('limits', [1])).toMatchObject({ code: 'bad_params' });
   });
 
-  test('the user’s prices only as usage.prices holds them', async () => {
+  test('the user’s prices only as pricing.prices holds them', async () => {
     await start();
     const many = Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`m${i}`, { inputMax: null, input: 1, cached: 0, output: 1 }]));
     for (const prices of [
@@ -143,6 +143,14 @@ describe('the actions', () => {
     ]);
     const again = await call(m, usageProtocol, 'cost', { since: 0, tzOffset: 0, ifNoneMatch: rep.etag });
     expect(again).toMatchObject({ notModified: true, rows: [], etag: rep.etag });
+
+    // With pricingDisabled, both Claude and OpenCode keep all token counts with priced=false, cost=0, and no priceVersion.
+    const off = await call(m, usageProtocol, 'cost', { since: 0, tzOffset: 0, pricingDisabled: true });
+    expect(off.priceVersion).toBeUndefined();
+    expect(off.rows.map((x) => [x.provider, x.model, x.input, x.output, x.cost, x.priced])).toEqual([
+      ['claude', 'claude-opus-5-5', 1_000_000, 100_000, 0, false],
+      ['opencode', 'deepseek-v4-flash', 1, 1, 0, false],
+    ]);
   });
 
   test('no token in a reply', async () => {
@@ -221,6 +229,18 @@ describe('a session', () => {
     const u = await call(m, usageProtocol, 'session', { kind, session });
     expect(asked).toBe(`${kind}/${session}`);
     expect(u).toMatchObject({ model: 'claude-opus-5-5', input: 10, cached: 5, output: 2, requests: 1, priced: true, contextUsed: 15 });
+    const uOff = await call(m, usageProtocol, 'session', { kind, session, pricingDisabled: true });
+    expect(uOff.priceVersion).toBeUndefined();
+    expect(uOff).toMatchObject({
+      model: 'claude-opus-5-5',
+      input: 10,
+      cached: 5,
+      output: 2,
+      requests: 1,
+      cost: 0,
+      priced: false,
+      contextUsed: 15,
+    });
   });
 
   test("the agents' sessions locate a session's transcript in the agent's home, through no link", async () => {

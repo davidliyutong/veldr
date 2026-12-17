@@ -21,7 +21,7 @@ import {
   type ResolutionResult,
 } from './common.ts';
 import type { FileId } from '#shared/host/regular.ts';
-import { byStartTime, heldLog, sessionHomes, stampHeldLog } from './evidence.ts';
+import { byStartTime, firstArgvSession, hasArgvFlag, heldLog, sessionHomes, stampHeldLog } from './evidence.ts';
 import type { Resolver } from './sessions.ts';
 
 const MAX_KIMI_WORKSPACES = 256;
@@ -36,27 +36,12 @@ export function kimiSessionId(raw: string): string {
 
 /** The session id named on Kimi Code's command line (--session, -S); "" for none. */
 export function kimiArgv(argv: readonly string[]): string {
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]!;
-    if (a === '--') break;
-    const next = argv[i + 1] ?? '';
-    let cand = '';
-    if (a === '--session' || a === '-S') cand = next;
-    else if (a.startsWith('--session=')) cand = a.slice('--session='.length);
-    else if (a.startsWith('-S') && a.length > 2) cand = a.slice(2);
-    const id = kimiSessionId(cand);
-    if (id) return id;
-  }
-  return '';
+  return firstArgvSession(argv, { long: ['--session'], short: ['-S'], attachedShort: true }, kimiSessionId);
 }
 
 /** Whether Kimi Code's command line continues a previous session without naming its UUID. */
 export function kimiResumedArgv(argv: readonly string[]): boolean {
-  for (const a of argv) {
-    if (a === '--') break;
-    if (a === '--continue' || a === '-C') return true;
-  }
-  return false;
+  return hasArgvFlag(argv, ['--continue', '-C']);
 }
 
 /** Extracts the session UUID from an open wire.jsonl path inside one of Kimi's

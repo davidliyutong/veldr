@@ -45,11 +45,11 @@ Treat Markdown, terminal links, output and filenames as untrusted. Rendering san
 
 Private directories and sockets use modes `0700` and `0600` where supported. A process that can open a terminal core socket can execute commands as its owner. SSH uses the hub's own known-host file. Verify new fingerprints independently: a trusted key affects all later connections to that machine.
 
-File routes keep hub credentials out of reads, downloads and archives. This limits accidental disclosure only, since a paired device can run programs as the account. Uploaded files, archives and build inputs are untrusted.
+File routes keep hub credentials out of reads, downloads and archives; the same filter covers staged copies of those files. This limits accidental disclosure only, since a paired device can run programs as the account. Uploaded files, archives and build inputs are untrusted.
 
 The node verifies the recorded identity of a staged upload before resuming or reclaiming it. [Inspect unverified leftovers](docs/deployment.md#remote-resources) before removing them.
 
-The node and hub verify managed downloads against pinned digests or release signatures, and keep local version history to detect rollback. A manual override changes the software or data that may be used: install overrides only from a source you trust. [Offline operation](docs/deployment.md#air-gapped-networks) disables managed network fetches.
+The node and hub verify managed downloads against pinned digests or release signatures, and keep local version history to detect rollback. Hub outbound artifact fetches and `curl` on machines refuse `https://` to `http://` redirect downgrades, while the `wget` fallback relies on pinned digest verification; hub fetches also strip cross-origin credentials, re-evaluate `NO_PROXY` per hop and fail closed on unsupported proxy schemes. A manual override changes the software or data that may be used: install overrides only from a source you trust. [Offline operation](docs/deployment.md#air-gapped-networks) disables managed network fetches.
 
 Each [remote resource](docs/deployment.md#remote-resources) has an owner and an end. Removing a machine cannot retract files already copied to it.
 
@@ -73,15 +73,19 @@ Browser interaction needs single-use approval even in Full mode. Page extraction
 
 ### Variable vault
 
-The [vault](docs/features/30-variable-vault.md) encrypts each value with AES-256-GCM under a passphrase-derived key. Pairing alone cannot unlock it. Unlock sessions expire, and adding an authenticator, changing protections and exporting secrets require the passphrase. A stolen file plus a previously extracted wrapping key may allow offline decryption until the passphrase changes.
+The [vault](docs/features/30-variable-vault.md) encrypts each value at rest with AES-256-GCM under an Argon2id passphrase-derived key and starts locked. Pairing alone cannot unlock it. Unlocking with the master passphrase (or a registered biometric/WebAuthn unlock entry within the passphrase window) makes the vault available to paired clients and connected machines until it is locked manually or by the auto-lock timer. Adding an authenticator or changing the passphrase requires the passphrase. A stolen file plus a previously extracted wrapping key may allow offline decryption until the passphrase changes.
 
-The machine socket serves the user's processes. While the vault is unlocked, a variable available to a machine without confirmation can reach any program running under that account, and a process name is weak evidence of identity. Every release is recorded in the vault log before the value leaves.
+While the vault is unlocked, any paired device or process on a connected machine that can reach the machine socket can request variables without per-request approval. Every value release (reveal, export, MCP read/injection, workspace preset injection and saved SSH sign-in secret) is recorded in the vault access log before the value leaves; if logging fails, the release is refused.
 
 A value inserted into a conversation may reach the model provider. A command receiving an environment variable can send it anywhere. Output masking can miss encoded or split values.
 
 ### AI usage
 
 The [usage plugin](docs/features/29-ai-usage.md) reads CLI credentials on the machine. Refreshing a subscription can alter that CLI's sign-in, and some providers use single-use refresh tokens.
+
+### Model pricing
+
+The [pricing plugin](docs/features/57-model-pricing.md) verifies release-signed price tables against compiled-in release keys, enforces a monotonic sequence floor against rollback and refuses non-HTTPS, credentialed or redirected URLs for both publication fetches and optional health-check heartbeat webhooks. Treat heartbeat URLs as bearer secrets and pass them only through CI secrets.
 
 ### AI providers
 
@@ -93,7 +97,7 @@ The [assistant](docs/features/43-ai-assistant.md) is optional. Review what a tas
 
 ### Database viewer (`plugins.databases.enabled`, default off)
 
-Stored passwords are sealed separately from connection details. Back up `databases.json`, `databases-credentials.json` and `databases.key` together, and restore them together: without the matching key the hub blocks new connections and configuration changes.
+Stored passwords are sealed separately from connection details. Private configuration and credential stores (`vault.json`, `hub-wss.json`, `ai-credentials.json`, `databases*.json`, `deps-overrides.json`, `manifest-cache.json`) refuse symlinks (including same-inode swaps) on both probes and writes and tighten loose permissions to `0600` on read. Back up `databases.json`, `databases-credentials.json` and `databases.key` together, and restore them together: without the matching key the hub blocks new connections and configuration changes.
 
 Use a read-only database account for a real write restriction. The viewer's editing controls reduce mistakes and are no boundary. See [database editing](docs/features/50-database-viewer.md).
 
@@ -107,7 +111,7 @@ The [legacy terminal core](docs/features/21-terminal-core.md) ships with pinned 
 
 ## Desktop layout delegation
 
-A local launcher needs an [explicit launch option and native approval](docs/reference.md#local-layout-inspection), and each further kind of data it asks for needs its own consent. The shell binds requests to the approved window, connection and layout revision; a change to any of them ends the delegation. Results already delivered remain with the launcher. Screenshot masking may miss credentials in images, embedded views or fast-changing content.
+The [inspection plugin](docs/reference.md#local-layout-inspection) requires an explicit launch pipe (`--layout-stdio` or `--layout-mcp`) and one native confirmation before serving requests. Once confirmed, the launcher receives all layout inspection capabilities (reads, pane activity, plugin listing and switches, sidebar visibility, frame timing and window screenshots) until the user stops sharing, the launcher process/pipe exits, or the window, workspace, hub or paired device session ends. Results already delivered remain with the launcher. Screenshot masking may miss credentials in images, embedded views or fast-changing content.
 
 ## Isolated development inspection
 

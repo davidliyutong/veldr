@@ -1,12 +1,32 @@
 import { expect, test } from 'bun:test';
-import { unlinkSync, linkSync, existsSync, readdirSync, readFileSync, mkdirSync, writeFileSync, symlinkSync, realpathSync } from 'node:fs';
-import { join, dirname } from 'node:path';
-import { tempDir } from '#shared/testdata/tempdir.ts';
+import { unlinkSync, linkSync, existsSync, readdirSync, symlinkSync } from 'node:fs';
 import { createBuiltin } from './create-builtin.ts';
 import { ordered, discover, generate, validateLanguages, commandContributions } from './contributions.ts';
+import { createTestRepo, type RepoFiles } from './test-repo.ts';
 
 function dictionary(locale: string, body: string) {
   return 'export const ' + (locale === 'en' ? 'en' : 'zhCN') + ' = {\n' + body + '\n};';
+}
+
+function makeHostRepo(prefix: string, files: RepoFiles = {}, options?: { dirs?: readonly string[]; withBuiltinScaffold?: boolean }) {
+  const scaffold: RepoFiles = {
+    'backend/hosts/common/compose.ts': '',
+    'backend/hosts/machine/features.ts': '',
+    'renderer/src/app/plugins.ts': '',
+    ...(options?.withBuiltinScaffold
+      ? {
+          'renderer/package.json': JSON.stringify({ dependencies: { '@workspace/ui': 'link:../packages/ui' } }),
+          'renderer/tsconfig.json': JSON.stringify({ compilerOptions: { paths: { '@host/i18n': ['./src/plugin-host/i18n.ts'] } } }),
+          'renderer/src/plugin-host/i18n.ts': '',
+        }
+      : {}),
+    ...files,
+  };
+  return createTestRepo(scaffold, {
+    prefix,
+    realpath: true,
+    dirs: ['plugins', 'renderer/src/plugin-host', ...(options?.dirs ?? [])],
+  });
 }
 
 const panel = { id: 'sample', order: 10, panel: 'ChartBar' };
@@ -63,36 +83,29 @@ test('dependencies of a package absent from a host cannot reorder that host', ()
 });
 
 test('missing translations, overlapping legacy registrations and linked entries fail discovery', () => {
-  const root = realpathSync(tempDir('plugin-'));
-  const put = (path: string, text: string) => {
-    const file = join(root, path);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, text);
-  };
-  put('plugins/sample/manifest.json', JSON.stringify(panel));
-  put('backend/hosts/common/compose.ts', '');
-  put('backend/hosts/machine/features.ts', '');
-  mkdirSync(join(root, 'renderer/src/plugin-host'), { recursive: true });
-  put('renderer/src/app/plugins.ts', '');
-  put('plugins/sample/ui/index.tsx', '');
   const messages = "'sample.title':'a',\n'sample.description':'b',\n'command.view.panel.sample':'c'";
-  put('plugins/sample/ui/i18n/en.ts', dictionary('en', messages));
-  put('plugins/sample/ui/i18n/zh-CN.ts', '');
+  const repo = makeHostRepo('plugin-', {
+    'plugins/sample/manifest.json': JSON.stringify(panel),
+    'plugins/sample/ui/index.tsx': '',
+    'plugins/sample/ui/i18n/en.ts': dictionary('en', messages),
+    'plugins/sample/ui/i18n/zh-CN.ts': '',
+  });
+  const { root } = repo;
   expect(() => discover(root)).toThrow('translation');
-  put('plugins/sample/ui/i18n/zh-CN.ts', dictionary('zh-CN', messages));
+  repo.write('plugins/sample/ui/i18n/zh-CN.ts', dictionary('zh-CN', messages));
   expect(discover(root)).toHaveLength(1);
-  put('plugins/sample/ui/providerPanels.ts', 'export const panels=[];');
+  repo.write('plugins/sample/ui/providerPanels.ts', 'export const panels=[];');
   expect(() => discover(root)).toThrow('undeclared provider panels');
-  unlinkSync(join(root, 'plugins/sample/ui/providerPanels.ts'));
+  unlinkSync(repo.path('plugins/sample/ui/providerPanels.ts'));
   const dicts = (text: string) => {
-    for (const lang of ['en', 'zh-CN']) put('plugins/sample/ui/i18n/' + lang + '.ts', dictionary(lang, text));
+    for (const lang of ['en', 'zh-CN']) repo.write('plugins/sample/ui/i18n/' + lang + '.ts', dictionary(lang, text));
   };
   dicts(messages + ", /*\n'sample.extra':'comment'\n*/");
   expect(discover(root)).toHaveLength(1);
   dicts(messages + ", 'foreign.override':'no'");
   expect(() => discover(root)).toThrow('foreign message');
-  put('plugins/sample/ui/i18n/zh-CN.ts', dictionary('zh-CN', messages.replace("'a'", "'{machine}'")));
-  put('plugins/sample/ui/i18n/en.ts', dictionary('en', messages));
+  repo.write('plugins/sample/ui/i18n/zh-CN.ts', dictionary('zh-CN', messages.replace("'a'", "'{machine}'")));
+  repo.write('plugins/sample/ui/i18n/en.ts', dictionary('en', messages));
   expect(() => discover(root)).toThrow('placeholders');
   dicts(messages + ", 'sample.title':'again'");
   expect(() => discover(root)).toThrow('translation');
@@ -103,46 +116,34 @@ test('missing translations, overlapping legacy registrations and linked entries 
   dicts(messages.replaceAll('\n', ''));
   expect(discover(root)).toHaveLength(1);
   const legacy = { id: 'sample', order: 10, ui: 'settings' };
-  put('plugins/sample/ui/index.ts', '');
-  put('plugins/sample/manifest.json', JSON.stringify(legacy));
+  repo.write('plugins/sample/ui/index.ts', '');
+  repo.write('plugins/sample/manifest.json', JSON.stringify(legacy));
   dicts("'hostDialog.title':'Dialog'");
   expect(() => discover(root)).toThrow('foreign message');
-  put('plugins/sample/manifest.json', JSON.stringify({ ...legacy, messageNamespaces: ['hostDialog'] }));
+  repo.write('plugins/sample/manifest.json', JSON.stringify({ ...legacy, messageNamespaces: ['hostDialog'] }));
   expect(discover(root)).toHaveLength(1);
-  put('plugins/sample/manifest.json', JSON.stringify(panel));
+  repo.write('plugins/sample/manifest.json', JSON.stringify(panel));
   dicts(messages);
-  put('renderer/src/app/plugins.ts', 'const load=()=>import("../../../plugins/sample/ui/index.tsx");');
+  repo.write('renderer/src/app/plugins.ts', 'const load=()=>import("../../../plugins/sample/ui/index.tsx");');
   expect(() => discover(root)).toThrow('already registered');
-  put('renderer/src/app/plugins.ts', "import '../../../plugins/sample/ui';");
+  repo.write('renderer/src/app/plugins.ts', "import '../../../plugins/sample/ui';");
   expect(() => discover(root)).toThrow('already registered');
   if (process.platform !== 'win32') {
-    symlinkSync('sample', join(root, 'plugins', 'linked'));
+    symlinkSync('sample', repo.path('plugins', 'linked'));
     expect(() => discover(root)).toThrow('linked input');
   }
 });
 
 test('a commented translation does not satisfy a required label', async () => {
-  const root = realpathSync(tempDir('absent-message-'));
-  for (const dir of ['plugins', 'renderer/src/app', 'renderer/src/plugin-host', 'backend/hosts/common', 'backend/hosts/machine'])
-    mkdirSync(join(root, dir), { recursive: true });
-  writeFileSync(join(root, 'renderer/package.json'), JSON.stringify({ dependencies: { '@workspace/ui': 'link:../packages/ui' } }));
-  for (const path of ['renderer/src/app/plugins.ts', 'backend/hosts/common/compose.ts', 'backend/hosts/machine/features.ts'])
-    writeFileSync(join(root, path), '');
-  writeFileSync(
-    join(root, 'renderer/tsconfig.json'),
-    JSON.stringify({ compilerOptions: { paths: { '@host/i18n': ['./src/plugin-host/i18n.ts'] } } }),
-  );
-  mkdirSync(join(root, 'renderer/src/plugin-host'), { recursive: true });
-  writeFileSync(join(root, 'renderer/src/plugin-host/i18n.ts'), '');
-  await createBuiltin(root, 'lost', 'command', true);
+  const repo = makeHostRepo('absent-message-', {}, { withBuiltinScaffold: true });
+  await createBuiltin(repo.root, 'lost', 'command', true);
   for (const lang of ['en', 'zh-CN']) {
-    const path = join(root, 'plugins/lost/ui/i18n/' + lang + '.ts');
-    writeFileSync(
-      path,
+    repo.write(
+      'plugins/lost/ui/i18n/' + lang + '.ts',
       dictionary(lang, "'lost.title':'Lost',\n'lost.description':'Description',\n/*\n'command.lost.showStatus':'missing'\n*/"),
     );
   }
-  expect(() => discover(root)).toThrow('translation');
+  expect(() => discover(repo.root)).toThrow('translation');
 });
 
 test('custom shortcuts cannot shadow a host key, use a missing anchor or capture a typing key', () => {
@@ -187,42 +188,36 @@ test('command-only plugins stay lazy alongside always-on package handlers', asyn
     { ...command, editorExtensions: ['txt'] },
   ])
     expect(() => ordered([bad])).toThrow();
-  const root = realpathSync(tempDir('command-builtin-'));
-  function put(path: string, text: string) {
-    const file = join(root, path);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, text);
-  }
-  const read = (path: string) => readFileSync(join(root, path), 'utf8');
-  for (const dir of ['backend/kernel/config/keybindings', 'renderer/src/i18n', 'renderer/src/core'])
-    mkdirSync(join(root, dir), { recursive: true });
-  put('backend/hosts/common/compose.ts', '');
-  put('backend/hosts/machine/features.ts', '');
-  mkdirSync(join(root, 'renderer/src/plugin-host'), { recursive: true });
-  put('renderer/src/app/plugins.ts', '');
-  put('spec/languages.json', '[]');
-  put('plugins/sample/manifest.json', JSON.stringify(command));
-  put('plugins/sample/ui/commands.ts', 'export const commands={openDemo:()=>{}};');
   const messages = "'sample.title':'x',\n'sample.description':'x',\n";
-  for (const lang of ['en', 'zh-CN']) put('plugins/sample/ui/i18n/' + lang + '.ts', dictionary(lang, messages));
+  const repo = makeHostRepo(
+    'command-builtin-',
+    {
+      'spec/languages.json': '[]',
+      'plugins/sample/manifest.json': JSON.stringify(command),
+      'plugins/sample/ui/commands.ts': 'export const commands={openDemo:()=>{}};',
+      'plugins/sample/ui/i18n/en.ts': dictionary('en', messages),
+      'plugins/sample/ui/i18n/zh-CN.ts': dictionary('zh-CN', messages),
+    },
+    { dirs: ['backend/kernel/config/keybindings', 'renderer/src/i18n', 'renderer/src/core'] },
+  );
+  const { root } = repo;
   expect(() => discover(root)).toThrow('translation');
   for (const lang of ['en', 'zh-CN'])
-    put('plugins/sample/ui/i18n/' + lang + '.ts', dictionary(lang, messages + "'command.sample.openDemo':'Open'"));
+    repo.write('plugins/sample/ui/i18n/' + lang + '.ts', dictionary(lang, messages + "'command.sample.openDemo':'Open'"));
   await generate(root, false);
   await generate(root, true);
-  expect(read('backend/kernel/config/keybindings/builtins.ts')).toContain("'sample.openDemo'");
-  const ui = read('renderer/src/plugin-host/builtins.ts');
+  expect(repo.read('backend/kernel/config/keybindings/builtins.ts')).toContain("'sample.openDemo'");
+  const ui = repo.read('renderer/src/plugin-host/builtins.ts');
   expect(ui).toContain("await import('../../../plugins/sample/ui/commands')");
   expect(ui).toContain('run: commands.openDemo');
   expect(ui).toContain("import.meta.hot.accept('../../../plugins/sample/ui/commands.ts'");
   expect(ui).not.toContain('ui/index.tsx');
   expect(ui).not.toContain('panels:');
-  expect(read('backend/hosts/common/builtins.ts')).not.toContain('sample');
-  expect(read('backend/hosts/machine/builtins.ts')).not.toContain('sample');
-  expect(read('renderer/src/plugin-host/coreCommands.ts')).not.toContain('sample');
-  put(
-    'plugins/resident/manifest.json',
-    JSON.stringify({
+  expect(repo.read('backend/hosts/common/builtins.ts')).not.toContain('sample');
+  expect(repo.read('backend/hosts/machine/builtins.ts')).not.toContain('sample');
+  expect(repo.read('renderer/src/plugin-host/coreCommands.ts')).not.toContain('sample');
+  repo.writeFiles({
+    'plugins/resident/manifest.json': JSON.stringify({
       id: 'resident',
       build: true,
       order: 2,
@@ -233,113 +228,99 @@ test('command-only plugins stay lazy alongside always-on package handlers', asyn
       operation: 'machines',
       shortcuts: [{ id: 'app.example', section: 'app', order: 1, before: 'app.undo' }],
     }),
-  );
-  put('plugins/resident/build.ts', "import './ui/assetPath.ts';");
-  put('plugins/resident/ui/assetPath.ts', "export * from './Inbox';");
+    'plugins/resident/build.ts': "import './ui/assetPath.ts';",
+    'plugins/resident/ui/assetPath.ts': "export * from './Inbox';",
+  });
   expect(() => discover(root)).toThrow('invalid build import');
-  put('plugins/resident/ui/assetPath.ts', "export const path='/assets/icons/';");
-  put('plugins/resident/shared/contract.ts', 'export const limit = 1;');
-  put('plugins/resident/ui/index.ts', 'export const install = () => {};');
-  for (const lang of ['en', 'zh-CN']) put('plugins/resident/ui/i18n/' + lang + '.ts', dictionary(lang, "'command.app.example':'Example'"));
+  repo.writeFiles({
+    'plugins/resident/ui/assetPath.ts': "export const path='/assets/icons/';",
+    'plugins/resident/shared/contract.ts': 'export const limit = 1;',
+    'plugins/resident/ui/index.ts': 'export const install = () => {};',
+    'plugins/resident/ui/i18n/en.ts': dictionary('en', "'command.app.example':'Example'"),
+    'plugins/resident/ui/i18n/zh-CN.ts': dictionary('zh-CN', "'command.app.example':'Example'"),
+  });
   expect(() => discover(root)).toThrow('commands.ts');
-  put('plugins/resident/ui/commands.ts', "export const commands={'app.example':{run(){}}};");
+  repo.write('plugins/resident/ui/commands.ts', "export const commands={'app.example':{run(){}}};");
   expect(() => discover(root)).toThrow('state-worker.ts');
-  put('plugins/resident/hub/state-worker.ts', "export function operations(data: {kind:'resident'}) {return {}}");
+  repo.write('plugins/resident/hub/state-worker.ts', "export function operations(data: {kind:'resident'}) {return {}}");
   await generate(root, false);
-  expect(read('backend/hosts/common/state-workers.ts')).toContain('/plugins/resident/hub/state-worker.ts');
-  expect(read('backend/hosts/common/builtins.ts')).not.toContain('state-worker');
-  expect(read('renderer/builtins.build.ts')).toContain('../plugins/resident/build.ts');
-  expect(read('renderer/src/plugin-host/builtins.ts')).not.toContain('resident/build');
-  expect(read('renderer/src/core/builtinContracts.ts')).toContain("export * as resident from '../../../plugins/resident/shared/contract'");
-  const handlers = read('renderer/src/plugin-host/coreCommands.ts');
+  expect(repo.read('backend/hosts/common/state-workers.ts')).toContain('/plugins/resident/hub/state-worker.ts');
+  expect(repo.read('backend/hosts/common/builtins.ts')).not.toContain('state-worker');
+  expect(repo.read('renderer/builtins.build.ts')).toContain('../plugins/resident/build.ts');
+  expect(repo.read('renderer/src/plugin-host/builtins.ts')).not.toContain('resident/build');
+  expect(repo.read('renderer/src/core/builtinContracts.ts')).toContain(
+    "export * as resident from '../../../plugins/resident/shared/contract'",
+  );
+  const handlers = repo.read('renderer/src/plugin-host/coreCommands.ts');
   expect(handlers).toContain("commands_resident['app.example']");
   expect(handlers).not.toContain('ui/index');
   expect(handlers).not.toContain('sample');
-  expect(read('renderer/src/plugin-host/builtins.ts')).toContain("'app.example': 'resident'");
-  put('plugins/mixed/manifest.json', JSON.stringify({ id: 'mixed', order: 3, ui: 'startup', windowEntry: true }));
-  put('plugins/mixed/ui/index.ts', 'export const mixedPlugin = {};');
-  for (const lang of ['en', 'zh-CN']) put('plugins/mixed/ui/i18n/' + lang + '.ts', dictionary(lang, "'mixed.title':'Mixed'"));
+  expect(repo.read('renderer/src/plugin-host/builtins.ts')).toContain("'app.example': 'resident'");
+  repo.writeFiles({
+    'plugins/mixed/manifest.json': JSON.stringify({ id: 'mixed', order: 3, ui: 'startup', windowEntry: true }),
+    'plugins/mixed/ui/index.ts': 'export const mixedPlugin = {};',
+    'plugins/mixed/ui/i18n/en.ts': dictionary('en', "'mixed.title':'Mixed'"),
+    'plugins/mixed/ui/i18n/zh-CN.ts': dictionary('zh-CN', "'mixed.title':'Mixed'"),
+  });
   expect(() => discover(root)).toThrow('window.ts');
-  put('plugins/mixed/ui/window.ts', 'export const install = () => {};');
+  repo.write('plugins/mixed/ui/window.ts', 'export const install = () => {};');
   await generate(root, false);
-  const catalog = read('renderer/src/plugin-host/builtins.ts');
+  const catalog = repo.read('renderer/src/plugin-host/builtins.ts');
   expect(catalog).toContain('builtinResidents = [install_resident, install_mixed]');
   expect(catalog).toContain("from '../../../plugins/mixed/ui/window'");
   expect(catalog).toContain("from '../../../plugins/mixed/ui/index'");
 
   if (process.platform !== 'win32') {
-    const output = join(root, 'renderer/src/plugin-host/builtins.ts');
-    const outside = join(root, 'unrelated.ts');
+    const output = repo.path('renderer/src/plugin-host/builtins.ts');
+    const outside = repo.path('unrelated.ts');
     unlinkSync(output);
     symlinkSync(outside, output);
-    put('backend/hosts/common/builtins.ts', 'prior');
+    repo.write('backend/hosts/common/builtins.ts', 'prior');
     await expect(generate(root, false)).rejects.toThrow('linked');
     expect(existsSync(outside)).toBe(false);
-    expect(read('backend/hosts/common/builtins.ts')).toBe('prior');
+    expect(repo.read('backend/hosts/common/builtins.ts')).toBe('prior');
     unlinkSync(output);
-    writeFileSync(outside, 'other');
+    repo.write('unrelated.ts', 'other');
     linkSync(outside, output);
     await expect(generate(root, false)).rejects.toThrow('linked');
-    expect(read('unrelated.ts')).toBe('other');
+    expect(repo.read('unrelated.ts')).toBe('other');
   }
 });
 
 test('creating a built-in first previews the fixed paths and never overwrites an existing feature', async () => {
-  const root = realpathSync(tempDir('new-builtin-'));
-  for (const dir of ['plugins', 'renderer/src/app', 'renderer/src/plugin-host', 'backend/hosts/common', 'backend/hosts/machine'])
-    mkdirSync(join(root, dir), { recursive: true });
-  writeFileSync(join(root, 'renderer/package.json'), JSON.stringify({ dependencies: { '@workspace/ui': 'link:../packages/ui' } }));
-  for (const path of ['renderer/src/app/plugins.ts', 'backend/hosts/common/compose.ts', 'backend/hosts/machine/features.ts'])
-    writeFileSync(join(root, path), '');
+  const repo = makeHostRepo('new-builtin-', {}, { withBuiltinScaffold: true });
+  const { root } = repo;
   for (const bad of ['constructor', '../outside', 'a/b', 'Upper', 'aux', 'lpt2', 'a'.repeat(65)])
     await expect(createBuiltin(root, bad, 'command', true)).rejects.toThrow();
   await expect(createBuiltin(root, 'valid', 'unknown', true)).rejects.toThrow();
-  writeFileSync(
-    join(root, 'renderer/tsconfig.json'),
-    JSON.stringify({ compilerOptions: { paths: { '@host/i18n': ['./src/plugin-host/i18n.ts'] } } }),
-  );
-  mkdirSync(join(root, 'renderer/src/plugin-host'), { recursive: true });
-  writeFileSync(join(root, 'renderer/src/plugin-host/i18n.ts'), '');
-  const hostFiles = readdirSync(join(root, 'renderer/src/plugin-host'));
+  const hostFiles = readdirSync(repo.path('renderer/src/plugin-host'));
   const plan = await createBuiltin(root, 'example', 'panel');
   expect(plan.files).toContain('plugins/example/ui/__tests__/example.test.ts');
-  expect(readdirSync(join(root, 'plugins'))).toEqual([]);
-  expect(readdirSync(join(root, 'renderer/src/plugin-host'))).toEqual(hostFiles);
+  expect(readdirSync(repo.path('plugins'))).toEqual([]);
+  expect(readdirSync(repo.path('renderer/src/plugin-host'))).toEqual(hostFiles);
   expect(await createBuiltin(root, 'example', 'panel', true)).toEqual({ ...plan, written: true });
   await createBuiltin(root, 'simple', 'command', true);
   expect(discover(root).map((e) => [e.id, e.panel, e.commands])).toEqual([
     ['example', 'Blocks', ['showStatus']],
     ['simple', undefined, ['showStatus']],
   ]);
-  const file = join(root, 'plugins/example/ui/commands.ts');
-  writeFileSync(file, 'owned');
+  repo.write('plugins/example/ui/commands.ts', 'owned');
   await expect(createBuiltin(root, 'example', 'command', true)).rejects.toThrow('Occupied');
-  expect(readFileSync(file, 'utf8')).toBe('owned');
-  mkdirSync(join(root, 'plugins/Another'));
+  expect(repo.read('plugins/example/ui/commands.ts')).toBe('owned');
+  repo.mkdir('plugins/Another');
   await expect(createBuiltin(root, 'another', 'panel', true)).rejects.toThrow('Occupied');
-  expect(readdirSync(join(root, 'plugins'))).not.toContain('another');
+  expect(readdirSync(repo.path('plugins'))).not.toContain('another');
   if (process.platform !== 'win32') {
-    symlinkSync('example', join(root, 'plugins/alias'));
+    symlinkSync('example', repo.path('plugins/alias'));
     await expect(createBuiltin(root, 'alias', 'panel', true)).rejects.toThrow('Occupied');
   }
 });
 
 test('the old feature directories reject implementations, fixtures and tests', () => {
-  const root = realpathSync(tempDir('package-placement-'));
-  const put = (path: string) => {
-    const file = join(root, path);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, '');
-  };
-  mkdirSync(join(root, 'plugins'));
-  for (const path of [
-    'backend/hosts/common/compose.ts',
-    'backend/hosts/machine/features.ts',
-    'renderer/src/app/plugins.ts',
-    'renderer/src/plugin-host/platform/services.ts',
-  ])
-    put(path);
-  expect(discover(root)).toEqual([]);
+  const repo = makeHostRepo('package-placement-', {
+    'renderer/src/plugin-host/platform/services.ts': '',
+  });
+  expect(discover(repo.root)).toEqual([]);
   for (const path of [
     'backend/features/sample/machine/testing.ts',
     'backend/features/sample/testdata/node.ts',
@@ -351,34 +332,30 @@ test('the old feature directories reject implementations, fixtures and tests', (
     'renderer/src/plugin-host/sample/i18n/en.ts',
     'renderer/src/plugin-host/new/editor/theme.css',
   ]) {
-    put(path);
-    expect(() => discover(root)).toThrow('plugin implementation belongs under plugins/: ' + path);
-    unlinkSync(join(root, path));
+    repo.write(path, '');
+    expect(() => discover(repo.root)).toThrow('plugin implementation belongs under plugins/: ' + path);
+    unlinkSync(repo.path(path));
   }
 });
 
 test('custom UI entries are package-owned and can coexist with explicit host wiring', () => {
-  const root = realpathSync(tempDir('package-entry-'));
-  const put = (path: string, source: string) => {
-    const file = join(root, path);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, source);
-  };
-  put('backend/hosts/common/compose.ts', "import { sampleFeature } from '../../../plugins/sample/hub/index.ts';");
-  put('backend/hosts/machine/features.ts', '');
-  mkdirSync(join(root, 'renderer/src/plugin-host'), { recursive: true });
-  put('renderer/src/app/plugins.ts', '');
-  put('plugins/sample/manifest.json', JSON.stringify({ id: 'sample', order: 2, ui: 'lazy' }));
-  for (const locale of ['en', 'zh-CN']) put('plugins/sample/ui/i18n/' + locale + '.ts', dictionary(locale, "'sample.title':'Sample'"));
   const entry = 'plugins/sample/ui/manifest.ts';
-  put(entry, "import './view';");
-  expect(discover(root).map((item) => item.id)).toEqual(['sample']);
-  put(entry, "import '../shared/contract.ts';");
-  put('plugins/sample/shared/contract.ts', 'export const limit=1;');
-  expect(discover(root).map((item) => item.id)).toEqual(['sample']);
+  const repo = makeHostRepo('package-entry-', {
+    'backend/hosts/common/compose.ts': "import { sampleFeature } from '../../../plugins/sample/hub/index.ts';",
+    'plugins/sample/manifest.json': JSON.stringify({ id: 'sample', order: 2, ui: 'lazy' }),
+    'plugins/sample/ui/i18n/en.ts': dictionary('en', "'sample.title':'Sample'"),
+    'plugins/sample/ui/i18n/zh-CN.ts': dictionary('zh-CN', "'sample.title':'Sample'"),
+    [entry]: "import './view';",
+  });
+  expect(discover(repo.root).map((item) => item.id)).toEqual(['sample']);
+  repo.writeFiles({
+    [entry]: "import '../shared/contract.ts';",
+    'plugins/sample/shared/contract.ts': 'export const limit=1;',
+  });
+  expect(discover(repo.root).map((item) => item.id)).toEqual(['sample']);
   for (const source of ["export * from './other';", "import type { X } from './types';", 'export const get=(id:string)=>import(id);']) {
-    put('plugins/sample/shared/contract.ts', source);
-    expect(() => discover(root)).toThrow('plugin contract must have zero imports');
+    repo.write('plugins/sample/shared/contract.ts', source);
+    expect(() => discover(repo.root)).toThrow('plugin contract must have zero imports');
   }
   for (const source of [
     '../../other/shared/contract.ts',
@@ -387,7 +364,97 @@ test('custom UI entries are package-owned and can coexist with explicit host wir
     '../../../backend/features/sample/hub',
     '../../other/ui/index',
   ]) {
-    put(entry, "import '" + source + "';");
-    expect(() => discover(root)).toThrow('invalid plugin import');
+    repo.write(entry, "import '" + source + "';");
+    expect(() => discover(repo.root)).toThrow('invalid plugin import');
   }
+});
+
+test('desktop contributions validate imports, endpoint contracts and generate desktop/src/plugins.ts and pluginEndpoints.ts', async () => {
+  const validContract = `import { ALL_MODES, MAIN_ONLY, booleanSchema, voidSchema, type EndpointSpec } from '@workspace/desktop-contract/contract/schema';
+export const desktopEndpoints = {
+  ping: {
+    name: 'shellfeat.ping',
+    channel: 'desktop:plugin:shellfeat:ping',
+    kind: 'call',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: voidSchema,
+    result: booleanSchema,
+    fallback: false,
+  },
+} as const satisfies Record<string, EndpointSpec<unknown, unknown>>;`;
+
+  const repo = makeHostRepo(
+    'desktop-plugin-',
+    {
+      'spec/languages.json': '[]',
+      'desktop/package.json': JSON.stringify({ devDependencies: { '@workspace/desktop-contract': 'link:../packages/desktop-contract' } }),
+      'plugins/shellfeat/manifest.json': JSON.stringify({ id: 'shellfeat', order: 1, desktop: true }),
+      'plugins/shellfeat/desktop/index.ts':
+        "import type { DesktopPlugin } from '../../../desktop/src/pluginHost';\nexport const desktopPlugin: DesktopPlugin = { id: 'shellfeat', install() {} };",
+      'plugins/shellfeat/desktop/contract.ts': validContract,
+    },
+    { dirs: ['backend/kernel/config/keybindings', 'renderer/src/i18n', 'renderer/src/core', 'desktop/src'] },
+  );
+  await generate(repo.root, false);
+  await generate(repo.root, true);
+  const generated = repo.read('desktop/src/plugins.ts');
+  const endpoints = repo.read('desktop/src/pluginEndpoints.ts');
+  expect(generated).toContain("import { desktopPlugin as desktop_shellfeat } from '../../plugins/shellfeat/desktop/index'");
+  expect(generated).toContain("export { builtinDesktopPluginEndpoints } from './pluginEndpoints'");
+  expect(generated).toContain('builtinDesktopPlugins: readonly DesktopPlugin[] = [desktop_shellfeat]');
+  expect(endpoints).toContain("import { desktopEndpoints as endpoints_shellfeat } from '../../plugins/shellfeat/desktop/contract'");
+  expect(endpoints).toContain('shellfeat: endpoints_shellfeat');
+
+  // Out-of-namespace channels, core channel collisions, duplicate names/channels,
+  // missing call result schemas and unsafe imports in desktop/contract.ts are rejected.
+  for (const [bad, pattern] of [
+    [validContract.replace('desktop:plugin:shellfeat:ping', 'desktop:plugin:other:ping'), 'outside namespace'],
+    [validContract.replace('desktop:plugin:shellfeat:ping', 'desktop:metrics'), 'collides with core'],
+    [validContract.replace("name: 'shellfeat.ping'", "name: 'metrics.sample'"), 'collides with core'],
+    [validContract.replace("name: 'shellfeat.ping'", "name: 'other.ping'"), "must be 'shellfeat.ping'"],
+    [
+      validContract.replace(
+        'ping: {',
+        "ping: { name: 'shellfeat.ping', channel: 'desktop:plugin:shellfeat:ping', kind: 'send', params: voidSchema },\n  ping: {",
+      ),
+      'duplicate desktop plugin endpoint key',
+    ],
+    [
+      validContract.replace(
+        'ping: {',
+        "pong: { name: 'shellfeat.pong', channel: 'desktop:plugin:shellfeat:ping', kind: 'send', params: voidSchema },\n  ping: {",
+      ),
+      'duplicate desktop plugin channel',
+    ],
+    [validContract.replace('result: booleanSchema,', ''), 'requires result schema'],
+    ["import fs from 'node:fs';\n" + validContract, 'invalid desktop plugin contract import'],
+  ] as const) {
+    repo.write('plugins/shellfeat/desktop/contract.ts', bad);
+    expect(() => discover(repo.root), pattern).toThrow(pattern);
+  }
+  repo.write('plugins/shellfeat/desktop/contract.ts', validContract);
+
+  repo.write('plugins/shellfeat/desktop/index.ts', "import '../../../renderer/src/host';");
+  expect(() => discover(repo.root)).toThrow('invalid desktop plugin import');
+  repo.write('plugins/shellfeat/desktop/index.ts', "import '../../../desktop/src/main/state';");
+  expect(() => discover(repo.root)).toThrow('invalid desktop plugin import');
+  repo.write('plugins/shellfeat/desktop/index.ts', "import '../../other/desktop/index';");
+  expect(() => discover(repo.root)).toThrow('invalid desktop plugin import');
+
+  repo.write('plugins/shellfeat/manifest.json', JSON.stringify({ id: 'shellfeat', order: 1, operation: 'files' }));
+  repo.write('plugins/shellfeat/hub/index.ts', 'export const shellfeatFeature = () => ({});');
+  expect(() => discover(repo.root)).toThrow('undeclared desktop contribution');
+
+  // With zero desktop plugins in the catalog, generated plugin tables stay empty
+  // (removing inspection requires no core edits).
+  const emptyRepo = makeHostRepo(
+    'desktop-empty-',
+    { 'spec/languages.json': '[]' },
+    { dirs: ['backend/kernel/config/keybindings', 'renderer/src/i18n', 'renderer/src/core', 'desktop/src'] },
+  );
+  await generate(emptyRepo.root, false);
+  await generate(emptyRepo.root, true);
+  expect(emptyRepo.read('desktop/src/plugins.ts')).toContain('builtinDesktopPlugins: readonly DesktopPlugin[] = []');
+  expect(emptyRepo.read('desktop/src/pluginEndpoints.ts')).toContain('builtinDesktopPluginEndpoints: PluginEndpointRegistry = {}');
 });

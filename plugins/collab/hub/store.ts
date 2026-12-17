@@ -293,6 +293,10 @@ export class CollabStore {
     return sessionsStore.pruneClosedSessions(this.ctx, this.ctx.now() - MESSAGE_RETENTION_MS);
   }
 
+  oldestClosedSessionAt(): number | undefined {
+    return sessionsStore.oldestClosedSessionAt(this.ctx);
+  }
+
   pruneExpiredMessages(): number {
     return messagesStore.pruneExpiredMessages(this.ctx);
   }
@@ -371,6 +375,7 @@ export class CollabStore {
   }
 
   forgetNode(nodeId: string): void {
+    sessionsStore.forgetNodeObjects(this.ctx, nodeId);
     configsStore.forgetNode(this.ctx, nodeId);
   }
 }

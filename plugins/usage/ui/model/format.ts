@@ -95,7 +95,7 @@ export function money(v: number): string {
 }
 
 export function spendText(value: number, partial: boolean) {
-  return partial ? (value > 0 ? '≥' + money(value) : '—') : money(value);
+  return partial ? (value > 0 ? '≥' + money(value) : t('usage.cost.unknown')) : money(value);
 }
 
 export function tokens(n: number): string {

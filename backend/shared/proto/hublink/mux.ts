@@ -37,7 +37,6 @@ export const DEFAULT_BULK_STREAM_WINDOW = 4 * 1024 * 1024; // 4 MiB
 export const DEFAULT_MAX_STREAM_RECV_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const DEFAULT_MAX_SESSION_RECV_BYTES = 64 * 1024 * 1024; // 64 MiB
 export const DEFAULT_MAX_SESSION_REASSEMBLY_BYTES = 32 * 1024 * 1024; // 32 MiB
-export const DEFAULT_MAX_PRE_OPEN_CANCELS = 1024;
 export const DEFAULT_MAX_CONCURRENT_STREAMS = 1024;
 export const DEFAULT_MAX_OUT_OF_ORDER_IDS = 65536;
 
@@ -62,8 +61,6 @@ export interface MuxOptions {
   readonly maxSessionRecvBytes?: number;
   /** Maximum session-wide partial reassembly bytes across all streams (default 32 MiB). */
   readonly maxSessionReassemblyBytes?: number;
-  /** Bounded cap on pre-open cancel table (default 1024). */
-  readonly maxPreOpenCancels?: number;
   /** Maximum concurrent open streams (default 1024). */
   readonly maxConcurrentStreams?: number;
   /** On single-pipe transports, max bulk frames flushed synchronously before yielding (default 2). */
@@ -121,7 +118,6 @@ export interface MuxStream {
 export interface MuxStats {
   readonly openStreams: number;
   readonly openingStreams: number;
-  readonly preOpenCancels: number;
   readonly sessionReassemblyBytes: number;
   readonly sessionRecvBytes: number;
   readonly framesSent: Record<LaneClass, number>;
@@ -220,6 +216,94 @@ class StreamNotice<Args extends unknown[]> {
   }
 }
 
+export type MuxState =
+  | { readonly phase: 'open' }
+  | { readonly phase: 'closing'; readonly reason: string; readonly timer: ReturnType<typeof setTimeout> }
+  | { readonly phase: 'closed'; readonly reason: string };
+
+export function createMuxState(): MuxState {
+  return { phase: 'open' };
+}
+
+export function beginMuxClosing(
+  state: MuxState,
+  reason: string,
+  timer: ReturnType<typeof setTimeout>,
+): { readonly state: MuxState; readonly started: boolean } {
+  if (state.phase !== 'open') return { state, started: false };
+  return { state: { phase: 'closing', reason, timer }, started: true };
+}
+
+export function closeMuxState(
+  state: MuxState,
+  reason: string,
+): { readonly state: MuxState; readonly closed: boolean; readonly timer?: ReturnType<typeof setTimeout> } {
+  if (state.phase === 'closed') return { state, closed: false };
+  const timer = state.phase === 'closing' ? state.timer : undefined;
+  return { state: { phase: 'closed', reason }, closed: true, timer };
+}
+
+export type MuxStreamLocalState = 'open' | 'closing' | 'ended';
+export type MuxStreamRemoteState = 'open' | 'draining' | 'ended';
+
+/** Mutually exclusive lifecycle states of a single MuxStream.
+ * While `active`, `local` and `remote` are never both `'ended'`; the moment
+ * both directions finish and drain, the stream transitions directly to `closed`. */
+export type MuxStreamState =
+  | { readonly phase: 'active'; readonly local: MuxStreamLocalState; readonly remote: MuxStreamRemoteState }
+  | { readonly phase: 'closed' }
+  | { readonly phase: 'cancelled'; readonly code: CancelCodeValue; readonly reason: string };
+
+export function createMuxStreamState(): MuxStreamState {
+  return { phase: 'active', local: 'open', remote: 'open' };
+}
+
+export function queueStreamLocalFin(state: MuxStreamState): MuxStreamState {
+  if (state.phase !== 'active' || state.local !== 'open') return state;
+  return { phase: 'active', local: 'closing', remote: state.remote };
+}
+
+export function completeStreamLocalFin(state: MuxStreamState): { readonly state: MuxStreamState; readonly retired: boolean } {
+  if (state.phase !== 'active' || state.local === 'ended') return { state, retired: false };
+  if (state.remote === 'ended') return { state: { phase: 'closed' }, retired: true };
+  return { state: { phase: 'active', local: 'ended', remote: state.remote }, retired: false };
+}
+
+export function markStreamRemoteFin(
+  state: MuxStreamState,
+  hasBufferedRecv: boolean,
+): { readonly state: MuxStreamState; readonly emitEnd: boolean; readonly retired: boolean } {
+  if (state.phase !== 'active' || state.remote !== 'open') return { state, emitEnd: false, retired: false };
+  if (hasBufferedRecv) {
+    return { state: { phase: 'active', local: state.local, remote: 'draining' }, emitEnd: false, retired: false };
+  }
+  if (state.local === 'ended') {
+    return { state: { phase: 'closed' }, emitEnd: true, retired: true };
+  }
+  return { state: { phase: 'active', local: state.local, remote: 'ended' }, emitEnd: true, retired: false };
+}
+
+export function completeStreamRemoteDrain(state: MuxStreamState): {
+  readonly state: MuxStreamState;
+  readonly emitEnd: boolean;
+  readonly retired: boolean;
+} {
+  if (state.phase !== 'active' || state.remote !== 'draining') return { state, emitEnd: false, retired: false };
+  if (state.local === 'ended') {
+    return { state: { phase: 'closed' }, emitEnd: true, retired: true };
+  }
+  return { state: { phase: 'active', local: state.local, remote: 'ended' }, emitEnd: true, retired: false };
+}
+
+export function cancelMuxStreamState(
+  state: MuxStreamState,
+  code: CancelCodeValue,
+  reason: string,
+): { readonly state: MuxStreamState; readonly cancelled: boolean } {
+  if (state.phase !== 'active') return { state, cancelled: false };
+  return { state: { phase: 'cancelled', code, reason }, cancelled: true };
+}
+
 class MuxStreamImpl implements MuxStream {
   readonly id: number;
   readonly kind: StreamKind;
@@ -239,12 +323,10 @@ class MuxStreamImpl implements MuxStream {
   private peerCredit: bigint;
   private bytesSent = 0n;
 
-  private localEnded = false;
-  private remoteEnded = false;
+  private state: MuxStreamState = createMuxStreamState();
   private readonly endNotice = new StreamNotice<[]>();
   private readonly cancellation = new StreamNotice<[CancelCodeValue, string]>();
   private paused?: { bypass?: (msg: Uint8Array, aux: number) => boolean };
-  inReadyQueue = false;
 
   private messageHandler?: (msg: Uint8Array, aux: number) => void;
 
@@ -275,21 +357,13 @@ class MuxStreamImpl implements MuxStream {
    * holds the stream (called on responder accept for bulk-receiving streams). */
   advertiseExpandedWindow(): void {
     const target = BigInt(this.recvWindow);
-    if (this.cancelled || this.remoteEnded || target <= this.advertisedCredit) return;
+    if (this.state.phase !== 'active' || this.state.remote !== 'open' || target <= this.advertisedCredit) return;
     this.advertisedCredit = target;
     this.mux._sendControlFrame(encodeFrame(FrameType.CREDIT, 0, this.id, 0, encodeCreditPayload(target)));
   }
 
   get closed(): boolean {
-    return this.cancelled || this.bothEnded;
-  }
-
-  private get cancelled(): boolean {
-    return this.cancellation.settled;
-  }
-
-  private get bothEnded(): boolean {
-    return this.localEnded && this.remoteEnded && this.outbound.length === 0 && this.recvQueue.length === 0;
+    return this.state.phase !== 'active';
   }
 
   get recvBufferedBytes(): number {
@@ -297,11 +371,11 @@ class MuxStreamImpl implements MuxStream {
   }
 
   private get canSend(): boolean {
-    return !this.cancelled && !this.localEnded && !this.mux.closed;
+    return this.state.phase === 'active' && this.state.local === 'open' && !this.mux.closed;
   }
 
   private enqueue(item: OutboundItem): void {
-    if (item.fin) this.localEnded = true;
+    if (item.fin) this.state = queueStreamLocalFin(this.state);
     this.outbound.push(item);
     this.mux._enqueueReadyStream(this);
   }
@@ -333,22 +407,22 @@ class MuxStreamImpl implements MuxStream {
   }
 
   cancel(code: CancelCodeValue = CancelCode.CANCELLED, reason = ''): void {
-    if (this.cancelled) return;
+    if (this.state.phase !== 'active') return;
     this.mux._cancelStream(this, code, reason, true);
   }
 
   onMessage(fn: (msg: Uint8Array, aux: number) => void): void {
-    if (this.cancelled) return;
+    if (this.state.phase !== 'active') return;
     this.messageHandler = fn;
     if (!this.paused) this.drainRecvQueue();
   }
 
   pause(bypass?: (msg: Uint8Array, aux: number) => boolean): void {
-    if (!this.cancelled) this.paused = { bypass };
+    if (this.state.phase === 'active') this.paused = { bypass };
   }
 
   resume(): void {
-    if (!this.paused) return;
+    if (!this.paused || this.state.phase !== 'active') return;
     this.paused = undefined;
     this.drainRecvQueue();
   }
@@ -363,13 +437,13 @@ class MuxStreamImpl implements MuxStream {
 
   hasSendableFrame(): boolean {
     const head = this.outbound[0];
-    return !!head && !this.cancelled && (head.kind === 'open' || !head.data.byteLength || this.bytesSent < this.peerCredit);
+    return !!head && this.state.phase === 'active' && (head.kind === 'open' || !head.data.byteLength || this.bytesSent < this.peerCredit);
   }
 
   /** Only DATA bytes consume credit. OPEN and an empty FIN can always advance. */
   popNextFrame(maxPayload: number): Uint8Array | null {
     const head = this.outbound[0];
-    if (!head || this.cancelled) return null;
+    if (!head || this.state.phase !== 'active') return null;
     const type = head.kind === 'open' ? FrameType.OPEN : FrameType.DATA;
     const { data, offset } = head;
     let take = Math.min(maxPayload, data.byteLength - offset);
@@ -385,25 +459,34 @@ class MuxStreamImpl implements MuxStream {
 
     this.outbound.shift();
     const frame = encodeFrame(type, head.fin ? FrameFlag.FIN : 0, this.id, head.aux, payload);
+    if (head.fin) {
+      const res = completeStreamLocalFin(this.state);
+      this.state = res.state;
+      if (res.retired) this.mux._retireStream(this.id);
+    }
     head.resolve?.();
-    this.checkBothEnded();
     return frame;
   }
 
   /** Updates cumulative monotonic peer credit; returns true if stream became sendable. */
   applyPeerCredit(cumulative: bigint): boolean {
-    if (this.cancelled || cumulative <= this.peerCredit) return false;
+    if (this.state.phase !== 'active' || cumulative <= this.peerCredit) return false;
     this.peerCredit = cumulative;
     return this.hasSendableFrame();
   }
 
   /** Handles an incoming DATA frame on this stream. */
   handleData(frame: DecodedFrame): void {
-    if (this.cancelled || this.remoteEnded) return;
+    if (this.state.phase !== 'active' || this.state.remote !== 'open') return;
     const payload = frame.payload;
     const len = payload.byteLength;
     const more = (frame.flags & FrameFlag.MORE) !== 0;
     const fin = (frame.flags & FrameFlag.FIN) !== 0;
+
+    if (more && fin) {
+      this.mux._cancelStream(this, CancelCode.PROTOCOL_ERROR, 'data frame cannot set both MORE and FIN', true);
+      return;
+    }
 
     // Pure FIN (0-byte end-of-stream) when not mid-fragment
     if (!more && fin && len === 0 && !this.partial) {
@@ -480,7 +563,7 @@ class MuxStreamImpl implements MuxStream {
 
     if (!willBuffer && this.messageHandler) {
       this.consumedBytes += BigInt(msg.byteLength);
-      this.maybeSendCredit(this.consumedBytes + BigInt(this.recvWindow));
+      if (!fin) this.maybeSendCredit(this.consumedBytes + BigInt(this.recvWindow));
       this.messageHandler?.(msg, aux);
     } else {
       this.recvQueue.push({ data: msg, aux });
@@ -492,7 +575,7 @@ class MuxStreamImpl implements MuxStream {
   }
 
   private drainRecvQueue(): void {
-    while (!this.paused && !this.cancelled && this.messageHandler && this.recvQueue.length > 0) {
+    while (!this.paused && this.state.phase === 'active' && this.messageHandler && this.recvQueue.length > 0) {
       const item = this.recvQueue.shift()!;
       this.recvBuffered -= item.data.byteLength;
       this.mux._addRecvBytes(-item.data.byteLength);
@@ -500,11 +583,11 @@ class MuxStreamImpl implements MuxStream {
       this.maybeSendCredit(this.consumedBytes + BigInt(this.recvWindow));
       this.messageHandler?.(item.data, item.aux);
     }
-    this.finishRemoteIfDrained();
+    if (this.recvQueue.length === 0) this.finishRemoteDrain();
   }
 
   private maybeSendCredit(desired: bigint): void {
-    if (this.cancelled || this.remoteEnded) return;
+    if (this.state.phase !== 'active' || this.state.remote !== 'open') return;
     if (desired <= this.advertisedCredit) return;
     const threshold = BigInt(Math.max(1, this.recvWindow >>> 1));
     const remaining = this.advertisedCredit - this.receivedBytes;
@@ -516,23 +599,27 @@ class MuxStreamImpl implements MuxStream {
   }
 
   private markRemoteEnded(): void {
-    this.remoteEnded = true;
-    this.finishRemoteIfDrained();
+    const res = markStreamRemoteFin(this.state, this.recvQueue.length > 0);
+    if (res.state === this.state) return;
+    this.state = res.state;
+    if (res.retired) this.mux._retireStream(this.id);
+    if (res.emitEnd) this.endNotice.emit();
   }
 
-  private finishRemoteIfDrained(): void {
-    if (!this.remoteEnded || this.recvQueue.length || this.endNotice.settled) return;
+  private finishRemoteDrain(): void {
+    const res = completeStreamRemoteDrain(this.state);
+    if (!res.emitEnd) return;
+    this.state = res.state;
+    if (res.retired) this.mux._retireStream(this.id);
     this.endNotice.emit();
-    this.checkBothEnded();
   }
 
-  private checkBothEnded(): void {
-    if (!this.cancelled && this.bothEnded) this.mux._retireStream(this.id);
-  }
-
-  /** Internal teardown on cancel or session close: frees all buffers immediately. */
-  _terminate(code: CancelCodeValue, reason: string): void {
-    if (this.cancelled) return;
+  /** Atomically transitions `active -> cancelled`, frees all buffers, and
+   * returns the deferred notification callback (or null if already terminal). */
+  _prepareTerminate(code: CancelCodeValue, reason: string): (() => void) | null {
+    const res = cancelMuxStreamState(this.state, code, reason);
+    if (!res.cancelled) return null;
+    this.state = res.state;
     this.endNotice.discard();
     this.messageHandler = undefined;
     this.paused = undefined;
@@ -543,11 +630,12 @@ class MuxStreamImpl implements MuxStream {
       this.recvQueue.length = 0;
       this.recvBuffered = 0;
     }
-    const err = new Error(reason ? `stream cancelled (${code}): ${reason}` : `stream cancelled (${code})`);
-    for (const item of this.outbound.splice(0)) {
-      item.reject?.(err);
-    }
-    this.cancellation.emit(code, reason);
+    const pendingOutbound = this.outbound.splice(0);
+    return () => {
+      const err = new Error(reason ? `stream cancelled (${code}): ${reason}` : `stream cancelled (${code})`);
+      for (const item of pendingOutbound) item.reject?.(err);
+      this.cancellation.emit(code, reason);
+    };
   }
 }
 
@@ -562,7 +650,6 @@ export class Multiplexer {
   readonly maxStreamRecvBytes: number;
   readonly maxSessionRecvBytes: number;
   readonly maxSessionReassemblyBytes: number;
-  readonly maxPreOpenCancels: number;
   readonly maxConcurrentStreams: number;
 
   private readonly transport: Transport;
@@ -579,7 +666,6 @@ export class Multiplexer {
 
   private readonly streams = new Map<number, MuxStreamImpl>();
   private readonly openingStreams = new Map<number, Fragments>();
-  private readonly preOpenCancels = new Set<number>();
 
   private sessionMessage?: Fragments;
 
@@ -587,10 +673,10 @@ export class Multiplexer {
   private sessionRecvBytes = 0;
 
   private readonly controlFrames: Uint8Array[] = [];
-  private readonly readyStreams: Record<LaneClass, MuxStreamImpl[]> = {
-    control: [],
-    events: [],
-    bulk: [],
+  private readonly readyStreams: Record<LaneClass, Set<MuxStreamImpl>> = {
+    control: new Set(),
+    events: new Set(),
+    bulk: new Set(),
   };
   // Shared pipes use one writer for all lanes. Independent lanes can
   // keep draining while another writer waits for transport credit.
@@ -610,7 +696,7 @@ export class Multiplexer {
   private readonly framesSent: Record<LaneClass, number> = { control: 0, events: 0, bulk: 0 };
   private readonly framesRecv: Record<LaneClass, number> = { control: 0, events: 0, bulk: 0 };
 
-  private _closed = false;
+  private state: MuxState = createMuxState();
 
   constructor(transport: Transport, opts: MuxOptions) {
     this.transport = transport;
@@ -628,7 +714,6 @@ export class Multiplexer {
     this.maxStreamRecvBytes = opts.maxStreamRecvBytes ?? DEFAULT_MAX_STREAM_RECV_BYTES;
     this.maxSessionRecvBytes = opts.maxSessionRecvBytes ?? DEFAULT_MAX_SESSION_RECV_BYTES;
     this.maxSessionReassemblyBytes = opts.maxSessionReassemblyBytes ?? DEFAULT_MAX_SESSION_REASSEMBLY_BYTES;
-    this.maxPreOpenCancels = opts.maxPreOpenCancels ?? DEFAULT_MAX_PRE_OPEN_CANCELS;
     this.maxConcurrentStreams = opts.maxConcurrentStreams ?? DEFAULT_MAX_CONCURRENT_STREAMS;
     this.singlePipeBulkBurst = Math.max(1, opts.singlePipeBulkBurst ?? 2);
 
@@ -646,14 +731,13 @@ export class Multiplexer {
   }
 
   get closed(): boolean {
-    return this._closed;
+    return this.state.phase === 'closed';
   }
 
   stats(): MuxStats {
     return {
       openStreams: this.streams.size,
       openingStreams: this.openingStreams.size,
-      preOpenCancels: this.preOpenCancels.size,
       sessionReassemblyBytes: this.sessionReassemblyBytes,
       sessionRecvBytes: this.sessionRecvBytes,
       framesSent: { ...this.framesSent },
@@ -667,10 +751,26 @@ export class Multiplexer {
     return Math.max(this.initialStreamWindow, Math.min(this.bulkStreamWindow, safeBulkCap));
   }
 
+  private registerStream(
+    id: number,
+    kind: StreamKind,
+    sendLane: LaneClass,
+    recvLane: LaneClass,
+    openPayload: Uint8Array,
+    recvWindow: number,
+    remoteEnded: boolean,
+  ): MuxStreamImpl {
+    const stream = new MuxStreamImpl(this, id, kind, sendLane, recvLane, openPayload, this.initialStreamWindow, recvWindow, remoteEnded);
+    this.streams.set(id, stream);
+    return stream;
+  }
+
   /** Opens a new outbound stream with fixed direction lanes for kind. */
   openStream(opts: OpenStreamOptions = {}): MuxStream {
-    if (this._closed) throw new Error('multiplexer closed');
-    if (this.streams.size >= this.maxConcurrentStreams) {
+    if (this.state.phase !== 'open') {
+      throw new Error(this.state.phase === 'closing' ? 'multiplexer closing' : 'multiplexer closed');
+    }
+    if (this.streams.size + this.openingStreams.size >= this.maxConcurrentStreams) {
       throw new Error(`max concurrent streams (${this.maxConcurrentStreams}) reached`);
     }
     const kind = opts.kind ?? 'request';
@@ -684,22 +784,25 @@ export class Multiplexer {
     this.nextStreamId += 2;
 
     const recvWindow = this.recvWindowFor(lanes.resp);
-    const stream = new MuxStreamImpl(this, id, kind, lanes.init, lanes.resp, payload, this.initialStreamWindow, recvWindow, false);
-    this.streams.set(id, stream);
+    const stream = this.registerStream(id, kind, lanes.init, lanes.resp, payload, recvWindow, false);
     stream.enqueueOpen(encodeOpenAux(kind, lanes), payload, opts.fin ?? false);
     return stream;
   }
 
   /** Sends a session-level control message (streamId=0) on the control lane. */
   sendSessionMessage(msg: Uint8Array): void {
-    if (this._closed) throw new Error('multiplexer closed');
+    if (this.state.phase !== 'open') {
+      throw new Error(this.state.phase === 'closing' ? 'multiplexer closing' : 'multiplexer closed');
+    }
     const frames = fragmentMessage(FrameType.SESSION_MSG, 0, 0, msg, this.maxPayload, false, this.maxMessageBytes);
     for (const f of frames) this._sendControlFrame(f);
   }
 
   /** Sends a PING on the control lane and resolves with RTT in milliseconds. */
   ping(payload: Uint8Array = EMPTY, timeoutMs = 10_000): Promise<number> {
-    if (this._closed) return Promise.reject(new Error('multiplexer closed'));
+    if (this.state.phase !== 'open') {
+      return Promise.reject(new Error(this.state.phase === 'closing' ? 'multiplexer closing' : 'multiplexer closed'));
+    }
     if (payload.byteLength > 64) return Promise.reject(new RangeError('ping payload exceeds 64 bytes'));
     const seq = this.nextPingId++;
     if (this.nextPingId > 0xffffffff) this.nextPingId = 1;
@@ -723,43 +826,71 @@ export class Multiplexer {
    * transport that drops what it still holds on close (a WebRTC
    * DataChannel) ends; the peer closes when the frame arrives. */
   goaway(code = 0, reason = 'goaway', graceMs = 0): void {
-    if (this._closed) return;
+    if (this.state.phase !== 'open') return;
     this._sendControlFrame(encodeFrame(FrameType.GOAWAY, 0, 0, this.lastAcceptedPeerStreamId, encodeGoawayPayload(code, reason)));
+    if (this.state.phase !== 'open') return;
     if (graceMs <= 0) {
       this.close(reason);
       return;
     }
     const timer = setTimeout(() => this.close(reason), graceMs);
     (timer as { unref?: () => void }).unref?.();
+    const res = beginMuxClosing(this.state, reason, timer);
+    if (res.started) this.state = res.state;
+    else clearTimeout(timer);
   }
 
   /** Closes the multiplexer and underlying transport immediately. */
   close(reason = 'closed'): void {
-    if (this._closed) return;
-    this._closed = true;
+    const res = closeMuxState(this.state, reason);
+    if (!res.closed) return;
+    this.state = res.state;
+    if (res.timer !== undefined) clearTimeout(res.timer);
 
     const active = [...this.streams.values()];
     this.streams.clear();
-    for (const s of active) s._terminate(CancelCode.CANCELLED, reason);
+
+    const finishCallbacks: Array<() => void> = [];
+    for (const s of active) {
+      const finish = s._prepareTerminate(CancelCode.CANCELLED, reason);
+      if (finish) finishCallbacks.push(finish);
+    }
 
     for (const p of this.openingStreams.values()) p.release();
     this.openingStreams.clear();
-    this.preOpenCancels.clear();
     this.sessionMessage?.release();
     this.sessionMessage = undefined;
 
     this.controlFrames.length = 0;
-    for (const lane of LANE_CLASSES) this.readyStreams[lane].length = 0;
+    for (const lane of LANE_CLASSES) {
+      this.readyStreams[lane].clear();
+    }
 
     const pingErr = new Error(`multiplexer closed: ${reason}`);
-    for (const p of this.pendingPings.values()) {
+    const pings = [...this.pendingPings.values()];
+    this.pendingPings.clear();
+    for (const p of pings) {
       if (p.timer !== undefined) clearTimeout(p.timer);
       p.reject(pingErr);
     }
-    this.pendingPings.clear();
 
-    this.transport.close(reason);
-    this.onCloseCb?.(reason);
+    let firstError: unknown;
+    let hasError = false;
+    const runSafely = (fn: () => void) => {
+      try {
+        fn();
+      } catch (err) {
+        if (!hasError) {
+          firstError = err;
+          hasError = true;
+        }
+      }
+    };
+
+    for (const finish of finishCallbacks) runSafely(finish);
+    runSafely(() => this.transport.close(reason));
+    if (this.onCloseCb) runSafely(() => this.onCloseCb!(reason));
+    if (hasError) throw firstError;
   }
 
   // ---- Internal helpers used by MuxStreamImpl
@@ -781,26 +912,29 @@ export class Multiplexer {
   }
 
   _sendControlFrame(frame: Uint8Array): void {
-    if (this._closed) return;
+    if (this.state.phase === 'closed') return;
     this.controlFrames.push(frame);
     this.flush('control');
   }
 
   _enqueueReadyStream(stream: MuxStreamImpl): void {
-    if (this._closed) return;
-    if (!stream.inReadyQueue && stream.hasSendableFrame()) {
-      stream.inReadyQueue = true;
-      this.readyStreams[stream.sendLane].push(stream);
+    if (this.state.phase === 'closed') return;
+    const q = this.readyStreams[stream.sendLane];
+    if (!q.has(stream) && stream.hasSendableFrame()) {
+      q.add(stream);
     }
     this.flush(stream.sendLane);
   }
 
   _cancelStream(stream: MuxStreamImpl, code: CancelCodeValue, reason: string, sendFrame: boolean): void {
+    const finish = stream._prepareTerminate(code, reason);
+    if (!finish) return;
     this.streams.delete(stream.id);
-    if (sendFrame && !this._closed) {
+    this.readyStreams[stream.sendLane].delete(stream);
+    if (sendFrame && this.state.phase !== 'closed') {
       this._sendControlFrame(encodeFrame(FrameType.CANCEL, 0, stream.id, code, encodeCancelReason(reason)));
     }
-    stream._terminate(code, reason);
+    finish();
   }
 
   _retireStream(id: number): void {
@@ -834,20 +968,16 @@ export class Multiplexer {
   private popFromLaneQueue(lane: LaneClass): Uint8Array | null {
     const q = this.readyStreams[lane];
     let scanned = 0;
-    const total = q.length;
-    while (scanned < total && q.length > 0) {
-      const stream = q.shift()!;
+    const total = q.size;
+    while (scanned < total && q.size > 0) {
+      const stream = q.values().next().value!;
+      q.delete(stream);
       scanned++;
-      if (stream.closed || !stream.hasSendableFrame()) {
-        stream.inReadyQueue = false;
-        continue;
-      }
+      if (stream.closed || !stream.hasSendableFrame()) continue;
       const frame = stream.popNextFrame(this.maxPayload);
       if (stream.hasSendableFrame()) {
         // Round-robin: rotate stream to back of its priority queue.
-        q.push(stream);
-      } else {
-        stream.inReadyQueue = false;
+        q.add(stream);
       }
       if (frame) return frame;
     }
@@ -856,11 +986,11 @@ export class Multiplexer {
 
   private flush(hint: LaneClass): void {
     const writer = this.singlePipe ? 'control' : hint;
-    if (this._closed || this.writers[writer] !== 'ready') return;
+    if (this.state.phase === 'closed' || this.writers[writer] !== 'ready') return;
     this.writers[writer] = 'sending';
     let bulkSent = 0;
     try {
-      while (!this._closed) {
+      while (!this.closed) {
         // Control frames precede streams. A shared pipe additionally
         // prioritizes control streams and events over bulk traffic.
         let lane = writer;
@@ -868,7 +998,7 @@ export class Multiplexer {
         if (!frame && this.singlePipe) {
           lane = 'events';
           frame = this.popFromLaneQueue(lane);
-          if (!frame && this.readyStreams.bulk.length) {
+          if (!frame && this.readyStreams.bulk.size) {
             if (bulkSent >= this.singlePipeBulkBurst) {
               this.scheduleBulkContinuation();
               break;
@@ -880,7 +1010,14 @@ export class Multiplexer {
         }
         if (!frame) break;
         this.framesSent[lane]++;
-        if (!this.transport.lanes[lane].send(frame)) {
+        let ok: boolean;
+        try {
+          ok = this.transport.lanes[lane].send(frame);
+        } catch (err) {
+          this.close(err instanceof Error ? err.message : 'transport send error');
+          break;
+        }
+        if (!ok) {
           this.writers[writer] = 'blocked';
           break;
         }
@@ -891,7 +1028,7 @@ export class Multiplexer {
   }
 
   private scheduleBulkContinuation(): void {
-    if (this.bulkYieldScheduled || this._closed) return;
+    if (this.bulkYieldScheduled || this.state.phase === 'closed') return;
     this.bulkYieldScheduled = true;
     const run = () => {
       this.bulkYieldScheduled = false;
@@ -924,19 +1061,14 @@ export class Multiplexer {
     return this.peerSeenAboveWatermark.size <= DEFAULT_MAX_OUT_OF_ORDER_IDS;
   }
 
-  private recordPreOpenCancel(streamId: number): void {
-    if (this.preOpenCancels.has(streamId)) return;
-    if (this.maxPreOpenCancels <= 0) return;
-    while (this.preOpenCancels.size >= this.maxPreOpenCancels) {
-      const oldest = this.preOpenCancels.values().next().value;
-      if (oldest === undefined) break;
-      this.preOpenCancels.delete(oldest);
-    }
-    this.preOpenCancels.add(streamId);
+  private recordPeerIdSeen(id: number): boolean {
+    if (this.markPeerIdSeen(id)) return true;
+    this.close('too many out-of-order stream IDs');
+    return false;
   }
 
   private handleIncomingFrame(arrivedLane: LaneClass, raw: Uint8Array, sharedUnderlyingPipe: boolean): void {
-    if (this._closed) return;
+    if (this.state.phase === 'closed') return;
     this.framesRecv[arrivedLane]++;
     let frame: DecodedFrame;
     try {
@@ -989,83 +1121,137 @@ export class Multiplexer {
     }
   }
 
+  private discardOpening(id: number): boolean {
+    const pending = this.openingStreams.get(id);
+    if (!pending) return false;
+    pending.release();
+    this.openingStreams.delete(id);
+    return true;
+  }
+
+  /** Unified rejection path for every abnormal inbound OPEN sequence: releases
+   * any partial OPEN fragments, records the stream ID as seen (enforcing the
+   * out-of-order cap), and sends CANCEL on the control lane. */
+  private rejectOpen(id: number, code: CancelCodeValue, reason: string): void {
+    this.discardOpening(id);
+    if (!this.recordPeerIdSeen(id)) return;
+    this._sendControlFrame(encodeFrame(FrameType.CANCEL, 0, id, code, encodeCancelReason(reason)));
+  }
+
   private handleOpen(frame: DecodedFrame, arrivedLane: LaneClass, sharedUnderlyingPipe: boolean): void {
     const id = frame.streamId;
     if ((id & 1) !== this.peerParity) {
       this.close(`invalid peer streamId parity: ${id}`);
       return;
     }
+
+    const pending = this.openingStreams.get(id);
+
+    // Duplicate or stale OPEN for an already-open or already-seen stream ID
+    // (not mid-reassembly): ignore without disturbing active streams.
+    if (!pending && (this.streams.has(id) || this.hasSeenPeerId(id))) {
+      return;
+    }
+
+    if (this.state.phase !== 'open') {
+      this.rejectOpen(id, CancelCode.REFUSED, 'multiplexer closing');
+      return;
+    }
+
+    if (!this.onStreamCb) {
+      this.rejectOpen(id, CancelCode.REFUSED, 'no stream handler');
+      return;
+    }
+
     const openMeta = decodeOpenAux(frame.aux);
     if (!openMeta) {
-      this._sendControlFrame(encodeFrame(FrameType.CANCEL, 0, id, CancelCode.PROTOCOL_ERROR, encodeCancelReason('invalid open aux')));
+      this.rejectOpen(id, CancelCode.PROTOCOL_ERROR, 'invalid open aux');
       return;
     }
     if (!sharedUnderlyingPipe && openMeta.lanes.init !== arrivedLane) {
-      this._sendControlFrame(encodeFrame(FrameType.CANCEL, 0, id, CancelCode.PROTOCOL_ERROR, encodeCancelReason('open lane mismatch')));
+      this.rejectOpen(id, CancelCode.PROTOCOL_ERROR, 'open lane mismatch');
+      return;
+    }
+    if (pending && pending.aux !== frame.aux) {
+      this.rejectOpen(id, CancelCode.PROTOCOL_ERROR, 'inconsistent open aux');
       return;
     }
 
     const more = (frame.flags & FrameFlag.MORE) !== 0;
     const fin = (frame.flags & FrameFlag.FIN) !== 0;
-
-    // Pre-open cancel table hit: reject this OPEN without creating a stream.
-    if (this.preOpenCancels.has(id)) {
-      if (!more) this.preOpenCancels.delete(id);
-      this.markPeerIdSeen(id);
+    if (more && fin) {
+      this.rejectOpen(id, CancelCode.PROTOCOL_ERROR, 'open frame cannot set both MORE and FIN');
       return;
     }
 
-    const pending = this.openingStreams.get(id);
-    const reject = (code: CancelCodeValue, reason: string) => {
-      this.discardOpen(id);
-      this.markPeerIdSeen(id);
-      this._sendControlFrame(encodeFrame(FrameType.CANCEL, 0, id, code, encodeCancelReason(reason)));
-    };
-    if (!pending) {
-      if (this.streams.has(id) || this.hasSeenPeerId(id)) return;
-      if (this.streams.size + this.openingStreams.size >= this.maxConcurrentStreams)
-        return reject(CancelCode.REFUSED, 'max streams reached');
+    if (!pending && this.streams.size + this.openingStreams.size >= this.maxConcurrentStreams) {
+      this.rejectOpen(id, CancelCode.REFUSED, 'max streams reached');
+      return;
     }
+
     const len = frame.payload.byteLength;
     const total = (pending?.bytes ?? 0) + len;
-    if (total > this.maxMessageBytes) return reject(CancelCode.MESSAGE_TOO_LARGE, 'open payload too large');
-    if ((more || pending) && (this._wouldOverflowReassembly(len) || total > this.maxStreamRecvBytes || this._wouldOverflowSessionRecv(len)))
-      return reject(CancelCode.OVERFLOW, 'open reassembly overflow');
+    if (total > this.maxMessageBytes) {
+      this.rejectOpen(id, CancelCode.MESSAGE_TOO_LARGE, 'open payload too large');
+      return;
+    }
+    if (
+      (more || pending) &&
+      (this._wouldOverflowReassembly(len) || total > this.maxStreamRecvBytes || this._wouldOverflowSessionRecv(len))
+    ) {
+      this.rejectOpen(id, CancelCode.OVERFLOW, 'open reassembly overflow');
+      return;
+    }
+
     if (more) {
       const parts = pending ?? new Fragments(this, frame.aux);
       parts.append(frame.payload);
       this.openingStreams.set(id, parts);
       return;
     }
-    this.openingStreams.delete(id);
-    const meta = pending ? decodeOpenAux(pending.aux)! : openMeta;
-    this.finishAcceptStream(id, meta.kind, meta.lanes, pending?.finish(frame.payload) ?? frame.payload.slice(), fin);
-  }
 
-  private discardOpen(id: number) {
-    this.openingStreams.get(id)?.release();
     this.openingStreams.delete(id);
+    const payload = pending ? pending.finish(frame.payload) : frame.payload.slice();
+    this.finishAcceptStream(id, openMeta.kind, openMeta.lanes, payload, fin);
   }
 
   private finishAcceptStream(id: number, kind: StreamKind, lanes: StreamLanes, openPayload: Uint8Array, fin: boolean): void {
-    if (!this.markPeerIdSeen(id)) {
-      this.close('too many out-of-order stream IDs');
-      return;
-    }
+    if (!this.recordPeerIdSeen(id)) return;
     if (id > this.lastAcceptedPeerStreamId) this.lastAcceptedPeerStreamId = id;
     // Responder sends on lanes.resp and receives on lanes.init.
     const recvWindow = this.recvWindowFor(lanes.init);
-    const stream = new MuxStreamImpl(this, id, kind, lanes.resp, lanes.init, openPayload, this.initialStreamWindow, recvWindow, fin);
-    this.streams.set(id, stream);
+    const stream = this.registerStream(id, kind, lanes.resp, lanes.init, openPayload, recvWindow, fin);
     if (!fin && recvWindow > this.initialStreamWindow) {
       stream.advertiseExpandedWindow();
     }
-    this.onStreamCb?.(stream);
+    // Advertising credit can synchronously close the mux if the transport fails.
+    if (this.state.phase === 'closed' || stream.closed) return;
+    this.invokeStreamHandler(stream);
+  }
+
+  private invokeStreamHandler(stream: MuxStreamImpl): void {
+    try {
+      const ret = this.onStreamCb!(stream) as unknown;
+      if (
+        ret !== null &&
+        (typeof ret === 'object' || typeof ret === 'function') &&
+        typeof (ret as PromiseLike<unknown>).then === 'function'
+      ) {
+        void (ret as PromiseLike<unknown>).then(undefined, () => {
+          if (!stream.closed) this._cancelStream(stream, CancelCode.CANCELLED, 'stream handler error', true);
+        });
+      }
+    } catch {
+      if (!stream.closed) this._cancelStream(stream, CancelCode.CANCELLED, 'stream handler error', true);
+    }
   }
 
   private handleData(frame: DecodedFrame, arrivedLane: LaneClass, sharedUnderlyingPipe: boolean): void {
     const stream = this.streams.get(frame.streamId);
     if (!stream) {
+      if (this.openingStreams.has(frame.streamId)) {
+        this.rejectOpen(frame.streamId, CancelCode.PROTOCOL_ERROR, 'data before open complete');
+      }
       // Drop frames arriving after cancel or for unknown/retired streams.
       return;
     }
@@ -1087,15 +1273,16 @@ export class Multiplexer {
       return;
     }
 
-    if (this.openingStreams.has(id)) {
-      this.discardOpen(id);
-      this.markPeerIdSeen(id);
+    if (this.discardOpening(id)) {
+      this.recordPeerIdSeen(id);
       return;
     }
 
-    // Cancel arrived before OPEN (cross-lane reordering): record in bounded table.
+    // Cancel arrived before OPEN (cross-lane reordering or OPEN dropped before
+    // send): mark the peer stream ID seen so late OPEN/continuation frames are
+    // ignored and the peer ID watermark can advance past this hole.
     if ((id & 1) === this.peerParity && !this.hasSeenPeerId(id)) {
-      this.recordPreOpenCancel(id);
+      this.recordPeerIdSeen(id);
     }
   }
 

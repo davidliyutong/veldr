@@ -18,7 +18,7 @@ import registry from '../../../../spec/generated/registry.json';
 import { useKeys } from '../../commands/keybindings';
 import { commandEnabled, handleKey, runCommand } from '../../commands/keymap';
 import { useStore } from '../../state/store';
-import { splitLayout as layout } from '../splitLayout';
+import { splitLayout as layout } from '../layoutFixtures';
 import { undoToast } from '@workspace/ui/toast';
 import {
   canUndo,

@@ -3,7 +3,7 @@
 // (on, the field is set aside and the column saved as NULL).
 import { useRef, type FormEvent, type ReactNode } from 'react';
 import { locale, t } from '@host/i18n';
-import { Engine, valueToInput, type DbColumn, type DbEngine } from './api';
+import { ColumnWriteMode, Engine, valueToInput, type DbColumn, type DbEngine } from './api';
 import { DbDialog, SaveActions } from './Dialog';
 import { EditorMode, type RowEditorState, type RowField } from './model';
 import { KeyIcon } from './parts';
@@ -15,8 +15,8 @@ const MONGO_ID = '_id';
 function isEditorDirty(start: Record<string, RowField>, now: Record<string, RowField>): boolean {
   for (const key of Object.keys(now)) {
     const cur = now[key];
-    if (!cur || cur.truncated) continue;
-    if (cur.loaded) {
+    if (!cur || cur.kind === 'truncated') continue;
+    if (cur.kind === 'loaded') {
       const baseNull = cur.loadedValue === null || cur.loadedValue === undefined;
       const baseText = valueToInput(cur.loadedValue);
       if (cur.isNull !== baseNull || (!cur.isNull && cur.text !== baseText)) return true;
@@ -45,17 +45,18 @@ export function RowEditorDialog({
   saving: boolean;
   /** Shown above the fields: the conflict of the last save. */
   notice?: ReactNode;
-  onField(column: string, field: RowField): void;
+  onField(column: string, patch: { text: string; isNull: boolean }): void;
   /** Fetches the full value of a truncated cell so it becomes editable. */
   onLoadFull?(column: string): void;
   onSubmit(e: FormEvent<HTMLFormElement>): void;
   onClose(): void;
 }) {
   const title = t(editor.mode === EditorMode.Insert ? 'databases.rows.add' : 'databases.rows.edit');
-  const fixed = (c: DbColumn) => editor.mode === EditorMode.Edit && engine === Engine.MongoDB && c.name === MONGO_ID;
+  const fixed = (c: DbColumn) =>
+    editor.mode === EditorMode.Edit && (c.writeMode === ColumnWriteMode.InsertOnly || (engine === Engine.MongoDB && c.name === MONGO_ID));
   const firstFree = columns.find((c) => {
     const f = editor.fields[c.name];
-    return !(f?.isNull ?? false) && !f?.truncated && !fixed(c);
+    return (!f || (!f.isNull && f.kind !== 'truncated')) && !fixed(c);
   })?.name;
   const start = useRef(editor.fields);
   return (
@@ -70,10 +71,10 @@ export function RowEditorDialog({
       {notice}
       <div className="dialog-body db-row-fields">
         {columns.map((c) => {
-          const field = editor.fields[c.name] ?? { text: '', isNull: false };
+          const field: RowField = editor.fields[c.name] ?? { kind: 'plain', text: '', isNull: false };
           const id = `db-field-${c.name}`;
-          const isTruncated = !!field.truncated;
-          const truncBytes = field.truncated?.byteLength.toLocaleString(locale);
+          const isTruncated = field.kind === 'truncated';
+          const truncBytes = isTruncated ? field.truncated.byteLength.toLocaleString(locale) : undefined;
           return (
             <div key={c.name} className="db-row-field">
               <label htmlFor={id} className="db-row-label">
@@ -97,7 +98,7 @@ export function RowEditorDialog({
                     value={field.text}
                     onChange={(e) => {
                       if (isTruncated) return;
-                      onField(c.name, { ...field, text: e.target.value, isNull: false });
+                      onField(c.name, { text: e.target.value, isNull: false });
                     }}
                   />
                   {c.nullable && (
@@ -114,14 +115,14 @@ export function RowEditorDialog({
                         }
                         onChange={(isNull) => {
                           if (isTruncated) return;
-                          onField(c.name, { ...field, text: field.text, isNull });
+                          onField(c.name, { text: field.text, isNull });
                         }}
                       />
                       <span aria-hidden>{t('databases.rows.null')}</span>
                     </label>
                   )}
                 </div>
-                {field.truncated && (
+                {field.kind === 'truncated' && (
                   <div className="db-row-truncated">
                     <Badge className="db-badge">{t('databases.rows.truncated', { n: truncBytes ?? '' })}</Badge>
                     {onLoadFull && (

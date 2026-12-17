@@ -7,12 +7,16 @@
 
 import { fillInput } from '@workspace/ui/testing/input';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act } from 'react';
+import { act, createElement } from 'react';
 import * as L from '@host/layout';
+import { useDetachedTabs } from '@host/detachedWindow';
+import { FakeHub, readyMachine, settle } from '@test/hub';
+import { layoutOf, viewTab, workspaceOf } from '@test/layout';
+import { withTestRoot } from '@test/teardown';
 import { flushNativeViews, resetNativeViews } from '@host/nativeViews';
 import { resetFindTargets } from '@host/findTarget';
 import { useKeys, type Binding } from '../../../../renderer/src/commands/keybindings';
-import { KEEPALIVE_MS, collectBrowserShortcuts } from '../BrowserLayer';
+import { BrowserLayer, KEEPALIVE_MS, collectBrowserShortcuts } from '../BrowserLayer';
 import { frameKey, nextFrames, showPage, useFrames, type Frame, type ShownView } from '../frames';
 import registry from '../../../../spec/generated/registry.json';
 import '../../../../renderer/src/commands/commands';
@@ -23,6 +27,8 @@ const shown = (...vs: ShownView[]) => Object.fromEntries(vs.map((v) => [frameKey
 const alive = () => true;
 
 describe('the frames of browser panes', () => {
+  const ui = withTestRoot();
+
   it('keeps one frame per pane on screen and preserves alive hidden frames in order', () => {
     let f = nextFrames({}, shown(view('a', 'x')), alive, 1000);
     expect(f).toEqual({ 'a|x': { m: 'a', id: 'x', load: 0 } });
@@ -47,6 +53,37 @@ describe('the frames of browser panes', () => {
     expect(Object.keys(f)).toEqual(['a|0', 'a|1', 'a|2', 'a|4', 'a|5', 'b|z']);
     // A frame on screen stays whatever its view says.
     expect(Object.keys(nextFrames(f, shown(view('a', '4')), () => false, 21_000))).toEqual(['a|4']);
+  });
+
+  it('drops a hidden browser frame immediately once its pane moves to a detached window', async () => {
+    const hub = new FakeHub();
+    hub.machine(
+      'local',
+      [],
+      layoutOf(workspaceOf([viewTab({ id: 'b1', plugin: 'browser', kind: 'page' })], { id: 'ws1', name: 'demo', cwd: '/tmp' })),
+    );
+    await hub.mount(readyMachine('local', { kind: 'local' }));
+    await settle();
+    useDetachedTabs.setState({ records: {} });
+    useFrames.setState({
+      frames: { 'local|b1': { m: 'local', id: 'b1', hidden: Date.now(), load: 0 } },
+      shown: {},
+      pages: {},
+      nav: {},
+      retries: {},
+    });
+    try {
+      await ui.renderAsync(createElement(BrowserLayer));
+      expect(useFrames.getState().frames['local|b1']).toBeDefined();
+      await act(async () => {
+        useDetachedTabs.setState({ records: { wb: { winId: 'wb', m: 'local', initialPane: 'view:b1', panes: ['view:b1'] } } });
+      });
+      expect(useFrames.getState().frames['local|b1']).toBeUndefined();
+    } finally {
+      await ui.unmount();
+      useDetachedTabs.setState({ records: {} });
+      useFrames.setState({ frames: {}, shown: {}, pages: {}, nav: {}, retries: {} });
+    }
   });
 });
 

@@ -5,21 +5,27 @@ import { join } from 'node:path';
 import {
   REPO_ROOT,
   buildAnnotatedJUnitXml,
+  buildTestEnv,
   decodeXmlEntities,
   desktopNameFromFile,
   disambiguateTestCaseKeys,
+  emitFailureDigest,
   escapeXml,
   formatDuration,
+  formatMarkdownDetails,
+  parseCsvList,
+  parseIntFlag,
   parseJUnitXml,
   readBrandSlug,
   renderTable,
   resolveBackendParallel,
   toRepoRelPath,
+  writeJsonFile,
   type FlakyRecord,
 } from './lib/runner-utils.ts';
 import { backendSource } from './lib/workspace.mts';
 import { clientBoundaries, rendererBoundaries } from './client-boundaries.mts';
-import { runSuiteOnce, runSuiteRepeated } from './test-all.ts';
+import { PRESETS, SUITES, runSuiteOnce, runSuiteRepeated } from './test-all.ts';
 import { executionEvidence, detectChangedFiles, createTestPlanner } from './test-changed.ts';
 import { isKnownRuntimeWarning } from '../desktop/src/testConsoleGuard.ts';
 import { formattedConsole, plainConsole, scoped } from './__tests__/consoleGuard.ts';
@@ -385,6 +391,51 @@ describe('runner-utils', () => {
     expect(table).toContain('backend');
     expect(table).toContain('TOTAL');
   });
+
+  test('parseCsvList, parseIntFlag, buildTestEnv, formatMarkdownDetails, writeJsonFile, and emitFailureDigest', () => {
+    expect(parseCsvList(undefined)).toEqual([]);
+    expect(parseCsvList(' a , , b,c ')).toEqual(['a', 'b', 'c']);
+    expect(parseIntFlag(undefined, { defaultValue: 4, min: 1 })).toBe(4);
+    expect(parseIntFlag('abc', { defaultValue: 15, min: 1 })).toBe(15);
+    expect(parseIntFlag('0', { defaultValue: 4, min: 1 })).toBe(1);
+    expect(parseIntFlag('0', { defaultValue: 1, min: 0 })).toBe(0);
+    expect(parseIntFlag('7', { defaultValue: 1, min: 1 })).toBe(7);
+
+    expect(buildTestEnv(true, { FOO: '1', EXTENDED_TESTS: undefined }).EXTENDED_TESTS).toBe('1');
+    expect(buildTestEnv(false, { FOO: '1', EXTENDED_TESTS: '1' }).EXTENDED_TESTS).toBeUndefined();
+
+    const details = formatMarkdownDetails('<code>suite</code>', 'line1\nline2', { maxLines: 1, maxChars: 100 });
+    expect(details[0]).toBe('<details><summary><code>suite</code></summary>');
+    expect(details).toContain('line1\n... (1 more lines)');
+
+    const dir = mkdtempSync(join(tmpdir(), 'runner-json-'));
+    try {
+      const out = join(dir, 'nested', 'report.json');
+      writeJsonFile(out, { ok: true });
+      expect(readFileSync(out, 'utf8')).toBe('{\n  "ok": true\n}\n');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const errs: string[] = [];
+    const origError = console.error;
+    console.error = (...args: unknown[]) => errs.push(args.map(String).join(' '));
+    try {
+      emitFailureDigest(
+        [
+          { header: 'step-a (exit 1)', body: 'boom', annotationTitle: 'Check failed: step-a' },
+          { header: 'step-b (exit 2)', body: 'kaboom', annotationTitle: 'Check failed: step-b' },
+        ],
+        { heading: 'Failure Digest (2):', maxItems: 1 },
+      );
+    } finally {
+      console.error = origError;
+    }
+    expect(errs.join('\n')).toContain('Failure Digest (2):');
+    expect(errs.join('\n')).toContain('--- step-a (exit 1) ---');
+    expect(errs.join('\n')).not.toContain('step-b');
+    expect(errs.join('\n')).toContain('...and 1 more failure(s).');
+  });
 });
 
 describe('test-changed selection', () => {
@@ -408,6 +459,9 @@ describe('test-changed selection', () => {
   test('falls back to full suite when test harness setup helpers change', () => {
     for (const [file, suite] of [
       ['backend/bunfig.toml', 'backend'],
+      ['packages/test-setup.ts', 'packages'],
+      ['renderer/vitest.packages.config.ts', 'packages'],
+      ['renderer/tsconfig.packages-tests.json', 'packages'],
       ['renderer/src/__tests__/envShim.ts', 'web'],
       ['renderer/src/__tests__/consoleGuard.ts', 'web'],
       ['mobile/src/__tests__/testRun.ts', 'mobile'],
@@ -416,13 +470,14 @@ describe('test-changed selection', () => {
     ] as const) {
       expect(planChangedTests([file]).selections.find((s) => s.suite === suite)?.mode, file).toBe('full');
     }
+    expect(planChangedTests(['renderer/tsconfig.packages-tests.json']).selections.find((s) => s.suite === 'web')).toBeUndefined();
     const plan = planChangedTests(['scripts/__tests__/consoleGuard.ts']);
     expect(
       plan.selections
         .filter((s) => s.mode === 'full')
         .map((s) => s.suite)
         .sort(),
-    ).toEqual(['backend', 'cloud', 'cloud-web', 'desktop', 'mobile', 'web']);
+    ).toEqual(['backend', 'cloud', 'cloud-web', 'desktop', 'mobile', 'packages', 'web']);
     expect(plan.selections.find((s) => s.suite === 'site')?.tests).toContain('site/src/worker.test.ts');
     expect(plan.selections.find((s) => s.suite === 'scripts')?.tests).toContain('scripts/runner.test.ts');
   });
@@ -476,9 +531,27 @@ describe('test-changed selection', () => {
       planChangedTests([file])
         .selections.filter((s) => s.mode === 'full')
         .map((s) => s.suite);
-    expect(full('packages/terminal/vite.ts')).toEqual(['web', 'mobile']);
-    expect(full('packages/desktop-contract/package.json')).toEqual(['web', 'desktop']);
-    expect(full('packages/input/pnpm-lock.yaml')).toEqual(['web', 'desktop', 'mobile', 'cloud-web']);
+    expect(full('packages/terminal/vite.ts')).toEqual(['packages', 'web', 'mobile']);
+    expect(full('packages/desktop-contract/package.json')).toEqual(['packages', 'web', 'desktop']);
+    expect(full('packages/input/pnpm-lock.yaml')).toEqual(['packages', 'web', 'desktop', 'mobile', 'cloud-web']);
+  });
+
+  test('isolates shared package test edits to the packages suite while propagating package source and shared helper edits', () => {
+    expect(SUITES.packages.vitestConfig).toBe('vitest.packages.config.ts');
+    expect(PRESETS.default).toContain('packages');
+    expect(PRESETS.all).toContain('packages');
+
+    const testOnly = planChangedTests(['packages/ui/__tests__/actionBar.test.tsx']);
+    expect(testOnly.selections.map((s) => s.suite)).toEqual(['packages']);
+    expect(testOnly.selections[0]?.tests).toContain('packages/ui/__tests__/actionBar.test.tsx');
+
+    const sharedHelper = planChangedTests(['packages/ui/__tests__/testing.ts']);
+    expect(sharedHelper.selections.map((s) => s.suite)).toEqual(expect.arrayContaining(['packages', 'web', 'mobile']));
+
+    const srcChange = planChangedTests(['packages/ui/src/ui/Dialog.tsx']);
+    expect(srcChange.selections.map((s) => s.suite)).toEqual(expect.arrayContaining(['packages', 'web', 'cloud-web']));
+    expect(srcChange.selections.find((s) => s.suite === 'packages')?.tests).toContain('packages/ui/__tests__/ui.test.tsx');
+    expect(srcChange.selections.find((s) => s.suite === 'web')?.tests.every((t) => !t.startsWith('packages/'))).toBe(true);
   });
 
   test('selects the mounted pane consumers in both clients by package export', () => {
@@ -520,7 +593,7 @@ describe('test-changed selection', () => {
       expect(mobile?.relatedInputs, source).toContain('mobile/src/app/hubController.ts');
       expect(mobile?.tests, source).toContain('mobile/src/__tests__/hubController.test.ts');
       if (shared) expect(selections.find((s) => s.suite === 'backend')?.tests, source).toContain('plugins/chat/hub/__tests__/wire.test.ts');
-      else expect(selections.map((s) => s.suite).sort(), source).toEqual(['mobile', 'web']);
+      else expect(selections.map((s) => s.suite).sort(), source).toEqual(['mobile', 'packages', 'web']);
     }
   });
 
@@ -609,6 +682,13 @@ describe('test-changed selection', () => {
     expect(plan.selections.find((s) => s.suite === 'scripts')?.tests).toEqual(['scripts/runner.test.ts']);
   });
 
+  test('maps workflow, wrangler template, and toolchain pin edits to external-sources.test.ts', () => {
+    for (const file of ['.github/workflows/ci.yml', 'cloud/wrangler.toml', 'native/scripts/toolchains.env']) {
+      const plan = planChangedTests([file]);
+      expect(plan.selections.find((s) => s.suite === 'backend')?.tests, file).toContain('backend/scripts/external-sources.test.ts');
+    }
+  });
+
   test('maps mobile/public/_headers to mobile CSP test (standalone and alongside mobile/src changes)', () => {
     const onlyHeaders = planChangedTests(['mobile/public/_headers']);
     const mOnly = onlyHeaders.selections.find((s) => s.suite === 'mobile');
@@ -628,7 +708,7 @@ describe('test-changed selection', () => {
   test('a shared vector alone selects each package reading the fixture', () => {
     const cases = [
       ['terminal-screen.json', 'backend', 'backend/machine/termcore/termcore.test.ts'],
-      ['terminal-screen.json', 'web', 'renderer/src/__tests__/vt.test.ts'],
+      ['terminal-screen.json', 'packages', 'packages/terminal/__tests__/vt.test.ts'],
       ['hublink/noise-ik.json', 'mobile', 'mobile/src/__tests__/noiseAndTransport.test.ts'],
       ['ip-hosts.json', 'cloud', 'cloud/test/security-guards.test.ts'],
     ] as const;

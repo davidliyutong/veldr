@@ -172,6 +172,7 @@ const file = z.looseObject({
   submodule: flag,
   mtime: int,
   size: int,
+  stamp: str,
 });
 
 export const statusResult = z.looseObject({
@@ -234,6 +235,8 @@ export const blobResult = z.looseObject({
   text: z.string(),
   size: z.number(),
   mtime: int,
+  /** Worktree file identity stamp (nodes of earlier releases leave it out). */
+  stamp: str,
   /** A binary file's contents' SHA-256 (hex): the diff pane says whether
    * they changed (nodes of earlier releases leave it out). */
   digest: str,
@@ -295,7 +298,7 @@ export const writeIndexResult = z.looseObject({
   oid: z.string(),
   mode: z.enum(['100644', '100755']),
   worktreeSync,
-  worktreeStat: z.looseObject({ size: z.number(), mtime: z.number() }).optional(),
+  worktreeStat: z.looseObject({ size: z.number(), mtime: z.number(), stamp: str }).optional(),
 });
 export type WriteIndexResult = z.output<typeof writeIndexResult>;
 

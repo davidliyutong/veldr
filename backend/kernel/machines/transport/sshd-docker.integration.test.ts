@@ -206,11 +206,9 @@ describe.skipIf((!process.env.EXTENDED_TESTS && !process.env.INTEGRATION_TESTS) 
         machines,
         settings: { 'plugins.vault.enabled': true },
       });
-      let token = '';
       const call = async (method: string, path: string, body?: unknown) => {
         const res = await hub.request(method, path, {
           body: body === undefined ? undefined : JSON.stringify(body),
-          headers: token ? { 'X-Vault-Session': token } : undefined,
         });
         const text = await res.text();
         let json: any;
@@ -223,7 +221,6 @@ describe.skipIf((!process.env.EXTENDED_TESTS && !process.env.INTEGRATION_TESTS) 
       };
       const unlock = await call('POST', '/api/p/vault/passphrase', { passphrase: VAULT_PASS });
       expect(unlock.status).toBe(200);
-      token = unlock.json.session;
       return {
         call,
         vaultPath,

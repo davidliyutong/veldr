@@ -58,7 +58,7 @@ Reopen the database to verify the import and the highest reserved address, inclu
 
 ### Removing herdr-core
 
-Keep new functionality on the built-in core. Bundling, installing and launching the legacy executable are separate from [interoperability](../architecture.md#compatibility-across-releases). Preserve adoption of running legacy sessions, their existing executable and stop path, and safe handling of older hubs' installation requests. Report legacy digest information only when applicable so older hubs can accept the built-in core.
+Keep new functionality on the built-in core. Bundling, installing and launching the legacy executable are separate from [interoperability](../architecture.md#compatibility-across-releases) and follow the [terminal core transition release gate](../../RELEASING.md#terminal-core-transition). Preserve adoption of running legacy sessions, their existing executable and stop path, cleanup exemptions for `hc/herdr-core` and `~/.local/state/herdr-core/`, and safe handling of older hubs' installation requests. Report legacy digest information only when applicable so older hubs can accept the built-in core.
 
 ## Invariants
 

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { withDownloadLinks, withTransfers } from '@test/transfers';
+import { withTransfers } from '@test/transfers';
 import { install } from '..';
 import { PreviewPane as WorkspacePreview } from '@host/previewView';
 import { mountResidents } from '../../../../renderer/src/plugin-host/platform/resident';
@@ -9,7 +9,7 @@ import { useSettings } from '@host/settings';
 import { act, Suspense } from 'react';
 import { withTestRoot } from '@test/teardown';
 
-withTransfers();
+const transfers = withTransfers();
 
 vi.mock('../../../../renderer/src/lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 
@@ -212,14 +212,12 @@ describe('PreviewPane content', () => {
 });
 
 describe('PreviewPane in its pane', () => {
-  const { expectFollowed } = withDownloadLinks();
-
   it('starts a tracked download from the media toolbar', async () => {
     vi.stubGlobal('fetch', async () => Response.json({ dir: { path: '/srv', is_dir: true }, entries: [] }));
     await show('p1', '/srv/clip.mp4');
     expect(ui.host.querySelector('a[href*="download=1"]')).toBeNull();
     await act(async () => ui.host.querySelector<HTMLButtonElement>(`button[aria-label="${t('preview.download')}"]`)!.click());
-    expectFollowed('m', '/srv/clip.mp4');
+    expect(transfers.downloads).toEqual([{ m: 'm', paths: ['/srv/clip.mp4'] }]);
   });
 
   it('puts its actions into the pane’s header, Download among them', async () => {

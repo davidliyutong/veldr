@@ -7,7 +7,7 @@ import { useEffect, useState } from 'react';
 import { KeyRound, Pencil, Trash2 } from 'lucide-react';
 import { useMinuteClock } from '@workspace/ui/scheduler';
 import { StatusDot } from '@workspace/ui/Badge';
-import { Dialog } from '@workspace/ui/Dialog';
+import { ConfirmDialog, Dialog } from '@workspace/ui/Dialog';
 import { ListRow } from '@workspace/ui/ListRow';
 import { Switch } from '@workspace/ui/Switch';
 import { useApp } from '../../app/context.ts';
@@ -15,7 +15,7 @@ import { writeLastChosenHubId } from '../../app/helpers.ts';
 import { navigateBack } from '../../app/navigation.ts';
 import { t } from '../../i18n/index.ts';
 import { hubKeyFingerprint, hubLabel, ownHubName, shortHubFingerprint } from '../../model/hubName.ts';
-import { CONNECTION_STATUS } from '../../model/status.ts';
+import { CONNECTION_STATUS, connectionStatusLabel } from '../../model/status.ts';
 import { evaluatePushSupport } from '../../push/subscription.ts';
 import { useMobileStore } from '../../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, type HubPairingRecord } from '../../storage/index.ts';
@@ -74,7 +74,7 @@ function RenameDialog({ pairing, onDone }: { readonly pairing: HubPairingRecord;
           {t('dialog.cancel')}
         </button>
         <button type="submit" className="primary" disabled={busy}>
-          {t('hubs.save')}
+          {t('ui.save')}
         </button>
       </div>
     </Dialog>
@@ -177,8 +177,8 @@ function PairingPage({ hubId, pairing }: { hubId: string; pairing: HubPairingRec
       <Group title={t('hubs.connection')}>
         <Rows>
           <ListRow
-            icon={<StatusDot status={CONNECTION_STATUS[state.status]} title={t(`status.${state.status}`)} />}
-            title={t(`status.${state.status}`)}
+            icon={<StatusDot status={CONNECTION_STATUS[state.status]} title={connectionStatusLabel(state.status)} />}
+            title={connectionStatusLabel(state.status)}
             meta={[
               direct ? t('hubs.direct') : t('hubs.viaCloud'),
               connected && transport ? t(`status.transport.${transport}`) : null,
@@ -216,13 +216,7 @@ function PairingPage({ hubId, pairing }: { hubId: string; pairing: HubPairingRec
           <ListRow
             icon={<KeyRound />}
             title={t('hubs.pinnedKeyTitle')}
-            meta={
-              keyCopy === 'copied'
-                ? t('session.copied')
-                : keyCopy === 'failed'
-                  ? t('session.copyFailed')
-                  : hubKeyFingerprint(pairing.hubPubkey)
-            }
+            meta={keyCopy === 'copied' ? t('ui.copied') : keyCopy === 'failed' ? t('ui.copyFailed') : hubKeyFingerprint(pairing.hubPubkey)}
             onOpen={() => {
               const fp = hubKeyFingerprint(pairing.hubPubkey);
               if (!navigator.clipboard?.writeText) {
@@ -253,24 +247,17 @@ function PairingPage({ hubId, pairing }: { hubId: string; pairing: HubPairingRec
       </Group>
 
       {confirmRemove && (
-        <Dialog title={t('hubs.removeTitle', { hub: hubLabel(pairing) })} onCancel={() => setConfirmRemove(false)}>
-          <div className="dialog-body">{t('hubs.removeBody')}</div>
-          <div className="dialog-actions">
-            <button type="button" autoFocus onClick={() => setConfirmRemove(false)}>
-              {t('dialog.cancel')}
-            </button>
-            <button
-              type="button"
-              className="primary danger"
-              onClick={() => {
-                setConfirmRemove(false);
-                void auth.handleRemovePairing(pairing).then(() => navigateBack());
-              }}
-            >
-              {t('hubs.remove')}
-            </button>
-          </div>
-        </Dialog>
+        <ConfirmDialog
+          title={t('hubs.removeTitle', { hub: hubLabel(pairing) })}
+          body={t('hubs.removeBody')}
+          confirm={t('hubs.remove')}
+          danger
+          onCancel={() => setConfirmRemove(false)}
+          onConfirm={() => {
+            setConfirmRemove(false);
+            void auth.handleRemovePairing(pairing).then(() => navigateBack());
+          }}
+        />
       )}
       {renaming && <RenameDialog pairing={pairing} onDone={() => setRenaming(false)} />}
     </MenuFrame>

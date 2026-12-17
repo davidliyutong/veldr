@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { generateKeyPairSync } from 'node:crypto';
-import { readFileSync, existsSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { hooks as userfileHooks } from '#shared/host/userfile.ts';
 import { ArtifactStore, DEFAULT_RETENTION_MS, sha256Hex, sha512Sri, verifyArtifactDigest } from './store.ts';
 import { signManifestBytes, type DepsManifestV1 } from './manifest.ts';
 
@@ -188,5 +189,51 @@ describe('ArtifactStore', () => {
       status: 500,
       message: 'artifact directory is unsafe',
     });
+  });
+
+  test('acceptManifest refuses overwriting a concurrent higher lastSeq during staging (anti-downgrade)', () => {
+    const root = tempRoot();
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const pubkey = { id: 'test', pem: publicKey.export({ type: 'spki', format: 'pem' }).toString() };
+    const options = { rootDir: root, pubkeys: [pubkey] };
+    const storeA = new ArtifactStore(options);
+    const storeB = new ArtifactStore(options);
+
+    const makeManifest = (seq: number) => {
+      const m: DepsManifestV1 = { version: 1, seq, channel: 'stable', publishedAt: '2026-12-01T00:00:00Z', artifacts: {} };
+      const raw = Buffer.from(JSON.stringify(m));
+      return { raw, sig: signManifestBytes(raw, pem) };
+    };
+
+    const m5 = makeManifest(5);
+    storeA.acceptManifest(m5.raw, m5.sig);
+
+    const m6 = makeManifest(6);
+    const m10 = makeManifest(10);
+    const origSync = userfileHooks.syncFile;
+    let injected = false;
+    try {
+      userfileHooks.syncFile = (fd, p) => {
+        origSync(fd, p);
+        if (!injected) {
+          injected = true;
+          // Another process commits seq 10 while storeA is staging seq 6.
+          storeB.acceptManifest(m10.raw, m10.sig);
+        }
+      };
+      expect(() => storeA.acceptManifest(m6.raw, m6.sig)).toThrow(expect.objectContaining({ code: 'manifest_cache_changed', status: 409 }));
+    } finally {
+      userfileHooks.syncFile = origSync;
+    }
+
+    // seq 10 remains intact on disk (no downgrade to seq 6).
+    expect(new ArtifactStore(options).readManifestCache().lastSeq).toBe(10);
+
+    if (process.platform !== 'win32') {
+      chmodSync(storeA.manifestCachePath, 0o644);
+      expect(new ArtifactStore(options).readManifestCache().lastSeq).toBe(10);
+      expect(statSync(storeA.manifestCachePath).mode & 0o777).toBe(0o600);
+    }
   });
 });

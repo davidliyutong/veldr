@@ -24,7 +24,7 @@ import {
   type Location,
   type Proc,
 } from './common.ts';
-import { withoutMatch } from './evidence.ts';
+import { matchArgvFlag, withoutMatch } from './evidence.ts';
 import type { Resolver } from './sessions.ts';
 
 /** The longest project directory name Claude Code makes from a directory
@@ -67,14 +67,15 @@ export function claudeArgv(argv: readonly string[]): string {
   let resumed = '';
   let fork = false;
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
+    const a = argv[i]!;
     if (a === '--') break;
-    const next = argv[i + 1] ?? '';
-    if (a === '--session-id') sid = next;
-    else if (a.startsWith('--session-id=')) sid = a.slice('--session-id='.length);
-    else if (a === '--resume' || a === '-r') resumed = next;
-    else if (a.startsWith('--resume=')) resumed = a.slice('--resume='.length);
-    else if (a === '--fork-session') fork = true;
+    const s = matchArgvFlag(argv, i, { long: ['--session-id'] });
+    if (s !== undefined) sid = s;
+    else {
+      const r = matchArgvFlag(argv, i, { long: ['--resume'], short: ['-r'] });
+      if (r !== undefined) resumed = r;
+      else if (a === '--fork-session') fork = true;
+    }
   }
   if (validSessionId(sid)) return sid;
   if (!fork && validSessionId(resumed)) return resumed;

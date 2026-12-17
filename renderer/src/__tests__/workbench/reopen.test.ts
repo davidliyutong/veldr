@@ -3,9 +3,9 @@
 // through the panes focused (pane.back, pane.forward).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { FakeHub } from '../fakeTerms';
+import { FakeHub, readyMachine, seedMachines } from '../fakeTerms';
+import { layoutOf, splitLayout, splitTab, termTab, workspaceOf } from '../layoutFixtures';
 import { useStore } from '../../state/store';
-import type { MachineState } from '../../lib/machine';
 import { actions, followShown } from '../../actions';
 import { commandEnabled, runCommand } from '../../commands/keymap';
 import '../../commands/commands';
@@ -27,11 +27,7 @@ import * as L from '../../core/layout';
 
 const t = (terminal: string, extra = {}) => ({ terminal, ...extra });
 const split = (axis: L.Axis, ratio: number, a: L.Node, b: L.Node): L.Split => ({ split: axis, ratio, children: [a, b] });
-const layoutWith = (...tabs: L.Tab[]): L.Layout => ({
-  version: 2,
-  workspaces: [{ id: 'wwwwwwww', name: 'w', cwd: '', tabs, selected: 0 }],
-  selected: 0,
-});
+const layoutWith = (...tabs: L.Tab[]): L.Layout => layoutOf(workspaceOf(tabs));
 
 describe('layout.reopen', () => {
   const root = split('horizontal', 0.3, t('t1'), split('vertical', 0.7, t('t2', { name: 'logs' }), t('t3')));
@@ -87,10 +83,10 @@ describe('layout.reopen', () => {
   });
 
   it('puts a closed workspace back at its place, empty, for its tabs to follow', () => {
-    const one: L.Workspace = { id: 'aaaaaaaa', name: 'one', cwd: '/srv', tabs: [{ root: t('t1'), focused: 't1' }], selected: 0 };
-    const two: L.Workspace = { id: 'bbbbbbbb', name: 'two', cwd: '', tabs: [], selected: 0, extra: 1 };
+    const one: L.Workspace = workspaceOf([termTab('t1')], { id: 'aaaaaaaa', name: 'one', cwd: '/srv' });
+    const two: L.Workspace = workspaceOf([], { id: 'bbbbbbbb', name: 'two', extra: 1 });
     const three: L.Workspace = { ...one, id: 'cccccccc', name: 'three' };
-    const after = L.closeWorkspace({ version: 2, workspaces: [one, two, three], selected: 2 }, 'bbbbbbbb');
+    const after = L.closeWorkspace(layoutOf([one, two, three], 2), 'bbbbbbbb');
     const back = L.restoreWorkspace(after, two, 1);
     expect(back.workspaces.map((w) => w.name)).toEqual(['one', 'two', 'three']);
     expect(back.workspaces[1]).toEqual({ ...two, tabs: [] });
@@ -99,11 +95,11 @@ describe('layout.reopen', () => {
     expect(L.restoreWorkspace(after, two, 9).workspaces.map((w) => w.name)).toEqual(['one', 'three', 'two']);
     expect(L.restoreWorkspace(back, { ...two, name: 'again' }, 0)).toBe(back);
     // The blank one a layout got when its last workspace closed goes.
-    const blank: L.Workspace = { id: 'dddddddd', name: '', cwd: '', tabs: [], selected: 0 };
-    const alone = L.restoreWorkspace({ version: 2, workspaces: [blank], selected: 0 }, one, 0, ['aaaaaaaa']);
+    const blank: L.Workspace = workspaceOf([], { id: 'dddddddd', name: '' });
+    const alone = L.restoreWorkspace(layoutOf(blank), one, 0, ['aaaaaaaa']);
     expect(alone.workspaces.map((w) => w.id)).toEqual(['aaaaaaaa']);
     // One that was there when it closed stays.
-    const known = L.restoreWorkspace({ version: 2, workspaces: [blank], selected: 0 }, one, 0, ['aaaaaaaa', 'dddddddd']);
+    const known = L.restoreWorkspace(layoutOf(blank), one, 0, ['aaaaaaaa', 'dddddddd']);
     expect(known.workspaces.map((w) => w.id)).toEqual(['aaaaaaaa', 'dddddddd']);
   });
 
@@ -152,23 +148,13 @@ describe('closing with a way back, and going back, with a terminal core', () => 
     resetClosed(300);
     resetHistory();
     hub = new FakeHub();
-    hub.machine('m', [running('t1', '/srv/a'), running('t2', '/srv/b'), ...extra], {
-      version: 2,
-      workspaces: [
-        {
-          id: 'wwwwwwww',
-          name: 'w',
-          cwd: '',
-          tabs: [{ root: { split: 'horizontal', ratio: 0.3, children: [{ terminal: 't1' }, { terminal: 't2' }] }, focused: 't2' }],
-          selected: 0,
-        },
-      ],
-      selected: 0,
-    });
+    hub.machine(
+      'm',
+      [running('t1', '/srv/a'), running('t2', '/srv/b'), ...extra],
+      splitLayout({ terminal: 't1' }, { terminal: 't2' }, { ratio: 0.3, focused: 't2' }),
+    );
     hub.install();
-    const s = useStore.getState();
-    s.upsertMachine({ id: 'm', label: 'm', kind: 'local', status: 'ready' } as unknown as MachineState);
-    s.selectMachine('m');
+    seedMachines([readyMachine('m', { kind: 'local' })], 'm');
     hub.model.subscribe('m');
     await tick();
   };
@@ -458,40 +444,18 @@ describe('going back and forward through the settings tab', () => {
     localStorage.clear();
     hub = new FakeHub();
     // Two tabs on m (t1 | t2, and t3), and a machine n focused on u1.
-    hub.machine('m', [term('t1'), term('t2'), term('t3')], {
-      version: 2,
-      workspaces: [
-        {
-          id: 'wwwwwwww',
-          name: 'w',
-          cwd: '',
-          tabs: [
-            { root: { split: 'horizontal', ratio: 0.5, children: [{ terminal: 't1' }, { terminal: 't2' }] }, focused: 't2' },
-            { root: { terminal: 't3' }, focused: 't3' },
-          ],
-          selected: 0,
-        },
-      ],
-      selected: 0,
-    });
-    hub.machine('n', [term('u1'), term('u2')], {
-      version: 2,
-      workspaces: [
-        {
-          id: 'vvvvvvvv',
-          name: 'v',
-          cwd: '',
-          tabs: [{ root: { split: 'vertical', ratio: 0.5, children: [{ terminal: 'u1' }, { terminal: 'u2' }] }, focused: 'u1' }],
-          selected: 0,
-        },
-      ],
-      selected: 0,
-    });
+    hub.machine(
+      'm',
+      [term('t1'), term('t2'), term('t3')],
+      layoutOf(workspaceOf([splitTab({ terminal: 't1' }, { terminal: 't2' }, { focused: 't2' }), termTab('t3')])),
+    );
+    hub.machine(
+      'n',
+      [term('u1'), term('u2')],
+      splitLayout({ terminal: 'u1' }, { terminal: 'u2' }, { id: 'vvvvvvvv', name: 'v', split: 'vertical', focused: 'u1' }),
+    );
     hub.install();
-    const s = useStore.getState();
-    s.upsertMachine({ id: 'm', label: 'm', kind: 'local', status: 'ready' } as unknown as MachineState);
-    s.upsertMachine({ id: 'n', label: 'n', kind: 'ssh', status: 'ready' } as unknown as MachineState);
-    s.selectMachine('m');
+    seedMachines([readyMachine('m', { kind: 'local' }), readyMachine('n')], 'm');
     hub.model.subscribe('m');
     hub.model.subscribe('n');
     await tick();

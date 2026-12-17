@@ -1,5 +1,6 @@
 // Shared route context, dependency interfaces, and HTTP helpers for Hub AI
 // Assistant route modules (/api/p/ai/*).
+import type { PricingService } from '../../../pricing/hub/index.ts';
 import type { Registry } from '../../../providers/hub/registry.ts';
 import type { Who } from '../../../../backend/kernel/audit.ts';
 import type { FeatureContext } from '../../../../backend/kernel/feature.ts';
@@ -24,7 +25,7 @@ export interface RuntimeController {
 }
 
 export interface AiRoutesDeps {
-  pricing?: () => import('../../../../backend/shared/pricing/index.ts').PricingSnapshot;
+  pricing?: PricingService;
   store: AiPersistence;
   registry: Registry;
   subscriptions?: SubscriptionRunner;

@@ -1,12 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { createMockOidcIdp } from '../local/mock-oidc';
-import { handleCloudHttpRequest } from '../src/app';
 import { OIDC_STATE_COOKIE_NAME, SESSION_COOKIE_NAME } from '../src/brand';
 import { adminUpdateSettings } from '../src/core/admin';
 import { base64UrlEncode, utf8Encode } from '../src/core/crypto';
 import { clearOidcCaches, validateOidcRedirect, verifyOidcIdToken } from '../src/core/oidc';
-import { totpCode } from '../src/core/totp';
-import { createTestHarness, createTestUser, type TestHarness } from './helpers';
+import { createCloudClient, createTestHarness, createTestUser, extractCookiePair, getSetCookies, type TestHarness } from './helpers';
 
 let harness: TestHarness | null = null;
 
@@ -18,18 +16,6 @@ afterEach(() => {
   harness?.close();
   harness = null;
 });
-
-function getSetCookies(res: Response): string[] {
-  const hdrs = res.headers as Headers & { getSetCookie?: () => string[] };
-  if (typeof hdrs.getSetCookie === 'function') return hdrs.getSetCookie();
-  const single = res.headers.get('set-cookie');
-  return single ? [single] : [];
-}
-
-function cookiePairByName(res: Response, name: string): string {
-  const found = getSetCookies(res).find((c) => c.startsWith(`${name}=`));
-  return found ? found.split(';')[0]! : '';
-}
 
 describe('DB-configured OIDC SSO (PKCE S256, state cookie, JWKS RS256/ES256/HS256, cross-origin PWA redirect)', () => {
   test('validates RS256 OIDC browser flow end-to-end with cross-origin PWA redirect, admin_group, and state cookie protection', async () => {
@@ -70,10 +56,8 @@ describe('DB-configured OIDC SSO (PKCE S256, state cookie, JWKS RS256/ES256/HS25
     });
 
     // 1. Start OIDC with same-site Mobile PWA redirect (in CORS_ALLOWED_ORIGINS!)
-    const startRes = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/oidc/start?redirect=https%3A%2F%2Fm.example.test%2F%3Ftab%3Dhubs'),
-      harness.ctx,
-    );
+    const api = createCloudClient(harness.ctx);
+    const startRes = await api.get('/api/auth/oidc/start?redirect=https%3A%2F%2Fm.example.test%2F%3Ftab%3Dhubs');
     expect(startRes.status).toBe(302);
     const authorizeUrl = startRes.headers.get('location')!;
     expect(authorizeUrl).toContain(`${idp.issuer}/authorize`);
@@ -93,25 +77,22 @@ describe('DB-configured OIDC SSO (PKCE S256, state cookie, JWKS RS256/ES256/HS25
     const callbackUrl = idpAuthRes.headers.get('location')!;
 
     // 3. Missing state cookie must fail (login CSRF protection)
-    const noCookieCb = await handleCloudHttpRequest(new Request(callbackUrl), harness.ctx);
+    const noCookieCb = await api.get(callbackUrl);
     expect(noCookieCb.status).toBe(302);
     expect(noCookieCb.headers.get('location')).toBe('/login?error=oidc_error');
 
     // 4. Valid callback with state cookie creates user, promotes via admin_group, sets session cookie, redirects back to m.example.test!
-    const cbRes = await handleCloudHttpRequest(new Request(callbackUrl, { headers: { Cookie: stateCookiePair } }), harness.ctx);
+    const cbRes = await api.get(callbackUrl, { cookie: stateCookiePair });
     expect(cbRes.status).toBe(302);
     expect(cbRes.headers.get('location')).toBe('https://m.example.test/?tab=hubs');
 
-    const sessionCookiePair = cookiePairByName(cbRes, SESSION_COOKIE_NAME);
+    const sessionCookiePair = extractCookiePair(cbRes, SESSION_COOKIE_NAME);
     expect(sessionCookiePair).toContain(`${SESSION_COOKIE_NAME}=`);
     const clearedState = getSetCookies(cbRes).find((c) => c.startsWith(`${OIDC_STATE_COOKIE_NAME}=`));
     expect(clearedState).toContain('Max-Age=0');
 
     // Verify authenticated user has admin role and oidc_linked: true
-    const meRes = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/me', { headers: { Cookie: sessionCookiePair } }),
-      harness.ctx,
-    );
+    const meRes = await api.me({ cookie: sessionCookiePair });
     expect(meRes.status).toBe(200);
     expect(await meRes.json()).toMatchObject({
       mfa_pending: false,
@@ -277,12 +258,13 @@ describe('DB-configured OIDC SSO (PKCE S256, state cookie, JWKS RS256/ES256/HS25
       },
     });
 
+    const api = createCloudClient(harness.ctx);
     async function runOidcRoundTrip(redirect?: string): Promise<Response> {
-      const startUrl = `https://cloud.example.test/api/auth/oidc/start${redirect ? `?redirect=${encodeURIComponent(redirect)}` : ''}`;
-      const start = await handleCloudHttpRequest(new Request(startUrl), harness!.ctx);
-      const stateCookie = cookiePairByName(start, OIDC_STATE_COOKIE_NAME);
+      const startPath = `/api/auth/oidc/start${redirect ? `?redirect=${encodeURIComponent(redirect)}` : ''}`;
+      const start = await api.get(startPath);
+      const stateCookie = extractCookiePair(start, OIDC_STATE_COOKIE_NAME);
       const idpRes = await idp.handleRequest(new Request(start.headers.get('location')!));
-      return handleCloudHttpRequest(new Request(idpRes.headers.get('location')!, { headers: { Cookie: stateCookie } }), harness!.ctx);
+      return api.get(idpRes.headers.get('location')!, { cookie: stateCookie });
     }
 
     // 1. Unverified email hijack blocked
@@ -309,34 +291,15 @@ describe('DB-configured OIDC SSO (PKCE S256, state cookie, JWKS RS256/ES256/HS25
     expect(noRegRes.headers.get('location')).toBe('/login?error=registration_disabled');
 
     // 4. Verified email links existing account with TOTP enabled -> redirects to /login?mfa=1&redirect=...
-    const setupRes = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/totp/setup', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${victim.token}` },
-      }),
-      harness.ctx,
-    );
-    const { secret } = (await setupRes.json()) as { secret: string };
-    const code = await totpCode(secret, Math.floor(harness.clock.now() / 30_000));
-    await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/totp/enable', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${victim.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code }),
-      }),
-      harness.ctx,
-    );
+    await api.enrollTotp({ token: victim.token }, harness.clock);
 
     idp.defaultUser = { sub: 'victim-linked-sub', email: 'victim@example.com', email_verified: true };
     const mfaRedirectRes = await runOidcRoundTrip('https://m.example.test/');
     expect(mfaRedirectRes.status).toBe(302);
     expect(mfaRedirectRes.headers.get('location')).toBe('/login?mfa=1&redirect=https%3A%2F%2Fm.example.test%2F');
 
-    const pendingCookie = cookiePairByName(mfaRedirectRes, SESSION_COOKIE_NAME);
-    const mePending = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/me', { headers: { Cookie: pendingCookie } }),
-      harness.ctx,
-    );
+    const pendingCookie = extractCookiePair(mfaRedirectRes, SESSION_COOKIE_NAME);
+    const mePending = await api.me({ cookie: pendingCookie });
     expect(await mePending.json()).toMatchObject({ mfa_pending: true, user: { id: victim.user.id, oidc_linked: true } });
   });
 });

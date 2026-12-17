@@ -1,4 +1,4 @@
-// Shared HTTP request schemas, body parser, error builders and session-gate
+// Shared HTTP request schemas, body parser, error builders and lock-check
 // middleware types for the vault feature's routes.
 import type { MiddlewareHandler } from '../../../../backend/shared/vendor/hono.ts';
 import { z } from '../../../../backend/shared/vendor/zod.ts';
@@ -16,13 +16,13 @@ export const proof = z.object({
   authenticatorData: str,
   signature: str,
 });
-export const fresh = { proof: proof.nullish(), passphrase: str };
 export const opt = <T>(v: T | null | undefined): T | undefined => v ?? undefined;
 
 export interface VaultGate {
-  readonly gated: MiddlewareHandler<Env>;
-  readonly gatedPassphrase: MiddlewareHandler<Env>;
-  readonly gatedRead: MiddlewareHandler<Env>;
+  /** Requires the vault to be unlocked and touches the auto-lock timer. */
+  readonly unlocked: MiddlewareHandler<Env>;
+  /** Requires the vault to be unlocked without touching the auto-lock timer. */
+  readonly unlockedRead: MiddlewareHandler<Env>;
 }
 
 /** A request's JSON body of at most limit bytes, against schema; optional

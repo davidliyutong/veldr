@@ -35,10 +35,13 @@ import { setLocale, t } from '../../../../renderer/src/i18n';
 import * as L from '@host/layout';
 import { FakeHub, readyMachine, settle } from '@test/hub';
 import { FakeChatHub } from './chatFake';
-import { withPlugins, withoutService } from '@test/plugins';
+import { stubPlugin, withPlugins, withoutService } from '@test/plugins';
 import { CollabLinkService, serviceRegistry } from '../../../../renderer/src/plugin-host/platform';
 import { inPanel, mockActionWidths } from '@test/panel';
 import { key, tooltipText } from '@workspace/ui/testing';
+import { pathRef } from '@workspace/ui/objects';
+import { endObjectDrag, startObjectDrag } from '@workspace/ui/objectTransfer';
+import { clearDrafts } from '@workspace/conversation/drafts';
 import { CHAT_ACTION_PRIORITY } from '../ChatHeader';
 
 const A = 'c00000000000000a1';
@@ -115,7 +118,7 @@ function captureDownloads() {
   return saved;
 }
 
-withPlugins([chatPlugin]);
+withPlugins([chatPlugin, stubPlugin('pricing')]);
 
 beforeEach(async () => {
   setLocale('en');
@@ -737,6 +740,106 @@ describe('the chat pane', () => {
     await act(async () => body.focus());
     expect(document.activeElement).toBe(input);
   });
+
+  it('keeps post-send edits intact in ChatPane when a late wire ack or uncertain prompt arrives', async () => {
+    clearDrafts();
+    try {
+      chats.chat(A, { kind: 'claude', title: 'Draft Receipts', cwd: '/home/u/proj', state: 'idle', capabilities: { images: true } });
+      await pane(view(A));
+      const ta = () => q<HTMLTextAreaElement>('textarea.conv-input')!;
+      const dropFile = async (path: string) => {
+        const box = q('.conv-box')!;
+        const data = new Map<string, string>();
+        const dt = {
+          types: [] as string[],
+          dropEffect: 'none',
+          setData(type: string, value: string) {
+            data.set(type, value);
+            this.types = [...data.keys()];
+          },
+          getData: (type: string) => data.get(type) ?? '',
+        };
+        startObjectDrag(dt as unknown as DataTransfer, [pathRef('m', path)]);
+        try {
+          const ev = new Event('drop', { bubbles: true, cancelable: true });
+          Object.defineProperty(ev, 'dataTransfer', { value: dt });
+          await act(async () => void box.dispatchEvent(ev));
+        } finally {
+          endObjectDrag();
+        }
+      };
+
+      // 1. In-flight wire command + file-chip edit before late ack: ChatPane keeps the edited draft.
+      await dropFile('/home/u/proj/a.ts');
+      await fillInput(ta(), 'first version');
+      chats.auto = false;
+      await act(async () => void ta().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+      await tick();
+
+      const firstCmd = chats.ops('command').at(-1)!;
+      expect(firstCmd.cmd).toMatchObject({
+        op: 'prompt',
+        content: [
+          { type: 'resource_link', uri: 'file:///home/u/proj/a.ts', name: 'a.ts' },
+          { type: 'text', text: 'first version' },
+        ],
+      });
+
+      // User drops another file chip while the first command's wire ack is still pending.
+      await dropFile('/home/u/proj/b.ts');
+      expect(qa('.conv-file-chip').map((c) => c.textContent)).toEqual(['a.ts', 'b.ts']);
+
+      // Late wire ack for the first command arrives: MUST NOT clear the edited draft.
+      await act(async () => chats.push({ t: 'ack', id: firstCmd.id }));
+      await tick();
+      expect(ta().value).toBe('first version');
+      expect(qa('.conv-file-chip').map((c) => c.textContent)).toEqual(['a.ts', 'b.ts']);
+
+      // 2. Uncertain wire ack ('lost') + user edits text & removes a file chip -> late stored prompt
+      //    for clientId2 MUST NOT clear the new draft, and the next send uses a fresh clientId.
+      await act(async () => void ta().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+      await tick();
+      const secondCmd = chats.ops('command').at(-1)!;
+      const secondClientId = (secondCmd.cmd as { clientId: string }).clientId;
+      expect(secondClientId).not.toBe((firstCmd.cmd as { clientId: string }).clientId);
+
+      await act(async () => chats.push({ t: 'ack', id: secondCmd.id, error: { code: 'lost', message: 'lost' } }));
+      await tick();
+      expect(q('[data-unsure]')).not.toBeNull();
+
+      await fillInput(ta(), 'edited after lost');
+      await act(async () =>
+        q<HTMLButtonElement>(`.conv-file-chip [aria-label="${t('conversation.attach.remove', { name: 'a.ts' })}"]`)!.click(),
+      );
+      expect(q('[data-unsure]')).toBeNull();
+
+      // Late user event with secondClientId arrives on the stream: MUST NOT clear the edited draft.
+      await act(async () =>
+        chats.event(A, { seq: 10, t: 'user', clientId: secondClientId, content: [{ type: 'text', text: 'first version' }] }),
+      );
+      await tick();
+      expect(ta().value).toBe('edited after lost');
+      expect(qa('.conv-file-chip').map((c) => c.textContent)).toEqual(['b.ts']);
+
+      // Re-sending submits the edited text + remaining file chip under a brand new clientId.
+      chats.auto = true;
+      await act(async () => void ta().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+      await tick();
+      const thirdCmd = chats.ops('command').at(-1)!;
+      expect((thirdCmd.cmd as { clientId: string }).clientId).not.toBe(secondClientId);
+      expect(thirdCmd.cmd).toMatchObject({
+        op: 'prompt',
+        content: [
+          { type: 'resource_link', uri: 'file:///home/u/proj/b.ts', name: 'b.ts' },
+          { type: 'text', text: 'edited after lost' },
+        ],
+      });
+      expect(ta().value).toBe('');
+      expect(qa('.conv-file-chip')).toHaveLength(0);
+    } finally {
+      clearDrafts();
+    }
+  });
 });
 
 describe('the Chats panel', () => {
@@ -1214,6 +1317,24 @@ describe('the status bar’s chat usage', () => {
       t('chat.usage.context', { pct: 37 }),
     ]);
     expect(item.className).not.toContain('warn');
+    // Pricing plugin disabled: hides dollar cost in pill while keeping context and showing Unknown in hover card.
+    await act(async () =>
+      useSettings.setState({
+        values: { ...useSettings.getState().values, 'plugins.pricing.enabled': { value: false, source: 'global' } },
+      }),
+    );
+    expect(Array.from(q('.chat-usage-item')!.querySelectorAll('[data-usage-part]')).map((e) => e.textContent)).toEqual([
+      t('chat.usage.context', { pct: 37 }),
+    ]);
+    await act(async () => q<HTMLButtonElement>('.chat-usage-item')!.click());
+    expect(document.querySelector('[data-chat-usage-card]')?.textContent).toContain(t('chat.usage.costUnknown'));
+    expect(document.querySelector('[data-chat-usage-card]')?.textContent).not.toContain('$0.50');
+    await act(async () => q<HTMLButtonElement>('.chat-usage-item')!.click());
+    await act(async () =>
+      useSettings.setState({
+        values: { ...useSettings.getState().values, 'plugins.pricing.enabled': { value: true, source: 'global' } },
+      }),
+    );
     // Only limits (no cost/context): renders nothing (AI Usage plugin displays quotas).
     await act(async () => {
       useChats.setState({ live: { [liveKey('m', B)]: { link: 'attached', usage: { used: 0, size: 0, limits: usage.limits } } } });

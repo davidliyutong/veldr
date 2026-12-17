@@ -15,6 +15,7 @@ renderer/.deps/
 /packages/terminal/src/vt/LICENSE
 
 TODO.md
+TODO.*.md
 PLAN.md
 FIXME.md
 TODO/

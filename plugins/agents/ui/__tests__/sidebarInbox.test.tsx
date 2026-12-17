@@ -77,7 +77,7 @@ describe("the sidebar's agents", () => {
 
   it('hides disconnected machines and restores their rows when ready', async () => {
     const machine = readyMachine('m', { label: 'gpu' });
-    await act(async () => useStore.getState().setMachines([{ ...machine, status: 'error' }]));
+    await act(async () => useStore.getState().setMachines([{ ...machine, status: 'error', recovery: 'retrying' }]));
     const inbox = find('.inbox');
     expect(inbox.dataset.idle).toBe('true');
     expect(inbox.textContent).toBe(t('agents.inbox.title') + t('agents.inbox.nothingPending'));

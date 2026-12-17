@@ -1,10 +1,7 @@
 // Public vault metadata and page requests. Sealed records, credentials,
-// proof verification and session state belong to the hub.
-export const SESSION_HEADER = 'X-Vault-Session';
+// and proof verification belong to the hub.
 
 export const VaultCode = {
-  Session: 'vault_session',
-  Passphrase: 'vault_passphrase',
   Proof: 'vault_proof',
 } as const;
 
@@ -13,20 +10,16 @@ export const VaultSubject = {
   Preset: 'preset',
   WorkspaceLink: 'workspace_link',
   Authenticator: 'authenticator',
-  Exemption: 'exemption',
-  Request: 'request',
   File: 'file',
 } as const;
 
 export type VaultSubject = (typeof VaultSubject)[keyof typeof VaultSubject];
 
-export const MAX_PENDING = 32;
 export const MAX_NAME = 128;
 export const MAX_LABEL = 128;
 export const MAX_VALUE = 64 << 10;
 export const MAX_EXPORT_FILE = 16 << 20;
 export const MIN_EXPORT_PASSPHRASE = 12;
-export const ALL_MACHINES = '*';
 
 export const validName = (n: unknown): n is string => typeof n === 'string' && n.length <= MAX_NAME && /^[A-Za-z_][A-Za-z0-9_]*$/.test(n);
 
@@ -43,9 +36,6 @@ export interface VaultStatus {
 export interface VaultVariable {
   name: string;
   description: string;
-  /** Machine ids; '*' is every machine. */
-  machines: string[];
-  injectOnly: boolean;
   /** Optional group id; absent when ungrouped. */
   group?: string;
   created: string;
@@ -80,38 +70,17 @@ export interface VaultWorkspaceLink {
   updated: string;
 }
 
-export interface VaultExemption {
-  id: string;
-  machine: string;
-  app: string;
-  created: string;
-}
-
 /** A change of a variable; undefined members stay as they are. */
 export interface VariableUpdate {
   to?: string;
   description?: string;
   /** Group id; "" removes the variable from its group (ungrouped). */
   group?: string;
-  machines?: string[];
-  injectOnly?: boolean;
   value?: string;
 }
 
 export type GroupUpdate = Partial<GroupInput>;
 export type PresetUpdate = Partial<PresetInput>;
-
-export const allows = (v: Pick<VaultVariable, 'machines'>, machine: string) =>
-  v.machines.includes(ALL_MACHINES) || v.machines.includes(machine);
-
-/** The page anticipates confirmation. The hub repeats the check under
- * the store lock, alongside the current linked-preset policy. */
-export function widens(v: VaultVariable, update: VariableUpdate): boolean {
-  return (update.injectOnly === false && v.injectOnly) || !!update.machines?.some((m) => !allows(v, m));
-}
-
-export const Answer = { Once: 'once', Always: 'always', Deny: 'deny' } as const;
-export type Answer = (typeof Answer)[keyof typeof Answer];
 
 /** A process behind a request, as the machine's agent saw it. */
 export interface VaultProcess {
@@ -131,13 +100,6 @@ interface Caller {
   process?: VaultProcess[];
 }
 
-export interface VaultRequest extends Caller {
-  id: string;
-  names: string[];
-  created: string;
-  expires: string;
-}
-
 export interface VaultAccess extends Caller {
   id?: number;
   time: string;
@@ -152,44 +114,26 @@ export interface VaultAccess extends Caller {
 
 export const Result = {
   Allowed: 'allowed',
-  Approved: 'approved',
-  ApprovedAlways: 'approved_always',
   Listed: 'listed',
-  /** The user denied the request. */
-  Denied: 'denied',
-  /** Nobody answered in time (the requester is told denied). */
-  Expired: 'expired',
-  /** The requester went away before an answer. */
+  /** The requester went away before a reply. */
   Cancelled: 'cancelled',
   Revealed: 'revealed',
   Exported: 'exported',
-  /** Values given without asking to an exempt app. */
-  Exempted: 'exempted',
   /** Values injected into a new panel from workspace-linked presets. */
   Injected: 'injected',
   /** Not released: the record could not be written. */
   LogFailed: 'log_failed',
 } as const;
 
-const RELEASES: readonly string[] = [
-  Result.Allowed,
-  Result.Approved,
-  Result.ApprovedAlways,
-  Result.Exempted,
-  Result.Injected,
-  Result.Revealed,
-  Result.Exported,
-];
+const RELEASES: readonly string[] = [Result.Allowed, Result.Injected, Result.Revealed, Result.Exported];
+/** Earlier releases wrote these for per-request approval and app exemptions;
+ * never written now; records already in the log keep them (AGENTS.md Rules 7). */
+const EARLIER_RELEASES = ['approved', 'approved_always', 'exempted'] as const;
 
 /** Whether a record of result let values out. */
-export const released = (result: string) => RELEASES.includes(result);
+export const released = (result: string) => RELEASES.includes(result) || (EARLIER_RELEASES as readonly string[]).includes(result);
 
-export type ProofPurpose =
-  | { for: 'session' }
-  | { for: 'answer'; request: string; answer: Exclude<Answer, 'deny'> }
-  | { for: 'register' }
-  /** Showing the variable's value / letting more machines read it. */
-  | { for: 'reveal' | 'change'; request: string };
+export type ProofPurpose = { for: 'session' } | { for: 'register' };
 
 /** A nonce the hub issued for a purpose; it is also WebAuthn's challenge
  * (base64url). */
@@ -203,7 +147,7 @@ export interface ProofChallenge {
   desktop: boolean;
   /** Seconds the nonce lives. */
   ttl: number;
-  /** For a session of a locked vault: the PRF salt of each credential that
+  /** For unlocking a locked vault: the PRF salt of each credential that
    * unlocks it (credential id → salt, base64url). */
   prf?: Record<string, string>;
   /** For a registration: the salt the new credential's PRF is evaluated
@@ -215,11 +159,6 @@ export interface ProofChallenge {
 export interface ImportVariable {
   name: string;
   description: string;
-  injectOnly: boolean;
-  /** The machines it maps to here ('*': all). */
-  machines: string[];
-  /** Machines of its list this hub does not know: they will ask. */
-  unknown?: string[];
   /** The vault has a variable of that name. */
   exists: boolean;
   /** Why it cannot be imported as it is: 'invalid_name' (under another
@@ -230,7 +169,6 @@ export interface ImportVariable {
 export interface ImportPreview {
   exported?: string;
   variables: ImportVariable[];
-  machines: { id: string; label: string; local: boolean; known: boolean }[];
 }
 
 /** The auto-lock as the hub keeps it (the setting vault.autoLock). */

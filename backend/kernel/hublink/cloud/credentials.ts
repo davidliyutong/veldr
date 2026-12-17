@@ -1,6 +1,5 @@
 // @state cloud-credentials | Hub and Cloud URL | login, logout, URL change or linked-device revocation | reload only regular files and check origin before reuse | disconnect removes persisted credentials | Cloud account binding and linked device keys
-import { lstatSync, unlinkSync } from 'node:fs';
-import { readPrivateJson, write } from '#shared/host/userfile.ts';
+import { readPrivateJson, remove, write } from '#shared/host/userfile.ts';
 import { normalizeX25519Pubkey } from '../../devices/index.ts';
 import { cloudUrlRefusal, normalizeCloudUrl } from '../listen.ts';
 import { z } from 'zod';
@@ -49,10 +48,6 @@ export function loadCloudCredentials(filePath: string): CloudCredentials | null 
 /** Saves Cloud credentials atomically with mode 0600, refusing symlinks. */
 export function saveCloudCredentials(filePath: string, creds: CloudCredentials): void {
   if (!filePath) return;
-  const existing = lstatSync(filePath, { throwIfNoEntry: false });
-  if (existing && !existing.isFile()) {
-    throw new Error(`${filePath}: refusing to overwrite non-regular file`);
-  }
   const payload: z.input<typeof persistedCloudFile> = {
     version: 1,
     url: normalizeCloudUrl(creds.url),
@@ -66,14 +61,11 @@ export function saveCloudCredentials(filePath: string, creds: CloudCredentials):
     savedAt: creds.savedAt,
     ...(creds.cloudDevices && Object.keys(creds.cloudDevices).length > 0 ? { cloudDevices: { ...creds.cloudDevices } } : {}),
   };
-  write(filePath, JSON.stringify(payload, null, 2) + '\n');
+  write(filePath, JSON.stringify(payload, null, 2) + '\n', { private: true });
 }
 
 /** Removes persisted Cloud credentials file when present (refuses symlinks). */
 export function removeCloudCredentials(filePath: string): void {
   if (!filePath) return;
-  const st = lstatSync(filePath, { throwIfNoEntry: false });
-  if (!st) return;
-  if (!st.isFile()) throw new Error(`${filePath}: refusing to remove non-regular file`);
-  unlinkSync(filePath);
+  remove(filePath, { private: true });
 }

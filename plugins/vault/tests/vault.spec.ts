@@ -13,7 +13,7 @@ test('the vault is created, keeps a variable without showing its value, locks an
   await panel.getByRole('textbox', { name: 'New passphrase' }).fill(PASSPHRASE);
   await panel.getByRole('textbox', { name: 'Repeat the passphrase' }).fill(PASSPHRASE);
   await panel.getByRole('button', { name: 'Create Vault' }).click();
-  await expect(panel).toContainText('Unlocked on this page');
+  await expect(panel).toContainText('Unlocked');
 
   await panel.getByRole('button', { name: 'Add Variable' }).click();
   const dialog = app.getByRole('dialog', { name: 'New Variable' });
@@ -44,6 +44,6 @@ test('the vault is created, keeps a variable without showing its value, locks an
   expect(reveal.ok).toBe(false);
   await panel.getByRole('textbox', { name: 'Passphrase' }).fill(PASSPHRASE);
   await panel.getByRole('button', { name: 'Unlock' }).click();
-  await expect(panel).toContainText('Unlocked on this page');
+  await expect(panel).toContainText('Unlocked');
   await expect(panel).toContainText('E2E_TOKEN');
 });

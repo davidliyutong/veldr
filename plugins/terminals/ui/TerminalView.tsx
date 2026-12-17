@@ -25,7 +25,8 @@ import { playSound } from '@host/sound';
 import { MathPopover } from './MathPopover';
 import { FindBar } from '@host/findBar';
 import { TerminalOverlays } from '@host/registry';
-import { hasMessage, t } from '@host/i18n';
+import { t } from '@host/i18n';
+import { terminalClosedText } from '@workspace/session-i18n';
 import { errorText } from '@host/http';
 import { ErrorState } from '@workspace/ui/States';
 import { ControlledTooltip } from '@workspace/ui/Tooltip';
@@ -48,12 +49,6 @@ export function terminalKey(ev: KeyboardEvent): boolean {
 function zoomedLook(steps: number) {
   const a = appearanceOf(getPrefs());
   return steps ? { ...a, fontSize: zoomedFont(a.fontSize, steps) } : a;
-}
-
-/** How a program's terminal ended, in words. */
-function closedText(reason: string): string {
-  const key = `term.closed.${reason}`;
-  return hasMessage(key) ? t(key) : t('term.closed.other', { reason });
 }
 
 type LinkTipSetter = (title: string, cells?: readonly Cells[]) => void;
@@ -528,7 +523,7 @@ const TerminalSurface = memo(function TerminalSurface({ m, terminal, focused, on
       {drop.overlay}
       {closed && (
         <div className="term-ended soft">
-          <span>{closed.code !== undefined ? t('term.exitedCode', { code: closed.code }) : closedText(closed.reason)}</span>
+          <span>{terminalClosedText(closed)}</span>
         </div>
       )}
       {attachError && !closed && (

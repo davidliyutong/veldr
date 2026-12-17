@@ -1,23 +1,22 @@
 // WorkspaceDialog extension section for linking Variable Vault presets to a
-// new or existing workspace. Owns preset loading, verifyEachAllow passphrase
-// confirmation, untouched-save safety, and post-save commit error reporting.
+// new or existing workspace. Owns preset loading, untouched-save safety, and
+// post-save commit error reporting.
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { Dropdown, type DropdownItem } from '@workspace/ui';
 import { t } from '@host/i18n';
 import { useStore } from '@host/windowState';
 import type { WorkspaceDialogSectionProps } from '@host/contributions';
-import { errorText, loadVault, saveWorkspacePresets, useVault } from './api';
+import { errorText, isVaultUnlocked, loadVault, saveWorkspacePresets, useVault } from './api';
 import { resolvePresetSummary, workspacePresetIds } from './presetsModel';
 import './vault.css';
 
-export function VaultWorkspaceSection({ m, workspaceId, onStateChange, onSubmit, onCancel }: WorkspaceDialogSectionProps) {
+export function VaultWorkspaceSection({ m, workspaceId, onStateChange, onCancel }: WorkspaceDialogSectionProps) {
   const connected = useStore((s) => s.connected);
   const presets = useVault((s) => s.presets);
   const variables = useVault((s) => s.variables);
   const workspaceLinks = useVault((s) => s.workspaceLinks);
   const loaded = useVault((s) => s.loaded);
-  const session = useVault((s) => s.session);
-  const guard = useVault((s) => s.guard);
+  const unlocked = useVault((s) => isVaultUnlocked(s.status));
 
   const edit = workspaceId !== undefined;
   const initialPresets = useMemo(
@@ -28,9 +27,8 @@ export function VaultWorkspaceSection({ m, workspaceId, onStateChange, onSubmit,
 
   const [pickedPresets, setPickedPresets] = useState<string[]>(initialPresets);
   const [presetsTouched, setPresetsTouched] = useState(false);
-  const [passphrase, setPassphrase] = useState('');
 
-  // Load vault state if opened before VaultApprovals completes its initial load
+  // Load vault state if opened before the overlay completes its initial load
   // (e.g. detached windows or fresh startup).
   useEffect(() => {
     if (!loaded && connected) void loadVault();
@@ -44,12 +42,8 @@ export function VaultWorkspaceSection({ m, workspaceId, onStateChange, onSubmit,
   }, [loaded, initialPresetsKey, presetsTouched]);
 
   const showPresets = presets.length > 0 || initialPresets.length > 0;
-  const canEditPresets = session;
+  const canEditPresets = unlocked;
   const presetsChanged = pickedPresets.length !== initialPresets.length || pickedPresets.some((id, i) => id !== initialPresets[i]);
-  const wideningPresets = pickedPresets.some((id) => !initialPresets.includes(id));
-  const verifyEachAllow = !!guard?.verifyEachAllow;
-  const needPassphrase = showPresets && canEditPresets && verifyEachAllow && wideningPresets;
-  const valid = !(needPassphrase && !passphrase);
   const shouldCommit = showPresets && canEditPresets && (edit ? presetsTouched && presetsChanged : pickedPresets.length > 0);
 
   const presetItems: DropdownItem[] = useMemo(() => {
@@ -71,14 +65,13 @@ export function VaultWorkspaceSection({ m, workspaceId, onStateChange, onSubmit,
 
   useLayoutEffect(() => {
     const pickedSnapshot = [...pickedPresets];
-    const passphraseSnapshot = needPassphrase && passphrase ? passphrase : undefined;
     onStateChange({
-      valid,
+      valid: true,
       ...(shouldCommit
         ? {
             commit: async (targetM: string, targetWsId: string) => {
               try {
-                await saveWorkspacePresets(targetM, targetWsId, pickedSnapshot, passphraseSnapshot);
+                await saveWorkspacePresets(targetM, targetWsId, pickedSnapshot);
               } catch (e) {
                 useStore.getState().toast(t('vault.workspace.presetsSaveFailed', { error: errorText(e) }), undefined, undefined, 'warning');
               }
@@ -86,7 +79,7 @@ export function VaultWorkspaceSection({ m, workspaceId, onStateChange, onSubmit,
           }
         : {}),
     });
-  }, [onStateChange, valid, shouldCommit, pickedPresets, needPassphrase, passphrase]);
+  }, [onStateChange, shouldCommit, pickedPresets]);
 
   if (!showPresets) return null;
 
@@ -111,32 +104,17 @@ export function VaultWorkspaceSection({ m, workspaceId, onStateChange, onSubmit,
       ) : (
         <div className="muted small">
           {t('vault.workspace.presetsLocked')}{' '}
-          {
-            <button
-              type="button"
-              className="link"
-              onClick={() => {
-                useStore.getState().setPanel('vault');
-                onCancel();
-              }}
-            >
-              {t('vault.workspace.presetsOpen')}
-            </button>
-          }
+          <button
+            type="button"
+            className="link"
+            onClick={() => {
+              useStore.getState().setPanel('vault');
+              onCancel();
+            }}
+          >
+            {t('vault.workspace.presetsOpen')}
+          </button>
         </div>
-      )}
-      {needPassphrase && (
-        <input
-          className="input"
-          type="password"
-          autoComplete="off"
-          data-field="workspace-preset-passphrase"
-          placeholder={t('vault.fresh.passphrase')}
-          aria-label={t('vault.fresh.passphrase')}
-          value={passphrase}
-          onChange={(e) => setPassphrase(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && onSubmit()}
-        />
       )}
     </div>
   );

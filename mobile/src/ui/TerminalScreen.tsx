@@ -18,7 +18,7 @@
 // over it (the coding agent's preview, ui/terminalPreview.tsx) may take the
 // whole screen, and the key bar with it.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { hasMessage, t as webT } from '@workspace/session-i18n';
+import { terminalClosedText } from '@workspace/session-i18n';
 import { registerPane } from '@workspace/terminal/panes';
 import { whenTermFont } from '@workspace/terminal/fonts';
 import { ErrorState } from '@workspace/ui/States';
@@ -479,13 +479,6 @@ class PhoneTerminal {
   }
 }
 
-/** How a program's terminal ended, in words (the web UI's). */
-function closedText(closed: { reason: string; code?: number }): string {
-  if (closed.code !== undefined) return webT('term.exitedCode', { code: closed.code });
-  const key = `term.closed.${closed.reason}`;
-  return hasMessage(key) ? webT(key) : webT('term.closed.other', { reason: closed.reason });
-}
-
 export interface TerminalScreenProps {
   readonly ops: MobileOpsClient;
   readonly machineId: string;
@@ -659,13 +652,11 @@ export function TerminalScreen({
         )}
         {selection && (
           <div className="m-term-selection" role="status">
-            <span>
-              {selection === 'copied' ? t('session.copied') : selection === 'failed' ? t('session.copyFailed') : t('terminal.selected')}
-            </span>
+            <span>{selection === 'copied' ? t('ui.copied') : selection === 'failed' ? t('ui.copyFailed') : t('terminal.selected')}</span>
             {selection !== 'copied' && (
               <>
                 <button type="button" className="sm" onClick={copySelection}>
-                  {t('terminal.copy')}
+                  {t('ui.copy')}
                 </button>
                 <button
                   type="button"
@@ -675,7 +666,7 @@ export function TerminalScreen({
                     setSelection(undefined);
                   }}
                 >
-                  {t('terminal.clearSelection')}
+                  {t('dialog.cancel')}
                 </button>
               </>
             )}
@@ -683,7 +674,7 @@ export function TerminalScreen({
         )}
         {closed && (
           <div className="m-term-ended" role="status">
-            {closedText(closed)}
+            {terminalClosedText(closed)}
           </div>
         )}
         {failed && (

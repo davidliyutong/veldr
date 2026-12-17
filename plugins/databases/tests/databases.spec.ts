@@ -197,3 +197,98 @@ test('database grid scrolls vertically and horizontally across a wide SQLite tab
   await expect(pane.locator('.ui-error')).toHaveCount(0);
   expect(pageErrors).toEqual([]);
 });
+
+test('SQLite editing preserves 64-bit integer keys, leaves truncated cells untouched, and surfaces case-only concurrent conflicts', async ({
+  app,
+  instance,
+  term,
+}) => {
+  const pageErrors: Error[] = [];
+  app.on('pageerror', (err) => pageErrors.push(err));
+
+  const dbPath = join(instance.work, 'editing.sqlite');
+  const bigBody = 'large-payload-'.repeat(6000); // > 64 KiB -> truncated preview
+  {
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE accounts (
+          id INTEGER PRIMARY KEY,
+          owner TEXT COLLATE NOCASE NOT NULL,
+          balance INTEGER NOT NULL,
+          bio TEXT NOT NULL
+        );
+      `);
+      const ins = db.prepare('INSERT INTO accounts (id, owner, balance, bio) VALUES (?, ?, ?, ?)');
+      ins.setReadBigInts(true);
+      ins.run(9007199254740992n, 'Alice', 9007199254740992n, bigBody);
+      ins.run(9007199254740993n, 'Bob', 9007199254740993n, bigBody);
+    } finally {
+      db.close();
+    }
+  }
+
+  await newTerminalTab(app);
+  await cdInTerminal(app, term, await terminalOfPane(term, 1), instance.work);
+  const tree = await explorer(app);
+  const dbFileRow = tree.locator(`[role="treeitem"][data-path="${dbPath}"]`);
+  await expect(dbFileRow).toBeVisible();
+
+  await dbFileRow.click({ button: 'right' });
+  await app.getByRole('menuitem', { name: 'Open in Database Viewer', exact: true }).click();
+
+  const pane = app.locator('.db-pane');
+  await expect(pane.locator('.db-grid tbody tr')).toHaveCount(2);
+  await expect(pane.locator('.db-grid tbody tr').nth(1)).toContainText('9007199254740993');
+
+  // Enable SQLite editing and edit row 9007199254740993's balance while leaving truncated `bio` untouched.
+  await app.getByRole('button', { name: 'Enable Editing' }).click();
+  await pane.locator('.db-grid tbody tr').nth(1).dblclick();
+
+  const dialog = app.locator('.db-row-dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('#db-field-id')).toHaveValue('9007199254740993');
+  await expect(dialog.locator('#db-field-bio')).toHaveAttribute('readonly', '');
+  await dialog.locator('#db-field-balance').fill('9007199254740995');
+  await dialog.getByRole('button', { name: 'Save' }).click();
+  await expect(dialog).toBeHidden();
+
+  // Verify row 9007199254740993 updated with exact int64 and row 9007199254740992 + truncated bio stayed intact.
+  await expect(pane.locator('.db-grid tbody tr').nth(1)).toContainText('9007199254740995');
+  {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const stmt = db.prepare('SELECT id, owner, balance, bio FROM accounts ORDER BY id ASC');
+      stmt.setReadBigInts(true);
+      const rows = stmt.all() as Array<{ id: bigint; owner: string; balance: bigint; bio: string }>;
+      expect(rows[0]).toEqual({ id: 9007199254740992n, owner: 'Alice', balance: 9007199254740992n, bio: bigBody });
+      expect(rows[1]).toEqual({ id: 9007199254740993n, owner: 'Bob', balance: 9007199254740995n, bio: bigBody });
+    } finally {
+      db.close();
+    }
+  }
+
+  // Open row 9007199254740992, mutate `owner` only in letter case ('Alice' -> 'alice') out-of-band, and submit.
+  await pane.locator('.db-grid tbody tr').nth(0).dblclick();
+  await expect(dialog).toBeVisible();
+  {
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare("UPDATE accounts SET owner = 'alice' WHERE id = 9007199254740992").run();
+    } finally {
+      db.close();
+    }
+  }
+  await dialog.locator('#db-field-balance').fill('9007199254740994');
+  await dialog.getByRole('button', { name: 'Save' }).click();
+
+  // Must surface 409 conflict showing 'alice', not overwrite the concurrent case-only edit.
+  const conflict = dialog.locator('.db-conflict');
+  await expect(conflict).toBeVisible();
+  await expect(conflict.locator('.db-conflict-values')).toContainText('"owner": "alice"');
+  await conflict.getByRole('button', { name: 'Reload Latest Row' }).click();
+  await expect(dialog.locator('#db-field-owner')).toHaveValue('alice');
+  await expect(dialog.locator('#db-field-balance')).toHaveValue('9007199254740992');
+
+  expect(pageErrors).toEqual([]);
+});

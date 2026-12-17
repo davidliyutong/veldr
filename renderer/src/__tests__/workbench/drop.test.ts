@@ -16,6 +16,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import type { DesktopShell, OpenedFolders } from '@workspace/desktop-contract';
 import { FakeUpload } from '../fakeUpload';
 import { workspaceTitle } from '../../core/layout';
+import { transitionMachineConnection } from '../../lib/machine';
 
 withTransfers();
 
@@ -64,12 +65,11 @@ function dragEvent(type: string, items: DataTransferItem[]) {
   return ev as Event & { dataTransfer: { dropEffect: string } };
 }
 
-/** Upload replies; a directory named /readonly takes no file. */
+/** Upload replies. */
 vi.stubGlobal('fetch', FakeUpload.fetch);
 function answer(url: string): [number, unknown] {
   const q = new URL(url, 'http://hub').searchParams;
   const dir = q.get('dir') ?? '/home/u/uploads';
-  if (dir === '/readonly') return [403, { error: 'denied', message: 'agent fs.write: open /readonly/.tmp-1: permission denied' }];
   return [200, { name: q.get('name'), size: 0, path: `${dir}/${q.get('name')}` }];
 }
 const uploads = () => FakeUpload.requests.map((r) => r.url);
@@ -167,7 +167,12 @@ describe('dropped folders', () => {
   it('are not taken where no agent runs on the local machine (Windows)', () => {
     const machines = store.useStore.getState().machines;
     act(() =>
-      store.useStore.setState({ machines: { ...machines, local: { ...machines.local, status: 'error', code: 'local_unsupported' } } }),
+      store.useStore.setState({
+        machines: {
+          ...machines,
+          local: transitionMachineConnection(machines.local, { status: 'error', code: 'local_unsupported' }),
+        },
+      }),
     );
     expect(drop.folderDropTarget()).toBeUndefined();
     act(() => store.useStore.setState({ machines }));
@@ -268,16 +273,10 @@ describe('files dropped on a pane', () => {
     expect(toasts()).toEqual(['Folders cannot be uploaded; 1 skipped.', 'Uploading 2 file(s) into ~/proj on ws2…']);
   });
 
-  it('go to the upload directory when the pane has none or it takes no file', async () => {
+  it('goes to the upload directory when the pane has no directory', async () => {
     const file = () => drop.droppedItems([item('a.png', '/Users/u/a.png', false)]);
     expect(await drop.droppedPaths('ws2', file())).toBe('/home/u/uploads/a.png ');
-    expect(await drop.droppedPaths('ws2', file(), '/readonly')).toBe('/home/u/uploads/a.png ');
-    expect(uploads()).toEqual([
-      '/api/m/ws2/upload?name=a.png',
-      '/api/m/ws2/upload?name=a.png&dir=%2Freadonly',
-      '/api/m/ws2/upload?name=a.png',
-    ]);
-    expect(toasts()).toContain('Could not save into /readonly: Permission denied. Uploading to the upload folder instead.');
+    expect(uploads()).toEqual(['/api/m/ws2/upload?name=a.png']);
   });
 });
 

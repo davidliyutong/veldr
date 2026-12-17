@@ -90,7 +90,7 @@ export async function remoteEntries(
       const path = join(dir, e.name);
       if (e.is_dir && e.is_link) unreadable++;
       else if (e.is_dir) await walk(path, `${rel}/${e.name}`);
-      else picked.push({ rel: `${rel}/${e.name}`, file: remoteFile(m, path, e.size, e.name) });
+      else picked.push({ rel: `${rel}/${e.name}`, file: remoteFile(m, path, e.size, e.name, e.mtime) });
     }
   };
   for (const p of paths) {

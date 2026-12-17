@@ -9,6 +9,12 @@ import { watch as fsWatch } from 'node:fs';
 import { statfs as statfsAsync } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
+import {
+  WatchScope,
+  type CoalescedRunContext,
+  type CoalescedTask,
+  type WatchDisposerSlot,
+} from '../../../backend/shared/lib/watch-scheduler.ts';
 import { DirWatches, NETWORK_FS_TYPES, WatchRefused, type DirWatcher } from '../../../backend/machine/dirwatch.ts';
 import { darwinIsWatchableFs } from '../../../backend/machine/sys/fs.ts';
 import { folders } from '../../../backend/machine/sys/dirnames.ts';
@@ -65,22 +71,16 @@ export interface GitWatchSessionOptions {
 }
 
 interface WatchedRepo {
-  repo: string;
-  abs: string;
-  closed: boolean;
-  metaUnsubs: Array<() => void>;
-  worktreeUnsubs: Array<() => void>;
-  recursiveWatcher?: DirWatcher;
+  readonly repo: string;
+  readonly abs: string;
+  readonly scope: WatchScope;
+  readonly recursive: WatchDisposerSlot;
+  readonly metaTask: CoalescedTask;
+  readonly worktreeTask: CoalescedTask;
   degraded: boolean;
   worktreeRev: number;
   lastSentKey?: string;
   lastTokens?: { token: string; refs: string; config: string };
-  metaTimer?: ReturnType<typeof setTimeout>;
-  worktreeTimer?: ReturnType<typeof setTimeout>;
-  lastMetaCheck: number;
-  lastWorktreeEmit: number;
-  checkingMeta: boolean;
-  metaAgain: boolean;
 }
 
 export class GitWatchSession {
@@ -120,77 +120,83 @@ export class GitWatchSession {
 
   async add(repo: string): Promise<void> {
     if (this.repos.has(repo)) return;
-    const refuse = (error: string) => this.o.send({ repo, error });
-    if (this.repos.size >= this.o.maxRepos) return refuse(GitWatchError.Limit);
+    if (this.repos.size >= this.o.maxRepos) {
+      this.o.send({ repo, error: GitWatchError.Limit });
+      return;
+    }
     let abs: string;
     try {
       abs = this.o.expand(repo);
     } catch {
-      return refuse(GitWatchError.Unsupported);
+      this.o.send({ repo, error: GitWatchError.Unsupported });
+      return;
     }
+
+    const scope = new WatchScope();
+    const w: WatchedRepo = {
+      repo,
+      abs,
+      scope,
+      recursive: scope.createSlot(),
+      metaTask: scope.coalesce((ctx) => this.checkMeta(w, ctx), {
+        coalesceMs: this.o.metaCoalesceMs,
+        throttleMs: this.o.metaThrottleMs,
+      }),
+      worktreeTask: scope.coalesce(
+        () => {
+          w.worktreeRev++;
+          this.emitIfChanged(w, false);
+        },
+        {
+          coalesceMs: this.o.worktreeCoalesceMs,
+          throttleMs: this.o.worktreeThrottleMs,
+        },
+      ),
+      degraded: false,
+      worktreeRev: 0,
+    };
+    this.repos.set(repo, w);
+
     let gd: { gitDir: string; common: string };
     try {
       gd = await this.o.resolveGitDirs(abs);
     } catch {
-      return refuse(GitWatchError.NotRepo);
+      if (!w.scope.active) return;
+      return this.fail(w, GitWatchError.NotRepo);
     }
-    if (!gd.gitDir) return refuse(GitWatchError.NotRepo);
-    if (this.repos.has(repo)) return;
-
-    const w: WatchedRepo = {
-      repo,
-      abs,
-      closed: false,
-      metaUnsubs: [],
-      worktreeUnsubs: [],
-      degraded: false,
-      worktreeRev: 0,
-      lastMetaCheck: 0,
-      lastWorktreeEmit: 0,
-      checkingMeta: false,
-      metaAgain: false,
-    };
-    this.repos.set(repo, w);
+    if (!w.scope.active) return;
+    if (!gd.gitDir) return this.fail(w, GitWatchError.NotRepo);
 
     // 1. Attach .git metadata directory watches.
     const metaErr = await this.attachMetaWatches(w, gd.gitDir, gd.common);
-    if (w.closed) return;
-    if (metaErr) {
-      if (this.repos.get(repo) === w) this.repos.delete(repo);
-      this.end(w);
-      return refuse(metaErr);
-    }
+    if (!w.scope.active) return;
+    if (metaErr) return this.fail(w, metaErr);
 
     // 2. Attach working-tree watcher (recursive on macOS; budgeted DirWatches on Linux).
     await this.attachWorktreeWatches(w);
-    if (w.closed) return;
+    if (!w.scope.active) return;
 
     // 3. Emit initial tokens snapshot.
-    await this.checkMeta(w, true);
+    await w.metaTask.runNow();
   }
 
   remove(repo: string): void {
     const w = this.repos.get(repo);
     if (!w) return;
     this.repos.delete(repo);
-    this.end(w);
+    w.scope.close();
   }
 
   close(): void {
-    for (const w of this.repos.values()) this.end(w);
+    for (const w of this.repos.values()) w.scope.close();
     this.repos.clear();
   }
 
-  private end(w: WatchedRepo): void {
-    w.closed = true;
-    clearTimeout(w.metaTimer);
-    clearTimeout(w.worktreeTimer);
-    w.metaTimer = undefined;
-    w.worktreeTimer = undefined;
-    for (const off of w.metaUnsubs.splice(0)) off();
-    for (const off of w.worktreeUnsubs.splice(0)) off();
-    w.recursiveWatcher?.close();
-    w.recursiveWatcher = undefined;
+  private fail(w: WatchedRepo, error: string): void {
+    if (!w.scope.active) return;
+    if (this.repos.get(w.repo) === w) this.repos.delete(w.repo);
+    w.scope.close();
+    this.o.send({ repo: w.repo, error });
   }
 
   private async attachMetaWatches(w: WatchedRepo, gitDir: string, common: string): Promise<string | undefined> {
@@ -225,18 +231,17 @@ export class GitWatchSession {
     }
 
     for (const dir of candidates) {
-      if (w.closed) return undefined;
+      if (!w.scope.active) return undefined;
       try {
-        const off = await this.o.dirs.subscribe(dir, (name) => {
-          // Ignore git's transient read locks unless they replace a ref/index.
-          if (name && name.endsWith('.lock')) return;
-          this.scheduleMeta(w);
-        });
-        if (w.closed) {
-          off();
-          return undefined;
-        }
-        w.metaUnsubs.push(off);
+        const off = await this.o.dirs.subscribe(
+          dir,
+          w.scope.guard((name) => {
+            // Ignore git's transient read locks unless they replace a ref/index.
+            if (name && name.endsWith('.lock')) return;
+            w.metaTask.trigger();
+          }),
+        );
+        if (!w.scope.addDisposer(off)) return undefined;
       } catch (e) {
         return e instanceof WatchRefused ? e.code : GitWatchError.Unsupported;
       }
@@ -247,28 +252,28 @@ export class GitWatchSession {
   private async attachWorktreeWatches(w: WatchedRepo): Promise<void> {
     if (this.o.platform === 'darwin') {
       const ok = await this.o.isRecursiveSupported(w.abs).catch(() => false);
-      if (w.closed) return;
+      if (!w.scope.active) return;
       if (!ok) {
         w.degraded = true;
         return;
       }
       try {
-        w.recursiveWatcher = this.o.recursiveWatch(
+        const watcher = this.o.recursiveWatch(
           w.abs,
-          (rel) => {
+          w.scope.guard((rel) => {
             if (rel && hasIgnoredRelPath(rel)) return;
-            this.scheduleWorktree(w);
-          },
-          () => {
-            if (w.closed) return;
-            w.recursiveWatcher?.close();
-            w.recursiveWatcher = undefined;
+            w.worktreeTask.trigger();
+          }),
+          w.scope.guard(() => {
+            w.recursive.clear();
             if (!w.degraded) {
               w.degraded = true;
               this.emitIfChanged(w, true);
             }
-          },
+          }),
         );
+        if (w.degraded) watcher.close();
+        else w.recursive.replace(() => watcher.close());
       } catch {
         w.degraded = true;
       }
@@ -279,6 +284,7 @@ export class GitWatchSession {
     if (this.o.platform === 'linux') {
       try {
         const fsType = Number((await statfsAsync(w.abs)).type);
+        if (!w.scope.active) return;
         if (NETWORK_FS_TYPES.has(fsType)) {
           w.degraded = true;
           return;
@@ -289,39 +295,41 @@ export class GitWatchSession {
     }
     const queue: string[] = [w.abs];
     const limit = this.o.maxLinuxWorktreeDirs;
-    while (queue.length > 0 && !w.closed) {
-      if (w.worktreeUnsubs.length >= limit) {
+    let watchedDirs = 0;
+    while (queue.length > 0 && w.scope.active) {
+      if (watchedDirs >= limit) {
         w.degraded = true;
         break;
       }
       const cur = queue.shift()!;
       try {
-        const off = await this.o.dirs.subscribe(cur, (name) => {
-          if (name === '.git' || (name && isIgnoredSegment(name))) return;
-          this.scheduleWorktree(w);
-        });
-        if (w.closed) {
-          off();
-          return;
-        }
-        w.worktreeUnsubs.push(off);
+        const off = await this.o.dirs.subscribe(
+          cur,
+          w.scope.guard((name) => {
+            if (name === '.git' || (name && isIgnoredSegment(name))) return;
+            w.worktreeTask.trigger();
+          }),
+        );
+        if (!w.scope.addDisposer(off)) return;
+        watchedDirs++;
       } catch {
         w.degraded = true;
         break;
       }
-      const left = limit - w.worktreeUnsubs.length + 1;
+      const left = limit - watchedDirs + 1;
       if (left <= 0) {
         w.degraded = true;
         break;
       }
       try {
         const entries = await folders.list(cur, left + 16);
+        if (!w.scope.active) return;
         for (const e of entries) {
           if (e.kind !== 'dir') continue;
           if (isIgnoredSegment(e.name)) continue;
           // Do not descend into nested git repositories.
           queue.push(posix.join(cur, e.name));
-          if (w.worktreeUnsubs.length + queue.length > limit) {
+          if (watchedDirs + queue.length > limit) {
             w.degraded = true;
             break;
           }
@@ -332,61 +340,23 @@ export class GitWatchSession {
     }
   }
 
-  private scheduleMeta(w: WatchedRepo): void {
-    if (w.closed) return;
-    if (w.checkingMeta) {
-      w.metaAgain = true;
-      return;
-    }
-    if (w.metaTimer) return;
-    const wait = Math.max(this.o.metaCoalesceMs, w.lastMetaCheck + this.o.metaThrottleMs - Date.now());
-    w.metaTimer = setTimeout(() => {
-      w.metaTimer = undefined;
-      void this.checkMeta(w, false);
-    }, wait);
-  }
-
-  private scheduleWorktree(w: WatchedRepo): void {
-    if (w.closed || w.worktreeTimer) return;
-    const wait = Math.max(this.o.worktreeCoalesceMs, w.lastWorktreeEmit + this.o.worktreeThrottleMs - Date.now());
-    w.worktreeTimer = setTimeout(() => {
-      w.worktreeTimer = undefined;
-      if (w.closed) return;
-      w.lastWorktreeEmit = Date.now();
-      w.worktreeRev++;
-      this.emitIfChanged(w, false);
-    }, wait);
-  }
-
-  private async checkMeta(w: WatchedRepo, first: boolean): Promise<void> {
-    if (w.closed) return;
-    w.checkingMeta = true;
-    w.lastMetaCheck = Date.now();
+  private async checkMeta(w: WatchedRepo, ctx: CoalescedRunContext): Promise<void> {
+    if (!ctx.isCurrent()) return;
     try {
       const tk = await this.o.readTokens(w.abs);
-      if (w.closed) return;
+      if (!ctx.isCurrent()) return;
       w.lastTokens = tk;
-      this.emitIfChanged(w, first);
+      this.emitIfChanged(w, ctx.immediate);
     } catch (e) {
-      if (w.closed) return;
-      if (first) {
-        const code = e instanceof Fail ? e.code : GitWatchError.NotRepo;
-        if (this.repos.get(w.repo) === w) this.repos.delete(w.repo);
-        this.end(w);
-        this.o.send({ repo: w.repo, error: code });
-        return;
+      if (!ctx.isCurrent()) return;
+      if (ctx.immediate) {
+        this.fail(w, e instanceof Fail ? e.code : GitWatchError.NotRepo);
       }
-    } finally {
-      w.checkingMeta = false;
-    }
-    if (!w.closed && w.metaAgain) {
-      w.metaAgain = false;
-      this.scheduleMeta(w);
     }
   }
 
   private emitIfChanged(w: WatchedRepo, force: boolean): void {
-    if (w.closed || !w.lastTokens) return;
+    if (!w.scope.active || !w.lastTokens) return;
     const key = `${w.lastTokens.token}:${w.lastTokens.refs}:${w.lastTokens.config}:${w.worktreeRev}:${w.degraded ? 1 : 0}`;
     if (!force && key === w.lastSentKey) return;
     w.lastSentKey = key;

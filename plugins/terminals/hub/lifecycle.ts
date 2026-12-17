@@ -14,6 +14,7 @@ import {
   Op,
   readLine,
   type CoreChoice,
+  type CoreInventory,
   type HCStatus,
   type Reply,
 } from '../../../backend/shared/proto/agentproto/index.ts';
@@ -50,11 +51,40 @@ export async function hcStatus(
   inventory = false,
 ): Promise<HCStatus> {
   const rep = await m.request(
-    { op: Op.HC, action: 'status', ...(core ? { core } : {}), ...(inventory ? { hc_inventory: true } : {}) },
+    {
+      op: Op.HC,
+      action: 'status',
+      ...(core ? { core } : {}),
+      ...(inventory ? { hc_inventory: true } : {}),
+    },
     { signal, timeoutMs },
   );
   if (!rep.hc) throw new Error('hc status: no status in the reply');
   return rep.hc;
+}
+
+/** Read-only terminal core inventory for a machine. Never starts a core and
+ * never throws on offline machines or transport errors: offline machines are
+ * marked explicitly as `{ state: 'unknown', reason: 'offline' }`. */
+export async function hcInventory(m: Machine, signal: AbortSignal, timeoutMs: number, core?: CoreChoice): Promise<CoreInventory> {
+  if (!online(m)) return { instance: '', host: '', state: 'unknown', reason: 'offline' };
+  try {
+    const st = await hcStatus(m, signal, timeoutMs, core, true);
+    if (st.inventory) return st.inventory;
+    return {
+      instance: '',
+      host: '',
+      state: 'unknown',
+      reason: st.running ? 'incomplete' : 'stopped',
+    };
+  } catch {
+    return {
+      instance: '',
+      host: '',
+      state: 'unknown',
+      reason: online(m) ? 'unreachable' : 'offline',
+    };
+  }
 }
 
 /** Runs an action of the terminal core (start, restart, stop); throws when
@@ -67,7 +97,15 @@ export async function hcAction(
   timeoutMs: number,
   core?: CoreChoice,
 ): Promise<Reply> {
-  return m.request({ op: Op.HC, action, ...(digest ? { digest } : {}), ...(core ? { core } : {}) }, { signal, timeoutMs });
+  return m.request(
+    {
+      op: Op.HC,
+      action,
+      ...(digest ? { digest } : {}),
+      ...(core ? { core } : {}),
+    },
+    { signal, timeoutMs },
+  );
 }
 
 /** Uploads the executable (gz, of digest) as ChunkWriter chunks after the
@@ -211,7 +249,10 @@ export async function ensure(m: Machine, o: EnsureOptions, d: LifecycleDeps): Pr
     d.logger(`term ${o.id}: ${action} (${code}): ${detail ?? ''}`);
     return { code, ...(detail ? { detail } : {}) };
   }
-  d.audit.log(null, `term.${action}`, { machine: o.id, version: rep.hc.version ?? '' });
+  d.audit.log(null, `term.${action}`, {
+    machine: o.id,
+    version: rep.hc.version ?? '',
+  });
   return OK_RESULT;
 }
 
@@ -253,7 +294,11 @@ async function ensureAtomically(
   }
   if (rep?.hc_installed) d.audit.log(null, 'term.install', { machine: o.id, digest });
   if (rep?.ok && rep.hc?.running) {
-    if (rep.hc_action) d.audit.log(null, `term.${rep.hc_action}`, { machine: o.id, version: rep.hc.version ?? '' });
+    if (rep.hc_action)
+      d.audit.log(null, `term.${rep.hc_action}`, {
+        machine: o.id,
+        version: rep.hc.version ?? '',
+      });
     return OK_RESULT;
   }
   const detail = detailOf(err, rep);

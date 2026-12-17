@@ -22,6 +22,10 @@ The desktop, hub and node assemble their catalogs from the same packages in thei
 
 Only code selected at build time may execute in the renderer. Loading arbitrary code there would give it the user’s reach through the desktop bridge.
 
+### Desktop plugin entry
+
+Compiled-in desktop plugins attach through one generated catalog (`manifest.json` `"desktop": true`, `desktop/index.ts`, and an optional sandbox-safe `desktop/contract.ts`), with no runtime code loading. Each plugin declares its own IPC endpoints under `desktop:plugin:<id>:*` and its own native shell copy (`desktop/i18n/`), validated through the same main-process and preload allowlist path as core endpoints. Removing a desktop plugin from the catalog requires no core shell or renderer edits.
+
 ### Host context
 
 Each host exposes the operations its contributors need. Declaring a route establishes ownership. All compiled contributions run as part of the host.

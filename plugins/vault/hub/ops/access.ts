@@ -118,7 +118,7 @@ export class AccessRecorder {
   }
 }
 
-/** Removes a forgotten machine's permissions from the vault store. */
+/** Removes a forgotten machine's workspace links and saved ssh secrets. */
 export async function forgetMachine(host: VaultHost, id: string): Promise<void> {
   let s: Store;
   try {
@@ -127,8 +127,7 @@ export async function forgetMachine(host: VaultHost, id: string): Promise<void> 
     return;
   }
   try {
-    const names = await s.forgetMachine(id);
-    if (names.length) host.audit(null, 'vault.machine_forgotten', { machine: id, names });
+    if (await s.forgetMachine(id)) host.audit(null, 'vault.machine_forgotten', { machine: id });
   } catch (e) {
     host.ctx.logger(`vault: forgetting machine ${id}: ${(e as Error).message}`);
     return;

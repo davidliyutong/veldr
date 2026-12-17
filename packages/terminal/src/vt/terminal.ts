@@ -112,9 +112,9 @@ export class Terminal {
     rows: number,
     private readonly cb: TerminalCallbacks = {},
   ) {
-    this.cols = cols;
-    this.rows = rows;
-    this.t = vt.handle((slot) => vt.fn('ghostty_terminal_new')(0, slot, cols, rows));
+    this.cols = Math.max(1, Math.min(65535, Number.isFinite(cols) && Math.trunc(cols) > 0 ? Math.trunc(cols) : 1));
+    this.rows = Math.max(1, Math.min(65535, Number.isFinite(rows) && Math.trunc(rows) > 0 ? Math.trunc(rows) : 1));
+    this.t = vt.handle((slot) => vt.fn('ghostty_terminal_new')(0, slot, this.cols, this.rows));
     this.scratch = vt.alloc(Terminal.SCRATCH);
     this.renderState = new TerminalRenderState(vt, this.t, this.scratch);
     this.encoders = new TerminalEncoders(vt, this.t, this.scratch);
@@ -198,9 +198,15 @@ export class Terminal {
   write(data: Uint8Array) {
     if (!data.length || this.disposed) return;
     if (data.length > this.inCap) {
-      this.vt.free(this.inBuf, this.inCap);
-      this.inCap = Math.max(data.length, 64 * 1024);
-      this.inBuf = this.vt.alloc(this.inCap);
+      if (this.inBuf) {
+        this.vt.free(this.inBuf, this.inCap);
+        this.inBuf = 0;
+        this.inCap = 0;
+      }
+      const nextCap = Math.max(data.length, 64 * 1024);
+      const nextBuf = this.vt.alloc(nextCap);
+      this.inBuf = nextBuf;
+      this.inCap = nextCap;
     }
     this.vt.u8().set(data, this.inBuf);
     this.x('ghostty_terminal_vt_write')(this.t, this.inBuf, data.length);
@@ -214,14 +220,21 @@ export class Terminal {
 
   /** Changes the grid; the cell size answers size reports and places the mouse. */
   resize(cols: number, rows: number, cellW = this.cellW, cellH = this.cellH) {
-    this.cellW = Math.max(1, Math.round(cellW));
-    this.cellH = Math.max(1, Math.round(cellH));
-    if (cols === this.cols && rows === this.rows) return;
-    this.cols = cols;
-    this.rows = rows;
-    this.x('ghostty_terminal_resize')(this.t, cols, rows, this.cellW, this.cellH);
+    if (this.disposed) return;
+    const nextCols = Math.max(1, Math.min(65535, Number.isFinite(cols) && Math.trunc(cols) > 0 ? Math.trunc(cols) : this.cols));
+    const nextRows = Math.max(1, Math.min(65535, Number.isFinite(rows) && Math.trunc(rows) > 0 ? Math.trunc(rows) : this.rows));
+    const nextCellW = Math.max(1, Math.round(cellW));
+    const nextCellH = Math.max(1, Math.round(cellH));
+    const gridChanged = nextCols !== this.cols || nextRows !== this.rows;
+    const cellChanged = nextCellW !== this.cellW || nextCellH !== this.cellH;
+    if (!gridChanged && !cellChanged) return;
+    this.cols = nextCols;
+    this.rows = nextRows;
+    this.cellW = nextCellW;
+    this.cellH = nextCellH;
+    this.x('ghostty_terminal_resize')(this.t, this.cols, this.rows, this.cellW, this.cellH);
     this.encoders.updateMouseSize(this.cols, this.rows, this.cellW, this.cellH);
-    this.contentDirty = true;
+    if (gridChanged) this.contentDirty = true;
   }
 
   /** The colors programs see and use by default (OSC 10/11/4 answer them). */
@@ -364,18 +377,56 @@ export class Terminal {
     return this.get('CURSOR_Y', this.scratch) === SUCCESS ? this.vt.dv().getUint16(this.scratch, true) : 0;
   }
 
-  /** Clears the scrollback and the rows above the cursor's, which becomes
-   * the first row (a shell's prompt stays where it is typed), as a
-   * terminal's Clear does (xterm.js clear()). Only this emulator changes:
-   * nothing reaches the program. Returns false on the alternate screen, a
-   * full-screen program's own, which it is left to (as Ghostty does). */
+  /** The cursor's column on the active screen (0 at its left), whatever the view shows. */
+  get cursorCol(): number {
+    return this.get('CURSOR_X', this.scratch) === SUCCESS ? this.vt.dv().getUint16(this.scratch, true) : 0;
+  }
+
+  /** Clears the scrollback and, when no scroll margin restricts the primary
+   * screen, scrolls the rows above the cursor off so its row becomes the first
+   * (a shell's prompt stays where it is typed), as a terminal's Clear does
+   * (xterm.js clear()). When a program has active scroll margins (DECSTBM or
+   * DECLRMM), only scrollback is cleared so its screen layout and margins stay
+   * intact. Only this emulator changes: nothing reaches the program. Returns
+   * false on the alternate screen, a full-screen program's own, which it is
+   * left to (as Ghostty does). */
   clearHistory(): boolean {
     if (this.disposed || this.altScreen) return false;
     this.clearSelection();
     const y = this.cursorRow;
-    // Scroll the screen up to the cursor's row, drop the scrollback, and
-    // move the cursor up with its row.
-    this.writeText(y > 0 ? `\x1b[${y}S\x1b[3J\x1b[${y}A` : '\x1b[3J');
+    const x = this.cursorCol;
+    const origin = this.mode(6);
+    const declrmm = this.mode(69);
+    // libghostty-vt does not expose scroll margins via GhosttyTerminalData,
+    // and we must not touch DECSC/DECRC (programs like apt use that slot) or
+    // emit PTY replies. With DECOM off, CUD from row 0 clamps to the bottom
+    // margin and CUU from the last row clamps to the top margin (same for
+    // CUF/CUB when DECLRMM is enabled).
+    this.writeText(`\x1b[?6l\x1b[1;1H\x1b[${this.rows}B`);
+    const bottom = this.cursorRow;
+    this.writeText(`\x1b[${this.rows};1H\x1b[${this.rows}A`);
+    const top = this.cursorRow;
+    let left = 0;
+    let right = this.cols - 1;
+    if (declrmm) {
+      this.writeText(`\x1b[1;1H\x1b[${this.cols}C`);
+      right = this.cursorCol;
+      this.writeText(`\x1b[1;${this.cols}H\x1b[${this.cols}D`);
+      left = this.cursorCol;
+    }
+    const fullScreen = top === 0 && bottom === this.rows - 1 && left === 0 && right === this.cols - 1;
+    let seq = '';
+    if (fullScreen && y > 0) seq += `\x1b[${y}S`;
+    seq += '\x1b[3J';
+    if (origin) seq += '\x1b[?6h';
+    if (fullScreen) {
+      seq += `\x1b[1;${x + 1}H`;
+    } else {
+      const row = (origin ? Math.max(0, y - top) : y) + 1;
+      const col = (origin ? Math.max(0, x - left) : x) + 1;
+      seq += `\x1b[${row};${col}H`;
+    }
+    this.writeText(seq);
     this.scroll('bottom');
     return true;
   }

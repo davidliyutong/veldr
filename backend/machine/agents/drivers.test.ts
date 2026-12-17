@@ -7,14 +7,18 @@ import { extended } from '#shared/testdata/extended.ts';
 import {
   appendFileSync,
   chmodSync,
+  closeSync,
   mkdtempSync,
   mkdirSync,
+  openSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
   watch as fsWatch,
   writeFileSync,
+  writeSync,
   type FSWatcher,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -812,4 +816,230 @@ describe('tailTranscripts fs.watch directory wakeup & cleanup', () => {
       },
     );
   }
+});
+
+describe('in-place edit & cache invalidation across rolloutMeta, Resolver.stamp, and tailOneTranscript', () => {
+  test('rolloutMeta preserves cache on pure append and invalidates on header rewrite, replacement, or deletion', async () => {
+    const e = makeTempEnv();
+    const s1 = sid(93);
+    const dir = join(e.home, '.codex', 'sessions', '2026', '11', '21');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `rollout-2026-11-21T10-00-00-${s1}.jsonl`);
+    const metaLine = (cwd: string) =>
+      JSON.stringify({
+        timestamp: '2026-11-21T10:00:00Z',
+        type: 'session_meta',
+        payload: { id: s1, cwd, timestamp: '2026-11-21T10:00:00Z' },
+      }) + '\n';
+    writeFileSync(file, metaLine('/work/alpha'));
+
+    const m1 = await e.r.rolloutMeta(file);
+    expect(m1?.cwd).toBe('/work/alpha');
+
+    // Pure append keeps valid cached metadata.
+    appendFileSync(file, '{"type":"event_msg","payload":{"type":"task_started"}}\n');
+    const bump = new Date(Date.now() + 60_000);
+    utimesSync(file, bump, bump);
+    const m2 = await e.r.rolloutMeta(file);
+    expect(m2?.cwd).toBe('/work/alpha');
+
+    // In-place header rewrite (same length!) invalidates cached rolloutMeta.
+    const fd = openSync(file, 'r+');
+    try {
+      const idx = metaLine('/work/alpha').indexOf('alpha');
+      writeSync(fd, Buffer.from('bravo', 'utf8'), 0, 5, idx);
+    } finally {
+      closeSync(fd);
+    }
+    const bump2 = new Date(Date.now() + 120_000);
+    utimesSync(file, bump2, bump2);
+    const m3 = await e.r.rolloutMeta(file);
+    expect(m3?.cwd).toBe('/work/bravo');
+
+    // Atomic replacement to a different cwd invalidates cache even with identical mtime.
+    const tmp = file + '.new';
+    writeFileSync(tmp, metaLine('/work/gamma'));
+    utimesSync(tmp, bump2, bump2);
+    renameSync(tmp, file);
+    const m4 = await e.r.rolloutMeta(file);
+    expect(m4?.cwd).toBe('/work/gamma');
+
+    // Deletion evicts cached entry instead of returning stale metadata.
+    rmSync(file);
+    expect(await e.r.rolloutMeta(file)).toBeNull();
+  });
+
+  test('Resolver.stamp changes on same-size same-mtime SQLite update and atomic record replacement', async () => {
+    const e = makeTempEnv();
+    const dbDir = join(e.home, '.local', 'share', 'opencode');
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = join(dbDir, 'opencode.db');
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, time_created INTEGER, time_updated INTEGER);
+      INSERT INTO session VALUES ('ses_stamp01', '/work/demo', 1700000000000, 1700000000000);
+    `);
+    db.close();
+
+    const fixed = new Date(1_700_000_000_000);
+    utimesSync(dbPath, fixed, fixed);
+    const proc = { pid: 500, argv: ['opencode'], cwd: '/work/demo' };
+    const st1 = await e.r.stamp('opencode', proc, { id: '', source: '' });
+
+    // Same-size in-place SQLite UPDATE with identical mtime restored.
+    const db2 = new Database(dbPath);
+    db2.run('UPDATE session SET directory = ? WHERE id = ?', ['/work/edit', 'ses_stamp01']);
+    db2.close();
+    utimesSync(dbPath, fixed, fixed);
+    const st2 = await e.r.stamp('opencode', proc, { id: '', source: '' });
+    expect(st2).not.toBe(st1);
+
+    // Claude <pid>.json atomic replacement with identical size and mtime changes stamp via inode.
+    const claudeSessions = join(e.home, '.claude', 'sessions');
+    mkdirSync(claudeSessions, { recursive: true });
+    const recPath = join(claudeSessions, '501.json');
+    const recA = JSON.stringify({ pid: 501, sessionId: sid(1), startedAt: 1700000000000 });
+    const recB = JSON.stringify({ pid: 501, sessionId: sid(2), startedAt: 1700000000000 });
+    writeFileSync(recPath, recA);
+    utimesSync(recPath, fixed, fixed);
+    const cProc = { pid: 501, argv: ['claude'], cwd: '/work/demo' };
+    const cs1 = await e.r.stamp('claude', cProc, { id: '', source: '' });
+    writeFileSync(recPath + '.new', recB);
+    utimesSync(recPath + '.new', fixed, fixed);
+    renameSync(recPath + '.new', recPath);
+    const cs2 = await e.r.stamp('claude', cProc, { id: '', source: '' });
+    expect(cs2).not.toBe(cs1);
+  });
+
+  test('tailOneTranscript preserves file identity on JSONL append and resets file identity + cursor on mid-file in-place edit', async () => {
+    const e = makeTempEnv();
+    const s1 = sid(94);
+    const sessDir = join(e.home, '.grok', 'sessions', encodeURIComponent('/work/demo'), s1);
+    mkdirSync(sessDir, { recursive: true });
+    const updates = join(sessDir, 'updates.jsonl');
+    const line1 =
+      JSON.stringify({
+        method: 'session/update',
+        params: {
+          _meta: { agentTimestampMs: 1_700_000_001_000 },
+          update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'PROMPT-ALPHA' } },
+        },
+      }) + '\n';
+    const padLine =
+      JSON.stringify({
+        method: 'session/update',
+        params: {
+          _meta: { agentTimestampMs: 1_700_000_002_000 },
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'P'.repeat(5000) } },
+        },
+      }) + '\n';
+    writeFileSync(updates, line1 + padLine);
+
+    const init = await tailOneTranscript(e.r, { kind: 'grok', session: s1, from: 0, back: true });
+    expect(init.file).toBeTruthy();
+    expect(JSON.stringify(init.events)).toContain('PROMPT-ALPHA');
+
+    // Pure append keeps the same `file` identity and delivers only the appended line.
+    const line3 =
+      JSON.stringify({
+        method: 'session/update',
+        params: {
+          _meta: { agentTimestampMs: 1_700_000_003_000 },
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'APPENDED-1' } },
+        },
+      }) + '\n';
+    appendFileSync(updates, line3);
+    const appended = await tailOneTranscript(e.r, { kind: 'grok', session: s1, from: init.next, back: false });
+    expect(appended.file).toBe(init.file);
+    expect(appended.first).toBe(init.next);
+    expect(JSON.stringify(appended.events)).toContain('APPENDED-1');
+    expect(JSON.stringify(appended.events)).not.toContain('PROMPT-ALPHA');
+
+    // In-place mid-file edit (>4 KiB before cursor; trailing 4 KiB unchanged!) + append.
+    const fd = openSync(updates, 'r+');
+    try {
+      writeSync(fd, Buffer.from('BRAVO', 'utf8'), 0, 5, line1.indexOf('ALPHA'));
+    } finally {
+      closeSync(fd);
+    }
+    const line4 =
+      JSON.stringify({
+        method: 'session/update',
+        params: {
+          _meta: { agentTimestampMs: 1_700_000_004_000 },
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'APPENDED-2' } },
+        },
+      }) + '\n';
+    appendFileSync(updates, line4);
+
+    const rewritten = await tailOneTranscript(e.r, { kind: 'grok', session: s1, from: appended.next, back: false });
+    expect(rewritten.file).not.toBe(appended.file);
+    expect(rewritten.first).toBe(0);
+    expect(JSON.stringify(rewritten.events)).toContain('PROMPT-BRAVO');
+    expect(JSON.stringify(rewritten.events)).toContain('APPENDED-2');
+  });
+
+  test('tailOneTranscript detects OpenCode in-place message/part updates and wakes tailTranscripts while keeping file stable on pure append', async () => {
+    const e = makeTempEnv();
+    const s1 = 'ses_mut0001';
+    const dbDir = join(e.home, '.local', 'share', 'opencode');
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = join(dbDir, 'opencode.db');
+    const db = new Database(dbPath);
+    try {
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+        INSERT INTO session VALUES ('${s1}', '/work/demo', 'Mutable', 1700000000000, 1700000001000);
+        INSERT INTO message VALUES ('m1', '${s1}', 1700000000100, '{"role":"user"}');
+        INSERT INTO part VALUES ('p1', 'm1', '${s1}', 1700000000101, '{"type":"text","text":"Hi"}');
+        INSERT INTO message VALUES ('m2', '${s1}', 1700000000200, '{"role":"assistant"}');
+        INSERT INTO part VALUES ('p2', 'm2', '${s1}', 1700000000201, '{"type":"text","text":"Streaming..."}');
+      `);
+
+      const init = await tailOneTranscript(e.r, { kind: 'opencode', session: s1, from: 0, back: true });
+      expect(init.next).toBe(2);
+      expect(JSON.stringify(init.events)).toContain('Streaming...');
+
+      // Pure append of message 3 keeps `file` identical and returns only message 3.
+      db.exec(`
+        INSERT INTO message VALUES ('m3', '${s1}', 1700000000300, '{"role":"user"}');
+        INSERT INTO part VALUES ('p3', 'm3', '${s1}', 1700000000301, '{"type":"text","text":"Follow-up"}');
+      `);
+      const appended = await tailOneTranscript(e.r, { kind: 'opencode', session: s1, from: init.next, back: false });
+      expect(appended.file).toBe(init.file);
+      expect(appended.first).toBe(2);
+      expect(appended.next).toBe(3);
+      expect(JSON.stringify(appended.events)).toContain('Follow-up');
+
+      // In-place update to an existing part on message m2 (< from=3) changes `file`, resets first=0, and wakes long-poll!
+      let notify: ((ev: string, fn: string) => void) | undefined;
+      const watchReady = Promise.withResolvers<void>();
+      const fakeWatch = ((_dir: string, _opts: { persistent?: boolean }, cb: (ev: string, fn: string | null) => void) => {
+        notify = cb;
+        watchReady.resolve();
+        return {
+          on() {
+            return this;
+          },
+          close() {},
+        } as unknown as FSWatcher;
+      }) as unknown as typeof fsWatch;
+
+      const waiting = tailTranscripts(e.r, [{ kind: 'opencode', session: s1, from: appended.next }], 5000, { watchDir: fakeWatch });
+      await watchReady.promise;
+      db.run('UPDATE part SET data = ? WHERE id = ?', ['{"type":"text","text":"Final completed answer"}', 'p2']);
+      notify?.('change', 'opencode.db-wal');
+
+      const [updated] = await waiting;
+      expect(updated?.file).not.toBe(appended.file);
+      expect(updated?.first).toBe(0);
+      expect(updated?.next).toBe(3);
+      expect(JSON.stringify(updated?.events)).toContain('Final completed answer');
+    } finally {
+      db.close();
+    }
+  });
 });

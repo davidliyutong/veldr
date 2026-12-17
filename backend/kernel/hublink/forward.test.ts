@@ -1,0 +1,342 @@
+import { describe, expect, test } from 'bun:test';
+import { PassThrough, Writable } from 'node:stream';
+import { CancelCode, type CancelCodeValue } from '#shared/proto/hublink/frame.ts';
+import { createMemoryTransportPair } from '#shared/proto/hublink/memory.ts';
+import { Multiplexer, type MuxStream } from '#shared/proto/hublink/mux.ts';
+import type { Audit } from '../audit.ts';
+import type { PairedDevice } from '../devices/index.ts';
+import { serveForwardStream, type ForwardProvider, type ForwardTargetStream, type ServeForwardDeps } from './forward.ts';
+import type { Machine } from '../machines/machine.ts';
+import type { Machines } from '../machines/manager.ts';
+
+function makeDeps(
+  overrides: {
+    dial?: ForwardProvider['dial'];
+    enabled?: boolean;
+    provider?: ForwardProvider | null;
+    hasMachine?: boolean;
+    sessionAbort?: AbortController;
+  } = {},
+) {
+  const auditLogs: Array<{ op: string; detail: Record<string, unknown> }> = [];
+  let isEnabled = overrides.enabled ?? true;
+  const enabledListeners = new Set<(enabled: boolean) => void>();
+  const provider: ForwardProvider | undefined =
+    overrides.provider === null
+      ? undefined
+      : (overrides.provider ?? {
+          owner: 'browser',
+          enabled: () => isEnabled,
+          onEnabledChange(fn) {
+            enabledListeners.add(fn);
+            return () => enabledListeners.delete(fn);
+          },
+          dial:
+            overrides.dial ??
+            (async () => {
+              const pt = new PassThrough();
+              return { readable: pt, writable: pt, close: () => pt.destroy() };
+            }),
+        });
+  const sessionAbort = overrides.sessionAbort ?? new AbortController();
+  const machine = { id: 'm1' } as unknown as Machine;
+  const deps: ServeForwardDeps = {
+    device: { id: 'dev-1', user: 'alice' } as unknown as PairedDevice,
+    audit: {
+      log(_who: unknown, op: string, detail?: Record<string, unknown>) {
+        auditLogs.push({ op, detail: detail ?? {} });
+      },
+    } as unknown as Audit,
+    machines: {
+      get: (id: string) => ((overrides.hasMachine ?? true) && id === 'm1' ? machine : undefined),
+    } as unknown as Machines,
+    provider,
+    sessionSignal: sessionAbort.signal,
+  };
+  return {
+    deps,
+    auditLogs,
+    sessionAbort,
+    setEnabled(next: boolean) {
+      isEnabled = next;
+      for (const fn of [...enabledListeners]) fn(next);
+    },
+  };
+}
+
+function forwardPair(opts?: { initialStreamWindow?: number; maxFrameBytes?: number }) {
+  const { client, server } = createMemoryTransportPair();
+  const serverStream = Promise.withResolvers<MuxStream>();
+  const sMux = new Multiplexer(server, {
+    role: 'responder',
+    initialStreamWindow: opts?.initialStreamWindow,
+    maxFrameBytes: opts?.maxFrameBytes,
+    onStream: (st) => serverStream.resolve(st),
+  });
+  const cMux = new Multiplexer(client, {
+    role: 'initiator',
+    initialStreamWindow: opts?.initialStreamWindow,
+    maxFrameBytes: opts?.maxFrameBytes,
+  });
+  const payload = Buffer.from(JSON.stringify({ t: 'forward', m: 'm1', port: 8080 }));
+  return {
+    cMux,
+    sMux,
+    open: (kind: 'forward' | 'request' = 'forward', openPayload: Uint8Array = payload) => {
+      const clientStream = cMux.openStream({ kind, payload: openPayload });
+      return { clientStream, serverStream: serverStream.promise };
+    },
+    close: () => {
+      cMux.close();
+      sMux.close();
+    },
+  };
+}
+
+describe('serveForwardStream bidirectional half-close and backpressure', () => {
+  test('preserves remote-first half-close: client FIN ends target writable while target readable finishes response cleanly', async () => {
+    const pair = forwardPair();
+    try {
+      const targetIn = new PassThrough();
+      const targetOut = new PassThrough();
+      let targetClosed = 0;
+      const inChunks: Buffer[] = [];
+      const inEnded = Promise.withResolvers<void>();
+      targetIn.on('data', (c: Buffer) => inChunks.push(c));
+      targetIn.on('end', () => inEnded.resolve());
+
+      const { deps } = makeDeps({
+        dial: async () => ({
+          readable: targetOut,
+          writable: targetIn,
+          close: () => {
+            targetClosed++;
+            targetIn.destroy();
+            targetOut.destroy();
+          },
+        }),
+      });
+
+      const { clientStream, serverStream } = pair.open();
+      const cancels: Array<[CancelCodeValue, string]> = [];
+      clientStream.onCancel((code, reason) => cancels.push([code, reason]));
+      const outChunks: Buffer[] = [];
+      const clientEnded = Promise.withResolvers<void>();
+      clientStream.onMessage((m) => outChunks.push(Buffer.from(m)));
+      clientStream.onEnd(() => clientEnded.resolve());
+
+      const served = serveForwardStream(await serverStream, deps);
+
+      // Client sends request and half-closes (FIN) before server sends response.
+      await clientStream.send(Buffer.from('GET /'), { fin: true });
+      await inEnded.promise;
+      expect(Buffer.concat(inChunks).toString()).toBe('GET /');
+      expect(targetClosed).toBe(0);
+
+      // Target still writes response after client's write side ended.
+      targetOut.write(Buffer.from('HTTP/1.1 200 OK'));
+      targetOut.end();
+
+      await Promise.all([clientEnded.promise, served]);
+      expect(Buffer.concat(outChunks).toString()).toBe('HTTP/1.1 200 OK');
+      expect(cancels).toEqual([]);
+      expect(targetClosed).toBe(1);
+    } finally {
+      pair.close();
+    }
+  });
+
+  test('preserves local-first half-close: target EOF ends hublink stream while client still writes to target', async () => {
+    const pair = forwardPair();
+    try {
+      const targetIn = new PassThrough();
+      const targetOut = new PassThrough();
+      let targetClosed = 0;
+      const inChunks: Buffer[] = [];
+      const inEnded = Promise.withResolvers<void>();
+      targetIn.on('data', (c: Buffer) => inChunks.push(c));
+      targetIn.on('end', () => inEnded.resolve());
+
+      const { deps } = makeDeps({
+        dial: async () => ({
+          readable: targetOut,
+          writable: targetIn,
+          close: () => {
+            targetClosed++;
+            targetIn.destroy();
+            targetOut.destroy();
+          },
+        }),
+      });
+
+      const { clientStream, serverStream } = pair.open();
+      const cancels: Array<[CancelCodeValue, string]> = [];
+      clientStream.onCancel((code, reason) => cancels.push([code, reason]));
+      const outChunks: Buffer[] = [];
+      const clientEnded = Promise.withResolvers<void>();
+      clientStream.onMessage((m) => outChunks.push(Buffer.from(m)));
+      clientStream.onEnd(() => clientEnded.resolve());
+
+      const served = serveForwardStream(await serverStream, deps);
+
+      // Target sends banner and closes its read side first.
+      targetOut.end(Buffer.from('ready'));
+      await clientEnded.promise;
+      expect(Buffer.concat(outChunks).toString()).toBe('ready');
+      expect(targetClosed).toBe(0);
+
+      // Client still sends data and finishes cleanly afterwards.
+      await clientStream.send(Buffer.from('trailing-upload'), { fin: true });
+      await Promise.all([inEnded.promise, served]);
+      expect(Buffer.concat(inChunks).toString()).toBe('trailing-upload');
+      expect(cancels).toEqual([]);
+      expect(targetClosed).toBe(1);
+    } finally {
+      pair.close();
+    }
+  });
+
+  test('applies write backpressure (pause/drain) and chunks outbound reads to MAX_CHUNK_BYTES', async () => {
+    const pair = forwardPair({ initialStreamWindow: 64 * 1024 });
+    try {
+      const targetOut = new PassThrough();
+      let holdWrite: (() => void) | undefined;
+      const receivedByTarget: Buffer[] = [];
+      const slowWritable = new Writable({
+        highWaterMark: 16,
+        write(chunk, _enc, cb) {
+          receivedByTarget.push(Buffer.from(chunk));
+          if (!holdWrite) {
+            holdWrite = () => cb();
+            return;
+          }
+          cb();
+        },
+      });
+
+      const { deps } = makeDeps({
+        dial: async () => ({
+          readable: targetOut,
+          writable: slowWritable,
+          close: () => {
+            targetOut.destroy();
+            slowWritable.destroy();
+          },
+        }),
+      });
+
+      const { clientStream, serverStream } = pair.open();
+      const srv = await serverStream;
+      let pauses = 0;
+      let resumes = 0;
+      const origPause = srv.pause.bind(srv);
+      const origResume = srv.resume.bind(srv);
+      srv.pause = (bypass) => {
+        pauses++;
+        origPause(bypass);
+      };
+      srv.resume = () => {
+        resumes++;
+        origResume();
+      };
+
+      const outboundMsgSizes: number[] = [];
+      const clientEnded = Promise.withResolvers<void>();
+      clientStream.onMessage((m) => outboundMsgSizes.push(m.byteLength));
+      clientStream.onEnd(() => clientEnded.resolve());
+
+      const served = serveForwardStream(srv, deps);
+
+      // Exceed slowWritable highWaterMark so stream.pause() triggers and waits for drain.
+      await clientStream.send(Buffer.alloc(100, 0x41));
+      await clientStream.send(Buffer.alloc(100, 0x42), { fin: true });
+      await new Promise((r) => setImmediate(r));
+      expect(pauses).toBeGreaterThanOrEqual(2); // initial dial pause + write backpressure pause
+      const resumesBeforeDrain = resumes;
+      holdWrite!();
+
+      // Write 80 KiB outbound from target -> must be chunked into <= 32 KiB slices.
+      targetOut.end(Buffer.alloc(80 * 1024, 0x55));
+
+      await Promise.all([clientEnded.promise, served]);
+      expect(resumes).toBeGreaterThan(resumesBeforeDrain);
+      expect(Buffer.concat(receivedByTarget).byteLength).toBe(200);
+      expect(outboundMsgSizes).toEqual([32 * 1024, 32 * 1024, 16 * 1024]);
+    } finally {
+      pair.close();
+    }
+  });
+
+  test('cancels cleanly on target write error, remote cancel, and session abort during dial', async () => {
+    // 1. Target writable error cancels hublink stream once.
+    const p1 = forwardPair();
+    try {
+      const targetIn = new PassThrough();
+      const targetOut = new PassThrough();
+      const { deps } = makeDeps({
+        dial: async () => ({
+          readable: targetOut,
+          writable: targetIn,
+          close: () => {
+            targetIn.destroy();
+            targetOut.destroy();
+          },
+        }),
+      });
+      const { clientStream, serverStream } = p1.open();
+      const cancelP = new Promise<[CancelCodeValue, string]>((r) => clientStream.onCancel((c, m) => r([c, m])));
+      const served = serveForwardStream(await serverStream, deps);
+      await new Promise((r) => setImmediate(r));
+      targetIn.emit('error', new Error('EPIPE'));
+      expect(await cancelP).toEqual([CancelCode.CANCELLED, 'target write error']);
+      await served;
+    } finally {
+      p1.close();
+    }
+
+    // 2. Session abort while dial is in flight closes late-resolved target and cancels stream once.
+    const p2 = forwardPair();
+    try {
+      const gate = Promise.withResolvers<ForwardTargetStream>();
+      let lateClosed = 0;
+      const { deps, sessionAbort } = makeDeps({ dial: () => gate.promise });
+      const { clientStream, serverStream } = p2.open();
+      const cancelP = new Promise<[CancelCodeValue, string]>((r) => clientStream.onCancel((c, m) => r([c, m])));
+      const served = serveForwardStream(await serverStream, deps);
+      await new Promise((r) => setImmediate(r));
+      sessionAbort.abort();
+      expect(await cancelP).toEqual([CancelCode.CANCELLED, 'session closed']);
+      const pt = new PassThrough();
+      gate.resolve({
+        readable: pt,
+        writable: pt,
+        close: () => {
+          lateClosed++;
+          pt.destroy();
+        },
+      });
+      await served;
+      expect(lateClosed).toBe(1);
+    } finally {
+      p2.close();
+    }
+
+    // 3. Rejects non-bulk lane, invalid payload, disabled provider, and unknown machine.
+    for (const bad of ['lane', 'payload', 'disabled', 'machine'] as const) {
+      const p = forwardPair();
+      try {
+        const { deps } = makeDeps({ enabled: bad !== 'disabled', hasMachine: bad !== 'machine' });
+        const { clientStream, serverStream } = p.open(
+          bad === 'lane' ? 'request' : 'forward',
+          bad === 'payload' ? Buffer.from('not-json') : undefined,
+        );
+        const cancelP = new Promise<[CancelCodeValue, string]>((r) => clientStream.onCancel((c, m) => r([c, m])));
+        await serveForwardStream(await serverStream, deps);
+        const [code] = await cancelP;
+        expect(code).toBe(bad === 'lane' || bad === 'payload' ? CancelCode.PROTOCOL_ERROR : CancelCode.REFUSED);
+      } finally {
+        p.close();
+      }
+    }
+  });
+});

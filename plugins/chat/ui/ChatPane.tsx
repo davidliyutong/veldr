@@ -106,6 +106,7 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
     };
   }, []);
   const gitEnabled = usePluginOn(GitRepoService.pluginId, m);
+  const pricingEnabled = usePluginOn('pricing');
   const branch = useChatGitBranch(m, gitEnabled ? cwd : undefined);
   const state = live?.state ?? st?.state;
   const offline = live?.link === 'offline' || (!!st?.stale && st.state !== 'closed');
@@ -252,6 +253,7 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
             viewOnly={!!handedOverTo}
             allowFull={allowFull}
             compactOptions={compactOptions}
+            pricingEnabled={pricingEnabled}
             minimap={minimap}
             agentIcon={agentIcon}
             modelPicker={modelPicker}

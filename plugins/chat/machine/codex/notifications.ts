@@ -5,8 +5,10 @@ import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { EventType, Mode, QueuedState, TurnState, type Event, type Usage } from '../../../../backend/shared/proto/chatproto/index.ts';
 import type { Sink } from '../adapter.ts';
 import { markUsageStale } from '../runtime.ts';
+import type { ReadonlySessionLifecycle } from '../session-lifecycle.ts';
 import type { ItemCompletedNotification, RateLimitSnapshot, ServerNotifications, ThreadItem, Turn, TurnError } from './appserver.gen.ts';
 import type { Settings } from './config.ts';
+import type { CodexTurnLifecycle } from './lifecycle.ts';
 import {
   AGENT_MESSAGE_CHUNK,
   AGENT_THOUGHT_CHUNK,
@@ -40,7 +42,8 @@ import { QUIET, queuedEvent, setBounded, type AppServer, type Child, type CodexT
 
 /** Narrow session surface needed to handle app-server notifications. */
 export interface NotificationHost {
-  readonly closing: boolean;
+  readonly session: ReadonlySessionLifecycle;
+  readonly turn: CodexTurnLifecycle;
   readonly thread: string;
   readonly st: Settings;
   readonly timing: CodexTiming;
@@ -48,16 +51,7 @@ export interface NotificationHost {
   readonly sink: Sink;
   readonly items: Map<string, OpenItem>;
   readonly children: Map<string, Child>;
-  turn: string;
-  turnMode: string;
-  active: boolean;
-  compacting: boolean;
-  promptId: string;
-  skipUser: boolean;
-  steers: Message[];
   queue: Message[];
-  keepQueueOnInterrupt: boolean;
-  drainOnInterrupt: boolean;
   current(srv: AppServer): boolean;
   parentOf(thread: unknown): { parent: string; main: boolean };
   emit(...evs: Event[]): void;
@@ -111,8 +105,7 @@ export class NotificationRouter {
       case 'turn/started': {
         const n = params as ServerNotifications['turn/started'];
         if (this.host.parentOf(n.threadId).main && isObj(n.turn) && typeof n.turn.id === 'string' && n.turn.id !== '') {
-          this.host.active = true;
-          this.host.turn = n.turn.id;
+          this.host.turn.attachTurnId(n.turn.id, 'notification');
           evs.push({ t: EventType.Turn, ...(timeOf(at) ? { at: timeOf(at) } : {}), item: n.turn.id, state: TurnState.Start });
         } else if (typeof n.threadId === 'string' && isObj(n.turn) && typeof n.turn.id === 'string' && n.turn.id !== '') {
           const ch = this.host.children.get(n.threadId);
@@ -301,7 +294,7 @@ export class NotificationRouter {
         if (completed && main) this.plan = { id: it.id, text: strOf(it.text) };
         break;
       case ItemType.AgentMessage:
-        if (completed && !this.host.closing) {
+        if (completed && !this.host.session.isClosing) {
           const qs = asyncQuestions(it.questions);
           if (qs.length > 0) afters.push(() => this.host.startAsyncAsk(qs, it.id, parent));
         }
@@ -334,26 +327,9 @@ export class NotificationRouter {
     const cid = typeof it.clientId === 'string' ? it.clientId : '';
     // A steered message taken is the user's message from then on (the UIs
     // make it one of its queued event).
-    const take = (i: number): Event[] => {
-      const [m] = this.host.steers.splice(i, 1);
-      return [{ ...queuedEvent(m!, QueuedState.Taken, false), ...time }];
-    };
-    if ((cid !== '' && cid === this.host.promptId) || (cid === '' && this.host.skipUser)) {
-      this.host.promptId = '';
-      this.host.skipUser = false;
-      return [];
-    }
-    if (cid !== '') {
-      const i = this.host.steers.findIndex((m) => m.message === cid);
-      if (i >= 0) return take(i);
-    }
-    if (this.host.skipUser) {
-      // Codex gave the prompt another client id.
-      this.host.promptId = '';
-      this.host.skipUser = false;
-      return [];
-    }
-    if (this.host.steers.length > 0) return take(0);
+    const match = this.host.turn.matchUserMessage(cid);
+    if (match.action === 'skip') return [];
+    if (match.action === 'steer') return [{ ...queuedEvent(match.message, QueuedState.Taken, false), ...time }];
     return [{ t: EventType.User, ...time, item: it.id, content: userContent(it.content) }];
   }
 
@@ -441,9 +417,9 @@ export class NotificationRouter {
   /** Ends the session's turn. A turn that made a plan in plan mode ends once
    * the plan's approval is answered. */
   private turnCompleted(t: Turn, at: number): { evs: Event[]; after: () => void } {
-    // Steered into the turn, never shown as an item.
-    const evs: Event[] = this.host.steers.map((m) => queuedEvent(m, QueuedState.Taken, false));
-    this.host.steers = [];
+    const ended = this.host.turn.complete();
+    // Accepted steers never shown as an item; unanswered ones settle on their RPC reply.
+    const evs: Event[] = ended.taken.map((m) => queuedEvent(m, QueuedState.Taken, false));
     if (t.status !== 'completed') {
       for (const id of [...this.host.items.keys()].sort()) {
         const oi = this.host.items.get(id)!;
@@ -452,29 +428,19 @@ export class NotificationRouter {
     }
     const plan = this.plan;
     this.plan = { id: '', text: '' };
-    const keep = this.host.keepQueueOnInterrupt;
-    const drain = this.host.drainOnInterrupt;
-    this.host.keepQueueOnInterrupt = false;
-    this.host.drainOnInterrupt = false;
     let cancelledQueue: Message[] = [];
     let next: Message | undefined;
     if (t.status === 'interrupted') {
-      if (!keep) {
+      if (ended.interruptPolicy === 'cancel') {
         cancelledQueue = this.host.queue;
         this.host.queue = [];
-      } else if (drain) {
+      } else if (ended.interruptPolicy === 'drain') {
         next = this.host.queue.shift();
       }
     } else {
       next = this.host.queue.shift();
     }
     const lastErr = this.lastErr;
-    this.host.active = false;
-    this.host.turn = '';
-    this.host.turnMode = '';
-    this.host.compacting = false;
-    this.host.promptId = '';
-    this.host.skipUser = false;
     this.lastErr = null;
     const flush = this.flushUsage(true)!;
     evs.push(turnEnd(t, lastErr, at));
@@ -484,7 +450,7 @@ export class NotificationRouter {
       this.host.st.mode === Mode.Plan &&
       !next &&
       this.host.queue.length === 0 &&
-      !this.host.closing
+      !this.host.session.isClosing
     ) {
       // The turn ends first: its end cancels what was asked in it.
       const launchPlan = this.host.startPlanAsk(plan.id, plan.text);

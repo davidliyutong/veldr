@@ -26,6 +26,26 @@ import {
   type AnswerBody,
 } from '../lib/api';
 import type { providers as Contract } from '../core/builtinContracts';
+import { beginModelsLoad, beginModelsRefresh, failModels, receiveModels, shouldFetchModels, type ModelsState } from './modelsState';
+
+export {
+  beginModelsLoad,
+  beginModelsRefresh,
+  discoveredModels,
+  failModels,
+  isModelsUnavailable,
+  modelsFetchedAt,
+  receiveModels,
+  settledModels,
+  shouldFetchModels,
+  type ModelsError,
+  type ModelsLoading,
+  type ModelsReady,
+  type ModelsRefreshing,
+  type ModelsState,
+  type ModelsUnavailable,
+  type SettledModelsState,
+} from './modelsState';
 
 const BASE = '/api/p/providers';
 
@@ -92,12 +112,6 @@ export function providerErrorText(e: unknown, o: { names?: (id: string) => strin
   return providerFailureText(e, o.names ?? ((id) => id), 'aiProviders.error');
 }
 
-interface ModelsState extends Partial<Contract.ModelList> {
-  loading?: boolean;
-  refreshing?: boolean;
-  error?: string;
-}
-
 interface ProvidersState {
   loaded: boolean;
   rev: number;
@@ -149,21 +163,14 @@ function publishModels(key: string, entry: ModelsState) {
 
 const modelReads = readOwner(
   ({ id, machine, key, refresh }: ModelRequest, signal) => {
-    publishModels(
-      key,
-      refresh ? { ...useProviders.getState().models[key], loading: false, refreshing: true, error: undefined } : { loading: true },
-    );
+    publishModels(key, refresh ? beginModelsRefresh(useProviders.getState().models[key]) : beginModelsLoad());
     signal.throwIfAborted();
     return refresh ? refresh(signal) : providersApi.models(id, machine, signal);
   },
   // Store discovery only. The picker projects the current configured IDs,
   // even if those changed while this response was in flight.
-  ({ models, discoveredCount, ...rest }, { key }) => publishModels(key, { ...rest, models: models.slice(0, discoveredCount) }),
-  (error, { key, refresh }) =>
-    publishModels(key, {
-      ...(refresh ? { ...useProviders.getState().models[key], refreshing: false } : {}),
-      error: providerErrorText(error),
-    }),
+  (response, { key }) => publishModels(key, receiveModels(response)),
+  (error, { key }) => publishModels(key, failModels(useProviders.getState().models[key], providerErrorText(error))),
 );
 
 // A change broadcast can arrive before the command reply. Never restore
@@ -194,8 +201,7 @@ export const useProviders = create<ProvidersState>((set, get) => ({
   },
   ensureModels(id, machine) {
     const k = modelKey(id, machine);
-    const state = get().models[k];
-    if (state && !state.unavailable && !(state.error && !state.models)) return;
+    if (!shouldFetchModels(get().models[k])) return;
     void modelReads.load(k, { id, machine, key: k }, 'join').catch(() => {});
   },
   async refreshModels(id, machine, refresh) {

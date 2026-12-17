@@ -85,8 +85,6 @@ if (standalone) {
   );
   initDesktopPresence();
 } else {
-  if (import.meta.env.MODE === 'e2e')
-    void import('../workbench/fixtureInspection').then(({ installFixtureInspection }) => installFixtureInspection());
   applyTitlebar();
   // Fetch settings, keybindings, config and the bundled terminal font in
   // parallel. Render as soon as settings (locale) resolve without waiting on

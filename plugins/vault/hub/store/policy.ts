@@ -3,11 +3,8 @@
 import type { GroupInput, PresetInput } from '../../shared/contract.ts';
 import { randomBytes } from 'node:crypto';
 import { formatRFC3339 } from '../../../../backend/shared/lib/times.ts';
-import { open } from '../crypto.ts';
 import { sealPolicy } from './file.ts';
 import {
-  adOf,
-  ALL_MACHINES,
   dedupe,
   err,
   MAX_DESCRIPTION,
@@ -16,6 +13,7 @@ import {
   MAX_PRESETS,
   MAX_PRESETS_PER_WORKSPACE,
   MAX_WORKSPACE_LINKS,
+  openEntry,
   validEntityId,
   validLabel,
   validMachineID,
@@ -28,7 +26,6 @@ import {
   type PresetUpdate,
   type ResolvedWorkspaceEnv,
   type StoreInternal,
-  type StoreVerifier,
   type WorkspaceLink,
 } from './types.ts';
 
@@ -117,25 +114,15 @@ export async function deleteGroupOp(ctx: StoreInternal, id: string): Promise<voi
 }
 
 /** Assigns variables to groupId ("" for ungrouped) in one atomic write. */
-export async function assignGroupOp(
-  ctx: StoreInternal,
-  names: readonly string[],
-  groupId: string,
-  authorize?: (v: StoreVerifier) => Promise<void>,
-): Promise<void> {
+export async function assignGroupOp(ctx: StoreInternal, names: readonly string[], groupId: string): Promise<void> {
   const uniq = dedupe(names);
   if (!uniq.length || uniq.length > MAX_ENTRIES || !uniq.every(validName)) throw err.invalid('names');
   if (groupId !== '' && !validEntityId(groupId)) throw err.invalid('group');
-  await ctx.beforeLock('assignGroup');
   return ctx.run(async () => {
     const k = ctx.need();
     if (groupId !== '' && !ctx.findGroup(groupId)) throw err.groupNotFound();
     for (const n of uniq) if (!ctx.find(n)) throw err.notFound(n);
     await ctx.verifyPolicy(k);
-    if (authorize && groupId !== '' && ctx.groupInLinkedPreset(groupId)) {
-      const addsMember = uniq.some((n) => ctx.find(n)?.group !== groupId);
-      if (addsMember && (await ctx.strictWith(k))) await authorize(ctx.verifier(k));
-    }
     await ctx.applyForgotten(k);
     const f = ctx.getState();
     const set = new Set(uniq);
@@ -197,12 +184,7 @@ export async function createPresetOp(ctx: StoreInternal, input: PresetInput): Pr
 }
 
 /** Updates a preset's name, description, variables or groups. */
-export async function updatePresetOp(
-  ctx: StoreInternal,
-  id: string,
-  u: PresetUpdate,
-  authorize?: (v: StoreVerifier) => Promise<void>,
-): Promise<Preset> {
+export async function updatePresetOp(ctx: StoreInternal, id: string, u: PresetUpdate): Promise<Preset> {
   if (!validEntityId(id)) throw err.presetNotFound();
   const name = u.name !== undefined ? u.name.trim() : undefined;
   const description = u.description !== undefined ? u.description.trim() : undefined;
@@ -213,7 +195,6 @@ export async function updatePresetOp(
     throw err.invalid(`description longer than ${MAX_DESCRIPTION} bytes`);
   if (variables !== undefined && (variables.length > MAX_ENTRIES || !variables.every(validName))) throw err.invalid('variables');
   if (groups !== undefined && (groups.length > MAX_GROUPS || !groups.every(validEntityId))) throw err.invalid('groups');
-  await ctx.beforeLock('updatePreset');
   return ctx.run(async () => {
     const k = ctx.need();
     const cur = ctx.findPreset(id);
@@ -222,10 +203,6 @@ export async function updatePresetOp(
       throw err.presetExists();
     if (groups !== undefined) for (const gid of groups) if (!ctx.findGroup(gid)) throw err.groupNotFound();
     await ctx.verifyPolicy(k);
-    if (authorize && ctx.presetLinked(id)) {
-      const widensPreset = !!variables?.some((n) => !cur.variables.includes(n)) || !!groups?.some((g) => !cur.groups.includes(g));
-      if (widensPreset && (await ctx.strictWith(k))) await authorize(ctx.verifier(k));
-    }
     await ctx.applyForgotten(k);
     const f = ctx.getState();
     const next: Preset = {
@@ -299,22 +276,15 @@ export async function setWorkspacePresetsOp(
   machine: string,
   workspace: string,
   presetIds: readonly string[],
-  authorize?: (v: StoreVerifier) => Promise<void>,
 ): Promise<WorkspaceLink | null> {
-  if (!validMachineID(machine) || machine === ALL_MACHINES) throw err.invalid('machine');
+  if (!validMachineID(machine)) throw err.invalid('machine');
   if (!validWorkspaceId(workspace)) throw err.invalid('workspace');
   const presets = dedupe(presetIds);
   if (presets.length > MAX_PRESETS_PER_WORKSPACE || !presets.every(validEntityId)) throw err.invalid('presets');
-  await ctx.beforeLock('setWorkspacePresets');
   return ctx.run(async () => {
     const k = ctx.need();
     for (const pid of presets) if (!ctx.findPreset(pid)) throw err.presetNotFound();
     await ctx.verifyPolicy(k);
-    if (authorize) {
-      const cur = getWorkspaceLink(ctx.getState(), machine, workspace);
-      const addsPreset = presets.some((pid) => !cur?.presets.includes(pid));
-      if (addsPreset && (await ctx.strictWith(k))) await authorize(ctx.verifier(k));
-    }
     await ctx.applyForgotten(k);
     const f = ctx.getState();
     const rest = f.workspaceLinks.filter((l) => !(l.machine === machine && l.workspace === workspace));
@@ -369,7 +339,7 @@ export function resolveWorkspaceEnvOp(ctx: StoreInternal, machine: string, works
         missing.push(n);
         continue;
       }
-      const b = await open(key, e.value, adOf(e));
+      const b = await openEntry(key, e);
       env[n] = b.toString('utf8');
       b.fill(0);
       names.push(n);

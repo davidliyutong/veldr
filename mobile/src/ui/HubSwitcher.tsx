@@ -10,7 +10,7 @@ import { writeLastChosenHubId } from '../app/helpers.ts';
 import { navigate, navigateBack } from '../app/navigation.ts';
 import { t } from '../i18n/index.ts';
 import { hubLabel, shortHubFingerprint } from '../model/hubName.ts';
-import { CONNECTION_STATUS } from '../model/status.ts';
+import { CONNECTION_STATUS, connectionStatusLabel } from '../model/status.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID } from '../storage/index.ts';
 import { AppBar, BackButton } from './AppBar.tsx';
@@ -34,13 +34,13 @@ export function HubSwitcher() {
                 key={p.nsKey}
                 icon={
                   <span className="m-lead">
-                    <StatusDot status={CONNECTION_STATUS[s]} title={t(`status.${s}`)} />
+                    <StatusDot status={CONNECTION_STATUS[s]} title={connectionStatusLabel(s)} />
                     <Server />
                   </span>
                 }
                 title={hubLabel(p)}
                 meta={[
-                  active ? t(`status.${s}`) : null,
+                  active ? connectionStatusLabel(s) : null,
                   p.accountId === LOCAL_ACCOUNT_ID ? t('hubs.direct') : t('hubs.viaCloud'),
                   shortHubFingerprint(p.hubPubkey),
                 ]

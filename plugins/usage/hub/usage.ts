@@ -6,15 +6,15 @@ import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { mapLimit, Pending, waitForResult, Wake } from '../../../backend/shared/lib/wait.ts';
 import { publicMetadata, STATUS_URLS, type FetchLike } from '../../../backend/shared/lib/http.ts';
 import { responseText } from '../../../backend/shared/lib/response-body.ts';
-import type { VerifiedPricing } from '../../../backend/shared/pricing/signed.ts';
-import { PRICE_VERSION } from '../../../backend/shared/pricing/index.ts';
+import { PRICE_VERSION } from '../../pricing/shared/index.ts';
+import type { PricingService } from '../../pricing/hub/index.ts';
 import type { Logger } from '../../../backend/shared/lib/log.ts';
 import type { Store as Settings } from '../../../backend/kernel/config/settings/index.ts';
 import { ALERT_KEEP, fireAlerts, thresholds, type Alert } from './alerts.ts';
-import { codeOf, jsonETag, priceRevision, Spend, type SpendDeps } from './cost.ts';
+import { codeOf, jsonETag, priceRevision, Spend, type EffectivePricing, type SpendDeps } from './cost.ts';
 import { History, pace, windowIDs, type Issue, type Kept, type WindowView } from './history.ts';
 import type { Account, LimitsParams, Window } from '../protocol.ts';
-import { parsePrices, PROVIDERS, REFRESH_MODES } from './settings.ts';
+import { PROVIDERS, REFRESH_MODES } from './settings.ts';
 import { keptJSON, type UsageStore } from './store.ts';
 
 /** How long a panel's GET ?watch=1 counts as open. */
@@ -217,7 +217,7 @@ type HistoryLoad = { kind: 'unread' } | { kind: 'loading'; done: Promise<void> }
 
 export interface UsageDeps {
   offline?: boolean;
-  pricing?: () => VerifiedPricing | undefined;
+  pricing?: PricingService;
   settings: Pick<Settings, 'bool' | 'string' | 'number' | 'get'> & Partial<Pick<Settings, 'onChange'>>;
   limits(m: string, p: LimitsParams, signal: AbortSignal): Promise<Account[]>;
   cost: SpendDeps['cost'];
@@ -329,17 +329,23 @@ export class Usage {
     };
   }
 
-  /** The user's prices (usage.prices) and a key that tells them apart. */
-  prices(): { own?: ReturnType<typeof parsePrices>; key: string; selected?: VerifiedPricing } {
-    const selected = this.d.pricing?.();
-    const version = selected?.snapshot.version ?? PRICE_VERSION;
-    const lines = this.d.settings.get('usage.prices');
-    try {
-      const own = parsePrices(Array.isArray(lines) ? lines : []);
-      return Object.keys(own).length ? { own, key: version + jsonETag('own', own), selected } : { key: version, selected };
-    } catch {
-      return { key: version, selected };
+  /** The effective model pricing state from PricingService (or bundled defaults in standalone tests). */
+  prices(): EffectivePricing {
+    if (this.d.pricing) {
+      const active = this.d.pricing.active();
+      if (!active.enabled) {
+        return { enabled: false as const, key: 'disabled', version: '', revision: '' };
+      }
+      return {
+        enabled: true as const,
+        ...(active.own ? { own: active.own } : {}),
+        ...(active.selected ? { selected: active.selected } : {}),
+        key: active.key,
+        version: active.version,
+        revision: active.revision,
+      };
     }
+    return { enabled: true as const, key: PRICE_VERSION, version: PRICE_VERSION, revision: priceRevision(PRICE_VERSION) };
   }
 
   private mode(): string {
@@ -380,10 +386,9 @@ export class Usage {
 
   /** Notifies the scheduler that usage or plugin settings changed so it
    * recomputes its sleep deadline and pushes updated visibility/cadence to open pages. */
-  settingsChanged(pricesChanged = false): void {
+  settingsChanged(): void {
     this.spend.invalidate();
-    // Manual and offline hubs may have session estimates without a poll.
-    if (pricesChanged || this.updatedAt > 0) this.broadcast();
+    if (this.updatedAt > 0) this.broadcast();
     this.scheduler.wake();
   }
 
@@ -511,7 +516,7 @@ export class Usage {
         const on = this.options().providers;
         for (const p of this.status.keys()) if (!on.includes(p)) this.status.delete(p);
       }
-      this.settingsChanged(changes.some((c) => c.key === 'usage.prices'));
+      this.settingsChanged();
     });
     try {
       if (this.d.store.file) await this.loadHistory();
@@ -898,8 +903,7 @@ export class Usage {
     const prices = this.prices();
     return {
       offline: this.d.offline || undefined,
-      priceVersion: prices.selected?.snapshot.version ?? PRICE_VERSION,
-      priceRevision: priceRevision(prices.key),
+      ...(prices.enabled ? { priceVersion: prices.version, priceRevision: prices.revision } : {}),
       updatedAt: this.updatedAt ? Math.floor(this.updatedAt / 1000) : 0,
       refresh: this.mode(),
       interval: Math.floor(iv / 1000),
@@ -921,7 +925,10 @@ export class Usage {
   private async statusOf(provider: string, url: string, signal: AbortSignal): Promise<StatusPage> {
     if (!Object.hasOwn(STATUS_URLS, provider)) return { url };
     try {
-      const [bytes] = await publicMetadata({ purpose: 'provider-status', provider }, { signal, fetch: this.d.status });
+      const [bytes] = await publicMetadata(
+        { purpose: 'provider-status', provider },
+        { offline: this.d.offline, signal, fetch: this.d.status },
+      );
       const value: unknown = JSON.parse(responseText(bytes!));
       const observation = statusObservation(provider, value);
       if (observation) return { ...observation, url, at: this.sec() };

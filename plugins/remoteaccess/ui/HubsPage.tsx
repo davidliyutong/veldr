@@ -10,7 +10,6 @@
 import { useState } from 'react';
 import { ArrowRightLeft, RefreshCw } from 'lucide-react';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
-import { confirmDialog } from '@workspace/ui/dialogState';
 import { host, hostCaps } from '@host/desktop';
 import type { PairedHubSummary } from '@workspace/desktop-contract';
 import { t } from '@host/i18n';
@@ -30,7 +29,7 @@ import {
   type DisabledReason,
 } from '@workspace/ui';
 
-import { addressSummary, hubActions, hubStatus, stateLabel, useHubList } from '@host/hubSwitcher';
+import { addressSummary, hubActions, hubDisplayName, hubStatus, removePairedHub, stateLabel, useHubList } from '@host/hubSwitcher';
 
 /** The key of this computer's own hub among the rows. */
 const LOCAL = 'local';
@@ -55,24 +54,14 @@ export function HubsPage() {
       setBusy(null);
     }
   };
-  const hubName = (hub: PairedHubSummary) => hub.name || hub.id;
   const switchTo = (id: string, name: string) => run(id, () => host().hubs.switchWindowHub(id), t('hubs.failed.switch', { hub: name }));
   const reconnect = (hub: PairedHubSummary) =>
-    run(hub.id, () => host().hubs.reconnect(hub.id), t('hubs.failed.reconnect', { hub: hubName(hub) }));
+    run(hub.id, () => host().hubs.reconnect(hub.id), t('hubs.failed.reconnect', { hub: hubDisplayName(hub) }));
   const notify = (hub: PairedHubSummary, on: boolean) =>
-    run(hub.id, () => host().hubs.setNotifications(hub.id, on), t('hubs.failed.notifications', { hub: hubName(hub) }));
-  const remove = async (hub: PairedHubSummary) => {
-    const name = hub.name || hub.id;
-    if (
-      !(await confirmDialog({
-        title: t('hubs.removeTitle', { hub: name }),
-        message: t('hubs.removeMessage'),
-        confirm: t('hubs.remove'),
-        danger: true,
-      }))
-    )
-      return;
-    await run(hub.id, () => host().hubs.remove(hub.id), t('hubs.failed.remove', { hub: name }));
+    run(hub.id, () => host().hubs.setNotifications(hub.id, on), t('hubs.failed.notifications', { hub: hubDisplayName(hub) }));
+  const remove = (hub: PairedHubSummary) => {
+    if (busy) return;
+    return removePairedHub(hub, { refresh, onBusyChange: setBusy });
   };
 
   const active = snap?.activeHubId ?? LOCAL;
@@ -89,7 +78,8 @@ export function HubsPage() {
     const hub = row.hub;
     if (catalogError || !hub.supportedAddress) return undefined;
     if (hub.state !== 'connected') return { label: t('hubs.retry'), icon: RefreshCw, run: () => void reconnect(hub) };
-    if (active !== hub.id) return { label: t('hubs.page.switch'), icon: ArrowRightLeft, run: () => void switchTo(hub.id, hubName(hub)) };
+    if (active !== hub.id)
+      return { label: t('hubs.page.switch'), icon: ArrowRightLeft, run: () => void switchTo(hub.id, hubDisplayName(hub)) };
     return undefined;
   };
 
@@ -124,7 +114,7 @@ export function HubsPage() {
           label={t('settings.section.hubs')}
           items={rows}
           getKey={(r) => r.id}
-          textValue={(r) => (r.hub ? hubName(r.hub) : t('hubs.local'))}
+          textValue={(r) => (r.hub ? hubDisplayName(r.hub) : t('hubs.local'))}
           currentKey={active}
           rowMenu={({ items }) => hubMenu(items[0]!)}
           blankMenu={() => [{ label: t('ui.refresh'), icon: <RefreshCw />, run: () => void refresh() }]}
@@ -142,7 +132,7 @@ export function HubsPage() {
             return (
               <RowContent
                 icon={<StatusDot status={hubStatus(hub.state)} />}
-                title={hubName(hub)}
+                title={hubDisplayName(hub)}
                 meta={[addressSummary(hub.address), hub.build].filter(Boolean).join(' · ')}
                 badge={
                   <>
@@ -166,7 +156,7 @@ export function HubsPage() {
                     checked={hub.notifications}
                     disabledReason={running}
                     title={t('hubs.notificationsToggle')}
-                    aria-label={t('hubs.page.notifications', { hub: hubName(hub) })}
+                    aria-label={t('hubs.page.notifications', { hub: hubDisplayName(hub) })}
                     onChange={(on) => void notify(hub, on)}
                   />
                 )}

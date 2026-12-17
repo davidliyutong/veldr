@@ -24,9 +24,24 @@ export function detectLocale(saved: string | null, languages: readonly string[])
   return 'en';
 }
 
-/** A shell message in a locale, its {placeholders} filled from vars. */
-export function translateShell(l: Locale, key: ShellKey, vars?: Record<string, string | number>): string {
-  let s: string = dicts[l][key] ?? shellEn[key];
+/** Formats a message template, replacing {placeholders} from vars. */
+export function formatShellMessage(template: string, vars?: Record<string, string | number>): string {
+  let s = template;
   if (vars) for (const [k, v] of Object.entries(vars)) s = s.split(`{${k}}`).join(String(v));
   return s;
+}
+
+/** Looks up a message in a locale-keyed dictionary and fills {placeholders}. */
+export function translateCatalog<K extends string>(
+  l: Locale,
+  catalog: { readonly en: Readonly<Record<K, string>>; readonly 'zh-CN': Readonly<Record<K, string>> },
+  key: K,
+  vars?: Record<string, string | number>,
+): string {
+  return formatShellMessage(catalog[l][key] ?? catalog.en[key], vars);
+}
+
+/** A shell message in a locale, its {placeholders} filled from vars. */
+export function translateShell(l: Locale, key: ShellKey, vars?: Record<string, string | number>): string {
+  return translateCatalog(l, dicts, key, vars);
 }

@@ -346,7 +346,7 @@ test('row context menus and jumpable links across AI Providers, Remote Devices, 
   await vault.getByRole('textbox', { name: 'New passphrase' }).fill(passphrase);
   await vault.getByRole('textbox', { name: 'Repeat the passphrase' }).fill(passphrase);
   await vault.getByRole('button', { name: 'Create Vault' }).click();
-  await expect(vault).toContainText('Unlocked on this page');
+  await expect(vault).toContainText('Unlocked');
 
   await vault.getByRole('button', { name: 'Add Variable' }).click();
   const addDialog = app.getByRole('dialog', { name: 'New Variable' });

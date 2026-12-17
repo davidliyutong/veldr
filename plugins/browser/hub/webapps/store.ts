@@ -3,7 +3,7 @@
 // as web-apps.json (mode 0600). Only served to desktop clients (/api/web-apps).
 import { createHash, randomBytes } from 'node:crypto';
 import { z } from '../../../../backend/shared/vendor/zod.ts';
-import { read, watchFile, write } from '../../../../backend/shared/host/userfile.ts';
+import { read, sameSig, watchFile, write, type Sig } from '../../../../backend/shared/host/userfile.ts';
 import { Fail } from '../../../../backend/kernel/fail.ts';
 import {
   WEBAPPS_VERSION,
@@ -216,6 +216,7 @@ export class WebApps {
   private readonly subs = new Set<(rev: number) => void>();
   private doc: WebAppsDoc = emptyDoc();
   private disk: 'initial' | 'missing' | 'valid' | 'invalid' = 'initial';
+  private sig: Sig | undefined;
   private removal?: { removedProfile: string; removalId: string };
 
   private get digest(): string {
@@ -253,16 +254,23 @@ export class WebApps {
   load(): void {
     if (!this.path) return;
     const previous = this.disk;
+    const prevSig = this.sig;
     this.disk = 'invalid';
-    const { data } = read(this.path);
+    this.sig = undefined;
+    const { data, sig } = read(this.path);
     if (data === null) {
       if (previous !== 'initial' && previous !== 'missing') throw new Fail('web_apps_unavailable', 503);
       this.disk = 'missing';
+      this.sig = sig;
       return;
     }
-    const next = parseWebAppsDoc(JSON.parse(data.toString('utf8')), { origins: this.hubOrigins });
-    if (JSON.stringify(next) !== JSON.stringify(this.doc)) this.removal = undefined;
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(data);
+    const next = parseWebAppsDoc(JSON.parse(text), { origins: this.hubOrigins });
+    if (JSON.stringify(next) !== JSON.stringify(this.doc) || (prevSig && !sameSig(prevSig, sig))) {
+      this.removal = undefined;
+    }
     this.doc = next;
+    this.sig = sig;
     this.disk = 'valid';
   }
 
@@ -308,13 +316,21 @@ export class WebApps {
     ) {
       throw new Fail('web_apps_conflict', 409);
     }
-    const removal = conditional && removed[0] ? { removedProfile: removed[0].id, removalId: randomBytes(32).toString('hex') } : undefined;
+    const hasCaseAlias = removed[0] ? next.profiles.some((p) => p.id.toLowerCase() === removed[0]!.id.toLowerCase()) : false;
+    const removal =
+      conditional && removed[0] && !hasCaseAlias
+        ? { removedProfile: removed[0].id, removalId: randomBytes(32).toString('hex') }
+        : undefined;
     if (this.path) {
       const text = JSON.stringify(next, null, 2) + '\n';
       try {
-        write(this.path, text);
+        this.sig = write(this.path, text, {
+          expected: this.sig,
+          changed: () => new Fail('web_apps_conflict', 409),
+        });
         this.disk = 'valid';
       } catch (e) {
+        if (e instanceof Fail) throw e;
         throw new Fail('save', 500, `could not save web-apps: ${(e as Error).message}`);
       }
     }

@@ -15,7 +15,16 @@ import { t } from '@host/i18n';
 import { connectionActions, coreActions } from './connectionActions';
 import { forgetSecret, secretStatus, type SecretKind } from './sshLogin';
 
-import { backendText, coreVersion, failureText, machineCodeText, machineStatusLabel, validTarget, type MachineState } from '@host/machine';
+import {
+  backendText,
+  coreVersion,
+  failureText,
+  isMachineRetrying,
+  machineCodeText,
+  machineStatusLabel,
+  validTarget,
+  type MachineState,
+} from '@host/machine';
 import { useStore } from '@host/windowState';
 import { hostDetail, loadHosts, matchHosts, type SSHHost } from './sshHosts';
 import { CoreInventory } from './CoreInventory';
@@ -189,7 +198,7 @@ export function MachineSettingsOverview({ m, onReplaced }: MachineSettingsOvervi
           <span className="machine-page-status">
             <span className={`mstatus ms-${m.status}`} />
             <span>{machineStatusLabel(m)}</span>
-            {m.status === 'error' && m.retrying && <span className="muted small">{t('machine.retrying')}</span>}
+            {isMachineRetrying(m) && <span className="muted small">{t('machine.retrying')}</span>}
           </span>
         }
         control={connection.length > 0 && <ActionBar label={t('settings.machines.machine.status')} items={connection} />}

@@ -1,5 +1,5 @@
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { bundledPricing, createPricing, PRICING_RULES } from '#shared/pricing/index.ts';
+import { bundledPricing, createPricing, PRICING_RULES } from '../../../plugins/pricing/shared/index.ts';
 const { publicKey, privateKey } = generateKeyPairSync('ed25519');
 const keys = [{ id: 'fixture', pem: publicKey.export({ format: 'pem', type: 'spki' }).toString() }];
 const start = Date.UTC(2026, 11, 1);

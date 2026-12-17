@@ -9,6 +9,7 @@ import { answerConfirm } from '@test/dialog';
 import { startPaneRename, unplacedProgramEntries } from '../../../../renderer/src/terminal/programs';
 import { paneMenu } from '../../../../renderer/src/commands/menus';
 import { useStore } from '../../../../renderer/src/state/store';
+import * as L from '../../../../renderer/src/core/layout';
 import { restartArgv, restartTerminal } from '../restart';
 
 beforeEach(() => mountResidents(installProgramMenu));
@@ -145,4 +146,37 @@ it('recovers the original split on conflict and points to the surviving program 
   await restartTerminal('m', 'p1', { held: true });
   expect(calls().map((c) => c.method)).toEqual(['terminal.run', 'terminal.run', 'terminal.kill']);
   expect(useStore.getState().toasts.at(-1)).toMatchObject({ kind: 'error', msg: expect.stringContaining('Other Terminals') });
+});
+
+it('drops pending restart, End Program and End All when a terminal restarts or is recreated with the same pid and created_ms', async () => {
+  const pending = restartTerminal('m', 'p2');
+  const endP1 = paneMenu('m', 'p1')
+    .filter(isItem)
+    .find((item) => item.label === 'End Program')!;
+  const endAllUnplaced = unplacedProgramEntries('m').filter(isItem)[0].submenu!.filter(isItem).at(-1)!;
+  // Same pid (100) and same created_ms (1) on restart / removed+created reuse.
+  hub.event('m', 'restarted', 'p2', FakeHub.term('p2', { foreground: { pid: 3, name: 'vim' } }));
+  hub.event('m', 'removed', 'p1');
+  hub.event('m', 'created', 'p1', FakeHub.term('p1', { cwd: '/src', argv: ['make', 'watch'], labels: { name: 'build' } }));
+  hub.event('m', 'restarted', 'a', FakeHub.term('a'));
+  await settle();
+  await answerConfirm();
+  await pending;
+  endP1.run!();
+  endAllUnplaced.run!();
+  await settle();
+  expect(calls()).toEqual([]);
+});
+
+it('replaces the original pane after its tab reorders while confirming restart', async () => {
+  const pending = restartTerminal('m', 'p3');
+  await settle();
+  hub.model.mutate('m', (l) => L.moveTab(l, 'work', 1, 0));
+  expect(hub.layout('m')!.workspaces[0].tabs[0].focused).toBe('p3');
+  await answerConfirm();
+  await pending;
+  await settle();
+  expect(calls()).toMatchObject([{ method: 'terminal.run' }, { method: 'terminal.kill', params: { terminal: 'p3' } }]);
+  expect(hub.layout('m')!.workspaces[0].tabs[0]).toMatchObject({ root: { terminal: 't1' }, name: 'agent' });
+  expect(hub.layout('m')!.workspaces[0].tabs[1].root).toEqual(split);
 });

@@ -14,20 +14,8 @@ import { kdfProblem, MAX_ENTRIES, type ExportVariable } from './store.ts';
 export const EXPORT_VERSION = 1;
 export const exportFormat = () => `${SLUG}-vault-export`;
 
-export interface ExportMachine {
-  id: string;
-  label?: string;
-  /** The hub's own computer, whose id is the same on every hub. */
-  local?: boolean;
-  /** Its kind and, for an ssh machine, its target on the exporting hub:
-   * an import maps the id only to a machine of the same kind and target. */
-  kind?: string;
-  target?: string;
-}
-
 export interface Export {
   exported: string;
-  machines: ExportMachine[];
   variables: ExportVariable[];
 }
 
@@ -45,17 +33,15 @@ const envelope = z.object({
   ciphertext: z.string().nullish(),
 });
 const opt = z.string().nullish();
+// Legacy export-v1 files may carry machines and injectOnly; Zod ignores them.
 const content = z.object({
   exported: opt,
-  machines: z.array(z.object({ id: z.string(), label: opt, local: z.boolean().nullish(), kind: opt, target: opt })).nullish(),
   variables: z
     .array(
       z.object({
         name: z.string(),
         value: z.string().nullish(),
         description: opt,
-        machines: z.array(z.string()).nullish(),
-        injectOnly: z.boolean().nullish(),
         created: opt,
         updated: opt,
       }),
@@ -103,7 +89,7 @@ export async function sealExport(e: Export, passphrase: string, k: { time: numbe
  * (or is damaged), file_version for another version, file_passphrase for a
  * wrong passphrase or a changed file; a derivation outside the vault's
  * bounds is refused before any work. The variables are checked by the
- * import. */
+ * import. Legacy machines/injectOnly fields are accepted and ignored. */
 export async function openExport(b: Uint8Array, passphrase: string): Promise<Export> {
   if (b.length > MAX_EXPORT_FILE) throw tooLarge();
   let raw: unknown;
@@ -138,20 +124,11 @@ export async function openExport(b: Uint8Array, passphrase: string): Promise<Exp
       name: v.name,
       value: v.value ?? '',
       ...(v.description ? { description: v.description } : {}),
-      machines: v.machines ?? [],
-      ...(v.injectOnly ? { injectOnly: true } : {}),
       created: v.created ?? '',
       updated: v.updated ?? '',
     }));
     if (variables.length > MAX_ENTRIES) throw new VaultError('full', 'too many variables');
-    const machines = (c.machines ?? []).map((m) => ({
-      id: m.id,
-      ...(m.label ? { label: m.label } : {}),
-      ...(m.local ? { local: true } : {}),
-      ...(m.kind ? { kind: m.kind } : {}),
-      ...(m.target ? { target: m.target } : {}),
-    }));
-    return { exported: c.exported ?? '', machines, variables };
+    return { exported: c.exported ?? '', variables };
   } finally {
     plain.fill(0);
   }

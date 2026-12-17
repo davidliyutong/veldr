@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { kitEn } from '@workspace/ui/kit.en';
+import { kitZhCN } from '@workspace/ui/kit.zh-CN';
 import { ApiError } from '../api/client.ts';
 import { APP_NAME, APP_SLUG } from '../brand.ts';
-import { en, type MessageKey } from '../i18n/en.ts';
+import { en, type PortalMessageKey } from '../i18n/en.ts';
 import { formatErrorMessage, translate } from '../i18n/index.tsx';
 import { zhCN } from '../i18n/zh-CN.ts';
 import { resolveSafeRedirect } from '../pages/Login.tsx';
@@ -22,11 +24,15 @@ describe('i18n parity and brand hygiene', () => {
     const zhKeys = Object.keys(zhCN).sort();
     expect(zhKeys).toEqual(enKeys);
 
-    for (const key of enKeys as MessageKey[]) {
+    for (const key of enKeys as PortalMessageKey[]) {
       expect(en[key].trim().length, `empty en key: ${key}`).toBeGreaterThan(0);
       expect(zhCN[key].trim().length, `empty zh-CN key: ${key}`).toBeGreaterThan(0);
       expect(placeholders(zhCN[key]), `placeholder mismatch for ${key}`).toEqual(placeholders(en[key]));
+      expect(Object.hasOwn(kitEn, key), `duplicate kit key in portal i18n: ${key}`).toBe(false);
     }
+    expect(translate('en', 'ui.language')).toBe(kitEn['ui.language']);
+    expect(translate('zh-CN', 'ui.language')).toBe(kitZhCN['ui.language']);
+    expect(translate('zh-CN', 'dialog.cancel')).toBe(kitZhCN['dialog.cancel']);
   });
 
   it('formats API errors in both languages', () => {

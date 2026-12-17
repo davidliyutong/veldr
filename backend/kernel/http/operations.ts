@@ -11,6 +11,7 @@ export const OPERATIONS = [
   'git',
   'search',
   'monitor',
+  'pricing',
   'usage',
   'history',
   'ai',

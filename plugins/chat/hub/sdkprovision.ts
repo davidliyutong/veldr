@@ -22,7 +22,9 @@ import { join } from 'node:path';
 import { downloadArtifactResumable } from '../../../backend/shared/artifacts/downloader.ts';
 import { readRegular } from '../../../backend/shared/host/regular.ts';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
+import type { FetchLike } from '../../../backend/shared/lib/http.ts';
 import type { Logger } from '../../../backend/shared/lib/log.ts';
+import { createOutboundFetch } from '../../../backend/shared/lib/outbound.ts';
 import { redactURLs, shownURL, downloadURLRefusal } from '../../../backend/shared/lib/urls.ts';
 import { SerialQueue, waitForResult } from '../../../backend/shared/lib/wait.ts';
 import { ChunkWriter, readLine } from '../../../backend/shared/proto/agentproto/index.ts';
@@ -73,6 +75,8 @@ export interface SdkProvisionOptions {
   loadMs?: number;
   /** The clock (tests move it). */
   now?: () => number;
+  /** Optional custom fetch for hub-side SDK downloads (tests). */
+  fetch?: FetchLike;
 }
 
 /** How long a machine's word that it has the SDK holds on the same agent
@@ -442,6 +446,7 @@ export class SdkProvision {
         expectedSha512Sri: t.integrity,
         computeSha256: false,
         computeSha512Sri: true,
+        fetch: this.o.fetch ?? createOutboundFetch({ policy: { kind: 'artifact', offline: this.o.offline } }),
         signal,
         timeoutMs: this.o.downloadMs ?? DOWNLOAD_MS,
         keepPartOnError: true,

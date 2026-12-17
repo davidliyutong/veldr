@@ -1,13 +1,14 @@
 // An agent's state as a dot (styles/status-dots.css): one for each state of
 // lib/machine's AgentStatus, the accent for an agent waiting for the user
 // (docs/features/24-design-tokens.md). The Mobile PWA draws its agents' dots
-// with it too, so that both clients color them alike.
+// with it too, so that both clients color and label them alike, even before
+// lazy session catalogs load.
 import type { AgentStatus } from '@workspace/terminal/agent';
-import { t } from '@workspace/session-i18n';
+import { t } from '@workspace/ui/kit';
 import { Tooltip } from '@workspace/ui/Tooltip';
 
 export function statusLabel(s: AgentStatus): string {
-  return t(`status.${s}`);
+  return t(`ui.agentStatus.${s}`);
 }
 
 /** The state's name (or title) is the dot's hint. labelled: the dot is an

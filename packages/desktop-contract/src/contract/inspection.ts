@@ -1,5 +1,5 @@
 import * as z from 'zod/mini';
-import { ALL_MODES, LOCAL_ONLY, MAIN_ONLY, booleanSchema, voidSchema, boundedList, intRangeSchema, type EndpointSpec } from './schema';
+import { boundedList, intRangeSchema } from './schema';
 
 // A paired request has one budget for the initial hub check and another
 // for the renderer reply and final hub check together.
@@ -10,27 +10,6 @@ const id = integer.check(z.gte(1));
 const windowId = z.string().check(z.regex(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/));
 const destination = { window: windowId, revision: id };
 const target = z.strictObject(destination);
-const request = z.union([
-  z.strictObject({ op: z.literal('window.list') }),
-  z.strictObject({
-    op: z.enum([
-      'window.capabilities',
-      'layout.read',
-      'panes.activity',
-      'plugins.list',
-      'plugins.apply',
-      'performance.sample',
-      'window.capture',
-      'sidebar.show',
-    ]),
-    ...destination,
-  }),
-]);
-export type InspectionRequest = z.output<typeof request>;
-export function inspectionRequest(value: unknown): value is InspectionRequest {
-  return request.safeParse(value).success;
-}
-
 const pluginId = z.string().check(z.regex(/^[a-z][a-z0-9]{0,127}$/));
 const choice = z.union([
   z.strictObject({
@@ -45,45 +24,43 @@ const choice = z.union([
   }),
 ]);
 export type PluginChoice = z.output<typeof choice>;
-const approved = z.exactOptional(z.literal(true));
-const approval = z.strictObject({
-  layout: z.literal(true),
-  timing: approved,
-  capture: approved,
-  sidebar: approved,
-  plugins: approved,
-  activity: approved,
-  pluginSwitch: z.exactOptional(choice),
-});
-const grant = z.union([z.literal(false), approval]);
-export type InspectionGrant = z.output<typeof grant>;
 
-// Adding an operation requires an explicit consent decision in both processes.
+const request = z.union([
+  z.strictObject({ op: z.literal('window.list') }),
+  z.strictObject({
+    op: z.literal('plugins.apply'),
+    ...destination,
+    plugin: choice,
+  }),
+  z.strictObject({
+    op: z.enum([
+      'window.capabilities',
+      'layout.read',
+      'panes.activity',
+      'plugins.list',
+      'performance.sample',
+      'window.capture',
+      'sidebar.show',
+    ]),
+    ...destination,
+  }),
+]);
+export type InspectionRequest = z.output<typeof request>;
+export function inspectionRequest(value: unknown): value is InspectionRequest {
+  return request.safeParse(value).success;
+}
+
 type PayloadKey<T> = T extends { ok: true } ? Exclude<keyof T, 'ok' | 'target'> : never;
 type LayoutPolicy = {
   output: PayloadKey<InspectionOutput>;
-  permission: keyof z.output<typeof approval>;
   effect: 'read' | 'sample' | 'capture' | 'preference';
   executor: 'renderer' | 'shell';
   sensitive: readonly string[];
   sdk: string;
-} & (
-  | { localOnly: true; flag: '--layout-activity'; once: false }
-  | { localOnly: false; flag: null | '--layout-plugins'; once: false }
-  | { localOnly: false; flag: '--layout-capture'; once: true }
-  | {
-      localOnly: true;
-      flag: '--layout-show-sidebar' | '--layout-plugin-switch';
-      once: true;
-    }
-);
+};
 const sharedRead = {
-  permission: 'layout',
   effect: 'read',
   executor: 'renderer',
-  localOnly: false,
-  flag: null,
-  once: false,
 } as const;
 export const inspectionPolicy = {
   'window.list': {
@@ -114,58 +91,40 @@ export const inspectionPolicy = {
   },
   'panes.activity': {
     ...sharedRead,
-    permission: 'activity',
-    localOnly: true,
-    flag: '--layout-activity',
     sdk: 'readPaneActivity',
     output: 'activity',
     sensitive: ['visible pane indices', 'terminal and agent activity', 'unsaved editor changes'],
   },
   'plugins.apply': {
-    permission: 'pluginSwitch',
     effect: 'preference',
     executor: 'renderer',
-    localOnly: true,
-    once: true,
-    flag: '--layout-plugin-switch',
     sdk: 'applyPluginSwitch',
     output: 'pluginSwitch',
-    sensitive: ['approved plugin, scope and switch value'],
+    sensitive: ['plugin, scope and switch value'],
   },
   'plugins.list': {
     ...sharedRead,
-    permission: 'plugins',
-    flag: '--layout-plugins',
     sdk: 'listPlugins',
     output: 'plugins',
     sensitive: ['plugin identifiers and switch states'],
   },
   'performance.sample': {
     ...sharedRead,
-    permission: 'timing',
     effect: 'sample',
     sdk: 'sample',
     output: 'timing',
     sensitive: ['frame timing'],
   },
   'window.capture': {
-    permission: 'capture',
     effect: 'capture',
     executor: 'shell',
-    localOnly: false,
-    once: true,
-    flag: '--layout-capture',
     sdk: 'capture',
     output: 'image',
     sensitive: ['visible window pixels'],
   },
   'sidebar.show': {
-    permission: 'sidebar',
     effect: 'preference',
     executor: 'renderer',
-    localOnly: true,
-    once: true,
-    flag: '--layout-show-sidebar',
     sdk: 'showSidebar',
     output: 'sidebar',
     sensitive: ['sidebar visibility'],
@@ -176,14 +135,7 @@ export function inspectionEvents(op: InspectionRequest['op']) {
   return {
     success: op + '.ok',
     denied: op + '.denied',
-    consumed: inspectionPolicy[op].once ? op + '.consumed' : null,
   };
-}
-
-export function inspectionAllowed(grant: InspectionGrant, op: InspectionRequest['op']): boolean {
-  const permission = inspectionPolicy[op]?.permission;
-  if (!grant || !permission || !Object.hasOwn(grant, permission) || !approval.safeParse(grant).success) return false;
-  return permission === 'pluginSwitch' ? grant.pluginSwitch !== undefined : grant[permission] === true;
 }
 
 const symbol = z.string().check(z.regex(/^[a-zA-Z0-9_.-]{1,128}$/));
@@ -216,9 +168,17 @@ const capabilities = z.strictObject({
 });
 const index = intRangeSchema(0, 127);
 const activityRow = z.discriminatedUnion('kind', [
-  z.strictObject({ index, kind: z.literal('terminal'), status: z.enum(['live', 'exited']) }),
+  z.strictObject({
+    index,
+    kind: z.literal('terminal'),
+    status: z.enum(['live', 'exited']),
+  }),
   z.strictObject({ index, kind: z.literal('editor'), dirty: z.boolean() }),
-  z.strictObject({ index, kind: z.literal('agent'), status: z.enum(['working', 'waiting', 'idle']) }),
+  z.strictObject({
+    index,
+    kind: z.literal('agent'),
+    status: z.enum(['working', 'waiting', 'idle']),
+  }),
 ]);
 const activity = boundedList(activityRow, 128).check(z.refine((rows) => new Set(rows.map((r) => r.index)).size === rows.length));
 export type InspectionActivity = z.output<typeof activityRow>;
@@ -364,62 +324,15 @@ export function inspectionOutput(request: InspectionRequest, result: unknown): r
 // Correlation is private to the launch pipes. Renderer jobs have an
 // independent sequence because capture requires two observations.
 export const inspectionPipeRequest = z.strictObject({ id, request });
-const job = z.nullable(inspectionPipeRequest);
-const reply = z.nullable(z.strictObject({ id, result: response }));
-const scope = z.strictObject({
+export const inspectionJobSchema = z.nullable(inspectionPipeRequest);
+export const inspectionReplySchema = z.nullable(z.strictObject({ id, result: response }));
+export const layoutScopeSchema = z.strictObject({
   machine: symbol,
   workspace: symbol,
 });
-export type InspectionJob = NonNullable<z.output<typeof job>>;
-export type InspectionReply = NonNullable<z.output<typeof reply>>;
-export type LayoutScope = z.output<typeof scope>;
-const mainWindow = { windows: MAIN_ONLY, modes: ALL_MODES };
-export const INSPECTION_ENDPOINTS = {
-  'inspection.allow': {
-    ...mainWindow,
-    name: 'inspection.allow',
-    channel: 'desktop:inspection-allow',
-    kind: 'call',
-    params: scope,
-    result: grant,
-    fallback: false,
-  },
-  'inspection.offer': {
-    ...mainWindow,
-    name: 'inspection.offer',
-    channel: 'desktop:inspection-offer',
-    kind: 'call',
-    params: voidSchema,
-    result: booleanSchema,
-    fallback: false,
-  },
-  'inspection.next': {
-    ...mainWindow,
-    name: 'inspection.next',
-    channel: 'desktop:inspection-next',
-    kind: 'call',
-    params: reply,
-    result: job,
-    fallback: null,
-  },
-  'inspection.claimAction': {
-    ...mainWindow,
-    modes: LOCAL_ONLY,
-    name: 'inspection.claimAction',
-    channel: 'desktop:inspection-claim-action',
-    kind: 'call',
-    params: id,
-    result: booleanSchema,
-    fallback: false,
-  },
-  'inspection.stop': {
-    ...mainWindow,
-    name: 'inspection.stop',
-    channel: 'desktop:inspection-stop',
-    kind: 'send',
-    params: voidSchema,
-  },
-} as const satisfies Record<string, EndpointSpec<unknown, unknown>>;
+export type InspectionJob = NonNullable<z.output<typeof inspectionJobSchema>>;
+export type InspectionReply = NonNullable<z.output<typeof inspectionReplySchema>>;
+export type LayoutScope = z.output<typeof layoutScopeSchema>;
 
 const pipeReply = z.strictObject({ id, result: z.unknown() });
 export function inspectionPipeOutput(

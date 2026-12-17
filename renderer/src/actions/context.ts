@@ -7,7 +7,7 @@ import { captureNavigation, captureWrite } from '../state/writeContext';
 import * as L from '../core/layout';
 import { describeView, leafView } from '../plugin-host/registry';
 import { getDetachedCurrent, isDetachedWindow, shownTabs } from '../workbench/detachedWindow';
-import type { TerminalRecord } from '@workspace/terminal/protocol';
+import { isLive, type TerminalRecord } from '@workspace/terminal/protocol';
 import { terms, useTerms } from '../state/terms';
 import { TOAST_PAUSE_MAX, useStore, type SettingsView } from '../state/store';
 import { reviewUnsaved, unsavedPanes } from '../state/panes';
@@ -244,13 +244,43 @@ export interface CloseCount {
 }
 
 // Reordering does not change what the user confirmed. New members, new
-// unsaved edits and newly busy terminals require a fresh decision.
+// unsaved edits, restarted/replaced terminals and newly busy terminals
+// require a fresh decision.
 export function guardClose(m: string, panes: string[]) {
   const session = terms.layoutSession(m);
   const permitted = captureWrite();
   const matches = L.capturePanes(panes);
   const unsaved = reviewUnsaved(unsavedPanes(m, panes));
+  const layout = terms.layout(m);
   const activity = new Map(panes.map((p) => [p, closeCount(m, [p])]));
+  const identities = new Map(
+    panes.map((p) => {
+      const leaf = layout ? L.findLeaf(layout, p) : null;
+      const record = terms.terminal(m, p);
+      if (record && isLive(record)) return [p, terms.guardProgram(m, p)] as const;
+      if (leaf && L.isPluginLeaf(leaf)) {
+        const view = leaf.view;
+        return [
+          p,
+          () => {
+            const nowLayout = terms.layout(m);
+            const nowLeaf = nowLayout ? L.findLeaf(nowLayout, p) : null;
+            return !!nowLeaf && L.isPluginLeaf(nowLeaf) && nowLeaf.view === view;
+          },
+        ] as const;
+      }
+      if (!leaf || L.isTerminalLeaf(leaf)) {
+        return [
+          p,
+          () => {
+            const now = terms.terminal(m, p);
+            return !now || !isLive(now);
+          },
+        ] as const;
+      }
+      return [p, () => true] as const;
+    }),
+  );
   return (current: string[]) =>
     session !== undefined &&
     terms.layoutSession(m) === session &&
@@ -259,7 +289,8 @@ export function guardClose(m: string, panes: string[]) {
     current.every((p) => {
       const before = activity.get(p);
       const now = closeCount(m, [p]);
-      return before && now.terminals === before.terminals && now.working <= before.working && now.running <= before.running;
+      const same = identities.get(p);
+      return before && same?.() && now.terminals === before.terminals && now.working <= before.working && now.running <= before.running;
     }) &&
     unsaved(unsavedPanes(m, current));
 }

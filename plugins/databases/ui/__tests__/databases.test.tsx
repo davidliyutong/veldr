@@ -296,6 +296,41 @@ describe('databases plugin integration & utilities', () => {
     expect(parseCellInput('anything', 'text', true, 'sqlite')).toBeNull();
     expect(parseCellInput('{"a":1}', 'jsonb', false, 'postgres')).toEqual({ a: 1 });
   });
+
+  it('preserves 64-bit integer precision in parseCellInput without rounding unsafe integers or coercing non-numeric SQL types', () => {
+    for (const engine of ['postgres', 'mysql', 'sqlite'] as const) {
+      expect(parseCellInput('9007199254740991', 'bigint', false, engine)).toBe(9007199254740991);
+      expect(parseCellInput('9007199254740992', 'bigint', false, engine)).toBe('9007199254740992');
+      expect(parseCellInput('9007199254740993', 'bigint', false, engine)).toBe('9007199254740993');
+      expect(parseCellInput('9223372036854775807', 'INTEGER', false, engine)).toBe('9223372036854775807');
+      expect(parseCellInput('-9223372036854775808', 'bigserial', false, engine)).toBe('-9223372036854775808');
+      // Fractional text near MAX_SAFE_INTEGER must not silently round to 9007199254740991.
+      expect(parseCellInput('9007199254740990.9999999999999999', 'bigint', false, engine)).toBe('9007199254740990.9999999999999999');
+    }
+    // PostgreSQL types containing "int" as a substring must never be implicitly coerced to numbers.
+    expect(parseCellInput('10', 'interval', false, 'postgres')).toBe('10');
+    expect(parseCellInput('10', 'point', false, 'postgres')).toBe('10');
+    // Tagged Long JSON is parsed only when editing a SQLite cell that was already read as a LongTag.
+    const longTag = { $type: 'long', value: '9007199254740993' } as const;
+    const longJson = JSON.stringify(longTag);
+    const minLongJson = '{"$type":"long","value":"-9223372036854775808"}';
+    expect(parseCellInput(longJson, 'TEXT', false, 'sqlite', 'old')).toBe(longJson);
+    expect(parseCellInput(longJson, 'REAL', false, 'sqlite', 1.5)).toBe(longJson);
+    expect(parseCellInput(longJson, 'ANY', false, 'sqlite')).toBe(longJson);
+    expect(parseCellInput(longJson, '', false, 'sqlite', longTag)).toEqual(longTag);
+    expect(parseCellInput(minLongJson, 'BLOB', false, 'sqlite', longTag)).toEqual({
+      $type: 'long',
+      value: '-9223372036854775808',
+    });
+    expect(parseCellInput('{"$type":"long","value":"9007199254740993","extra":1}', '', false, 'sqlite', longTag)).toBe(
+      '{"$type":"long","value":"9007199254740993","extra":1}',
+    );
+    for (const engine of ['postgres', 'mysql'] as const) {
+      expect(parseCellInput(longJson, 'ANY', false, engine)).toBe(longJson);
+      expect(parseCellInput(longJson, 'ANY', false, engine, longTag)).toBe(longJson);
+    }
+    expect(parseCellInput('9007199254740993', 'ANY', false, 'sqlite')).toBe('9007199254740993');
+  });
 });
 
 describe('DatabasePane UI', () => {
@@ -668,6 +703,33 @@ describe('database viewer model', () => {
     ];
     expect(formatRowsInsert([{ __rowid__: 7, v: true }], rowid, { table: 't', engine: 'sqlite' })).toBe(
       'INSERT INTO "t" ("v") VALUES (1);',
+    );
+    // Tagged SQLite Long values export as unquoted 64-bit integers; text digits stay quoted;
+    // non-canonical or out-of-range long tags fall back to escaped string literals.
+    const untypedCols = [
+      { name: 'k', type: 'ANY', nullable: false, primaryKey: true },
+      { name: 'n', type: 'TEXT', nullable: false, primaryKey: false },
+    ];
+    expect(
+      formatRowsInsert(
+        [
+          { k: { $type: 'long', value: '9007199254740993' }, n: 'as-int' },
+          { k: '9007199254740993', n: 'as-text' },
+          { k: { $type: 'long', value: '-9223372036854775808' }, n: 'min-i64' },
+          { k: { $type: 'long', value: '9223372036854775808' }, n: 'overflow' },
+          { k: { $type: 'long', value: '007' }, n: 'non-canonical' },
+        ],
+        untypedCols,
+        { table: 't', engine: 'sqlite' },
+      ),
+    ).toBe(
+      [
+        `INSERT INTO "t" ("k", "n") VALUES (9007199254740993, 'as-int');`,
+        `INSERT INTO "t" ("k", "n") VALUES ('9007199254740993', 'as-text');`,
+        `INSERT INTO "t" ("k", "n") VALUES (-9223372036854775808, 'min-i64');`,
+        `INSERT INTO "t" ("k", "n") VALUES ('{"$type":"long","value":"9223372036854775808"}', 'overflow');`,
+        `INSERT INTO "t" ("k", "n") VALUES ('{"$type":"long","value":"007"}', 'non-canonical');`,
+      ].join('\n'),
     );
     expect(formatRowsInsert(rows, cols, { table: 'c', engine: 'mongodb' })).toBeUndefined();
   });
@@ -1368,5 +1430,161 @@ describe('DatabasePane navigation and editing', () => {
     const read = decodeURIComponent(calls.filter((c) => c.url.includes('/rows?')).at(-1)!.url);
     expect(read).toContain('"column":"name","op":"eq","value":"Alice"');
     useMenu.setState({ menu: undefined });
+  });
+
+  it('preserves 64-bit integer keys and edited values in DatabasePane without rounding 9007199254740993 to 9007199254740992', async () => {
+    const id992 = '9007199254740992';
+    const id993 = '9007199254740993';
+    const nextBal = '9007199254740995';
+    const bigCols = [
+      { name: 'id', type: 'bigint', nullable: false, primaryKey: true },
+      { name: 'balance', type: 'bigint', nullable: false, primaryKey: false },
+      { name: 'owner', type: 'text', nullable: false, primaryKey: false },
+    ];
+    const calls: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+        calls.push({ method, url, body });
+        if (url === '/api/p/databases/connections') return Response.json({ connections: [], sessions: [], maxSessions: 16 });
+        if (url.endsWith('/schema')) {
+          return Response.json({
+            engine: 'postgres',
+            database: 'app',
+            readOnly: false,
+            objects: [{ schema: 'public', name: 'accounts', kind: 'table', columns: bigCols }],
+          });
+        }
+        if (url.includes('/rows?')) {
+          return Response.json({
+            columns: bigCols,
+            rows: [
+              { id: id992, balance: id992, owner: 'Alice' },
+              { id: id993, balance: id993, owner: 'Bob' },
+            ],
+            page: 1,
+            pageSize: 50,
+            total: 2,
+            hasMore: false,
+            primaryKeys: ['id'],
+            readOnly: false,
+          });
+        }
+        return Response.json({ updated: 1 });
+      }),
+    );
+
+    await render();
+    const editButtons = host.querySelectorAll<HTMLButtonElement>(`button[aria-label="${t('databases.rows.edit')}"]`);
+    await act(async () => editButtons[1]!.click());
+    await flush();
+
+    expect(document.querySelector<HTMLInputElement>('#db-field-id')!.value).toBe(id993);
+    expect(document.querySelector<HTMLInputElement>('#db-field-balance')!.value).toBe(id993);
+    await fillInput(document.querySelector<HTMLInputElement>('#db-field-balance')!, nextBal);
+    await act(async () => {
+      document.querySelector<HTMLFormElement>('.db-row-editor')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    const patch = calls.find((c) => c.method === 'PATCH');
+    expect(patch?.body).toEqual({
+      schema: 'public',
+      table: 'accounts',
+      key: { id: id993 },
+      original: { id: id993, balance: id993, owner: 'Bob' },
+      changes: { balance: nextBal },
+    });
+  });
+
+  it('surfaces a case-only 409 conflict, reloads the new casing, and submits a subsequent case-only edit', async () => {
+    const calls: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
+    const roleCols = [
+      { name: 'id', type: 'integer', nullable: false, primaryKey: true },
+      { name: 'name', type: 'text', nullable: false, primaryKey: false },
+      { name: 'role', type: 'text', nullable: false, primaryKey: false },
+    ];
+    let patchAttempt = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+        calls.push({ method, url, body });
+        if (url === '/api/p/databases/connections') return Response.json({ connections: [], sessions: [], maxSessions: 16 });
+        if (url.endsWith('/schema')) {
+          return Response.json({
+            engine: 'postgres',
+            database: 'app',
+            readOnly: false,
+            objects: [{ schema: 'public', name: 'users', kind: 'table', columns: roleCols }],
+          });
+        }
+        if (url.includes('/rows?')) {
+          return Response.json({
+            columns: roleCols,
+            rows: [{ id: 1, name: patchAttempt === 0 ? 'Alice' : 'alice', role: 'user' }],
+            page: 1,
+            pageSize: 50,
+            total: 1,
+            hasMore: false,
+            primaryKeys: ['id'],
+            readOnly: false,
+          });
+        }
+        if (method === 'PATCH') {
+          patchAttempt++;
+          if (patchAttempt === 1) {
+            return new Response(
+              JSON.stringify({
+                error: 'conflict',
+                message: 'row was modified concurrently',
+                current: { id: 1, name: 'alice', role: 'user' },
+              }),
+              { status: 409, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return Response.json({ updated: 1 });
+        }
+        return Response.json({});
+      }),
+    );
+
+    await render();
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.edit')}"]`)!.click());
+    await flush();
+
+    // Edit role while server concurrently changed `name` only in case ('Alice' -> 'alice').
+    await fillInput(document.querySelector<HTMLInputElement>('#db-field-role')!, 'admin');
+    await act(async () => {
+      document.querySelector<HTMLFormElement>('.db-row-editor')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    expect(document.querySelector('.db-conflict-values')?.textContent).toContain('"name": "alice"');
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-action="reload"]')!.click());
+    await flush();
+    expect(document.querySelector<HTMLInputElement>('#db-field-name')!.value).toBe('alice');
+
+    // Now perform a case-only edit ('alice' -> 'Alice') and verify only `name` is sent with exact casing.
+    await fillInput(document.querySelector<HTMLInputElement>('#db-field-name')!, 'Alice');
+    await act(async () => {
+      document.querySelector<HTMLFormElement>('.db-row-editor')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    const patches = calls.filter((c) => c.method === 'PATCH');
+    expect(patches).toHaveLength(2);
+    expect(patches[1]?.body).toEqual({
+      schema: 'public',
+      table: 'users',
+      key: { id: 1 },
+      original: { id: 1, name: 'alice', role: 'user' },
+      changes: { name: 'Alice' },
+    });
   });
 });

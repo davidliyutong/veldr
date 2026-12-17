@@ -26,7 +26,7 @@ Keep the hub's known hosts separate so trust decisions in other tools cannot sil
 
 Verify each new host fingerprint independently, including jump hosts. Approval must still match the current prompt. Refuse a different key or key type for a known host until the user verifies the rotation and removes the stale entry.
 
-A connection can ask about multiple hosts. Bind each answer and consent to save it to one prompt. Switching machines retires the original sign-in and any terminal fallback. After sleep, probe live connections and allow a short recovery period for networks that take time to return. Slower retries can continue until explicitly stopped.
+A connection can ask about multiple hosts. Bind each answer and consent to save it to one prompt. Switching machines retires the original sign-in and any terminal fallback. After sleep, probe live connections and allow a short recovery period for networks that take time to return. Slower retries can continue until explicitly stopped. The hub and clients share one [machine state contract](../../packages/hub-contract/src/machine.ts) where connection phases and error recovery (`retrying` vs `stopped`) are mutually exclusive, and shutting down or disabling a machine cancels in-flight dials and pending retry timers permanently.
 
 ### Saved sign-in secrets
 

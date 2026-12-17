@@ -1,4 +1,5 @@
 import { DEFAULT_VAPID_SUBJECT } from '../brand';
+import type { SqlBatchStatement, SqlDatabase } from '../db/adapter';
 import {
   CloudError,
   type CloudConfig,
@@ -8,8 +9,8 @@ import {
   type VapidConfig,
 } from '../types';
 import { base64Decode, base64UrlDecode, base64UrlEncode, concatBytes, randomBytes, randomId, toBuffer, utf8Encode } from './crypto';
-import { getDeviceById } from './devices';
-import { getHubById } from './directory';
+import { requireActiveOwnedDevice } from './devices';
+import { requireOwnedHub } from './directory';
 import { assertRateLimit, resolveRateLimits } from './rateLimit';
 import { assertSafeOutboundUrl } from './urlGuard';
 
@@ -50,6 +51,58 @@ function mapPushSubscriptionRow(row: PushSubscriptionRow): PushSubscriptionRecor
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+async function getPushSubscriptionWithStatus(db: SqlDatabase, routingId: string): Promise<PushSubJoinRow | null> {
+  return db.first<PushSubJoinRow>(
+    `SELECT ps.*, d.revoked_at AS device_revoked_at, u.status AS user_status
+     FROM push_subscriptions ps
+     JOIN devices d ON d.id = ps.device_id
+     JOIN users u ON u.id = ps.account_id
+     WHERE ps.routing_id = ?`,
+    [routingId],
+  );
+}
+
+function deliveryAttemptUpdate(payload: PushRelayPayload, status: 'rejected_revoked' | 'failed'): SqlBatchStatement {
+  return {
+    sql: 'UPDATE push_deliveries SET status = ?, attempts = attempts + 1 WHERE routing_id = ? AND event_id = ?',
+    params: [status, payload.routingId, payload.eventId],
+  };
+}
+
+async function markDeliveryStatus(db: SqlDatabase, payload: PushRelayPayload, status: 'rejected_revoked' | 'failed'): Promise<void> {
+  const stmt = deliveryAttemptUpdate(payload, status);
+  await db.run(stmt.sql, stmt.params);
+}
+
+async function deriveWebPushKeyAndNonce(
+  sharedSecret: Uint8Array<ArrayBuffer>,
+  authSecret: Uint8Array<ArrayBuffer>,
+  uaPublicBytes: Uint8Array<ArrayBuffer>,
+  asPublicBytes: Uint8Array<ArrayBuffer>,
+  salt: Uint8Array<ArrayBuffer>,
+): Promise<{ cekBytes: Uint8Array<ArrayBuffer>; nonceBytes: Uint8Array<ArrayBuffer> }> {
+  // RFC 8291 §3.3: IKM = HKDF(salt=auth_secret, ikm=ecdh_secret, info="WebPush: info\0" || ua_public || as_public, L=32)
+  const sharedHkdfKey = await crypto.subtle.importKey('raw', sharedSecret, 'HKDF', false, ['deriveBits']);
+  const keyInfo = concatBytes(utf8Encode('WebPush: info\0'), uaPublicBytes, asPublicBytes);
+  const ikm = new Uint8Array(
+    await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: authSecret, info: keyInfo }, sharedHkdfKey, 256),
+  );
+
+  // RFC 8188 §2.2 / §2.3: derive CEK (16 bytes) and Nonce (12 bytes)
+  const ikmHkdfKey = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+  const cekBytes = new Uint8Array(
+    await crypto.subtle.deriveBits(
+      { name: 'HKDF', hash: 'SHA-256', salt, info: utf8Encode('Content-Encoding: aes128gcm\0') },
+      ikmHkdfKey,
+      128,
+    ),
+  );
+  const nonceBytes = new Uint8Array(
+    await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info: utf8Encode('Content-Encoding: nonce\0') }, ikmHkdfKey, 96),
+  );
+  return { cekBytes, nonceBytes };
 }
 
 export function validatePushEndpoint(raw: string, config: CloudConfig): string {
@@ -93,22 +146,11 @@ export async function registerPushSubscription(
   },
 ): Promise<PushSubscriptionRecord> {
   const now = ctx.now();
-  const device = await getDeviceById(ctx.db, input.deviceId);
-  if (!device || device.accountId !== input.accountId) {
-    throw new CloudError(404, 'device_not_found', 'Device not found');
-  }
-  if (device.revokedAt !== null) {
-    throw new CloudError(403, 'device_revoked', 'Revoked devices cannot register push subscriptions');
-  }
+  const device = await requireActiveOwnedDevice(ctx.db, input.accountId, input.deviceId, {
+    revokedMessage: 'Revoked devices cannot register push subscriptions',
+  });
 
-  let hubId: string | null = null;
-  if (input.hubId) {
-    const hub = await getHubById(ctx.db, input.hubId);
-    if (!hub || hub.accountId !== input.accountId) {
-      throw new CloudError(404, 'hub_not_found', 'Hub not found');
-    }
-    hubId = hub.hubId;
-  }
+  const hubId = input.hubId ? (await requireOwnedHub(ctx.db, input.accountId, input.hubId)).hubId : null;
 
   const endpoint = validatePushEndpoint(input.endpoint, ctx.config);
   const keys = validatePushKeys(input.keys.p256dh, input.keys.auth);
@@ -242,14 +284,7 @@ export async function enqueuePushRelay(
     'push_rate_limited',
   );
 
-  const sub = await ctx.db.first<PushSubJoinRow>(
-    `SELECT ps.*, d.revoked_at AS device_revoked_at, u.status AS user_status
-     FROM push_subscriptions ps
-     JOIN devices d ON d.id = ps.device_id
-     JOIN users u ON u.id = ps.account_id
-     WHERE ps.routing_id = ?`,
-    [payload.routingId],
-  );
+  const sub = await getPushSubscriptionWithStatus(ctx.db, payload.routingId);
   if (!sub || sub.account_id !== input.accountId) {
     throw new CloudError(404, 'push_subscription_not_found', 'Push routingId not found');
   }
@@ -334,26 +369,7 @@ export async function encryptWebPushAes128Gcm(
   const asPublicBytes = new Uint8Array(await crypto.subtle.exportKey('raw', asKeyPair.publicKey));
 
   const sharedSecret = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: uaPublicKey }, asKeyPair.privateKey, 256));
-
-  // RFC 8291 §3.3: IKM = HKDF(salt=auth_secret, ikm=ecdh_secret, info="WebPush: info\0" || ua_public || as_public, L=32)
-  const sharedHkdfKey = await crypto.subtle.importKey('raw', sharedSecret, 'HKDF', false, ['deriveBits']);
-  const keyInfo = concatBytes(utf8Encode('WebPush: info\0'), uaPublicBytes, asPublicBytes);
-  const ikm = new Uint8Array(
-    await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: authSecret, info: keyInfo }, sharedHkdfKey, 256),
-  );
-
-  // RFC 8188 §2.2 / §2.3: derive CEK (16 bytes) and Nonce (12 bytes)
-  const ikmHkdfKey = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
-  const cekBytes = new Uint8Array(
-    await crypto.subtle.deriveBits(
-      { name: 'HKDF', hash: 'SHA-256', salt, info: utf8Encode('Content-Encoding: aes128gcm\0') },
-      ikmHkdfKey,
-      128,
-    ),
-  );
-  const nonceBytes = new Uint8Array(
-    await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info: utf8Encode('Content-Encoding: nonce\0') }, ikmHkdfKey, 96),
-  );
+  const { cekBytes, nonceBytes } = await deriveWebPushKeyAndNonce(sharedSecret, authSecret, uaPublicBytes, asPublicBytes, salt);
 
   const aesKey = await crypto.subtle.importKey('raw', cekBytes, 'AES-GCM', false, ['encrypt']);
   const paddedRecord = concatBytes(plaintext, new Uint8Array([0x02])); // RFC 8188 final delimiter
@@ -391,24 +407,7 @@ export async function decryptWebPushAes128Gcm(
 
   const asPublicKey = await crypto.subtle.importKey('raw', asPublicBytes, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
   const sharedSecret = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: asPublicKey }, uaPrivateKey, 256));
-
-  const sharedHkdfKey = await crypto.subtle.importKey('raw', sharedSecret, 'HKDF', false, ['deriveBits']);
-  const keyInfo = concatBytes(utf8Encode('WebPush: info\0'), uaPublicBytes, asPublicBytes);
-  const ikm = new Uint8Array(
-    await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: authSecret, info: keyInfo }, sharedHkdfKey, 256),
-  );
-
-  const ikmHkdfKey = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
-  const cekBytes = new Uint8Array(
-    await crypto.subtle.deriveBits(
-      { name: 'HKDF', hash: 'SHA-256', salt, info: utf8Encode('Content-Encoding: aes128gcm\0') },
-      ikmHkdfKey,
-      128,
-    ),
-  );
-  const nonceBytes = new Uint8Array(
-    await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info: utf8Encode('Content-Encoding: nonce\0') }, ikmHkdfKey, 96),
-  );
+  const { cekBytes, nonceBytes } = await deriveWebPushKeyAndNonce(sharedSecret, authSecret, uaPublicBytes, asPublicBytes, salt);
 
   const aesKey = await crypto.subtle.importKey('raw', cekBytes, 'AES-GCM', false, ['decrypt']);
   const decrypted = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonceBytes }, aesKey, ciphertext));
@@ -435,28 +434,15 @@ export interface PushDeliveryOutcome {
  */
 export async function deliverPushJob(ctx: CloudServiceContext, payload: PushRelayPayload): Promise<PushDeliveryOutcome> {
   const now = ctx.now();
-  const sub = await ctx.db.first<PushSubJoinRow>(
-    `SELECT ps.*, d.revoked_at AS device_revoked_at, u.status AS user_status
-     FROM push_subscriptions ps
-     JOIN devices d ON d.id = ps.device_id
-     JOIN users u ON u.id = ps.account_id
-     WHERE ps.routing_id = ?`,
-    [payload.routingId],
-  );
+  const sub = await getPushSubscriptionWithStatus(ctx.db, payload.routingId);
 
   if (!sub || sub.disabled_at !== null || sub.device_revoked_at !== null || sub.user_status !== 'active') {
-    await ctx.db.run(
-      `UPDATE push_deliveries SET status = 'rejected_revoked', attempts = attempts + 1 WHERE routing_id = ? AND event_id = ?`,
-      [payload.routingId, payload.eventId],
-    );
+    await markDeliveryStatus(ctx.db, payload, 'rejected_revoked');
     return { status: 'rejected_revoked', retryable: false };
   }
 
   if (!ctx.config.vapid) {
-    await ctx.db.run(`UPDATE push_deliveries SET status = 'failed', attempts = attempts + 1 WHERE routing_id = ? AND event_id = ?`, [
-      payload.routingId,
-      payload.eventId,
-    ]);
+    await markDeliveryStatus(ctx.db, payload, 'failed');
     throw new CloudError(500, 'vapid_not_configured', 'VAPID keys are not configured');
   }
 
@@ -464,10 +450,7 @@ export async function deliverPushJob(ctx: CloudServiceContext, payload: PushRela
   try {
     safeEndpoint = validatePushEndpoint(sub.endpoint, ctx.config);
   } catch {
-    await ctx.db.run(`UPDATE push_deliveries SET status = 'failed', attempts = attempts + 1 WHERE routing_id = ? AND event_id = ?`, [
-      payload.routingId,
-      payload.eventId,
-    ]);
+    await markDeliveryStatus(ctx.db, payload, 'failed');
     return { status: 'failed', retryable: false };
   }
 
@@ -499,10 +482,7 @@ export async function deliverPushJob(ctx: CloudServiceContext, payload: PushRela
       redirect: 'error',
     });
   } catch {
-    await ctx.db.run(`UPDATE push_deliveries SET status = 'failed', attempts = attempts + 1 WHERE routing_id = ? AND event_id = ?`, [
-      payload.routingId,
-      payload.eventId,
-    ]);
+    await markDeliveryStatus(ctx.db, payload, 'failed');
     return { status: 'failed', retryable: true };
   }
 
@@ -523,18 +503,12 @@ export async function deliverPushJob(ctx: CloudServiceContext, payload: PushRela
         sql: 'UPDATE push_subscriptions SET disabled_at = ?, updated_at = ? WHERE routing_id = ?',
         params: [now, now, sub.routing_id],
       },
-      {
-        sql: `UPDATE push_deliveries SET status = 'failed', attempts = attempts + 1 WHERE routing_id = ? AND event_id = ?`,
-        params: [payload.routingId, payload.eventId],
-      },
+      deliveryAttemptUpdate(payload, 'failed'),
     ]);
     return { status: 'failed', retryable: false, httpStatus: res.status };
   }
 
-  await ctx.db.run(`UPDATE push_deliveries SET status = 'failed', attempts = attempts + 1 WHERE routing_id = ? AND event_id = ?`, [
-    payload.routingId,
-    payload.eventId,
-  ]);
+  await markDeliveryStatus(ctx.db, payload, 'failed');
   const retryable = res.status === 429 || res.status >= 500;
   return { status: 'failed', retryable, httpStatus: res.status };
 }

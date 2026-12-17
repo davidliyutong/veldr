@@ -11,11 +11,17 @@
 import { SLUG } from '../../../backend/shared/lib/brand.ts';
 import { defaultRedactor, stripSensitiveUrlParts, truncateUtf8 } from '../../../backend/shared/lib/redact.ts';
 import type {
+  BrowserCaller,
+  BrowserCdpAction,
   BrowserCdpActionResult,
   BrowserCdpBridge,
+  BrowserCdpErrorCode,
   BrowserElementDescriptor,
   BrowserExtractorBridge,
+  BrowserReadCode,
   BrowserReadResult,
+  BrowserTakeoverStatus,
+  BrowserViewInfo,
 } from '../shared/types.ts';
 
 const MAX_BROWSER_TEXT_BYTES = 64 * 1024;
@@ -231,31 +237,75 @@ export function sanitizeBrowserCdpResult(result: BrowserCdpActionResult): Browse
   };
 }
 
+export type BrowserBridgeFailureStatus = 'unsupported' | 'unavailable';
+
+/** True for a plain browser WebUI caller (remote client not relayed through a node). */
+export function isPlainWebUi(ctx: Pick<BrowserCaller, 'client' | 'viaNode'>): boolean {
+  return ctx.client === 'remote' && !ctx.viaNode;
+}
+
+export function browserFailureStatus(ctx: Pick<BrowserCaller, 'client' | 'viaNode'>): BrowserBridgeFailureStatus {
+  return isPlainWebUi(ctx) ? 'unsupported' : 'unavailable';
+}
+
+export function browserListFailure(status: BrowserBridgeFailureStatus): {
+  status: BrowserBridgeFailureStatus;
+  code: BrowserBridgeFailureStatus;
+  views: BrowserViewInfo[];
+} {
+  return { status, code: status, views: [] };
+}
+
+export function browserReadFailure(
+  status: BrowserBridgeFailureStatus,
+  opts?: { code?: BrowserReadCode; message?: string },
+): BrowserReadResult {
+  return {
+    status,
+    code: opts?.code ?? status,
+    message:
+      opts?.message ??
+      (status === 'unsupported' ? 'cross-origin iframe reading is unsupported in WebUI' : 'desktop browser extractor is offline'),
+  };
+}
+
+export function browserCdpFailure(
+  viewId: string,
+  action: BrowserCdpAction,
+  status: Exclude<BrowserCdpActionResult['status'], 'ok'>,
+  opts?: { code?: BrowserCdpErrorCode; message?: string },
+): BrowserCdpActionResult {
+  const defaultMessage =
+    status === 'unsupported'
+      ? 'CDP browser automation is unsupported in WebUI'
+      : status === 'unavailable'
+        ? 'desktop browser automation controller is offline'
+        : status === 'user_takeover'
+          ? 'user took control of browser view'
+          : 'desktop browser automation call failed';
+  return {
+    status,
+    code: opts?.code ?? (status === 'error' ? 'action_failed' : status),
+    message: opts?.message ?? defaultMessage,
+    viewId,
+    action,
+  };
+}
+
+export function browserTakeoverFailure(viewId: string, status: BrowserBridgeFailureStatus): BrowserTakeoverStatus {
+  return { status, code: status, viewId, takenOver: false };
+}
+
 /** Default bridge when no desktop extractor is attached:
  * - plain browser WebUI -> `unsupported` (cross-origin iframe cannot be read)
  * - desktop/remote/Node-relayed when offline -> `unavailable` */
 export function defaultBrowserExtractorBridge(): BrowserExtractorBridge {
-  const isPlainWebUi = (ctx: { client: 'desktop' | 'remote'; viaNode?: boolean }) => ctx.client === 'remote' && !ctx.viaNode;
   return {
     async listViews(ctx) {
-      if (isPlainWebUi(ctx)) {
-        return { status: 'unsupported', code: 'unsupported', views: [] };
-      }
-      return { status: 'unavailable', code: 'unavailable', views: [] };
+      return browserListFailure(browserFailureStatus(ctx));
     },
     async readView(_viewId, ctx) {
-      if (isPlainWebUi(ctx)) {
-        return {
-          status: 'unsupported',
-          code: 'unsupported',
-          message: 'cross-origin iframe reading is unsupported in WebUI',
-        };
-      }
-      return {
-        status: 'unavailable',
-        code: 'unavailable',
-        message: 'desktop browser extractor is offline',
-      };
+      return browserReadFailure(browserFailureStatus(ctx));
     },
   };
 }
@@ -264,43 +314,18 @@ export function defaultBrowserExtractorBridge(): BrowserExtractorBridge {
  * - plain browser WebUI -> `unsupported`
  * - desktop/remote/Node-relayed when offline -> `unavailable` */
 export function defaultBrowserCdpBridge(): BrowserCdpBridge {
-  const isPlainWebUi = (ctx: { client: 'desktop' | 'remote'; viaNode?: boolean }) => ctx.client === 'remote' && !ctx.viaNode;
   return {
     async act(req, ctx) {
-      if (isPlainWebUi(ctx)) {
-        return {
-          status: 'unsupported',
-          code: 'unsupported',
-          message: 'CDP browser automation is unsupported in WebUI',
-          viewId: req.viewId,
-          action: req.action,
-        };
-      }
-      return {
-        status: 'unavailable',
-        code: 'unavailable',
-        message: 'desktop browser automation controller is offline',
-        viewId: req.viewId,
-        action: req.action,
-      };
+      return browserCdpFailure(req.viewId, req.action, browserFailureStatus(ctx));
     },
     async takeOver(viewId, ctx) {
-      if (isPlainWebUi(ctx)) {
-        return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
-      }
-      return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
+      return browserTakeoverFailure(viewId, browserFailureStatus(ctx));
     },
     async reauthorize(viewId, ctx) {
-      if (isPlainWebUi(ctx)) {
-        return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
-      }
-      return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
+      return browserTakeoverFailure(viewId, browserFailureStatus(ctx));
     },
     async takeoverStatus(viewId, ctx) {
-      if (isPlainWebUi(ctx)) {
-        return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
-      }
-      return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
+      return browserTakeoverFailure(viewId, browserFailureStatus(ctx));
     },
   };
 }

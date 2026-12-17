@@ -13,6 +13,7 @@
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { credentialedRequest } from '../../../backend/shared/lib/credentialed-http.ts';
+import { createOutboundFetch } from '../../../backend/shared/lib/outbound.ts';
 import { BoundedBody, discardResponse, readResponseBody, responseObject } from '../../../backend/shared/lib/response-body.ts';
 import { ACCOUNT_URLS, type Account, type UsageEnv } from './env.ts';
 
@@ -46,6 +47,14 @@ async function bodyOf(res: Response, max: number, signal: AbortSignal): Promise<
 
 type AccountEndpoint = keyof typeof ACCOUNT_URLS;
 
+function usageTransport(e: UsageEnv): (url: string, init: RequestInit) => Promise<Response> {
+  if (e.fetch) return e.fetch;
+  return createOutboundFetch({
+    policy: { kind: 'credentialed' },
+    env: () => ({ ...process.env, ...e.env }),
+  });
+}
+
 /** Account reads take only a known feed. The renewal endpoint is never
  * a destination for an account's authorization headers. */
 export async function getJSON(e: UsageEnv, endpoint: AccountEndpoint, headers: Record<string, string>): Promise<Record<string, unknown>> {
@@ -55,7 +64,7 @@ export async function getJSON(e: UsageEnv, endpoint: AccountEndpoint, headers: R
   try {
     res = await credentialedRequest(
       'usage',
-      e.fetch ?? fetch,
+      usageTransport(e),
       e.urls[endpoint],
       {
         method: 'GET',
@@ -90,7 +99,7 @@ export async function postForm(
     e.signal.throwIfAborted();
     res = await credentialedRequest(
       'renewal',
-      e.fetch ?? fetch,
+      usageTransport(e),
       e.urls.kimiToken,
       {
         method: 'POST',

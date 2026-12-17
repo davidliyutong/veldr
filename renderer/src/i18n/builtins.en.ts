@@ -8,6 +8,7 @@ import { en as messages_remoteaccess } from '../../../plugins/remoteaccess/ui/i1
 import { en as messages_performance } from '../../../plugins/performance/ui/i18n/en';
 import { en as messages_pdf } from '../../../plugins/pdf/ui/i18n/en';
 import { en as messages_quicklook } from '../../../plugins/quicklook/ui/i18n/en';
+import { en as messages_inspection } from '../../../plugins/inspection/ui/i18n/en';
 import { en as messages_gui } from '../../../plugins/gui/ui/i18n/en';
 import { en as messages_vscode } from '../../../plugins/vscode/ui/i18n/en';
 import { en as messages_browser } from '../../../plugins/browser/ui/i18n/en';
@@ -16,6 +17,7 @@ import { en as messages_mdpreview } from '../../../plugins/mdpreview/ui/i18n/en'
 import { en as messages_search } from '../../../plugins/search/ui/i18n/en';
 import { en as messages_git } from '../../../plugins/git/ui/i18n/en';
 import { en as messages_monitor } from '../../../plugins/monitor/ui/i18n/en';
+import { en as messages_pricing } from '../../../plugins/pricing/ui/i18n/en';
 import { en as messages_usage } from '../../../plugins/usage/ui/i18n/en';
 import { en as messages_vault } from '../../../plugins/vault/ui/i18n/en';
 import { en as messages_agents } from '../../../plugins/agents/ui/i18n/en';
@@ -39,6 +41,7 @@ export const builtinMessages = {
   ...messages_performance,
   ...messages_pdf,
   ...messages_quicklook,
+  ...messages_inspection,
   ...messages_gui,
   ...messages_vscode,
   ...messages_browser,
@@ -47,6 +50,7 @@ export const builtinMessages = {
   ...messages_search,
   ...messages_git,
   ...messages_monitor,
+  ...messages_pricing,
   ...messages_usage,
   ...messages_vault,
   ...messages_agents,

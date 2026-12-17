@@ -30,18 +30,26 @@ import {
 } from '../query.ts';
 import {
   ambiguousRowFail,
+  assertWriteCapability,
+  buildTableCapabilities,
   checkAssignments,
+  ColumnWriteMode,
   ConflictFail,
   engineFail,
   extractTruncatedRefs,
+  isLongTag,
+  isTruncatedRef,
   materializeFullCell,
   normalizeRow,
-  normalizeValue,
   normalizeRowsBounded,
   QueryFailCode,
+  sameCellValue,
+  sameStringKeys,
   sanitizeDbError,
   SQLITE_ROWID_COL,
   verifyTruncatedColumns,
+  WriteDenyReason,
+  WriteWarning,
   type DbColumn,
   type DbDriver,
   type DbObject,
@@ -53,8 +61,10 @@ import {
   type FetchCellResult,
   type InsertRowInput,
   type InsertRowResult,
+  type LongTag,
   type QueryRowsInput,
   type QueryRowsResult,
+  type TableWriteCapabilities,
   type UpdateRowInput,
   type UpdateRowResult,
 } from '../types.ts';
@@ -62,17 +72,24 @@ import {
 interface SqliteTableMeta {
   name: string;
   kind: 'table' | 'view';
+  virtual: boolean;
   columns: DbColumn[];
+  /** Columns with INTEGER affinity (plus synthetic "__rowid__" when used). */
+  intColumns: ReadonlySet<string>;
+  /** Columns with no affinity (empty type, BLOB, or STRICT ANY), where INTEGER and TEXT can coexist. */
+  untyped: ReadonlySet<string>;
   knownColumns: Set<string>;
   /** The columns of the row identity (empty: no single-row edits). */
   primaryKeys: string[];
   /** The rowid's name when the rowid is the identity ("__rowid__"). */
   rowId?: SqliteRowIdName;
+  capabilities: TableWriteCapabilities;
 }
 
 interface MasterRow {
   name: string;
   type: 'table' | 'view';
+  sql?: string | null;
 }
 
 interface TableInfoRow {
@@ -84,14 +101,111 @@ interface TableInfoRow {
   hidden: number;
 }
 
+interface TableListRow {
+  schema: string;
+  name: string;
+  strict: number;
+}
+
 interface IndexListRow {
   origin: string;
 }
 
-// A NOCASE lookup can find more than one row or a differently cased key.
-// Keep the ambiguity check and compare the unique result exactly.
-function sameStringKeys(row: Record<string, unknown>, key: Record<string, unknown>) {
-  return Object.entries(key).every(([k, v]) => typeof v !== 'string' || normalizeValue(row[k]) === v);
+type SqliteAffinity = 'integer' | 'text' | 'none' | 'real' | 'numeric';
+
+/** SQLite column affinity (Datatypes §3.1), plus STRICT `ANY` which has no affinity. */
+function sqliteAffinity(declaredType: string, strict: boolean): SqliteAffinity {
+  const upper = declaredType.toUpperCase();
+  if (upper.includes('INT')) return 'integer';
+  if (upper.includes('CHAR') || upper.includes('CLOB') || upper.includes('TEXT')) return 'text';
+  if (upper.trim() === '' || upper.includes('BLOB')) return 'none';
+  if (strict && upper.trim() === 'ANY') return 'none';
+  if (upper.includes('REAL') || upper.includes('FLOA') || upper.includes('DOUB')) return 'real';
+  return 'numeric';
+}
+
+const INT64_MIN = -9223372036854775808n;
+const INT64_MAX = 9223372036854775807n;
+const CANONICAL_INT_RE = /^-?(?:0|[1-9]\d{0,18})$/;
+
+function parseSignedInt64(v: unknown): bigint | undefined {
+  if (typeof v !== 'string' || !CANONICAL_INT_RE.test(v)) return undefined;
+  const n = BigInt(v);
+  return n >= INT64_MIN && n <= INT64_MAX ? n : undefined;
+}
+
+function parseLongTag(v: LongTag, column: string, meta: Pick<SqliteTableMeta, 'intColumns' | 'untyped'>): bigint {
+  if (!meta.untyped.has(column) && !meta.intColumns.has(column)) {
+    throw new Fail('bad_request', 400, `long tag is only valid on integer or untyped columns: ${column}`);
+  }
+  const n = parseSignedInt64(v.value);
+  if (n === undefined) throw new Fail('bad_request', 400, 'invalid 64-bit integer value');
+  return n;
+}
+
+/** Tags unsafe 64-bit SQLite integers in no-affinity columns with LongTag so
+ * the wire representation distinguishes INTEGER from same-digits TEXT. */
+function wireRow(raw: Record<string, unknown>, meta: Pick<SqliteTableMeta, 'untyped'>): Record<string, unknown> {
+  if (meta.untyped.size === 0) return raw;
+  let changed = false;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (meta.untyped.has(k) && typeof v === 'bigint' && !Number.isSafeInteger(Number(v))) {
+      out[k] = { $type: 'long', value: v.toString() } satisfies LongTag;
+      changed = true;
+    } else {
+      out[k] = v;
+    }
+  }
+  return changed ? out : raw;
+}
+
+function coerceSqliteIntParams(
+  record: Record<string, unknown>,
+  meta: Pick<SqliteTableMeta, 'intColumns' | 'untyped'>,
+): Record<string, unknown> {
+  let changed = false;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(record)) {
+    if (isLongTag(v)) {
+      out[k] = parseLongTag(v, k, meta);
+      changed = true;
+      continue;
+    }
+    if (meta.intColumns.has(k)) {
+      const parsed = parseSignedInt64(v);
+      if (parsed !== undefined) {
+        out[k] = parsed;
+        changed = true;
+        continue;
+      }
+    }
+    out[k] = v;
+  }
+  return changed ? out : record;
+}
+
+function coerceSqliteFilters(
+  filters: QueryRowsInput['filters'],
+  meta: Pick<SqliteTableMeta, 'intColumns' | 'untyped'>,
+): QueryRowsInput['filters'] {
+  if (!filters?.length) return filters;
+  let changed = false;
+  const next = filters.map((f) => {
+    if (f.op === 'is_null' || f.op === 'is_not_null') return f;
+    if (isLongTag(f.value)) {
+      const parsed = parseLongTag(f.value, f.column, meta);
+      changed = true;
+      return { ...f, value: f.op === 'like' ? parsed.toString() : parsed };
+    }
+    if (f.op === 'like') return f;
+    if (!meta.intColumns.has(f.column)) return f;
+    const parsed = parseSignedInt64(f.value);
+    if (parsed === undefined) return f;
+    changed = true;
+    return { ...f, value: parsed };
+  });
+  return changed ? next : filters;
 }
 
 function exactStatement(db: DatabaseSync, sql: string) {
@@ -106,13 +220,14 @@ function visibleColumns(db: DatabaseSync, table: string) {
 }
 
 function column(c: TableInfoRow): DbColumn {
+  const generated = c.hidden === 2 || c.hidden === 3;
   return {
     name: c.name,
     type: c.type || 'ANY',
     nullable: c.notnull === 0,
     primaryKey: c.pk > 0,
     defaultValue: c.dflt_value,
-    ...(c.hidden === 2 || c.hidden === 3 ? { generated: true } : {}),
+    ...(generated ? { generated: true, writeMode: ColumnWriteMode.ReadOnly } : {}),
   };
 }
 
@@ -181,204 +296,27 @@ export class SqliteDriver implements DbDriver {
     }
   }
 
-  #introspectTable(name: string): SqliteTableMeta {
-    const db = this.#conn();
-    const row = db
-      .prepare(`SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name = ? AND lower(name) NOT GLOB 'sqlite_*'`)
-      .get(name) as MasterRow | undefined;
-    if (!row) throw new Fail('not_found', 404, `unknown table: ${name}`);
-
-    const table = quoteSqlIdent('sqlite', row.name);
-    const info = visibleColumns(db, table);
-    const columns = info.map(column);
-    const knownColumns = new Set(columns.map((c) => c.name));
-    const meta: SqliteTableMeta = { name: row.name, kind: row.type, columns, knownColumns, primaryKeys: [] };
-    if (row.type === 'view') return meta;
-
-    const pk = info.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk);
-    // The rowid's alias has no index of its own: any other primary key has one (origin 'pk').
-    const rowIdAlias =
-      pk.length === 1 && !(db.prepare(`PRAGMA index_list(${table})`).all() as unknown as IndexListRow[]).some((i) => i.origin === 'pk');
-    if (pk.length > 0 && (rowIdAlias || pk.every((c) => c.notnull !== 0))) {
-      meta.primaryKeys = pk.map((c) => c.name);
-      return meta;
-    }
-    // A WITHOUT ROWID table's primary key is always NOT NULL, so this is a rowid table.
-    const names = new Set(columns.map((c) => c.name.toLowerCase()));
-    const rowId = SQLITE_ROWID_NAMES.find((n) => !names.has(n));
-    if (rowId && !names.has(SQLITE_ROWID_COL)) {
-      meta.rowId = rowId;
-      meta.primaryKeys = [SQLITE_ROWID_COL];
-      knownColumns.add(SQLITE_ROWID_COL);
-    }
-    return meta;
-  }
-
-  async ping(): Promise<void> {
+  #run<T>(fn: (db: DatabaseSync) => T): T {
     try {
-      this.#conn().prepare('SELECT 1').get();
+      return fn(this.#conn());
     } catch (e) {
       throw mapSqliteError(e);
     }
   }
 
-  async schema(): Promise<DbSchemaResult> {
-    try {
-      const db = this.#conn();
-      const masters = db
-        .prepare(
-          `SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'view') AND lower(name) NOT GLOB 'sqlite_*' ORDER BY type, name`,
-        )
-        .all() as unknown as MasterRow[];
-      const objects: DbObject[] = masters.map((m) => {
-        return { name: m.name, kind: m.type, columns: visibleColumns(db, quoteSqlIdent('sqlite', m.name)).map(column) };
-      });
-      return {
-        engine: 'sqlite',
-        database: basename(this.path),
-        readOnly: this.readOnly,
-        objects,
-      };
-    } catch (e) {
-      throw mapSqliteError(e);
-    }
-  }
-
-  async queryRows(input: QueryRowsInput): Promise<QueryRowsResult> {
-    try {
-      const meta = this.#introspectTable(input.table);
-      const built = buildSelectQuery('sqlite', {
-        table: meta.name,
-        knownColumns: meta.knownColumns,
-        selectColumns: meta.columns.map((c) => c.name),
-        sqliteRowId: meta.rowId,
-        filters: input.filters,
-        sort: input.sort,
-        page: input.page,
-        pageSize: input.pageSize,
-      });
-      const db = this.#conn();
-      const countRow = db.prepare(built.countSql).get(...asSqlParams(built.countParams)) as { cnt?: number | bigint } | undefined;
-      const total = countRow?.cnt !== undefined ? Number(countRow.cnt) : 0;
-      const rawRows = exactStatement(db, built.sql).all(...asSqlParams(built.params)) as Record<string, unknown>[];
-      const rows = normalizeRowsBounded(rawRows, { primaryKeys: meta.primaryKeys });
-      return {
-        columns: meta.columns,
-        rows,
-        page: built.page,
-        pageSize: built.pageSize,
-        total,
-        hasMore: (built.page - 1) * built.pageSize + rows.length < total,
-        primaryKeys: meta.primaryKeys,
-        readOnly: this.readOnly || meta.kind === 'view',
-      };
-    } catch (e) {
-      throw mapSqliteError(e);
-    }
-  }
-
-  async fetchCell(input: FetchCellInput): Promise<FetchCellResult> {
-    try {
-      const meta = this.#introspectTable(input.table);
-      const built = buildSelectCellByKeyQuery('sqlite', {
-        table: meta.name,
-        knownColumns: meta.knownColumns,
-        primaryKeys: meta.primaryKeys,
-        key: input.key,
-        column: input.column,
-        sqliteRowId: meta.rowId,
-      });
-      const db = this.#conn();
-      const found = exactStatement(db, built.sql).all(...asSqlParams(built.params)) as Record<string, unknown>[];
-      if (found.length === 0) throw new Fail('not_found', 404, 'row not found');
-      if (found.length > 1) throw ambiguousRowFail(found.length);
-      return materializeFullCell(found[0]![input.column], input.maxBytes);
-    } catch (e) {
-      throw mapSqliteError(e);
-    }
-  }
-
-  async insertRow(input: InsertRowInput): Promise<InsertRowResult> {
+  #runWritable<T>(fn: (db: DatabaseSync) => T): T {
     this.#assertWritable();
-    try {
-      const meta = this.#introspectTable(input.table);
-      if (meta.kind === 'view') throw new Fail('read_only', 403, 'cannot insert into a view');
-      checkAssignments(meta, input.values);
-      const built = buildInsertQuery('sqlite', {
-        table: meta.name,
-        knownColumns: meta.knownColumns,
-        values: input.values,
-        returning: true,
-        sqliteRowId: meta.rowId,
-      });
-      const db = this.#conn();
-      const inserted = exactStatement(db, built.sql).get(...asSqlParams(built.params)) as Record<string, unknown> | undefined;
-      return {
-        inserted: 1,
-        ...(inserted ? { row: normalizeRow(inserted) } : {}),
-      };
-    } catch (e) {
-      throw mapSqliteError(e);
-    }
+    return this.#run(fn);
   }
 
-  async updateRow(input: UpdateRowInput): Promise<UpdateRowResult> {
-    this.#assertWritable();
-    const db = this.#conn();
-    let inTx = false;
+  #inImmediateTx<T>(db: DatabaseSync, fn: () => T): T {
+    db.exec('BEGIN IMMEDIATE');
+    let inTx = true;
     try {
-      const meta = this.#introspectTable(input.table);
-      if (meta.kind === 'view') throw new Fail('read_only', 403, 'cannot update a view');
-      checkAssignments(meta, input.changes);
-      const built = buildUpdateQuery('sqlite', {
-        table: meta.name,
-        knownColumns: meta.knownColumns,
-        primaryKeys: meta.primaryKeys,
-        key: input.key,
-        original: input.original,
-        changes: input.changes,
-        returning: true,
-        sqliteRowId: meta.rowId,
-      });
-      const truncatedRefs = extractTruncatedRefs(input.original);
-      const byKey = buildSelectByKeyQuery('sqlite', {
-        table: meta.name,
-        knownColumns: meta.knownColumns,
-        key: input.key,
-        sqliteRowId: meta.rowId,
-        limit: 2,
-      });
-
-      db.exec('BEGIN IMMEDIATE');
-      inTx = true;
-      {
-        const curRows = exactStatement(db, byKey.sql).all(...asSqlParams(byKey.params)) as Record<string, unknown>[];
-        if (curRows.length === 0) {
-          db.exec('ROLLBACK');
-          inTx = false;
-          throw new ConflictFail(null);
-        }
-        if (curRows.length > 1) throw ambiguousRowFail(curRows.length);
-        if (!sameStringKeys(curRows[0]!, input.key) || !verifyTruncatedColumns(curRows[0]!, truncatedRefs)) {
-          db.exec('ROLLBACK');
-          inTx = false;
-          throw new ConflictFail(normalizeRow(curRows[0]!));
-        }
-      }
-      const updated = exactStatement(db, built.sql).all(...asSqlParams(built.params)) as Record<string, unknown>[];
-      if (updated.length === 0) {
-        const cur = exactStatement(db, byKey.sql).get(...asSqlParams(byKey.params)) as Record<string, unknown> | undefined;
-        db.exec('ROLLBACK');
-        inTx = false;
-        throw new ConflictFail(cur ? normalizeRow(cur) : null);
-      }
-      if (updated.length > 1) throw ambiguousRowFail(updated.length);
+      const result = fn();
       db.exec('COMMIT');
       inTx = false;
-      return {
-        updated: updated.length,
-        row: normalizeRow(updated[0]!),
-      };
+      return result;
     } catch (e) {
       if (inTx) {
         try {
@@ -387,8 +325,238 @@ export class SqliteDriver implements DbDriver {
           // already rolled back
         }
       }
-      throw mapSqliteError(e);
+      throw e;
     }
+  }
+
+  #verifyRowForMutation(
+    db: DatabaseSync,
+    meta: SqliteTableMeta,
+    key: Record<string, unknown>,
+    coercedKey: Record<string, unknown>,
+    original: Record<string, unknown>,
+    truncatedRefs: ReturnType<typeof extractTruncatedRefs>,
+  ): ReturnType<typeof buildSelectByKeyQuery> {
+    const byKey = buildSelectByKeyQuery('sqlite', {
+      table: meta.name,
+      knownColumns: meta.knownColumns,
+      key: coercedKey,
+      sqliteRowId: meta.rowId,
+      limit: 2,
+    });
+    const curRows = exactStatement(db, byKey.sql).all(...asSqlParams(byKey.params)) as Record<string, unknown>[];
+    if (curRows.length === 0) throw new ConflictFail(null);
+    if (curRows.length > 1) throw ambiguousRowFail(curRows.length);
+    const current = wireRow(curRows[0]!, meta);
+    if (!sameStringKeys(current, key) || !verifyTruncatedColumns(current, truncatedRefs)) {
+      throw new ConflictFail(normalizeRow(current));
+    }
+    for (const [col, expected] of Object.entries(original)) {
+      if (isTruncatedRef(expected)) continue;
+      if (!Object.hasOwn(current, col) || !sameCellValue(current[col], expected)) {
+        throw new ConflictFail(normalizeRow(current));
+      }
+    }
+    return byKey;
+  }
+
+  #throwConflictWithCurrent(db: DatabaseSync, meta: SqliteTableMeta, byKey: ReturnType<typeof buildSelectByKeyQuery>): never {
+    const cur = exactStatement(db, byKey.sql).get(...asSqlParams(byKey.params)) as Record<string, unknown> | undefined;
+    throw new ConflictFail(cur ? normalizeRow(wireRow(cur, meta)) : null);
+  }
+
+  #introspectTable(name: string): SqliteTableMeta {
+    const db = this.#conn();
+    const row = db
+      .prepare(`SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'view') AND name = ? AND lower(name) NOT GLOB 'sqlite_*'`)
+      .get(name) as MasterRow | undefined;
+    if (!row) throw new Fail('not_found', 404, `unknown table: ${name}`);
+
+    const virtual = row.type === 'table' && /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(row.sql ?? '');
+    const table = quoteSqlIdent('sqlite', row.name);
+    const info = visibleColumns(db, table);
+    const columns = info.map(column);
+    const strict =
+      row.type === 'table' &&
+      !virtual &&
+      (db.prepare(`PRAGMA table_list(${table})`).all() as unknown as TableListRow[]).some((t) => t.schema === 'main' && t.strict !== 0);
+    const intColumns = new Set<string>();
+    const untyped = new Set<string>();
+    for (const c of info) {
+      const affinity = sqliteAffinity(c.type, strict);
+      if (affinity === 'integer') intColumns.add(c.name);
+      else if (affinity === 'none') untyped.add(c.name);
+    }
+    const knownColumns = new Set(columns.map((c) => c.name));
+    let primaryKeys: string[] = [];
+    let rowId: SqliteRowIdName | undefined;
+
+    if (row.type === 'table' && !virtual) {
+      const pk = info.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk);
+      // The rowid's alias has no index of its own: any other primary key has one (origin 'pk').
+      const rowIdAlias =
+        pk.length === 1 && !(db.prepare(`PRAGMA index_list(${table})`).all() as unknown as IndexListRow[]).some((i) => i.origin === 'pk');
+      if (pk.length > 0 && (rowIdAlias || pk.every((c) => c.notnull !== 0))) {
+        primaryKeys = pk.map((c) => c.name);
+      } else {
+        // A WITHOUT ROWID table's primary key is always NOT NULL, so this is a rowid table.
+        const names = new Set(columns.map((c) => c.name.toLowerCase()));
+        const foundRowId = SQLITE_ROWID_NAMES.find((n) => !names.has(n));
+        if (foundRowId && !names.has(SQLITE_ROWID_COL)) {
+          rowId = foundRowId;
+          primaryKeys = [SQLITE_ROWID_COL];
+          knownColumns.add(SQLITE_ROWID_COL);
+          intColumns.add(SQLITE_ROWID_COL);
+        }
+      }
+    }
+
+    const hasTriggers =
+      row.type === 'table' &&
+      !virtual &&
+      Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = lower(?) LIMIT 1`).get(row.name));
+
+    const capabilities = buildTableCapabilities({
+      denyAll: row.type === 'view' ? WriteDenyReason.View : virtual ? WriteDenyReason.VirtualTable : undefined,
+      hasPrimaryKey: primaryKeys.length > 0,
+      warnings: hasTriggers ? [WriteWarning.Triggers] : undefined,
+    });
+
+    return {
+      name: row.name,
+      kind: row.type,
+      virtual,
+      columns,
+      intColumns,
+      untyped,
+      knownColumns,
+      primaryKeys,
+      ...(rowId ? { rowId } : {}),
+      capabilities,
+    };
+  }
+
+  async ping(): Promise<void> {
+    this.#run((db) => {
+      db.prepare('SELECT 1').get();
+    });
+  }
+
+  async schema(): Promise<DbSchemaResult> {
+    return this.#run((db) => {
+      const masters = db
+        .prepare(
+          `SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'view') AND lower(name) NOT GLOB 'sqlite_*' ORDER BY type, name`,
+        )
+        .all() as unknown as MasterRow[];
+      const objects: DbObject[] = masters.map((m) => ({
+        name: m.name,
+        kind: m.type,
+        columns: visibleColumns(db, quoteSqlIdent('sqlite', m.name)).map(column),
+      }));
+      return { engine: 'sqlite', database: basename(this.path), readOnly: this.readOnly, objects };
+    });
+  }
+
+  async queryRows(input: QueryRowsInput): Promise<QueryRowsResult> {
+    return this.#run((db) => {
+      const meta = this.#introspectTable(input.table);
+      const built = buildSelectQuery('sqlite', {
+        table: meta.name,
+        knownColumns: meta.knownColumns,
+        selectColumns: meta.columns.map((c) => c.name),
+        sqliteRowId: meta.rowId,
+        filters: coerceSqliteFilters(input.filters, meta),
+        sort: input.sort,
+        page: input.page,
+        pageSize: input.pageSize,
+      });
+      const countRow = db.prepare(built.countSql).get(...asSqlParams(built.countParams)) as { cnt?: number | bigint } | undefined;
+      const total = countRow?.cnt !== undefined ? Number(countRow.cnt) : 0;
+      const rawRows = exactStatement(db, built.sql).all(...asSqlParams(built.params)) as Record<string, unknown>[];
+      const rows = normalizeRowsBounded(
+        rawRows.map((r) => wireRow(r, meta)),
+        { primaryKeys: meta.primaryKeys },
+      );
+      return {
+        columns: meta.columns,
+        rows,
+        page: built.page,
+        pageSize: built.pageSize,
+        total,
+        hasMore: (built.page - 1) * built.pageSize + rows.length < total,
+        primaryKeys: meta.primaryKeys,
+        readOnly: this.readOnly || !meta.capabilities.insert.allowed,
+        capabilities: meta.capabilities,
+      };
+    });
+  }
+
+  async fetchCell(input: FetchCellInput): Promise<FetchCellResult> {
+    return this.#run((db) => {
+      const meta = this.#introspectTable(input.table);
+      const coercedKey = coerceSqliteIntParams(input.key, meta);
+      const built = buildSelectCellByKeyQuery('sqlite', {
+        table: meta.name,
+        knownColumns: meta.knownColumns,
+        primaryKeys: meta.primaryKeys,
+        key: coercedKey,
+        column: input.column,
+        sqliteRowId: meta.rowId,
+      });
+      const found = exactStatement(db, built.sql).all(...asSqlParams(built.params)) as Record<string, unknown>[];
+      if (found.length === 0) throw new Fail('not_found', 404, 'row not found');
+      if (found.length > 1) throw ambiguousRowFail(found.length);
+      const row = wireRow(found[0]!, meta);
+      if (!sameStringKeys(row, input.key)) throw new Fail('not_found', 404, 'row not found');
+      return materializeFullCell(row[input.column], input.maxBytes);
+    });
+  }
+
+  async insertRow(input: InsertRowInput): Promise<InsertRowResult> {
+    return this.#runWritable((db) => {
+      const meta = this.#introspectTable(input.table);
+      assertWriteCapability(meta.capabilities, 'insert');
+      checkAssignments(meta, input.values, 'insert');
+      const built = buildInsertQuery('sqlite', {
+        table: meta.name,
+        knownColumns: meta.knownColumns,
+        values: coerceSqliteIntParams(input.values, meta),
+        returning: true,
+        sqliteRowId: meta.rowId,
+      });
+      const inserted = exactStatement(db, built.sql).get(...asSqlParams(built.params)) as Record<string, unknown> | undefined;
+      return { inserted: 1, ...(inserted ? { row: normalizeRow(wireRow(inserted, meta)) } : {}) };
+    });
+  }
+
+  async updateRow(input: UpdateRowInput): Promise<UpdateRowResult> {
+    return this.#runWritable((db) => {
+      const meta = this.#introspectTable(input.table);
+      assertWriteCapability(meta.capabilities, 'update');
+      checkAssignments(meta, input.changes, 'update');
+      const coercedKey = coerceSqliteIntParams(input.key, meta);
+      // Validate inputs before opening the write transaction.
+      const built = buildUpdateQuery('sqlite', {
+        table: meta.name,
+        knownColumns: meta.knownColumns,
+        primaryKeys: meta.primaryKeys,
+        key: coercedKey,
+        original: coerceSqliteIntParams(input.original, meta),
+        changes: coerceSqliteIntParams(input.changes, meta),
+        returning: true,
+        sqliteRowId: meta.rowId,
+      });
+      const truncatedRefs = extractTruncatedRefs(input.original);
+
+      return this.#inImmediateTx(db, () => {
+        const byKey = this.#verifyRowForMutation(db, meta, input.key, coercedKey, input.original, truncatedRefs);
+        const updated = exactStatement(db, built.sql).all(...asSqlParams(built.params)) as Record<string, unknown>[];
+        if (updated.length === 0) this.#throwConflictWithCurrent(db, meta, byKey);
+        if (updated.length > 1) throw ambiguousRowFail(updated.length);
+        return { updated: updated.length, row: normalizeRow(wireRow(updated[0]!, meta)) };
+      });
+    });
   }
 
   async deleteRow(input: DeleteRowInput): Promise<DeleteRowResult> {
@@ -398,77 +566,35 @@ export class SqliteDriver implements DbDriver {
   /** Every row in one transaction: rolled back at the first row that changed,
    * went, or whose key matched more than one row. */
   async deleteRows(input: DeleteRowsInput): Promise<DeleteRowResult> {
-    this.#assertWritable();
-    const db = this.#conn();
-    let inTx = false;
-    try {
+    return this.#runWritable((db) => {
       const meta = this.#introspectTable(input.table);
-      if (meta.kind === 'view') throw new Fail('read_only', 403, 'cannot delete from a view');
+      assertWriteCapability(meta.capabilities, input.rows.length > 1 ? 'deleteMany' : 'delete');
       // Every row's statements first: a bad key refuses them all before any runs.
-      const queries = input.rows.map((row) => {
-        const truncatedRefs = extractTruncatedRefs(row.original);
-        return {
-          truncatedRefs,
-          key: row.key,
-          del: buildDeleteQuery('sqlite', {
-            table: meta.name,
-            knownColumns: meta.knownColumns,
-            primaryKeys: meta.primaryKeys,
-            key: row.key,
-            original: row.original,
-            sqliteRowId: meta.rowId,
-          }),
-          byKey: buildSelectByKeyQuery('sqlite', {
-            table: meta.name,
-            knownColumns: meta.knownColumns,
-            key: row.key,
-            sqliteRowId: meta.rowId,
-            limit: 2,
-          }),
-        };
+      const prepared = input.rows.map((row) => {
+        const coercedKey = coerceSqliteIntParams(row.key, meta);
+        const del = buildDeleteQuery('sqlite', {
+          table: meta.name,
+          knownColumns: meta.knownColumns,
+          primaryKeys: meta.primaryKeys,
+          key: coercedKey,
+          original: coerceSqliteIntParams(row.original, meta),
+          sqliteRowId: meta.rowId,
+        });
+        return { del, truncatedRefs: extractTruncatedRefs(row.original), key: row.key, original: row.original, coercedKey };
       });
 
-      db.exec('BEGIN IMMEDIATE');
-      inTx = true;
-      let deleted = 0;
-      for (const { del, byKey, truncatedRefs, key } of queries) {
-        {
-          const curRows = exactStatement(db, byKey.sql).all(...asSqlParams(byKey.params)) as Record<string, unknown>[];
-          if (curRows.length === 0) {
-            db.exec('ROLLBACK');
-            inTx = false;
-            throw new ConflictFail(null);
-          }
-          if (curRows.length > 1) throw ambiguousRowFail(curRows.length);
-          if (!sameStringKeys(curRows[0]!, key) || !verifyTruncatedColumns(curRows[0]!, truncatedRefs)) {
-            db.exec('ROLLBACK');
-            inTx = false;
-            throw new ConflictFail(normalizeRow(curRows[0]!));
-          }
+      return this.#inImmediateTx(db, () => {
+        let deleted = 0;
+        for (const item of prepared) {
+          const byKey = this.#verifyRowForMutation(db, meta, item.key, item.coercedKey, item.original, item.truncatedRefs);
+          const n = Number(db.prepare(item.del.sql).run(...asSqlParams(item.del.params)).changes);
+          if (n === 0) this.#throwConflictWithCurrent(db, meta, byKey);
+          if (n > 1) throw ambiguousRowFail(n);
+          deleted += n;
         }
-        const n = Number(db.prepare(del.sql).run(...asSqlParams(del.params)).changes);
-        if (n === 0) {
-          const cur = exactStatement(db, byKey.sql).get(...asSqlParams(byKey.params)) as Record<string, unknown> | undefined;
-          db.exec('ROLLBACK');
-          inTx = false;
-          throw new ConflictFail(cur ? normalizeRow(cur) : null);
-        }
-        if (n > 1) throw ambiguousRowFail(n);
-        deleted += n;
-      }
-      db.exec('COMMIT');
-      inTx = false;
-      return { deleted };
-    } catch (e) {
-      if (inTx) {
-        try {
-          db.exec('ROLLBACK');
-        } catch {
-          // already rolled back
-        }
-      }
-      throw mapSqliteError(e);
-    }
+        return { deleted };
+      });
+    });
   }
 
   /** The machine can switch modes without yielding between close and open. */

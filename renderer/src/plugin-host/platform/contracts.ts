@@ -541,3 +541,16 @@ export interface OutputApi {
 }
 
 export const OutputService = pluginService<OutputApi>('output', 'diagnostics');
+
+// ---- UnpricedModelsService ----
+
+export interface UnpricedModelsState {
+  /** Bare model identifiers without a provider prefix (matching `pricing.prices` prefixes). */
+  readonly models: readonly string[];
+}
+
+export interface UnpricedModelsApi {
+  readonly useUnpriced: ReadonlyServiceStore<UnpricedModelsState>;
+}
+
+export const UnpricedModelsService = pluginService<UnpricedModelsApi>('usage', 'unpricedModels');

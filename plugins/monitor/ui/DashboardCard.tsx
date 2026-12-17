@@ -1,17 +1,17 @@
-import { linePoints } from '@workspace/ui/Chart';
 // The resource dashboard of a machine, the content of two hover cards
 // (StatusItem.tsx): the status bar's, of the machine shown, and the one
 // beside a sidebar machine row held with ⌘ (Ctrl elsewhere). The card's
 // head (the kit's HoverCard) has the title (DashboardTitle: the machine,
 // its system and uptime, Refresh), Pin as Panel (the Task Manager of the
 // machine) and Open in Pane.
-import { Activity, ArrowDown, ArrowUp, Cpu, HardDrive, MemoryStick, Network, RefreshCw, Fan, Thermometer } from 'lucide-react';
+import { Activity, Cpu, HardDrive, MemoryStick, Network, RefreshCw, Fan, Thermometer } from 'lucide-react';
 import { t, type MessageKey } from '@host/i18n';
 import { MachineScope } from '@host/machineScope';
 import type { PanelScope } from '@host/panelScope';
 import { useStore } from '@host/windowState';
 import type { DiskMetric, GPUMetric, Metrics, Sensors, TempSensor } from './api';
 import { formatBytes, formatPct, formatRate, formatTemp, formatUptime, groupByChip, hottestTemp, metricLevel, tempLevel } from './model';
+import { Meter, NetworkInterfaceList, NetworkRates, Sparkline, ThroughputSparkline } from './MetricViews';
 import { fetchMetrics, useMonitor, type HistoryPoint } from './state';
 import { Badge, ErrorState, IconButton, LoadingState, Spinner, Tooltip, Truncate } from '@workspace/ui';
 
@@ -106,8 +106,6 @@ function MetricsBody({
   const memLevel = metricLevel(metrics.memory.usedPct);
   const hasSwap = metrics.memory.swapTotalBytes > 0;
   const swapPct = hasSwap ? (metrics.memory.swapUsedBytes / metrics.memory.swapTotalBytes) * 100 : 0;
-  const netHistory = history.filter((h) => h.rx !== undefined && h.tx !== undefined);
-  const ioHistory = history.filter((h) => h.diskRead !== undefined && h.diskWrite !== undefined);
 
   return (
     <div className="monitor-sections">
@@ -188,20 +186,7 @@ function MetricsBody({
             <Network />
             <span>{t('monitor.network')}</span>
           </span>
-          <span className="monitor-net-rates">
-            <Tooltip content={t('monitor.netRx')}>
-              <span className="monitor-net-rx">
-                <ArrowDown aria-label={t('monitor.netRx')} />
-                {formatRate(metrics.network.rxBytesPerSec)}
-              </span>
-            </Tooltip>
-            <Tooltip content={t('monitor.netTx')}>
-              <span className="monitor-net-tx">
-                <ArrowUp aria-label={t('monitor.netTx')} />
-                {formatRate(metrics.network.txBytesPerSec)}
-              </span>
-            </Tooltip>
-          </span>
+          <NetworkRates network={metrics.network} />
         </div>
         <div className="monitor-subline muted">
           <span>
@@ -210,26 +195,10 @@ function MetricsBody({
               tx: formatBytes(metrics.network.txBytes),
             })}
           </span>
-          {netHistory.length >= 2 && (
-            <RateSparkline
-              primary={netHistory.map((h) => h.rx!)}
-              secondary={netHistory.map((h) => h.tx!)}
-              primaryColor="var(--ds-chart-green)"
-              secondaryColor="var(--ds-chart-blue)"
-            />
-          )}
+          <ThroughputSparkline kind="network" history={history} />
         </div>
         {metrics.network.interfaces && metrics.network.interfaces.length > 1 && (
-          <div className="monitor-ifaces">
-            {metrics.network.interfaces.slice(0, 3).map((ni) => (
-              <div key={ni.name} className="monitor-iface muted">
-                <span className="ellipsis">{ni.name}</span>
-                <span className="monitor-nums">
-                  ↓ {formatRate(ni.rxBytesPerSec)} · ↑ {formatRate(ni.txBytesPerSec)}
-                </span>
-              </div>
-            ))}
-          </div>
+          <NetworkInterfaceList interfaces={metrics.network.interfaces} limit={3} />
         )}
       </section>
 
@@ -254,14 +223,7 @@ function MetricsBody({
               w: formatBytes(metrics.diskIO.writeBytes),
             })}
           </span>
-          {ioHistory.length >= 2 && (
-            <RateSparkline
-              primary={ioHistory.map((h) => h.diskRead!)}
-              secondary={ioHistory.map((h) => h.diskWrite!)}
-              primaryColor="var(--ds-chart-cyan)"
-              secondaryColor="var(--ds-chart-orange)"
-            />
-          )}
+          <ThroughputSparkline kind="diskIO" history={history} />
         </div>
         {metrics.disks.length > 0 && (
           <div className="monitor-disk-list">
@@ -392,87 +354,5 @@ function DiskRow({ disk }: { disk: DiskMetric }) {
       </div>
       <Meter pct={disk.usedPct} color="var(--ds-chart-cyan)" level={level} small />
     </div>
-  );
-}
-
-function Meter({ pct, color, level, small }: { pct: number; color: string; level: string; small?: boolean }) {
-  const clamped = Math.max(0, Math.min(100, pct));
-  const fillColor = level === 'hot' ? 'var(--error)' : level === 'warn' ? 'var(--warning)' : color;
-  return (
-    <div className={`monitor-meter ${small ? 'small' : ''}`}>
-      <i style={{ width: `${clamped}%`, background: fillColor }} />
-    </div>
-  );
-}
-
-/** Adaptive scale ceiling (at least 1 KiB/s) and its human unit for a
- * bidirectional throughput sparkline (KB/s · MB/s · GB/s). */
-export function rateScale(peakBytesPerSec: number): { ceiling: number; unit: string } {
-  const peak = Number.isFinite(peakBytesPerSec) && peakBytesPerSec > 0 ? peakBytesPerSec : 0;
-  if (peak >= 1024 ** 3) return { ceiling: peak, unit: 'GB/s' };
-  if (peak >= 1024 ** 2) return { ceiling: peak, unit: 'MB/s' };
-  return { ceiling: Math.max(1024, peak), unit: 'KB/s' };
-}
-
-/** Bidirectional adaptive throughput sparkline (e.g. Disk Read/Write or
- * Network Down/Up) that scales automatically across KB/s, MB/s and GB/s. */
-export function RateSparkline({
-  primary,
-  secondary,
-  primaryColor,
-  secondaryColor,
-  showScale = false,
-}: {
-  primary: readonly number[];
-  secondary: readonly number[];
-  primaryColor: string;
-  secondaryColor: string;
-  showScale?: boolean;
-}) {
-  const n = Math.min(primary.length, secondary.length);
-  if (n < 2) return null;
-  const w = 56;
-  const h = 16;
-  let peak = 0;
-  for (let i = 0; i < n; i++) {
-    if (primary[i]! > peak) peak = primary[i]!;
-    if (secondary[i]! > peak) peak = secondary[i]!;
-  }
-  const { ceiling, unit } = rateScale(peak);
-  const toPoints = (vals: readonly number[]) => linePoints(vals.slice(0, n), w, h, ceiling);
-  return (
-    <span className="monitor-rate-spark" data-rate-spark="" data-rate-unit={unit}>
-      <svg className="monitor-spark" viewBox={`0 0 ${w} ${h}`} aria-hidden="true">
-        <polyline
-          fill="none"
-          stroke={secondaryColor}
-          strokeWidth="1.2"
-          strokeOpacity="0.85"
-          strokeLinejoin="round"
-          strokeLinecap="round"
-          points={toPoints(secondary)}
-        />
-        <polyline
-          fill="none"
-          stroke={primaryColor}
-          strokeWidth="1.4"
-          strokeLinejoin="round"
-          strokeLinecap="round"
-          points={toPoints(primary)}
-        />
-      </svg>
-      {showScale && <span className="monitor-rate-scale muted">{peak >= 1024 ? formatRate(peak) : unit}</span>}
-    </span>
-  );
-}
-
-function Sparkline({ values, color }: { values: readonly number[]; color: string }) {
-  const w = 52;
-  const h = 14;
-  const pts = linePoints(values, w, h, 100);
-  return (
-    <svg className="monitor-spark" viewBox={`0 0 ${w} ${h}`} aria-hidden="true">
-      <polyline fill="none" stroke={color} strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" points={pts} />
-    </svg>
   );
 }

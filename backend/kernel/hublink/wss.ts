@@ -5,7 +5,7 @@ import { createSecureContext } from 'node:tls';
 import { X509Certificate } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
-import { write as writePrivate } from '#shared/host/userfile.ts';
+import { read as readPrivate, write as writePrivate, type Sig } from '#shared/host/userfile.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { computeSpkiSha256, formatSpkiPin, generateSelfSignedCert } from '#shared/proto/hublink-transports/cert.ts';
 import { WssEndpointServer, WssTransportError } from '#shared/proto/hublink-transports/wss.ts';
@@ -41,44 +41,97 @@ interface StoredCert {
   certPem: string;
 }
 
-function readStored(file: string): StoredCert | null {
+type StoredCertRead =
+  | { readonly kind: 'missing'; readonly sig: Sig }
+  | { readonly kind: 'valid'; readonly cert: StoredCert; readonly sig: Sig }
+  | { readonly kind: 'corrupt'; readonly sig: Sig };
+
+class ConcurrentCertWrite extends Error {}
+
+function readStored(file: string): StoredCertRead {
+  let opened;
   try {
-    const v = JSON.parse(readFileSync(file, 'utf8')) as Partial<StoredCert>;
-    if (v.version !== 1 || typeof v.keyPem !== 'string' || typeof v.certPem !== 'string') return null;
-    return v as StoredCert;
+    opened = readPrivate(file, { private: true });
+  } catch (e) {
+    throw new WssEndpointError(RemoteErrorCode.WssCertUnreadable, `${file}: ${(e as Error).message}`);
+  }
+  if (opened.data === null) return { kind: 'missing', sig: opened.sig };
+  try {
+    const v = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(opened.data)) as Partial<StoredCert>;
+    if (v.version !== 1 || typeof v.keyPem !== 'string' || typeof v.certPem !== 'string') {
+      return { kind: 'corrupt', sig: opened.sig };
+    }
+    return { kind: 'valid', cert: v as StoredCert, sig: opened.sig };
   } catch {
-    return null;
+    return { kind: 'corrupt', sig: opened.sig };
   }
 }
 
-/** The hub's self-signed certificate of file (created 0600 when missing),
- * certified again with the same key when it expires within
- * RENEW_BEFORE_DAYS. An empty file: a new one, kept nowhere. */
+function certFresh(certPem: string, now: number): boolean {
+  try {
+    return Date.parse(new X509Certificate(certPem).validTo) - now > RENEW_BEFORE_DAYS * DAY_MS;
+  } catch {
+    return false;
+  }
+}
+
+/** The hub's self-signed certificate of file (created 0600 when missing,
+ * refusing symlinks and non-regular files), certified again with the same key
+ * when it expires within RENEW_BEFORE_DAYS. An empty file: a new one, kept
+ * nowhere. Concurrent first starts or renewals adopt the winner's key. */
 export function loadOrCreateSelfSignedCert(
   file: string,
   sanIPs: readonly string[] = [],
   now: number = Date.now(),
 ): { readonly certPem: string; readonly keyPem: string; readonly renewed: boolean } {
-  const stored = file ? readStored(file) : null;
-  if (stored) {
-    let validTo = 0;
-    try {
-      validTo = Date.parse(new X509Certificate(stored.certPem).validTo);
-    } catch {
-      validTo = 0;
-    }
-    if (validTo - now > RENEW_BEFORE_DAYS * DAY_MS) return { certPem: stored.certPem, keyPem: stored.keyPem, renewed: false };
+  const ipAddresses = [...new Set(['127.0.0.1', '::1', ...sanIPs])];
+  if (!file) {
+    const gen = generateSelfSignedCert({
+      commonName: 'hublink-wss',
+      ipAddresses,
+      notBefore: new Date(now - 60_000),
+      validDays: SELF_SIGNED_VALID_DAYS,
+    });
+    return { certPem: gen.certPem, keyPem: gen.keyPem, renewed: false };
   }
-  const gen = generateSelfSignedCert({
-    commonName: 'hublink-wss',
-    ipAddresses: [...new Set(['127.0.0.1', '::1', ...sanIPs])],
-    notBefore: new Date(now - 60_000),
-    validDays: SELF_SIGNED_VALID_DAYS,
-    ...(stored ? { keyPem: stored.keyPem } : {}),
-  });
-  if (file)
-    writePrivate(file, JSON.stringify({ version: 1, keyPem: gen.keyPem, certPem: gen.certPem } satisfies StoredCert, null, 2) + '\n');
-  return { certPem: gen.certPem, keyPem: gen.keyPem, renewed: stored !== null };
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const state = readStored(file);
+    if (state.kind === 'valid' && certFresh(state.cert.certPem, now)) {
+      return { certPem: state.cert.certPem, keyPem: state.cert.keyPem, renewed: false };
+    }
+    const gen = generateSelfSignedCert({
+      commonName: 'hublink-wss',
+      ipAddresses,
+      notBefore: new Date(now - 60_000),
+      validDays: SELF_SIGNED_VALID_DAYS,
+      ...(state.kind === 'valid' ? { keyPem: state.cert.keyPem } : {}),
+    });
+    const payload = JSON.stringify({ version: 1, keyPem: gen.keyPem, certPem: gen.certPem } satisfies StoredCert, null, 2) + '\n';
+    try {
+      if (state.kind === 'missing') {
+        writePrivate(file, payload, { mode: 'create', private: true });
+      } else {
+        writePrivate(file, payload, {
+          expected: state.sig,
+          private: true,
+          changed: () => new ConcurrentCertWrite(),
+        });
+      }
+      return { certPem: gen.certPem, keyPem: gen.keyPem, renewed: state.kind === 'valid' };
+    } catch (e) {
+      if ((state.kind === 'missing' && (e as NodeJS.ErrnoException).code === 'EEXIST') || e instanceof ConcurrentCertWrite) {
+        continue;
+      }
+      throw e;
+    }
+  }
+
+  const finalState = readStored(file);
+  if (finalState.kind === 'valid') {
+    return { certPem: finalState.cert.certPem, keyPem: finalState.cert.keyPem, renewed: false };
+  }
+  throw new WssEndpointError(RemoteErrorCode.WssCertUnreadable, `${file}: self-signed certificate changed concurrently`);
 }
 
 /** What the served certificate says: its subject, DNS names and end

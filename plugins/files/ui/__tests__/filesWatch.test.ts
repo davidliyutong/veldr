@@ -18,7 +18,7 @@ import { readCounts } from '../reads';
 import { createPluginHost, createServiceRegistry, type FileWatchApi } from '../../../../renderer/src/plugin-host/platform';
 import { conn } from '../../../../renderer/src/lib/conn';
 import { useStore } from '../../../../renderer/src/state/store';
-import type { MachineState } from '@host/machine';
+import { transitionMachineConnection, type MachineState } from '@host/machine';
 import {
   GONE_CHECK_MS,
   GONE_GRACE_MS,
@@ -192,7 +192,7 @@ describe('the hub’s watches', () => {
     expect(heard).toHaveBeenCalledExactlyOnceWith({ exists: true, ...disk['/existing'] });
     stat.reply([{ path: '/existing', exists: true, size: 1, mtime: 2 }]);
     watching('/existing');
-    useStore.setState({ machines: { m: { ...machine('m'), status: 'connecting' } } });
+    useStore.setState({ machines: { m: transitionMachineConnection(machine('m'), { status: 'connecting' }) } });
     expect(isPushed('m', '/existing')).toBe(false);
     useStore.setState({ machines: { m: machine('m') } });
     await vi.advanceTimersByTimeAsync(GONE_GRACE_MS);

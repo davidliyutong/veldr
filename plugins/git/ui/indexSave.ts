@@ -5,13 +5,32 @@ import { workingCopies, type WorkingCopy } from '@host/documents';
 import { t } from '@host/i18n';
 import { isUnconfirmedWrite } from '@host/http';
 import { useStore } from '@host/windowState';
-import { gitApi, writeIndexWithRetry, type WriteIndexResult } from './api';
+import { gitApi, GitError, writeIndexWithRetry, type WriteIndexResult } from './api';
+import type { GitIndexBaseline } from './indexCopy';
 import { baseName, join } from './ops';
 import { refresh } from './state';
 
-type Pending = Submission & { repo: string; mode?: string };
+type Pending = Submission & { repo: string; mode?: '100644' | '100755' };
 type Match = Pick<WriteIndexResult, 'oid' | 'mode'> & { text: string };
 const validOid = (oid?: string): oid is string => typeof oid === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid);
+
+type IndexExpectation =
+  | { kind: 'present'; expectedOid: string; expectedMode: '100644' | '100755' }
+  | { kind: 'absent'; expectedOid: ''; expectedMode?: undefined; fallbackMode?: '100644' | '100755' }
+  | { kind: 'missing_identity' };
+
+/** Derives the checked precondition for a non-forced index save. An older node
+ * that omits `oid` or `mode` fails closed rather than degrading to an unchecked write. */
+function checkedIndexExpectation(baseline: GitIndexBaseline): IndexExpectation {
+  if (baseline.oid === undefined) return { kind: 'missing_identity' };
+  if (!baseline.exists) {
+    if (baseline.oid !== '') return { kind: 'missing_identity' };
+    const fallbackMode = baseline.mode === '100644' || baseline.mode === '100755' ? baseline.mode : undefined;
+    return { kind: 'absent', expectedOid: '', fallbackMode };
+  }
+  if (!baseline.oid || (baseline.mode !== '100644' && baseline.mode !== '100755')) return { kind: 'missing_identity' };
+  return { kind: 'present', expectedOid: baseline.oid, expectedMode: baseline.mode };
+}
 
 function validSync(res: WriteIndexResult, size: number) {
   switch (res.worktreeSync) {
@@ -41,7 +60,14 @@ async function observe(p: Pending, signal: AbortSignal): Promise<Observation<Mat
   const { exists, binary, tooLarge, submodule, size, oid, mode, text } = response.blob;
   if (exists === false) return { kind: 'different' };
   if (exists !== true || !validOid(oid) || typeof text !== 'string' || !Number.isSafeInteger(size)) return { kind: 'unknown' };
-  if (binary || tooLarge || submodule || size !== p.size || (mode !== '100644' && mode !== '100755') || mode !== p.mode)
+  if (
+    binary ||
+    tooLarge ||
+    submodule ||
+    size !== p.size ||
+    (mode !== '100644' && mode !== '100755') ||
+    (p.mode !== undefined ? mode !== p.mode : mode !== '100644')
+  )
     return { kind: 'different' };
   // Clean filters can transform the submitted bytes. Only accept an exact match.
   const bytes = new TextEncoder().encode(text);
@@ -85,8 +111,20 @@ export async function saveIndex(copy: WorkingCopy, m: string, repo: string, path
     }
     const baseline = indexBaseline(copy);
     if (!baseline || copy.model?.getAlternativeVersionId() !== at) return;
-    const { oid, mode } = baseline;
-    const expectedMode = !force && (mode === '100644' || mode === '100755') ? mode : undefined;
+    let expectedOid: string | undefined;
+    let expectedMode: '100644' | '100755' | undefined;
+    let expectedReceiptMode: '100644' | '100755' | undefined;
+    if (!force) {
+      const check = checkedIndexExpectation(baseline);
+      if (check.kind === 'missing_identity') {
+        throw new GitError('outdated', "the machine's node omitted staged file identity");
+      }
+      expectedOid = check.expectedOid;
+      expectedMode = check.expectedMode;
+      expectedReceiptMode = check.kind === 'present' ? check.expectedMode : check.fallbackMode;
+    } else {
+      expectedReceiptMode = baseline.mode === '100644' || baseline.mode === '100755' ? baseline.mode : undefined;
+    }
     const bytes = new TextEncoder().encode(text);
     let res: WriteIndexResult | undefined;
     try {
@@ -94,7 +132,7 @@ export async function saveIndex(copy: WorkingCopy, m: string, repo: string, path
         m,
         repo,
         path,
-        { text, force, expectedOid: force ? undefined : oid, expectedMode },
+        { text, force, expectedOid, expectedMode },
         { current: () => current() && copy.model?.getAlternativeVersionId() === at },
       );
     } catch (err) {
@@ -113,7 +151,16 @@ export async function saveIndex(copy: WorkingCopy, m: string, repo: string, path
       saveIndexCopy(copy, { raw: text, savedAt: at, indexMeta: { exists: true, oid: res.oid, mode: res.mode, size: bytes.length } });
       return res;
     }
-    receipts.remember(copy, { m, repo, path, at, mode, size: bytes.length, hash: await sha256Hex(bytes), current: claim.current });
+    receipts.remember(copy, {
+      m,
+      repo,
+      path,
+      at,
+      mode: expectedReceiptMode,
+      size: bytes.length,
+      hash: await sha256Hex(bytes),
+      current: claim.current,
+    });
     const found = current() ? await receipts.check(copy) : undefined;
     if (current() && found?.result.kind === 'match') {
       receipts.forget(copy);

@@ -26,8 +26,32 @@ const MAX_HUBS_FILE_BYTES = 256 * 1024;
 const readFailure = (e: unknown): CatalogStatus => (e instanceof Error && e.message === 'oversized' ? 'oversized' : 'unreadable');
 
 interface PartitionCleanup {
-  detach(): Promise<void>;
-  clear(): Promise<void>;
+  detach(): Promise<boolean | void>;
+  clear(): Promise<boolean | void>;
+}
+
+interface FileSig {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly ctimeNs: bigint;
+  readonly mtimeNs: bigint;
+}
+
+interface CatalogSnapshot {
+  readonly text: string;
+  readonly sig: FileSig;
+}
+
+class RemovalAbortedError extends Error {}
+
+function sameFileSig(a: FileSig, b: FileSig): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs;
+}
+
+function sameSnapshot(a: CatalogSnapshot | undefined, b: CatalogSnapshot | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.text === b.text && sameFileSig(a.sig, b.sig);
 }
 
 interface PersistedHubsFile {
@@ -123,8 +147,9 @@ function hasPartitions(file: string) {
   return !!root && readdirSync(root).some((name) => name.toLowerCase().startsWith(HUB_DIR_PREFIX));
 }
 
-/** Reads a file up to `maxBytes` without following symlinks (`O_NOFOLLOW`). */
-async function readBoundedFile(file: string, maxBytes: number): Promise<string | undefined> {
+/** Reads a file up to `maxBytes` without following symlinks (`O_NOFOLLOW`),
+ * returning both its decoded UTF-8 text and its verified file signature. */
+async function readBoundedFile(file: string, maxBytes: number): Promise<CatalogSnapshot | undefined> {
   const original = lstatSync(file, { throwIfNoEntry: false, bigint: true });
   if (!original) return;
   if (!original.isFile() || original.nlink !== 1n) throw new Error('unreadable');
@@ -133,19 +158,18 @@ async function readBoundedFile(file: string, maxBytes: number): Promise<string |
   const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const st = await handle.stat({ bigint: true });
-    const matches = (other: typeof st) =>
-      other.dev === st.dev &&
-      other.ino === st.ino &&
-      other.size === st.size &&
-      other.ctimeNs === st.ctimeNs &&
-      other.mtimeNs === st.mtimeNs;
-    if (!st.isFile() || !matches(original)) throw new Error('unreadable');
+    const sig: FileSig = { dev: st.dev, ino: st.ino, size: st.size, ctimeNs: st.ctimeNs, mtimeNs: st.mtimeNs };
+    if (!st.isFile() || !sameFileSig(original, sig)) throw new Error('unreadable');
     if (st.size > maxBytes) throw new Error('oversized');
     const buf = Buffer.alloc(Number(st.size));
     const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
-    if (bytesRead !== buf.length || !matches(await handle.stat({ bigint: true })) || !matches(lstatSync(file, { bigint: true })))
+    if (
+      bytesRead !== buf.length ||
+      !sameFileSig(await handle.stat({ bigint: true }), sig) ||
+      !sameFileSig(lstatSync(file, { bigint: true }), sig)
+    )
       throw new Error('incomplete read');
-    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    return { text: new TextDecoder('utf-8', { fatal: true }).decode(buf), sig };
   } finally {
     await handle.close();
   }
@@ -157,7 +181,7 @@ async function readBoundedFile(file: string, maxBytes: number): Promise<string |
 export class HubsStore {
   readonly file: string;
   private records: StoredHubRecord[] = [];
-  private source?: string;
+  private source?: CatalogSnapshot;
   private pending = Promise.resolve();
   private readonly detaching = new Map<string, { pubkey: string; current: () => boolean }>();
   status: CatalogStatus = 'initial';
@@ -193,6 +217,7 @@ export class HubsStore {
 
   private async readCatalog(): Promise<readonly StoredHubRecord[]> {
     this.records = [];
+    this.source = undefined;
     try {
       this.source = await readBoundedFile(this.file, MAX_HUBS_FILE_BYTES);
       if (this.source === undefined) {
@@ -206,7 +231,7 @@ export class HubsStore {
     this.status = 'invalid';
     let parsed: unknown;
     try {
-      parsed = JSON.parse(this.source);
+      parsed = JSON.parse(this.source.text);
     } catch {
       return [];
     }
@@ -234,12 +259,13 @@ export class HubsStore {
     return this.records.map((r) => ({ ...r, address: { ...r.address } }));
   }
 
-  /** A changed file invalidates the held snapshot until a complete reload,
-   * even if the original bytes later reappear. Keep its rows for display. */
+  /** A changed or externally replaced file invalidates the held snapshot until
+   * a complete reload, even if the original bytes reappear. Keep its rows for display. */
   private async matchesDisk() {
     if (!this.writable) return false;
     try {
-      if ((await readBoundedFile(this.file, MAX_HUBS_FILE_BYTES)) === this.source) return true;
+      const disk = await readBoundedFile(this.file, MAX_HUBS_FILE_BYTES);
+      if (sameSnapshot(disk, this.source)) return true;
       this.status = 'invalid';
     } catch (e) {
       this.status = readFailure(e);
@@ -339,13 +365,26 @@ export class HubsStore {
     const partition = capturePartition(root, 'hub', hubId);
     return {
       current: () => this.writable && this.records.includes(record),
-      commit: async (cleanup?: PartitionCleanup): Promise<boolean> => {
-        const committed = await this.edit((records) => {
-          const index = records.indexOf(record);
-          if (index < 0) return undefined;
-          records.splice(index, 1);
-          return records;
-        });
+      commit: async (cleanup?: PartitionCleanup, current?: () => boolean): Promise<boolean> => {
+        let committed: StoredHubRecord[] | undefined;
+        try {
+          committed = await this.edit(
+            (records) => {
+              const index = records.indexOf(record);
+              if (index < 0) return undefined;
+              records.splice(index, 1);
+              return records;
+            },
+            current,
+            () => new RemovalAbortedError(),
+          );
+        } catch (error) {
+          if (error instanceof RemovalAbortedError) {
+            this.record('registration_changed');
+            return false;
+          }
+          throw error;
+        }
         if (!committed) {
           this.record('registration_changed');
           return false;
@@ -355,13 +394,18 @@ export class HubsStore {
         // occupied while waiting for windows to close.
         const handoff = partition && { pubkey: record.pubkey, current: partition.current };
         if (handoff) this.detaching.set(hubId, handoff);
+        let detached = false;
         try {
-          await cleanup.detach();
+          detached = (await cleanup.detach()) !== false;
         } catch (error) {
           this.record('cleanup_failed');
           throw error;
         } finally {
           if (handoff && this.detaching.get(hubId) === handoff) this.detaching.delete(hubId);
+        }
+        if (!detached) {
+          this.record('cleanup_failed');
+          return true;
         }
         if (!partition) {
           this.record('directory_unverified');
@@ -382,7 +426,10 @@ export class HubsStore {
           };
           try {
             if (!(await valid())) return;
-            await cleanup.clear();
+            if ((await cleanup.clear()) === false) {
+              this.record('cleanup_failed');
+              return;
+            }
             if (await valid()) this.record(partition.remove() ? 'removed' : 'cleanup_failed');
           } catch {
             this.record('cleanup_failed');
@@ -412,10 +459,15 @@ export class HubsStore {
     return run;
   }
 
-  private edit<T>(fn: (records: StoredHubRecord[]) => T, current?: () => boolean): Promise<T> {
+  private edit<T>(
+    fn: (records: StoredHubRecord[]) => T,
+    current?: () => boolean,
+    supersededError: () => Error = () => new Error('Pairing superseded'),
+  ): Promise<T> {
     return this.enqueue(async () => {
       if (this.status === 'initial') await this.readCatalog();
       if (!(await this.matchesDisk())) throw new Error('hub catalog unavailable or changed');
+      if (current && !current()) throw supersededError();
       const records = this.records.slice();
       const result = fn(records);
       if (records.length === this.records.length && records.every((r, i) => r === this.records[i])) return result;
@@ -426,7 +478,7 @@ export class HubsStore {
       // file is being written. A directory name is no proof of ownership.
       await writeAtomic(this.file, text, undefined, async () => {
         if (!(await this.matchesDisk())) throw new Error('hub catalog changed');
-        if (current && !current()) throw new Error('Pairing superseded');
+        if (current && !current()) throw supersededError();
         if (this.status === 'missing' && hasPartitions(this.file)) {
           this.status = 'missing_with_partitions';
           throw new Error('missing hub catalog');
@@ -443,8 +495,21 @@ export class HubsStore {
         }
       });
       this.records = records;
-      this.source = text;
-      this.status = 'complete';
+      try {
+        const installed = await readBoundedFile(this.file, MAX_HUBS_FILE_BYTES);
+        if (installed && installed.text === text) {
+          this.source = installed;
+          this.status = 'complete';
+        } else {
+          this.source = undefined;
+          this.status = 'invalid';
+          this.record('catalog_changed');
+        }
+      } catch (e) {
+        this.source = undefined;
+        this.status = readFailure(e);
+        this.record('catalog_changed');
+      }
       return result;
     });
   }

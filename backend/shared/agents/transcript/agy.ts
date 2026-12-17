@@ -13,13 +13,22 @@
 // "Created At: ...\nCompleted At: ...\n" headers; AgyRun tracks pending tool
 // calls in FIFO order so each GENERIC result pairs cleanly with its tool_call.
 import { Notice, Turn } from '#shared/proto/agentproto/index.ts';
-import { exitCode, plain } from './claude.ts';
-import { LineOut, MAX_ITEMS, MAX_TITLE, bounds, cutMiddle, cutText, imageBlock, setMeta, type Limits, type Obj } from './events.ts';
-import { valid } from './json.ts';
-
-const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
-const asObj = (v: unknown): Obj | null => (isObj(v) ? v : null);
-const sval = (v: unknown): string => (typeof v === 'string' ? v : '');
+import {
+  LineOut,
+  MAX_ITEMS,
+  asObj,
+  decodeLineObject,
+  exitCode,
+  imageBlock,
+  isObj,
+  pickTitle,
+  plain,
+  runLineFrame,
+  setMeta,
+  sval,
+  type Limits,
+  type Obj,
+} from './events.ts';
 
 const AGY_TOOL_KINDS: Readonly<Record<string, string>> = {
   read_file: 'read',
@@ -75,24 +84,22 @@ function stripAgyStamp(s: string): { body: string; at: string } {
   return { body: lines.slice(i).join('\n'), at };
 }
 
+const AGY_TITLE_KEYS = [
+  'CommandLine',
+  'command',
+  'Path',
+  'TargetFile',
+  'AbsolutePath',
+  'SearchPath',
+  'Query',
+  'query',
+  'Url',
+  'url',
+  'Description',
+] as const;
+
 function agyToolTitle(name: string, args: Obj): string {
-  for (const k of [
-    'CommandLine',
-    'command',
-    'Path',
-    'TargetFile',
-    'AbsolutePath',
-    'SearchPath',
-    'Query',
-    'query',
-    'Url',
-    'url',
-    'Description',
-  ]) {
-    const v = sval(args[k]).trim();
-    if (v !== '') return cutText(v, MAX_TITLE)[0];
-  }
-  return cutText(name, MAX_TITLE)[0];
+  return pickTitle(args, AGY_TITLE_KEYS, name);
 }
 
 function agyToolPath(args: Obj): string {
@@ -113,16 +120,8 @@ export class AgyRun {
   private seq = 0;
 
   parse(line: string, off: number, o: LineOut): void {
-    if (!valid(line)) {
-      o.unknown++;
-      return;
-    }
-    const { v, ok } = o.decode(line);
-    const obj = asObj(v);
-    if (!ok || !obj) {
-      o.unknown++;
-      return;
-    }
+    const obj = decodeLineObject(line, o);
+    if (!obj) return;
     const ts = sval(obj.timestamp) || sval(obj.created_at) || sval(obj.createdAt);
     if (ts) o.setTime(ts);
 
@@ -164,19 +163,14 @@ export class AgyRun {
         const msgId = sval(obj.id) || `agy:${off}:${++this.seq}`;
         const thought = sval(obj.thinking) || sval(obj.thought);
         if (thought !== '') {
-          const [t, cut] = o.text(thought);
-          const u: Obj = { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: t }, messageId: msgId };
-          if (cut) setMeta(u, 'truncated', true);
-          o.update(u);
+          o.update(o.chunk('agent_thought_chunk', thought, msgId));
         }
 
         const text = sval(obj.content) || sval(obj.response) || sval(obj.text);
         if (text !== '') {
-          const [t, cut] = o.text(text);
-          const u: Obj = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t }, messageId: msgId };
+          const u = o.chunk('agent_message_chunk', text, msgId);
           const model = sval(obj.model);
           if (model !== '') setMeta(u, 'model', model);
-          if (cut) setMeta(u, 'truncated', true);
           o.update(u);
         }
 
@@ -246,9 +240,7 @@ export class AgyRun {
           status: failed ? 'failed' : 'completed',
         };
         if (code !== null) setMeta(u, 'exitCode', code);
-        const [sample, cut] = cutMiddle(cleaned, o.lim.tool * 4);
-        if (cut) setMeta(u, 'truncated', true);
-        const content = o.output(u, sample);
+        const content = o.plainOutput(u, cleaned);
         if (content) u.content = content;
         o.update(u);
         break;
@@ -280,9 +272,5 @@ export class AgyRun {
 }
 
 export function agyFrame(line: string, run: AgyRun = new AgyRun(), off = 0, lim?: Limits) {
-  const o = new LineOut(bounds(lim));
-  const trimmed = line.trim();
-  if (trimmed.length > 0) run.parse(trimmed, off, o);
-  if (o.over) o.unknown++;
-  return { events: o.made.map((m) => m.ev), unknown: o.unknown };
+  return runLineFrame(line, lim, (trimmed, o) => run.parse(trimmed, off, o));
 }

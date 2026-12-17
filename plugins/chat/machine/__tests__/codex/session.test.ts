@@ -47,7 +47,24 @@ const queued = (k: TestSink) => k.events.filter((ev) => ev.t === chat.EventType.
 const inProgress = (id: string) => ({ turn: { id, status: 'inProgress', items: [] } });
 
 /** The session's state the tests look at. */
-const state = (s: CodexSession) => s as unknown as { turn: string; pending: Map<string, unknown>; ask: unknown };
+const state = (s: CodexSession) => {
+  const raw = s as unknown as {
+    turn: { readonly turnId: string };
+    pending: Map<string, unknown>;
+    approvals: { readonly hasPlanAsk: boolean };
+  };
+  return {
+    get turn() {
+      return raw.turn.turnId;
+    },
+    get pending() {
+      return raw.pending;
+    },
+    get hasPlanAsk() {
+      return raw.approvals.hasPlanAsk;
+    },
+  };
+};
 
 describe("the session's own MCP servers", () => {
   test("go with its thread/start as overrides of their own (a collaborating chat's)", async () => {
@@ -310,7 +327,7 @@ describe('prompts, queues and plans', () => {
     await k.wait("the refused plan's end", turnEnds(1));
     // The approval is asked after the turn's end; once refused, nothing
     // waits.
-    await k.wait('the refusal', (k) => k.perms.length === 1 && state(s).ask === null);
+    await k.wait('the refusal', (k) => k.perms.length === 1 && !state(s).hasPlanAsk);
     await prompt(s, 'm2', 'plan again');
     await k.wait("the second plan's approval", (k) => k.perms.length === 2);
     k.permAns = [{ option: OPTION_REJECT_ONCE }];
@@ -376,7 +393,7 @@ describe('prompts, queues and plans', () => {
     await s.setConfig(Opt.Mode, chat.Mode.Plan);
     k.permAns = [{ option: planOption(chat.Mode.Full) }];
     await prompt(s, 'm3', 'plan without full');
-    await k.wait('t5 plan ask settled', (sink) => sink.perms.length === 3 && state(s).ask === null);
+    await k.wait('t5 plan ask settled', (sink) => sink.perms.length === 3 && !state(s).hasPlanAsk);
     expect(k.perms[2]!.options.map((o) => o.optionId)).toEqual([
       planOption(chat.Mode.AcceptEdits),
       planOption(chat.Mode.Default),

@@ -1,12 +1,12 @@
-// Proof verification, desktop/WebAuthn authenticator enrollment, guard/unlock
-// UI projections, and biometric/enclave/PRF unlock operations.
+// Desktop/WebAuthn authenticator enrollment, guard/unlock UI projections, and
+// biometric/enclave/PRF unlock operations.
 import { Fail } from '../../../../backend/kernel/fail.ts';
 import type { Ctx } from '../../../../backend/kernel/http/env.ts';
 import { formatRFC3339 } from '../../../../backend/shared/lib/times.ts';
 import { b64url, isCode, unb64, unb64url, VaultError } from '../crypto.ts';
-import { desktopOf, proofMessage, relayAD, type Desktop } from '../desktop.ts';
-import type { Nonce, Purpose } from '../gate.ts';
-import { KIND_DESKTOP, KIND_WEBAUTHN, type Authenticator, type Guard, type Store, type StoreVerifier, type Window } from '../store.ts';
+import { desktopOf, relayAD, type Desktop } from '../desktop.ts';
+import type { Nonce } from '../gate.ts';
+import { KIND_DESKTOP, type Authenticator, type Guard, type Store, type Window } from '../store.ts';
 import {
   enclaveKEK,
   helloKEK,
@@ -19,16 +19,7 @@ import {
   validInstall,
   type UnlockEntry,
 } from '../unlock.ts';
-import {
-  assertionCount,
-  CounterError,
-  For,
-  proofError,
-  type ProofBody,
-  type UnlockBody,
-  type UnlockResult,
-  type VaultHost,
-} from './types.ts';
+import { assertionCount, CounterError, For, proofError, type UnlockBody, type UnlockResult, type VaultHost } from './types.ts';
 
 /** The origin of the page when the hub vouches for it, and the host
  * name its credentials are for; "" for any other. */
@@ -78,77 +69,8 @@ export function desktopCan(host: VaultHost, c: Ctx): boolean {
   return !!desktopVerifier(host, c);
 }
 
-/** Checks pb as a proof for want and returns the kind of authenticator
- * that made it; ProofError when it does not hold. A proof marks its
- * authenticator used. */
-export function checkProof(host: VaultHost, c: Ctx, s: Store, pb: ProofBody, want: Purpose): Promise<string> {
-  return checkProofCore(
-    host,
-    c,
-    pb,
-    want,
-    () => s.guard(),
-    (id, count) => markUsed(host, s, id, count),
-  );
-}
-
-export function checkProofWith(host: VaultHost, c: Ctx, sv: StoreVerifier, pb: ProofBody, want: Purpose): Promise<string> {
-  return checkProofCore(
-    host,
-    c,
-    pb,
-    want,
-    () => sv.guard(),
-    (id, count) =>
-      sv.recordProof(id, host.now(), count).catch((e) => {
-        throw isCode(e, 'not_found') ? proofError() : e;
-      }),
-  );
-}
-
-async function checkProofCore(
-  host: VaultHost,
-  c: Ctx,
-  pb: ProofBody,
-  want: Purpose,
-  readGuard: () => Promise<Guard>,
-  onUsed: (id: string, count?: number) => Promise<void>,
-): Promise<string> {
-  const n = host.gate.take(pb.nonce, want, false);
-  if (!n) throw proofError();
-  const g = await readGuard();
-  if (pb.mac) {
-    const mac = /^[0-9a-fA-F]*$/.test(pb.mac) && pb.mac.length % 2 === 0 ? Buffer.from(pb.mac, 'hex') : null;
-    const verifier = desktopVerifier(host, c);
-    if (!mac || !verifier || !nonceSessionMatches(c, n) || !verifier.proof(proofMessage(pb.nonce, want), mac)) throw proofError();
-    const a = g.authenticators?.findLast((x) => x.kind === KIND_DESKTOP);
-    if (!a) throw proofError();
-    await onUsed(a.id);
-    return KIND_DESKTOP;
-  }
-  const { origin, rpId } = originOf(c);
-  const cred = unb64url(pb.credential);
-  if (!origin || !cred.length) throw proofError();
-  // The credential of this very page: the same origin, not only the host.
-  const a = g.authenticators?.find(
-    (x) => x.kind === KIND_WEBAUTHN && x.origin === origin && x.rpId === rpId && unb64(x.credential).equals(cred),
-  );
-  if (!a) throw proofError();
-  await onUsed(a.id, await assertionCount(a, pb, n.challenge));
-  return KIND_WEBAUTHN;
-}
-
-export async function markUsed(host: VaultHost, s: Store, id: string, count?: number): Promise<void> {
-  await s.recordProof(id, host.now(), count).catch((e) => {
-    throw isCode(e, 'not_found') ? proofError() : e;
-  });
-}
-
-/** What guards the vault as this page sees it; null while locked.
- * Without a session only what offering biometrics needs: the kinds of
- * authenticator this page can prove with, never ids, labels, origins,
- * the rule or the exempt apps. */
-export async function guardState(host: VaultHost, c: Ctx, s: Store, full: boolean): Promise<Record<string, unknown> | null> {
+/** Registered authenticators as the UI sees them; null while locked. */
+export async function guardState(host: VaultHost, c: Ctx, s: Store): Promise<Record<string, unknown> | null> {
   let g: Guard;
   try {
     g = await s.guard();
@@ -158,17 +80,7 @@ export async function guardState(host: VaultHost, c: Ctx, s: Store, full: boolea
   const { origin } = originOf(c);
   const desktop = desktopCan(host, c);
   const list = g.authenticators ?? [];
-  if (!full) {
-    const ways: Array<Record<string, string>> = [];
-    for (const a of list)
-      if (a.kind === KIND_DESKTOP && desktop && !ways.some((w) => w.kind === a.kind)) ways.push({ kind: a.kind });
-      else if (a.kind === KIND_WEBAUTHN && origin && a.origin === origin && !ways.some((w) => w.kind === a.kind))
-        ways.push({ kind: a.kind, origin });
-    return { authenticators: ways, desktop, webauthn: !!origin };
-  }
-  const wraps = new Set(s.unlockEntries().map((e) => e.authenticator));
   return {
-    full: true,
     authenticators: list.map((a) => ({
       id: a.id,
       kind: a.kind,
@@ -177,10 +89,7 @@ export async function guardState(host: VaultHost, c: Ctx, s: Store, full: boolea
       ...(a.rpId ? { rpId: a.rpId } : {}),
       created: a.created,
       ...(a.lastUsed ? { lastUsed: a.lastUsed } : {}),
-      unlock: wraps.has(a.id),
     })),
-    verifyEachAllow: !!g.verifyEachAllow,
-    exempt: g.exempt ?? [],
     desktop,
     webauthn: !!origin,
   };

@@ -1,24 +1,14 @@
-// @state vault-requests | Window, connection and request ID | reconnect, answer or push | reconcile the snapshot with live changes | cancel on disconnect or overlay disposal | Hub's pending vault requests
-// @state-input vault-pending | The first answer or expiry retires the prompt on every page
-// The variable vault's hub routes (/api/p/vault, plugins/vault)
-// and what the pages know of it: variables without their values, the
-// vault's state, requests waiting for an answer and the access log. Changes,
-// reveals and approvals pass the vault's gate: a session the page opens
-// with the passphrase or biometrics (proof.ts), whose token it keeps in
-// memory only (never in storage, which programs on the computer could read)
-// and sends as X-Vault-Session; the hub ends it once unused for a while (a
-// setting), and a page that is refused asks again.
+// The variable vault's hub routes (/api/p/vault, plugins/vault) and what the
+// UI knows of it: variables without their values, groups, presets, workspace
+// links, lock state, biometric unlock entries, and the access log. Once
+// unlocked (with the passphrase or biometrics), the vault is directly usable
+// across paired clients until it locks.
 import { create } from 'zustand';
 import { hasMessage, t, type MessageKey } from '@host/i18n';
 import { ApiError, failureCode, jsonBody, jsonInit, makeErrorText } from '@host/http';
-import type { Fresh } from './proof';
-import { readOwner, reconcileSnapshot } from '@host/listReader';
 import {
-  MAX_PENDING,
-  SESSION_HEADER,
   VaultCode,
   VaultSubject,
-  type Answer,
   type AutoLock,
   type GroupInput,
   type GroupUpdate,
@@ -29,11 +19,9 @@ import {
   type ProofPurpose,
   type VariableUpdate,
   type VaultAccess,
-  type VaultExemption,
   type VaultGroup,
   type VaultPreset,
   type VaultProcess,
-  type VaultRequest,
   type VaultStatus,
   type VaultVariable,
   type VaultWorkspaceLink,
@@ -41,19 +29,22 @@ import {
 
 export { VaultCode };
 export type {
-  Answer,
   ImportPreview,
   ProofChallenge,
   ProofPurpose,
   VaultAccess,
-  VaultExemption,
   VaultGroup,
   VaultPreset,
-  VaultRequest,
+  VaultStatus,
   VaultVariable,
   VaultWorkspaceLink,
 };
 export type { ImportVariable } from '../shared/contract.ts';
+
+/** Whether the vault has a passphrase and is currently unlocked. */
+export function isVaultUnlocked(status?: VaultStatus): boolean {
+  return !!status && status.mode === 'passphrase' && !status.locked;
+}
 
 /** A process chain as text: the asking process first, then its parents. */
 export function processText(ps?: VaultProcess[]): string {
@@ -86,8 +77,6 @@ const SUBJECT_TEXTS: Readonly<Record<string, Readonly<Record<string, MessageKey>
     [VaultSubject.Group]: 'vault.error.group_not_found',
     [VaultSubject.Preset]: 'vault.error.preset_not_found',
     [VaultSubject.Authenticator]: 'vault.error.authenticator_not_found',
-    [VaultSubject.Exemption]: 'vault.error.exemption_not_found',
-    [VaultSubject.Request]: 'vault.error.request_not_found',
   },
   exists: { [VaultSubject.Group]: 'vault.error.group_exists', [VaultSubject.Preset]: 'vault.error.preset_exists' },
 };
@@ -113,20 +102,17 @@ export function loadErrorText(code: string): string {
 
 const base = '/api/p/vault';
 
-/** The page's vault session (memory only). */
-let token = '';
-
-async function request(method: string, path: string, body?: unknown, signal?: AbortSignal, endOnAuthFail = true): Promise<Response> {
-  const init = jsonInit(method, body, token ? { [SESSION_HEADER]: token } : {});
+async function request(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+  const init = jsonInit(method, body);
   const res = await fetch(base + path, signal ? { ...init, signal } : init);
   if (!res.ok) {
     const data = await jsonBody(res);
     signal?.throwIfAborted();
     const code = failureCode(res, data);
-    // The gate refused: the session ended (idle, locked, passphrase changed).
-    if (code === VaultCode.Session && endOnAuthFail) endLocalSession();
-    // The session a proof opened may not change what guards the vault.
-    if (code === VaultCode.Passphrase) useVault.setState({ sessionProof: true });
+    if (code === 'vault_locked') {
+      const cur = useVault.getState().status;
+      if (cur && !cur.locked) useVault.setState({ status: { ...cur, locked: true }, guard: null, log: [] });
+    }
     throw new VaultError(
       code,
       typeof data.message === 'string' ? data.message : undefined,
@@ -137,29 +123,13 @@ async function request(method: string, path: string, body?: unknown, signal?: Ab
   return res;
 }
 
-async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, endOnAuthFail = true): Promise<T> {
-  const res = await request(method, path, body, signal, endOnAuthFail);
+async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  const res = await request(method, path, body, signal);
   return (await jsonBody(res)) as T;
 }
 
-function endLocalSession() {
-  loadSeq++;
-  token = '';
-  // The log is a session's: it goes with it.
-  useVault.setState({ session: false, sessionProof: false, log: [] });
-}
-
-interface Opened {
-  session: string;
+interface Unlocked {
   status: VaultStatus;
-  /** The session was opened by an authenticator's proof. */
-  proof?: boolean;
-}
-
-function opened(o: Opened) {
-  loadSeq++;
-  token = o.session;
-  useVault.setState({ session: true, sessionProof: !!o.proof, status: o.status });
 }
 
 const enc = encodeURIComponent;
@@ -172,60 +142,44 @@ export const vaultApi = {
       groups?: VaultGroup[];
       presets?: VaultPreset[];
       workspaceLinks?: VaultWorkspaceLink[];
-      session?: boolean;
-      sessionProof?: boolean;
-      idle?: number;
       autoLock?: AutoLock;
       guard?: VaultGuard | null;
       unlock?: VaultUnlock;
     }>('GET', '', undefined, signal),
   /** Creates or changes a variable; `to` renames it in the same write. */
-  set: (name: string, body: VariableUpdate, fresh?: Fresh) => call<VaultVariable>('PUT', `/vars/${enc(name)}`, { ...body, ...fresh }),
+  set: (name: string, body: VariableUpdate) => call<VaultVariable>('PUT', `/vars/${enc(name)}`, body),
   remove: (name: string) => call('DELETE', `/vars/${enc(name)}`),
   /** Removes several variables in one request; names no longer there are
-   * said, not failures. */
+   * reported, not failures. */
   removeMany: (names: string[]) => call<{ deleted: string[]; missing: string[] }>('POST', '/vars/delete', { names }),
-  reveal: (name: string, fresh?: Fresh) => call<{ value: string }>('POST', `/vars/${enc(name)}/reveal`, fresh),
+  reveal: (name: string) => call<{ value: string }>('POST', `/vars/${enc(name)}/reveal`),
   createGroup: (body: GroupInput) => call<VaultGroup>('POST', '/groups', body),
   updateGroup: (id: string, body: GroupUpdate) => call<VaultGroup>('PUT', `/groups/${enc(id)}`, body),
   deleteGroup: (id: string) => call('DELETE', `/groups/${enc(id)}`),
-  assignGroup: (names: string[], group: string, fresh?: Fresh) =>
-    call<{ ok: boolean }>('POST', '/groups/assign', { names, group, ...fresh }),
+  assignGroup: (names: string[], group: string) => call<{ ok: boolean }>('POST', '/groups/assign', { names, group }),
   createPreset: (body: PresetInput) => call<VaultPreset>('POST', '/presets', body),
-  updatePreset: (id: string, body: PresetUpdate, fresh?: Fresh) => call<VaultPreset>('PUT', `/presets/${enc(id)}`, { ...body, ...fresh }),
+  updatePreset: (id: string, body: PresetUpdate) => call<VaultPreset>('PUT', `/presets/${enc(id)}`, body),
   deletePreset: (id: string) => call('DELETE', `/presets/${enc(id)}`),
-  setWorkspacePresets: (machine: string, workspace: string, presets: string[], fresh?: Fresh) =>
-    call<{ link: VaultWorkspaceLink | null }>('PUT', `/workspaces/${enc(machine)}/${enc(workspace)}`, { presets, ...fresh }),
-  session: (passphrase: string) => call<Opened>('POST', '/session', { passphrase }),
-  sessionByProof: (proof: Proof) => call<Opened>('POST', '/session', { proof }),
+  setWorkspacePresets: (machine: string, workspace: string, presets: string[]) =>
+    call<{ link: VaultWorkspaceLink | null }>('PUT', `/workspaces/${enc(machine)}/${enc(workspace)}`, { presets }),
+  unlock: (passphrase: string) => call<Unlocked>('POST', '/unlock', { passphrase }),
   /** Unlocks a locked vault with an unlock entry: the desktop app's relay
    * or a WebAuthn credential's PRF output with its assertion. */
-  sessionByUnlock: (unlock: UnlockBody) => call<Opened>('POST', '/session', { unlock }),
-  /** A nonce for a proof of the purpose (and what the page may use to make it). */
+  unlockByEntry: (unlock: UnlockBody) => call<Unlocked>('POST', '/unlock', { unlock }),
+  /** A nonce for biometric unlock ('session') or enrollment ('register'). */
   proof: (purpose: ProofPurpose) => call<ProofChallenge>('POST', '/proof', purpose),
   addAuthenticator: (body: NewAuthenticator) => call<{ guard: VaultGuard | null }>('POST', '/authenticators', body),
   removeAuthenticator: (id: string) => call<{ guard: VaultGuard | null }>('DELETE', `/authenticators/${enc(id)}`),
-  setGuard: (verifyEachAllow: boolean, passphrase?: string) =>
-    call<{ guard: VaultGuard | null }>('POST', '/guard', { verifyEachAllow, ...(passphrase ? { passphrase } : {}) }),
-  /** Exempts an app on machines; the passphrase comes with the request. */
-  addExempt: (app: string, machines: string[], passphrase: string) =>
-    call<{ guard: VaultGuard | null }>('POST', '/exempt', { app, machines, passphrase }),
-  removeExempt: (id: string) => call<{ guard: VaultGuard | null }>('DELETE', `/exempt/${enc(id)}`),
-  endSession: () => call('DELETE', '/session'),
   passphrase: (passphrase: string, old?: string) =>
-    call<Opened>('POST', '/passphrase', old === undefined ? { passphrase } : { old, passphrase }),
+    call<Unlocked>('POST', '/passphrase', old === undefined ? { passphrase } : { old, passphrase }),
   /** Locks the vault, which forgets its key; with forget, also locked, the
    * next unlock needs the passphrase (biometrics do not unlock it until
    * then). */
   lock: (forget?: boolean) => call<VaultStatus>('POST', '/lock', forget ? { forget } : undefined),
-  requests: (signal?: AbortSignal) => call<{ requests: VaultRequest[] }>('GET', '/requests', undefined, signal),
-  answer: (id: string, answer: Answer, verify?: { proof?: Proof; passphrase?: string }) =>
-    call('POST', `/requests/${enc(id)}`, { answer, ...verify }),
-  log: (signal?: AbortSignal, endOnAuthFail = true) => call<{ log: VaultAccess[] }>('GET', '/log', undefined, signal, endOnAuthFail),
+  log: (signal?: AbortSignal) => call<{ log: VaultAccess[] }>('GET', '/log', undefined, signal),
   /** An export file of the variables named (or all), as its text: the hub
    * seals it, so values never reach the page. */
-  exportFile: async (body: { passphrase: string; filePassphrase: string; names?: string[]; all?: boolean }) =>
-    (await request('POST', '/export', body)).text(),
+  exportFile: async (body: { filePassphrase: string; names?: string[]; all?: boolean }) => (await request('POST', '/export', body)).text(),
   /** What an export file holds, without values. */
   importPreview: (file: string, passphrase: string, signal?: AbortSignal) =>
     call<ImportPreview>('POST', '/import/preview', { file, passphrase }, signal),
@@ -234,25 +188,17 @@ export const vaultApi = {
     call<{ imported: string[] }>('POST', '/import', { file, passphrase, choices }),
 };
 
-/** A way this page may prove with: what a page without a session learns
- * of the authenticators (a WebAuthn credential's origin, this page's). */
-export interface AuthenticatorWay {
-  kind: 'webauthn' | 'desktop';
-  /** The page a WebAuthn credential was added from, and proves for. */
-  origin?: string;
-}
-
-/** What the hub keeps beside the passphrase to approve with. */
-export interface Authenticator extends AuthenticatorWay {
+/** A registered biometric/WebAuthn unlock authenticator. */
+export interface Authenticator {
   id: string;
+  kind: 'webauthn' | 'desktop';
   label: string;
+  /** The page a WebAuthn credential was added from. */
+  origin?: string;
   /** The host name a WebAuthn credential is for. */
   rpId?: string;
   created: string;
   lastUsed?: string;
-  /** It also unlocks a locked vault (the hub keeps the key wrapped for
-   * it); false for one added before, which only approves. */
-  unlock?: boolean;
 }
 
 /** A way a locked vault unlocks without the passphrase: the desktop app's
@@ -276,53 +222,26 @@ export interface WebAuthnAssertion {
   signature: string;
 }
 
-/** What unlocks a locked vault in POST session: the desktop app's answer
+/** What unlocks a locked vault in POST /unlock: the desktop app's answer
  * (the entry it used and the relay sealed for the hub), or a credential's
  * PRF output with its assertion of the same nonce. */
 export type UnlockBody =
   | { nonce: string; id: string; relay: string }
   | { nonce: string; prf: { credential: string; output: string }; assertion: WebAuthnAssertion };
 
-interface GuardBase {
+/** Registered authenticators and capabilities; null while locked. */
+export interface VaultGuard {
   /** The app this page runs in can prompt the user itself. */
   desktop: boolean;
   /** This page's origin is one the hub vouches for: WebAuthn credentials
    * can be added and used from it. */
   webauthn: boolean;
-}
-
-/** What guards the vault as a page without a session sees it: only the
- * ways it can prove with (the credentials' ids come with each nonce). */
-export interface VaultGuardWays extends GuardBase {
-  full?: false;
-  authenticators: AuthenticatorWay[];
-  verifyEachAllow?: undefined;
-  exempt?: undefined;
-}
-
-/** What guards the vault, as a page with a session sees it. */
-export interface VaultGuardFull extends GuardBase {
-  full: true;
   authenticators: Authenticator[];
-  /** Every Allow needs a proof or the passphrase, not a session alone. */
-  verifyEachAllow: boolean;
-  exempt: VaultExemption[];
 }
-
-/** Null while the hub does not hold the key. */
-export type VaultGuard = VaultGuardWays | VaultGuardFull;
 
 export interface WebAuthnProof extends WebAuthnAssertion {
   nonce: string;
 }
-
-export interface DesktopProof {
-  nonce: string;
-  /** Hex. */
-  mac: string;
-}
-
-export type Proof = WebAuthnProof | DesktopProof;
 
 export type NewAuthenticator =
   | {
@@ -360,12 +279,7 @@ export interface ImportChoice {
 
 export interface VaultState {
   status?: VaultStatus;
-  /** This page has an open session: it may change, reveal and approve. */
-  session: boolean;
-  /** The session was opened by an authenticator's proof, not the
-   * passphrase: what guards the vault asks for the passphrase. */
-  sessionProof: boolean;
-  /** What guards the vault; null while the hub does not hold the key,
+  /** Registered authenticators; null while the hub does not hold the key,
    * undefined until loaded. */
   guard?: VaultGuard | null;
   variables: VaultVariable[];
@@ -373,13 +287,9 @@ export interface VaultState {
   presets: VaultPreset[];
   workspaceLinks: VaultWorkspaceLink[];
   log: VaultAccess[];
-  /** By id: requests waiting for an answer. */
-  requests: Record<string, VaultRequest>;
   /** The error code of the last load ('unavailable': the hub keeps no
    * file; 'version', 'invalid': its file does not open). */
   error?: string;
-  /** Seconds a session lasts unused (the hub's setting). */
-  idle?: number;
   autoLock?: AutoLock;
   /** How a locked vault unlocks without the passphrase on this page. */
   unlock?: VaultUnlock;
@@ -394,12 +304,8 @@ const initialVaultState = (): VaultState => ({
   presets: [],
   workspaceLinks: [],
   log: [],
-  requests: {},
-  session: false,
-  sessionProof: false,
   guard: undefined,
   error: undefined,
-  idle: undefined,
   autoLock: undefined,
   unlock: undefined,
   loaded: false,
@@ -407,36 +313,31 @@ const initialVaultState = (): VaultState => ({
 
 export const useVault = create<VaultState>(initialVaultState);
 
-/** Resets client-side vault state and session token (tests). */
+/** Resets client-side vault state (tests). */
 export function resetVaultState(): void {
-  stopRequestReads();
   loadAbort?.abort();
   loadAbort = undefined;
   loadSeq++;
-  token = '';
   useVault.setState(initialVaultState());
 }
 
-/** Opens a session with the passphrase (unlocking the vault). */
-export async function openSession(passphrase: string) {
-  opened(await vaultApi.session(passphrase));
+/** Unlocks the vault with the master passphrase. */
+export async function unlockVault(passphrase: string) {
+  const { status } = await vaultApi.unlock(passphrase);
+  loadSeq++;
+  useVault.setState({ status });
   await loadVault();
 }
 
-/** Opens a session with an authenticator's proof made for it (the vault
- * must be unlocked already). */
-export async function openSessionWithProof(proof: Proof) {
-  opened(await vaultApi.sessionByProof(proof));
+/** Unlocks a locked vault with a biometric/WebAuthn unlock entry. */
+export async function unlockVaultWithEntry(unlock: UnlockBody) {
+  const { status } = await vaultApi.unlockByEntry(unlock);
+  loadSeq++;
+  useVault.setState({ status });
   await loadVault();
 }
 
-/** Unlocks a locked vault with an unlock entry, which opens a session. */
-export async function openSessionWithUnlock(unlock: UnlockBody) {
-  opened(await vaultApi.sessionByUnlock(unlock));
-  await loadVault();
-}
-
-/** Adds an authenticator; the session must be the passphrase's. */
+/** Adds an authenticator. */
 export async function addAuthenticator(body: NewAuthenticator) {
   useVault.setState({ guard: (await vaultApi.addAuthenticator(body)).guard });
 }
@@ -445,71 +346,40 @@ export async function removeAuthenticator(id: string) {
   useVault.setState({ guard: (await vaultApi.removeAuthenticator(id)).guard });
 }
 
-/** Sets the rule that every Allow needs a proof or the passphrase. */
-export async function setVerifyEachAllow(on: boolean, passphrase?: string) {
-  useVault.setState({ guard: (await vaultApi.setGuard(on, passphrase)).guard });
-}
-
-/** Sets the first passphrase or, with old, changes it; either opens a
- * session. */
+/** Sets the first passphrase or, with old, changes it; either unlocks the vault. */
 export async function setPassphrase(passphrase: string, old?: string) {
-  opened(await vaultApi.passphrase(passphrase, old));
+  const { status } = await vaultApi.passphrase(passphrase, old);
+  loadSeq++;
+  useVault.setState({ status });
   await loadVault();
 }
 
-/** Ends this page's session. */
-export async function endSession() {
-  await vaultApi.endSession().catch(() => undefined);
-  endLocalSession();
-}
-
-/** Locks the vault, which ends every page's session; with forget the next
- * unlock needs the passphrase. */
+/** Locks the vault; with forget, the next unlock requires the passphrase. */
 export async function lockVault(forget?: boolean) {
-  await vaultApi.lock(forget);
-  endLocalSession();
+  const status = await vaultApi.lock(forget);
+  loadSeq++;
+  useVault.setState({ status, guard: null, log: [] });
   await loadVault();
-}
-
-/** Exempts an app on machines; the session must be the passphrase's, and
- * the passphrase comes again with the request. */
-export async function addExemption(app: string, machines: string[], passphrase: string) {
-  useVault.setState({ guard: (await vaultApi.addExempt(app, machines, passphrase)).guard });
-}
-
-export async function removeExemption(id: string) {
-  useVault.setState({ guard: (await vaultApi.removeExempt(id)).guard });
-}
-
-/** The app of a process chain: the process that started the one that
- * asked (the agent's CLI), as the hub matches exemptions. */
-export function appOf(ps?: VaultProcess[]): string {
-  return ps?.[1]?.name ?? '';
 }
 
 let loadAbort: AbortController | undefined;
 let loadSeq = 0;
 
-/** Loads the variables and, with a session, the log again: the hub shows
- * the log to a session only (it tells what was read, by whom and which
- * apps are exempt). Each call supersedes any earlier in-flight load (aborting
- * its fetch and guarding commits by monotonic sequence) so bulk operations
- * and WS changed bursts can never overwrite newer state out of order. */
+/** Loads the vault metadata and, while unlocked, the access log. Each call
+ * supersedes any earlier in-flight load (aborting its fetch and guarding
+ * commits by monotonic sequence) so bulk operations and WS changed bursts
+ * never overwrite newer state out of order. */
 export async function loadVault(): Promise<void> {
   loadAbort?.abort();
   const ac = new AbortController();
   loadAbort = ac;
   const seq = ++loadSeq;
   try {
-    // What the hub says of the session counts only for the token sent: a
-    // load that crossed a session's start or end says nothing of it.
-    const sent = token;
-    const [list, log] = await Promise.all([
-      vaultApi.list(ac.signal),
-      sent ? vaultApi.log(ac.signal, false).catch(() => ({ log: [] })) : { log: [] },
-    ]);
+    const list = await vaultApi.list(ac.signal);
     if (seq !== loadSeq || ac.signal.aborted) return;
-    if (token === sent && !list.session) token = '';
+    const unlocked = isVaultUnlocked(list.status);
+    const log = unlocked ? await vaultApi.log(ac.signal).catch(() => ({ log: [] })) : { log: [] };
+    if (seq !== loadSeq || ac.signal.aborted) return;
     const variables = list.variables ?? [];
     const groups = list.groups ?? [];
     const presets = list.presets ?? [];
@@ -521,11 +391,8 @@ export async function loadVault(): Promise<void> {
       groups,
       presets,
       workspaceLinks,
-      log: token && token === sent ? (log.log ?? []) : [],
-      session: !!token,
-      sessionProof: !!token && !!list.sessionProof,
+      log: unlocked ? (log.log ?? []) : [],
       guard,
-      idle: list.idle,
       autoLock: list.autoLock,
       unlock: list.unlock,
       error: undefined,
@@ -539,89 +406,22 @@ export async function loadVault(): Promise<void> {
   }
 }
 
-// The panel and overlay share one snapshot.
-const pending = readOwner(
-  (_changed: Set<string>, signal) => vaultApi.requests(signal),
-  ({ requests }, changed) => {
-    const rows = requests.map((r) => [r.id, r] as const);
-    useVault.setState({ requests: reconcileSnapshot(rows, useVault.getState().requests, changed) });
-  },
-  () => {},
-);
-
-export function stopRequestReads() {
-  pending.reset();
-}
-
-export async function loadRequests() {
-  await pending.load('requests', new Set(), 'join').catch(() => {});
-}
-
-function updateRequest(id: string, request?: VaultRequest) {
-  const changed = pending.current('requests');
-  changed?.add(id);
-  useVault.setState((s) => {
-    const requests = { ...s.requests };
-    if (request) requests[id] = request;
-    else delete requests[id];
-    return { requests };
-  });
-  // A stalled read must not retain every id the hub has ever resolved.
-  if (changed && changed.size > MAX_PENDING && pending.current('requests') === changed) {
-    stopRequestReads();
-    void loadRequests();
-  }
-}
-
 /** A message of the hub's side (/ws plugin {plugin: 'vault', m, data}). */
 export function vaultMessage(_m: string, data: unknown) {
-  const d = data as { type?: string; request?: VaultRequest; id?: string };
-  switch (d?.type) {
-    case 'request':
-      if (d.request) updateRequest(d.request.id, d.request);
-      break;
-    case 'resolved':
-      if (d.id) dropRequest(d.id);
-      break;
-    case 'changed':
-      void loadVault();
-      break;
-  }
+  const d = data as { type?: string };
+  if (d?.type === 'changed') void loadVault();
 }
 
-/** Answers a request; the first answer of any page wins, and every page
- * drops it when the hub says it is resolved. A request the hub no longer
- * has (answered elsewhere or expired: 404) is dropped; any other failure
- * (the gate, which allowing passes only with the page's session, the
- * network, the hub) leaves it and is thrown, for the prompt to say. */
-export async function answerRequest(id: string, answer: Answer, verify?: { proof?: Proof; passphrase?: string }) {
-  try {
-    await vaultApi.answer(id, answer, verify);
-  } catch (e) {
-    if (!(e instanceof VaultError && e.code === 'not_found')) throw e;
-  }
-  dropRequest(id);
-}
-
-/** Forgets a request the hub no longer has. */
-export function dropRequest(id: string) {
-  updateRequest(id);
-}
-
-/** Loads the requests and the vault again: the page's connection to the
- * hub came back, and the hub may have restarted (its requests and sessions
- * gone, the vault locked) or changed meanwhile. Loading the vault on
- * connect also keeps workspace-linked presets current before the Vault
- * panel is opened. */
+/** Reloads the vault on reconnect so lock state and workspace-linked presets
+ * stay current before the Vault panel is opened. */
 export function reloadVault() {
-  void loadRequests();
   void loadVault();
 }
 
 /** Persists the linked presets for (machine, workspace) and refreshes vault state. */
-export async function saveWorkspacePresets(machine: string, workspace: string, presets: string[], passphrase?: string): Promise<void> {
+export async function saveWorkspacePresets(machine: string, workspace: string, presets: string[]): Promise<void> {
   try {
-    await vaultApi.setWorkspacePresets(machine, workspace, presets, passphrase ? { passphrase } : undefined);
+    await vaultApi.setWorkspacePresets(machine, workspace, presets);
     await loadVault();
   } catch (e) {
     throw e instanceof VaultError ? new VaultError(e.code, errorText(e), e.variable, e.subject) : e;

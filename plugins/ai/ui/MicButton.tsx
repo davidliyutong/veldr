@@ -6,16 +6,19 @@
 import { Mic, Pause } from 'lucide-react';
 import { t } from '@host/i18n';
 import { IconButton } from '@workspace/ui';
-import { useDictation, type DictationTargetInfo } from './dictation';
+import { hasDictationSession, isDictationBusy, isDictationLive, useDictation, type DictationTargetInfo } from './dictation';
 import { PUSH_TO_TALK } from './pushToTalk';
-
-const isLive = (phase: string) => phase === 'connecting' || phase === 'listening';
 
 /** Pauses or resumes the dictation into target, else starts one there. */
 export function toggleDictation(target: DictationTargetInfo): void {
   const st = useDictation.getState();
-  if (st.phase !== 'idle' && st.phase !== 'error' && st.target?.kind === target.kind && st.target.id === target.id) void st.toggle();
-  else void st.start(target);
+  if (st.phase === 'ending') return;
+  if (hasDictationSession(st.phase) && st.target?.kind === target.kind && st.target.id === target.id) {
+    if (st.phase === 'switching') return;
+    void st.toggle();
+  } else {
+    void st.start(target);
+  }
 }
 
 export interface MicButtonProps {
@@ -29,8 +32,8 @@ export interface MicButtonProps {
 }
 
 export function MicButton({ target, kind, id, disabled, tabIndex }: MicButtonProps) {
-  const flushing = useDictation((s) => s.flushing);
-  const recording = useDictation((s) => isLive(s.phase) && s.target?.kind === kind && s.target.id === id);
+  const busy = useDictation((s) => isDictationBusy(s.phase));
+  const recording = useDictation((s) => isDictationLive(s.phase) && s.target?.kind === kind && s.target.id === id);
   return (
     <IconButton
       icon={recording ? Pause : Mic}
@@ -38,7 +41,7 @@ export function MicButton({ target, kind, id, disabled, tabIndex }: MicButtonPro
       command={recording ? undefined : PUSH_TO_TALK}
       pressed={recording}
       tabIndex={tabIndex}
-      disabledReason={disabled || flushing ? 'running' : undefined}
+      disabledReason={disabled || busy ? 'running' : undefined}
       onPress={() => toggleDictation(target())}
       data-speech={kind}
       data-recording={recording || undefined}

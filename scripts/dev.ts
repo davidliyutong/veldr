@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { readRegularSync } from '../backend/shared/host/regular.ts';
 import { existsSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { REPO_ROOT } from './lib/runner-utils.ts';
+import { REPO_ROOT, parseCsvList } from './lib/runner-utils.ts';
 import { detectChangedFiles, planChangedTests } from './test-changed.ts';
 
 import { printGuidance } from './dev-guidance.ts';
@@ -298,7 +298,9 @@ if (import.meta.main) {
       if (online && positionals[0] !== 'pricing')
         throw new Error('Only pricing supports --online. Use the authorized dependency or provider check for other sources.');
       const dataset = await datasetDetails(positionals[0]!);
-      const argv = online ? ['bun', 'scripts/pricecheck.ts'] : ['bun', 'test', ...dataset.replay.map((path) => '../' + path)];
+      const argv = online
+        ? ['bun', '../plugins/pricing/scripts/pricecheck.ts']
+        : ['bun', 'test', ...dataset.replay.map((path) => '../' + path)];
       const startedAt = new Date().toISOString();
       const exitCode = values.list ? null : await run(argv, join(REPO_ROOT, 'backend'), !!values.json);
       const status = exitCode === null ? 'not-run' : datasetStatus(online, exitCode);
@@ -331,10 +333,7 @@ if (import.meta.main) {
     });
     const { source, files } = detectChangedFiles(REPO_ROOT, {
       base: values.base,
-      explicitFiles: values.files
-        ?.split(',')
-        .map((f) => f.trim())
-        .filter(Boolean),
+      explicitFiles: values.files !== undefined ? parseCsvList(values.files) : undefined,
     });
     const plan = planChangedTests(files, REPO_ROOT);
     const { stateInventory, stateImpact } = await import('./dev-inventory.ts');

@@ -20,7 +20,7 @@ The hub's namespace owns the editable settings and keybindings files. A command-
 
 Preserve comments, formatting and unfamiliar settings when updating a JSONC file. Report invalid values and treat them as unset. Watch the containing directory so an editor replacing the file by rename does not break subsequent updates. Poll when watching is unavailable. A hand edit can leave the settings file temporarily incomplete. Confirm a parse failure before reverting to defaults on reload, and refuse writes to a broken file.
 
-Unknown entries belong to the file that reported them. A paired window reviewing the selected hub's file cannot authorize cleanup of a local file. Compare the entries themselves because a value can change without changing its key or length. Refuse edits to duplicate keys or duplicate machine blocks when the reader and the editor could select different occurrences.
+Unknown entries belong to the file that reported them. A paired window reviewing the selected hub's file cannot authorize cleanup of a local file. Compare the entries themselves because a value can change without changing its key or length. Refuse edits to duplicate keys or duplicate machine blocks when the reader and the editor could select different occurrences. A renamed setting is migrated once on startup by its owner without overwriting an existing value; a conflicting old value is parked under a review-only key (`<from> (not migrated)`) so it is never imported later.
 
 ### Concurrent edits
 
@@ -28,7 +28,7 @@ An explicit override that matches its parent today has independent meaning when 
 
 A [plugin switch](27-plugins.md#a-switch-per-plugin) can start or stop work. For a global switch, check the visible overrides in the same operation because they determine which machines inherit it. A delegated machine switch must still target the machine kind and destination the user approved. Even an unchanged request must pass its checks. Avoid creating a new override or announcing a change when nothing changed.
 
-An editor can preserve a file's size and modification time when replacing it. Check the file's identity and version again before publishing. Keybindings replace an ordered array. Bind an edit to the rules the window saw and undo to the rules its save produced. Comments alone can change without invalidating the edit. A newer push takes precedence over a delayed save reply.
+An editor can preserve a file's size and modification time when replacing it. Check the file's identity and version again under a short-lived advisory commit lock before publishing, so concurrent hub writers serialize without blocking unrelated external editors. Keybindings replace an ordered array. Bind an edit to the rules the window saw and undo to the rules its save produced. Comments alone can change without invalidating the edit. A newer push takes precedence over a delayed save reply.
 
 Keep a local text draft through a concurrent update and ask before replacing the newer value. Machine Differences commits each edit independently. A conflict or failed request stops the batch and leaves completed changes in place. Undoing removal requires that the machine still inherits. The hub must verify that a machine is still absent before deleting its orphaned settings.
 

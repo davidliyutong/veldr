@@ -13,7 +13,8 @@ import { withTestRoot } from '@test/teardown';
 
 import { actions } from '../../actions';
 import { useStore } from '../../state/store';
-import { FakeHub, settle } from '../fakeTerms';
+import { FakeHub, machineState, readyMachine, settle } from '../fakeTerms';
+import { layoutOf, termTab, workspaceOf } from '../layoutFixtures';
 import type { MachineState } from '../../lib/machine';
 import * as L from '../../core/layout';
 import { Sidebar } from '../../components/Sidebar';
@@ -21,7 +22,7 @@ import { tooltipText } from '@workspace/ui/testing';
 
 describe('Sidebar machines', () => {
   const ui = withTestRoot();
-  const gpu: MachineState = { id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready', enabled: true, updated_at: 0 };
+  const gpu = readyMachine('gpu', { info: null });
 
   beforeAll(() => mountResidents(installMachineSidebar, installInbox));
   beforeEach(async () => {
@@ -29,7 +30,7 @@ describe('Sidebar machines', () => {
     localStorage.clear();
     const s = useStore.getState();
     s.setConnected(true);
-    s.setMachines([{ ...gpu, status: 'disabled', enabled: false }]);
+    s.setMachines([machineState('gpu', { status: 'disabled', info: null })]);
 
     await ui.renderAsync(createElement(Sidebar));
   });
@@ -41,23 +42,17 @@ describe('Sidebar machines', () => {
 
   it('lists the workspaces of a followed machine with their agents', async () => {
     const hub = new FakeHub();
-    hub.machine('gpu', [FakeHub.term('t1', { agent: 'claude', agent_status: 'blocked' }), FakeHub.term('t2')], {
-      version: 2,
-      workspaces: [
-        { id: 'aaaaaaaa', name: 'api', cwd: '/srv/api', tabs: [{ root: { terminal: 't1' }, focused: 't1' }], selected: 0 },
-        {
-          id: 'bbbbbbbb',
-          name: 'web',
-          cwd: '',
-          tabs: [
-            { root: { terminal: 't2' }, focused: 't2' },
-            { root: { terminal: 't3' }, focused: 't3' },
-          ],
-          selected: 0,
-        },
-      ],
-      selected: 1,
-    });
+    hub.machine(
+      'gpu',
+      [FakeHub.term('t1', { agent: 'claude', agent_status: 'blocked' }), FakeHub.term('t2')],
+      layoutOf(
+        [
+          workspaceOf([termTab('t1')], { id: 'aaaaaaaa', name: 'api', cwd: '/srv/api' }),
+          workspaceOf([termTab('t2'), termTab('t3')], { id: 'bbbbbbbb', name: 'web' }),
+        ],
+        1,
+      ),
+    );
     await act(async () => {
       hub.install();
       useStore.getState().setMachines([gpu]);
@@ -83,14 +78,10 @@ describe('Sidebar machines', () => {
     hub.machine(
       'gpu',
       [FakeHub.term('t1', { agent: 'claude', agent_status: 'blocked' }), FakeHub.term('t2', { agent: 'codex', agent_status: 'done' })],
-      {
-        version: 2,
-        workspaces: [
-          { id: 'aaaaaaaa', name: 'api', cwd: '', tabs: [{ root: { terminal: 't1' }, focused: 't1' }], selected: 0 },
-          { id: 'bbbbbbbb', name: 'web', cwd: '', tabs: [{ root: { terminal: 't2' }, focused: 't2' }], selected: 0 },
-        ],
-        selected: 0,
-      },
+      layoutOf([
+        workspaceOf([termTab('t1')], { id: 'aaaaaaaa', name: 'api' }),
+        workspaceOf([termTab('t2')], { id: 'bbbbbbbb', name: 'web' }),
+      ]),
     );
     await act(async () => {
       hub.install();
@@ -119,21 +110,18 @@ describe('Sidebar machines', () => {
 
   it('names workspaces without a name after their folder, keeps rows quiet and renames them in place', async () => {
     const hub = new FakeHub();
-    const tab = (t: string) => ({ root: { terminal: t }, focused: t });
-    hub.machine('gpu', [FakeHub.term('t1'), FakeHub.term('t2'), FakeHub.term('t3'), FakeHub.term('t4', { cwd: '/home/u/notes' })], {
-      version: 2,
-      workspaces: [
-        { id: 'aaaaaaaa', name: '', cwd: '/home/u/src/website', tabs: [tab('t1'), tab('t2')], selected: 0 },
-        { id: 'bbbbbbbb', name: 'Workspace', cwd: '/home/u', tabs: [tab('t3')], selected: 0 },
-        { id: 'cccccccc', name: 'notes', cwd: '/home/u/notes', tabs: [tab('t4')], selected: 0 },
-      ],
-      selected: 0,
-    });
+    hub.machine(
+      'gpu',
+      [FakeHub.term('t1'), FakeHub.term('t2'), FakeHub.term('t3'), FakeHub.term('t4', { cwd: '/home/u/notes' })],
+      layoutOf([
+        workspaceOf([termTab('t1'), termTab('t2')], { id: 'aaaaaaaa', name: '', cwd: '/home/u/src/website' }),
+        workspaceOf([termTab('t3')], { id: 'bbbbbbbb', name: 'Workspace', cwd: '/home/u' }),
+        workspaceOf([termTab('t4')], { id: 'cccccccc', name: 'notes', cwd: '/home/u/notes' }),
+      ]),
+    );
     await act(async () => {
       hub.install();
-      useStore
-        .getState()
-        .setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
+      useStore.getState().setMachines([readyMachine('gpu', { home: '/home/u' })]);
     });
     await act(async () => useStore.getState().selectMachine('gpu'));
     await act(async () => hub.model.subscribe('gpu'));
@@ -165,20 +153,17 @@ describe('Sidebar machines', () => {
 
   it('prioritizes fixed workspace path basename even when its only terminal cds elsewhere', async () => {
     const hub = new FakeHub();
-    const tab = (t: string) => ({ root: { terminal: t }, focused: t });
-    hub.machine('gpu', [FakeHub.term('t1', { cwd: '/tmp/other' }), FakeHub.term('t2', { cwd: '/home/u/dynamic' })], {
-      version: 2,
-      workspaces: [
-        { id: 'fixedws1', name: '', cwd: '/home/u/projects/veldr', tabs: [tab('t1')], selected: 0 },
-        { id: 'freews01', name: '', cwd: '', tabs: [tab('t2')], selected: 0 },
-      ],
-      selected: 0,
-    });
+    hub.machine(
+      'gpu',
+      [FakeHub.term('t1', { cwd: '/tmp/other' }), FakeHub.term('t2', { cwd: '/home/u/dynamic' })],
+      layoutOf([
+        workspaceOf([termTab('t1')], { id: 'fixedws1', name: '', cwd: '/home/u/projects/veldr' }),
+        workspaceOf([termTab('t2')], { id: 'freews01', name: '' }),
+      ]),
+    );
     await act(async () => {
       hub.install();
-      useStore
-        .getState()
-        .setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
+      useStore.getState().setMachines([readyMachine('gpu', { home: '/home/u' })]);
     });
     await act(async () => useStore.getState().selectMachine('gpu'));
     await act(async () => hub.model.subscribe('gpu'));
@@ -203,22 +188,7 @@ describe('Sidebar machines', () => {
     hub.machine(
       'gpu',
       [FakeHub.term('t1', { agent: 'claude', agent_status: 'blocked' }), FakeHub.term('t2', { agent: 'codex', agent_status: 'done' })],
-      {
-        version: 2,
-        workspaces: [
-          {
-            id: 'aaaaaaaa',
-            name: 'api',
-            cwd: '/srv/api',
-            tabs: [
-              { root: { terminal: 't1' }, focused: 't1' },
-              { root: { terminal: 't2' }, focused: 't2' },
-            ],
-            selected: 0,
-          },
-        ],
-        selected: 0,
-      },
+      layoutOf(workspaceOf([termTab('t1'), termTab('t2')], { id: 'aaaaaaaa', name: 'api', cwd: '/srv/api' })),
     );
     await act(async () => {
       hub.install();
@@ -261,8 +231,8 @@ describe('Sidebar machines', () => {
     await act(async () => head().click());
     expect(ui.host.querySelector('.machine-body')).toBeNull();
 
-    const setStatus = (status: MachineState['status']) =>
-      act(async () => useStore.getState().setMachines([{ ...gpu, status, enabled: status !== 'disabled' }]));
+    const setStatus = (status: Exclude<MachineState['status'], 'error'>) =>
+      act(async () => useStore.getState().setMachines([machineState('gpu', { status, info: null })]));
     await setStatus('connecting');
     expect(ui.host.querySelector('.machine-body')).not.toBeNull();
     // Folding an enabled machine sticks while it connects.
@@ -279,7 +249,7 @@ describe('Sidebar machines', () => {
       'fetch',
       vi.fn(async () => new Response('{}')),
     );
-    await act(async () => useStore.getState().upsertMachine({ ...gpu, status: 'error', code: 'invalid_target' }));
+    await act(async () => useStore.getState().upsertMachine(machineState('gpu', { status: 'error', code: 'invalid_target', info: null })));
     expect(tooltipText(ui.host.querySelector<HTMLElement>('.machine-label')!)).toContain('never connected');
     await act(async () => startMachineRename('gpu'));
     const input = ui.host.querySelector<HTMLInputElement>('.machine-head input');

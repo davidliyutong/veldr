@@ -5,8 +5,7 @@
 // drawn while it has the keyboard; its headers sort it; a conflict says why
 // in a tooltip; Enter on a row records its keys, a click does not; in view
 // only nothing changes them and its menu says why. A command held down
-// (push-to-talk) records a modifier held alone or tapped twice, and
-// push-to-talk leaves the keys to a recorder and to the search by keys.
+// records a modifier held alone or tapped twice.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -17,8 +16,6 @@ import { useMenu } from '@workspace/ui/contextMenu';
 import { t } from '../../i18n';
 import { platform, useKeys } from '../../commands/keybindings';
 import { bindingLabel, commandLabel } from '../../commands/keymap';
-import { GESTURE_HOLD_MS, keyLabel } from '@workspace/input/keys';
-import { installPushToTalk } from '../../../../plugins/ai/ui/pushToTalk';
 import { hoverText } from '../hoverText';
 
 let body: HTMLDivElement;
@@ -191,46 +188,6 @@ describe('recording a gesture', () => {
       expect(JSON.parse(String(put.mock.calls[0][1]!.body))).toEqual([{ key: 'alt alt', command: 'x.ptt' }]);
     } finally {
       vi.unstubAllGlobals();
-    }
-  });
-
-  it('leaves the keys of push-to-talk to the recorder and to the search by keys while either has the keyboard', async () => {
-    vi.useFakeTimers();
-    const st = { starts: 0 };
-    const off = installPushToTalk({
-      bindings: () => [
-        { key: 'alt', command: 'ai.pushToTalk', when: 'always' },
-        { key: 'ctrl+shift+space', command: 'ai.pushToTalk', when: 'always' },
-      ],
-      isEnabled: () => true,
-      onStart: () => st.starts++,
-      onStop: () => {},
-      onCancel: () => {},
-    });
-    const space = { key: ' ', code: 'Space', ctrlKey: true, shiftKey: true };
-    try {
-      await record('x.ptt');
-      await key('keydown', { key: 'Alt', code: 'AltLeft', altKey: true });
-      await act(async () => void vi.advanceTimersByTime(GESTURE_HOLD_MS + 100));
-      await key('keyup', { key: 'Alt', code: 'AltLeft' });
-      expect(recorder().textContent).toBe(bindingLabel('alt'));
-      await key('keydown', space);
-      expect(recorder().textContent).toBe(bindingLabel('ctrl+shift+space'));
-      expect(st.starts).toBe(0);
-      await key('keydown', { key: 'Escape', code: 'Escape' });
-      // The search by keys, while its field has the keyboard.
-      await act(async () => body.querySelector<HTMLButtonElement>('.key-search button')!.click());
-      const field = body.querySelector<HTMLElement>('.key-search .key-recorder')!;
-      expect(document.activeElement).toBe(field);
-      await act(async () => void field.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...space })));
-      expect(field.textContent).toBe(keyLabel('ctrl+shift+space'));
-      expect(st.starts).toBe(0);
-      await act(async () => field.blur());
-      expect(window.dispatchEvent(new KeyboardEvent('keydown', { cancelable: true, ...space }))).toBe(false);
-      expect(st.starts).toBe(1);
-    } finally {
-      off();
-      vi.useRealTimers();
     }
   });
 

@@ -1,8 +1,9 @@
 // Shared utilities for scripts/check-all.ts, scripts/test-all.ts, and scripts/test-changed.ts:
-// product brand slug lookup, JUnit XML parsing/merging, duration & table formatting,
-// GitHub Actions annotations, and $GITHUB_STEP_SUMMARY Markdown generation.
+// CLI argument parsing, runner resolution, product brand slug lookup, JUnit XML parsing/merging,
+// duration & table formatting, failure digests, GitHub Actions annotations, and $GITHUB_STEP_SUMMARY Markdown generation.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
 
 export const REPO_ROOT = resolve(import.meta.dir, '../..');
 
@@ -56,9 +57,13 @@ export function desktopNameFromFile(file: string): string {
 export function toRepoRelPath(filePath: string, pkgDir: string, root = REPO_ROOT): string {
   if (!filePath) return '';
   const cleaned = filePath.replaceAll('\\', '/');
-  // Map desktop/test.mjs temporary esbuild bundle path back to desktop/src/<name>.test.ts
+  // Map desktop/test.mjs temporary esbuild bundle path back to desktop/src/<name>.test.ts or plugins/<id>/desktop/...
   const desktopTemp = cleaned.match(/desktop-tests-[^/]+\/(.+)\.test(?:\.(tsx?))?\.cjs$/);
-  if (desktopTemp) return `desktop/src/${desktopTemp[1]}.test.${desktopTemp[2] ?? 'ts'}`;
+  if (desktopTemp) {
+    const stem = desktopTemp[1]!;
+    const ext = desktopTemp[2] ?? 'ts';
+    return stem.startsWith('plugins/') ? `${stem}.test.${ext}` : `desktop/src/${stem}.test.${ext}`;
+  }
   if (!isAbsolute(filePath)) {
     const pkgRel = relative(root, pkgDir).replaceAll('\\', '/');
     if (pkgRel && !pkgRel.startsWith('..') && cleaned.startsWith(`${pkgRel}/`) && !existsSync(resolve(pkgDir, cleaned))) {
@@ -474,4 +479,131 @@ export function resolveBackendParallel(opts: {
   }
   const inCi = env.CI === 'true' || env.CI === '1';
   return !inCi && !opts.extended ? 2 : 1;
+}
+
+/** Splits a comma-separated CLI option into trimmed non-empty entries. */
+export function parseCsvList(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** Parses an integer CLI flag with a lower bound and fallback when omitted or non-numeric. */
+export function parseIntFlag(raw: string | undefined, opts: { defaultValue: number; min: number }): number {
+  if (raw === undefined || raw.trim() === '') return opts.defaultValue;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return opts.defaultValue;
+  return Math.max(opts.min, parsed);
+}
+
+/** Parses strict flag-only CLI arguments, handling `-h` / `--help` with exit 0. */
+export function parseCliOptions<const T extends ParseArgsOptionsConfig>(options: T, usage: string, args: string[] = Bun.argv.slice(2)) {
+  const { values } = parseArgs({
+    args,
+    options: { ...options, help: { type: 'boolean', short: 'h', default: false } },
+    strict: true,
+    allowPositionals: false,
+  });
+  if ((values as { help?: boolean }).help) {
+    console.log(usage);
+    process.exit(0);
+  }
+  return values;
+}
+
+/** Resolves the Node executable path for desktop and Vitest child invocations. */
+export function resolveNodeExe(): string {
+  return Bun.which('node') ?? 'node';
+}
+
+/** Resolves the Vitest command for a package directory, bypassing pnpm wrapper overhead when local. */
+export function resolveVitestCmd(pkgDir: string): string[] {
+  const vitestMjs = resolve(pkgDir, 'node_modules/vitest/vitest.mjs');
+  if (existsSync(vitestMjs)) return [resolveNodeExe(), vitestMjs];
+  const pnpm = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
+  return [pnpm, 'exec', 'vitest'];
+}
+
+/** Builds a child process environment with EXTENDED_TESTS explicitly set or cleared. */
+export function buildTestEnv(
+  extended: boolean,
+  baseEnv: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (v !== undefined) env[k] = v;
+  }
+  if (extended) env.EXTENDED_TESTS = '1';
+  else delete env.EXTENDED_TESTS;
+  return env;
+}
+
+/** Writes pretty-printed JSON with a trailing newline, creating parent directories. */
+export function writeJsonFile(filePath: string, data: unknown): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+}
+
+/** Writes a Markdown summary when requested via CLI path or $GITHUB_STEP_SUMMARY. */
+export function maybeWriteMarkdownSummary(markdown: string, opts: { summaryPath?: string; noGitHubSummary?: boolean }): void {
+  const appendGitHub = !opts.noGitHubSummary;
+  if (!opts.summaryPath && !(appendGitHub && process.env.GITHUB_STEP_SUMMARY)) return;
+  writeMarkdownSummary(markdown, opts.summaryPath ? resolve(opts.summaryPath) : undefined, appendGitHub);
+}
+
+/** Formats a collapsible Markdown `<details>` block with a truncated plain-text body. */
+export function formatMarkdownDetails(summaryHtml: string, body: string, opts: { maxLines?: number; maxChars?: number } = {}): string[] {
+  return [
+    `<details><summary>${summaryHtml}</summary>`,
+    '',
+    '```text',
+    truncateLines(body || '(no output)', opts.maxLines ?? 45, opts.maxChars ?? 4000),
+    '```',
+    '',
+    '</details>',
+  ];
+}
+
+export interface FailureDigestItem {
+  header: string;
+  body: string;
+  annotationTitle: string;
+  annotationMessage?: string;
+  file?: string;
+  line?: number;
+}
+
+/** Prints a bounded console failure digest to stderr and emits GitHub Actions error annotations. */
+export function emitFailureDigest(
+  items: readonly FailureDigestItem[],
+  opts: {
+    heading: string;
+    maxItems?: number;
+    maxLines?: number;
+    maxChars?: number;
+    overflowLabel?: string;
+  },
+): void {
+  if (items.length === 0) return;
+  const maxItems = opts.maxItems ?? items.length;
+  const maxLines = opts.maxLines ?? 35;
+  const maxChars = opts.maxChars ?? 3000;
+  console.error(`\n${opts.heading}`);
+  for (const item of items.slice(0, maxItems)) {
+    const truncated = truncateLines(item.body || '(no output)', maxLines, maxChars);
+    console.error(`\n--- ${item.header} ---`);
+    console.error(truncated);
+    const firstLine = truncated.split(/\r?\n/).find((l) => l.trim().length > 0) ?? item.header;
+    emitGitHubAnnotation('error', {
+      title: item.annotationTitle,
+      file: item.file,
+      line: item.line,
+      message: item.annotationMessage ?? firstLine,
+    });
+  }
+  if (items.length > maxItems) {
+    console.error(`\n...and ${items.length - maxItems} more ${opts.overflowLabel ?? 'failure(s)'}.`);
+  }
 }

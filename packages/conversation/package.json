@@ -13,7 +13,8 @@
     "./wire": "./src/wire.ts",
     "./inputHistory": "./src/inputHistory.ts",
     "./drafts": "./src/drafts.ts",
-    "./attach": "./src/attach.ts"
+    "./attach": "./src/attach.ts",
+    "./testing/fakeSource": "./__tests__/fakeSource.ts"
   },
   "dependencies": {
     "@workspace/client-core": "link:../client-core",

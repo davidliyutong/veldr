@@ -57,7 +57,7 @@ Keys are entered in the UI and kept in `ai-credentials.json` (0600) beside `sett
 
 ## Security
 
-Every [paired device](08-web-access-and-security.md) can change the endpoint for the whole hub. Check its destination before sending data. HTTPS endpoints can be external. Plain HTTP is limited to local or private endpoints. Reject embedded credentials, query strings, fragments and redirects. File routes must never serve `ai-credentials.json`.
+Every [paired device](08-web-access-and-security.md) can change the endpoint for the whole hub. Check its destination before sending data. HTTPS endpoints can be external. Plain HTTP is limited to local or private endpoints. Reject embedded credentials, query strings, fragments and redirects. File routes must never serve `ai-credentials.json`. Outbound API calls use the shared proxy policy so loopback endpoints (`localhost`, `127.0.0.0/8`, `::1`) and `NO_PROXY` matches (including private CIDRs) bypass corporate proxies even when `HTTP_PROXY` or `ALL_PROXY` is set without `NO_PROXY`.
 
 ### Historical API estimates
 

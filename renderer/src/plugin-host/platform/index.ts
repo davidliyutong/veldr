@@ -29,6 +29,7 @@ export {
   SearchService,
   TransfersService,
   type TransfersApi,
+  UnpricedModelsService,
   WorkspaceEnvService,
   type ChatImportApi,
   type ChatImportTarget,
@@ -76,6 +77,8 @@ export {
   type ReadonlyServiceStore,
   type SearchApi,
   type ShownDirsState,
+  type UnpricedModelsApi,
+  type UnpricedModelsState,
   type WorkspaceEnvApi,
 } from './contracts';
 export {

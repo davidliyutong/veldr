@@ -3,7 +3,8 @@
 // timeouts, abort-precedence error mapping, metadata-only audit, and usage
 // telemetry while delegating task execution to complete.ts and text-tasks.ts,
 // each on the purpose's own choice or its backup (fallback.ts).
-import { bundledPricing, type PricingSnapshot } from '../../../../backend/shared/pricing/index.ts';
+import type { ActivePricing } from '../../../pricing/hub/index.ts';
+import { bundledPricing, estimateAiCost, type AiCostResult } from '../../../pricing/shared/index.ts';
 import { Fail, failOf } from '../../../../backend/kernel/fail.ts';
 import { jsonBody } from '../../../../backend/kernel/http/app.ts';
 import { failForAbort, linkTaskSignal } from '../limits.ts';
@@ -23,11 +24,31 @@ import {
   type PromptTextRunRequest,
 } from './text-tasks.ts';
 
+function computeAiCost(
+  active: ActivePricing | undefined,
+  provider: string,
+  model: string,
+  inputTokens?: number,
+  outputTokens?: number,
+): AiCostResult {
+  if (!active) return bundledPricing.aiCost(provider, model, inputTokens, outputTokens);
+  if (!active.enabled) {
+    if (!provider || provider === 'local_llama' || provider === 'local_speech') {
+      return { costStatus: 'not_applicable', costUsdMicros: 0, priceVersion: '' };
+    }
+    if (inputTokens == null || outputTokens == null || ![inputTokens, outputTokens].every((n) => Number.isSafeInteger(n) && n >= 0)) {
+      return { costStatus: 'missing_tokens', costUsdMicros: 0, priceVersion: '' };
+    }
+    return { costStatus: 'missing_price', costUsdMicros: 0, priceVersion: '' };
+  }
+  return estimateAiCost(active.snapshot, active.own, provider, model, inputTokens, outputTokens);
+}
+
 export function registerRunRoutes(rctx: AiRouteContext): void {
   const { ctx, deps, resolver } = rctx;
 
   /** One request's usage row (ai_usage_daily). */
-  const recordUsage = (pricing: PricingSnapshot, task: RunRequest['task'], m: RunMetrics, durationMs: number) =>
+  const recordUsage = (pricing: ActivePricing | undefined, task: RunRequest['task'], m: RunMetrics, durationMs: number) =>
     void Promise.resolve(
       deps.store.recordUsage({
         day: utcDay(deps.now()),
@@ -42,7 +63,13 @@ export function registerRunRoutes(rctx: AiRouteContext): void {
         inputTokens: m.inputTokens,
         outputTokens: m.outputTokens,
         durationMs,
-        ...pricing.aiCost(m.invoked ? m.pricing : '', m.model, m.missingTokens !== false ? undefined : m.inputTokens, m.outputTokens),
+        ...computeAiCost(
+          pricing,
+          m.invoked ? m.pricing : '',
+          m.model,
+          m.missingTokens !== false ? undefined : m.inputTokens,
+          m.outputTokens,
+        ),
       }),
     ).catch(() => {});
 
@@ -57,7 +84,7 @@ export function registerRunRoutes(rctx: AiRouteContext): void {
       return executeReviewCacheOnly(c, rctx, body);
     }
 
-    const pricing = deps.pricing?.() ?? bundledPricing;
+    const pricing = deps.pricing?.active();
     const started = deps.now();
     const timeoutMs = deps.limits.timeoutMs[body.task];
     const ts = linkTaskSignal(c.req.raw.signal, deps.hubSignal(), timeoutMs);

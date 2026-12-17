@@ -11,6 +11,7 @@
 // copied where they are instead.
 
 import { choiceDialog } from '@workspace/ui/dialogState';
+import { workingCopies } from '@host/documents';
 import { host } from '@host/desktop';
 import { t } from '@host/i18n';
 import { uploadName, type RemoteFile } from '@host/files';
@@ -18,8 +19,9 @@ import { shortPath } from '@host/machine';
 import { captureMachine, captureWrite } from '@host/writeContext';
 import { useStore } from '@host/windowState';
 import { capturePlacement, showTransferPanel, type PlacedUpload } from '@host/transfers';
-import { errorText, filesApi } from './api';
-import { activeTree, inTree, join, reloadDirs, select } from './tree';
+import { errorText, filesApi, FilesError } from './api';
+import { dropCachedFile } from './fileCache';
+import { activeTree, inTree, join, reloadDirs, select, within } from './tree';
 
 /** A file to upload (of this computer, or another machine's), or a
  * folder (no file): its path relative to the folder it goes into
@@ -38,6 +40,13 @@ export type Conflict = 'replace' | 'keep' | 'skip';
 export const MAX_PICKED = 10_000;
 
 const toast = (msg: string, kind: 'error' | 'info' = 'error') => useStore.getState().toast(msg, undefined, undefined, kind);
+
+function invalidateUploaded(m: string, targetPath: string, landed: string) {
+  dropCachedFile(m, landed);
+  if (landed !== targetPath) dropCachedFile(m, targetPath);
+  workingCopies.notifyExternalFileSync({ kind: 'changed', m, path: landed });
+  if (landed !== targetPath) workingCopies.notifyExternalFileSync({ kind: 'changed', m, path: targetPath });
+}
 
 // ---- what was dropped or chosen ----
 
@@ -362,7 +371,7 @@ export async function uploadInto(
     groups.length > 1,
   );
   if (!decision || !permitted()) return;
-  const items: (PlacedUpload & { sourceRoot?: string })[] = [];
+  const items: (PlacedUpload & { sourceRoot?: string; incompletePrep?: boolean })[] = [];
   let skipped = 0;
   for (const { name: n, parts, folder, how: batch } of groups) {
     if (!permitted()) return;
@@ -382,21 +391,27 @@ export async function uploadInto(
         dir,
         files: [f],
         path: replace ? path : undefined,
-        send: (_k, o) => filesApi.upload(m, path, f, { ...o, replace }),
+        send: async (_k, o) => {
+          const landed = await filesApi.upload(m, path, f, { ...o, replace });
+          invalidateUploaded(m, path, landed);
+          return landed;
+        },
       });
       continue;
     }
     // A folder: made (under a free name unless merged), with its folders.
     let root = join(dir, n);
+    const failedDirs = new Map<string, string>();
     try {
       if (!replace) root = (await filesApi.mkdir(m, root, { unique: true })).paths?.[0] ?? root;
       const inner = innerFolders(parts);
       for (let i = 0; i < inner.length; i += 1000) {
         if (!permitted()) return;
-        await filesApi.mkdirs(
+        const r = await filesApi.mkdirs(
           m,
           inner.slice(i, i + 1000).map((d) => join(root, d)),
         );
+        for (const [failedPath, code] of Object.entries(r.failed ?? {})) failedDirs.set(failedPath, code);
       }
     } catch (e) {
       toast(errorText(e));
@@ -404,13 +419,56 @@ export async function uploadInto(
     }
     const files = parts.filter((p) => p.file);
     const pathOf = (p: Picked) => join(root, p.rel.slice(n.length + 1));
+    const failedDirEntries = (dest: string): Array<readonly [string, string]> => {
+      const matched: Array<readonly [string, string]> = [];
+      for (const entry of failedDirs) {
+        if (within(dest, entry[0])) matched.push(entry);
+      }
+      return matched;
+    };
+    const coveredFailedDirs = new Set<string>();
+    for (const p of files) {
+      const dest = pathOf(p);
+      for (const failedDir of failedDirs.keys()) {
+        if (within(dest, failedDir)) coveredFailedDirs.add(failedDir);
+      }
+    }
+    const uncoveredDirError = [...failedDirs.entries()].find(([d]) => !coveredFailedDirs.has(d));
+    if (uncoveredDirError) toast(errorText(new FilesError(uncoveredDirError[1], uncoveredDirError[1])));
+    if (!files.length && failedDirs.size) continue;
+    const attempted = new Set<number>();
     items.push({
       sourceRoot: parts[0].sourceRoot,
+      incompletePrep: failedDirs.size > 0,
       name: n,
       dir,
       files: files.map((p) => p.file!),
       path: root,
-      send: (k, o) => filesApi.upload(m, pathOf(files[k]), files[k].file!, { ...o, replace }),
+      send: async (k, o) => {
+        const dest = pathOf(files[k]);
+        const blocked = failedDirEntries(dest);
+        if (blocked.length) {
+          if (!attempted.has(k)) {
+            attempted.add(k);
+            throw new FilesError(blocked[0][1], blocked[0][1]);
+          }
+          const dirsToRetry = blocked.map(([d]) => d);
+          const retried = await filesApi.mkdirs(m, dirsToRetry);
+          for (const d of dirsToRetry) {
+            const retryErr = retried.failed?.[d];
+            if (retryErr) failedDirs.set(d, retryErr);
+            else failedDirs.delete(d);
+          }
+          const stillBlocked = dirsToRetry.find((d) => failedDirs.has(d));
+          if (stillBlocked) {
+            const errCode = failedDirs.get(stillBlocked)!;
+            throw new FilesError(errCode, errCode);
+          }
+        }
+        const landed = await filesApi.upload(m, dest, files[k].file!, { ...o, replace });
+        invalidateUploaded(m, dest, landed);
+        return landed;
+      },
     });
   }
   if (!permitted()) return;
@@ -436,7 +494,7 @@ export async function uploadInto(
   if (last) inTree(tree, () => select(last));
   const completed = new Set<string>();
   for (const [i, item] of items.entries()) {
-    if (out[i] && item.sourceRoot) completed.add(item.sourceRoot);
+    if (out[i] && item.sourceRoot && !item.incompletePrep) completed.add(item.sourceRoot);
   }
   return completed;
 }

@@ -19,10 +19,16 @@ export function pluginUiTestFiles(root: string, id: string) {
   return tests(root, pluginDir(id) + 'ui/__tests__', '{ts,tsx}').sort();
 }
 
+export function pluginDesktopTestFiles(root: string, id: string) {
+  return tests(root, pluginDir(id) + 'desktop/__tests__', '{ts,tsx}').sort();
+}
+
 export function pluginTestFiles(root: string, id?: string, hubOnly = false) {
   const dir = pluginDir(id);
   return (
-    hubOnly ? tests(root, dir + 'hub/__tests__') : [...tests(root, dir + '{hub,machine,shared}/__tests__'), ...tests(root, dir + 'tests')]
+    hubOnly
+      ? tests(root, dir + 'hub/__tests__')
+      : [...tests(root, dir + '{hub,machine,shared,scripts}/__tests__'), ...tests(root, dir + 'tests')]
   ).sort();
 }
 

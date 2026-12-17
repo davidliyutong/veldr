@@ -29,7 +29,7 @@ import { MachineSettingsOverview } from '../MachineSettingsOverview';
 import { useDialog } from '@workspace/ui/dialogState';
 import { t } from '@host/i18n';
 import { ApiError } from '@host/http';
-import type { MachineState } from '@host/machine';
+import type { MachineState, MachineStateBase } from '@host/machine';
 import { useSettings } from '@host/settings';
 import { useStore } from '../../../../renderer/src/state/store';
 
@@ -245,7 +245,7 @@ describe('ssh sign-in prompt', () => {
 });
 
 describe('saved sign-in in a machine’s settings', () => {
-  const machine = (over: Partial<MachineState> = {}): MachineState => ({
+  const machine = (over: Partial<MachineStateBase> & { status?: Exclude<MachineState['status'], 'error'> } = {}): MachineState => ({
     id: 'gpu',
     label: 'gpu-box',
     kind: 'ssh',

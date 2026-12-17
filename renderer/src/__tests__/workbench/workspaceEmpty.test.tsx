@@ -17,7 +17,7 @@ import { actions } from '../../actions';
 import { Workspace } from '../../components/Workspace';
 import { t } from '../../i18n';
 import { withKey } from '../../commands/keymap';
-import type { MachineState } from '../../lib/machine';
+import { transitionMachineConnection, type MachineConnectionState, type MachineState, type MachineStateBase } from '../../lib/machine';
 import { useStore } from '../../state/store';
 import { FakeHub, settle } from '../fakeTerms';
 import '../../commands/commands';
@@ -25,15 +25,34 @@ import '../../commands/commands';
 const ui = withTestRoot();
 let hub: FakeHub;
 
-const machine = (status: MachineState['status'], extra: Partial<MachineState> = {}): MachineState => ({
-  id: 'local',
-  label: 'mac',
-  kind: 'local',
-  status,
-  enabled: true,
-  updated_at: 0,
-  ...extra,
-});
+const machine = (status: MachineState['status'], extra: Partial<MachineStateBase> & Partial<MachineConnectionState> = {}): MachineState => {
+  const { status: _status, code, error, failure, recovery, deploy, transport, ...base } = extra;
+  const init: MachineState = {
+    id: 'local',
+    label: 'mac',
+    kind: 'local',
+    status: 'ready',
+    enabled: true,
+    updated_at: 0,
+    ...base,
+  };
+  if (status === 'connecting')
+    return transitionMachineConnection(init, deploy ? { status: 'connecting', deploy } : { status: 'connecting' });
+  if (status === 'auth_required')
+    return transitionMachineConnection(init, error !== undefined ? { status: 'auth_required', error } : { status: 'auth_required' });
+  if (status === 'error') {
+    if (code !== undefined) return transitionMachineConnection(init, { status: 'error', code });
+    return transitionMachineConnection(init, {
+      status: 'error',
+      recovery: recovery ?? 'stopped',
+      ...(error !== undefined ? { error } : {}),
+      ...(failure !== undefined ? { failure } : {}),
+    });
+  }
+  if (status === 'ready')
+    return transitionMachineConnection(init, transport !== undefined ? { status: 'ready', transport } : { status: 'ready' });
+  return transitionMachineConnection(init, { status });
+};
 
 /** The workspace of machine m; subscribed, its terminal core answers with
  * layout (a default one when none), else the page waits for it. */
@@ -91,7 +110,7 @@ describe('empty workspace states', () => {
     // Failed: Open Machine Settings opens the machine's page.
     const settings = vi.spyOn(useStore.getState(), 'openSettings');
     useStore.setState({ openSettings: settings });
-    await act(async () => useStore.getState().setMachines([machine('error', { code: 'auth_failed' })]));
+    await act(async () => useStore.getState().setMachines([machine('error', { code: 'invalid_target' })]));
     expect(primary('machine')!.textContent).toBe(t('workspace.machineSettings'));
     await act(async () => primary('machine')!.click());
     expect(settings).toHaveBeenCalledWith({ machine: 'local', page: 'machine' });

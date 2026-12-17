@@ -617,6 +617,51 @@ describe('settings', () => {
     expect((readFile(path) as Record<string, unknown>)['[machine:taken]']).toEqual({ 'b.on': true });
   });
 
+  test('a renamed setting moves its global value once without overwriting or accepting invalid values', () => {
+    const { s, path } = newStore(`{"old.size": 18, "old.mode": "y", "a.mode": "x", "old.bad": "nope"}`);
+    const changes: Change[][] = [];
+    s.onChange((cs) => changes.push(cs));
+
+    expect(s.moveUnknown('old.size', 'a.size')).toBe(true);
+    expect(s.get('a.size')).toBe(18);
+    expect(readFile(path)).toEqual({ 'a.size': 18, 'old.mode': 'y', 'a.mode': 'x', 'old.bad': 'nope' });
+    expect(s.state().problems.some((p) => p.code === 'unknown' && p.key === 'old.size')).toBe(false);
+    expect(changes).toEqual([[{ key: 'a.size', machine: '' }]]);
+
+    expect(s.moveUnknown('old.size', 'a.size')).toBe(false);
+    expect(changes).toHaveLength(1);
+
+    expect(s.moveUnknown('old.mode', 'a.mode')).toBe(false);
+    expect(s.string('a.mode')).toBe('x');
+    expect(readFile(path)).toEqual({ 'a.size': 18, 'a.mode': 'x', 'old.bad': 'nope', 'old.mode (not migrated)': 'y' });
+    expect(s.state().problems.some((p) => p.code === 'unknown' && p.key === 'old.mode')).toBe(false);
+    expect(s.state().problems.some((p) => p.code === 'unknown' && p.key === 'old.mode (not migrated)')).toBe(true);
+    expect(changes).toEqual([[{ key: 'a.size', machine: '' }], []]);
+
+    // Resetting the new key must not revive the parked old value on a later startup.
+    s.reset('a.mode', '');
+    expect(s.moveUnknown('old.mode', 'a.mode')).toBe(false);
+    expect(s.state().values['a.mode']).toEqual({ value: 'x', source: 'default' });
+    expect(readFile(path)).toEqual({ 'a.size': 18, 'old.bad': 'nope', 'old.mode (not migrated)': 'y' });
+    expect(s.state().problems.some((p) => p.code === 'unknown' && p.key === 'old.mode (not migrated)')).toBe(true);
+
+    const beforeBad = changes.length;
+    expect(s.moveUnknown('old.bad', 'a.lines')).toBe(false);
+    expect(s.get('a.lines')).toBe(100);
+    expect(readFile(path)).toEqual({ 'a.size': 18, 'old.bad': 'nope', 'old.mode (not migrated)': 'y' });
+    expect(s.state().problems.some((p) => p.code === 'unknown' && p.key === 'old.bad')).toBe(true);
+    expect(changes).toHaveLength(beforeBad);
+
+    // If a parked review key already exists, leave the file untouched.
+    const existingText = `{"old.mode": "y", "a.mode": "x", "old.mode (not migrated)": "earlier"}`;
+    const { s: kept, path: keptPath } = newStore(existingText);
+    const keptChanges: Change[][] = [];
+    kept.onChange((cs) => keptChanges.push(cs));
+    expect(kept.moveUnknown('old.mode', 'a.mode')).toBe(false);
+    expect(readFileSync(keptPath, 'utf8')).toBe(existingText);
+    expect(keptChanges).toEqual([]);
+  });
+
   test('state and definitions as JSON', () => {
     const { s } = newStore(`{"[machine:z]": {"b.on": false}, "[machine:a]": {"b.on": true, "b.path": "/p"}}`);
     expect(JSON.stringify(s.state().values['b.on'])).toBe('{"value":true,"source":"default","machines":{"a":true,"z":false}}');

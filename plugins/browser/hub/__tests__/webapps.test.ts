@@ -9,6 +9,7 @@ import { Http } from '../../../../backend/kernel/http/app.ts';
 import { Guard } from '../../../../backend/kernel/http/guard.ts';
 import { Pages } from '../../../../backend/kernel/pages.ts';
 import { memoryAudit } from '../../../../backend/kernel/testing.ts';
+import { hooks as userfileHooks } from '../../../../backend/shared/host/userfile.ts';
 import {
   isHubAddress,
   isWebAppIconDataUrl,
@@ -544,5 +545,102 @@ describe('/api/web-apps routes', () => {
     r = await s.req('GET');
     expect([r.status, r.body.rev]).toEqual([200, 1]);
     s.stop();
+  });
+
+  test('external file modification during PUT fails with 409 conflict without clobbering or issuing a removal receipt', async () => {
+    const s = setupRoutes();
+    try {
+      const base = (await s.req('GET')).body;
+      const saved = await s.req('PUT', {
+        body: { ...base, profiles: [{ id: 'work', name: 'Work', color: 'blue' }] },
+      });
+      expect(saved.status).toBe(200);
+
+      const externalDoc = JSON.stringify({
+        version: 1,
+        apps: [],
+        profiles: [
+          { id: 'work', name: 'Work', color: 'blue' },
+          { id: 'ext', name: 'External', color: 'green' },
+        ],
+      });
+      const origSyncFile = userfileHooks.syncFile;
+      let injected = false;
+      userfileHooks.syncFile = (fd, path) => {
+        origSyncFile(fd, path);
+        if (!injected) {
+          injected = true;
+          // Another writer replaces web-apps.json after snapshot() read it and before atomic publish.
+          writeFileSync(s.file, externalDoc);
+          const future = new Date(Date.now() + 60_000);
+          utimesSync(s.file, future, future);
+        }
+      };
+      try {
+        const conflict = await s.req('PUT', {
+          body: { ...saved.body, profiles: [], deleteProfile: 'work' },
+        });
+        expect([conflict.status, conflict.body.error]).toEqual([409, 'web_apps_conflict']);
+      } finally {
+        userfileHooks.syncFile = origSyncFile;
+      }
+
+      const after = await s.req('GET');
+      expect(after.status).toBe(200);
+      expect(after.body.removalId).toBeUndefined();
+      expect((after.body.profiles as Array<{ id: string }>).map((p) => p.id)).toEqual(['work', 'ext']);
+    } finally {
+      s.stop();
+    }
+  });
+
+  test('external file replacement clears pending removalId even with identical JSON, invalid UTF-8 fails closed, and case aliases suppress removalId', async () => {
+    const s = setupRoutes();
+    try {
+      const base = (await s.req('GET')).body;
+      const withTwo = await s.req('PUT', {
+        body: {
+          ...base,
+          profiles: [
+            { id: 'work', name: 'Work', color: 'blue' },
+            { id: 'Work', name: 'Work Upper', color: 'red' },
+          ],
+        },
+      });
+      expect(withTwo.status).toBe(200);
+
+      // Deleting work while case-alias Work still shares Electron's lowercased partition suppresses removalId.
+      const droppedLower = await s.req('PUT', {
+        body: { ...withTwo.body, profiles: [{ id: 'Work', name: 'Work Upper', color: 'red' }], deleteProfile: 'work' },
+      });
+      expect(droppedLower.status).toBe(200);
+      expect(droppedLower.body.removalId).toBeUndefined();
+      expect(droppedLower.body.removedProfile).toBeUndefined();
+
+      // Deleting the last remaining Work issues a valid removalId.
+      const droppedLast = await s.req('PUT', {
+        body: { ...droppedLower.body, profiles: [], deleteProfile: 'Work' },
+      });
+      expect(droppedLast.status).toBe(200);
+      expect(droppedLast.body.removedProfile).toBe('Work');
+      expect(droppedLast.body.removalId).toMatch(/^[a-f0-9]{64}$/);
+
+      // Replacing web-apps.json externally (e.g., backup restore) with identical normalized JSON clears removalId.
+      const sameContent = readFileSync(s.file, 'utf8');
+      writeFileSync(s.file, sameContent);
+      const future = new Date(Date.now() + 120_000);
+      utimesSync(s.file, future, future);
+      const afterExternal = await s.req('GET');
+      expect(afterExternal.status).toBe(200);
+      expect(afterExternal.body.removalId).toBeUndefined();
+      expect(afterExternal.body.removedProfile).toBeUndefined();
+
+      // Corrupt non-UTF-8 bytes in web-apps.json fail closed with 503.
+      writeFileSync(s.file, Buffer.from([0x7b, 0xff, 0xfe, 0x7d]));
+      const badUtf8 = await s.req('GET');
+      expect(badUtf8.status).toBe(503);
+    } finally {
+      s.stop();
+    }
   });
 });

@@ -1,11 +1,8 @@
 // @vitest-environment jsdom
 //
-// The variable vault's panel and approval prompts (plugins/vault) against
-// a stand-in for the hub's routes: values never come with the list; the
-// gate (a session opened with the passphrase, sent as X-Vault-Session)
-// stands before changes, reveals and approvals, a value is shown only
-// after a confirmed reveal, requests are answered once and close on every
-// page when resolved.
+// The variable vault's panel (plugins/vault) against a stand-in for the hub's
+// routes: values never come with the list; the lock gate stands before changes,
+// reveals and the log, a value is shown only after a confirmed reveal.
 
 import { dispatchInput as type } from '@workspace/ui/testing/input';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -21,21 +18,18 @@ import { inPanel } from '@test/panel';
 import { withPlugins } from '@test/plugins';
 import { vaultPlugin } from '..';
 import { VaultPanel, passStrength } from '../VaultPanel';
-import { VaultApprovals } from '../Approvals';
+import { VaultDialogs } from '../Transfer';
 import { SetupGuide } from '../SetupGuide';
-import { endSession, errorText, loadRequests, loadVault, openSession, useVault, vaultApi, VaultError, vaultMessage } from '../api';
+import { errorText, isVaultUnlocked, loadVault, unlockVault, useVault, vaultApi, VaultError } from '../api';
 import { mcpCommand, setupSnippets } from '../setup';
-import { pluginMessage } from '../../../../renderer/src/plugin-host/registry';
 
 interface Call {
   method: string;
   url: string;
-  token?: string;
   body?: unknown;
 }
 
 const PASS = 'right passphrase';
-const TOKEN = 'tok-1';
 
 const flush = () => act(async () => new Promise((r) => setTimeout(r, 0)));
 
@@ -44,18 +38,13 @@ describe('vault', () => {
   const ui = withTestRoot();
   let calls: Call[];
   let status: { mode: string; locked: boolean; setup?: boolean };
-  /** Holds the next list's answer until released (a load crossing a session's start). */
+  /** Holds the next list's answer until released. */
   let hold: Promise<void> | undefined;
-  /** Failures to answer with: of the list, a save, an answer, opening a session. */
+  /** Failures to answer with: of the list, unlocking. */
   type Failure = { code: number; error: string };
   let listError: Failure | undefined;
-  let answerError: Failure | undefined;
-  let sessionError: Failure | undefined;
+  let unlockError: Failure | undefined;
   let failPut: boolean;
-  /** The hub forgot the session (a restart). */
-  let sessionGone: boolean;
-  /** The requests GET requests answers. */
-  let pending: unknown[];
   /** The access log GET log answers. */
   let accessLog: unknown[];
   /** The auto-lock the list says (the setting's). */
@@ -63,70 +52,59 @@ describe('vault', () => {
   let mockVariables: Array<{
     name: string;
     description: string;
-    machines: string[];
-    injectOnly: boolean;
     created: string;
     updated: string;
   }>;
 
-  beforeEach(async () => {
+  beforeEach(() => {
     calls = [];
-    status = { mode: 'passphrase', locked: false };
+    status = { mode: 'passphrase', locked: true };
     hold = undefined;
-    listError = answerError = sessionError = undefined;
-    failPut = sessionGone = false;
-    pending = [];
+    listError = unlockError = undefined;
+    failPut = false;
     autoLock = { after: 3600, setting: 3600, lockAt: new Date(Date.now() + 59 * 60_000 + 30_000).toISOString() };
     mockVariables = [
-      { name: 'GITHUB_TOKEN', description: 'for gh', machines: ['*'], injectOnly: false, created: '', updated: '' },
-      { name: 'DB_PASS', description: '', machines: [], injectOnly: true, created: '', updated: '' },
+      { name: 'GITHUB_TOKEN', description: 'for gh', created: '', updated: '' },
+      { name: 'DB_PASS', description: '', created: '', updated: '' },
     ];
-    accessLog = [{ time: '2026-01-01T00:00:00Z', m: 'm1', tool: 'get', names: ['GITHUB_TOKEN'], result: 'approved' }];
-    await endSession().catch(() => undefined);
-    useVault.setState({ status: undefined, variables: [], log: [], requests: {}, error: undefined, session: false });
+    accessLog = [{ time: '2026-01-01T00:00:00Z', m: 'm1', tool: 'get', names: ['GITHUB_TOKEN'], result: 'allowed' }];
+    useVault.setState({ status: undefined, variables: [], log: [], error: undefined });
     useStore.setState({ connected: false });
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       const method = init?.method ?? 'GET';
-      const headers = (init?.headers ?? {}) as Record<string, string>;
-      const token = headers['X-Vault-Session'];
-      calls.push({ method, url, token, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      calls.push({ method, url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
       const json = (v: unknown, code = 200) => new Response(JSON.stringify(v), { status: code });
       const fail = (f: Failure) => json(f.error ? { error: f.error } : {}, f.code);
-      const open = token === TOKEN && !sessionGone;
       if (url === '/api/p/vault' && method === 'GET') {
         if (listError) return fail(listError);
-        const sent = open;
+        const snap = { ...status };
         if (hold) await hold;
         return json({
-          status,
-          session: sent,
-          idle: 600,
+          status: snap,
           autoLock,
           variables: mockVariables.slice(),
         });
       }
-      if (url === '/api/p/vault/log') return json({ log: accessLog });
-      if (url === '/api/p/vault/requests') {
-        const reply = json({ requests: pending });
-        if (hold) await hold;
-        return reply;
-      }
-      if (url === '/api/p/vault/session' && method === 'POST') {
-        if (sessionError) return fail(sessionError);
+      if (url === '/api/p/vault/unlock' && method === 'POST') {
+        if (unlockError) return fail(unlockError);
         const b = JSON.parse(String(init!.body));
-        sessionGone = false;
-        return b.passphrase === PASS ? json({ session: TOKEN, idle: 1800, status }) : json({ error: 'wrong_passphrase' }, 403);
+        if (b.passphrase !== PASS) return json({ error: 'wrong_passphrase' }, 403);
+        status = { mode: 'passphrase', locked: false };
+        return json({ status });
       }
-      if (url === '/api/p/vault/session') return json({ ok: true });
-      if (url === '/api/p/vault/passphrase') return json({ session: TOKEN, idle: 1800, status: { mode: 'passphrase', locked: false } });
-      const answer = url.startsWith('/api/p/vault/requests/') ? JSON.parse(String(init!.body)).answer : '';
-      if (answer && answerError) return fail(answerError);
-      if (answer === 'deny') return json({ ok: true });
-      // The gate.
-      if (!open) return json({ error: 'vault_session' }, 401);
+      if (url === '/api/p/vault/lock' && method === 'POST') {
+        status = { mode: 'passphrase', locked: true };
+        return json(status);
+      }
+      if (url === '/api/p/vault/passphrase') {
+        status = { mode: 'passphrase', locked: false };
+        return json({ status });
+      }
+      // The lock gate.
+      if (status.locked) return json({ error: 'vault_locked' }, 409);
+      if (url === '/api/p/vault/log') return json({ log: accessLog });
       if (url.endsWith('/reveal')) return json({ value: 'ghp_secret' });
       if (url.startsWith('/api/p/vault/vars/') && method === 'PUT') return failPut ? json({ error: 'failed' }, 500) : json({});
-      if (answer) return json({ ok: true });
       return json({ error: 'not_found' }, 404);
     });
   });
@@ -146,23 +124,20 @@ describe('vault', () => {
     await flush();
   };
 
-  it('lists variables without values; behind the gate reveals one after confirming', async () => {
+  it('lists variables without values; behind the lock gate reveals one after confirming', async () => {
     await ui.renderAsync(inPanel(VaultPanel));
     await flush();
     const names = [...ui.host.querySelectorAll<HTMLElement>('.vault-row')].map((r) => r.dataset.name);
     expect(names).toEqual(['GITHUB_TOKEN', 'DB_PASS']);
     expect(ui.host.textContent).not.toContain('ghp_secret');
-    expect(ui.host.textContent).toContain(t('vault.injectOnly.badge'));
-    expect(ui.host.querySelector('.vault-access[data-access="all"]')).not.toBeNull();
-    expect(ui.host.querySelector('.vault-access[data-access="ask"]')).not.toBeNull();
-    // Without a session nothing can be revealed, edited or added.
+    // Locked: nothing can be revealed, edited or added.
     expect(off(ui.host.querySelector('[data-action="reveal"]'))).toBe(true);
     expect(off(ui.host.querySelector('[data-action="edit"]'))).toBe(true);
     expect(off(ui.host.querySelector(`button[aria-label="${t('vault.add')}"]`))).toBe(true);
     await unlock('wrong one');
     expect(ui.host.querySelector('.vault-gate .callout.error')?.textContent).toBe(t('vault.error.wrong_passphrase'));
     await unlock();
-    expect(useVault.getState().session).toBe(true);
+    expect(isVaultUnlocked(useVault.getState().status)).toBe(true);
 
     const reveal = row('GITHUB_TOKEN').querySelector<HTMLButtonElement>('[data-action="reveal"]')!;
     await act(async () => reveal.click());
@@ -175,7 +150,7 @@ describe('vault', () => {
     });
     await flush();
     const call = calls.find((c) => c.url.endsWith('/reveal'));
-    expect(call).toMatchObject({ method: 'POST', token: TOKEN });
+    expect(call).toMatchObject({ method: 'POST' });
     expect(ui.host.querySelector('.vault-value')?.textContent).toContain('ghp_secret');
 
     // Search narrows the list.
@@ -204,7 +179,7 @@ describe('vault', () => {
       act(() => void el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
       return (useMenu.getState().menu?.entries ?? []).filter(isItem);
     };
-    // Locked: what needs the session says why.
+    // Locked: what needs an unlocked vault says why.
     const locked = menuOf(row('GITHUB_TOKEN'));
     expect(locked.find((i) => i.label === t('vault.copyValue'))?.disabledReason).toEqual({ text: t('vault.needSession') });
     act(() => useMenu.setState({ menu: undefined }));
@@ -216,7 +191,6 @@ describe('vault', () => {
       t('vault.editMenu'),
       t('vault.rename'),
       t('vault.bulk.group'),
-      t('vault.bulk.access'),
       t('vault.delete'),
       t('ui.selection.select'),
     ]);
@@ -240,15 +214,10 @@ describe('vault', () => {
     delete (navigator as { clipboard?: unknown }).clipboard;
   });
 
-  it('adds a variable with its value, machines and flag', async () => {
-    useStore.setState({
-      order: ['local', 'gpu'],
-      machines: { local: { label: 'Local', kind: 'local' }, gpu: { label: 'GPU box' } } as never,
-    });
+  it('adds a variable with its value and description', async () => {
     await ui.renderAsync(inPanel(VaultPanel));
     await flush();
     await unlock();
-    // New in the panel's header.
     await act(async () => ui.host.querySelector<HTMLButtonElement>(`button[aria-label="${t('vault.add')}"]`)!.click());
     const form = document.querySelector<HTMLFormElement>('.vault-editor')!;
     const [name, value] = [...form.querySelectorAll<HTMLInputElement>('input.input')];
@@ -258,27 +227,11 @@ describe('vault', () => {
       type(value, 'sk-1');
     });
     expect(value.type).toBe('password');
-    // Chosen machines: the GPU box; inject only.
-    await act(async () => form.querySelectorAll<HTMLButtonElement>('[data-access-chooser] [role="radio"]')[1].click());
-    // The machines are a searchable choice; it lists each with its state.
-    await act(async () => form.querySelector<HTMLButtonElement>('.vault-machines-picker')!.click());
-    const rows = [...document.querySelectorAll<HTMLElement>('.picker-row')];
-    expect(rows.map((r) => r.querySelector('.picker-label')?.textContent)).toEqual(['Local', 'GPU box']);
-    expect(rows[0].textContent).toContain(t('vault.thisComputer'));
-    await act(async () => rows[1].click());
-    await act(async () =>
-      document
-        .querySelector<HTMLInputElement>('.picker-search')!
-        .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
-    );
-    expect(document.querySelector('.picker')).toBeNull();
-    expect(form.querySelector('.vault-machines-picker')?.textContent).toBe('GPU box');
-    await act(async () => form.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
     await act(async () => form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
     await flush();
     const put = calls.find((c) => c.method === 'PUT');
-    expect(put).toMatchObject({ url: '/api/p/vault/vars/OPENAI_API_KEY', token: TOKEN });
-    expect(put?.body).toEqual({ description: 'OpenAI', machines: ['gpu'], injectOnly: true, value: 'sk-1' });
+    expect(put).toMatchObject({ url: '/api/p/vault/vars/OPENAI_API_KEY' });
+    expect(put?.body).toEqual({ description: 'OpenAI', value: 'sk-1' });
     expect(document.querySelector('.vault-editor')).toBeNull();
   });
 
@@ -303,9 +256,9 @@ describe('vault', () => {
     expect(puts).toHaveLength(2);
     for (const put of puts) {
       expect(put.url).toBe('/api/p/vault/vars/DB_PASS');
-      // No new value was typed: none is sent; ask every time is no machine.
+      // No new value was typed: none is sent.
       expect(put.body).not.toHaveProperty('value');
-      expect(put.body).toMatchObject({ to: 'DATABASE_PASSWORD', machines: [] });
+      expect(put.body).toMatchObject({ to: 'DATABASE_PASSWORD' });
     }
     expect(document.querySelector('.vault-editor')).toBeNull();
   });
@@ -337,89 +290,48 @@ describe('vault', () => {
     expect(ui.host.querySelector('[data-sel-id]')).toBeNull();
   });
 
-  it('loads the requests and the vault again when the connection to the hub comes back', async () => {
+  it('loads the vault again when the connection to the hub comes back', async () => {
     useStore.setState({ connected: true });
-    await ui.renderAsync(createElement('div', null, inPanel(VaultPanel), createElement(VaultApprovals)));
+    await ui.renderAsync(createElement('div', null, inPanel(VaultPanel), createElement(VaultDialogs)));
     await flush();
     await unlock();
-    expect(useVault.getState().session).toBe(true);
+    expect(isVaultUnlocked(useVault.getState().status)).toBe(true);
     act(() => useStore.setState({ connected: false }));
-    // The hub restarted meanwhile: the session is gone, a request waits.
-    sessionGone = true;
-    pending = [{ id: 'r9', m: 'm1', tool: 'get', names: ['X'], created: '1', expires: '2' }];
+    // The hub restarted meanwhile: the vault is locked again.
+    status = { mode: 'passphrase', locked: true };
     calls = [];
     act(() => useStore.setState({ connected: true }));
     await flush();
-    expect(calls.map((c) => c.url)).toEqual(expect.arrayContaining(['/api/p/vault/requests', '/api/p/vault']));
-    expect(useVault.getState().session).toBe(false);
+    expect(calls.map((c) => c.url)).toContain('/api/p/vault');
+    expect(isVaultUnlocked(useVault.getState().status)).toBe(false);
     expect(ui.host.querySelector('[data-vault-gate="locked"]')?.getAttribute('aria-label')).toBe(t('vault.gate.unlock.title'));
-    expect(document.querySelector('[data-requests="vault"] [data-request="r9"]')).not.toBeNull();
-    // A late read still contributes r11, but both live changes win.
-    const r9 = useVault.getState().requests.r9;
-    pending.push({ ...r9, id: 'r11' });
-    let release!: () => void;
-    hold = new Promise<void>((resolve) => (release = resolve));
-    const list = loadRequests();
-    act(() => {
-      vaultMessage('m1', { type: 'resolved', id: 'r9', answer: 'deny' });
-      vaultMessage('m1', { type: 'request', request: { ...r9, id: 'r10' } });
-    });
-    await act(async () => {
-      release();
-      await list;
-    });
-    expect(Object.keys(useVault.getState().requests).sort()).toEqual(['r10', 'r11']);
-  });
-
-  it('keeps a prompt whose answer failed, and says why; drops one the hub no longer has', async () => {
-    useStore.setState({ machines: { m1: { label: 'gpu-box' } } as never });
-    await ui.renderAsync(createElement(VaultApprovals));
-    await flush();
-    const request = { id: 'r5', m: 'm1', tool: 'get', names: ['A'], created: '1', expires: '2' };
-    act(() => vaultMessage('m1', { type: 'request', request }));
-    answerError = { code: 502, error: '' };
-    await act(async () => document.querySelector<HTMLButtonElement>('[data-request="r5"] [data-answer="deny"]')!.click());
-    await flush();
-    expect(document.querySelector('[data-request="r5"] .callout.error')?.textContent).toBe(t('vault.error.failed'));
-    // Allowing without a session: the gate's refusal is said in the prompt.
-    await act(async () => openSession(PASS));
-    sessionGone = true;
-    answerError = undefined;
-    await act(async () => document.querySelector<HTMLButtonElement>('[data-request="r5"] [data-answer="once"]')!.click());
-    await flush();
-    expect(document.querySelector('[data-request="r5"] .callout.error')?.textContent).toBe(t('vault.error.vault_session'));
-    expect(useVault.getState().session).toBe(false);
-    // Answered elsewhere or expired: the prompt goes.
-    answerError = { code: 404, error: 'not_found' };
-    await act(async () => document.querySelector<HTMLButtonElement>('[data-request="r5"] [data-answer="deny"]')!.click());
-    await flush();
-    expect(document.querySelector('[data-request="r5"]')).toBeNull();
   });
 
   it('tells a check that waits for another from wrong passphrases', async () => {
     await ui.renderAsync(inPanel(VaultPanel));
     await flush();
-    sessionError = { code: 429, error: 'busy' };
+    unlockError = { code: 429, error: 'busy' };
     await unlock();
     expect(ui.host.querySelector('.vault-gate .callout.error')?.textContent).toBe(t('vault.error.busy'));
-    sessionError = { code: 429, error: 'wait' };
+    unlockError = { code: 429, error: 'wait' };
     await unlock();
     expect(ui.host.querySelector('.vault-gate .callout.error')?.textContent).toBe(t('vault.error.wait'));
     expect(t('vault.error.busy')).not.toBe(t('vault.error.wait'));
     // A key that cannot be kept in locked memory says so, not "could not".
-    sessionError = { code: 503, error: 'memory' };
+    unlockError = { code: 503, error: 'memory' };
     await unlock();
     expect(ui.host.querySelector('.vault-gate .callout.error')?.textContent).toBe(t('vault.error.memory'));
     expect(t('vault.error.memory')).not.toBe(t('vault.error.failed'));
   });
 
-  it('shows no auto-lock countdown or time of its own in the session bar', async () => {
+  it('shows no auto-lock countdown or time of its own in the unlocked bar', async () => {
     await ui.renderAsync(inPanel(VaultPanel));
     await flush();
     await unlock();
-    // One thin bar: unlocked here, and Lock.
-    const bar = ui.host.querySelector<HTMLElement>('[data-vault-gate="session"]')!;
+    // One thin bar: Unlocked, and Lock.
+    const bar = ui.host.querySelector<HTMLElement>('[data-vault-gate="unlocked"]')!;
     expect(bar).not.toBeNull();
+    expect(bar.textContent).toContain(t('vault.unlocked'));
     expect(bar.querySelector('.vault-autolock')).toBeNull();
     expect([...bar.querySelectorAll('button')].map((b) => b.textContent)).toEqual([t('vault.lock')]);
     expect(bar.textContent).not.toMatch(/\d+:\d\d/);
@@ -449,62 +361,25 @@ describe('vault', () => {
     await act(async () => ui.host.querySelector<HTMLButtonElement>('.vault-gate button[type="submit"]')!.click());
     await flush();
     expect(calls.find((c) => c.url === '/api/p/vault/passphrase')?.body).toEqual({ passphrase: 'a good long phrase' });
-    expect(useVault.getState().session).toBe(true);
+    expect(isVaultUnlocked(useVault.getState().status)).toBe(true);
     expect(passStrength('short')).toBe(0);
     expect(passStrength('longerone')).toBe(1);
     expect(passStrength('longer one')).toBe(2);
     expect(passStrength('Longer One 12!')).toBe(4);
   });
 
-  // A load that crossed the session's start (its answer, without the
-  // token, comes after the session opened) does not end it.
-  it('keeps a session a stale load says nothing of', async () => {
+  // A load that crossed the unlock (its answer, from while locked, comes
+  // after the unlock finished) does not overwrite the unlocked state.
+  it('keeps an unlock a stale load says nothing of', async () => {
     let release!: () => void;
     hold = new Promise((r) => (release = r));
     const load = loadVault();
     hold = undefined;
-    await openSession(PASS);
+    await unlockVault(PASS);
     release();
     await load;
-    expect(useVault.getState().session).toBe(true);
-    await vaultApi.reveal('GITHUB_TOKEN');
-    expect(calls.find((c) => c.url.endsWith('/reveal'))?.token).toBe(TOKEN);
-  });
-
-  it('asks for the passphrase to allow a request; denies without; closes on every page', async () => {
-    useStore.setState({ machines: { m1: { label: 'gpu-box' } } as never });
-    await ui.renderAsync(createElement(VaultApprovals));
-    await flush();
-    expect(document.querySelector('[data-requests="vault"]')).toBeNull();
-    const request = { id: 'r1', m: 'm1', tool: 'env', names: ['A', 'B'], client: 'claude', terminal: 't7', created: '1', expires: '2' };
-    act(() => pluginMessage('vault', 'm1', { type: 'request', request }));
-    const card = document.querySelector<HTMLElement>('[data-requests="vault"] [data-request="r1"]')!;
-    expect(card.textContent).toContain('claude on gpu-box asks to run a command with A, B.');
-    expect(card.textContent).toContain('t7');
-    expect(card.querySelector('[data-note="local"]')).toBeNull();
-    // Allowing needs the passphrase on a page without a session.
-    const always = card.querySelector<HTMLButtonElement>('[data-answer="always"]')!;
-    expect(always.disabled).toBe(true);
-    await act(async () => type(card.querySelector<HTMLInputElement>('input[type="password"]')!, PASS));
-    await act(async () => always.click());
-    await flush();
-    const answer = calls.find((c) => c.url === '/api/p/vault/requests/r1');
-    expect(answer).toMatchObject({ token: TOKEN, body: { answer: 'always' } });
-    expect(calls.findIndex((c) => c.url === '/api/p/vault/session')).toBeLessThan(calls.indexOf(answer!));
-    expect(document.querySelector('[data-requests="vault"]')).toBeNull();
-
-    // Denying needs no session.
-    await act(async () => endSession());
-    act(() => vaultMessage('m1', { type: 'request', request: { ...request, id: 'r4' } }));
-    await act(async () => document.querySelector<HTMLButtonElement>('[data-request="r4"] [data-answer="deny"]')!.click());
-    await flush();
-    expect(calls.find((c) => c.url === '/api/p/vault/requests/r4')?.body).toEqual({ answer: 'deny' });
-
-    // Answered on another page: the hub says it is resolved.
-    act(() => vaultMessage('m1', { type: 'request', request: { ...request, id: 'r2' } }));
-    expect(document.querySelector('[data-request="r2"]')).not.toBeNull();
-    act(() => vaultMessage('m1', { type: 'resolved', id: 'r2', answer: 'deny' }));
-    expect(document.querySelector('[data-request="r2"]')).toBeNull();
+    expect(isVaultUnlocked(useVault.getState().status)).toBe(true);
+    expect(await vaultApi.reveal('GITHUB_TOKEN')).toEqual({ value: 'ghp_secret' });
   });
 
   it('shows who asked: the process chain the agent saw, the directory, a page', async () => {
@@ -528,17 +403,16 @@ describe('vault', () => {
         result: 'allowed',
       },
     ];
-    await ui.renderAsync(createElement('div', null, inPanel(VaultPanel), createElement(VaultApprovals)));
+    await ui.renderAsync(inPanel(VaultPanel));
     await flush();
     await act(async () => ui.host.querySelector<HTMLButtonElement>('[role="tab"][data-value="log"]')!.click());
-    // Without a session the log is not asked for: the hub shows it to a
-    // session only.
+    // While locked the log is not asked for.
     expect(calls.some((c) => c.url === '/api/p/vault/log')).toBe(false);
     expect(ui.host.querySelector('.vault-entry')).toBeNull();
     expect(ui.host.textContent).toContain(t('vault.log.needsSession'));
-    await act(async () => openSession(PASS));
+    await act(async () => unlockVault(PASS));
     await flush();
-    expect(calls.find((c) => c.url === '/api/p/vault/log')?.token).toBe(TOKEN);
+    expect(calls.some((c) => c.url === '/api/p/vault/log')).toBe(true);
     const entries = [...ui.host.querySelectorAll<HTMLElement>('.vault-entry')];
     expect(entries.map((e) => e.dataset.result)).toEqual(['revealed', 'cancelled', 'allowed']);
     expect(entries[0].textContent).toContain(t('vault.log.page'));
@@ -567,14 +441,9 @@ describe('vault', () => {
     // Pages alone.
     await act(async () => options[1].click());
     expect([...ui.host.querySelectorAll<HTMLElement>('.vault-entry')].map((e) => e.dataset.result)).toEqual(['revealed']);
-    // The prompt shows the chain too.
-    const request = { id: 'r8', m: 'm1', tool: 'get', names: ['A'], client: 'claude', process: chain, created: '1', expires: '2' };
-    act(() => vaultMessage('m1', { type: 'request', request }));
-    expect(document.querySelector('[data-request="r8"] [data-meta="process"]')?.textContent).toBe('veldr-mcp (4242) ← claude (4200)');
-    act(() => vaultMessage('m1', { type: 'resolved', id: 'r8', answer: 'deny' }));
   });
 
-  it('copies a variable’s name, not its value, without a session', async () => {
+  it('copies a variable’s name, not its value, while locked', async () => {
     const writeText = vi.fn(async () => undefined);
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
     await ui.renderAsync(inPanel(VaultPanel));
@@ -587,16 +456,8 @@ describe('vault', () => {
     delete (navigator as { clipboard?: unknown }).clipboard;
   });
 
-  it('says what the local machine may read in its setup, not in every prompt', async () => {
+  it('says what the local machine may read in its setup', async () => {
     useStore.setState({ machines: { local: { label: 'This Mac', kind: 'local' } } as never, order: ['local'] });
-    await ui.renderAsync(createElement(VaultApprovals));
-    await flush();
-    act(() =>
-      vaultMessage('local', { type: 'request', request: { id: 'r3', m: 'local', tool: 'get', names: ['X'], created: '', expires: '' } }),
-    );
-    expect(document.querySelector('[data-request="r3"]')).not.toBeNull();
-    expect(document.querySelector('[data-request="r3"] [data-note="local"]')).toBeNull();
-    act(() => vaultMessage('local', { type: 'resolved', id: 'r3', answer: 'deny' }));
     await ui.renderAsync(createElement(SetupGuide));
     expect(ui.host.querySelector('[data-note="local"]')?.textContent).toBe(t('vault.localNote'));
 
@@ -629,9 +490,9 @@ describe('vault', () => {
   });
 
   it('keeps variable names separate and hides raw failures across the app', () => {
-    const session = new VaultError('vault_session');
-    expect(session).toBeInstanceOf(ApiError);
-    expect([session.code, session.message, session.variable]).toEqual(['vault_session', 'vault_session', undefined]);
+    const locked = new VaultError('vault_locked');
+    expect(locked).toBeInstanceOf(ApiError);
+    expect([locked.code, locked.message, locked.variable]).toEqual(['vault_locked', 'vault_locked', undefined]);
     expect(new VaultError('invalid', 'bad', 'A').variable).toBe('A');
     const unknown = new VaultError('no_such_code', 'secret detail');
     expect(hostErrorText(unknown)).toBe(t('vault.error.failed'));
@@ -650,8 +511,6 @@ describe('vault', () => {
     expect(errorText(e('not_found', 'group'))).toBe(t('vault.error.group_not_found'));
     expect(errorText(e('not_found', 'preset'))).toBe(t('vault.error.preset_not_found'));
     expect(errorText(e('not_found', 'authenticator'))).toBe(t('vault.error.authenticator_not_found'));
-    expect(errorText(e('not_found', 'exemption'))).toBe(t('vault.error.exemption_not_found'));
-    expect(errorText(e('not_found', 'request'))).toBe(t('vault.error.request_not_found'));
     expect(errorText(e('exists'))).toBe(t('vault.error.exists'));
     expect(errorText(e('exists', 'group'))).toBe(t('vault.error.group_exists'));
     expect(errorText(e('exists', 'preset'))).toBe(t('vault.error.preset_exists'));
@@ -666,7 +525,7 @@ describe('vault', () => {
     const first = loadVault();
     hold = undefined;
     // Newer load sees an updated variable list.
-    mockVariables.push({ name: 'NEW_VAR', description: '', machines: ['*'], injectOnly: false, created: '', updated: '' });
+    mockVariables.push({ name: 'NEW_VAR', description: '', created: '', updated: '' });
     await loadVault();
     expect(useVault.getState().variables.map((v) => v.name)).toContain('NEW_VAR');
     // Stale first load now resolves with old snapshot -> must be discarded.

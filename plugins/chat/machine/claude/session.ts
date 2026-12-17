@@ -24,11 +24,13 @@ import {
 } from '../../../../backend/shared/proto/chatproto/index.ts';
 import { Resolver } from '../../../../backend/machine/agents/sessions.ts';
 import type { PromptParams, RewindParams, RewindResult, Session, Sink, StartParams } from '../adapter.ts';
+import { SessionLifecycle } from '../session-lifecycle.ts';
 import { firstOf, slashCommands } from './config.ts';
 import { badRequest } from './content.ts';
 import { SessionControls } from './controls.ts';
 import { titleOf } from './history.ts';
 import { isObj, str } from './items.ts';
+import { ClaudeTurnLifecycle } from './lifecycle.ts';
 import type { SdkModule } from './load.ts';
 import { MessageHandler } from './messages.ts';
 import { DENY_UNASKED, decide, permissionKind } from './permissions.ts';
@@ -80,23 +82,18 @@ export class ClaudeSession implements Session {
   /** The Agent SDK, loaded at run time (load.ts). */
   private readonly sdk: SdkModule;
 
-  /** The run now; restarting: it is being replaced, which restartAbort
-   * calls off. */
+  /** The run now. */
   private run: Run | null = null;
-  private restarting = false;
-  private restartAbort: AbortController | null = null;
-  private closing = false;
-  private ended = false;
+  /** Authoritative session lifecycle (live / restarting / closing / ended). */
+  private readonly session = new SessionLifecycle();
+  /** Authoritative single-turn lifecycle + interrupt handoff guard. */
+  private readonly turn = new ClaudeTurnLifecycle();
   /** The program loads the project's own settings. */
   private trusted = false;
   /** The session's title stated last (readTitle). */
   private title = '';
   private titleTimers = new Set<ReturnType<typeof setTimeout>>();
 
-  /** A turn runs; turnSeen: the program confirmed entering this turn (guards
-   * against a stale session_state_changed idle from the previous turn). */
-  private inTurn = false;
-  private turnSeen = false;
   private turnEndWaiters: Array<() => void> = [];
   /** This session was resumed or a turn has started: initialize alone
    * makes no conversation for --resume to load. */
@@ -126,15 +123,15 @@ export class ClaudeSession implements Session {
 
     this.controls = new SessionControls(
       {
+        session: this.session,
         startOptions: p.options,
         defaultMode: p.settings.defaultModes?.[p.kind] ?? p.settings.defaultMode,
         contextWindowTokens: p.settings.contextWindowTokens,
         effectiveModel: p.claudeHarness?.effectiveModel,
         log: this.log,
-        isClosed: () => this.ended || this.closing,
         launchedFull: () => this.launchedFull,
         allowFull: () => this.allowFull(),
-        isBusy: () => this.inTurn || this.waiting > 0 || this.prompts.isInterrupting,
+        isBusy: () => this.isBusy(),
         current: () => this.current(),
         call: (run, what, f, signal) => this.call(run, what, f, signal),
         update: (fn) => this.sink.update(fn),
@@ -143,16 +140,15 @@ export class ClaudeSession implements Session {
       p.options,
     );
     this.tasks = new TaskTracker({
+      turn: this.turn,
       emit: (ev) => this.emit(ev),
       update: (fn) => this.sink.update(fn),
-      inTurn: () => this.inTurn,
     });
     this.prompts = new PromptManager({
       cwd: p.cwd,
+      session: this.session,
+      turn: this.turn,
       sessionId: () => this._id,
-      inTurn: () => this.inTurn,
-      canDrain: () => !this.ended && !this.closing && !this.restarting,
-      isClosed: () => this.ended || this.closing,
       activeRun: () => this.run,
       current: () => this.current(),
       call: (run, what, f, signal) => this.call(run, what, f, signal),
@@ -165,7 +161,7 @@ export class ClaudeSession implements Session {
       markUsageStale: () => this.messages.markUsageStale(),
     });
     this.messages = new MessageHandler({
-      turnSeen: () => this.turnSeen,
+      turn: this.turn,
       tasks: this.tasks,
       emit: (ev) => this.emit(ev),
       update: (fn) => this.sink.update(fn),
@@ -191,7 +187,7 @@ export class ClaudeSession implements Session {
 
   /** Whether this session has an active query that can answer control requests. */
   canQuery(): boolean {
-    return !this.ended && !this.closing && !this.restarting && !!this.run && !this.run.silent;
+    return this.session.isLive && !!this.run && !this.run.silent;
   }
 
   /** Fetches supported models from the live query and refreshes config options. */
@@ -206,7 +202,7 @@ export class ClaudeSession implements Session {
   }
 
   get pid(): number {
-    if (this.ended || !this.run?.spawn) return 0;
+    if (this.session.isEnded || !this.run?.spawn) return 0;
     return this.run.spawn.pid;
   }
 
@@ -217,7 +213,11 @@ export class ClaudeSession implements Session {
 
   /** A turn runs (tests). */
   get turnRuns(): boolean {
-    return this.inTurn;
+    return this.turn.isActive;
+  }
+
+  private isBusy(): boolean {
+    return this.turn.isBusy || this.waiting > 0;
   }
 
   /** Counts what is passed over, and logs its kind once. */
@@ -257,7 +257,7 @@ export class ClaudeSession implements Session {
     try {
       await this.setup(run, init, wantFull, signal);
     } catch (e) {
-      this.closing = true;
+      this.session.beginClose();
       run.spawn?.killNow();
       await this.done;
       throw e;
@@ -291,7 +291,7 @@ export class ClaudeSession implements Session {
       canUseTool: (r, req, sig) => this.canUseTool(r, req, sig),
     });
     run.q = startQuery(this.sdk, { prompt: run.prompts, options });
-    if (!this.restarting) this.run = run;
+    if (!this.session.isRestarting) this.run = run;
     this.launchedFull = allowBypass;
     void this.consume(run);
     try {
@@ -332,9 +332,7 @@ export class ClaudeSession implements Session {
       void run.spawn.stop();
       await run.spawn.ended;
     }
-    run.err = exitError(run, Code.Ended);
-    run.over = true;
-    run.resolveDone();
+    run.finish(exitError(run, Code.Ended));
     this.finish(run, run.err);
   }
 
@@ -382,8 +380,8 @@ export class ClaudeSession implements Session {
 
   /** The run now; an error when the session ended or is being restarted. */
   private current(): Run {
-    if (this.ended || !this.run) throw gone();
-    if (this.restarting) throw perr(Code.Busy, 'claude: the agent is being restarted');
+    if (this.session.isEnded || !this.run) throw gone();
+    if (this.session.isRestarting) throw perr(Code.Busy, 'claude: the agent is being restarted');
     // Its output ended: it is about to end the session.
     if (this.run.silent) throw gone();
     return this.run;
@@ -392,19 +390,20 @@ export class ClaudeSession implements Session {
   /** Ends the session after its run ended: err is why, none after close().
    * A turn that ran fails, the queued messages are withdrawn. */
   private finish(run: Run, err: ChatError | undefined): void {
-    if (this.ended || run !== this.run || this.restarting) return;
-    this.ended = true;
-    if (this.closing) err = undefined;
+    if (this.session.isEnded || run !== this.run || this.session.isRestarting) return;
+    const res = this.session.finish(err);
+    if (!res.changed) return;
+    const finalErr = res.error;
     this.prompts.cancelAllOnFinish();
     this.tasks.clearTasks();
-    const e = err ?? gone().error;
+    const e = finalErr ?? gone().error;
     const error: ChatError = { code: Code.Ended, message: e.message };
     if (e.stderr) error.stderr = e.stderr;
     this.endTurn({ t: EventType.Turn, state: TurnState.Error, error });
     for (const w of this.turnEndWaiters.splice(0)) w();
     for (const t of this.titleTimers) clearTimeout(t);
     this.titleTimers.clear();
-    this.resolveDone(err);
+    this.resolveDone(finalErr);
   }
 
   /** Ends a run that is the session's and is over already (its messages
@@ -416,8 +415,7 @@ export class ClaudeSession implements Session {
   // ---- turns & title ----
 
   private startTurn(): void {
-    this.inTurn = true;
-    this.turnSeen = false;
+    this.turn.begin();
     this.messages.onTurnStart();
     this.hasConversation = true;
     this.emit({ t: EventType.Turn, state: TurnState.Start });
@@ -426,15 +424,16 @@ export class ClaudeSession implements Session {
   /** Starts a turn unless one runs: the program works (a message it took, a
    * background task's notification). */
   private ensureTurn(): void {
-    if (!this.inTurn) this.startTurn();
-    this.turnSeen = true;
+    if (this.turn.confirm()) {
+      this.messages.onTurnStart();
+      this.hasConversation = true;
+      this.emit({ t: EventType.Turn, state: TurnState.Start });
+    }
   }
 
   private endTurn(ev: Event): void {
-    if (!this.inTurn) return;
+    if (!this.turn.end()) return;
     this.prompts.clearCompletedOnTurnEnd();
-    this.inTurn = false;
-    this.turnSeen = false;
     this.messages.resetStream();
     this.tasks.endForeground();
     this.emit(ev);
@@ -445,7 +444,7 @@ export class ClaudeSession implements Session {
 
   /** Waits until the running turn ends (or returns immediately if idle). */
   private waitTurnEnd(signal: AbortSignal): Promise<void> {
-    if (!this.inTurn) return Promise.resolve();
+    if (!this.turn.isActive) return Promise.resolve();
     return orAbort(
       new Promise<void>((resolve) => {
         this.turnEndWaiters.push(resolve);
@@ -468,14 +467,14 @@ export class ClaudeSession implements Session {
   /** States the session's title its transcript has (the user's own before
    * the one Claude Code made) when it is another than the one stated last. */
   async readTitle(): Promise<void> {
-    if (this.ended || this.closing) return;
+    if (this.session.isStopping) return;
     let title: string;
     try {
       title = await titleOf(this.resolver, this.id);
     } catch {
       return;
     }
-    if (title === '' || this.ended) return;
+    if (title === '' || this.session.isEnded) return;
     const changed = title !== this.title;
     this.title = title;
     if (changed) this.sink.update((c) => (c.title = title));
@@ -538,12 +537,11 @@ export class ClaudeSession implements Session {
     },
     signal: AbortSignal,
   ): Promise<void> {
-    if (this.ended || this.closing || !this.run) throw gone();
-    if (this.inTurn || this.waiting > 0 || this.restarting || this.prompts.isInterrupting) throw busy();
-    const ac = new AbortController();
-    const sig = AbortSignal.any([signal, ac.signal]);
-    this.restarting = true;
-    this.restartAbort = ac;
+    if (this.session.isStopping || !this.run) throw gone();
+    if (this.session.isRestarting || this.isBusy()) throw busy();
+    const started = this.session.beginRestart();
+    if (!started.ok) throw started.reason === 'restarting' ? busy() : gone();
+    const sig = AbortSignal.any([signal, started.abort.signal]);
     const old = this.run;
     if (opts.notice) this.notice(opts.notice.name, opts.notice.params);
 
@@ -576,24 +574,24 @@ export class ClaudeSession implements Session {
       } catch (e) {
         err = e;
       }
-    this.restartAbort = null;
-    if (launched && this.closing) {
+    if (launched && this.session.isClosing) {
       // Closed meanwhile: the new program goes too, and with it the session.
       this.run = launched.run;
-      this.restarting = false;
+      this.session.completeRestart();
       void launched.run.spawn?.stop();
       this.finishOver(launched.run);
       throw gone();
     }
     if (!launched) {
       // No program: the session ends.
-      this.restarting = false;
-      if (this.closing) err = gone();
+      const closing = this.session.isClosing;
+      this.session.completeRestart();
+      if (closing) err = gone();
       this.finish(old, asError(err, Code.Ended));
       throw err;
     }
     this.run = launched.run;
-    this.restarting = false;
+    this.session.completeRestart();
     this.finishOver(launched.run);
     try {
       await this.setup(launched.run, launched.init, opts.forceFull, sig);
@@ -602,7 +600,7 @@ export class ClaudeSession implements Session {
       throw e;
     }
     // Closed while it was set up: the session ends with its program.
-    if (this.closing) throw gone();
+    if (this.session.isClosing) throw gone();
   }
 
   /** Rewinds an idle session to just before the named message/turn boundary,
@@ -610,7 +608,7 @@ export class ClaudeSession implements Session {
   async rewind(p: RewindParams, signal: AbortSignal): Promise<RewindResult> {
     const run = this.current();
     signal.throwIfAborted();
-    if (this.inTurn || this.waiting > 0 || this.prompts.isInterrupting) throw busy();
+    if (this.isBusy()) throw busy();
     if (p.restoreFiles) {
       if (!p.userMessageId) throw badRequest('rewindFiles requires userMessageId');
       const rw = await this.call(run, 'rewind_files', (q) => q.rewindFiles(p.userMessageId!), signal);
@@ -656,7 +654,7 @@ export class ClaudeSession implements Session {
     let refused: unknown;
     await this.call(run, 'stop_task', (q) => q.stopTask(taskId).catch((e: unknown) => void (refused = e)), signal);
     if (refused === undefined) return;
-    if (run.silent || this.ended) throw gone();
+    if (run.silent || this.session.isEnded) throw gone();
     this.log(`claude: stop_task ${JSON.stringify(taskId)} refused (${messageOf(refused)}); the task is no longer running`);
     this.tasks.taskEnded(taskId);
   }
@@ -665,13 +663,12 @@ export class ClaudeSession implements Session {
    * SIGTERM and SIGKILL if it takes too long. When signal ends first, the
    * group is killed at once. */
   async close(signal: AbortSignal): Promise<void> {
-    this.closing = true;
-    this.restartAbort?.abort();
+    this.session.beginClose();
     const run = this.run;
     if (!run) return;
     void run.spawn?.stop();
     if (!signal.aborted) await Promise.race([this.done, new Promise((r) => signal.addEventListener('abort', r, { once: true }))]);
-    if (!this.ended) {
+    if (!this.session.isEnded) {
       run.spawn?.killNow();
       if (this.run !== run) this.run?.spawn?.killNow();
     }

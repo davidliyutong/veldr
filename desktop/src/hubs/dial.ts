@@ -2,9 +2,7 @@
 // and close-reason classification helpers.
 import { spawn } from 'node:child_process';
 import tls from 'node:tls';
-import { HUB_BIN, validInstance } from '../../../backend/shared/lib/brand';
-import { UNSET_FOREIGN_RUNTIME_VARS } from '../../../backend/shared/lib/bunenv';
-import { remoteSh, shQuote, sshControlArgs, type HublinkSession, type Transport } from '../../../backend/shared/proto/hublink/index';
+import { remoteHubCommand, sshHubArgs, type HublinkSession, type Transport } from '../../../backend/shared/proto/hublink/index';
 // The WSS client directly: the transports' barrel pulls in WebRTC.
 import { connectWssTransport, WssTransportError } from '../../../backend/shared/proto/hublink-transports/wss';
 import { isValidSpkiPin, isValidWssHubUrl, type KnownHubAddress } from '@workspace/desktop-contract';
@@ -130,18 +128,12 @@ export async function dialWss(address: Extract<KnownHubAddress, { kind: 'wss' }>
 
 /** Builds the remote POSIX shell script running `<slug> pair [--instance X]`. */
 export function remotePairCommand(opts: { bin?: string; instance?: string } = {}): string {
-  const bin = opts.bin ?? HUB_BIN;
-  if (!bin || /[\0\r\n]/.test(bin)) throw new Error('invalid remote pair binary');
-  const instance = opts.instance ?? '';
-  if (!validInstance(instance)) throw new Error(`invalid instance name: ${instance}`);
-  const cmd = instance ? `exec ${shQuote(bin)} pair --instance ${shQuote(instance)}` : `exec ${shQuote(bin)} pair`;
-  return `${UNSET_FOREIGN_RUNTIME_VARS}; ${cmd}`;
+  return remoteHubCommand('pair', opts);
 }
 
 /** Builds the argv list passed to system `ssh` for `<slug> pair [--instance X]`. */
 export function sshPairArgs(opts: { target: string; instance?: string; controlDir?: string; bin?: string }): string[] {
-  if (!opts.target || /[\0\r\n]/.test(opts.target)) throw new Error('invalid ssh target');
-  return ['-T', ...sshControlArgs({ controlDir: opts.controlDir }), '--', opts.target, remoteSh(remotePairCommand(opts))];
+  return sshHubArgs('pair', { target: opts.target, instance: opts.instance, controlDir: opts.controlDir, bin: opts.bin });
 }
 
 /** Default runner executing system `ssh` `<slug> pair` with `{ pubkey, name, deviceClass }` on stdin. */

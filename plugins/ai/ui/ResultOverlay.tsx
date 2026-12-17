@@ -38,14 +38,14 @@ import { fixedInSettings, openTaskSettings, sourceLabel } from './api';
 export function ResultOverlay() {
   const overlay = useAi((s) => s.overlay);
   if (typeof document === 'undefined') return null;
-  return <Presence value={overlay?.open ? overlay : undefined}>{(o) => <ResultCard overlay={o} />}</Presence>;
+  return <Presence value={overlay}>{(o) => <ResultCard overlay={o} />}</Presence>;
 }
 
 /** Moves the result into a pane of the machine shown, beside the focused
  * pane, and closes the card; false when no machine is shown. */
 export function pinResult(overlay: OverlayState): boolean {
   const m = useStore.getState().machineId;
-  if (!m || !overlay.result) return false;
+  if (!m || overlay.status !== 'ready' || !overlay.result) return false;
   const id = L.newId();
   const lang = overlay.task === 'translate' ? overlay.targetLanguage : undefined;
   const kept = keepPinned(m, id, {
@@ -71,6 +71,37 @@ export function pinResult(overlay: OverlayState): boolean {
 function handEntries(result: string, m: string | undefined): MenuEntry[] {
   const item = commandItem('agent.handTo', [{ kind: 'textSelection', m: m ?? '', text: result }]);
   return item.submenu ?? [{ label: item.label, disabled: true, ...(item.disabledReason ? { disabledReason: item.disabledReason } : {}) }];
+}
+
+function renderOverlayBody(overlay: OverlayState, plain: boolean) {
+  switch (overlay.status) {
+    case 'running':
+      return (
+        <div className="ai-overlay-status muted">
+          <Spinner /> {t('ai.running')}
+        </div>
+      );
+    case 'cancelled':
+      return <div className="ai-overlay-status muted">{t('ai.cancelled')}</div>;
+    case 'error':
+      return (
+        <div className="ai-overlay-error" role="alert">
+          {overlay.error}
+          {fixedInSettings(overlay.errorCode) && (
+            <button type="button" className="sm" onClick={() => openTaskSettings(overlay.task)}>
+              {t('ai.setup')}
+            </button>
+          )}
+        </div>
+      );
+    case 'ready':
+      if (!overlay.result) return null;
+      return plain ? (
+        <pre className="ai-overlay-plain">{overlay.result}</pre>
+      ) : (
+        <Markdown text={overlay.result} variant="compact" className="ai-overlay-md" />
+      );
+  }
 }
 
 function ResultCard({ overlay }: { overlay: OverlayState }) {
@@ -103,7 +134,9 @@ function ResultCard({ overlay }: { overlay: OverlayState }) {
 
   const title = t(overlay.task === 'explain' ? 'ai.explain.title' : 'ai.translate.title');
   const plain = !resultIsMarkdown(overlay);
-  const source = sourceLabel(overlay.provider, overlay.model, overlay.fallback);
+  const isRunning = overlay.status === 'running';
+  const readyResult = overlay.status === 'ready' && overlay.result ? overlay.result : undefined;
+  const source = overlay.status === 'ready' ? sourceLabel(overlay.provider, overlay.model, overlay.fallback) : '';
 
   // A portal whose React parent is the status bar: a right click in it
   // stays here (the browser's menu: copy the result), never the bar's menu.
@@ -135,23 +168,23 @@ function ResultCard({ overlay }: { overlay: OverlayState }) {
             />
           )}
           <span className="spacer" />
-          {overlay.result && <CopyButton text={overlay.result} data-ai-result-action="copy" />}
+          {readyResult && <CopyButton text={readyResult} data-ai-result-action="copy" />}
           <IconButton
             icon={RefreshCw}
             label={t('ai.result.regenerate')}
-            disabledReason={overlay.loading ? 'running' : undefined}
+            disabledReason={isRunning ? 'running' : undefined}
             onPress={() => regenerate()}
             data-ai-result-action="regenerate"
           />
-          {overlay.result && (
+          {readyResult && (
             <MenuButton
               icon={MessageSquareShare}
               label={t('ai.result.handToAgent')}
-              entries={() => handEntries(overlay.result!, machine)}
+              entries={() => handEntries(readyResult, machine)}
               data-ai-result-action="hand"
             />
           )}
-          {overlay.result && (
+          {readyResult && (
             <IconButton
               icon={SquareArrowOutUpLeft}
               label={t('ai.result.pinAsPane')}
@@ -163,38 +196,15 @@ function ResultCard({ overlay }: { overlay: OverlayState }) {
           <IconButton icon={X} label={t('ai.close')} onPress={closeOverlay} data-ai-result-action="close" />
         </div>
         <div className="ai-overlay-body" {...selectScope}>
-          {overlay.loading && (
-            <div className="ai-overlay-status muted">
-              <Spinner /> {t('ai.running')}
-            </div>
-          )}
-          {!overlay.loading && overlay.cancelled && !overlay.result && !overlay.error && (
-            <div className="ai-overlay-status muted">{t('ai.cancelled')}</div>
-          )}
-          {overlay.error && (
-            <div className="ai-overlay-error" role="alert">
-              {overlay.error}
-              {fixedInSettings(overlay.errorCode) && (
-                <button type="button" className="sm" onClick={() => openTaskSettings(overlay.task)}>
-                  {t('ai.setup')}
-                </button>
-              )}
-            </div>
-          )}
-          {overlay.result &&
-            (plain ? (
-              <pre className="ai-overlay-plain">{overlay.result}</pre>
-            ) : (
-              <Markdown text={overlay.result} variant="compact" className="ai-overlay-md" />
-            ))}
+          {renderOverlayBody(overlay, plain)}
         </div>
-        {(overlay.loading || source) && (
+        {(isRunning || source) && (
           <div className="ai-overlay-foot">
             <Tooltip content={source ? t('ai.generatedBy', { source }) : undefined}>
               <span className="muted small ellipsis">{source}</span>
             </Tooltip>
             <span className="spacer" />
-            {overlay.loading && (
+            {isRunning && (
               <button type="button" className="ghost sm" onClick={cancelOverlay}>
                 {t('ai.cancel')}
               </button>

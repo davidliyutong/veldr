@@ -10,6 +10,7 @@ import {
   type InspectionRequest,
   type InspectionView,
   type InspectionOutput,
+  type PluginChoice,
 } from '../packages/desktop-contract/src/contract/inspection.ts';
 
 // receive() validates the operation and target before settling the call.
@@ -30,7 +31,12 @@ export function locateView(snapshot: Results['layout.read'], selector: Inspectio
   if (matches.length > 1) return { status: 'ambiguous' } as const;
   const [pane] = matches;
   if (!pane?.rect) return { status: 'missing' } as const;
-  return { status: 'found', target: snapshot.target, index: pane.index, rect: pane.rect } as const;
+  return {
+    status: 'found',
+    target: snapshot.target,
+    index: pane.index,
+    rect: pane.rect,
+  } as const;
 }
 
 // A selected panel can be covered or pinned to a different workspace.
@@ -150,7 +156,7 @@ export function layoutClient(stdout: Readable, stdin: Writable) {
       }
     });
   }
-  function atTarget<Op extends Exclude<InspectionRequest['op'], 'window.list'>>(op: Op) {
+  function atTarget<Op extends Exclude<InspectionRequest['op'], 'window.list' | 'plugins.apply'>>(op: Op) {
     return ({ window, revision }: { window: string; revision: number }) => request({ op, window, revision });
   }
   return {
@@ -158,12 +164,16 @@ export function layoutClient(stdout: Readable, stdin: Writable) {
     capabilities: atTarget('window.capabilities'),
     read: atTarget('layout.read'),
     readPaneActivity: atTarget('panes.activity'),
-    applyPluginSwitch: atTarget('plugins.apply'),
+    applyPluginSwitch: ({ window, revision }: { window: string; revision: number }, plugin: PluginChoice) =>
+      request({ op: 'plugins.apply', window, revision, plugin }),
     listPlugins: atTarget('plugins.list'),
     showSidebar: atTarget('sidebar.show'),
     capture: atTarget('window.capture'),
     sample: atTarget('performance.sample'),
     close: () => end('closed'),
     closeReason: () => (state.kind === 'closed' ? state.reason : undefined),
-  } satisfies ClientOperations & { close: () => void; closeReason: () => CloseReason | undefined };
+  } satisfies ClientOperations & {
+    close: () => void;
+    closeReason: () => CloseReason | undefined;
+  };
 }

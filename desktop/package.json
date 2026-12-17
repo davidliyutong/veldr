@@ -10,8 +10,8 @@
     "start": "electron .",
     "typecheck": "tsc --noEmit",
     "test": "node test.mjs",
-    "format": "prettier --config .prettierrc.json --write src build.mjs test.mjs junit-reporter.mjs electron-builder.cjs helper/build.mjs \"../packages/{desktop-contract,input}/src/**/*.ts\"",
-    "format:check": "prettier --config .prettierrc.json --check src build.mjs test.mjs junit-reporter.mjs electron-builder.cjs helper/build.mjs \"../packages/{desktop-contract,input}/src/**/*.ts\""
+    "format": "prettier --config .prettierrc.json --write src build.mjs test.mjs junit-reporter.mjs electron-builder.cjs helper/build.mjs \"../packages/{desktop-contract,input}/src/**/*.ts\" \"../plugins/*/desktop/**/*.ts\"",
+    "format:check": "prettier --config .prettierrc.json --check src build.mjs test.mjs junit-reporter.mjs electron-builder.cjs helper/build.mjs \"../packages/{desktop-contract,input}/src/**/*.ts\" \"../plugins/*/desktop/**/*.ts\""
   },
   "devDependencies": {
     "@types/node": "26.6.6",

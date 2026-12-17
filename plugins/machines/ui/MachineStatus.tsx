@@ -1,7 +1,7 @@
 import { Copy, Square } from 'lucide-react';
 import { connectionActions, coreActions } from './connectionActions';
 import { t } from '@host/i18n';
-import { backendText, failureText, machineCodeText, machineStatusLabel, type MachineState } from '@host/machine';
+import { backendText, failureText, isMachineRetrying, machineCodeText, machineStatusLabel, type MachineState } from '@host/machine';
 import { useStore } from '@host/windowState';
 import { useCoreBusy } from './coreActivity';
 import { ActionBar, copyWithFeedback, HoverCard, IconButton, Tooltip, useTask } from '@workspace/ui';
@@ -52,7 +52,7 @@ export function MachineStatus({ m, backendError }: { m: MachineState; backendErr
           )
         }
       />
-      {m.status === 'error' && m.retrying && <div className="small">{t('machine.retrying')}</div>}
+      {isMachineRetrying(m) && <div className="small">{t('machine.retrying')}</div>}
       {m.code && <div className="small">{machineCodeText(m.code)}</div>}
       {m.failure && <div className="small">{failureText(m.failure)}</div>}
       {m.error && (

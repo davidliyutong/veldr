@@ -15,10 +15,26 @@
 // (unknown) without forwarding it. A line is read as hostile (it holds what
 // the agent read): checked whole, decoded only in the members needed.
 import { createHash } from 'node:crypto';
-import { RE2JS } from 're2js';
 import { Notice, QueueOp, Transcript, Turn, type TranscriptEvent } from '#shared/proto/agentproto/index.ts';
-import { MAX_BLOCKS, MAX_ITEMS, MAX_TITLE, cutMiddle, cutText, imageBlock, setMeta, type LineOut, type Obj } from './events.ts';
+import {
+  MAX_BLOCKS,
+  MAX_ITEMS,
+  cutText,
+  exitCode,
+  first,
+  imageBlock,
+  isObj,
+  pickTitle,
+  plain,
+  planEntries,
+  setMeta,
+  sval,
+  type LineOut,
+  type Obj,
+} from './events.ts';
 import { elements, member, memberString, pick, unquote, valid, wellFormed } from './json.ts';
+
+export { exitCode, plain };
 
 // ---- the members of a line, each of its type ----
 
@@ -713,19 +729,10 @@ function claudeStop(reason: string): string {
 /** Whether a content block's type is a thought's. */
 const thinking = (typ: string) => typ === 'thinking' || typ === 'redacted_thinking';
 
-/** The update of a message's or a thought's text. */
-function chunk(o: LineOut, kind: string, text: string, messageId: string): Obj {
-  const [s, cut] = o.text(text);
-  const u: Obj = { sessionUpdate: kind, content: { type: 'text', text: s } };
-  if (messageId !== '') u.messageId = messageId;
-  if (cut) setMeta(u, 'truncated', true);
-  return u;
-}
-
 function claudeBlockEvents(m: Message, b: Block, o: LineOut): void {
   switch (b.type) {
     case 'text': {
-      const u = chunk(o, 'agent_message_chunk', b.text, m.id);
+      const u = o.chunk('agent_message_chunk', b.text, m.id);
       if (m.model !== '') setMeta(u, 'model', m.model);
       o.update(u);
       break;
@@ -733,10 +740,10 @@ function claudeBlockEvents(m: Message, b: Block, o: LineOut): void {
     case 'thinking':
       // Claude Code keeps the thinking's text hidden (empty): the view shows
       // that the agent thought.
-      o.update(chunk(o, 'agent_thought_chunk', b.thinking, m.id));
+      o.update(o.chunk('agent_thought_chunk', b.thinking, m.id));
       break;
     case 'redacted_thinking':
-      o.update(chunk(o, 'agent_thought_chunk', '', m.id));
+      o.update(o.chunk('agent_thought_chunk', '', m.id));
       break;
     case 'image': {
       const u: Obj = { sessionUpdate: 'agent_message_chunk', content: imageBlock() };
@@ -782,9 +789,6 @@ const TOOL_KINDS: Readonly<Record<string, string>> = {
   ExitPlanMode: 'switch_mode',
 };
 
-const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
-const sval = (v: unknown): string => (typeof v === 'string' ? v : '');
-
 /** A tool call's title: what it acts on, as its input says; else the
  * tool's name. */
 function claudeTitle(name: string, input: Obj): string {
@@ -806,11 +810,7 @@ function claudeTitle(name: string, input: Obj): string {
     Task: ['description'],
     Agent: ['description'],
   };
-  for (const k of Object.hasOwn(keys, name) ? keys[name] : []) {
-    const s = sval(input[k]).trim();
-    if (s !== '') return cutText(s, MAX_TITLE)[0];
-  }
-  return name;
+  return pickTitle(input, Object.hasOwn(keys, name) ? keys[name]! : [], name, false);
 }
 
 function claudeToolUse(b: Block, o: LineOut): void {
@@ -842,12 +842,6 @@ function claudeToolUse(b: Block, o: LineOut): void {
   o.update(u);
 }
 
-/** The first of m's members that is there and not null. */
-function first(m: Obj, ...keys: string[]): unknown {
-  for (const k of keys) if (Object.hasOwn(m, k) && m[k] !== null && m[k] !== undefined) return m[k];
-  return undefined;
-}
-
 /** What a tool call's input shows before it runs: the change of an Edit,
  * MultiEdit or Write as diffs (a Write's old text is not known: null, as a
  * new file's), the plan of an ExitPlanMode; undefined for another tool. */
@@ -875,23 +869,6 @@ function claudeInputContent(name: string, input: Obj, u: Obj, o: LineOut): Obj[]
       break;
   }
   return undefined;
-}
-
-/** The entries of a plan from a list of items whose text is in key;
- * undefined for no list. */
-function planEntries(items: unknown, key: string, o: LineOut): Obj[] | undefined {
-  if (!Array.isArray(items)) return undefined;
-  const entries: Obj[] = [];
-  for (const it of items.slice(0, MAX_ITEMS)) {
-    if (!isObj(it)) continue;
-    let status = sval(it.status);
-    if (!['pending', 'in_progress', 'completed'].includes(status)) status = 'pending';
-    if (it.completed === true) status = 'completed';
-    let priority = sval(it.priority);
-    if (!['high', 'medium', 'low'].includes(priority)) priority = 'medium';
-    entries.push({ content: o.text(sval(it[key]))[0], status, priority });
-  }
-  return entries;
 }
 
 /** The text of a tool result's content (a string or blocks) and how many
@@ -1062,36 +1039,8 @@ function claudeToolResult(b: Block, res: Value | undefined, o: LineOut): void {
     }
   }
   if (!content) {
-    const [sample, cut] = cutMiddle(text, o.lim.tool * 4);
-    if (cut) setMeta(u, 'truncated', true);
-    content = o.output(u, plain(sample));
-    for (let i = 0; i < Math.min(images, MAX_ITEMS); i++) (content ??= []).push({ type: 'content', content: imageBlock() });
+    content = o.plainOutput(u, text, images);
   }
   if (content) u.content = content;
   o.update(u);
-}
-
-// ---- text ----
-
-/** Terminal escape sequences (CSI, OSC), as RE2 reads them. */
-const ANSI = RE2JS.compile('\\x1b\\[[0-9;?]*[ -/]*[@-~]|\\x1b\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)');
-
-/** s without terminal escape sequences. */
-export function plain(s: string): string {
-  return s.includes('\x1b') ? ANSI.matcher(s).replaceAll('') : s;
-}
-
-/** The exit code an error result states: Claude Code's "Exit code N", and
- * "Exit code: N" and "Process exited with code N" (RE2: \s is ASCII space,
- * $ ends a line only at "\n"). */
-const EXIT_CODE = RE2JS.compile('(?m)^(?:Error: )?(?:Exit code:? |Process exited with code )(-?\\d+)\\s*$');
-
-/** The exit code the first lines of a command's output state; null for
- * none. */
-export function exitCode(s: string): number | null {
-  const [head] = cutText(s, 512);
-  const m = EXIT_CODE.matcher(head);
-  if (!m.find()) return null;
-  const n = Number(m.group(1));
-  return Number.isSafeInteger(n) && n >= -(2 ** 63) && n < 2 ** 63 ? n : null;
 }

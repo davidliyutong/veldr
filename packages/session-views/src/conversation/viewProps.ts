@@ -25,6 +25,9 @@ export interface ConversationExtras {
   /** Show focus-instructions input and confirmation before compacting from the
    * context ring popover (chat.compactOptions; off by default). */
   compactOptions?: boolean;
+  /** Whether the Model Pricing plugin is enabled (defaults to true). When
+   * false, session cost is displayed as Unknown instead of a currency amount. */
+  pricingEnabled?: boolean;
   /** Fork the conversation up to `upToSeq` (or its end when omitted) (#6). */
   onFork?(upToSeq?: number): void | Promise<void>;
   /** Opens a side chat (`/btw`): a fork of the conversation through its
@@ -59,6 +62,9 @@ export interface ComposerExtras {
   /** Show focus-instructions input and confirmation before compacting from the
    * context ring popover (chat.compactOptions; off by default). */
   compactOptions?: boolean;
+  /** Whether the Model Pricing plugin is enabled (defaults to true). When
+   * false, session cost is displayed as Unknown instead of a currency amount. */
+  pricingEnabled?: boolean;
   /** The menu of the project folder named below the composer (a chat's
    * folder menu); without it the name is text. */
   onProjectMenu?(e: MouseEvent): void;

@@ -1,9 +1,6 @@
 import { extended } from '../shared/testdata/extended.ts';
-import { afterEach, describe, expect, it } from 'bun:test';
+import { describe, expect, it } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
 import {
   addedExceptions,
   auditAllAllowlists,
@@ -12,6 +9,7 @@ import {
   reconcileAllowlist,
   validateAllowlistObject,
 } from './allowlists.ts';
+import { createTestRepo, makeTestRepo } from './test-repo.ts';
 
 describe('validateAllowlistObject', () => {
   it('accepts a valid sorted allowlist', () => {
@@ -64,23 +62,8 @@ describe('reconcileAllowlist', () => {
 });
 
 describe('loadAllowlist & auditAllAllowlists', () => {
-  const dirs: string[] = [];
-  const makeRepo = (files: Record<string, string>): string => {
-    const root = mkdtempSync(join(tmpdir(), 'veldr-allowlists-'));
-    dirs.push(root);
-    for (const [rel, content] of Object.entries(files)) {
-      const abs = join(root, rel);
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, content, 'utf8');
-    }
-    return root;
-  };
-  afterEach(() => {
-    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-  });
-
   it('loads valid files, checks owner existence, and formats entry-count summary', () => {
-    const root = makeRepo({
+    const root = makeTestRepo('veldr-allowlists-', {
       'backend/scripts/checkA.ts': '// owner\n',
       'spec/allowlists/alpha.json': JSON.stringify({
         schema: 1,
@@ -115,27 +98,20 @@ describe('loadAllowlist & auditAllAllowlists', () => {
 });
 
 extended('compares historical allowlists by name and key, refusing a missing base', () => {
-  const root = mkdtempSync(join(tmpdir(), 'allowlists-'));
-  try {
-    const git = (...args: string[]) => execFileSync('git', args, { cwd: root, stdio: 'pipe' });
-    git('init', '-q');
-    const dir = join(root, 'spec', 'allowlists');
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(root, 'owner.ts'), '');
-    const save = (name: string, key: string) =>
-      writeFileSync(
-        join(dir, name + '.json'),
-        JSON.stringify({ schema: 1, name, owner: 'owner.ts', description: 'test', entries: [{ key }] }),
-      );
-    save('alpha', 'old');
-    git('add', '.');
-    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
-    expect(addedExceptions(root, 'HEAD')).toEqual([]);
-    save('alpha', 'new');
-    save('beta', 'old');
-    expect(addedExceptions(root, 'HEAD')).toEqual(['spec/allowlists/alpha.json: new', 'spec/allowlists/beta.json: old']);
-    expect(() => addedExceptions(root, 'missing-base')).toThrow();
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  const repo = createTestRepo({ 'owner.ts': '' }, { prefix: 'allowlists-', dirs: ['spec/allowlists'] });
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo.root, stdio: 'pipe' });
+  git('init', '-q');
+  const save = (name: string, key: string) =>
+    repo.write(
+      `spec/allowlists/${name}.json`,
+      JSON.stringify({ schema: 1, name, owner: 'owner.ts', description: 'test', entries: [{ key }] }),
+    );
+  save('alpha', 'old');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+  expect(addedExceptions(repo.root, 'HEAD')).toEqual([]);
+  save('alpha', 'new');
+  save('beta', 'old');
+  expect(addedExceptions(repo.root, 'HEAD')).toEqual(['spec/allowlists/alpha.json: new', 'spec/allowlists/beta.json: old']);
+  expect(() => addedExceptions(repo.root, 'missing-base')).toThrow();
 });

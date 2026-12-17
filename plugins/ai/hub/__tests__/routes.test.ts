@@ -36,6 +36,9 @@ import { fimSessionKey } from '../routes.ts';
 import { AiStore, MemoryAiStore } from '../store.ts';
 import { WorkerAiStore } from '../store-worker.ts';
 import { AI_PURPOSES, AI_TEXT_TASKS } from '../../shared/settings.ts';
+import type { ActivePricing, PricingService } from '../../../pricing/hub/index.ts';
+import { bundledPricing, estimateAiCost } from '../../../pricing/shared/index.ts';
+import { verifyPricing } from '../../../pricing/shared/signed.ts';
 import { providerEditPath } from '../../../providers/shared/contract.ts';
 import { providersFeature } from '../../../providers/hub/index.ts';
 import { MemoryModelCache } from '../../../providers/hub/modelcache.ts';
@@ -437,9 +440,25 @@ describe('AI feature routes & security guardrails', () => {
     }
   });
 
+  const makePricingService = (getActive: () => ActivePricing): PricingService => ({
+    enabled: () => getActive().enabled,
+    active: getActive,
+    aiCost(provider, model, inputTokens, outputTokens) {
+      if (!provider || provider === 'local_llama' || provider === 'local_speech') {
+        return { costStatus: 'not_applicable', costUsdMicros: 0, priceVersion: '' };
+      }
+      if (inputTokens == null || outputTokens == null || ![inputTokens, outputTokens].every((n) => Number.isSafeInteger(n) && n >= 0)) {
+        return { costStatus: 'missing_tokens', costUsdMicros: 0, priceVersion: '' };
+      }
+      const cur = getActive();
+      if (!cur.enabled) return { costStatus: 'missing_price', costUsdMicros: 0, priceVersion: '' };
+      return estimateAiCost(cur.snapshot, cur.own, provider, model, inputTokens, outputTokens);
+    },
+    onChanged: () => () => {},
+  });
+
   test('each AI request retains the price publication from its start even if the rate changes before the reply', async () => {
     const { price, keys, start } = await import('../../../../backend/shared/testdata/pricing.ts');
-    const { verifyPricing } = await import('../../../../backend/shared/pricing/signed.ts');
     const first = verifyPricing(price(1), keys, start).snapshot;
     const second = verifyPricing(price(2, 12), keys, start).snapshot;
     let active = first;
@@ -447,7 +466,13 @@ describe('AI feature routes & security guardrails', () => {
       keys: { openai: 'fixture' },
       settings: { 'purpose.ai.explain': 'openai/gpt-5.99' },
       ai: {
-        pricing: () => active,
+        pricing: makePricingService(() => ({
+          enabled: true,
+          snapshot: active,
+          key: active.version,
+          version: active.version,
+          revision: active.version,
+        })),
         fetch: async () => {
           active = second;
           return Response.json({ model: 'gpt-5.99', output_text: 'fixture', usage: { input_tokens: 100, output_tokens: 100 } });
@@ -466,6 +491,72 @@ describe('AI feature routes & security guardrails', () => {
           costs: expect.arrayContaining([
             expect.objectContaining({ version: first.version, requests: 1, costUsdMicros: 1800 }),
             expect.objectContaining({ version: second.version, requests: 1, costUsdMicros: 2100 }),
+          ]),
+        },
+      });
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('records tokens with missing_price when pricing is disabled and applies custom user prices when enabled', async () => {
+    let pricingState: ActivePricing = { enabled: false, key: 'disabled', version: '', revision: '' };
+    const h = makeAiHub({
+      keys: { openai: 'fixture' },
+      settings: { 'purpose.ai.explain': 'openai/custom-test-model' },
+      ai: {
+        pricing: makePricingService(() => pricingState),
+        fetch: async () =>
+          Response.json({
+            model: 'custom-test-model',
+            output_text: 'ok',
+            usage: { input_tokens: 100, output_tokens: 50 },
+          }),
+      },
+    });
+    try {
+      // With pricing disabled: run succeeds, tokens are preserved, cost is recorded as missing_price (0 micros, empty version).
+      const disabledRes = await h.request('POST', '/api/p/ai/run', {
+        body: JSON.stringify({ task: 'explain', text: 'disabled pricing', language: 'en' }),
+      });
+      expect(disabledRes.status).toBe(200);
+      expect(await disabledRes.json()).toMatchObject({ text: 'ok', usage: { inputTokens: 100, outputTokens: 50 } });
+
+      const afterDisabled = await (await h.request('GET', '/api/p/ai/usage?range=all')).json();
+      expect(afterDisabled).toMatchObject({
+        totals: {
+          requests: 1,
+          inputTokens: 100,
+          outputTokens: 50,
+          costUsdMicros: 0,
+          costs: [{ status: 'missing_price', version: '', requests: 1, costUsdMicros: 0 }],
+        },
+      });
+
+      // With pricing enabled and custom user prices: run uses active.own rates (100 * 20 + 50 * 40 = 4000 micros).
+      pricingState = {
+        enabled: true,
+        snapshot: bundledPricing,
+        own: { 'custom-test-model': { inputMax: null, input: 20, cached: 0, output: 40 } },
+        key: `${bundledPricing.version}"own-test"`,
+        version: bundledPricing.version,
+        revision: 'rev-own-test',
+      };
+      const customRes = await h.request('POST', '/api/p/ai/run', {
+        body: JSON.stringify({ task: 'explain', text: 'custom pricing', language: 'en' }),
+      });
+      expect(customRes.status).toBe(200);
+
+      const afterCustom = await (await h.request('GET', '/api/p/ai/usage?range=all')).json();
+      expect(afterCustom).toMatchObject({
+        totals: {
+          requests: 2,
+          inputTokens: 200,
+          outputTokens: 100,
+          costUsdMicros: 4000,
+          costs: expect.arrayContaining([
+            { status: 'missing_price', version: '', requests: 1, costUsdMicros: 0 },
+            { status: 'estimated', version: bundledPricing.version, requests: 1, costUsdMicros: 4000 },
           ]),
         },
       });

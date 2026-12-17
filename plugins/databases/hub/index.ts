@@ -3,6 +3,7 @@
 import { dirname, join } from 'node:path';
 import { z } from '../../../backend/shared/vendor/zod.ts';
 import { watchFiles } from '../../../backend/shared/host/userfile.ts';
+import { PeriodicTask } from '../../../backend/shared/lib/periodic-task.ts';
 import { defaultRedactor } from '../../../backend/shared/lib/redact.ts';
 import { assertLocalHubPathAllowed } from '../../../backend/kernel/access/hubstate.ts';
 import { besideSettings } from '../../../backend/kernel/config/paths.ts';
@@ -80,8 +81,6 @@ export interface DatabasesFeature extends FeatureDef {
   /** Whether a single-shot idle-reap timer is currently armed (for tests). */
   hasReapTimer(): boolean;
 }
-
-const MAX_TIMEOUT_MS = 2_147_483_647;
 
 const noStore = (c: Ctx) => c.header('Cache-Control', 'no-store');
 const json = (c: Ctx, body: object, status: 200 | 201 = 200) => {
@@ -312,56 +311,38 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         });
       sessionsRef = sessions;
 
-      let reapTimer: ReturnType<typeof setTimeout> | undefined;
-      let serviceActive = false;
-      hasReapTimerRef = () => reapTimer !== undefined;
-
-      const clearReapTimer = () => {
-        if (reapTimer !== undefined) {
-          clearTimeout(reapTimer);
-          reapTimer = undefined;
-        }
-      };
-
-      const scheduleReap = () => {
-        clearReapTimer();
-        if (!serviceActive || sessions.size === 0) return;
-        const idleMs = readIdleMs();
-        let earliest = Infinity;
-        for (const s of sessions.list()) {
-          if (s.inFlight > 0) continue;
-          const t = Date.parse(s.lastUsed);
-          if (Number.isFinite(t) && t < earliest) earliest = t;
-        }
-        if (!Number.isFinite(earliest)) return;
-        let delay = Math.max(1, earliest + idleMs - now());
-        if (o.reapEveryMs !== undefined) delay = Math.min(delay, Math.max(1, o.reapEveryMs));
-        delay = Math.min(delay, MAX_TIMEOUT_MS);
-        reapTimer = setTimeout(() => {
-          reapTimer = undefined;
-          if (!serviceActive) return;
-          void sessions
-            .reap(readIdleMs(), !ctx.enabled())
-            .then((n) => {
-              if (n > 0) ctx.broadcast({ t: 'changed', kind: 'sessions' });
-            })
-            .finally(() => scheduleReap());
-        }, delay);
-        reapTimer.unref?.();
-      };
+      const reaper = new PeriodicTask({
+        nextDelay: () => {
+          if (sessions.size === 0) return undefined;
+          const idleMs = readIdleMs();
+          let earliest = Infinity;
+          for (const s of sessions.list()) {
+            if (s.inFlight > 0) continue;
+            const t = Date.parse(s.lastUsed);
+            if (Number.isFinite(t) && t < earliest) earliest = t;
+          }
+          if (!Number.isFinite(earliest)) return undefined;
+          let delay = Math.max(1, earliest + idleMs - now());
+          if (o.reapEveryMs !== undefined) delay = Math.min(delay, Math.max(1, o.reapEveryMs));
+          return delay;
+        },
+        run: async () => {
+          const n = await sessions.reap(readIdleMs(), !ctx.enabled());
+          if (n > 0) ctx.broadcast({ t: 'changed', kind: 'sessions' });
+        },
+      });
+      hasReapTimerRef = () => reaper.armed;
 
       ctx.service('sessions', async (signal) => {
-        serviceActive = true;
         const offSwitch = ctx.onEnabledChange((enabled) => {
-          if (!enabled) void sessions.reap(readIdleMs(), true).finally(scheduleReap);
+          if (!enabled) void sessions.reap(readIdleMs(), true).finally(() => reaper.reschedule());
         });
         const unsubSettings = ctx.settings.onChange((changes) => {
-          if (changes.some((ch) => ch.key === 'databases.sessionIdle')) scheduleReap();
+          if (changes.some((ch) => ch.key === 'databases.sessionIdle')) reaper.reschedule();
         });
-        scheduleReap();
+        reaper.start();
         await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
-        serviceActive = false;
-        clearReapTimer();
+        reaper.dispose();
         offSwitch();
         unsubSettings();
         await sessions.closeAll();
@@ -371,7 +352,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
       const reloadConnections = () => {
         const changed = store.reload((id) => {
           // close retires this ID synchronously, including a pending open.
-          void sessions.close(id).finally(scheduleReap);
+          void sessions.close(id).finally(() => reaper.reschedule());
         });
         if (changed) ctx.broadcast({ t: 'changed', kind: 'connections' });
       };
@@ -396,7 +377,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
             disposePassword,
           );
         } finally {
-          scheduleReap();
+          reaper.reschedule();
         }
       };
 
@@ -431,7 +412,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
           const patch = c.req.valid('json');
           const updated = store.update(connId, patch);
           await sessions.close(connId);
-          scheduleReap();
+          reaper.reschedule();
           Object.assign(c.var.audit, {
             connId: updated.id,
             engine: updated.engine,
@@ -449,7 +430,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         // Retire the metadata before yielding to the driver's pool shutdown.
         if (!store.delete(connId)) throw new Fail('not_found', 404, 'unknown database connection');
         await sessions.close(connId);
-        scheduleReap();
+        reaper.reschedule();
         c.var.audit.connId = connId;
         ctx.broadcast({ t: 'changed', kind: 'connections' });
         return json(c, { ok: true });
@@ -472,7 +453,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         const connId = parseConnId(c.req.param('connId'));
         c.var.audit.connId = connId;
         const closed = await sessions.close(connId);
-        scheduleReap();
+        reaper.reschedule();
         if (closed) ctx.broadcast({ t: 'changed', kind: 'sessions', sessionId: connId });
         return json(c, { ok: true, closed });
       });

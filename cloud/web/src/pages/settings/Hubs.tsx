@@ -23,7 +23,7 @@ export function HubsPage() {
   const [busy, setBusy] = useState<string | null>(null);
 
   const shown = useMemo(() => hubs.data?.filter((h) => matchesFilter(`${h.name} ${h.hubId}`, filter)) ?? null, [hubs.data, filter]);
-  const onlineLabel = (h: CloudHub) => t(h.online ? 'status.online' : 'status.offline');
+  const onlineLabel = (h: CloudHub) => t(h.online ? 'ui.status.online' : 'ui.status.offline');
   const publishedLabel = (h: CloudHub) => t(h.published ? 'status.published' : 'status.private');
 
   const togglePublish = async (hub: CloudHub) => {

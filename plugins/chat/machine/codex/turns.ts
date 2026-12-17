@@ -4,8 +4,10 @@ import { Notice } from '../../../../backend/shared/proto/agentproto/index.ts';
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { ChatProtoError, Code, EventType, QueuedState, TurnState, type Event } from '../../../../backend/shared/proto/chatproto/index.ts';
 import type { HandoffMessage, PromptParams, RewindParams, RewindResult } from '../adapter.ts';
+import type { ReadonlySessionLifecycle } from '../session-lifecycle.ts';
 import type { ClientRequests, ResponseItem, UserInput } from './appserver.gen.ts';
 import { turnParams, type Settings } from './config.ts';
+import type { CodexTurnLifecycle } from './lifecycle.ts';
 import { isObj, noticeEvent, toUserInput } from './mapping.ts';
 import { AbortedError, METHOD_NOT_FOUND, RpcError } from './rpc.ts';
 import {
@@ -27,14 +29,13 @@ import {
   type Message,
   type OpenItem,
   type Pending,
-  type PlanAsk,
 } from './protocol.ts';
 
 /** Narrow session surface needed to drive turns, queues, compaction, rewind,
  * and history injection. */
 export interface TurnHost {
-  readonly ended: boolean;
-  readonly closing: boolean;
+  readonly session: ReadonlySessionLifecycle;
+  readonly turn: CodexTurnLifecycle;
   readonly thread: string;
   readonly cwd: string;
   readonly srv: AppServer | null;
@@ -42,23 +43,16 @@ export interface TurnHost {
   readonly timing: CodexTiming;
   readonly signal: AbortSignal;
   readonly lock: Lock;
-  readonly ask: PlanAsk | null;
+  readonly hasPlanAsk: boolean;
   readonly items: Map<string, OpenItem>;
   readonly children: Map<string, Child>;
-  turn: string;
-  turnMode: string;
-  active: boolean;
-  compacting: boolean;
-  promptId: string;
-  skipUser: boolean;
-  steers: Message[];
   queue: Message[];
-  keepQueueOnInterrupt: boolean;
-  drainOnInterrupt: boolean;
   emit(...evs: Event[]): void;
   logf(line: string): void;
   commandRuns(): boolean;
   restart(): Promise<void>;
+  supersedePlanAsk(): Promise<void> | null;
+  cancelPlanAsk(): void;
   supersedeAsyncAsk(): void;
   takePending(blockingOnly?: boolean): Pending[];
   markUsageStaleForCompact(): void;
@@ -93,39 +87,36 @@ export class TurnController {
       message: p.message || newID(),
       clientId: p.clientId,
     };
-    let doInterrupt = false;
+    let interruptTarget = 0;
     if (!(await this.host.lock.acquire(signal))) throw new ChatProtoError(callError(new AbortedError(signal.reason)));
     try {
-      if (this.host.ended || this.host.closing) throw errEnded();
+      if (this.host.session.isStopping) throw errEnded();
       this.host.supersedeAsyncAsk();
-      const a = this.host.ask;
-      if (a) {
+      const superseded = this.host.supersedePlanAsk();
+      if (superseded) {
+        await until(superseded, signal);
         // The host saw a permission waiting: the message is told as queued
         // and taken.
-        a.superseded = true;
-        a.ac.abort();
-        await until(a.done, signal);
         // The host stored the message's user event, and stores the turn's
         // error.
         if (p.recorded) return await this.startTurn(input, msg.message, signal);
         this.host.emit(queuedEvent(msg, QueuedState.Waiting, true), queuedEvent(msg, QueuedState.Taken, false));
         return await this.startTold(input, msg.message, signal);
       }
-      if (!this.host.active && p.recorded) return await this.startTurn(input, msg.message, signal);
-      if (!this.host.active) {
+      if (!this.host.turn.isActive && p.recorded) return await this.startTurn(input, msg.message, signal);
+      if (!this.host.turn.isActive) {
         // The host saw a turn run, which ended meanwhile: the message starts
         // the next, told here.
         this.host.emit(userEvent(msg));
         return await this.startTold(input, msg.message, signal);
       }
-      if (this.host.queue.length + this.host.steers.length >= MAX_QUEUE) throw perr(Code.Busy, 'too many messages wait for the turn');
+      if (this.host.queue.length + this.host.turn.steerCount >= MAX_QUEUE) throw perr(Code.Busy, 'too many messages wait for the turn');
       if (delivery === chat.Delivery.Interrupt) {
         this.host.queue.unshift(msg);
         this.host.emit(queuedEvent(msg, QueuedState.Waiting, true));
-        this.host.keepQueueOnInterrupt = true;
-        this.host.drainOnInterrupt = true;
-        doInterrupt = true;
-      } else if (delivery === chat.Delivery.Steer && this.host.turn !== '' && !this.host.compacting) {
+        this.host.turn.setInterruptPolicy('drain');
+        interruptTarget = this.host.turn.seq;
+      } else if (delivery === chat.Delivery.Steer && this.host.turn.steerableTurnId !== null) {
         return await this.steerMessage(msg, input, true, signal);
       } else {
         this.host.queue.push(msg);
@@ -135,41 +126,42 @@ export class TurnController {
     } finally {
       this.host.lock.release();
     }
-    if (doInterrupt) {
+    if (interruptTarget !== 0) {
       for (const pend of this.host.takePending(true)) pend.ac.abort();
-      await this.interruptActiveTurn(signal);
+      await this.interruptActiveTurn(interruptTarget, signal);
     }
   }
 
-  /** Steers msg into the active turn via turn/steer; the lock is held. When
+  /** Steers msg into the active turn via turn/steer; the lock is held.
+   * The steer's outcome is decided by its own RPC reply even if the turn
+   * completes first (a userMessage echo still settles it earlier). When
    * restoreAt is set (steerQueued), an active-turn RPC rejection puts msg
    * back into host.queue and throws; otherwise (prompt delivery: steer) it
    * falls back to waiting in host.queue. */
   async steerMessage(msg: Message, input: UserInput[], emitWaiting: boolean, signal: AbortSignal, restoreAt?: number): Promise<void> {
+    const expectedTurnId = this.host.turn.steerableTurnId;
+    if (!expectedTurnId) throw perr(Code.Busy, 'the active turn cannot be steered right now');
     const c = this.host.srv!;
     const params: ClientRequests['turn/steer']['params'] = {
       threadId: this.host.thread,
-      expectedTurnId: this.host.turn,
+      expectedTurnId,
       clientUserMessageId: msg.message,
       input,
     };
     if (emitWaiting) this.host.emit(queuedEvent(msg, QueuedState.Waiting, true));
-    this.host.steers.push(msg);
+    this.host.turn.recordSteer(msg);
     try {
       await c.conn.call('turn/steer', params, signal);
-      return;
     } catch (err) {
-      const taken = !this.host.steers.some((m) => m.message === msg.message);
-      this.host.steers = this.host.steers.filter((m) => m.message !== msg.message);
-      // The turn ended meanwhile and told it taken.
-      if (taken) return;
+      // Its echo told it taken: the agent had it.
+      if (!this.host.turn.rejectSteer(msg.message)) return;
       if (err instanceof RpcError && err.message.startsWith('no active turn')) {
         // The turn ended before the message reached it: it starts the
         // next, which this session told as its message.
         this.host.emit(queuedEvent(msg, QueuedState.Taken, false));
         return await this.startTold(input, msg.message, signal);
       }
-      if (err instanceof RpcError && this.host.active) {
+      if (err instanceof RpcError && this.host.turn.isActive) {
         if (restoreAt !== undefined) {
           this.host.queue.splice(Math.min(restoreAt, this.host.queue.length), 0, msg);
           throw new ChatProtoError(callError(err));
@@ -181,31 +173,26 @@ export class TurnController {
       this.host.emit(queuedEvent(msg, QueuedState.Cancelled, false));
       throw new ChatProtoError(callError(err));
     }
+    // Accepted after its turn ended: that turn had it.
+    if (this.host.turn.acceptSteer(msg.message) === 'turn-ended') this.host.emit(queuedEvent(msg, QueuedState.Taken, false));
   }
 
   /** Sends turn/start; the lock is held. */
   async startTurn(input: UserInput[], clientMessage: string, signal: AbortSignal): Promise<void> {
-    if (this.host.ended || this.host.closing) throw errEnded();
+    if (this.host.session.isStopping) throw errEnded();
     const params = turnParams(this.host.thread, this.host.cwd, clientMessage, input, this.host.st);
-    this.host.active = true;
-    this.host.turn = '';
-    this.host.turnMode = this.host.st.mode;
-    this.host.compacting = false;
-    this.host.promptId = clientMessage;
-    this.host.skipUser = true;
+    this.host.turn.beginPrompt(this.host.st.mode, clientMessage);
     const c = this.host.srv!;
     let res: ClientRequests['turn/start']['result'];
     try {
       res = await c.conn.call('turn/start', params, signal);
     } catch (err) {
-      this.host.active = false;
-      this.host.turnMode = '';
-      this.host.promptId = '';
-      this.host.skipUser = false;
+      this.host.turn.rollbackStart();
       throw new ChatProtoError(callError(err));
     }
-    if (this.host.active && this.host.turn === '' && isObj(res) && isObj(res.turn) && typeof res.turn.id === 'string')
-      this.host.turn = res.turn.id;
+    if (isObj(res) && isObj(res.turn) && typeof res.turn.id === 'string') {
+      this.host.turn.attachTurnId(res.turn.id, 'reply');
+    }
   }
 
   /** Starts a turn whose message this session told the host (its user
@@ -228,8 +215,8 @@ export class TurnController {
     const unsent = () => this.host.emit(...queue.map((m) => queuedEvent(m, QueuedState.Cancelled, false)));
     if (!(await this.host.lock.acquire(this.host.signal))) return unsent();
     try {
-      if (this.host.ended || this.host.closing) return unsent();
-      if (this.host.active) {
+      if (this.host.session.isStopping) return unsent();
+      if (this.host.turn.isActive) {
         this.host.queue = [...queue, ...this.host.queue];
         return;
       }
@@ -262,46 +249,47 @@ export class TurnController {
    * A command the turn started still runs after the interrupt: the app-server
    * is started again if one does interruptGrace later. */
   async cancel(signal: AbortSignal, opts?: { keepQueue?: boolean }): Promise<void> {
-    if (this.host.ended) return;
+    if (this.host.session.isEnded) return;
     const keepQueue = opts?.keepQueue === true;
-    const ask = this.host.ask;
     this.host.supersedeAsyncAsk();
     let queue: Message[] = [];
     if (!keepQueue) {
       queue = this.host.queue;
       this.host.queue = [];
-      this.host.keepQueueOnInterrupt = false;
-      this.host.drainOnInterrupt = false;
+      this.host.turn.setInterruptPolicy('cancel');
     } else {
-      this.host.keepQueueOnInterrupt = true;
-      this.host.drainOnInterrupt = false;
+      this.host.turn.setInterruptPolicy('keep');
     }
     const pend = this.host.takePending(keepQueue);
-    const active = this.host.active;
+    const target = this.host.turn.seq;
     if (queue.length > 0) this.host.emit(...queue.map((m) => queuedEvent(m, QueuedState.Cancelled, false)));
     for (const p of pend) p.ac.abort();
-    ask?.ac.abort();
-    if (!active) return;
-    await this.interruptActiveTurn(signal);
+    this.host.cancelPlanAsk();
+    if (target === 0) return;
+    await this.interruptActiveTurn(target, signal);
   }
 
-  /** Sends turn/interrupt for the active turn and arms the interruptGrace
-   * restart fallback if a shell command outlives the interrupt. */
-  private async interruptActiveTurn(signal: AbortSignal): Promise<void> {
+  /** Sends turn/interrupt for the targeted turn and arms the interruptGrace
+   * restart fallback if a shell command outlives the interrupt. If the target
+   * turn ended before its id arrived, returns without interrupting any
+   * subsequent turn: cancel has already withdrawn the queue, and for
+   * Delivery.Interrupt the front queued message becomes the next turn through
+   * the normal completion path. */
+  private async interruptActiveTurn(target: number, signal: AbortSignal): Promise<void> {
     // The turn's id comes with turn/start's answer (or turn/started, for a
     // compaction).
-    while (this.host.turn === '' && this.host.active && !this.host.ended && !this.host.closing) await sleep(20, signal);
-    const turn = this.host.turn;
+    while (this.host.turn.seq === target && this.host.turn.turnId === '' && !this.host.session.isStopping) await sleep(20, signal);
+    const turnId = this.host.turn.turnId;
     const c = this.host.srv;
-    if (!this.host.active || turn === '' || !c) return;
+    if (this.host.turn.seq !== target || turnId === '' || !c) return;
     let err: unknown;
     try {
-      await c.conn.call('turn/interrupt', { threadId: this.host.thread, turnId: turn }, signal);
+      await c.conn.call('turn/interrupt', { threadId: this.host.thread, turnId }, signal);
     } catch (e) {
       err = e;
     }
     const timer = setTimeout(() => {
-      if (!this.host.ended && !this.host.closing && !this.host.active && this.host.commandRuns()) void this.host.restart();
+      if (this.host.session.isLive && !this.host.turn.isActive && this.host.commandRuns()) void this.host.restart();
     }, this.host.timing.interruptGrace);
     timer.unref?.();
     if (err !== undefined) throw new ChatProtoError(callError(err));
@@ -320,25 +308,24 @@ export class TurnController {
    * interrupt the active turn and run next while keeping other queued
    * messages in order. */
   async steerQueued(message: string, delivery: 'steer' | 'interrupt', signal: AbortSignal): Promise<void> {
-    let doInterrupt = false;
+    let interruptTarget = 0;
     if (!(await this.host.lock.acquire(signal))) throw new ChatProtoError(callError(new AbortedError(signal.reason)));
     try {
-      if (this.host.ended || this.host.closing) throw errEnded();
+      if (this.host.session.isStopping) throw errEnded();
       const i = this.host.queue.findIndex((m) => m.message === message);
       if (i < 0) throw perr(Code.NotFound, 'no such queued message');
       const [msg] = this.host.queue.splice(i, 1);
       const input = toUserInput(wireBlocks(msg!.content, msg!.handoffContext));
-      if (!this.host.active) {
+      if (!this.host.turn.isActive) {
         this.host.emit(queuedEvent(msg!, QueuedState.Taken, false));
         return await this.startTold(input, msg!.message, signal);
       }
       if (delivery === chat.Delivery.Interrupt) {
         this.host.queue.unshift(msg!);
-        this.host.keepQueueOnInterrupt = true;
-        this.host.drainOnInterrupt = true;
-        doInterrupt = true;
+        this.host.turn.setInterruptPolicy('drain');
+        interruptTarget = this.host.turn.seq;
       } else {
-        if (this.host.turn === '' || this.host.compacting) {
+        if (this.host.turn.steerableTurnId === null) {
           this.host.queue.splice(i, 0, msg!);
           throw perr(Code.Busy, 'the active turn cannot be steered right now');
         }
@@ -347,9 +334,9 @@ export class TurnController {
     } finally {
       this.host.lock.release();
     }
-    if (doInterrupt) {
+    if (interruptTarget !== 0) {
       for (const pend of this.host.takePending(true)) pend.ac.abort();
-      await this.interruptActiveTurn(signal);
+      await this.interruptActiveTurn(interruptTarget, signal);
     }
   }
 
@@ -360,8 +347,8 @@ export class TurnController {
     if (messages.length === 0) return;
     if (!(await this.host.lock.acquire(signal))) throw new ChatProtoError(callError(new AbortedError(signal.reason)));
     try {
-      if (this.host.ended || this.host.closing) throw errEnded();
-      if (this.host.active || this.host.ask) throw perr(Code.Busy, 'a turn runs');
+      if (this.host.session.isStopping) throw errEnded();
+      if (this.host.turn.isActive || this.host.hasPlanAsk) throw perr(Code.Busy, 'a turn runs');
       const c = this.host.srv;
       if (!c || this.host.thread === '') throw errEnded();
       const items: ResponseItem[] = messages.map((m) =>
@@ -386,8 +373,8 @@ export class TurnController {
   async rewind(p: RewindParams, signal: AbortSignal): Promise<RewindResult> {
     if (!(await this.host.lock.acquire(signal))) throw new ChatProtoError(callError(new AbortedError(signal.reason)));
     try {
-      if (this.host.ended || this.host.closing) throw errEnded();
-      if (this.host.active || this.host.ask) throw perr(Code.Busy, 'a turn runs');
+      if (this.host.session.isStopping) throw errEnded();
+      if (this.host.turn.isActive || this.host.hasPlanAsk) throw perr(Code.Busy, 'a turn runs');
       if (!p.beforeTurnId) throw perr(Code.BadRequest, 'codex: beforeTurnId is required for rewind');
       const c = this.host.srv!;
       try {
@@ -411,22 +398,15 @@ export class TurnController {
   async compact(signal: AbortSignal): Promise<void> {
     if (!(await this.host.lock.acquire(signal))) throw new ChatProtoError(callError(new AbortedError(signal.reason)));
     try {
-      if (this.host.ended || this.host.closing) throw errEnded();
-      if (this.host.active || this.host.ask) throw perr(Code.Busy, 'a turn runs');
-      this.host.active = true;
-      this.host.turn = '';
-      this.host.compacting = true;
+      if (this.host.session.isStopping) throw errEnded();
+      if (this.host.turn.isActive || this.host.hasPlanAsk) throw perr(Code.Busy, 'a turn runs');
+      this.host.turn.beginCompact();
       this.host.markUsageStaleForCompact();
-      this.host.promptId = '';
-      this.host.skipUser = false;
       const c = this.host.srv!;
       try {
         await c.conn.call('thread/compact/start', { threadId: this.host.thread }, signal);
       } catch (err) {
-        if (this.host.turn === '') {
-          this.host.active = false;
-          this.host.compacting = false;
-        }
+        this.host.turn.rollbackStart(true);
         throw new ChatProtoError(callError(err));
       }
     } finally {

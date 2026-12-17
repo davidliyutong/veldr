@@ -292,10 +292,16 @@ export class TermcoreStore {
 
   /** Recheck the committed snapshot after reopening, before stopping the old core. */
   verifyLegacyImport(transition: string, layout: unknown, floor: number): void {
+    const doc = this.getDoc(LAYOUT_DOCUMENT);
     if (
+      !transition ||
+      !Number.isSafeInteger(floor) ||
+      floor < 0 ||
+      floor >= Number.MAX_SAFE_INTEGER ||
       this.legacyImport() !== transition ||
       this.watermark() !== floor ||
-      JSON.stringify(this.getDoc(LAYOUT_DOCUMENT).value) !== JSON.stringify(layout)
+      (layout === null ? doc.version !== 0 : !Number.isSafeInteger(doc.version) || doc.version < 1) ||
+      JSON.stringify(doc.value) !== JSON.stringify(layout)
     )
       throw new Error('legacy import verification failed');
   }

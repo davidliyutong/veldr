@@ -14,6 +14,7 @@ import { ModelManager } from '../shared/models/manager.ts';
 import { LlamaWorkerManager } from './native/llama.ts';
 import { RuntimeManager } from '../shared/native/runtime-manager.ts';
 import { SpeechWorkerManager } from './native/speech.ts';
+import type { PricingService } from '../../pricing/hub/index.ts';
 import type { Registry } from '../../providers/hub/registry.ts';
 import type { Capability, ModelInfo } from '../../providers/shared/types.ts';
 import {
@@ -36,7 +37,7 @@ export interface AiOptions {
   fetch?: FetchLike;
   /** Override persistence (MemoryAiStore in unit tests). */
   store?: AiPersistence;
-  pricing?: () => import('../../../backend/shared/pricing/index.ts').PricingSnapshot;
+  pricing?: PricingService;
   /** Hub-host one-shot subscription runner (macOS/Linux Bun host; undefined on Windows). */
   subscriptions?: SubscriptionRunner;
   /** Directory containing Hub-only native AI worker executables. */

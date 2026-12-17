@@ -1,4 +1,4 @@
-import type { HostMode } from '@workspace/desktop-contract';
+import type { DesktopPluginBridge, HostMode } from '@workspace/desktop-contract';
 import type { BrowserHostPort } from './browser';
 import type { CloseConfirmPort } from './closeConfirm';
 import type { DiagnosticsPort } from './diagnostics';
@@ -36,7 +36,7 @@ export type { WindowPort } from './window';
 /** Domain-split host adapter ports implemented by the desktop (Electron preload)
  * host. UI code accesses host services exclusively through these ports. */
 export interface HostPorts {
-  readonly inspection?: import('@workspace/desktop-contract').DesktopInspection;
+  readonly plugin?: (id: string) => DesktopPluginBridge | undefined;
   readonly mode: HostMode;
   readonly menu: MenuPort;
   readonly closeConfirm: CloseConfirmPort;

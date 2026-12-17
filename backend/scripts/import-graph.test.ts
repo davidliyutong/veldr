@@ -1,8 +1,6 @@
-import { afterEach, describe, expect, it } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { describe, expect, it } from 'bun:test';
 import { affectedFiles, BACKEND_ALIASES, buildRuntimeImportGraph, extractImports } from './import-graph.ts';
+import { makeTestRepo } from './test-repo.ts';
 
 describe('extractImports', () => {
   it('extracts static, type-only, side-effect, re-export, dynamic, import-type, and require specifiers', () => {
@@ -43,23 +41,8 @@ describe('extractImports', () => {
 });
 
 describe('buildRuntimeImportGraph & affectedFiles', () => {
-  const dirs: string[] = [];
-  const makeDir = (files: Record<string, string>): string => {
-    const root = mkdtempSync(join(tmpdir(), 'veldr-import-graph-'));
-    dirs.push(root);
-    for (const [rel, content] of Object.entries(files)) {
-      const abs = join(root, rel);
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, content, 'utf8');
-    }
-    return root;
-  };
-  afterEach(() => {
-    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-  });
-
   it('computes transitive reverse importers across relative and aliased imports', () => {
-    const root = makeDir({
+    const root = makeTestRepo('veldr-import-graph-', {
       'shared/util.ts': "import data from '../spec/data.json' with { type: 'json' }; export const u = data.value;",
       'kernel/core.ts': "import { u } from '#shared/util.ts';\nexport const c = u;\n",
       'plugins/foo/hub.ts': "import { c } from '@host/core';\nexport const f = c;\n",

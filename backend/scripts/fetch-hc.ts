@@ -13,14 +13,13 @@
 // --exe writes one platform's verified executable to FILE instead, as is
 // (mode 0755; for the integration tests' HC_TEST_BIN), and stages nothing.
 // --version prints the pinned version.
-import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { Parser, type ReadEntry } from 'tar';
 import { pinnedArchive, readArchive, type DownloadTransport } from './download.ts';
 import { EXECUTABLE, LICENSE, MAX_EXECUTABLE, MAX_NOTICE, NOTICES, VERSION, forPlatform, type Artifact } from './hcdist.ts';
+import { runScriptMain, sha256Hex, writeFileAtomic } from './script-utils.ts';
 
 const REPO = join(import.meta.dir, '..', '..');
 const CACHE_DIR = join(REPO, 'dist', 'hc');
@@ -30,11 +29,9 @@ const MAX_ARCHIVE = 128 << 20;
 /** Bounds what an archive unpacks to. */
 const MAX_TARBALL = 512 << 20;
 
-const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
-
 /** Throws unless b has the archive's pinned digest. */
 export function verify(a: Artifact, b: Uint8Array): void {
-  const got = sha256(b);
+  const got = sha256Hex(b);
   if (got !== a.sha256) throw new Error(`${a.name}: sha256 ${got} does not match the pinned ${a.sha256}`);
 }
 
@@ -83,19 +80,6 @@ export async function extract(a: Artifact, gz: Uint8Array, name: string, limit: 
   });
 }
 
-/** Replaces path with data through a temporary file beside it. */
-function writeFile(path: string, data: Uint8Array, mode = 0o644): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  try {
-    writeFileSync(tmp, data, { mode });
-    chmodSync(tmp, mode);
-    renameSync(tmp, path);
-  } finally {
-    rmSync(tmp, { force: true });
-  }
-}
-
 /** Keep the same on-disk cache as earlier builds. */
 export async function fetchArchive(a: Artifact, cacheDir = CACHE_DIR, transport?: DownloadTransport): Promise<Buffer> {
   const path = await pinnedArchive(a, { cacheDir, maxBytes: MAX_ARCHIVE, timeoutMs: 5 * 60_000, transport });
@@ -107,7 +91,7 @@ async function writeExecutable(path: string, platforms: string[]): Promise<void>
   if (platforms.length !== 1) throw new Error('usage: bun backend/scripts/fetch-hc.ts --exe FILE OS/ARCH');
   const a = forPlatform(platforms[0]!);
   const bin = await extract(a, await fetchArchive(a), EXECUTABLE, MAX_EXECUTABLE);
-  writeFile(path, bin, 0o755);
+  writeFileAtomic(path, bin, 0o755);
   console.log(`    herdr-core ${VERSION} ${platforms[0]} (verified) in ${path}`);
 }
 
@@ -123,9 +107,10 @@ async function stage(dir: string, platforms: string[]): Promise<void> {
     // No name or time in the header: the same executable always embeds as
     // the same bytes.
     const gz = gzipSync(bin, { level: 9 });
-    writeFile(join(dir, `hc-${p.replace('/', '-')}.gz`), gz);
+    writeFileAtomic(join(dir, `hc-${p.replace('/', '-')}.gz`), gz);
     // The license and notices are the same in every archive of a release.
-    if (i === 0) for (const name of [LICENSE, NOTICES]) writeFile(join(LICENSE_DIR, name), await extract(a, archive, name, MAX_NOTICE));
+    if (i === 0)
+      for (const name of [LICENSE, NOTICES]) writeFileAtomic(join(LICENSE_DIR, name), await extract(a, archive, name, MAX_NOTICE));
     console.log(`    herdr-core ${VERSION} ${p} (verified, ${Math.floor(gz.length / 1000)} kB compressed)`);
   }
 }
@@ -139,12 +124,9 @@ if (import.meta.main) {
       version: { type: 'boolean' },
     },
   });
-  try {
+  await runScriptMain(async () => {
     if (o.version) console.log(VERSION);
     else if (o.exe) await writeExecutable(o.exe, positionals);
     else await stage(o.out!, positionals);
-  } catch (e) {
-    console.error((e as Error).message);
-    process.exit(1);
-  }
+  });
 }

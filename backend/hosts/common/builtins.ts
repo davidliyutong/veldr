@@ -13,6 +13,7 @@ export function builtins(
   provided: {
     providers: FeatureDef;
     deps: FeatureDef;
+    pricing: FeatureDef;
     machines: FeatureDef;
     terminals: FeatureDef;
     gui: FeatureDef;
@@ -39,6 +40,11 @@ export function builtins(
   {
     const feature = provided.deps;
     if (feature.id !== 'deps' || feature.operation !== 'settings') throw new Error('invalid builtin deps');
+    out.push(feature);
+  }
+  {
+    const feature = provided.pricing;
+    if (feature.id !== 'pricing' || feature.operation !== 'pricing') throw new Error('invalid builtin pricing');
     out.push(feature);
   }
   {

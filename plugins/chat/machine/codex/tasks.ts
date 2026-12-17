@@ -3,6 +3,7 @@
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { ChatProtoError, Code } from '../../../../backend/shared/proto/chatproto/index.ts';
 import type { Sink } from '../adapter.ts';
+import type { ReadonlySessionLifecycle } from '../session-lifecycle.ts';
 import type { ClientRequests, ThreadBackgroundTerminal } from './appserver.gen.ts';
 import { MAX_TITLE, cutText, isObj, shellScript, strOf } from './mapping.ts';
 import { RpcError } from './rpc.ts';
@@ -10,9 +11,7 @@ import { BACKGROUND_POLL_MS, callError, errEnded, perr, type AppServer, type Chi
 
 /** Narrow session surface needed for background task tracking and termination. */
 export interface TasksHost {
-  readonly ended: boolean;
-  readonly closing: boolean;
-  readonly restarting: boolean;
+  readonly session: ReadonlySessionLifecycle;
   readonly thread: string;
   readonly srv: AppServer | null;
   readonly signal: AbortSignal;
@@ -20,15 +19,20 @@ export interface TasksHost {
   readonly sink: Sink;
 }
 
+type BgPollState =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'scheduled'; readonly timer: ReturnType<typeof setTimeout> }
+  | { readonly kind: 'syncing'; readonly rerun: boolean };
+
+const IDLE_POLL: Extract<BgPollState, { kind: 'idle' }> = { kind: 'idle' };
+
 /** Tracks live Codex background terminals, publishes combined shell and
  * subagent tasks to Chat.tasks, and handles stopTask requests. */
 export class BackgroundTasks {
   private readonly host: TasksHost;
   private readonly bgTerminals = new Map<string, ThreadBackgroundTerminal>();
   private hasProcessIds = false;
-  private bgSyncing = false;
-  private bgSyncAgain = false;
-  private bgTimer: ReturnType<typeof setTimeout> | undefined;
+  private poll: BgPollState = IDLE_POLL;
   private lastTasksJson = '';
 
   constructor(host: TasksHost) {
@@ -62,15 +66,13 @@ export class BackgroundTasks {
   resetForRestart(): void {
     this.bgTerminals.clear();
     this.hasProcessIds = false;
-    clearTimeout(this.bgTimer);
-    this.bgTimer = undefined;
+    this.clearScheduledPoll();
     this.publishTasks();
   }
 
   /** Stops polling and removes published tasks when the session finishes. */
   finish(): void {
-    clearTimeout(this.bgTimer);
-    this.bgTimer = undefined;
+    this.clearScheduledPoll();
     this.bgTerminals.clear();
     if (this.lastTasksJson !== '') {
       this.lastTasksJson = '';
@@ -80,21 +82,26 @@ export class BackgroundTasks {
     }
   }
 
+  private clearScheduledPoll(): void {
+    if (this.poll.kind !== 'scheduled') return;
+    clearTimeout(this.poll.timer);
+    this.poll = IDLE_POLL;
+  }
+
   /** Queries thread/backgroundTerminals/list (coalescing concurrent calls)
    * and updates Chat.tasks. Best-effort: older app-servers or recordings
    * without this RPC are ignored quietly. */
   async syncBackgroundTerminals(): Promise<void> {
-    if (this.host.ended || this.host.closing || this.host.restarting || this.host.thread === '' || !this.host.srv) return;
-    if (this.bgSyncing) {
-      this.bgSyncAgain = true;
+    if (!this.host.session.isLive || this.host.thread === '' || !this.host.srv) return;
+    if (this.poll.kind === 'syncing') {
+      this.poll = { kind: 'syncing', rerun: true };
       return;
     }
-    clearTimeout(this.bgTimer);
-    this.bgTimer = undefined;
-    this.bgSyncing = true;
+    this.clearScheduledPoll();
+    this.poll = { kind: 'syncing', rerun: false };
     try {
       const c = this.host.srv;
-      if (!c || this.host.ended || this.host.closing) return;
+      if (!c || this.host.session.isStopping) return;
       const found = new Map<string, ThreadBackgroundTerminal>();
       let cursor = '';
       const signal = AbortSignal.any([this.host.signal, AbortSignal.timeout(5000)]);
@@ -110,21 +117,21 @@ export class BackgroundTasks {
         if (!res?.nextCursor) break;
         cursor = res.nextCursor;
       }
-      if (this.host.ended || this.host.closing || this.host.restarting || this.host.srv !== c) return;
+      if (!this.host.session.isLive || this.host.srv !== c) return;
       this.bgTerminals.clear();
       for (const [k, v] of found) this.bgTerminals.set(k, v);
       this.publishTasks();
     } catch {
       // Best-effort: app-servers without backgroundTerminals/list or closed connections.
     } finally {
-      this.bgSyncing = false;
-      const again = this.bgSyncAgain;
-      this.bgSyncAgain = false;
-      if (!this.host.ended && !this.host.closing && !this.host.restarting) {
+      const again = this.poll.kind === 'syncing' && this.poll.rerun;
+      this.poll = IDLE_POLL;
+      if (this.host.session.isLive) {
         if (again) void this.syncBackgroundTerminals();
         else if (this.bgTerminals.size > 0) {
           // A shell can exit between notifications, including after the turn ends.
-          this.bgTimer = setTimeout(() => void this.syncBackgroundTerminals(), BACKGROUND_POLL_MS).unref();
+          const timer = setTimeout(() => void this.syncBackgroundTerminals(), BACKGROUND_POLL_MS).unref();
+          this.poll = { kind: 'scheduled', timer };
         }
       }
     }
@@ -133,7 +140,7 @@ export class BackgroundTasks {
   /** Publishes the current live set of background terminals and running
    * subagents to Chat.tasks when it changed. */
   publishTasks(): void {
-    if (this.host.ended || this.host.closing) return;
+    if (this.host.session.isStopping) return;
     const tasks: chat.BackgroundTask[] = [];
     for (const term of this.bgTerminals.values()) {
       const cmd = cutText(shellScript(term.command, null) || strOf(term.command), MAX_TITLE);
@@ -177,7 +184,7 @@ export class BackgroundTasks {
   /** Terminates a running background terminal (by processId) or interrupts a
    * running subagent thread (by agentThreadId). */
   async stopTask(taskId: string, signal: AbortSignal): Promise<void> {
-    if (this.host.ended || this.host.closing) throw errEnded();
+    if (this.host.session.isStopping) throw errEnded();
     if (!taskId) throw perr(Code.BadRequest, 'codex: empty task id');
     const c = this.host.srv!;
     if (this.bgTerminals.has(taskId)) {

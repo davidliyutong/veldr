@@ -118,6 +118,14 @@ export async function getHubById(db: SqlDatabase, hubId: string): Promise<HubDir
   return row ? mapHubRow(row) : null;
 }
 
+export async function requireOwnedHub(db: SqlDatabase, accountId: string, hubId: string): Promise<HubDirectoryRecord> {
+  const hub = await getHubById(db, hubId);
+  if (!hub || hub.accountId !== accountId) {
+    throw new CloudError(404, 'hub_not_found', 'Hub not found');
+  }
+  return hub;
+}
+
 interface HubMetadata {
   accountId: string;
   hubId: string;

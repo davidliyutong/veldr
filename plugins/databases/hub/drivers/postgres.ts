@@ -9,11 +9,16 @@ import { Fail } from '../../../../backend/kernel/fail.ts';
 import { classifySystemError } from '../../../../backend/shared/lib/syserr.ts';
 import { assertSqlIdentifier, buildInsertQuery } from '../../shared/query.ts';
 import {
-  engineFail,
+  assertWriteCapability,
+  buildTableCapabilities,
   checkAssignments,
+  ColumnWriteMode,
+  engineFail,
   normalizeRow,
   QueryFailCode,
   sanitizeDbError,
+  WriteDenyReason,
+  WriteWarning,
   type DbColumn,
   type DbConnectionSummary,
   type DbCredentials,
@@ -31,7 +36,12 @@ import {
   type QueryRowsResult,
   type UpdateRowInput,
   type UpdateRowResult,
+  type WriteOp,
 } from '../../shared/types.ts';
+
+/** PostgreSQL built-in types that do not define a SQL `=` operator; optimistic
+ * concurrency checks compare them under the FOR UPDATE row lock instead. */
+const PG_NON_EQ_TYPES = new Set(['json', 'xml', 'point', 'line', 'lseg', 'box', 'path', 'polygon', 'circle']);
 
 export interface PgQueryResult {
   rows: Record<string, unknown>[];
@@ -64,8 +74,10 @@ function pgFailure(e: unknown): Fail {
   const code = (e as { code?: string })?.code;
   const msg = sanitizeDbError(e);
   if (code === '28P01' || code === '28000') return new Fail('auth_failed', 401, msg);
+  if (code === '25006') return new Fail('read_only', 403, msg); // read_only_sql_transaction
   if (code === '42501') return new Fail('denied', 403, msg);
   if (code === '23505' || code === '23503' || code === '23502' || code === '23514') return new Fail(QueryFailCode.Constraint, 409, msg);
+  if (code === '40001' || code === '40P01' || code === '55P03') return new Fail('busy', 503, msg); // serialization / deadlock / lock_not_available
   if (code === 'ECONNREFUSED' || code === 'ETIMEDOUT' || code === 'ENOTFOUND') return new Fail('connect_failed', 502, msg);
   const sys = classifySystemError(e);
   if (sys) return new Fail(sys.code, sys.httpStatus, msg);
@@ -119,9 +131,13 @@ export class PostgresDriver implements DbDriver {
     const schema = schemaRaw ? assertSqlIdentifier(schemaRaw, 'schema') : 'public';
     const table = assertSqlIdentifier(tableRaw, 'table');
     const tblRes = await this.#pool.query(
-      `SELECT table_schema, table_name, table_type
-       FROM information_schema.tables
-       WHERE table_schema = $1 AND table_name = $2 AND table_type IN ('BASE TABLE', 'VIEW')`,
+      `SELECT t.table_schema, t.table_name, t.table_type,
+              EXISTS(
+                SELECT 1 FROM information_schema.triggers tr
+                WHERE tr.event_object_schema = t.table_schema AND tr.event_object_table = t.table_name
+              ) AS has_triggers
+       FROM information_schema.tables t
+       WHERE t.table_schema = $1 AND t.table_name = $2 AND t.table_type IN ('BASE TABLE', 'VIEW')`,
       [schema, table],
     );
     const tbl = tblRes.rows[0];
@@ -145,14 +161,17 @@ export class PostgresDriver implements DbDriver {
       [schema, table],
     );
 
-    const columns: DbColumn[] = colRes.rows.map((r) => ({
-      name: String(r.column_name),
-      type: String(r.data_type ?? 'text'),
-      nullable: r.is_nullable === 'YES',
-      primaryKey: Boolean(r.is_pk),
-      ...(r.is_generated === 'ALWAYS' || r.identity_generation === 'ALWAYS' ? { generated: true } : {}),
-      defaultValue: r.column_default !== null && r.column_default !== undefined ? String(r.column_default) : null,
-    }));
+    const columns: DbColumn[] = colRes.rows.map((r) => {
+      const generated = r.is_generated === 'ALWAYS' || r.identity_generation === 'ALWAYS';
+      return {
+        name: String(r.column_name),
+        type: String(r.data_type ?? 'text'),
+        nullable: r.is_nullable === 'YES',
+        primaryKey: Boolean(r.is_pk),
+        ...(generated ? { generated: true, writeMode: ColumnWriteMode.ReadOnly } : {}),
+        defaultValue: r.column_default !== null && r.column_default !== undefined ? String(r.column_default) : null,
+      };
+    });
     const kind = tbl.table_type === 'VIEW' ? 'view' : 'table';
     const primaryKeys =
       kind === 'view'
@@ -161,6 +180,14 @@ export class PostgresDriver implements DbDriver {
             .filter((r) => Boolean(r.is_pk))
             .sort((a, b) => Number(a.pk_pos ?? 0) - Number(b.pk_pos ?? 0))
             .map((r) => String(r.column_name));
+    const nonEqColumns = new Set(columns.filter((c) => PG_NON_EQ_TYPES.has(c.type.toLowerCase())).map((c) => c.name));
+    const hasTriggers = kind === 'table' && Boolean(tbl.has_triggers);
+    const capabilities = buildTableCapabilities({
+      denyAll: kind === 'view' ? WriteDenyReason.View : undefined,
+      readOnly: this.readOnly,
+      hasPrimaryKey: primaryKeys.length > 0,
+      warnings: hasTriggers ? [WriteWarning.Triggers] : undefined,
+    });
 
     return {
       schema: String(tbl.table_schema),
@@ -169,6 +196,8 @@ export class PostgresDriver implements DbDriver {
       columns,
       knownColumns: new Set(columns.map((c) => c.name)),
       primaryKeys,
+      capabilities,
+      ...(nonEqColumns.size > 0 ? { nonEqColumns } : {}),
     };
   }
 
@@ -210,12 +239,13 @@ export class PostgresDriver implements DbDriver {
       for (const r of colsRes.rows) {
         const key = `${String(r.table_schema)}\0${String(r.table_name)}`;
         const list = byTable.get(key) ?? [];
+        const generated = r.is_generated === 'ALWAYS' || r.identity_generation === 'ALWAYS';
         list.push({
           name: String(r.column_name),
           type: String(r.data_type ?? 'text'),
           nullable: r.is_nullable === 'YES',
           primaryKey: Boolean(r.is_pk),
-          ...(r.is_generated === 'ALWAYS' || r.identity_generation === 'ALWAYS' ? { generated: true } : {}),
+          ...(generated ? { generated: true, writeMode: ColumnWriteMode.ReadOnly } : {}),
           defaultValue: r.column_default !== null && r.column_default !== undefined ? String(r.column_default) : null,
         });
         byTable.set(key, list);
@@ -247,7 +277,8 @@ export class PostgresDriver implements DbDriver {
       const meta = await this.#introspectTable(input.schema, input.table);
       return {
         ...(await readPage(this.engine, meta, input, read(this.#pool))),
-        readOnly: this.readOnly || meta.kind === 'view',
+        readOnly: !meta.capabilities.insert.allowed,
+        capabilities: meta.capabilities,
       };
     } catch (e) {
       throw mapPgError(e);
@@ -269,8 +300,8 @@ export class PostgresDriver implements DbDriver {
     this.#assertWritable();
     try {
       const meta = await this.#introspectTable(input.schema, input.table);
-      if (meta.kind === 'view') throw new Fail('read_only', 403, 'cannot insert into a view');
-      checkAssignments(meta, input.values);
+      assertWriteCapability(meta.capabilities, 'insert');
+      checkAssignments(meta, input.values, 'insert');
       const built = buildInsertQuery('postgres', {
         schema: meta.schema,
         table: meta.name,
@@ -290,7 +321,7 @@ export class PostgresDriver implements DbDriver {
 
   async #write<T>(
     input: UpdateRowInput | DeleteRowsInput,
-    action: 'update' | 'delete from',
+    op: WriteOp,
     prepare: (meta: SqlTable) => (tx: SqlTransaction) => Promise<T>,
   ): Promise<T> {
     this.#assertOpen();
@@ -298,7 +329,7 @@ export class PostgresDriver implements DbDriver {
     let client: PgClientLike | undefined;
     try {
       const meta = await this.#introspectTable(input.schema, input.table);
-      if (meta.kind === 'view') throw new Fail('read_only', 403, `cannot ${action} a view`);
+      assertWriteCapability(meta.capabilities, op);
       const run = prepare(meta);
       const conn = await this.#pool.connect();
       client = conn;
@@ -307,7 +338,7 @@ export class PostgresDriver implements DbDriver {
         read: read(conn),
         async write({ sql, params }) {
           const { rowCount, rows } = await conn.query(sql, params);
-          return { count: rowCount ?? (action === 'update' ? rows.length : 0), row: rows[0] };
+          return { count: rowCount ?? (op === 'update' ? rows.length : 0), row: rows[0] };
         },
       });
       await conn.query('COMMIT');
@@ -332,7 +363,7 @@ export class PostgresDriver implements DbDriver {
   /** Every row in one transaction: rolled back at the first row that changed,
    * went, or whose key matched more than one row. */
   async deleteRows(input: DeleteRowsInput): Promise<DeleteRowResult> {
-    return this.#write(input, 'delete from', (meta) => prepareDeletes(this.engine, meta, input));
+    return this.#write(input, input.rows.length > 1 ? 'deleteMany' : 'delete', (meta) => prepareDeletes(this.engine, meta, input));
   }
 
   async close(): Promise<void> {

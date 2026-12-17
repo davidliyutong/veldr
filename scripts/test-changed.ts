@@ -21,22 +21,35 @@ import { existsSync, readdirSync, readFileSync, mkdtempSync, rmSync, writeFileSy
 import { join, posix, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { clientPackages } from './client-boundaries.mts';
-import { pluginTestFiles, pluginUiTestFiles } from '../backend/scripts/hubtests.ts';
+import { pluginDesktopTestFiles, pluginTestFiles, pluginUiTestFiles } from '../backend/scripts/hubtests.ts';
 import {
   backendSource,
   hostExports,
   pluginBuild,
+  pluginDesktopSource,
   rendererBuildFiles,
   rendererSource as webSource,
   workspaceExports,
 } from './lib/workspace.mts';
 import { guidance, playgroundSource, pluginImpact, printGuidance } from './dev-guidance.ts';
 import { datasetDeclarations, datasetInputs } from '../backend/scripts/datasets.ts';
-import { parseArgs } from 'node:util';
 import { REPO_BACKEND_ALIASES, affectedFiles, buildRuntimeImportGraph, type ImportGraph } from '../backend/scripts/import-graph.ts';
-import { REPO_ROOT, desktopNameFromFile, formatDuration, renderTable, resolveBackendParallel, parseJUnitXml } from './lib/runner-utils.ts';
+import {
+  REPO_ROOT,
+  buildTestEnv,
+  desktopNameFromFile,
+  formatDuration,
+  parseCliOptions,
+  parseCsvList,
+  parseJUnitXml,
+  renderTable,
+  resolveBackendParallel,
+  resolveNodeExe,
+  resolveVitestCmd,
+  toPkgRelPath,
+} from './lib/runner-utils.ts';
 
-export type ChangedSuiteId = 'backend' | 'web' | 'desktop' | 'site' | 'mobile' | 'cloud' | 'cloud-web' | 'scripts';
+export type ChangedSuiteId = 'backend' | 'packages' | 'web' | 'desktop' | 'site' | 'mobile' | 'cloud' | 'cloud-web' | 'scripts';
 
 export interface SuiteSelection {
   suite: ChangedSuiteId;
@@ -219,8 +232,17 @@ export function planChangedTests(changedFiles: string[], root = REPO_ROOT) {
   return createTestPlanner(root)(changedFiles);
 }
 
+function backendTestSource(file: string) {
+  return backendSource(file) || /^plugins\/[^/]+\/scripts\//.test(file);
+}
+
 function testSource(file: string) {
-  return backendSource(file) || webSource(file) || /^(?:desktop\/src|mobile\/src|site|cloud|scripts\/__tests__)\//.test(file);
+  return (
+    backendTestSource(file) ||
+    webSource(file) ||
+    pluginDesktopSource(file) ||
+    /^(?:desktop\/src|mobile\/src|site|cloud|scripts\/__tests__)\//.test(file)
+  );
 }
 
 function selectTests(changedFiles: string[], root: string, snapshot: () => ImportGraph): ChangedPlan {
@@ -293,7 +315,7 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
       (f) =>
         /^plugins\/[^/]+\/manifest\.json$/.test(f) || f === 'backend/scripts/contributions.ts' || f === 'backend/scripts/create-builtin.ts',
     );
-  const changedBackendFiles = changedFiles.filter(backendSource);
+  const changedBackendFiles = changedFiles.filter(backendTestSource);
 
   // --- 1. Backend ---
   const backendFullTrigger =
@@ -341,8 +363,23 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
       }
     }
 
-    if (changedSet.has('backend/scripts/price-decisions.json') || changedSet.has('.github/workflows/pricecheck.yml')) {
-      if (existing('backend/scripts/pricecheck.test.ts')) backendExtraTests.add('backend/scripts/pricecheck.test.ts');
+    if (changedSet.has('.github/workflows/pricecheck.yml') || changedSet.has('.github/workflows/price-health.yml')) {
+      if (existing('plugins/pricing/scripts/__tests__/pricecheck.test.ts'))
+        backendExtraTests.add('plugins/pricing/scripts/__tests__/pricecheck.test.ts');
+    }
+    if (
+      changedFiles.some(
+        (f) =>
+          f.startsWith('.github/workflows/') ||
+          f === 'native/scripts/toolchains.env' ||
+          f === 'scripts/install.sh' ||
+          f === 'cloud/wrangler.toml' ||
+          f === 'mobile/wrangler.toml' ||
+          f === 'site/wrangler.jsonc',
+      ) &&
+      existing('backend/scripts/external-sources.test.ts')
+    ) {
+      backendExtraTests.add('backend/scripts/external-sources.test.ts');
     }
 
     // JSON imports have no TS graph node. Seed the actual parser and include
@@ -375,12 +412,12 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
       }
     }
     for (const t of vectorTests('backend', 'plugins'))
-      if (backendSource(t) && !t.endsWith('/integration.test.ts')) backendExtraTests.add(t);
+      if (backendTestSource(t) && !t.endsWith('/integration.test.ts')) backendExtraTests.add(t);
 
     const backendTests = new Set([...backendExtraTests].filter((t) => !t.endsWith('/integration.test.ts') || changedSet.has(t)));
     if (datasetSeeds.size) for (const path of affectedFiles(snapshot(), datasetSeeds)) affected.add(path);
     for (const path of affected) {
-      if (!backendSource(path) || !isTestFile(path)) continue;
+      if (!backendTestSource(path) || !isTestFile(path)) continue;
       if (!path.endsWith('/integration.test.ts') || changedSet.has(path)) backendTests.add(path);
     }
 
@@ -404,8 +441,78 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
     };
   }
 
-  // --- 2. Web ---
-  const changedWebFiles = changedFiles.filter((f) => f.startsWith('renderer/') || webSource(f));
+  function isPackageTest(p: string): boolean {
+    return /^packages\/(?:[^/]+\/__tests__\/|test-setup\.ts$)/.test(p);
+  }
+
+  // --- 2. Packages ---
+  const changedPackageFiles = changedFiles.filter((f) => f.startsWith('packages/'));
+  const packagesFullTrigger =
+    setupChange('packages/test-setup.ts') ??
+    changedFiles.find(clientConfig('renderer')) ??
+    changedFiles.find(
+      (f) =>
+        f === 'renderer/vitest.packages.config.ts' ||
+        f === 'renderer/tsconfig.packages-tests.json' ||
+        f === 'renderer/package.json' ||
+        f === 'renderer/pnpm-lock.yaml' ||
+        f === 'packages/test-setup.ts' ||
+        f === 'spec/tokens.json' ||
+        f.startsWith('spec/generated/') ||
+        f === 'spec/redaction.json' ||
+        f === 'spec/languages.json',
+    );
+
+  const affectedPackageTests = [...affected].filter((p) => isPackageTest(p) && isTestFile(p));
+
+  if (packagesFullTrigger) {
+    selections.push({
+      suite: 'packages',
+      mode: 'full',
+      reason: `shared package config/setup/spec changed (${packagesFullTrigger})`,
+      tests: [],
+    });
+  } else {
+    const relatedInputs = new Set<string>();
+    const extraPackageTests = new Set<string>(vectorTests('packages'));
+    for (const file of seeds) {
+      if (!file.endsWith('.json')) continue;
+      for (const importer of snapshot().importers.get(file) ?? []) {
+        if (importer.startsWith('packages/')) (isTestFile(importer) ? extraPackageTests : relatedInputs).add(importer);
+      }
+    }
+    for (const f of changedPackageFiles) {
+      if (isTsFile(f) && existing(f)) {
+        relatedInputs.add(f);
+      } else if (!existing(f)) {
+        const pkg = /^packages\/([^/]+)\//.exec(f)?.[1];
+        if (pkg) for (const t of walkTests(resolve(root, 'packages', pkg, '__tests__'), root)) extraPackageTests.add(t);
+      } else if (f.endsWith('.css')) {
+        for (const t of findTestsReferencing(['packages'], [posix.basename(f)], root)) extraPackageTests.add(t);
+      }
+    }
+    for (const path of affectedPackageTests) {
+      if (!changedPackageFiles.some((f) => existing(f) && isTsFile(f))) extraPackageTests.add(path);
+    }
+
+    if (relatedInputs.size > 0 || extraPackageTests.size > 0) {
+      const predictedTests = new Set<string>([...extraPackageTests, ...affectedPackageTests]);
+      selections.push({
+        suite: 'packages',
+        mode: relatedInputs.size > 0 ? 'vitest-related' : 'targeted',
+        reason:
+          relatedInputs.size > 0
+            ? `vitest related (${relatedInputs.size} changed file${relatedInputs.size === 1 ? '' : 's'})`
+            : `shared package fixtures (${extraPackageTests.size} test file${extraPackageTests.size === 1 ? '' : 's'})`,
+        tests: [...predictedTests].sort(),
+        relatedInputs: [...relatedInputs].sort(),
+        extraTests: [...extraPackageTests].sort(),
+      });
+    }
+  }
+
+  // --- 3. Web ---
+  const changedWebFiles = changedFiles.filter((f) => (f.startsWith('renderer/') || webSource(f)) && !isPackageTest(f));
   const webFullTrigger =
     setupChange('renderer/src/__tests__/setup.ts') ??
     changedFiles.find(clientConfig('renderer')) ??
@@ -414,13 +521,13 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
         f === 'renderer/package.json' ||
         rendererBuildFiles.includes(f) ||
         f === 'renderer/pnpm-lock.yaml' ||
-        /^renderer\/tsconfig[^/]*\.json$/.test(f) ||
+        (/^renderer\/tsconfig[^/]*\.json$/.test(f) && f !== 'renderer/tsconfig.packages-tests.json') ||
         /^renderer\/src\/__tests__\/setup(?:\.[^/]+)?\.tsx?$/.test(f) ||
         f === 'spec/tokens.json' ||
         f.startsWith('spec/generated/'),
     );
 
-  const affectedWebRepoPaths = [...affected].filter(webSource);
+  const affectedWebRepoPaths = [...affected].filter((p) => webSource(p) && !isPackageTest(p));
 
   if (webFullTrigger) {
     selections.push({
@@ -432,10 +539,18 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
   } else {
     const relatedInputs = new Set<string>();
     const extraWebTests = new Set<string>();
+    for (const path of affected) {
+      if (!isPackageTest(path)) continue;
+      for (const importer of snapshot().importers.get(path) ?? []) {
+        if (webSource(importer) && !isPackageTest(importer) && !pluginBuild(importer))
+          (isTestFile(importer) ? extraWebTests : relatedInputs).add(importer);
+      }
+    }
     for (const file of seeds) {
       if (!file.endsWith('.json')) continue;
       for (const importer of snapshot().importers.get(file) ?? []) {
-        if (webSource(importer) && !pluginBuild(importer)) (isTestFile(importer) ? extraWebTests : relatedInputs).add(importer);
+        if (webSource(importer) && !isPackageTest(importer) && !pluginBuild(importer))
+          (isTestFile(importer) ? extraWebTests : relatedInputs).add(importer);
       }
     }
     const affectedPackages = new Set(manifests);
@@ -506,7 +621,7 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
   }
 
   // --- 3. Desktop ---
-  const changedDesktopFiles = changedFiles.filter((f) => f.startsWith('desktop/'));
+  const changedDesktopFiles = changedFiles.filter((f) => f.startsWith('desktop/') || pluginDesktopSource(f));
   const desktopFullTrigger =
     setupChange('desktop/src/testConsoleGuard.ts') ??
     changedFiles.find(clientConfig('desktop')) ??
@@ -530,9 +645,22 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
       tests: [],
     });
   } else {
-    const desktopTests = new Set([...testsIn('desktop/src/'), ...vectorTests('desktop/src')]);
-    for (const path of changedDesktopFiles)
-      if (!isTsFile(path)) for (const t of findNearestTests(path, 'desktop/src', root)) desktopTests.add(t);
+    const desktopTests = new Set([
+      ...testsIn('desktop/src/'),
+      ...[...affected].filter((path) => pluginDesktopSource(path) && isTestFile(path)),
+      ...vectorTests('desktop/src'),
+    ]);
+    for (const id of manifests) {
+      for (const t of pluginDesktopTestFiles(root, id)) desktopTests.add(t);
+    }
+    for (const path of changedDesktopFiles) {
+      if (pluginDesktopSource(path) && !existing(path)) {
+        const id = /^plugins\/([a-z][a-z0-9]*)\/desktop\//.exec(path)?.[1];
+        if (id) for (const t of pluginDesktopTestFiles(root, id)) desktopTests.add(t);
+      } else if (!isTsFile(path) && path.startsWith('desktop/src/')) {
+        for (const t of findNearestTests(path, 'desktop/src', root)) desktopTests.add(t);
+      }
+    }
 
     if (desktopTests.size > 0) {
       selections.push({
@@ -702,6 +830,9 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
         f.startsWith('e2e/harness/playground') ||
         f === 'backend/scripts/datasets.ts' ||
         f === 'backend/scripts/state-references.ts' ||
+        f === 'desktop/src/pluginEndpoints.ts' ||
+        f === 'plugins/inspection/desktop/contract.ts' ||
+        f.startsWith('plugins/inspection/tests/harness/') ||
         f.startsWith('packages/desktop-contract/src/contract/inspection'),
     ) &&
     existing('scripts/dev.test.ts')
@@ -727,12 +858,6 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
   return { source: '', changedFiles, selections, plugins, checks: guidance(changedFiles, root, plugins) };
 }
 
-function resolveVitestCmd(pkgDir: string): string[] {
-  const vitestMjs = resolve(pkgDir, 'node_modules/vitest/vitest.mjs');
-  if (existsSync(vitestMjs)) return [Bun.which('node') ?? 'node', vitestMjs];
-  return [process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm', 'exec', 'vitest'];
-}
-
 async function executeSelection(
   sel: SuiteSelection,
   root: string,
@@ -741,15 +866,11 @@ async function executeSelection(
   signal: AbortSignal,
   withReport: boolean,
 ) {
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined) env[k] = v;
-  }
-  if (extended) env.EXTENDED_TESTS = '1';
-  else delete env.EXTENDED_TESTS;
+  const env = buildTestEnv(extended);
 
   const pkgDirMap: Record<ChangedSuiteId, string> = {
     backend: resolve(root, 'backend'),
+    packages: resolve(root, 'renderer'),
     web: resolve(root, 'renderer'),
     desktop: resolve(root, 'desktop'),
     site: resolve(root, 'site'),
@@ -767,7 +888,7 @@ async function executeSelection(
       const report = dir && join(dir, 'results.xml');
       if (report) {
         if (sel.suite === 'desktop') env.NODE_TEST_JUNIT_OUT = report;
-        else if (sel.suite === 'web' || sel.suite === 'mobile' || sel.suite === 'cloud-web')
+        else if (sel.suite === 'packages' || sel.suite === 'web' || sel.suite === 'mobile' || sel.suite === 'cloud-web')
           cmd.push('--reporter=default', '--reporter=junit', '--outputFile.junit=' + report);
         else cmd.splice(2, 0, '--reporter=junit', '--reporter-outfile=' + report);
       }
@@ -800,11 +921,11 @@ async function executeSelection(
       const entry = sel.suite === 'cloud' ? ['test/'] : [];
       exitCode = await runCmd([process.execPath, 'test', ...parallelArgs, ...entry]);
     } else {
-      const relFiles = sel.tests.map((t) => relative(pkgDir, resolve(root, t)).replaceAll('\\', '/'));
+      const relFiles = sel.tests.map((t) => toPkgRelPath(t, pkgDir, root));
       exitCode = await runCmd([process.execPath, 'test', ...parallelArgs, '--pass-with-no-tests', ...relFiles]);
     }
   } else if (sel.suite === 'desktop') {
-    const nodeExe = Bun.which('node') ?? 'node';
+    const nodeExe = resolveNodeExe();
     if (sel.mode === 'full') {
       exitCode = await runCmd([nodeExe, 'test.mjs']);
     } else {
@@ -812,18 +933,17 @@ async function executeSelection(
       exitCode = await runCmd([nodeExe, 'test.mjs', '--exact', ...names]);
     }
   } else {
-    // Vitest suites: web, mobile, cloud-web
+    // Vitest suites: packages, web, mobile, cloud-web
     const vitestBase = resolveVitestCmd(pkgDir);
+    const configArgs = sel.suite === 'packages' ? ['--config', 'vitest.packages.config.ts'] : [];
     if (sel.mode === 'full') {
-      exitCode = await runCmd([...vitestBase, 'run']);
+      exitCode = await runCmd([...vitestBase, 'run', ...configArgs]);
     } else if (sel.mode === 'vitest-related') {
-      const inputs = [...new Set([...(sel.relatedInputs ?? []), ...(sel.extraTests ?? [])])].map((f) =>
-        relative(pkgDir, resolve(root, f)).replaceAll('\\', '/'),
-      );
-      exitCode = await runCmd([...vitestBase, 'related', '--run', '--passWithNoTests', ...inputs]);
+      const inputs = [...new Set([...(sel.relatedInputs ?? []), ...(sel.extraTests ?? [])])].map((f) => toPkgRelPath(f, pkgDir, root));
+      exitCode = await runCmd([...vitestBase, 'related', '--run', ...configArgs, '--passWithNoTests', ...inputs]);
     } else {
-      const relFiles = sel.tests.map((t) => relative(pkgDir, resolve(root, t)).replaceAll('\\', '/'));
-      exitCode = await runCmd([...vitestBase, 'run', '--passWithNoTests', ...relFiles]);
+      const relFiles = sel.tests.map((t) => toPkgRelPath(t, pkgDir, root));
+      exitCode = await runCmd([...vitestBase, 'run', ...configArgs, '--passWithNoTests', ...relFiles]);
     }
   }
 
@@ -836,7 +956,7 @@ async function executeSelection(
 }
 
 type RunResult = Awaited<ReturnType<typeof executeSelection>> & { suite: ChangedSuiteId; mode: string; cancelled: boolean };
-const suiteIds: ChangedSuiteId[] = ['backend', 'web', 'desktop', 'site', 'mobile', 'cloud', 'cloud-web', 'scripts'];
+const suiteIds: ChangedSuiteId[] = ['backend', 'packages', 'web', 'desktop', 'site', 'mobile', 'cloud', 'cloud-web', 'scripts'];
 export function executionEvidence(plan: ChangedPlan, results: RunResult[]) {
   return suiteIds.map((suite) => {
     const selection = plan.selections.find((s) => s.suite === suite);
@@ -861,9 +981,8 @@ export function executionEvidence(plan: ChangedPlan, results: RunResult[]) {
 }
 
 if (import.meta.main) {
-  const { values } = parseArgs({
-    args: Bun.argv.slice(2),
-    options: {
+  const values = parseCliOptions(
+    {
       base: { type: 'string' },
       files: { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
@@ -872,14 +991,8 @@ if (import.meta.main) {
       extended: { type: 'boolean', default: false },
       'backend-parallel': { type: 'string' },
       evidence: { type: 'string' },
-      help: { type: 'boolean', short: 'h', default: false },
     },
-    strict: true,
-    allowPositionals: false,
-  });
-
-  if (values.help) {
-    console.log(`Usage: bun scripts/test-changed.ts [options]
+    `Usage: bun scripts/test-changed.ts [options]
 
 Options:
   --base <ref>         Diff against git ref (combines branch commits + working tree)
@@ -889,16 +1002,10 @@ Options:
   --evidence <file>        Save a new JSON record of selections and observed counts
   --extended               Run selected tests with EXTENDED_TESTS=1
   --backend-parallel <n>   File-level worker count for backend bun test (default: 2 locally, 1 in CI/extended)
-  -h, --help               Show help`);
-    process.exit(0);
-  }
+  -h, --help               Show help`,
+  );
 
-  const explicitFiles = values.files
-    ? values.files
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : undefined;
+  const explicitFiles = values.files ? parseCsvList(values.files) : undefined;
   const detected = detectChangedFiles(REPO_ROOT, {
     base: values.base,
     explicitFiles,

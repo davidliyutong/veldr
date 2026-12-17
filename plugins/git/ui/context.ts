@@ -8,6 +8,7 @@
 // the diff itself where it needs it).
 import type { AgentContextDef, HandReadOptions } from '@host/contributions';
 import { lineDiff, type DiffLine } from '@workspace/session-views/conversation/diff';
+import { fenced } from '@workspace/text/markdown';
 import { t } from '@host/i18n';
 import { useStore } from '@host/windowState';
 import { errorText, gitApi, type Blob } from './api';
@@ -21,14 +22,6 @@ const MAX_DIFF = 60 * 1024;
 const MAX_FILES = 200;
 /** The unchanged lines around a change. */
 const CONTEXT = 3;
-
-/** Text in a fence longer than any run of backticks it holds. */
-function fenced(text: string, lang = ''): string {
-  let longest = 2;
-  for (const run of text.match(/`{3,}/g) ?? []) longest = Math.max(longest, run.length);
-  const fence = '`'.repeat(longest + 1);
-  return `${fence}${lang}\n${text.replace(/\n+$/, '')}\n${fence}`;
-}
 
 /** A repository as the agent reads it: its path, with its machine when
  * that is not the agent's. */

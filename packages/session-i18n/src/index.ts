@@ -28,3 +28,10 @@ export function lookupFailure(code: string, ...namespaces: string[]): string | u
   }
   return undefined;
 }
+
+/** Localized description of how a terminal ended (exit code or close reason). */
+export function terminalClosedText(closed: { readonly reason: string; readonly code?: number }): string {
+  if (closed.code !== undefined) return t('term.exitedCode', { code: closed.code });
+  const key = `term.closed.${closed.reason}`;
+  return hasMessage(key) ? t(key) : t('term.closed.other', { reason: closed.reason });
+}

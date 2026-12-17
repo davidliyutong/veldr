@@ -1,6 +1,5 @@
 // Every interactive or delegated switch is bound to a registration,
 // settings snapshot and scope before waiting for a decision.
-import type { PluginChoice } from '@workspace/desktop-contract/contract/inspection';
 import {
   compareGlobalSetting,
   compareMachineSetting,
@@ -103,7 +102,11 @@ export async function enablePlugin(id: string, machine: string): Promise<string 
   return change.write();
 }
 
-export function preparePluginSwitch(choice: PluginChoice, machine: string) {
+export type PluginSwitchChoice =
+  | { readonly id: string; readonly enabled: boolean; readonly scope?: never }
+  | { readonly id: string; readonly scope: 'machine'; readonly enabled: boolean | null };
+
+export function preparePluginSwitch(choice: PluginSwitchChoice, machine: string) {
   const settings = useSettings.getState();
   const plugin = allPlugins().find((p) => p.id === choice.id);
   const key = plugin && enableSetting(plugin);

@@ -216,6 +216,8 @@ interface Checkpoint {
   offset: number;
   /** Events in the matching line through the item. */
   skip: number;
+  /** Expected item identifier at (offset, skip) to detect mid-file rewrites between passes. */
+  item: string;
   open: boolean;
   blocks: Map<string, number>;
 }
@@ -227,13 +229,20 @@ type HistoryPass =
 
 /** Find the last occurrence of an item (a tool result can share its call's ID)
  * or stream events without buffering the rest of the transcript. */
-async function walk(fh: FileHandle, size: number, pass: HistoryPass, signal: AbortSignal): Promise<Checkpoint | undefined> {
+async function walk(
+  fh: FileHandle,
+  size: number,
+  pass: HistoryPass,
+  signal: AbortSignal,
+): Promise<{ checkpoint?: Checkpoint; matched: boolean }> {
   const resume = pass.kind === 'resume' ? pass.from : undefined;
   const start = resume?.offset ?? Math.max(size - MAX_HISTORY, 0);
   if (pass.kind === 'read' && start > 0) pass.emit({ t: EventType.Notice, method: noticeMethod(Notice.Skipped), params: { bytes: start } });
   let open = resume?.open ?? false;
   const blocks = resume?.blocks ?? new Map<string, number>();
   let checkpoint: Checkpoint | undefined;
+  let resumeMatched = pass.kind !== 'resume';
+  let resumeFailed = false;
   // Keep the original value of counts changed since the last match. This
   // restores the start of its line without copying the whole map per match.
   const changed = new Map<string, number | undefined>();
@@ -243,20 +252,34 @@ async function walk(fh: FileHandle, size: number, pass: HistoryPass, signal: Abo
     size,
     {},
     (off, fr, source) => {
+      if (resumeFailed) return false;
       const uuid = source.uuid && validSessionId(source.uuid) ? source.uuid : '';
       const wasOpen = open;
       let ordinal = 0;
       const put = (ev: Event) => {
+        if (resumeFailed) return;
         ordinal++;
         if (pass.kind === 'find') {
           if (ev.item === pass.item) {
-            checkpoint = { offset: off, skip: ordinal, open: wasOpen, blocks };
+            checkpoint = { offset: off, skip: ordinal, item: pass.item, open: wasOpen, blocks };
             changed.clear();
           }
           return;
         }
         if (pass.kind === 'resume') {
-          if (off === pass.from.offset && ordinal <= pass.from.skip) return;
+          if (off === pass.from.offset && ordinal < pass.from.skip) return;
+          if (off === pass.from.offset && ordinal === pass.from.skip) {
+            if (ev.item !== pass.from.item) {
+              resumeFailed = true;
+              return;
+            }
+            resumeMatched = true;
+            return;
+          }
+          if (!resumeMatched) {
+            resumeFailed = true;
+            return;
+          }
           // The host has already closed the turn containing the saved item.
           if (ev.t === EventType.Turn && ev.state !== TurnState.Start) return;
           pass = { kind: 'read', emit: pass.emit };
@@ -302,7 +325,7 @@ async function walk(fh: FileHandle, size: number, pass: HistoryPass, signal: Abo
           blocks.set(fr.message, count);
         }
       }
-      return true;
+      return !resumeFailed;
     },
     signal,
   );
@@ -311,7 +334,7 @@ async function walk(fh: FileHandle, size: number, pass: HistoryPass, signal: Abo
     if (count === undefined) blocks.delete(message);
     else blocks.set(message, count);
   }
-  return checkpoint;
+  return { checkpoint, matched: resumeMatched && !resumeFailed };
 }
 
 /** Emits the stored events of a session's conversation from its
@@ -340,9 +363,16 @@ export async function historyOf(
     const info = await describeOpen(fh, st.size, signal);
     if (info && p.cwd && info.cwd !== clean(p.cwd)) throw badRequest('the session ran in another directory');
     if (p.after) {
-      const from = await walk(fh, st.size, { kind: 'find', item: p.after }, signal);
-      if (!from) throw new ChatProtoError({ code: Code.NotFound, message: 'claude: the transcript has no item ' + p.after });
-      await walk(fh, st.size, { kind: 'resume', from, emit }, signal);
+      for (let attempt = 0; ; attempt++) {
+        const curSize = attempt === 0 ? st.size : (await fh.stat()).size;
+        const { checkpoint: from } = await walk(fh, curSize, { kind: 'find', item: p.after }, signal);
+        if (!from) throw new ChatProtoError({ code: Code.NotFound, message: 'claude: the transcript has no item ' + p.after });
+        const { matched } = await walk(fh, curSize, { kind: 'resume', from, emit }, signal);
+        if (matched) break;
+        if (attempt > 0) {
+          throw new ChatProtoError({ code: Code.NotFound, message: 'claude: the transcript changed while reading ' + p.after });
+        }
+      }
     } else {
       if (info?.agentTitle) emit({ t: EventType.Info, chat: { title: info.agentTitle } as chat.Chat });
       await walk(fh, st.size, { kind: 'read', emit }, signal);

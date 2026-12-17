@@ -4,7 +4,12 @@ export const locales = [
   { id: 'zh-CN', label: '简体中文', tag: 'zh-Hans' },
 ] as const;
 export type Locale = (typeof locales)[number]['id'];
+/** A user's language setting: a locale, or following the system ('auto'). */
+export type LanguageChoice = 'auto' | Locale;
+export const LANGUAGE_CHOICES: readonly LanguageChoice[] = ['auto', ...locales.map((l) => l.id)];
 export const isLocale = (value: unknown): value is Locale => locales.some((l) => l.id === value);
+/** A locale's name written in itself ("English", "简体中文"). */
+export const ownLocaleName = (id: string): string => locales.find((l) => l.id === id)?.label ?? id;
 export function localeName(id: string, inLocale: Locale) {
   const l = locales.find((x) => x.id === id);
   try {
@@ -34,6 +39,31 @@ export const browserLanguages = (): readonly string[] =>
         : [];
 
 export const systemLocale = () => detectLocale(null);
+
+export const resolveLocale = (choice: LanguageChoice): Locale => (choice === 'auto' ? systemLocale() : choice);
+
+export interface LanguageOption<T extends string = string> {
+  value: T;
+  label: string;
+  description?: string;
+  keywords?: string;
+}
+
+/** Dropdown options for display-language selectors: 'auto' names the system's
+ * language, and each locale is named in itself plus in the active locale when
+ * the two differ so someone who cannot read the UI's language finds their own. */
+export function languageOptions<T extends string = LanguageChoice>(
+  values: readonly T[],
+  inLocale: Locale,
+  autoLabel: (systemLanguage: string) => string,
+): LanguageOption<T>[] {
+  return values.map((v) => {
+    if (v === 'auto') return { value: v, label: autoLabel(ownLocaleName(systemLocale())) };
+    const own = ownLocaleName(v);
+    const here = localeName(v, inLocale);
+    return { value: v, label: own, ...(here !== own ? { description: here } : {}), keywords: v };
+  });
+}
 
 type Vars = Record<string, string | number>;
 

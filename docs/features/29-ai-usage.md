@@ -26,19 +26,15 @@ Repeated queries consume provider rate limits for the same slow-changing numbers
 
 ### Cost of the logs
 
-A rotated file can preserve length and modification time. Scans, session estimates and quota reads must agree on file changes. A matching tail allows incremental reads but cannot prove an earlier part of a log was never rewritten. OpenCode edits existing steps, so a change to the database or its write-ahead log needs a full read. Subscription windows can start between days, which requires finer-grained recent spend.
+A rotated or rewritten file can preserve length and modification time. Scans, session estimates and quota reads must agree on file changes. Each data source selects an explicit validation policy (`backend/machine/agents/version.ts`): append-only JSONL logs verify an exact SHA-256 of the consumed prefix up to 16 MiB and multi-anchor head, interior and tail windows above that bound before resuming; mutable companion metadata (Kimi's `state.json`) uses a full-content digest; SQLite databases combine stat identity with read-only header, WAL active-frame and SHM index fingerprints without creating files or taking locks, and always re-read whole because OpenCode edits existing steps. Subscription windows can start between days, which requires finer-grained recent spend.
 
 Pi can route the same model to different providers. Count only the recorded total on each assistant entry. Zero is valid and a missing total is unknown. OpenCode records subscription steps as free, so prefer the serving provider's API rate and fall back to recorded cost.
 
-A shared prefix alone cannot establish an official rate. Bundled and signed tables cover exact identifiers, dated releases and recognized rate aliases. User overrides deliberately use the longest matching prefix. A recorded cost or override can resolve an ambiguous prefix. Daily totals retain pricing evidence because a single row can combine sources.
+A shared prefix alone cannot establish an official rate. Matching rules, custom overrides and signed publications live in the [Model pricing plugin](57-model-pricing.md); Usage consumes them through its hub service, and when pricing is disabled or a model lacks a price, token counts stay intact while cost displays as unknown. Daily totals retain pricing evidence because a single row can combine sources.
 
 ### Price review and selection
 
-[Release comparisons](../../RELEASING.md) supply evidence for human review. A rejection applies to a specific finding and baseline until expiry. Collection health is independent of outstanding findings because a missing source or incomplete comparison can also yield an empty report.
-
-Verify a release-signed price table and detached signature in **Settings › Dependencies**. Selection binds to the reviewed publication even across concurrent imports. A rate alias belongs to its provider’s signed price table. It may name one rate only and cannot establish a context window. An exact dated price wins. Families whose snapshots changed rates can require an explicit price for each release. Provider support and calculation rules ship with the program.
-
-A signature alone cannot prevent rollback. The hub retains the selected digest and highest accepted sequence and digest separately from the documents, including after a return to bundled prices. A bad candidate leaves active rates intact. A damaged selection falls back to bundled rates. A late network response cannot supersede a newer check or manual decision.
+Price verification, signed publication imports, rollback pins and collection health are owned by the [Model pricing plugin](57-model-pricing.md) (**Settings › Model Pricing**). Usage subscribes to pricing changes so spend reports and session estimates refresh whenever the active table, custom rates or plugin switch changes.
 
 ### Other programs' databases
 

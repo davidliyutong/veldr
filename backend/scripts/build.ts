@@ -24,7 +24,6 @@
 // Every executable is compiled without autoloading a .env or bunfig.toml
 // of the directory it runs in, and reproducibly for one output path (what
 // it embeds is staged beside it).
-import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -34,6 +33,7 @@ import { writePayloadArchive } from './payload-archive.ts';
 import { MAX_EXECUTABLE } from './hcdist.ts';
 import { ENCODER_PLATFORMS } from './deps.ts';
 import { missingEmbeddedHelper, nativeFile, readNativeSums, verified } from './native.ts';
+import { sha256Hex } from './script-utils.ts';
 
 const { values: o } = parseArgs({
   options: {
@@ -58,7 +58,6 @@ function ownKey(target: string): string {
   return `${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`;
 }
 
-const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 /** A string of the Agent SDK's code (sdk.mjs), in no source of ours. */
 const SDK_MARKER = 'CLAUDE_SDK_CAN_USE_TOOL' + '_SHADOWED';
 const entries: Record<string, Uint8Array> = {};
@@ -80,7 +79,7 @@ if (o.hc)
     const compressed = readFileSync(join(o.hc, name));
     const executable = gunzipSync(compressed, { maxOutputLength: MAX_EXECUTABLE });
     if (!executable.length) throw new Error(`Empty herdr-core in ${name}`);
-    hcs[m[1]!] = sha256(executable);
+    hcs[m[1]!] = sha256Hex(executable);
     if (m[1] === ownPlatform) extra['herdr-core.gz'] = compressed;
   }
 entries['machine/hc.json'] = Buffer.from(JSON.stringify(hcs));

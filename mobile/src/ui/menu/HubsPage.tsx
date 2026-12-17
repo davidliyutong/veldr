@@ -5,7 +5,7 @@ import { isSelected } from '../../state/pairing.ts';
 import { useEffect, useState, type FormEvent } from 'react';
 import { ExternalLink, LogOut, Plus, RefreshCw, Server, UserRound } from 'lucide-react';
 import { StatusDot } from '@workspace/ui/Badge';
-import { Dialog } from '@workspace/ui/Dialog';
+import { ConfirmDialog } from '@workspace/ui/Dialog';
 import { IconButton } from '@workspace/ui/IconButton';
 import { ListRow } from '@workspace/ui/ListRow';
 import { useApp } from '../../app/context.ts';
@@ -13,7 +13,7 @@ import { navigate } from '../../app/navigation.ts';
 import type { CloudUser } from '../../auth/cloudClient.ts';
 import { t } from '../../i18n/index.ts';
 import { hubLabel, shortHubFingerprint } from '../../model/hubName.ts';
-import { CONNECTION_STATUS } from '../../model/status.ts';
+import { CONNECTION_STATUS, connectionStatusLabel } from '../../model/status.ts';
 import { useMobileStore } from '../../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, type HubPairingRecord } from '../../storage/index.ts';
 import { errorText } from '../errorText.ts';
@@ -32,7 +32,7 @@ export function useHubState(p: HubPairingRecord): { readonly status: keyof typeo
   const active = useMobileStore((s) => isSelected(s, p));
   const status = useMobileStore((s) => (active ? s.connectionStatus : 'disconnected'));
   const how = p.accountId === LOCAL_ACCOUNT_ID ? t('hubs.direct') : t('hubs.viaCloud');
-  return { status, text: `${t(`status.${status}`)} · ${how}` };
+  return { status, text: `${connectionStatusLabel(status)} · ${how}` };
 }
 
 function PairedHubRow({ pairing }: { readonly pairing: HubPairingRecord }) {
@@ -42,7 +42,7 @@ function PairedHubRow({ pairing }: { readonly pairing: HubPairingRecord }) {
     <MenuRow
       icon={
         <span className="m-lead">
-          <StatusDot status={CONNECTION_STATUS[status]} title={t(`status.${status}`)} />
+          <StatusDot status={CONNECTION_STATUS[status]} title={connectionStatusLabel(status)} />
           <Server />
         </span>
       }
@@ -60,25 +60,19 @@ function SignOutDialog({ onDone }: { readonly onDone: () => void }) {
   const { auth } = useApp();
   const [busy, setBusy] = useState(false);
   return (
-    <Dialog title={t('auth.signOutTitle')} onCancel={onDone} data-dialog="sign-out">
-      <div className="dialog-body">{t('auth.signOutBody')}</div>
-      <div className="dialog-actions">
-        <button type="button" autoFocus onClick={onDone}>
-          {t('dialog.cancel')}
-        </button>
-        <button
-          type="button"
-          className="primary danger"
-          disabled={busy}
-          onClick={() => {
-            setBusy(true);
-            void auth.handleLogout().finally(onDone);
-          }}
-        >
-          {t('auth.signOut')}
-        </button>
-      </div>
-    </Dialog>
+    <ConfirmDialog
+      title={t('auth.signOutTitle')}
+      body={t('auth.signOutBody')}
+      confirm={t('auth.signOut')}
+      danger
+      busy={busy}
+      onCancel={onDone}
+      onConfirm={() => {
+        setBusy(true);
+        void auth.handleLogout().finally(onDone);
+      }}
+      data-dialog="sign-out"
+    />
   );
 }
 
@@ -134,7 +128,7 @@ function SignIn() {
               void auth.handleLogout();
             }}
           >
-            {t('auth.mfaCancel')}
+            {t('dialog.cancel')}
           </button>
         </div>
         {error && (
@@ -279,7 +273,7 @@ export function HubsPage() {
           actions={
             <IconButton
               icon={<RefreshCw className={refreshing ? 'spin' : undefined} aria-hidden />}
-              label={t('hubs.refresh')}
+              label={t('ui.refresh')}
               busy={refreshing}
               disabledReason={refreshing ? 'running' : undefined}
               onPress={() => {
@@ -303,14 +297,18 @@ export function HubsPage() {
                     key={d.hubId}
                     icon={
                       <span className="m-lead">
-                        <StatusDot status={d.online ? 'running' : 'offline'} title={d.online ? t('hubs.online') : t('hubs.offline')} />
+                        <StatusDot
+                          status={d.online ? 'running' : 'offline'}
+                          title={d.online ? t('ui.status.online') : t('ui.status.offline')}
+                        />
                         <Server />
                       </span>
                     }
                     title={hubLabel({ hubId: d.hubId, hubName: d.name, hubPubkey: d.hubPubkey })}
-                    meta={[d.online ? t('hubs.online') : t('hubs.offline'), paired ? t('hubs.pairedBadge') : t('hubs.notPairedHint')].join(
-                      ' · ',
-                    )}
+                    meta={[
+                      d.online ? t('ui.status.online') : t('ui.status.offline'),
+                      paired ? t('hubs.pairedBadge') : t('hubs.notPairedHint'),
+                    ].join(' · ')}
                     onOpen={() =>
                       paired
                         ? navigate({ page: 'menu', menu: 'hub', hubId: paired.hubId, pairingKey: paired.nsKey })

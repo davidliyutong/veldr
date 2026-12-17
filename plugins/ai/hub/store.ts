@@ -13,7 +13,7 @@ import type {
 export type { CacheSummary };
 import { lstatSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
-import type { CostStatus } from '../../../backend/shared/pricing/index.ts';
+import type { CostStatus } from '../../pricing/shared/index.ts';
 import { Fail } from '../../../backend/kernel/fail.ts';
 import { DEFAULT_BUSY_TIMEOUT, exists, hubDBBeside, NewerError, openSharedFeature, type DB } from '../../../backend/shared/store/index.ts';
 import type { ClearCacheRequest, UsageRange } from '../protocol.ts';

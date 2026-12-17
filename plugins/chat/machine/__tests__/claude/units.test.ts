@@ -9,6 +9,7 @@ import { ChatProtoError, Code } from '../../../../../backend/shared/proto/chatpr
 import { chatMode, claudeMode, cut } from '../../claude/config.ts';
 import { claudeContent } from '../../claude/content.ts';
 import { SessionControls, type ControlsHost } from '../../claude/controls.ts';
+import { SessionLifecycle } from '../../session-lifecycle.ts';
 import { permissionKind, sessionRules } from '../../claude/permissions.ts';
 import { Run } from '../../claude/run.ts';
 import { emptyChat } from '../adapterFixture.ts';
@@ -196,10 +197,10 @@ describe('controls 1M model resolution', () => {
     };
     const makeControls = (startOptions: chat.Options, contextWindowTokens = 1_000_000) => {
       const host: ControlsHost = {
+        session: new SessionLifecycle(),
         startOptions,
         contextWindowTokens,
         log: () => {},
-        isClosed: () => false,
         launchedFull: () => false,
         current: () => fakeRun,
         call: async (_r, _what, f) => f(fakeQuery as never),

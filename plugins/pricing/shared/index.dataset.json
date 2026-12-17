@@ -1,0 +1,20 @@
+{
+  "id": "pricing",
+  "maintainer": "Pricing, Usage and AI maintainers",
+  "snapshot": "plugins/pricing/data/pricing.json",
+  "authority": "Provider sources on the bundled entries. Candidate changes need review.",
+  "comparison": "Provider, model and reviewed aliases, prompt tier, unit rates and context window",
+  "freshness": "Daily candidate comparison with a separate 48-hour heartbeat",
+  "delivery": "Administrator-selected signed price publications",
+  "fallback": "Keep the selected snapshot on update failure. Preserve unknown estimates as missing.",
+  "replay": [
+    "plugins/pricing/shared/__tests__/pricing.test.ts",
+    "plugins/pricing/hub/__tests__/pricing.test.ts",
+    "plugins/pricing/scripts/__tests__/pricecheck.test.ts",
+    "plugins/usage/machine/__tests__/scan.test.ts",
+    "plugins/usage/machine/__tests__/session.test.ts",
+    "plugins/usage/hub/__tests__/usage.test.ts",
+    "plugins/ai/hub/__tests__/store.test.ts",
+    "plugins/ai/hub/__tests__/routes.test.ts"
+  ]
+}

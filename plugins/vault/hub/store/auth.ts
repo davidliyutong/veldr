@@ -1,12 +1,11 @@
-// Guard, exemption, passphrase, rekey and unlock-entry operations on the
-// variable vault store.
+// Guard, passphrase, rekey and unlock-entry operations on the variable vault
+// store.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { formatRFC3339 } from '../../../../backend/shared/lib/times.ts';
 import {
   b64,
   derive,
   ecdhEphemeral,
-  isCode,
   kekKey,
   open,
   seal,
@@ -43,106 +42,46 @@ import {
 import { canonicalPolicy, openWindow, sealGuard, sealPolicy, sealWindow } from './file.ts';
 import {
   adOf,
-  ALL_MACHINES,
   CHECK_AD,
   CHECK_TEXT,
   err,
   FILE_VERSION,
   KDF_BOUNDS,
   MAX_AUTHENTICATORS,
-  MAX_EXEMPTIONS,
   MODE_PASSPHRASE,
+  openEntry,
   ownerOf,
   runes,
   sshAdOf,
-  validApp,
-  validMachineID,
   type Authenticator,
   type Entry,
   type Guard,
   type SSHEntry,
   type StoreInternal,
-  type StoreVerifier,
   type Window,
 } from './types.ts';
 
-export async function strictWith(ctx: StoreInternal, k: Key): Promise<boolean> {
-  try {
-    return !!(await ctx.guardWith(k)).verifyEachAllow;
-  } catch (e) {
-    return !isCode(e, 'vault_locked') && !isCode(e, 'no_passphrase');
-  }
-}
-
-export function makeVerifier(ctx: StoreInternal, k: Key): StoreVerifier {
-  return {
-    status: () => ctx.status(),
-    guard: () => ctx.guardWith(k),
-    strict: () => ctx.strictWith(k),
-    recordProof: async (id, at, count) => {
-      await recordProofWith(ctx, k, await ctx.guardWith(k), id, at, count);
-    },
-    verifyPassphrase: async (passphrase, w) => {
-      await checkedKey(ctx, passphrase);
-      const liveKey = ctx.getKey();
-      if (w && liveKey) await passphraseChecked(ctx, liveKey, w);
-    },
-  };
-}
-
-/** Runs an Allow authorization (e.g. answering a pending MCP request) inside
- * #mu so strict-mode toggles or locks cannot interleave with verification. */
-export async function authorizeAllowOp<T>(ctx: StoreInternal, fn: (v: StoreVerifier) => Promise<T>): Promise<T> {
-  await ctx.beforeLock('authorizeAllow');
-  return ctx.run(async () => {
-    const key = ctx.getKey();
-    if (!key) {
-      const closed = () => Promise.reject(ctx.getState().mode === '' ? err.noPassphrase() : err.locked());
-      return fn({
-        status: () => ctx.status(),
-        guard: closed,
-        strict: async () => false,
-        recordProof: closed,
-        verifyPassphrase: closed,
-      });
-    }
-    return fn(ctx.verifier(key));
-  });
-}
-
-/** What guards the vault; vault_locked while it is locked. */
+/** Registered authenticators; vault_locked while locked. */
 export function guardOp(ctx: StoreInternal): Promise<Guard> {
   return ctx.run(() => ctx.guardWith(ctx.need()));
 }
 
-/** The user's change of the guard: fn changes it (its error leaves it as
- * it was) and it is written, with the unlock entries of authenticators
- * fn removed. Exemptions of forgotten machines go first. */
-export async function updateGuardOp(
-  ctx: StoreInternal,
-  fn: (g: Guard) => void,
-  authorize?: (v: StoreVerifier, strict: boolean) => Promise<void>,
-): Promise<void> {
-  if (authorize) await ctx.beforeLock('updateGuard');
+/** Updates registered authenticators and drops unlock entries of removed ones. */
+export async function updateGuardOp(ctx: StoreInternal, fn: (g: Guard) => void): Promise<void> {
   return ctx.run(async () => {
     const k = ctx.need();
-    if (authorize) await authorize(ctx.verifier(k), await ctx.strictWith(k));
     await ctx.guardWith(k);
     await ctx.applyForgotten(k);
     const g = await ctx.guardWith(k);
     fn(g);
     if ((g.authenticators?.length ?? 0) > MAX_AUTHENTICATORS)
       throw new VaultError('invalid', `invalid: at most ${MAX_AUTHENTICATORS} authenticators`);
-    if ((g.exempt?.length ?? 0) > MAX_EXEMPTIONS) throw new VaultError('invalid', `invalid: at most ${MAX_EXEMPTIONS} exemptions`);
-    for (const x of g.exempt ?? [])
-      if (!validApp(x.app) || !validMachineID(x.machine) || x.machine === ALL_MACHINES)
-        throw new VaultError('invalid', `invalid: exemption ${JSON.stringify(x.app)} on ${JSON.stringify(x.machine)}`);
     const guard = await sealGuard(k, g);
     ctx.commit({ guard, unlock: ctx.getState().unlock.filter((e) => ownerOf(g, e) >= 0) });
   });
 }
 
-/** Notes authenticator id's proof at at, with the counter it signed. */
+/** Notes authenticator id's use at at, with the counter it signed. */
 export function recordProofOp(ctx: StoreInternal, id: string, at: Date, count?: number): Promise<void> {
   return ctx.run(async () => {
     const k = ctx.need();
@@ -156,18 +95,6 @@ export async function recordProofWith(ctx: StoreInternal, k: Key, g: Guard, id: 
   a.lastUsed = formatRFC3339(at);
   if (count !== undefined) a.signCount = count || undefined;
   ctx.commit({ guard: await sealGuard(k, g) });
-}
-
-/** Whether app's requests on machine m read without asking: the guard
- * names them, the machine was not forgotten, the vault is unlocked. */
-export async function exemptOp(ctx: StoreInternal, m: string, app: string): Promise<boolean> {
-  if (!m || !app) return false;
-  return ctx.run(async () => {
-    const key = ctx.getKey();
-    if (!key || ctx.getState().forgotten.includes(m)) return false;
-    const g = await ctx.guardWith(key).catch(() => null);
-    return !!g?.exempt?.some((x) => x.machine === m && x.app === app);
-  });
 }
 
 /** Takes the key of the passphrase (an unlocked vault only checks it),
@@ -226,8 +153,9 @@ export async function changePassphraseOp(ctx: StoreInternal, old: string, passph
 
 /** Seals every value, the check and the window under the key of
  * passphrase with a new salt; only once all is written is it installed.
- * A new passphrase ends every authenticator, unlock entry and exemption:
- * whoever knew the old one may have added theirs. The rule stays. */
+ * Legacy entries are re-sealed with the clean AD and drop legacy
+ * machines/injectOnly fields. A new passphrase ends every authenticator and
+ * unlock entry: whoever knew the old one may have added theirs. */
 async function rekey(ctx: StoreInternal, cur: Key | null, passphrase: string, w: Window): Promise<void> {
   const f = ctx.getState();
   const kdf: KDF = { salt: b64(randomBytes(KDF_BOUNDS.salt)), ...ctx.getKdf() };
@@ -235,8 +163,9 @@ async function rekey(ctx: StoreInternal, cur: Key | null, passphrase: string, w:
   const entries: Entry[] = [];
   for (const e of f.entries) {
     if (!cur) throw new VaultError('corrupt', 'a value cannot be decrypted');
-    const plain = await open(cur, e.value, adOf(e));
-    entries.push({ ...e, value: await seal(nk, plain, adOf(e)) });
+    const plain = await openEntry(cur, e);
+    const { machines: _m, injectOnly: _io, ...clean } = e;
+    entries.push({ ...clean, value: await seal(nk, plain, adOf(clean)) });
     plain.fill(0);
   }
   // Saved ssh sign-in secrets follow the key; one that does not open is
@@ -248,10 +177,9 @@ async function rekey(ctx: StoreInternal, cur: Key | null, passphrase: string, w:
     ssh.push({ ...e, value: await seal(nk, plain, sshAdOf(e)) });
     plain.fill(0);
   }
-  let guard: Sealed | undefined;
   if (f.guard) {
     if (!cur) throw new VaultError('corrupt', 'a value cannot be decrypted');
-    if ((await ctx.guardWith(cur)).verifyEachAllow) guard = await sealGuard(nk, { verifyEachAllow: true });
+    await ctx.guardWith(cur);
   }
   let policy: Sealed | undefined;
   if (f.policy || canonicalPolicy(entries, f.presets, f.workspaceLinks)) {
@@ -269,7 +197,7 @@ async function rekey(ctx: StoreInternal, cur: Key | null, passphrase: string, w:
     kdf,
     check,
     passphraseSet: formatRFC3339(ctx.now()),
-    guard,
+    guard: undefined,
     policy,
     unlock: [],
     passphraseAt: win.at,

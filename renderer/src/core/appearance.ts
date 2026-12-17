@@ -1,7 +1,7 @@
 // @state renderer-appearance | Renderer window | Settings or system change | Reapply current preferences | Drop subscriptions on disposal | Rendered desktop appearance
 // @state-input system-appearance | Resolve automatic settings
 // @state-input effective-settings | Apply explicit desktop overrides
-import { applySystemAccess, resolveTheme as themeFor, systemAppearance } from '@workspace/ui/appearance';
+import { applySystemAccess, applyThemeAttributes, resolveTheme as themeFor, systemAppearance } from '@workspace/ui/appearance';
 // Applies the appearance settings: light/dark theme (also sent to the hub,
 // which switches VS Code windows to match), the color theme, the desktop
 // app's window material, the UI font, the density, the contrast and
@@ -14,7 +14,6 @@ import { getPrefs, usePrefs, type Prefs } from './prefs';
 import { conn } from '../lib/conn';
 import { addBundledFaces, monoCssFontFamily, namesBundledFont, uiCssFontFamily } from '@workspace/terminal/fonts';
 import type { Display } from '@workspace/terminal/connection';
-import { accentAttribute } from '@workspace/ui/themes';
 import { backgroundAlpha, materialAttribute } from '../platform/materials';
 import { displayColors, type Appearance, type ThemeKind } from '@workspace/terminal/vt/appearance';
 
@@ -112,10 +111,7 @@ export function currentAppearance(): Appearance {
 function apply(p: Prefs) {
   const kind = resolveTheme(p.theme);
   const root = document.documentElement;
-  root.dataset.theme = kind;
-  const accent = accentAttribute(p.colorTheme);
-  if (accent) root.dataset.accent = accent;
-  else delete root.dataset.accent;
+  applyThemeAttributes(kind, p.colorTheme, document);
   // A material the desktop app draws behind the page: the page's window
   // surfaces let it through (styles/material.css), the terminals as much as
   // the opacity says (backgroundAlpha).

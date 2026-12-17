@@ -28,6 +28,22 @@ ripgrep runs without a shell, with the query after `--` and globs as `--glob=<va
 
 The walker matches queries and globs with RE2's syntax (re2js), in time linear in the text, so no viewer's query or pattern can hold the node's thread; backreferences and lookaround, which RE2 lacks as ripgrep's engine does, are refused as `bad_regex`.
 
+### Matching and word-boundary semantics across engines
+
+Project Search (`rg` and the walker), in-document preview/conversation find (`textFind`), and Monaco editor find (`monacoFind`) share the same outer word-boundary contract so a query returns the same matches whether run across a project or inside an open file:
+
+- **Whole-word boundaries**: A match stands as a whole word iff neither the code point immediately before its start nor the code point immediately after its end is a Unicode word character (UAX #18 Annex C `\w`: alphabetic characters, combining marks `\p{M}`, decimal digits `\p{Nd}`, connector punctuation `\p{Pc}` including `_`, and join controls `U+200C`/`U+200D`; superscripts/other numbers `\p{No}`, CJK punctuation, em-dashes, non-breaking spaces, and emoji are boundaries). Boundaries are compiled into the expression rather than post-filtered so symbol-only queries, mixed-punctuation queries, and regex alternations/quantifiers (such as `foo|foobar` or `f.*`) cannot have later valid matches swallowed by an earlier non-boundary hit. Rejected: Monaco's default ASCII `wordSeparators` post-filter, which treated CJK/Unicode punctuation and emoji as word characters, disabled whole-word filtering on symbol queries, and missed regex backtracking matches.
+- **Unicode and validation**: All engines match in Unicode mode (intact surrogate pairs and Unicode simple case folding such as `K`/`k`/`K` and astral letter pairs). Regex queries are validated standalone before applying whole-word wrappers so unbalanced syntax cannot be masked.
+- **Line endings and zero-length matches**: Project Search treats both `\r\n` and `\n` as line terminators (`rg --crlf` and the walker's `\r` stripping) and drops zero-length matches (as does read-only `textFind`).
+
+Deliberate and external engine-specific differences:
+
+- **Regex dialect**: Project Search (`rg` and walker) enforces linear-time regexes without lookaround or backreferences (`bad_regex`). In-document find (`textFind` and Monaco) uses JavaScript `/gmu` RegExp, which allows lookaround and backreferences; `^` and `$` match per line (`m`), though JS `$` does not strip `\r` in raw CRLF strings outside Monaco's line model.
+- **User-written `\w` and `\b` in regex mode**: ripgrep's Rust regex treats `\w` and `\b` as Unicode-aware, whereas RE2JS and JavaScript `/u` keep `\w` and `\b` ASCII-only (`[A-Za-z0-9_]`); use the Whole Word toggle or explicit `\p{...}` classes for script-independent boundaries.
+- **RE2JS `Other_Alphabetic` edge**: RE2JS lacks the named `\p{Alphabetic}` property and approximates it with `\p{L}\p{Nl}`, so rare `Other_Alphabetic` symbols outside general categories `L`/`Nl` (for example `ⓚ` U+24DA) act as boundaries in the walker but as word characters in ripgrep and JS engines.
+- **Monaco interactive editor find**: Retains zero-length regex matches (such as `^` or `$`) and supports multiline regexes (`\n`, `\r`, `\W`) so Replace and Replace All can prefix/suffix lines or span line breaks.
+- **Remote ripgrep versions**: ripgrep 14+ implements `--word-regexp` with zero-width half-assertions (`\b{start-half}`/`\b{end-half}`), matching adjacent single-separator words (`a,a,a`, `+++`); older ripgrep binaries (<14) consume surrounding `\W` and may miss immediately adjacent whole-word matches on the same line.
+
 ### Bounded, not streamed
 
 A search stops at a number of matches, a time limit or (the walker) a number of files and answers what it found marked incomplete; a bounded JSON result arrives within the search's time, so streaming was rejected. Searches per machine are limited, and closing the hub's stream stops one.

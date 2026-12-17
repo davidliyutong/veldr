@@ -11,7 +11,7 @@ import { ChevronDown, CircleHelp, QrCode, RefreshCw, Server, UserRound } from 'l
 import { AgentIcon } from '@workspace/session-views/components/AgentIcon';
 import { useMinuteClock } from '@workspace/ui/scheduler';
 import { StatusDot } from '@workspace/ui/Badge';
-import { Dialog } from '@workspace/ui/Dialog';
+import { ConfirmDialog } from '@workspace/ui/Dialog';
 import { HoldButton } from '@workspace/ui/HoldButton';
 import { IconButton } from '@workspace/ui/IconButton';
 import { ListRow } from '@workspace/ui/ListRow';
@@ -24,7 +24,7 @@ import { navigate } from '../app/navigation.ts';
 import { t } from '../i18n/index.ts';
 import { approvalLine } from '../model/approvals.ts';
 import { hubLabel } from '../model/hubName.ts';
-import { CONNECTION_STATUS, machineStatus } from '../model/status.ts';
+import { CONNECTION_STATUS, connectionStatusLabel, machineStatus } from '../model/status.ts';
 import type { HubMachineState, MobileWorkspace, WorkspaceAgentItem } from '../model/workspaces.ts';
 import { activeScope, useMobileStore, type AttentionInboxItem } from '../state/mobileStore.ts';
 import { AppBar, MoreButton } from './AppBar.tsx';
@@ -92,23 +92,15 @@ function QuickAnswer({ item, connected, what }: { readonly item: AttentionInboxI
         {state.busy ? <Spinner /> : t('chat.approve')}
       </HoldButton>
       {asking && (
-        <Dialog title={t('home.approveTitle', { what })} onCancel={() => setAsking(false)}>
-          <div className="dialog-actions">
-            <button type="button" autoFocus onClick={() => setAsking(false)}>
-              {t('dialog.cancel')}
-            </button>
-            <button
-              type="button"
-              className="primary"
-              onClick={() => {
-                setAsking(false);
-                void answer('approve');
-              }}
-            >
-              {t('chat.approve')}
-            </button>
-          </div>
-        </Dialog>
+        <ConfirmDialog
+          title={t('home.approveTitle', { what })}
+          confirm={t('chat.approve')}
+          onCancel={() => setAsking(false)}
+          onConfirm={() => {
+            setAsking(false);
+            void answer('approve');
+          }}
+        />
       )}
     </>
   );
@@ -239,7 +231,7 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
           aria-label={pairing ? t('home.hubs', { hub: hubLabel(pairing) }) : t('home.hubsNone')}
           onClick={() => navigate({ page: 'hubSwitcher' })}
         >
-          {pairing && <StatusDot status={CONNECTION_STATUS[status]} title={t(`status.${status}`)} />}
+          {pairing && <StatusDot status={CONNECTION_STATUS[status]} title={connectionStatusLabel(status)} />}
           <span className="ellipsis">{pairing ? hubLabel(pairing) : APP_NAME}</span>
           <ChevronDown aria-hidden />
         </button>
@@ -249,7 +241,7 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
           {(connected || pairing) && (
             <IconButton
               icon={<RefreshCw className={syncing ? 'spin' : undefined} aria-hidden />}
-              label={t('hubs.refresh')}
+              label={t('ui.refresh')}
               busy={syncing}
               disabledReason={!connected ? notConnected() : syncing ? 'running' : undefined}
               onPress={() => void hub.syncAllHubData(true)}
@@ -464,7 +456,7 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
                   className="m-row-plain"
                   icon={
                     <span className="m-lead">
-                      <StatusDot status={machineStatus(m.status)} title={t('machine.offline')} />
+                      <StatusDot status={machineStatus(m.status)} title={t('ui.status.offline')} />
                       <Server />
                     </span>
                   }

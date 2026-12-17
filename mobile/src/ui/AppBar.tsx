@@ -42,7 +42,7 @@ export function AppBar({
 
 /** Back to where the user came from. */
 export function BackButton({ onBack, label }: { readonly onBack: () => void; readonly label?: string }) {
-  return <IconButton icon={<ChevronLeft aria-hidden />} label={label ?? t('nav.back')} onPress={onBack} data-back="" />;
+  return <IconButton icon={<ChevronLeft aria-hidden />} label={label ?? t('ui.back')} onPress={onBack} data-back="" />;
 }
 
 /** The "⋯" of a page: its menu. */

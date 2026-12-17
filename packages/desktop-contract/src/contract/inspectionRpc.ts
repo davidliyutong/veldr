@@ -7,7 +7,11 @@ export function layoutOperations(listName: string, readName: string, description
       op: 'window.list',
       name: listName,
       description,
-      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      inputSchema: {
+        type: 'object',
+        properties: {},
+        additionalProperties: false,
+      },
     },
     {
       op: 'layout.read',
@@ -16,59 +20,76 @@ export function layoutOperations(listName: string, readName: string, description
         'Read the workspace layout, selected pane and panels, visible plugin and view IDs, keyboard focus region and bounds in CSS pixels at the listed revision.',
       inputSchema: {
         type: 'object',
-        properties: { window: { type: 'string' }, revision: { type: 'integer', minimum: 1 } },
+        properties: {
+          window: { type: 'string' },
+          revision: { type: 'integer', minimum: 1 },
+        },
         required: ['window', 'revision'],
         additionalProperties: false,
       },
     },
   ] as const;
 }
-const layoutTools = layoutOperations('list_windows', 'read_layout', 'List the delegated local window after approval.');
+const layoutTools = layoutOperations('list_windows', 'read_layout', 'List the delegated window after approval.');
 const timingTool = {
   ...layoutTools[1],
   name: 'sample_frame_timing',
   op: 'performance.sample',
-  description: 'Sample twelve frame intervals at the listed revision. Requires separate native consent for frame timing.',
+  description: 'Sample twelve frame intervals at the listed revision.',
 } as const;
 const captureTool = {
   ...layoutTools[1],
   op: 'window.capture',
   name: 'capture_window',
-  description: 'Capture the delegated desktop window once, at its listed revision. Requires --layout-capture and separate native approval.',
+  description: 'Capture the delegated desktop window with credential masking at its listed revision.',
 } as const;
 const capabilitiesTool = {
   ...layoutTools[1],
   op: 'window.capabilities',
   name: 'window_capabilities',
-  description: 'Check granted operations at the listed revision without consuming any one-time permission.',
+  description: 'Check available operations at the listed revision.',
 } as const;
 const sidebarTool = {
   ...layoutTools[1],
   op: 'sidebar.show',
   name: 'show_sidebar',
-  description:
-    'Show the workspace sidebar once in the focused local window and save its visibility preference. Requires --layout-show-sidebar and separate native consent. Never automatically retry.',
+  description: 'Show the workspace sidebar in the focused window and save its visibility preference.',
 } as const;
 const activityTool = {
   ...layoutTools[1],
   op: 'panes.activity',
   name: 'read_pane_activity',
-  description:
-    'Read visible terminal and agent status and editor change flags by layout index. Requires --layout-activity and separate local approval.',
+  description: 'Read visible terminal and agent status and editor change flags by layout index.',
 } as const;
 const pluginsTool = {
   ...layoutTools[1],
   op: 'plugins.list',
   name: 'list_plugins',
-  description:
-    'List visible UI plugins and their switch and suspension states on the selected machine. Requires --layout-plugins and separate native consent.',
+  description: 'List visible UI plugins and their switch and suspension states on the selected machine.',
 } as const;
 const applyPluginTool = {
-  ...layoutTools[1],
   op: 'plugins.apply',
   name: 'apply_plugin_switch',
-  description:
-    'Apply the one application or current-machine plugin switch named at local launch and separately approved by the user. Never retry automatically.',
+  description: 'Apply an application or current-machine plugin switch at the listed revision.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      window: { type: 'string' },
+      revision: { type: 'integer', minimum: 1 },
+      plugin: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          enabled: { type: ['boolean', 'null'] },
+          scope: { type: 'string', enum: ['machine'] },
+        },
+        required: ['id', 'enabled'],
+        additionalProperties: false,
+      },
+    },
+    required: ['window', 'revision', 'plugin'],
+    additionalProperties: false,
+  },
 } as const;
 export const desktopLayoutOperations = [
   ...layoutTools,
@@ -104,14 +125,22 @@ export function inspectionTools<T extends { ok: boolean }>(
   serverName: string,
   content: (value: T) => object[] = (value) => [{ type: 'text', text: JSON.stringify(value) }],
 ) {
-  const tools = inspectionOperations.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+  const tools = inspectionOperations.map(({ name, description, inputSchema }) => ({
+    name,
+    description,
+    inputSchema,
+  }));
   const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
   let initialized = false;
   return async (msg: unknown) => {
     const valid = record(msg) && msg.jsonrpc === '2.0' && typeof msg.method === 'string';
     const id = valid && (Number.isSafeInteger(msg.id) || (typeof msg.id === 'string' && msg.id.length <= 128)) ? msg.id : null;
-    const error = (code: number, message: string) => ({ jsonrpc: '2.0', id, error: { code, message } });
+    const error = (code: number, message: string) => ({
+      jsonrpc: '2.0',
+      id,
+      error: { code, message },
+    });
     if (!valid) return error(-32600, 'Invalid Request');
     if (!Object.hasOwn(msg, 'id')) return;
     if (id === null) return error(-32600, 'Invalid Request');

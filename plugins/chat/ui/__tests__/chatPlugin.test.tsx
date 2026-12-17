@@ -1362,7 +1362,7 @@ describe('a side chat (/btw)', () => {
     useStore.setState({ panel: undefined });
     try {
       setLive('m', B, { usage: { cost: { amount: 0.12, currency: 'USD' }, used: 20_000, size: 100_000 } });
-      definePlugins([chatPlugin, stubPlugin('usage')]);
+      definePlugins([chatPlugin, stubPlugin('usage'), stubPlugin('pricing')]);
       await act(async () => root.render(createElement(ChatUsageItem)));
       const btn = host.querySelector<HTMLButtonElement>('button.chat-usage-item')!;
       expect(btn).not.toBeNull();
@@ -1379,8 +1379,21 @@ describe('a side chat (/btw)', () => {
       expect(item.getAttribute('aria-haspopup')).toBe('dialog');
       await act(async () => item.click());
       expect(useStore.getState().panel).toBeUndefined();
-      const card = document.querySelector('[data-chat-usage-card]')!;
+      let card = document.querySelector('[data-chat-usage-card]')!;
       expect(card.textContent).toContain('$0.12');
+      expect(card.textContent).toContain(t('chat.usage.contextOf', { used: '20k', size: '100k', pct: 20 }));
+
+      // When pricing plugin is disabled, dollar cost disappears from pill and shows Unknown in card while context stays.
+      await act(async () =>
+        useSettings.setState({
+          values: { ...useSettings.getState().values, 'plugins.pricing.enabled': { value: false, source: 'global' } },
+        }),
+      );
+      const parts = Array.from(host.querySelectorAll('[data-usage-part]')).map((e) => e.textContent);
+      expect(parts).toEqual([t('chat.usage.context', { pct: 20 })]);
+      card = document.querySelector('[data-chat-usage-card]')!;
+      expect(card.textContent).toContain(t('chat.usage.costUnknown'));
+      expect(card.textContent).not.toContain('$0.12');
       expect(card.textContent).toContain(t('chat.usage.contextOf', { used: '20k', size: '100k', pct: 20 }));
     } finally {
       await act(async () => root.unmount());

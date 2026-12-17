@@ -164,15 +164,27 @@ export function newUploadId(): string {
 
 const FINGERPRINT_SAMPLE = 64 << 10;
 
+/** Authoritative fingerprint for a remote machine file used across upload
+ * staging, cross-machine copy-from leases and resume verification. */
+export function remoteFingerprint(file: Pick<RemoteFile, 'machine' | 'path' | 'name' | 'size' | 'mtime'>): string {
+  const mtimePart = typeof file.mtime === 'number' && Number.isFinite(file.mtime) ? `:${file.mtime}` : '';
+  return `remote:${file.machine ?? ''}:${file.path ?? file.name}:${file.size}${mtimePart}`;
+}
+
+/** Synchronous metadata fingerprint sent on initial upload/copy requests before
+ * async content sampling completes. */
+export function syncUploadFingerprint(body: UploadBody): string {
+  if (isRemoteFile(body)) return remoteFingerprint(body);
+  const lastMod = typeof (body as File).lastModified === 'number' ? (body as File).lastModified : 0;
+  return `v1:${body.size}:${lastMod}`;
+}
+
 /** Computes a lightweight fingerprint of an upload source (`size + lastModified +
- * hash(head64KB + tail64KB)` for File/Blob, or `machine:path:size[:mtime]` for
+ * hash(head64KB + tail64KB)` for File/Blob, or `remoteFingerprint` for
  * RemoteFile; cross-machine `/copy-from` leases are additionally version-bound
  * by the hub to the opened source file's stat). */
 export async function fingerprintUploadBody(body: UploadBody): Promise<string> {
-  if (isRemoteFile(body)) {
-    const mtimePart = typeof body.mtime === 'number' && Number.isFinite(body.mtime) ? `:${body.mtime}` : '';
-    return `remote:${body.machine ?? ''}:${body.path ?? body.name}:${body.size}${mtimePart}`;
-  }
+  if (isRemoteFile(body)) return remoteFingerprint(body);
   const lastMod = typeof (body as File).lastModified === 'number' ? (body as File).lastModified : 0;
   if (body.size === 0 || typeof body.slice !== 'function') {
     return `blob:${body.size}:${lastMod}:empty`;
@@ -441,8 +453,14 @@ async function streamBody(url: string, from: UploadBody, opts: SendOptions): Pro
   // read fails as itself, not as the upload's lost connection.
   let body: Pick<Blob, 'stream'>;
   try {
-    if (isRemoteFile(from)) body = await from.open(opts.signal);
-    else body = offset > 0 ? from.slice(offset) : from;
+    if (isRemoteFile(from)) {
+      if (offset > 0) {
+        // Page-relayed remote reads always start at byte 0 and carry no prefix
+        // proof; fail closed so the caller discards the partial lease and restarts.
+        throw failed(409, { error: 'upload_mismatch', message: 'cannot resume remote file without direct copy' }, opts);
+      }
+      body = await from.open(opts.signal);
+    } else body = offset > 0 ? from.slice(offset) : from;
   } catch (e) {
     throw opts.signal?.aborted ? new UploadCancelled() : e;
   }

@@ -561,6 +561,38 @@ describe('requests', () => {
     }
   });
 
+  test('regression: agent e.env proxy settings apply and loopback usage endpoints bypass HTTP_PROXY', async () => {
+    const seen: string[] = [];
+    const proxy = net.createServer((c) => {
+      c.once('data', (d) => {
+        seen.push(d.toString().split('\r\n')[0]!);
+        c.end(
+          'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{"is_available":true,"balance_infos":[]}',
+        );
+      });
+    });
+    await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r));
+    const api = fakeAPI();
+    api.json('/user/balance', '{"is_available":true,"balance_infos":[]}');
+    try {
+      const proxyUrl = `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}`;
+      const home = tempHome();
+      // External endpoint uses proxy from agent e.env (even when process.env has no proxy)
+      const extEnv = { ...testEnv(home), env: { DEEPSEEK_API_KEY: 'sk-env-proxy', HTTP_PROXY: proxyUrl } };
+      extEnv.urls.deepseekBalance = 'http://api.deepseek.invalid/user/balance';
+      expect(one(await read(extEnv, ['deepseek'])).status).toBe('ok');
+      expect(seen).toEqual(['GET http://api.deepseek.invalid/user/balance HTTP/1.1']);
+
+      // Loopback endpoint bypasses HTTP_PROXY even when NO_PROXY is unset
+      const localEnv = { ...testEnv(home, { api }), env: { DEEPSEEK_API_KEY: 'sk-loopback', HTTP_PROXY: proxyUrl } };
+      expect(one(await read(localEnv, ['deepseek'])).status).toBe('ok');
+      expect(api.asked('/user/balance')).toBe(true);
+      expect(seen).toHaveLength(1);
+    } finally {
+      proxy.close();
+    }
+  });
+
   test('the language server’s client reaches 127.0.0.1 only, through no proxy', async () => {
     const api = fakeAPI();
     api.json('/x', '{"local":true}');

@@ -10,6 +10,7 @@
 import { closeSync, lstatSync, mkdirSync, openSync, statSync, type Stats } from 'node:fs';
 import { rm, stat as statAsync } from 'node:fs/promises';
 import { posix } from 'node:path';
+import { BoundedEventQueue, MAX_WATCH_BACKLOG } from '../../../backend/shared/lib/bounded-event-queue.ts';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { ChunkReader, MAX_HEADER_LINE, writeLine, type Reply } from '../../../backend/shared/proto/agentproto/index.ts';
 import { DirWatches, type DirWatchesOptions } from '../../../backend/machine/dirwatch.ts';
@@ -76,7 +77,7 @@ export interface FilesOptions {
 
 /** Bounds the event lines a watch stream holds while the hub does not
  * read them: past it the stream ends (the hub opens it again). */
-export const MAX_WATCH_BACKLOG = 1024;
+export { MAX_WATCH_BACKLOG };
 
 /** Exposes received chunks as a Source without allocating a contiguous copy
  * via Buffer.concat, keeping peak memory to 1x payload during in-place writes. */
@@ -405,22 +406,21 @@ export const filesMachine = (o: FilesOptions = {}) =>
           // it until either side closes the stream; nothing the stream
           // watched outlives it.
           await s.reply();
-          let backlog = 0;
-          let chain = Promise.resolve();
-          const stop = () => void s.stream.destroy();
+          const stop = () => {
+            queue.close();
+            s.stream.destroy();
+          };
+          const queue = new BoundedEventQueue<unknown>({
+            maxSize: MAX_WATCH_BACKLOG,
+            send: (ev) => writeLine(s.stream, ev),
+            onOverflow: stop,
+            onError: stop,
+          });
           const session = new WatchSession({
             dirs: dirWatches,
             expand: (x) => ctx.expand(x),
             stat: async (x) => (await stater.stat([x], (y) => ctx.expand(y), ctx.signal))[0],
-            send: (ev) => {
-              if (++backlog > MAX_WATCH_BACKLOG) return stop();
-              chain = chain
-                .then(() => writeLine(s.stream, ev))
-                .then(
-                  () => void backlog--,
-                  () => void stop(),
-                );
-            },
+            send: (ev) => void queue.enqueue(ev),
           });
           ctx.signal.addEventListener('abort', stop, { once: true });
           try {
@@ -435,6 +435,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
             // The stream ended, or the hub wrote what is no command.
           } finally {
             ctx.signal.removeEventListener('abort', stop);
+            queue.close();
             session.close();
           }
         },

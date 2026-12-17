@@ -17,8 +17,6 @@
 // kill under the pointer is held; ending several is held, or asked.
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import {
-  ArrowDown,
-  ArrowUp,
   Check,
   ChevronsDownUp,
   ChevronsUpDown,
@@ -99,7 +97,7 @@ import {
   type SortDir,
   type SortKey,
 } from './model';
-import { RateSparkline } from './DashboardCard';
+import { Meter, NetworkInterfaceList, NetworkRates, ThroughputSparkline } from './MetricViews';
 import {
   actOnVolume,
   fetchMetrics,
@@ -1003,16 +1001,7 @@ function VolumesDrawer({
                           : formatBytes(v.totalBytes)}
                       </span>
                     </div>
-                    {pct !== undefined && (
-                      <div className="monitor-meter small">
-                        <i
-                          style={{
-                            width: `${Math.max(0, Math.min(100, pct))}%`,
-                            background: level === 'hot' ? 'var(--error)' : level === 'warn' ? 'var(--warning)' : 'var(--ds-chart-cyan)',
-                          }}
-                        />
-                      </div>
-                    )}
+                    {pct !== undefined && <Meter pct={pct} color="var(--ds-chart-cyan)" level={level} small />}
                     <div className="monitor-volume-actions">
                       {v.mounted && v.mountPoint && opener && (
                         <IconButton
@@ -1072,8 +1061,6 @@ function VolumesDrawer({
  * details on hover or expand. */
 function IoNetworkCards({ metrics, history, wide }: { metrics: Metrics; history: readonly HistoryPoint[]; wide: boolean }) {
   const [ifacesOpen, setIfacesOpen] = useState(false);
-  const ioHistory = history.filter((h) => h.diskRead !== undefined && h.diskWrite !== undefined);
-  const netHistory = history.filter((h) => h.rx !== undefined && h.tx !== undefined);
   const ifaces = metrics.network.interfaces ?? [];
 
   return (
@@ -1104,15 +1091,7 @@ function IoNetworkCards({ metrics, history, wide }: { metrics: Metrics; history:
               w: formatBytes(metrics.diskIO.writeBytes),
             })}
           </span>
-          {ioHistory.length >= 2 && (
-            <RateSparkline
-              primary={ioHistory.map((h) => h.diskRead!)}
-              secondary={ioHistory.map((h) => h.diskWrite!)}
-              primaryColor="var(--ds-chart-cyan)"
-              secondaryColor="var(--ds-chart-orange)"
-              showScale
-            />
-          )}
+          <ThroughputSparkline kind="diskIO" history={history} showScale />
         </div>
       </div>
 
@@ -1122,20 +1101,7 @@ function IoNetworkCards({ metrics, history, wide }: { metrics: Metrics; history:
             <Network aria-hidden />
             <span>{t('monitor.network')}</span>
           </span>
-          <span className="monitor-tm-io-rates monitor-nums">
-            <Tooltip content={t('monitor.netRx')}>
-              <span className="monitor-net-rx" data-net-rx="">
-                <ArrowDown aria-hidden />
-                {formatRate(metrics.network.rxBytesPerSec)}
-              </span>
-            </Tooltip>
-            <Tooltip content={t('monitor.netTx')}>
-              <span className="monitor-net-tx" data-net-tx="">
-                <ArrowUp aria-hidden />
-                {formatRate(metrics.network.txBytesPerSec)}
-              </span>
-            </Tooltip>
-          </span>
+          <NetworkRates network={metrics.network} className="monitor-tm-io-rates monitor-nums" />
         </div>
         <div className="monitor-tm-io-sub muted">
           <span className="ellipsis monitor-nums">
@@ -1144,32 +1110,12 @@ function IoNetworkCards({ metrics, history, wide }: { metrics: Metrics; history:
               tx: formatBytes(metrics.network.txBytes),
             })}
           </span>
-          {netHistory.length >= 2 && (
-            <RateSparkline
-              primary={netHistory.map((h) => h.rx!)}
-              secondary={netHistory.map((h) => h.tx!)}
-              primaryColor="var(--ds-chart-green)"
-              secondaryColor="var(--ds-chart-blue)"
-              showScale
-            />
-          )}
+          <ThroughputSparkline kind="network" history={history} showScale />
           {ifaces.length > 0 && (
             <HoverCard
               label={t('monitor.netIfacesLabel')}
               title={t('monitor.netIfacesLabel')}
-              content={
-                <div className="monitor-ifaces-popover" data-monitor-ifaces-popover="">
-                  {ifaces.map((ni) => (
-                    <div key={ni.name} className="monitor-iface">
-                      <span className="ellipsis">{ni.name}</span>
-                      <span className="monitor-nums muted">
-                        ↓ {formatRate(ni.rxBytesPerSec)} · ↑ {formatRate(ni.txBytesPerSec)} ({formatBytes(ni.rxBytes)} /{' '}
-                        {formatBytes(ni.txBytes)})
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              }
+              content={<NetworkInterfaceList interfaces={ifaces} showTotals className="monitor-ifaces-popover" dataAttr="popover" />}
             >
               <button
                 type="button"
@@ -1183,18 +1129,7 @@ function IoNetworkCards({ metrics, history, wide }: { metrics: Metrics; history:
             </HoverCard>
           )}
         </div>
-        {ifacesOpen && ifaces.length > 0 && (
-          <div className="monitor-ifaces" data-monitor-ifaces-list="">
-            {ifaces.map((ni) => (
-              <div key={ni.name} className="monitor-iface muted">
-                <span className="ellipsis">{ni.name}</span>
-                <span className="monitor-nums">
-                  ↓ {formatRate(ni.rxBytesPerSec)} · ↑ {formatRate(ni.txBytesPerSec)}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
+        {ifacesOpen && ifaces.length > 0 && <NetworkInterfaceList interfaces={ifaces} dataAttr="list" />}
       </div>
     </div>
   );
@@ -1251,8 +1186,6 @@ function MachineSummary({
 function SummaryCard({ metrics, history, processes }: { metrics: Metrics; history: readonly HistoryPoint[]; processes: number }) {
   const mem = metrics.memory;
   const tone = (pct: number) => LEVEL_TONE[metricLevel(pct)];
-  const ioHistory = history.filter((h) => h.diskRead !== undefined && h.diskWrite !== undefined);
-  const netHistory = history.filter((h) => h.rx !== undefined && h.tx !== undefined);
   const ifaces = metrics.network.interfaces ?? [];
   const rows: [string, ReactNode][] = [
     [
@@ -1308,14 +1241,7 @@ function SummaryCard({ metrics, history, processes }: { metrics: Metrics; histor
               w: formatRate(metrics.diskIO.writeBytesPerSec),
             })}
           </span>
-          {ioHistory.length >= 2 && (
-            <RateSparkline
-              primary={ioHistory.map((h) => h.diskRead!)}
-              secondary={ioHistory.map((h) => h.diskWrite!)}
-              primaryColor="var(--ds-chart-cyan)"
-              secondaryColor="var(--ds-chart-orange)"
-            />
-          )}
+          <ThroughputSparkline kind="diskIO" history={history} />
         </div>
         <span className="muted monitor-nums">
           {t('monitor.diskIOTotal', {
@@ -1332,14 +1258,7 @@ function SummaryCard({ metrics, history, processes }: { metrics: Metrics; histor
           <span>
             ↓ {formatRate(metrics.network.rxBytesPerSec)} · ↑ {formatRate(metrics.network.txBytesPerSec)}
           </span>
-          {netHistory.length >= 2 && (
-            <RateSparkline
-              primary={netHistory.map((h) => h.rx!)}
-              secondary={netHistory.map((h) => h.tx!)}
-              primaryColor="var(--ds-chart-green)"
-              secondaryColor="var(--ds-chart-blue)"
-            />
-          )}
+          <ThroughputSparkline kind="network" history={history} />
         </div>
         <span className="muted monitor-nums">
           {t('monitor.netTotal', {
@@ -1347,18 +1266,7 @@ function SummaryCard({ metrics, history, processes }: { metrics: Metrics; histor
             tx: formatBytes(metrics.network.txBytes),
           })}
         </span>
-        {ifaces.length > 0 && (
-          <div className="monitor-ifaces">
-            {ifaces.slice(0, 4).map((ni) => (
-              <div key={ni.name} className="monitor-iface muted">
-                <span className="ellipsis">{ni.name}</span>
-                <span className="monitor-nums">
-                  ↓ {formatRate(ni.rxBytesPerSec)} · ↑ {formatRate(ni.txBytesPerSec)}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
+        <NetworkInterfaceList interfaces={ifaces} limit={4} />
       </div>,
     ],
     [t('monitor.tm.processes'), <span className="muted">{t('monitor.tm.procs', { n: processes })}</span>],

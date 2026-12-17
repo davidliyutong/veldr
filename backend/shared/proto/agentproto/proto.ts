@@ -399,16 +399,46 @@ export type CoreKind = 'internal' | 'herdr-core';
 /** What the hub asks for when no core runs (terminals.core). */
 export type CoreChoice = 'auto' | CoreKind;
 
+/** Chat host activity as observed during a read-only core inventory check. */
+export type CoreChatActivity = 'busy' | 'idle' | 'unknown';
+
+/** Why a read-only core inventory observation could not establish occupancy. */
+export type CoreInventoryUnknownReason = 'offline' | 'stopped' | 'unreachable' | 'incomplete' | 'changed';
+
 /** A point-in-time observation. Even an empty list cannot authorize a switch. */
-export interface CoreInventory {
-  instance: string;
-  host: string;
-  state: 'unknown' | 'internal' | 'legacy-occupied' | 'legacy-empty';
-  live?: number;
-  chatHosts?: number;
-  chatActivity?: 'busy' | 'idle' | 'unknown';
-  layoutVersion?: number;
-}
+export type CoreInventory =
+  | {
+      instance: string;
+      host: string;
+      state: 'unknown';
+      reason?: CoreInventoryUnknownReason;
+    }
+  | {
+      instance: string;
+      host: string;
+      state: 'internal';
+      live: number;
+      chatHosts: number;
+      chatActivity?: CoreChatActivity;
+      layoutVersion: number;
+    }
+  | {
+      instance: string;
+      host: string;
+      state: 'legacy-empty';
+      live: 0;
+      chatHosts: 0;
+      layoutVersion: number;
+    }
+  | {
+      instance: string;
+      host: string;
+      state: 'legacy-occupied';
+      live: number;
+      chatHosts: number;
+      chatActivity?: CoreChatActivity;
+      layoutVersion: number;
+    };
 export interface HCStatus {
   inventory?: CoreInventory;
   /** The node can install and start or restart under one lock. */

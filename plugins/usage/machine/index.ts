@@ -12,8 +12,8 @@
 //     within limitsShareMs gets the same answer: the hubs of a machine ask
 //     the providers about once between them;
 //   - cost {since, tzOffset, codexHomes, providers, prices, recentSince,
-//     ifNoneMatch}: the logs' tokens and cost (machine/scan.ts), within
-//     costMs; the user's prices only as usage.prices can hold them;
+//     ifNoneMatch, pricingDisabled}: the logs' tokens and cost (machine/scan.ts), within
+//     costMs; the user's prices only as pricing.prices can hold them;
 //   - setDeepseekKey {key}: writes (or with "" removes) the DeepSeek key
 //     file; the key is never read back;
 //   - session {kind, session, prices}: what one session of a coding agent
@@ -24,7 +24,7 @@
 // errors name no path.
 import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { byId, validSessionId } from '../../../backend/shared/agents/kinds.ts';
-import { defineMachine, type MachineEnv } from '../../../backend/machine/feature.ts';
+import { defineMachine, type MachineEnv, type MachineSession } from '../../../backend/machine/feature.ts';
 import { DB_LIMITS, type DBLimits } from './databases.ts';
 import {
   DEFAULT_PROGRAMS,
@@ -39,7 +39,7 @@ import {
 } from './env.ts';
 import { sweepKimiTemps } from './kimi.ts';
 import { BadKey, hasDeepseekKeyFile, limits, setDeepseekKey, sweepUsageTemps } from './limits.ts';
-import { PriceCache } from './price-cache.ts';
+import { PriceCache } from '../../pricing/shared/cache.ts';
 import { CacheWorker } from './cache-worker.ts';
 import { CostScanner } from './scan.ts';
 import { Resolver } from '../../../backend/machine/agents/sessions.ts';
@@ -115,7 +115,7 @@ export function usageMachine(o: UsageMachineOptions = {}) {
     const t: UsageTiming = { ...USAGE_TIMING, ...o.timing };
     const now = o.now ?? Date.now;
     const memo = new Memo();
-    const pricing = new PriceCache();
+    const pricing = new PriceCache<MachineSession>();
     const cache = new CacheWorker(env.base, env.signal);
     const dbLimits: DBLimits = { ...DB_LIMITS, ...o.dbLimits };
     const scanner = new CostScanner(env.base, dbLimits, cache);
@@ -166,7 +166,7 @@ export function usageMachine(o: UsageMachineOptions = {}) {
           return { present: pricing.offer(ctx.session, p.revision, now(), p.publication) };
         },
         async cost(p, ctx) {
-          const snapshot = pricing.select(ctx.session, p.pricingRevision);
+          const snapshot = p.pricingDisabled ? undefined : pricing.select(ctx.session, p.pricingRevision);
           const signal = within(ctx.signal, t.costMs);
           try {
             return await scanner.scan(usageEnv(signal), { ...p, pricing: snapshot });
@@ -205,7 +205,12 @@ export function usageMachine(o: UsageMachineOptions = {}) {
           if (!valid) throw new Fail('bad_params', 400, 'usage: not a session of an agent whose sessions are priced');
           const signal = within(ctx.signal, t.sessionMs);
           const e = usageEnv(signal);
-          e.pricing = pricing.select(ctx.session, p.pricingRevision);
+          if (p.pricingDisabled) {
+            e.pricingDisabled = true;
+          } else {
+            e.pricing = pricing.select(ctx.session, p.pricingRevision);
+          }
+          const own = p.pricingDisabled ? undefined : p.prices;
           try {
             let sinceMs: number | undefined;
             if (!hasSession && p.pid) {
@@ -217,7 +222,7 @@ export function usageMachine(o: UsageMachineOptions = {}) {
                 session: p.session,
                 cwd: p.cwd ?? '',
                 sinceMs,
-                own: p.prices,
+                own,
                 dbLimits,
               });
             }
@@ -226,7 +231,7 @@ export function usageMachine(o: UsageMachineOptions = {}) {
                 session: p.session,
                 cwd: p.cwd ?? '',
                 sinceMs,
-                own: p.prices,
+                own,
                 dbLimits,
               });
             }
@@ -245,7 +250,7 @@ export function usageMachine(o: UsageMachineOptions = {}) {
               if (!hasSession) throw new Fail('not_found', 404, 'usage: no transcript of the session');
               files = await locate(p.kind, p.session, signal, p.codexHomes);
             }
-            return await sessions.cost(e, provider, files, p.prices);
+            return await sessions.cost(e, provider, files, own);
           } catch (err) {
             throw sessionError(err, signal);
           }

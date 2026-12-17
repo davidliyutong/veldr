@@ -5,42 +5,6 @@
 // bundle carries no other message.
 
 export const shellEn = {
-  'inspection.pairedTarget': 'Paired hub {hub} · Machine {machine} · Workspace {workspace}',
-  'inspection.localTarget': 'Built-in hub · Machine {machine} · Workspace {workspace}',
-  'inspection.allow': 'Allow for 60 seconds',
-  'inspection.switchInherit': 'Follow the application setting for {plugin}?',
-  'inspection.switchMachineDetail':
-    'Only machine {machine} on the built-in hub is affected. An explicit override persists even if the application setting changes. Following the application removes the override.',
-  'inspection.switchOnce': 'Allow one change',
-  'inspection.switchSkip': 'Keep current settings',
-  'inspection.switchOn': 'Allow the launcher to enable {plugin}?',
-  'inspection.switchOff': 'Allow the launcher to disable {plugin}?',
-  'inspection.switchDetail':
-    'This changes the application setting for all windows and machines on the built-in hub. Enabling a plugin may start background work. Closing the pipe will not undo the change.',
-  'inspection.activityAllow': 'Share pane activity',
-  'inspection.activitySkip': 'Keep pane activity private',
-  'inspection.activityTitle': 'Allow the launcher to read activity in visible panes?',
-  'inspection.activityDetail':
-    'Share terminal status, whether agents are working, waiting or idle, and whether editors have unsaved changes. This excludes file names, text and terminal output.',
-  'inspection.pluginsAllow': 'Share plugin status',
-  'inspection.pluginsSkip': 'Keep plugin status private',
-  'inspection.pluginsTitle': 'Allow the launcher to read plugin status?',
-  'inspection.pluginsDetail':
-    'During sharing, the launcher can list visible UI plugins on this machine, including disabled plugins, their switches and any suspensions. It cannot change them.',
-  'inspection.sidebarOnce': 'Show sidebar once',
-  'inspection.noSidebar': 'Continue without sidebar control',
-  'inspection.sidebarTitle': 'Allow the launcher to show the workspace sidebar once?',
-  'inspection.sidebarDetail':
-    'This changes the saved sidebar visibility preference in this app. You can hide the sidebar again at any time.',
-  'inspection.captureOnce': 'Share one screenshot',
-  'inspection.layoutOnly': 'Continue without screenshot',
-  'inspection.captureTitle': 'Let the launcher capture this window once during sharing?',
-  'inspection.captureDetail':
-    'The launcher can save all visible content in this window, including terminals, messages and files. Detected credentials and environment assignments are masked. Detection can miss sensitive information.',
-  'inspection.timing': 'Also allow the launcher to sample frame intervals in this window (summary only)',
-  'inspection.title': 'Share this workspace’s layout with the program that started the app?',
-  'inspection.detail':
-    'Only approve if you trust the launcher. It can read pane types, visible plugin and view IDs, positions, pane selection, keyboard focus region, selected panels, panel bounds and panel command IDs in this workspace. Layout access excludes content, screenshots and input. You can stop sharing from the tab bar.',
   'desktop.failed': 'The desktop app could not start or lost its server.',
   'desktop.failureHelp': 'Quit and reopen the app. Check that the bundled server can run. Details:',
   'desktop.quit': 'Quit',

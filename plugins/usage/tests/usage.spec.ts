@@ -29,7 +29,7 @@ function seedCost(instance: { home: string; work: string }) {
 test('AI usage prices a Claude Code log at API prices, and at the user’s own', async ({ app, instance }) => {
   seedCost(instance);
   const cost = await instance.api<Cost>('GET', '/api/p/usage/cost?days=7&tz=0');
-  const price = await instance.api<{ version: string; bundled: string }>('GET', '/api/p/deps/pricing');
+  const price = await instance.api<{ version: string; bundled: string }>('GET', '/api/p/pricing');
   expect(price.version).toBe(price.bundled);
   expect(cost.priceVersion).toBe(price.version);
   expect(cost.machines.local.priceVersion).toBe(price.version);
@@ -48,7 +48,7 @@ test('AI usage prices a Claude Code log at API prices, and at the user’s own',
   await expect(panel).toContainText('claude-opus-5-5');
 
   // The user's price for the model: $1 in, $0.5 cached, $10 out → $2.
-  await instance.api('PUT', '/api/settings', { key: 'usage.prices', value: ['claude-opus-5-5 1 0.5 10'] });
+  await instance.api('PUT', '/api/settings', { key: 'pricing.prices', value: ['claude-opus-5-5 1 0.5 10'] });
   await waitFor(async () => (await instance.api<Cost>('GET', '/api/p/usage/cost?days=7&tz=0')).rows[0]?.cost === 2, {
     what: 'the cost at the user’s price',
   });

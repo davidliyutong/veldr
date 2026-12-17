@@ -37,8 +37,8 @@ export const editorSourceHint = (languageId: string): 'code_comment' | 'text' =>
 export const resultIsMarkdown = (o: Pick<OverlayState, 'task' | 'sourceHint' | 'codeLanguage'>): boolean =>
   o.task === 'explain' || o.sourceHint === 'chat_message' || o.codeLanguage === 'markdown' || o.codeLanguage === 'mdx';
 
-export interface OverlayState {
-  open: boolean;
+/** Request inputs kept across regenerate and language changes, independent of outcome. */
+export interface OverlayRequest {
   task: 'explain' | 'translate';
   text: string;
   filePath?: string;
@@ -46,17 +46,87 @@ export interface OverlayState {
   surrounding?: { before?: string; after?: string };
   sourceHint?: 'code_comment' | 'chat_message' | 'text';
   targetLanguage: string;
-  loading: boolean;
-  cancelled?: boolean;
-  result?: string;
-  provider?: string;
-  model?: string;
-  /** The task's backup wrote the result. */
-  fallback?: boolean;
-  error?: string;
-  /** The failure's code (a model to choose opens the task's settings). */
-  errorCode?: string;
   anchor?: OverlayAnchor;
+}
+
+export interface OverlayRunning extends OverlayRequest {
+  readonly status: 'running';
+}
+
+export interface OverlayReady extends OverlayRequest {
+  readonly status: 'ready';
+  readonly result: string;
+  readonly provider?: string;
+  readonly model?: string;
+  /** The task's backup wrote the result. */
+  readonly fallback?: boolean;
+}
+
+export interface OverlayCancelled extends OverlayRequest {
+  readonly status: 'cancelled';
+}
+
+export interface OverlayError extends OverlayRequest {
+  readonly status: 'error';
+  readonly error: string;
+  /** The failure's code (a model to choose opens the task's settings). */
+  readonly errorCode?: string;
+}
+
+export type OverlayState = OverlayRunning | OverlayReady | OverlayCancelled | OverlayError;
+
+export type OverlayStatus = OverlayState['status'];
+
+/** Extracts only the independent request inputs so re-running never retains stale outcome fields. */
+export function overlayRequest(overlay: OverlayState): OverlayRequest {
+  return {
+    task: overlay.task,
+    text: overlay.text,
+    ...(overlay.filePath !== undefined ? { filePath: overlay.filePath } : {}),
+    ...(overlay.codeLanguage !== undefined ? { codeLanguage: overlay.codeLanguage } : {}),
+    ...(overlay.surrounding !== undefined ? { surrounding: overlay.surrounding } : {}),
+    ...(overlay.sourceHint !== undefined ? { sourceHint: overlay.sourceHint } : {}),
+    targetLanguage: overlay.targetLanguage,
+    ...(overlay.anchor !== undefined ? { anchor: overlay.anchor } : {}),
+  };
+}
+
+/** Starts a new overlay request in the running phase. */
+export function startOverlayRequest(req: OverlayRequest): OverlayRunning {
+  return { ...req, status: 'running' };
+}
+
+/** Transitions a running overlay to ready; non-running states stay unchanged. */
+export function completeOverlayRequest(
+  state: OverlayState | undefined,
+  res: { result: string; provider?: string; model?: string; fallback?: boolean },
+): OverlayState | undefined {
+  if (state?.status !== 'running') return state;
+  return {
+    ...overlayRequest(state),
+    status: 'ready',
+    result: res.result,
+    ...(res.provider !== undefined ? { provider: res.provider } : {}),
+    ...(res.model !== undefined ? { model: res.model } : {}),
+    ...(res.fallback !== undefined ? { fallback: res.fallback } : {}),
+  };
+}
+
+/** Transitions a running overlay to error; non-running states stay unchanged. */
+export function failOverlayRequest(state: OverlayState | undefined, err: { error: string; errorCode?: string }): OverlayState | undefined {
+  if (state?.status !== 'running') return state;
+  return {
+    ...overlayRequest(state),
+    status: 'error',
+    error: err.error,
+    ...(err.errorCode !== undefined ? { errorCode: err.errorCode } : {}),
+  };
+}
+
+/** Transitions a running overlay to cancelled; ready, errored or already cancelled overlays stay unchanged. */
+export function cancelOverlayRequest(state: OverlayState | undefined): OverlayState | undefined {
+  if (state?.status !== 'running') return state;
+  return { ...overlayRequest(state), status: 'cancelled' };
 }
 
 interface AiStore {
@@ -98,13 +168,13 @@ function abortOverlay(): void {
   overlayAbort = undefined;
 }
 
-function runOverlay(next: OverlayState): void {
+function runOverlay(next: OverlayRequest): void {
   if (!statusReads.enabled()) return;
   abortOverlay();
   const seq = ++overlaySeq;
   const ac = new AbortController();
   overlayAbort = ac;
-  useAi.setState({ overlay: { ...next, open: true, loading: true, cancelled: false, error: undefined, result: undefined } });
+  useAi.setState({ overlay: startOverlayRequest(next) });
 
   const uiLang = locale.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
   const req =
@@ -132,27 +202,25 @@ function runOverlay(next: OverlayState): void {
   void req.then(
     (res) => {
       if (seq !== overlaySeq || ac.signal.aborted) return;
-      useAi.setState((s) =>
-        s.overlay
-          ? {
-              overlay: {
-                ...s.overlay,
-                loading: false,
-                result: res.text,
-                provider: res.provider,
-                model: res.model,
-                fallback: !!res.fallbackFrom,
-                error: undefined,
-              },
-            }
-          : s,
-      );
+      useAi.setState((s) => {
+        const updated = completeOverlayRequest(s.overlay, {
+          result: res.text,
+          provider: res.provider,
+          model: res.model,
+          fallback: !!res.fallbackFrom,
+        });
+        return updated === s.overlay ? s : { overlay: updated };
+      });
     },
     (err) => {
       if (seq !== overlaySeq || ac.signal.aborted) return;
-      useAi.setState((s) =>
-        s.overlay ? { overlay: { ...s.overlay, loading: false, error: aiErrorText(err), errorCode: (err as { code?: string })?.code } } : s,
-      );
+      useAi.setState((s) => {
+        const updated = failOverlayRequest(s.overlay, {
+          error: aiErrorText(err),
+          errorCode: (err as { code?: string })?.code,
+        });
+        return updated === s.overlay ? s : { overlay: updated };
+      });
     },
   );
 }
@@ -242,14 +310,12 @@ export const useAi = create<AiStore>((set, get) => ({
   openExplain(req) {
     const defLang = defaultTargetLanguage(locale, String(useSettings.getState().values['ai.translate.defaultLanguage']?.value ?? ''));
     runOverlay({
-      open: true,
       task: 'explain',
       text: req.text,
       filePath: req.filePath,
       codeLanguage: req.codeLanguage,
       surrounding: req.surrounding,
       targetLanguage: defLang,
-      loading: true,
       anchor: req.anchor,
     });
   },
@@ -259,13 +325,11 @@ export const useAi = create<AiStore>((set, get) => ({
       req.targetLanguage ??
       defaultTargetLanguage(locale, String(useSettings.getState().values['ai.translate.defaultLanguage']?.value ?? ''));
     runOverlay({
-      open: true,
       task: 'translate',
       text: req.text,
       sourceHint: req.sourceHint,
       codeLanguage: req.codeLanguage,
       targetLanguage: defLang,
-      loading: true,
       anchor: req.anchor,
     });
   },
@@ -273,18 +337,21 @@ export const useAi = create<AiStore>((set, get) => ({
   setTranslateLanguage(lang) {
     const cur = get().overlay;
     if (!cur || cur.task !== 'translate') return;
-    runOverlay({ ...cur, targetLanguage: lang });
+    runOverlay({ ...overlayRequest(cur), targetLanguage: lang });
   },
 
   regenerateOverlay() {
     const cur = get().overlay;
-    if (cur) runOverlay(cur);
+    if (cur) runOverlay(overlayRequest(cur));
   },
 
   cancelOverlay() {
     abortOverlay();
     overlaySeq++;
-    set((s) => (s.overlay ? { overlay: { ...s.overlay, loading: false, cancelled: true } } : s));
+    set((s) => {
+      const updated = cancelOverlayRequest(s.overlay);
+      return updated === s.overlay ? s : { overlay: updated };
+    });
   },
 
   closeOverlay() {

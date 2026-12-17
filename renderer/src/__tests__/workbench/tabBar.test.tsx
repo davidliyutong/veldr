@@ -244,4 +244,31 @@ describe('the tab bar', () => {
     expect(bar()).toBeNull();
     expect($('[data-all-tabs]')).not.toBeNull();
   });
+
+  it('closes the clicked tab by identity rather than stale index when tabs reorder before re-render', async () => {
+    // Capture the rendered close button of t1 (index 0).
+    const closeT1 = tabs()[0].querySelector<HTMLButtonElement>('.tab-close')!;
+    // Reorder in the model and click before React commits the re-render: pinned t3 moves to index 0
+    // and t4 to index 1, displacing t1 to index 2 and t2 to index 3.
+    await act(async () => {
+      hub.model.mutate('m', (l) => L.moveTab(l, 'wwwwwwww', 3, 0));
+      expect(hub.layout('m')!.workspaces[0].tabs.map((x) => x.focused)).toEqual(['t3', 't4', 't1', 't2']);
+      // Click t1's already-rendered close button: must close t1 (not pinned t3, which now sits at index 0).
+      closeT1.click();
+      await settle();
+    });
+    expect(hub.layout('m')!.workspaces[0].tabs.map((x) => x.focused)).toEqual(['t3', 't4', 't2']);
+
+    // Now t2 is rendered at index 2 and t4 at index 1. Move t2 to index 1 (displacing t4 into index 2)
+    // and middle-click t2's already-rendered tab element before React commits: must close t2, not t4.
+    const tabT2 = tabs()[2];
+    expect(tabT2.dataset.tabPane).toBe('t2');
+    await act(async () => {
+      hub.model.mutate('m', (l) => L.moveTab(l, 'wwwwwwww', 2, 1));
+      expect(hub.layout('m')!.workspaces[0].tabs.map((x) => x.focused)).toEqual(['t3', 't2', 't4']);
+      tabT2.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }));
+      await settle();
+    });
+    expect(hub.layout('m')!.workspaces[0].tabs.map((x) => x.focused)).toEqual(['t3', 't4']);
+  });
 });

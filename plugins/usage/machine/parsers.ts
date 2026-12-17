@@ -9,6 +9,7 @@
 // cache.ts), which the nodes of other releases on the machine read too.
 import type { FileHandle } from 'node:fs/promises';
 import { piFileId, piHeader } from '../../../backend/machine/agents/pi.ts';
+import type { PrefixProof } from '../../../backend/machine/agents/version.ts';
 import { member, memberString, valid } from '../../../backend/shared/agents/transcript/json.ts';
 import { posix } from 'node:path';
 import { firstNonEmpty, isObj, obj, parseTime, str, timeOf } from './env.ts';
@@ -89,7 +90,10 @@ export interface Entry {
   /** Older entries lack this observation and must be revalidated on the next scan. */
   stamp?: string;
   identity?: string;
-  tail?: string;
+  /** Cryptographic proof of [0, off) required before resuming incrementally. */
+  prefix?: PrefixProof;
+  /** Content-addressed stamp of mutable companion metadata (e.g. Kimi state.json). */
+  companion?: string;
   kind: string;
   size: number;
   mtime: number;

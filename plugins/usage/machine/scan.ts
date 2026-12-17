@@ -19,10 +19,23 @@
 // between. The node's other sessions get the thread between chunks, and
 // the summing yields every few milliseconds.
 import { SerialQueue } from '../../../backend/shared/lib/wait.ts';
-import { randomBytes, createHash } from 'node:crypto';
+import { randomBytes, createHash, type Hash } from 'node:crypto';
 import { readdir, lstat, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
-import { PRICE_VERSION, type PriceTier as Tier } from '../../../backend/shared/pricing/index.ts';
+import {
+  MAX_FULL_PREFIX_BYTES,
+  advancePrefix,
+  mutableFileStamp,
+  verifyPrefix,
+  type ValidationPolicy,
+} from '../../../backend/machine/agents/version.ts';
+import {
+  PRICE_VERSION,
+  createCostPricer,
+  disabledCostPricer,
+  type PriceTier as Tier,
+  type PricingSnapshot,
+} from '../../pricing/shared/index.ts';
 import type { z } from '../../../backend/shared/vendor/zod.ts';
 import type { costReport } from '../protocol.ts';
 import { cacheState, dropStale, loadCache, saveCache } from './cache.ts';
@@ -49,7 +62,6 @@ import {
   type Entry,
   type Rec,
 } from './parsers.ts';
-import { reportPrices } from './pricing.ts';
 
 /** How far back logs are read and records kept, in seconds. */
 export const RETENTION = 90 * 86400;
@@ -58,7 +70,8 @@ export const SLOT = 900;
 
 /** What a scan reports (the action's params). */
 export interface CostOptions {
-  pricing?: import('../../../backend/shared/pricing/index.ts').PricingSnapshot;
+  pricing?: PricingSnapshot;
+  pricingDisabled?: boolean;
   /** The first instant reported (Unix seconds; at most RETENTION back). */
   since: number;
   /** The user's time zone, in minutes east of UTC: days are the user's. */
@@ -197,19 +210,40 @@ async function costLogs(e: UsageEnv, o: CostOptions): Promise<LogFile[]> {
   return out;
 }
 
-export function unchangedLog(old: Entry, kind: string, observation: { stamp: string }) {
-  return old.kind === kind && old.stamp === observation.stamp;
+/** Per-source cache invalidation and incremental-read policy. */
+export const LOG_POLICIES: Readonly<Record<string, ValidationPolicy>> = {
+  [LOG.claude]: { kind: 'append-log', requireNewline: true },
+  [LOG.codex]: { kind: 'append-log', requireNewline: true },
+  [LOG.pi]: { kind: 'append-log', requireNewline: true },
+  [LOG.grok]: { kind: 'append-log', requireNewline: true },
+  [LOG.grokLegacy]: { kind: 'append-log', requireNewline: true },
+  [LOG.grokEvents]: { kind: 'append-log', requireNewline: true },
+  [LOG.kimi]: { kind: 'append-log', requireNewline: true },
+  [LOG.opencode]: { kind: 'sqlite-db' },
+  [LOG.antigravity]: { kind: 'sqlite-db' },
+};
+
+const KIMI_STATE_MAX = 64 << 10;
+
+export function unchangedLog(old: Entry, kind: string, observation: { stamp: string; companion?: string }) {
+  return (
+    old.kind === kind && old.stamp === observation.stamp && (observation.companion === undefined || old.companion === observation.companion)
+  );
 }
 
 async function stampOf(lf: LogFile, uid: number) {
   try {
     // A database, its log and the files SQLite opens beside it: regular
     // files of the user, none a link (dbFiles), else no database.
-    if (lf.kind === LOG.opencode || lf.kind === LOG.antigravity) {
+    if (LOG_POLICIES[lf.kind]?.kind === 'sqlite-db') {
       const { stamp, size, mtime } = await dbFiles(lf.path, uid);
       return { stamp, size, mtime };
     }
-    return logStamp(await lstat(lf.path, { bigint: true }));
+    const base = logStamp(await lstat(lf.path, { bigint: true }));
+    if (lf.kind === LOG.kimi) {
+      return { ...base, companion: await mutableFileStamp(kimiStateFile(lf.path), KIMI_STATE_MAX, uid) };
+    }
+    return base;
   } catch {
     return null;
   }
@@ -267,15 +301,10 @@ async function lineParser(
   return { line() {}, done() {} };
 }
 
-// A newline alone cannot distinguish an append from a replacement.
-async function tailAt(fh: FileHandle, off: number) {
-  const bytes = Buffer.alloc(Math.min(off, 4096));
-  const { bytesRead } = await fh.read(bytes, 0, bytes.length, off - bytes.length);
-  if (bytesRead === bytes.length && bytes.at(-1) === 10) return createHash('sha256').update(bytes).digest('hex');
-}
-
-/** Both readers resume only a verified append on the open file. A session
- * counts records as they arrive and never opens another file for a project. */
+/** Both readers resume only a cryptographically verified append on the open
+ * file (full SHA-256 of [0, old.off) up to maxFullPrefixBytes, multi-anchor
+ * head+interior+tail digest above it). A session counts records as they arrive
+ * and never opens another file for a project. */
 export async function readLogLines(
   fh: FileHandle,
   path: string,
@@ -283,25 +312,35 @@ export async function readLogLines(
   old: Entry | undefined,
   signal: AbortSignal,
   session?: { add(records: readonly Rec[], from?: number): void },
+  maxFullPrefixBytes?: number,
 ): Promise<number> {
   let from = 0;
+  let verifiedHash: Hash | undefined;
+  const companionMatches = session !== undefined || ent.companion === old?.companion;
   if (
     old &&
     old.kind === ent.kind &&
     old.identity &&
     old.identity === ent.identity &&
+    companionMatches &&
     old.off > 0 &&
     old.off <= old.size &&
     old.size < ent.size &&
     old.mtime <= ent.mtime &&
     (ent.kind !== LOG.codex || old.codex) &&
-    old.tail &&
-    (await tailAt(fh, old.off)) === old.tail
+    old.prefix
   ) {
-    from = old.off;
-    ent.records = old.records.slice();
-    if (old.models) ent.models = { ...old.models };
-    if (old.codex) ent.codex = { ...old.codex };
+    const check = await verifyPrefix(fh, old.off, old.prefix, {
+      requireNewline: true,
+      signal,
+    });
+    if (check.ok) {
+      from = old.off;
+      verifiedHash = check.hash;
+      ent.records = old.records.slice();
+      if (old.models) ent.models = { ...old.models };
+      if (old.codex) ent.codex = { ...old.codex };
+    }
   }
   session?.add(ent.records);
   const p = await lineParser(path, ent, fh, !session);
@@ -312,18 +351,40 @@ export async function readLogLines(
         if (ent.records.length > count) session.add(ent.records, count);
       }
     : p.line;
-  ent.off = await readLines(fh, from, ent.size, false, line, signal);
+  const maxFull = maxFullPrefixBytes ?? MAX_FULL_PREFIX_BYTES;
+  const inlineHash =
+    ent.size <= maxFull && (from === 0 || verifiedHash !== undefined)
+      ? { h: verifiedHash ?? createHash('sha256'), overflowed: false }
+      : undefined;
+  ent.off = await readLines(fh, from, ent.size, false, line, signal, inlineHash);
   p.done();
-  if (ent.off) ent.tail = await tailAt(fh, ent.off);
+  if (ent.off) {
+    if (inlineHash && !inlineHash.overflowed && ent.off <= maxFull) {
+      ent.prefix = { mode: 'full', off: ent.off, sha256: inlineHash.h.digest('hex') };
+    } else {
+      ent.prefix = await advancePrefix(fh, from, ent.off, undefined, {
+        maxFullPrefixBytes: maxFull,
+        requireNewline: true,
+        signal,
+      });
+    }
+  }
   return ent.size - from;
 }
 
 /** Reads a log into ent (whose size and mtime are the file's): on from
- * where old ended when the log only grew (old's records, models and parser
- * state carried over), else from the start; its last line counts once it
- * ends (all of a compressed log). Databases are read whole, from since on.
- * The bytes read. */
-async function parseLog(lf: LogFile, old: Entry | undefined, ent: Entry, since: number, db: DBRead): Promise<number> {
+ * where old ended when the log only grew and its prefix verifies (old's
+ * records, models and parser state carried over), else from the start;
+ * its last line counts once it ends (all of a compressed log). Databases
+ * are read whole, from since on. The bytes read. */
+async function parseLog(
+  lf: LogFile,
+  old: Entry | undefined,
+  ent: Entry,
+  since: number,
+  db: DBRead,
+  maxFullPrefixBytes?: number,
+): Promise<number> {
   const signal = db.signal;
   if (lf.kind === LOG.opencode) {
     ent.records = await readOpenCode(lf.path, since, db);
@@ -343,7 +404,7 @@ async function parseLog(lf: LogFile, old: Entry | undefined, ent: Entry, since: 
       p.done();
       return ent.size;
     }
-    return await readLogLines(fh, lf.path, ent, old, signal);
+    return await readLogLines(fh, lf.path, ent, old, signal, undefined, maxFullPrefixBytes);
   } finally {
     await fh.close();
   }
@@ -374,11 +435,13 @@ export class CostScanner {
   private readonly base: string;
   private readonly limits: DBLimits;
   private readonly cache?: CacheWorker;
+  private readonly maxFullPrefixBytes?: number;
 
-  constructor(base: string, limits: DBLimits = DB_LIMITS, cache?: CacheWorker) {
+  constructor(base: string, limits: DBLimits = DB_LIMITS, cache?: CacheWorker, maxFullPrefixBytes?: number) {
     this.base = base;
     this.limits = limits;
     this.cache = cache;
+    this.maxFullPrefixBytes = maxFullPrefixBytes;
   }
 
   /** Scans for o, after the scan before ended. */
@@ -514,7 +577,7 @@ export class CostScanner {
         if (old && unchangedLog(old, lf.kind, st)) continue;
         const ent: Entry = { kind: lf.kind, ...st, off: 0, records: [] };
         try {
-          read += await parseLog(lf, old, ent, cutoff, db);
+          read += await parseLog(lf, old, ent, cutoff, db, this.maxFullPrefixBytes);
         } catch (err) {
           e.signal.throwIfAborted();
           failed.add(`${providerOf(lf.kind)}:${err instanceof NotRegular ? 'unreadable' : readFailure(err)}`);
@@ -552,21 +615,28 @@ export class CostScanner {
     const fails = [...failed].sort();
     const etag = this.etag(o, fails);
     if (this.base && o.ifNoneMatch && o.ifNoneMatch === etag)
-      return { priceVersion: o.pricing?.version ?? PRICE_VERSION, since: o.since, rows: [], files: 0, etag, notModified: true };
+      return {
+        ...(o.pricingDisabled ? {} : { priceVersion: o.pricing?.version ?? PRICE_VERSION }),
+        since: o.since,
+        rows: [],
+        files: 0,
+        etag,
+        notModified: true,
+      };
     const rep = await aggregate(files, seen, o, e.signal);
     if (fails.length) rep.failed = fails;
     rep.etag = etag;
-    rep.priceVersion = o.pricing?.version ?? PRICE_VERSION;
+    if (!o.pricingDisabled) rep.priceVersion = o.pricing?.version ?? PRICE_VERSION;
     return rep;
   }
 
   /** The ETag of a report of o: this agent's generation of the cache and
    * the options. */
   private etag(o: CostOptions, failed: string[]): string {
-    const prices = Object.entries(o.prices ?? {}).sort(([a], [b]) => cmp(a, b));
+    const prices = o.pricingDisabled ? [] : Object.entries(o.prices ?? {}).sort(([a], [b]) => cmp(a, b));
     const key = [
       this.nonce,
-      o.pricing?.version ?? PRICE_VERSION,
+      o.pricingDisabled ? 'disabled' : (o.pricing?.version ?? PRICE_VERSION),
       this.gen,
       o.since,
       o.tzOffset ?? 0,
@@ -633,10 +703,21 @@ export async function aggregate(files: Map<string, Entry>, seen: Set<string>, o:
     if (s === undefined) days.set(d, (s = new Date(d * 86400_000).toISOString().slice(0, 10)));
     return s;
   };
-  const prices = reportPrices(o.prices, o.pricing);
+  const prices = o.pricingDisabled ? disabledCostPricer() : createCostPricer(o.prices, o.pricing);
   for (const { prov, r } of plain) {
     if (slicer.due()) await slicer.pause(signal);
-    const { label, cost, priced, basis } = prices.quote(prov, r);
+    const { label, cost, priced, basis } = prices.quote(prov, {
+      model: r.m,
+      vendor: r.v,
+      input: r.i,
+      cached: r.c,
+      cacheWrite: r.w,
+      cacheWrite1h: r.h,
+      output: r.o,
+      promptTokens: r.x,
+      recordedCost: r.p,
+      hasRecordedCost: r.recorded,
+    });
     if (!priced && r.t >= o.since) unpriced.add(`${prov}/${r.m}`);
     if (o.recentSince && r.t >= o.recentSince) {
       const at = r.t - (r.t % SLOT);

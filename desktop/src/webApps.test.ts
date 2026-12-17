@@ -472,3 +472,354 @@ test(
     assert.equal(wl.resolve('work').ok, true);
   }),
 );
+
+test(
+  'receipt replay stays blocked after intervening removals, and failed session clear retains the directory',
+  withTempDir(async (userData) => {
+    const partDir = join(userData, 'Partitions');
+    const workDir = join(partDir, 'profile-work');
+    const personalDir = join(partDir, 'profile-personal');
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(personalDir, { recursive: true });
+
+    const r1 = '1'.repeat(64);
+    const r2 = '2'.repeat(64);
+    const r3 = '3'.repeat(64);
+    let removal: { removedProfile: string; removalId: string } = { removedProfile: 'work', removalId: r1 };
+    let failClear = false;
+    const decisions: Array<{ outcome: string; count: number }> = [];
+
+    const wl = new ProfileWhitelist({
+      userDataDir: userData,
+      hub: {
+        fetch: async () => ({
+          ok: true,
+          json: async () => ({ version: 1, apps: [], profiles: [], ...removal }),
+        }),
+      },
+      onProfileRemoved: async () => {
+        if (failClear) return false;
+      },
+      onReclaimDecision: (d) => decisions.push(d),
+    });
+
+    assert.equal(await wl.deletePartition('work', r1), true);
+    assert.equal(existsSync(workDir), false);
+
+    // Intervening removal of another profile must not erase r1 from consumed receipts.
+    removal = { removedProfile: 'personal', removalId: r2 };
+    assert.equal(await wl.deletePartition('personal', r2), true);
+    assert.equal(existsSync(personalDir), false);
+
+    // Re-presenting r1 against a recreated work directory fails closed.
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(join(workDir, 'sentinel'), 'keep');
+    removal = { removedProfile: 'work', removalId: r1 };
+    assert.equal(await wl.deletePartition('work', r1), false);
+    assert.equal(existsSync(join(workDir, 'sentinel')), true);
+
+    // Failed session clear retains directory, returns false, marks deleted, and consumes r3.
+    failClear = true;
+    removal = { removedProfile: 'work', removalId: r3 };
+    assert.equal(await wl.deletePartition('work', r3), false);
+    assert.equal(existsSync(join(workDir, 'sentinel')), true);
+    assert.deepEqual(wl.resolve('work'), { ok: false, error: 'deleted_profile' });
+    failClear = false;
+    assert.equal(await wl.deletePartition('work', r3), false, 'consumed receipt cannot retry after failed clear');
+    assert.equal(existsSync(join(workDir, 'sentinel')), true);
+
+    assert.deepEqual(
+      decisions.map((d) => d.outcome),
+      ['removed', 'removed', 'receipt_replayed', 'session_clear_failed', 'receipt_replayed'],
+    );
+  }),
+);
+
+test(
+  'case-alias resolution and concurrent clearData / deletePartition are mutually excluded',
+  withTempDir(async (userData) => {
+    const workDir = join(userData, 'Partitions', 'profile-work');
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(join(workDir, 'sentinel'), 'keep');
+
+    const digest = 'a'.repeat(64);
+    const r1 = 'b'.repeat(64);
+    const r2 = 'c'.repeat(64);
+    let profiles: Array<{ id: string }> = [{ id: 'work' }, { id: 'Work' }];
+    let removal: { removedProfile?: string; removalId?: string } = {};
+
+    const { promise: holdRemove, resolve: releaseRemove } = Promise.withResolvers<void>();
+    const { promise: enteredRemove, resolve: markEnteredRemove } = Promise.withResolvers<void>();
+
+    const wl = new ProfileWhitelist({
+      userDataDir: userData,
+      hub: {
+        fetch: async () => ({
+          ok: true,
+          json: async () => ({ version: 1, apps: [], profiles, digest, rev: 1, ...removal }),
+        }),
+      },
+      onProfileRemoved: async () => {
+        markEnteredRemove();
+        await holdRemove;
+      },
+    });
+    await wl.sync();
+
+    // 1. While clearData('work') is awaiting clear, deletePartition('work') fails closed.
+    const { promise: holdClear, resolve: releaseClear } = Promise.withResolvers<void>();
+    const { promise: enteredClear, resolve: markEnteredClear } = Promise.withResolvers<void>();
+    const clearInflight = wl.clearData({ profileId: 'work', digest, rev: 1 }, async () => {
+      markEnteredClear();
+      await holdClear;
+      return true;
+    });
+    await enteredClear;
+    profiles = [];
+    removal = { removedProfile: 'work', removalId: r1 };
+    assert.equal(await wl.deletePartition('work', r1), false, 'deletePartition refused while clearData is active');
+    assert.equal(existsSync(join(workDir, 'sentinel')), true);
+    releaseClear();
+    assert.equal(await clearInflight, true);
+
+    // 2. While deletePartition('work', r1) is awaiting onProfileRemoved, case-alias
+    //    resolve('Work'), deletePartition('Work'), and clearData('Work') are all blocked.
+    const deleteInflight = wl.deletePartition('work', r1);
+    await enteredRemove;
+    profiles = [{ id: 'Work' }];
+    // Even if 'Work' was in allowed, isReclaiming('Work') blocks resolve during reclamation.
+    assert.equal(wl.resolve('Work').ok, false);
+    assert.equal(await wl.deletePartition('Work', r2), false);
+    assert.equal(await wl.clearData({ profileId: 'Work', digest, rev: 1 }, async () => true), false);
+    releaseRemove();
+    // Second confirm sees 'Work' (case alias) -> directory retained!
+    assert.equal(await deleteInflight, false);
+    assert.equal(existsSync(join(workDir, 'sentinel')), true);
+  }),
+);
+
+test(
+  'historical version payloads (old hub without digest/rev/removal, malformed metadata, 503/409) fail closed and retain partitions',
+  withTempDir(async (userData) => {
+    const partDir = join(userData, 'Partitions');
+    const workDir = join(partDir, 'profile-work');
+    const orphanDir = join(partDir, 'profile-orphan');
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(orphanDir, { recursive: true });
+    writeFileSync(join(workDir, 'sentinel'), 'work');
+    writeFileSync(join(orphanDir, 'sentinel'), 'orphan');
+
+    let statusOk = true;
+    let reply: unknown = {
+      // Old hub: valid v1 list without digest, rev, removedProfile, or removalId.
+      version: 1,
+      apps: [],
+      profiles: [{ id: 'work', name: 'Work', color: 'blue' }],
+    };
+
+    const wl = new ProfileWhitelist({
+      userDataDir: userData,
+      hub: {
+        fetch: async () => ({ ok: statusOk, json: async () => reply }),
+      },
+    });
+
+    // Old hub: sync succeeds and views resolve, but unlisted partitions are retained
+    // and both deletePartition and named clearData fail closed.
+    assert.deepEqual(await wl.sync(), { ok: true, profiles: ['work'] });
+    assert.equal(wl.resolve('work').ok, true);
+    assert.equal(existsSync(join(orphanDir, 'sentinel')), true);
+    assert.equal(await wl.deletePartition('work', 'a'.repeat(64)), false);
+    assert.equal(await wl.clearData({ profileId: 'work', digest: 'a'.repeat(64), rev: 0 }, async () => true), false);
+    // Default browser partition clear still works without catalog metadata.
+    assert.equal(await wl.clearData('', async (part) => part === BROWSER_PARTITION), true);
+
+    // Malformed digest, negative/non-integer rev, invalid removedProfile all fail closed.
+    reply = {
+      version: 1,
+      apps: [],
+      profiles: [],
+      digest: 'not-a-hex64',
+      rev: -1,
+      removedProfile: '../escape',
+      removalId: 'a'.repeat(64),
+    };
+    assert.equal(await wl.deletePartition('work', 'a'.repeat(64)), false);
+    assert.equal(existsSync(join(workDir, 'sentinel')), true);
+
+    // Hub 503 / 409 fails closed, disables active profiles, and retains partitions.
+    statusOk = false;
+    assert.deepEqual(await wl.sync(), { ok: false, profiles: [] });
+    assert.equal(await wl.deletePartition('work', 'a'.repeat(64)), false);
+    assert.equal(existsSync(join(workDir, 'sentinel')), true);
+    assert.equal(existsSync(join(orphanDir, 'sentinel')), true);
+  }),
+);
+
+test(
+  'mixed-case profile deletion targets Electron lowercased partition and fails closed on concurrent catalog invalidation',
+  withTempDir(async (userData) => {
+    const partDir = join(userData, 'Partitions');
+    const lowerDir = join(partDir, 'profile-mixed');
+    mkdirSync(lowerDir, { recursive: true });
+    writeFileSync(join(lowerDir, 'sentinel'), 'keep');
+
+    const r1 = 'd'.repeat(64);
+    const r2 = 'e'.repeat(64);
+    let removalId = r1;
+    let fetches = 0;
+    const { promise: holdExtraSync, resolve: releaseExtraSync } = Promise.withResolvers<void>();
+
+    const wl = new ProfileWhitelist({
+      userDataDir: userData,
+      hub: {
+        fetch: async () => {
+          fetches++;
+          if (fetches === 2) {
+            // Queue a new invalidation right as the second confirm is reading ->
+            // refreshPending drains and returns a fresh snapshot where Mixed was recreated.
+            void wl.sync();
+            await holdExtraSync;
+          }
+          return {
+            ok: true,
+            json: async () => ({
+              version: 1,
+              apps: [],
+              profiles: fetches >= 3 && removalId === r1 ? [{ id: 'Mixed' }] : [],
+              removedProfile: 'Mixed',
+              removalId,
+            }),
+          };
+        },
+      },
+    });
+
+    const p = wl.deletePartition('Mixed', r1);
+    // Let first confirm + second confirm reach fetch #2.
+    await new Promise((r) => setImmediate(r));
+    releaseExtraSync();
+    assert.equal(await p, false, 'recreated profile seen by drained invalidation retains partition');
+    assert.equal(existsSync(join(lowerDir, 'sentinel')), true);
+
+    // With a fresh receipt and no recreation, Mixed removes Electron's lowercased profile-mixed.
+    removalId = r2;
+    assert.equal(await wl.deletePartition('Mixed', r2), true);
+    assert.equal(existsSync(lowerDir), false);
+  }),
+);
+
+test(
+  'unreadable catalog or superseded receipt during session clear and stale in-flight sync retain profile partition',
+  withTempDir(async (userData) => {
+    const partDir = join(userData, 'Partitions');
+
+    // 1. Unreadable catalog on second confirm (after first confirm + clearSession) retains partition.
+    for (const mode of ['http_503', 'fetch_throw', 'bad_json'] as const) {
+      const profileId = `work_${mode}`;
+      const dir = join(partDir, `profile-${profileId}`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'sentinel'), 'keep');
+      const receipt = (mode === 'http_503' ? '1' : mode === 'fetch_throw' ? '2' : '3').repeat(64);
+      let calls = 0;
+      const decisions: string[] = [];
+      const wl = new ProfileWhitelist({
+        userDataDir: userData,
+        onReclaimDecision: (d) => decisions.push(d.outcome),
+        hub: {
+          fetch: async () => {
+            calls++;
+            if (calls === 1) {
+              return {
+                ok: true,
+                json: async () => ({ version: 1, apps: [], profiles: [], removedProfile: profileId, removalId: receipt }),
+              };
+            }
+            if (mode === 'http_503') return { ok: false, json: async () => ({}) };
+            if (mode === 'fetch_throw') throw new Error('hub connection lost');
+            return {
+              ok: true,
+              json: async () => {
+                throw new SyntaxError('Unexpected end of JSON input');
+              },
+            };
+          },
+        },
+      });
+      assert.equal(await wl.deletePartition(profileId, receipt), false, mode);
+      assert.deepEqual(decisions, ['catalog_unavailable'], mode);
+      assert.equal(existsSync(join(dir, 'sentinel')), true, mode);
+    }
+
+    // 2. A stale in-flight sync returning a deleted snapshot cannot authorize cleanup when fresh state lists the profile.
+    {
+      const dir = join(partDir, 'profile-stale');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'sentinel'), 'keep');
+      const receipt = '4'.repeat(64);
+      const { promise: holdStale, resolve: releaseStale } = Promise.withResolvers<void>();
+      let calls = 0;
+      let clearCalls = 0;
+      const decisions: string[] = [];
+      const wl = new ProfileWhitelist({
+        userDataDir: userData,
+        onReclaimDecision: (d) => decisions.push(d.outcome),
+        onProfileRemoved: () => {
+          clearCalls++;
+        },
+        hub: {
+          fetch: async () => {
+            const n = ++calls;
+            if (n === 1) {
+              await holdStale;
+              return {
+                ok: true,
+                json: async () => ({ version: 1, apps: [], profiles: [], removedProfile: 'stale', removalId: receipt }),
+              };
+            }
+            return {
+              ok: true,
+              json: async () => ({ version: 1, apps: [], profiles: [{ id: 'stale', name: 'Stale', color: 'blue' }] }),
+            };
+          },
+        },
+      });
+      const staleSync = wl.sync();
+      const reclaim = wl.deletePartition('stale', receipt);
+      releaseStale();
+      await staleSync;
+      assert.equal(await reclaim, false);
+      assert.equal(clearCalls, 0);
+      assert.deepEqual(decisions, ['profile_active']);
+      assert.equal(existsSync(join(dir, 'sentinel')), true);
+    }
+
+    // 3. Receipt superseded/cleared during session clear (even while profile remains absent) retains partition.
+    {
+      const dir = join(partDir, 'profile-superseded');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'sentinel'), 'keep');
+      const r1 = '5'.repeat(64);
+      const r2 = '6'.repeat(64);
+      let removal: { removedProfile?: string; removalId?: string } = { removedProfile: 'superseded', removalId: r1 };
+      const decisions: string[] = [];
+      const wl = new ProfileWhitelist({
+        userDataDir: userData,
+        onReclaimDecision: (d) => decisions.push(d.outcome),
+        hub: {
+          fetch: async () => ({
+            ok: true,
+            json: async () => ({ version: 1, apps: [], profiles: [], ...removal }),
+          }),
+        },
+        onProfileRemoved: () => {
+          // Another profile removal or external edit supersedes r1 while profile stays unlisted.
+          removal = { removedProfile: 'other', removalId: r2 };
+        },
+      });
+      assert.equal(await wl.deletePartition('superseded', r1), false);
+      assert.deepEqual(decisions, ['receipt_unconfirmed']);
+      assert.equal(existsSync(join(dir, 'sentinel')), true);
+    }
+  }),
+);

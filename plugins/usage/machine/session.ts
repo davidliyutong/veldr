@@ -10,7 +10,7 @@
 // read again, nor one read here lately; one that grew is read on. At most
 // 2 sessions are read at once; a transcript over MAX_SESSION_BYTES, or a
 // session of more records than are held, is too large.
-import { type PriceTier as Tier } from '../../../backend/shared/pricing/index.ts';
+import { createCostPricer, disabledCostPricer, type PriceTier as Tier } from '../../pricing/shared/index.ts';
 import { lstat, realpath, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import type { z } from '../../../backend/shared/vendor/zod.ts';
@@ -51,7 +51,6 @@ import { kimiHome } from './kimi.ts';
 import { grokHome } from './limits.ts';
 import { eachLineBackward, logStamp, openRegular } from './logs.ts';
 import { LOG, claudeUsage, kimiModelName, type Entry, type Rec } from './parsers.ts';
-import { reportPrices } from './pricing.ts';
 import { RETENTION, antigravityDBs, dedupe, openCodeDBs, readLogLines, unchangedLog, type CostScanner } from './scan.ts';
 import { SQLiteWorker } from './sqlworker.ts';
 
@@ -467,10 +466,21 @@ export class SessionReader {
       for (const list of lists) for (const record of list) if (record.t >= cutoff && !record.e) yield record;
     }
     const recs = dedupe(currentRecords());
-    const prices = reportPrices(own, e.pricing);
-    const u = { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 0, requests: 0, cost: 0, priced: true };
+    const prices = e.pricingDisabled ? disabledCostPricer() : createCostPricer(own, e.pricing);
+    const u = { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 0, requests: 0, cost: 0, priced: !e.pricingDisabled };
     for (const r of recs) {
-      const { cost, priced } = prices.quote(provider, r);
+      const { cost, priced } = prices.quote(provider, {
+        model: r.m,
+        vendor: r.v,
+        input: r.i,
+        cached: r.c,
+        cacheWrite: r.w,
+        cacheWrite1h: r.h,
+        output: r.o,
+        promptTokens: r.x,
+        recordedCost: r.p,
+        hasRecordedCost: r.recorded,
+      });
       u.input += r.i;
       u.cached += r.c;
       u.cacheWrite += r.w + r.h;
@@ -487,7 +497,7 @@ export class SessionReader {
     if (!size && model) size = prices.contextWindow(provider, model, context.tableProvider ?? recs.at(-1)?.v ?? '');
     model = cutModel(model);
     const out: SessionUsage = {
-      priceVersion: prices.version,
+      ...(e.pricingDisabled ? {} : { priceVersion: prices.version }),
       input: u.input,
       cached: u.cached,
       cacheWrite: u.cacheWrite,

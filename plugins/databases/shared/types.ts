@@ -10,13 +10,22 @@ import {
   FILTER_OPS,
   MAX_IDENT_LEN,
   MAX_PAGE_SIZE,
+  ColumnWriteMode,
+  WriteDenyReason,
   type DbEngine,
   type DbColumn,
   type DbSchemaResult,
   type QueryRowsInput,
   type QueryRowsResult,
+  type TableWriteCapabilities,
+  type WriteOp,
 } from './contract.ts';
 export {
+  ALLOW_WRITE,
+  buildTableCapabilities,
+  ColumnWriteMode,
+  denyWrite,
+  effectiveTableCapabilities,
   REMOTE_ENGINES,
   ENGINES,
   DEFAULT_PORTS,
@@ -29,6 +38,8 @@ export {
   MAX_SORTS,
   MAX_QUERY_PARAM_BYTES,
   SQLITE_ROWID_COL,
+  WriteDenyReason,
+  WriteWarning,
   type FilterOp,
   type DbEngine,
   type RemoteEngine,
@@ -42,6 +53,9 @@ export {
   type QueryRowsResult,
   type SqliteEdit,
   type SqliteFile,
+  type TableWriteCapabilities,
+  type WriteCapability,
+  type WriteOp,
 } from './contract.ts';
 
 /** Maximum saved database connections per Hub namespace. */
@@ -349,6 +363,54 @@ export function isBytesTag(v: unknown): v is BytesTag {
   );
 }
 
+/** Tagged wire encoding for MongoDB BSON Date values (preserves Date vs string). */
+export interface DateTag {
+  $type: 'date';
+  value: string;
+}
+
+export function isDateTag(v: unknown): v is DateTag {
+  return (
+    typeof v === 'object' &&
+    v !== null &&
+    (v as Record<string, unknown>).$type === 'date' &&
+    typeof (v as Record<string, unknown>).value === 'string' &&
+    Object.keys(v).length === 2
+  );
+}
+
+/** Tagged wire encoding for MongoDB BSON Decimal128 values (preserves exact decimal type). */
+export interface Decimal128Tag {
+  $type: 'decimal128';
+  value: string;
+}
+
+export function isDecimal128Tag(v: unknown): v is Decimal128Tag {
+  return (
+    typeof v === 'object' &&
+    v !== null &&
+    (v as Record<string, unknown>).$type === 'decimal128' &&
+    typeof (v as Record<string, unknown>).value === 'string' &&
+    Object.keys(v).length === 2
+  );
+}
+
+/** Tagged wire encoding for MongoDB BSON Long (64-bit integer) values. */
+export interface LongTag {
+  $type: 'long';
+  value: string;
+}
+
+export function isLongTag(v: unknown): v is LongTag {
+  return (
+    typeof v === 'object' &&
+    v !== null &&
+    (v as Record<string, unknown>).$type === 'long' &&
+    typeof (v as Record<string, unknown>).value === 'string' &&
+    Object.keys(v).length === 2
+  );
+}
+
 /** Tagged wire encoding for MongoDB ObjectId values. */
 export interface OidTag {
   $oid: string;
@@ -424,13 +486,17 @@ function sliceUtf8Prefix(s: string, maxBytes: number): string {
 
 /** Converts any driver value into its uncapped JSON-safe form (used inside
  * nested objects and for on-demand full single-cell fetch after size checking). */
-function normalizeUncapped(v: unknown): unknown {
+function normalizeUncapped(v: unknown, preserveDates = false): unknown {
   if (v === null || v === undefined) return null;
   if (typeof v === 'bigint') {
     const n = Number(v);
     return Number.isSafeInteger(n) ? n : v.toString();
   }
-  if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v.toISOString();
+  if (v instanceof Date) {
+    if (Number.isNaN(v.getTime())) return null;
+    const iso = v.toISOString();
+    return preserveDates ? ({ $type: 'date', value: iso } satisfies DateTag) : iso;
+  }
   if (v instanceof Uint8Array || Buffer.isBuffer(v)) {
     return { $type: 'bytes', base64: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('base64') } satisfies BytesTag;
   }
@@ -446,12 +512,15 @@ function normalizeUncapped(v: unknown): unknown {
         base64: Buffer.from(bs.buffer.buffer, bs.buffer.byteOffset, bs.buffer.byteLength).toString('base64'),
       } satisfies BytesTag;
     }
-    if ((bs._bsontype === 'Decimal128' || bs._bsontype === 'Long') && typeof bs.toString === 'function') {
-      return bs.toString();
+    if (bs._bsontype === 'Decimal128' && typeof bs.toString === 'function') {
+      return { $type: 'decimal128', value: bs.toString() } satisfies Decimal128Tag;
     }
-    if (Array.isArray(v)) return v.map(normalizeUncapped);
+    if (bs._bsontype === 'Long' && typeof bs.toString === 'function') {
+      return { $type: 'long', value: bs.toString() } satisfies LongTag;
+    }
+    if (Array.isArray(v)) return v.map((item) => normalizeUncapped(item, preserveDates));
     const out: Record<string, unknown> = {};
-    for (const [k, val] of Object.entries(v as Record<string, unknown>)) out[k] = normalizeUncapped(val);
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) out[k] = normalizeUncapped(val, preserveDates);
     return out;
   }
   return v;
@@ -473,7 +542,7 @@ function rawBinaryOf(v: unknown): Buffer | undefined {
 
 /** Computes the canonical byte length and SHA-256 digest of a raw driver cell
  * value, matching the exact digest emitted when normalizeValue truncates it. */
-export function cellDigest(v: unknown): { byteLength: number; sha256: string } {
+export function cellDigest(v: unknown, opts: { preserveDates?: boolean } = {}): { byteLength: number; sha256: string } {
   if (typeof v === 'string') {
     const buf = Buffer.from(v, 'utf8');
     return { byteLength: buf.byteLength, sha256: sha256Hex(buf) };
@@ -482,7 +551,7 @@ export function cellDigest(v: unknown): { byteLength: number; sha256: string } {
   if (bin) {
     return { byteLength: bin.byteLength, sha256: sha256Hex(bin) };
   }
-  const norm = normalizeUncapped(v);
+  const norm = normalizeUncapped(v, opts.preserveDates);
   const buf = Buffer.from(JSON.stringify(norm), 'utf8');
   return { byteLength: buf.byteLength, sha256: sha256Hex(buf) };
 }
@@ -492,6 +561,8 @@ export interface NormalizeValueOptions {
   maxCellBytes?: number;
   /** Preview snippet byte budget inside a TruncatedCell stub (default CELL_PREVIEW_SNIPPET_BYTES). */
   previewBytes?: number;
+  /** Emit tagged `{ $type: 'date', value }` instead of plain ISO strings (used by schemaless MongoDB so BSON Date round-trips cleanly). */
+  preserveDates?: boolean;
 }
 
 /** Converts a driver cell value into a JSON-safe representation, capping large
@@ -500,6 +571,7 @@ export interface NormalizeValueOptions {
 export function normalizeValue(v: unknown, opts: NormalizeValueOptions = {}): unknown {
   const maxCellBytes = opts.maxCellBytes ?? MAX_CELL_PREVIEW_BYTES;
   const previewBytes = opts.previewBytes ?? CELL_PREVIEW_SNIPPET_BYTES;
+  const preserveDates = opts.preserveDates ?? false;
   if (v === null || v === undefined) return null;
   if (typeof v === 'string') {
     if (maxCellBytes !== Infinity) {
@@ -528,7 +600,7 @@ export function normalizeValue(v: unknown, opts: NormalizeValueOptions = {}): un
     return { $type: 'bytes', base64: bin.toString('base64') } satisfies BytesTag;
   }
   if (typeof v === 'bigint' || v instanceof Date || typeof v !== 'object') {
-    return normalizeUncapped(v);
+    return normalizeUncapped(v, preserveDates);
   }
   // MongoDB ObjectId / Decimal128 / Long stay small primitives/tags.
   const bs = v as { _bsontype?: string; toHexString?: () => string; toString?: () => string };
@@ -536,9 +608,9 @@ export function normalizeValue(v: unknown, opts: NormalizeValueOptions = {}): un
     (bs._bsontype === 'ObjectId' && typeof bs.toHexString === 'function') ||
     ((bs._bsontype === 'Decimal128' || bs._bsontype === 'Long') && typeof bs.toString === 'function')
   ) {
-    return normalizeUncapped(v);
+    return normalizeUncapped(v, preserveDates);
   }
-  const norm = normalizeUncapped(v);
+  const norm = normalizeUncapped(v, preserveDates);
   if (maxCellBytes !== Infinity) {
     const serialized = JSON.stringify(norm);
     const byteLength = Buffer.byteLength(serialized, 'utf8');
@@ -567,10 +639,11 @@ export function normalizeRow(row: Record<string, unknown>, opts: NormalizeValueO
  * stubbed rows exceed maxResponseBytes, fails with 413 too_large. */
 export function normalizeRowsBounded(
   rawRows: readonly Record<string, unknown>[],
-  opts: { maxCellBytes?: number; maxResponseBytes?: number; primaryKeys?: readonly string[] } = {},
+  opts: { maxCellBytes?: number; maxResponseBytes?: number; primaryKeys?: readonly string[]; preserveDates?: boolean } = {},
 ): Record<string, unknown>[] {
   const maxCellBytes = opts.maxCellBytes ?? MAX_CELL_PREVIEW_BYTES;
   const maxResponseBytes = opts.maxResponseBytes ?? MAX_ROWS_RESPONSE_BYTES;
+  const preserveDates = opts.preserveDates ?? false;
   const pkSet = new Set(opts.primaryKeys ?? []);
   const out: Record<string, unknown>[] = [];
   let totalBytes = 2; // "[]"
@@ -580,19 +653,21 @@ export function normalizeRowsBounded(
     const remainingRows = rawRows.length - 1 - i;
     // Reserve headroom for remaining rows so early large rows do not starve later rows on the page.
     const reserveBytes = remainingRows * 320;
-    let row = normalizeRow(raw, { maxCellBytes });
+    let row = normalizeRow(raw, { maxCellBytes, preserveDates });
     let rowBytes = Buffer.byteLength(JSON.stringify(row), 'utf8') + (out.length > 0 ? 1 : 0);
     if (totalBytes + rowBytes + reserveBytes > maxResponseBytes) {
       // First compress non-key large cells to compact truncated stubs so row keys stay intact.
       const compact: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(raw)) {
-        compact[k] = pkSet.has(k) ? normalizeValue(v, { maxCellBytes }) : normalizeValue(v, { maxCellBytes: 256, previewBytes: 128 });
+        compact[k] = pkSet.has(k)
+          ? normalizeValue(v, { maxCellBytes, preserveDates })
+          : normalizeValue(v, { maxCellBytes: 256, previewBytes: 128, preserveDates });
       }
       row = compact;
       rowBytes = Buffer.byteLength(JSON.stringify(row), 'utf8') + (out.length > 0 ? 1 : 0);
       if (totalBytes + rowBytes > maxResponseBytes) {
         // Compress key cells too if still over budget.
-        row = normalizeRow(raw, { maxCellBytes: 256, previewBytes: 128 });
+        row = normalizeRow(raw, { maxCellBytes: 256, previewBytes: 128, preserveDates });
         rowBytes = Buffer.byteLength(JSON.stringify(row), 'utf8') + (out.length > 0 ? 1 : 0);
       }
       if (totalBytes + rowBytes > maxResponseBytes) {
@@ -636,38 +711,127 @@ export function assertNoTruncatedKeyOrChanges(
   }
 }
 
-export function checkAssignments(meta: { columns: readonly DbColumn[] }, values: Record<string, unknown>) {
-  if (meta.columns.some((c) => c.generated && Object.hasOwn(values, c.name))) throw new Fail('bad_request', 400, 'generated column');
+/** Enforces a declared table write capability before executing any mutation. */
+export function assertWriteCapability(caps: TableWriteCapabilities, op: WriteOp): void {
+  const cap = caps[op];
+  if (cap.allowed) return;
+  switch (cap.reason) {
+    case WriteDenyReason.NoPrimaryKey:
+      throw new Fail('no_primary_key', 400, 'table has no primary key; single-row edits require a primary key');
+    case WriteDenyReason.OutdatedNode:
+      throw new Fail('outdated', 400, "the machine's node cannot verify SQLite writes");
+    case WriteDenyReason.View:
+      throw new Fail('read_only', 403, `cannot ${op} on a view`);
+    case WriteDenyReason.VirtualTable:
+      throw new Fail('read_only', 403, `cannot ${op} on a virtual table`);
+    case WriteDenyReason.Transactions:
+      throw new Fail('read_only', 403, `cannot ${op} without transaction support`);
+    case WriteDenyReason.UnsupportedCollection:
+      throw new Fail('read_only', 403, `cannot ${op} on this collection type`);
+    case WriteDenyReason.ReadOnly:
+      throw new Fail('read_only', 403, 'database is open in read-only mode');
+  }
 }
 
-// A server's equality predicate may fold case, accents or trailing spaces.
-// Compare strings returned by the driver before writing, under the same row
-// lock used to check digests. This includes the key itself.
-export function lockedSnapshot(key: Record<string, unknown>, original: Record<string, unknown>) {
+export function checkAssignments(
+  meta: { columns: readonly DbColumn[] },
+  values: Record<string, unknown>,
+  mode: 'insert' | 'update' = 'update',
+) {
+  for (const c of meta.columns) {
+    if (!Object.hasOwn(values, c.name)) continue;
+    if (c.generated || c.writeMode === ColumnWriteMode.ReadOnly) {
+      throw new Fail('bad_request', 400, 'generated column');
+    }
+    if (mode === 'update' && c.writeMode === ColumnWriteMode.InsertOnly) {
+      throw new Fail('bad_request', 400, `cannot modify column: ${c.name}`);
+    }
+  }
+}
+
+/** Canonical deep equality for normalized wire cell values (independent of
+ * JSON object key ordering, strict on primitive types and exact strings). */
+export function sameWireValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!sameWireValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const ak = Object.keys(a as Record<string, unknown>);
+  const bk = Object.keys(b as Record<string, unknown>);
+  if (ak.length !== bk.length) return false;
+  for (const k of ak) {
+    if (!Object.hasOwn(b, k)) return false;
+    if (!sameWireValue((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])) return false;
+  }
+  return true;
+}
+
+/** Compares a raw driver cell value against an expected normalized wire value. */
+export function sameCellValue(rawActual: unknown, expectedWire: unknown, opts: { preserveDates?: boolean } = {}): boolean {
+  const actual = normalizeValue(rawActual, { maxCellBytes: Infinity, preserveDates: opts.preserveDates });
+  const expected = expectedWire === undefined ? null : expectedWire;
+  return sameWireValue(actual, expected);
+}
+
+/** Verifies every string or Long-tagged key column matches the fetched row
+ * exactly (catches case-insensitive / accent-insensitive / RTRIM / PAD SPACE
+ * collations and storage-type mismatches). */
+export function sameStringKeys(row: Record<string, unknown>, key: Record<string, unknown>): boolean {
+  return Object.entries(key).every(([k, v]) => {
+    if (typeof v === 'string') return Object.hasOwn(row, k) && normalizeValue(row[k], { maxCellBytes: Infinity }) === v;
+    if (isLongTag(v)) return Object.hasOwn(row, k) && sameCellValue(row[k], v);
+    return true;
+  });
+}
+
+// A server's equality predicate may fold case, accents or trailing spaces, and
+// some types (e.g. PostgreSQL json/xml/geometric) have no `=` operator at all.
+// Compare exact normalized values under the same row lock used to check digests.
+export function lockedSnapshot(key: Record<string, unknown>, original: Record<string, unknown>, extraColumns?: ReadonlySet<string>) {
   const refs = extractTruncatedRefs(original);
-  const strings = [...Object.entries(key), ...Object.entries(original)].filter(([, value]) => typeof value === 'string');
-  if (!refs.length && !strings.length) return undefined;
+  const exactChecks: Array<[string, unknown]> = [];
+  for (const [name, value] of Object.entries(key)) {
+    if (typeof value === 'string' || (value !== null && typeof value === 'object') || extraColumns?.has(name)) {
+      exactChecks.push([name, value]);
+    }
+  }
+  for (const [name, value] of Object.entries(original)) {
+    if (isTruncatedRef(value)) continue;
+    if (typeof value === 'string' || (value !== null && typeof value === 'object') || extraColumns?.has(name)) {
+      exactChecks.push([name, value]);
+    }
+  }
+  if (!refs.length && !exactChecks.length) return undefined;
   return (row: Record<string, unknown>) =>
-    strings.every(([name, expected]) => Object.hasOwn(row, name) && normalizeValue(row[name], { maxCellBytes: Infinity }) === expected) &&
+    exactChecks.every(([name, expected]) => Object.hasOwn(row, name) && sameCellValue(row[name], expected)) &&
     verifyTruncatedColumns(row, refs);
 }
 
 /** Verifies every truncated column's canonical sha256 and byteLength against the
  * live row read inside the transaction. */
-export function verifyTruncatedColumns(cur: Record<string, unknown>, refs: readonly (readonly [string, TruncatedRef])[]): boolean {
+export function verifyTruncatedColumns(
+  cur: Record<string, unknown>,
+  refs: readonly (readonly [string, TruncatedRef])[],
+  opts: { preserveDates?: boolean } = {},
+): boolean {
   for (const [col, ref] of refs) {
     const val = Object.hasOwn(cur, col) ? cur[col] : undefined;
-    const got = cellDigest(val);
+    const got = cellDigest(val, opts);
     if (got.byteLength !== ref.byteLength || got.sha256 !== ref.sha256) return false;
   }
   return true;
 }
 
 /** Enforces `maxBytes` before materializing a full single-cell value on demand. */
-export function materializeFullCell(rawVal: unknown, requested?: number): FetchCellResult {
+export function materializeFullCell(rawVal: unknown, requested?: number, opts: { preserveDates?: boolean } = {}): FetchCellResult {
   const maxBytes = Math.min(Math.max(1, requested ?? MAX_CELL_FULL_BYTES), MAX_CELL_EXPORT_BYTES);
   if (rawVal === null || rawVal === undefined) {
-    const d = cellDigest(null);
+    const d = cellDigest(null, opts);
     return { value: null, byteLength: d.byteLength, sha256: d.sha256, kind: 'null' };
   }
   if (typeof rawVal === 'string') {
@@ -689,13 +853,14 @@ export function materializeFullCell(rawVal: unknown, requested?: number): FetchC
       kind: 'bytes',
     };
   }
-  const norm = normalizeUncapped(rawVal);
+  const norm = normalizeUncapped(rawVal, opts.preserveDates);
   const serialized = JSON.stringify(norm);
   const buf = Buffer.from(serialized, 'utf8');
   if (buf.byteLength > maxBytes) {
     throw new Fail('too_large', 413, `cell value (${buf.byteLength} bytes) exceeds ${maxBytes} byte limit`);
   }
-  const isComplex = typeof norm === 'object' && norm !== null && !isOidTag(norm);
+  const isTaggedScalar = isOidTag(norm) || isDateTag(norm) || isDecimal128Tag(norm) || isLongTag(norm);
+  const isComplex = typeof norm === 'object' && norm !== null && !isTaggedScalar;
   return {
     value: norm,
     byteLength: buf.byteLength,

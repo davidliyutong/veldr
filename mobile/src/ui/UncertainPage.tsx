@@ -7,7 +7,7 @@
 // starts selecting (it has no sheet): those checked are put aside together.
 import { useMemo, useState } from 'react';
 import { CircleHelp } from 'lucide-react';
-import { Dialog } from '@workspace/ui/Dialog';
+import { ConfirmDialog } from '@workspace/ui/Dialog';
 import { HoldButton } from '@workspace/ui/HoldButton';
 import { EmptyState } from '@workspace/ui/States';
 import { ListRow } from '@workspace/ui/ListRow';
@@ -234,7 +234,7 @@ export function UncertainPage() {
               setAside(null);
             }}
           >
-            {t('uncertain.undo')}
+            {t('ui.undo')}
           </button>
         </div>
       )}
@@ -303,45 +303,29 @@ export function UncertainPage() {
         </Group>
       )}
       {resend && (
-        <Dialog title={t('uncertain.confirmTitle')} onCancel={() => setResend(null)}>
-          <div className="dialog-body">{t('uncertain.confirmBody', { what: what(resend.item) })}</div>
-          <div className="dialog-actions">
-            <button type="button" autoFocus onClick={() => setResend(null)}>
-              {t('dialog.cancel')}
-            </button>
-            <button
-              type="button"
-              className="primary"
-              onClick={() => {
-                const { item, connection } = resend;
-                setResend(null);
-                sendAgain(item, connection);
-              }}
-            >
-              {t('uncertain.retryExplicit')}
-            </button>
-          </div>
-        </Dialog>
+        <ConfirmDialog
+          title={t('uncertain.confirmTitle')}
+          body={t('uncertain.confirmBody', { what: what(resend.item) })}
+          confirm={t('uncertain.retryExplicit')}
+          onCancel={() => setResend(null)}
+          onConfirm={() => {
+            const { item, connection } = resend;
+            setResend(null);
+            sendAgain(item, connection);
+          }}
+        />
       )}
       {confirmAll && (
-        <Dialog title={t('uncertain.dismissAllTitle', { count: items.length })} onCancel={() => setConfirmAll(false)}>
-          <div className="dialog-body">{t('uncertain.dismissAllBody')}</div>
-          <div className="dialog-actions">
-            <button type="button" autoFocus onClick={() => setConfirmAll(false)}>
-              {t('dialog.cancel')}
-            </button>
-            <button
-              type="button"
-              className="primary"
-              onClick={() => {
-                setConfirmAll(false);
-                putAside(items);
-              }}
-            >
-              {t('uncertain.dismissAll')}
-            </button>
-          </div>
-        </Dialog>
+        <ConfirmDialog
+          title={t('uncertain.dismissAllTitle', { count: items.length })}
+          body={t('uncertain.dismissAllBody')}
+          confirm={t('uncertain.dismissAll')}
+          onCancel={() => setConfirmAll(false)}
+          onConfirm={() => {
+            setConfirmAll(false);
+            putAside(items);
+          }}
+        />
       )}
     </Page>
   );

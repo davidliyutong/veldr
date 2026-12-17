@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { Fail } from '../../../../backend/kernel/fail.ts';
 import { running, testHub } from '../../../../backend/kernel/testing.ts';
 import { SLUG } from '../../../../backend/shared/lib/brand.ts';
+import type { PeriodicTaskTimers } from '../../../../backend/shared/lib/periodic-task.ts';
 import { ChatProtoError } from '../../../../backend/shared/proto/chatproto/index.ts';
 import { openShared } from '../../../../backend/shared/store/index.ts';
 import { DeliveryQueue, messagePrompt, type DeliveryEvent } from '../delivery.ts';
@@ -145,6 +146,73 @@ describe('messages in SQLite', () => {
       expect(store.listSent('a', { status: 'queued' }).map((m) => m.id)).toEqual([n1.id]);
       expect(store.repliesTo([n1.id, p1.id]).get(n1.id)).toEqual([r1.id, r2.id]);
       expect(store.listReceived('a', { replyTo: n1.id }).map((m) => m.id)).toEqual([r2.id, r1.id]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test('oldestClosedSessionAt and oldestMessageAt track minimum expiry across messages and closed sessions', () => {
+    let now = 1_700_000_000_000;
+    const store = new CollabStore({ hubId: 'hub_ret_store', now: () => now });
+    try {
+      const s1 = store.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_old_1',
+        nodeId: 'n1',
+        workspaceId: 'w1',
+        agentKind: 'claude',
+        cwd: '/repo',
+      });
+      const s2 = store.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_old_2',
+        nodeId: 'n1',
+        workspaceId: 'w1',
+        agentKind: 'codex',
+        cwd: '/repo',
+      });
+      expect(store.oldestClosedSessionAt()).toBeUndefined();
+
+      const tMsg = now;
+      store.sendMessage({
+        chainId: 'c1',
+        fromSessionId: s1.sessionId,
+        fromWorkspaceKey: s1.workspaceKey,
+        toSessionId: s2.sessionId,
+        toWorkspaceKey: s2.workspaceKey,
+        body: 'older than closed session',
+      });
+      expect(store.oldestMessageAt()).toBe(tMsg);
+      expect(store.oldestClosedSessionAt()).toBeUndefined();
+
+      now += 60_000;
+      const tClose1 = now;
+      expect(store.deleteSession(s1.sessionId)).toBe(true);
+      expect(store.oldestClosedSessionAt()).toBe(tClose1);
+
+      const earliestBefore = Math.min(store.oldestMessageAt()!, store.oldestClosedSessionAt()!) + MESSAGE_RETENTION_MS;
+      expect(earliestBefore).toBe(tMsg + MESSAGE_RETENTION_MS);
+
+      // Message expires first; closed session stays and defines the next expiry.
+      now = tMsg + MESSAGE_RETENTION_MS + 1;
+      expect(store.pruneExpiredMessages()).toBe(1);
+      expect(store.pruneClosedSessions()).toBe(0);
+      expect(store.oldestMessageAt()).toBeUndefined();
+      expect(store.oldestClosedSessionAt()).toBe(tClose1);
+      expect(store.oldestClosedSessionAt()! + MESSAGE_RETENTION_MS).toBe(tClose1 + MESSAGE_RETENTION_MS);
+
+      now += 500;
+      const tClose2 = now;
+      expect(store.deleteSession(s2.sessionId)).toBe(true);
+      expect(store.oldestClosedSessionAt()).toBe(tClose1);
+
+      now = tClose1 + MESSAGE_RETENTION_MS + 1;
+      expect(store.pruneClosedSessions()).toBe(1);
+      expect(store.oldestClosedSessionAt()).toBe(tClose2);
+
+      now = tClose2 + MESSAGE_RETENTION_MS + 1;
+      expect(store.pruneClosedSessions()).toBe(1);
+      expect(store.oldestClosedSessionAt()).toBeUndefined();
     } finally {
       store.close();
     }
@@ -381,6 +449,32 @@ describe('delivery into the receivers’ work', () => {
   });
 });
 
+function fakePruneTimers() {
+  let nextId = 1;
+  const active = new Map<number, { fn: () => void; delayMs: number }>();
+  const timers: PeriodicTaskTimers<unknown> = {
+    setTimeout: (fn, ms) => {
+      const id = nextId++;
+      active.set(id, { fn, delayMs: ms });
+      return id;
+    },
+    clearTimeout: (id) => {
+      active.delete(id as number);
+    },
+  };
+  const delay = () => {
+    expect(active.size).toBe(1);
+    return [...active.values()][0]!.delayMs;
+  };
+  const fire = () => {
+    expect(active.size).toBe(1);
+    const [[id, entry]] = active.entries();
+    active.delete(id);
+    entry.fn();
+  };
+  return { timers, active, delay, fire };
+}
+
 describe('the retention timer', () => {
   test('collabFeature arms its prune timer only once a message exists', async () => {
     const feature = collabFeature({ hubId: 'hub_ret' });
@@ -421,5 +515,148 @@ describe('the retention timer', () => {
       await stop();
     }
     expect(feature.hasPruneTimer()).toBe(false);
+  });
+
+  test('endSession with zero messages arms the retention timer and prunes on expiry', async () => {
+    let now = 1_700_000_000_000;
+    const ft = fakePruneTimers();
+    const feature = collabFeature({ hubId: 'hub_ret_end', now: () => now, pruneTimers: ft.timers });
+    const h = testHub({
+      features: [feature],
+      settings: { 'plugins.collab.enabled': true, 'collab.mcpDefault': true },
+    });
+    const stop = running(h.hub);
+    try {
+      expect(feature.hasPruneTimer()).toBe(false);
+      const svc = feature.service()!;
+      svc.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_end_only',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'claude',
+        cwd: '/repo',
+      });
+      expect(feature.hasPruneTimer()).toBe(false);
+
+      expect(svc.endSession('s_end_only')).toBe(true);
+      expect(svc.store.oldestMessageAt()).toBeUndefined();
+      expect(feature.hasPruneTimer()).toBe(true);
+      expect(ft.delay()).toBe(MESSAGE_RETENTION_MS + 1);
+
+      now += MESSAGE_RETENTION_MS + 1;
+      ft.fire();
+      expect(svc.store.getSession('s_end_only')).toBeUndefined();
+      expect(svc.store.getObject('s_end_only')).toBeUndefined();
+      expect(svc.store.oldestClosedSessionAt()).toBeUndefined();
+      expect(feature.hasPruneTimer()).toBe(false);
+    } finally {
+      await stop();
+    }
+  });
+
+  test('supersedeSession with zero messages arms the retention timer and prunes on expiry', async () => {
+    let now = 1_700_000_000_000;
+    const ft = fakePruneTimers();
+    const feature = collabFeature({ hubId: 'hub_ret_sup', now: () => now, pruneTimers: ft.timers });
+    const h = testHub({
+      features: [feature],
+      settings: { 'plugins.collab.enabled': true, 'collab.mcpDefault': true },
+    });
+    const stop = running(h.hub);
+    try {
+      const svc = feature.service()!;
+      svc.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_sup_from',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'claude',
+        cwd: '/repo',
+      });
+      svc.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_sup_to',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'codex',
+        cwd: '/repo',
+      });
+      expect(feature.hasPruneTimer()).toBe(false);
+
+      svc.supersedeSession({ fromSessionId: 's_sup_from', toSessionId: 's_sup_to', reason: 'handoff' });
+      expect(svc.store.oldestMessageAt()).toBeUndefined();
+      expect(feature.hasPruneTimer()).toBe(true);
+      expect(ft.delay()).toBe(MESSAGE_RETENTION_MS + 1);
+
+      now += MESSAGE_RETENTION_MS + 1;
+      ft.fire();
+      expect(svc.store.getSession('s_sup_from')).toBeUndefined();
+      expect(svc.store.getSession('s_sup_to')?.status).toBe('idle');
+      expect(feature.hasPruneTimer()).toBe(false);
+    } finally {
+      await stop();
+    }
+  });
+
+  test('when a message is older than a closed session, expiry prunes the message and reschedules for the closed session', async () => {
+    let now = 1_700_000_000_000;
+    const ft = fakePruneTimers();
+    const feature = collabFeature({ hubId: 'hub_ret_both', now: () => now, pruneTimers: ft.timers });
+    const h = testHub({
+      features: [feature],
+      settings: { 'plugins.collab.enabled': true, 'collab.mcpDefault': true },
+    });
+    const stop = running(h.hub);
+    try {
+      const svc = feature.service()!;
+      svc.setWorkspace('local', 'ws1', { mcpEnabled: true });
+      const s1 = svc.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_both_1',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'claude',
+        cwd: '/repo',
+      });
+      const s2 = svc.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_both_2',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'codex',
+        cwd: '/repo',
+      });
+
+      const tMsg = now;
+      await svc.callTool(
+        s1.sessionId,
+        'message_agent',
+        { toSessionId: s2.sessionId, body: 'msg before close' },
+        { principal: DESKTOP_PRINCIPAL, client: 'desktop' },
+      );
+      expect(feature.hasPruneTimer()).toBe(true);
+      expect(ft.delay()).toBe(MESSAGE_RETENTION_MS + 1);
+
+      now += 60_000;
+      const tClose = now;
+      expect(svc.endSession(s1.sessionId)).toBe(true);
+      expect(ft.delay()).toBe(MESSAGE_RETENTION_MS + 1);
+
+      // Message expires first; timer reschedules for closed session's remaining window.
+      now = tMsg + MESSAGE_RETENTION_MS + 1;
+      ft.fire();
+      expect(svc.store.oldestMessageAt()).toBeUndefined();
+      expect(svc.store.getSession(s1.sessionId)?.status).toBe('closed');
+      expect(feature.hasPruneTimer()).toBe(true);
+      expect(ft.delay()).toBe(tClose + MESSAGE_RETENTION_MS - now + 1);
+
+      now = tClose + MESSAGE_RETENTION_MS + 1;
+      ft.fire();
+      expect(svc.store.getSession(s1.sessionId)).toBeUndefined();
+      expect(feature.hasPruneTimer()).toBe(false);
+    } finally {
+      await stop();
+    }
   });
 });

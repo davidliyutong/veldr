@@ -1,8 +1,6 @@
-import { afterEach, describe, expect, it } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { describe, expect, it } from 'bun:test';
 import { analyzeTestFile, checkTestHygiene } from './test-hygiene.ts';
+import { makeTestRepo } from './test-repo.ts';
 
 describe('analyzeTestFile', () => {
   it('flags Bun.which, scripts/build, native/build.sh, subprocesses, sleeps, and real timers in standard tests', () => {
@@ -157,25 +155,12 @@ describe('analyzeTestFile', () => {
 });
 
 describe('checkTestHygiene shrink-only allowlist', () => {
-  const dirs: string[] = [];
-  const makeRepo = (files: Record<string, string>): string => {
-    const root = mkdtempSync(join(tmpdir(), 'veldr-test-hygiene-'));
-    dirs.push(root);
-    for (const [rel, content] of Object.entries(files)) {
-      const abs = join(root, rel);
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, content, 'utf8');
-    }
-    return root;
-  };
-  afterEach(() => {
-    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-  });
-
   it('allows listed file-rule pairs, rejects unlisted violations, and fails on stale entries', () => {
-    const root = makeRepo({
+    const root = makeTestRepo('veldr-test-hygiene-', {
       'backend/a.test.ts': "import { test } from 'bun:test';\ntest('a', async () => { await Bun.sleep(5); });\n",
       'renderer/src/b.test.ts': "import { it } from 'vitest';\nit('b', async () => { await new Promise((r) => setTimeout(r, 15)); });\n",
+      'packages/ui/__tests__/c.test.ts':
+        "import { it } from 'vitest';\nit('c', async () => { await new Promise((r) => setTimeout(r, 20)); });\n",
       'spec/allowlists/test-hygiene.json': JSON.stringify({
         schema: 1,
         name: 'test-hygiene',
@@ -189,9 +174,12 @@ describe('checkTestHygiene shrink-only allowlist', () => {
     });
 
     const report = checkTestHygiene(root);
-    expect(report.files).toBe(2);
+    expect(report.files).toBe(3);
     expect(report.allowlistedCount).toBe(1);
-    expect(report.violations.map((v) => `${v.file} [${v.rule}]`)).toEqual(['renderer/src/b.test.ts [no-real-settimeout]']);
+    expect(report.violations.map((v) => `${v.file} [${v.rule}]`)).toEqual([
+      'packages/ui/__tests__/c.test.ts [no-real-settimeout]',
+      'renderer/src/b.test.ts [no-real-settimeout]',
+    ]);
     expect(report.stale).toEqual(['desktop/src/gone.test.ts [no-real-settimeout]']);
   });
 });

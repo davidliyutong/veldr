@@ -9,7 +9,7 @@ const UTF8_DECODER = new TextDecoder('utf-8', { ignoreBOM: true });
 
 export const HUBLINK_PROLOGUE = UTF8_ENCODER.encode('hublink/1');
 export const HUBLINK_PROTO_VERSION = 1;
-export const HUBLINK_API_VERSION = 2;
+export const HUBLINK_API_VERSION = 3;
 /** The hub preserves file digests and staged modes through node dispatch. */
 export const SAVE_PRECONDITIONS_CAPABILITY = 'save.preconditions';
 

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tempDir } from '#shared/testdata/tempdir.ts';
-import { isLocalHubPathDenied, type HubFileAction } from './hubstate.ts';
+import { hubStateExcludes, isLocalHubPathDenied, type HubFileAction } from './hubstate.ts';
 
 function makeLocalFixture() {
   const home = join(tempDir('hub-state-guard-'), 'home');
@@ -43,6 +43,35 @@ describe('guard path matching (cross-platform)', () => {
     expect(
       isLocalHubPathDenied({ machine: { local: false } as never, action: 'read', paths: [fx.credsPath], settingsPath: fx.settingsPath }),
     ).toBe(false);
+  });
+
+  test('protects createTemp staged copies of hub secret files and excludes them from searches', () => {
+    const home = join(tempDir('hub-state-staged-'), 'home');
+    const dataDir = join(home, '.hubstate');
+    mkdirSync(dataDir, { recursive: true });
+    const settingsPath = join(dataDir, 'settings.json');
+    const stagedCreds = join(dataDir, '.ai-credentials.json-0123456789ab');
+    writeFileSync(settingsPath, '{}\n');
+    writeFileSync(stagedCreds, '{"version":1,"keys":{"openai":{"apiKey":"sk-secret"}}}\n');
+
+    const machine = { local: true, state: () => ({ info: { home, data_dir: dataDir } }) } as never;
+    const denied = (action: HubFileAction, path: string) => isLocalHubPathDenied({ machine, action, paths: [path], settingsPath });
+
+    for (const action of ['read', 'download', 'write', 'upload', 'mutate'] as const) {
+      expect(denied(action, stagedCreds)).toBe(true);
+    }
+    // Directory download is also blocked when only a staged secret copy exists.
+    expect(denied('download', dataDir)).toBe(true);
+    // Ordinary staged files (not in HUB_SECRET_FILES) remain unaffected for read/write.
+    expect(denied('read', join(dataDir, '.ai-providers.json-0123456789ab'))).toBe(false);
+
+    const excludesFromHome = hubStateExcludes({ machine, settingsPath, dir: home });
+    expect(excludesFromHome).toContain('/.hubstate/ai-credentials.json');
+    expect(excludesFromHome).toContain('/.hubstate/.ai-credentials.json-*');
+
+    const excludesFromData = hubStateExcludes({ machine, settingsPath, dir: dataDir });
+    expect(excludesFromData).toContain('/ai-credentials.json');
+    expect(excludesFromData).toContain('/.ai-credentials.json-*');
   });
 
   test.skipIf(process.platform === 'win32')('only a new file right in the upload directory of the state directory may be uploaded', () => {

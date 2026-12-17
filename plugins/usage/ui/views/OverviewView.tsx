@@ -153,6 +153,7 @@ function AccountRow({
 
 /** The overview's spend: the days chosen, all services. */
 function Spend() {
+  const pricingOn = usePluginOn('pricing');
   const { cost, costRequest, costDays, metric, snapMachines } = useUsage(
     useShallow((s) => ({
       cost: s.cost,
@@ -297,13 +298,26 @@ function Spend() {
               {conflicts.length > 0 && (
                 <p className="usage-footnote muted">{t('usage.cost.conflicts', { models: conflicts.join(', ') })}</p>
               )}
-              {unpriced.length > 0 && (
-                <p className="usage-footnote muted">
-                  {t('usage.cost.unpriced', { models: unpriced.join(', ') })}{' '}
-                  <button className="link" onClick={() => useStore.getState().openSettings({ page: 'usage', row: 'usage.prices' })}>
-                    {t('usage.cost.setPrices')}
+              {!pricingOn ? (
+                <p className="usage-footnote muted" data-pricing-off="">
+                  {t('usage.cost.pricingOff')}{' '}
+                  <button type="button" className="link" onClick={() => useStore.getState().openSettings({ page: 'pricing' })}>
+                    {t('usage.cost.openPricing')}
                   </button>
                 </p>
+              ) : (
+                unpriced.length > 0 && (
+                  <p className="usage-footnote muted">
+                    {t('usage.cost.unpriced', { models: unpriced.join(', ') })}{' '}
+                    <button
+                      type="button"
+                      className="link"
+                      onClick={() => useStore.getState().openSettings({ page: 'pricing', row: 'pricing.prices' })}
+                    >
+                      {t('usage.cost.setPrices')}
+                    </button>
+                  </p>
+                )
               )}
               {disabledHosts.length > 0 && (
                 <p className="usage-footnote muted usage-disabled-note">

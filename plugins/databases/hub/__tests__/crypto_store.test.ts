@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
+import { bundleJournalPath, BundleRollbackError } from '../../../../backend/shared/host/bundle.ts';
 import { hooks } from '../../../../backend/shared/host/userfile.ts';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { isLocalHubPathDenied } from '../../../../backend/kernel/access/hubstate.ts';
@@ -197,26 +198,43 @@ describe('ConnectionStore', () => {
     }
   });
 
-  test('a failed credential write rolls back only our own metadata', () => {
+  test('a staging failure leaves both files untouched and a rename failure rolls back only our own metadata', () => {
     const dir = tempDir('db-rollback-');
     const store = open(dir);
     const summary = store.create(input);
-    const sync = hooks.syncFile;
+    const origSync = hooks.syncFile;
+    const origRename = hooks.renameFile;
     const outside = JSON.parse(readFileSync(store.metaFile, 'utf8'));
     outside.connections[0].name = 'External edit';
+
+    // 1. Staging (syncFile) failure on the second file never touches metaFile at all.
+    let flushes = 0;
+    try {
+      hooks.syncFile = (fd, path) => {
+        if (++flushes === 2) throw new Error('credential stage failed');
+        origSync(fd, path);
+      };
+      expect(() => store.update(summary.id, { host: 'different.example', password: 'replacement' })).toThrow('credential stage failed');
+    } finally {
+      hooks.syncFile = origSync;
+    }
+    expect(JSON.parse(readFileSync(store.metaFile, 'utf8')).connections[0].host).toBe('127.0.0.1');
+    expect(store.resolve(summary.id).credentials.password).toBe(input.password);
+
+    // 2. Synchronous rename failure on the second file rolls back only our own metadata.
     for (const replace of [false, true]) {
-      let flushes = 0;
+      let renames = 0;
       let hostBeforeFailure: string | undefined;
       try {
-        hooks.syncFile = (fd, path) => {
-          if (++flushes !== 2) return sync(fd, path);
+        hooks.renameFile = (from, to) => {
+          if (++renames !== 2) return origRename(from, to);
           hostBeforeFailure = JSON.parse(readFileSync(store.metaFile, 'utf8')).connections[0].host;
           if (replace) writeFileSync(store.metaFile, JSON.stringify(outside));
           throw new Error('credential write failed');
         };
         expect(() => store.update(summary.id, { host: 'different.example', password: 'replacement' })).toThrow('credential write failed');
       } finally {
-        hooks.syncFile = sync;
+        hooks.renameFile = origRename;
       }
       expect(hostBeforeFailure).toBe('different.example');
       if (replace) store.reload();
@@ -225,6 +243,55 @@ describe('ConnectionStore', () => {
         expect(copy.resolve(summary.id).credentials.password).toBe(input.password);
       }
     }
+  });
+
+  test('a crash between metadata rename and credential rename recovers automatically via commit journal without AAD corruption', () => {
+    const dir = tempDir('db-crash-recovery-');
+    const store = open(dir);
+    const summary = store.create(input);
+    const origRename = hooks.renameFile;
+
+    // Simulate rename #2 failing AND rollback failing, leaving journal + staged credentials on disk
+    // (identical on-disk state to a SIGKILL right between rename #1 and rename #2).
+    let renames = 0;
+    try {
+      hooks.renameFile = (from, to) => {
+        renames++;
+        if (renames === 2) throw new Error('simulated crash before credential rename');
+        if (renames === 3) throw new Error('simulated rollback unavailable');
+        origRename(from, to);
+      };
+      expect(() => store.update(summary.id, { host: 'db2.internal', password: 'rotated-password' })).toThrow(BundleRollbackError);
+    } finally {
+      hooks.renameFile = origRename;
+    }
+
+    // Live store failed closed (blocked), and the journal survived on disk.
+    expect(() => store.resolve(summary.id)).toThrow();
+    expect(existsSync(bundleJournalPath(dir, 'databases'))).toBe(true);
+
+    // Restarting (or reloading) rolls forward the journal so metadata and AAD-bound credentials match!
+    const restarted = open(dir);
+    const resolved = restarted.resolve(summary.id);
+    expect(resolved.summary.host).toBe('db2.internal');
+    expect(resolved.credentials.password).toBe('rotated-password');
+    expect(existsSync(bundleJournalPath(dir, 'databases'))).toBe(false);
+    expect(readdirSync(dir).sort()).toEqual(['databases-credentials.json', 'databases.json', 'databases.key']);
+  });
+
+  test.skipIf(process.platform === 'win32')('symlink swap to the same inode on credentials file is detected and refused', () => {
+    const dir = tempDir('db-symlink-swap-');
+    const store = open(dir);
+    const summary = store.create(input);
+    const moved = join(dir, 'moved-creds.json');
+    renameSync(store.credentialsFile, moved);
+    symlinkSync(moved, store.credentialsFile);
+
+    expect(() => store.resolve(summary.id)).toThrow();
+    expect(() => store.update(summary.id, { name: 'Should fail' })).toThrow();
+    expect(store.reload()).toBe(true);
+    expect(() => store.resolve(summary.id)).toThrow();
+    expect(store.list()).toEqual([summary]);
   });
 
   test('a missing key cannot be replaced while its encrypted credentials still exist', () => {

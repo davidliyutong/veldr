@@ -19,9 +19,7 @@ import {
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import * as L from '../../core/layout';
-import type { Layout } from '../../core/layout';
-import { Navigator } from '../../../../plugins/databases/ui/Navigator';
-import { TaskManagerPanel } from '../../../../plugins/monitor/ui/TaskManagerPanel';
+import { layoutOf, viewTab, workspaceOf } from '../layoutFixtures';
 
 function makeTarget(id: string, o: Partial<FindTarget> = {}): FindTarget {
   return {
@@ -33,25 +31,7 @@ function makeTarget(id: string, o: Partial<FindTarget> = {}): FindTarget {
 }
 
 function setFocusedPane(m: string, viewId: string) {
-  const pane = L.viewKey(viewId);
-  const layout: Layout = {
-    version: 2,
-    selected: 0,
-    workspaces: [
-      {
-        id: 'ws1',
-        name: 'main',
-        cwd: '',
-        selected: 0,
-        tabs: [
-          {
-            focused: pane,
-            root: { view: { id: viewId, plugin: 'browser', kind: 'browser' } },
-          },
-        ],
-      },
-    ],
-  };
+  const layout = layoutOf(workspaceOf([viewTab({ id: viewId, plugin: 'browser', kind: 'browser' })], { id: 'ws1', name: 'main' }));
   useStore.setState({ machineId: m, settingsTab: undefined, panel: undefined });
   useTerms.setState({
     machines: {
@@ -231,77 +211,6 @@ describe('findTarget registry', () => {
 
     act(() => root.unmount());
     expect(activeFindTarget()).toBeUndefined();
-  });
-
-  it('wires Databases Navigator and Monitor TaskManagerPanel to focus their filter inputs via activeFindTarget', () => {
-    const dbHost = document.createElement('div');
-    dbHost.className = 'pane';
-    dbHost.setAttribute('data-m', 'local');
-    dbHost.setAttribute('data-pane', L.viewKey('db1'));
-    document.body.appendChild(dbHost);
-    const dbRoot = createRoot(dbHost);
-    act(() =>
-      dbRoot.render(
-        createElement(Navigator, {
-          hidden: false,
-          sqlitePath: '/tmp/app.db',
-          sqliteAllowWrite: false,
-          connections: [],
-          connectionsError: null,
-          selectedConnId: '',
-          testingConnId: null,
-          onSelectConnection: () => {},
-          onNewConnection: () => {},
-          onEditConnection: () => {},
-          onDeleteConnection: () => {},
-          onDuplicateConnection: () => {},
-          onDisconnectConnection: () => {},
-          onTestConnection: () => {},
-          schema: { objects: [{ name: 'users', kind: 'table' }] } as never,
-          schemaLoading: false,
-          schemaError: null,
-          selectedObj: null,
-          onSelectObject: () => {},
-          onRefresh: () => {},
-        }),
-      ),
-    );
-    const dbTree = dbHost.querySelector<HTMLElement>('.db-tree')!;
-    act(() => dbTree.focus());
-    const dbTarget = activeFindTarget();
-    expect(dbTarget).toBeDefined();
-    act(() => dbTarget!.open('user'));
-    const dbSearch = dbHost.querySelector<HTMLInputElement>('.db-search input')!;
-    expect(document.activeElement).toBe(dbSearch);
-    expect(dbSearch.value).toBe('user');
-    act(() => dbRoot.unmount());
-    dbHost.remove();
-
-    // Monitor TaskManagerPanel inside a right-sidebar panel.
-    useStore.setState({
-      machineId: 'local',
-      order: ['local'],
-      machines: { local: { id: 'local', label: 'local', kind: 'local', enabled: true, status: 'offline', updated_at: 1 } as never },
-      panel: 'monitor',
-    });
-    const monPanel = document.createElement('aside');
-    monPanel.className = 'panel';
-    monPanel.setAttribute('data-panel', 'monitor');
-    const monHeader = document.createElement('button');
-    const monBody = document.createElement('div');
-    monPanel.append(monHeader, monBody);
-    document.body.appendChild(monPanel);
-    const monRoot = createRoot(monBody);
-    act(() => monRoot.render(createElement(TaskManagerPanel)));
-    monHeader.focus();
-    const monTarget = activeFindTarget();
-    expect(monTarget).toBeDefined();
-    act(() => monTarget!.open('node'));
-    const monInput = monBody.querySelector<HTMLInputElement>('.monitor-search-input')!;
-    expect(document.activeElement).toBe(monInput);
-    expect(monInput.value).toBe('node');
-    act(() => monRoot.unmount());
-    monPanel.remove();
   });
 
   it('seeds find.open only when the selection lies within the resolved target container', () => {

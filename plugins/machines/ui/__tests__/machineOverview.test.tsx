@@ -8,7 +8,12 @@
 import { dispatchInput, fillInput } from '@workspace/ui/testing/input';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const conn = vi.hoisted(() => ({ setTheme: () => {}, api: () => Promise.resolve({}), retry: vi.fn(), stop: vi.fn() }));
+const conn = vi.hoisted(() => ({
+  setTheme: () => {},
+  api: () => Promise.resolve({}),
+  retry: vi.fn(),
+  stop: vi.fn(),
+}));
 vi.mock('../../../../renderer/src/lib/conn', () => ({ conn }));
 
 import { act } from 'react';
@@ -21,25 +26,25 @@ import { t } from '@host/i18n';
 import type { MachineState } from '@host/machine';
 import { useSettings } from '@host/settings';
 import { hoverText } from '@test/hover';
+import { machineState, type MachineStateOptions } from '@test/hub';
 
 const ui = withTestRoot();
 
-const machine = (over: Partial<MachineState> = {}): MachineState => ({
-  id: 'gpu',
-  label: 'gpu-box',
-  kind: 'ssh',
-  target: 'u@gpu',
-  status: 'ready',
-  enabled: true,
-  updated_at: 0,
-  ...over,
-});
+const machine = (over: MachineStateOptions = {}): MachineState =>
+  machineState('gpu', { label: 'gpu-box', target: 'u@gpu', info: null, ...over });
 
 const render = async (m: MachineState) => {
   await act(async () => {
     useStore.getState().setConnected(true);
     useStore.getState().setMachines([m]);
-    useSettings.setState({ loaded: true, defs: [], sections: [], values: {}, problems: [], file: '' } as never);
+    useSettings.setState({
+      loaded: true,
+      defs: [],
+      sections: [],
+      values: {},
+      problems: [],
+      file: '',
+    } as never);
   });
   await ui.renderAsync(<MachineSettingsOverview m={m} onReplaced={() => {}} />);
 };
@@ -106,11 +111,11 @@ describe('a machine’s page', () => {
     await press('stop');
     expect(conn.stop).toHaveBeenCalledWith('gpu');
 
-    const failure = machine({ status: 'error', error: 'timed out' });
-    await render({ ...failure, retrying: true });
+    const failure = { status: 'error' as const, error: 'timed out' };
+    await render(machine({ ...failure, recovery: 'retrying' }));
     expect(actionIds(bar())).toEqual(['retry', 'stop', 'disable']);
     expect(row('status').textContent).toContain('Retrying automatically…');
-    await render({ ...failure, stopped: true });
+    await render(machine({ ...failure, recovery: 'stopped' }));
     expect(row('status').textContent).toContain('Stopped');
     expect(actionIds(bar())).toEqual(['retry', 'disable']);
     await press('retry');
@@ -136,7 +141,16 @@ describe('a machine’s page', () => {
     const options = [...document.querySelectorAll('[role="listbox"] [role="option"]')];
     expect(options.map((o) => o.textContent)).toEqual([expect.stringContaining('lab')]);
     // Tab completes the first host that matches.
-    await act(async () => void field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })));
+    await act(
+      async () =>
+        void field.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Tab',
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+    );
     expect(field.value).toBe('lab');
   });
 
@@ -147,7 +161,10 @@ describe('a machine’s page', () => {
         hc: {
           state: 'error',
           code: 'no_space',
-          error: { code: 'no_space', detail: 'ENOSPC: no space left on device' },
+          error: {
+            code: 'no_space',
+            detail: 'ENOSPC: no space left on device',
+          },
         },
       }),
     );

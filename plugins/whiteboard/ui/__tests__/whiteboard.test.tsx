@@ -18,9 +18,11 @@ import type { ExcalidrawCanvasHandle, ExcalidrawCanvasProps } from '../Excalidra
 
 const canvasSpy: {
   lastProps?: ExcalidrawCanvasProps;
+  byHost: Map<Element, ExcalidrawCanvasProps>;
   updateScene: ReturnType<typeof vi.fn>;
   addFiles: ReturnType<typeof vi.fn>;
 } = {
+  byHost: new Map(),
   updateScene: vi.fn(),
   addFiles: vi.fn(),
 };
@@ -33,9 +35,14 @@ vi.mock('../ExcalidrawCanvas', () => ({
       addFiles: canvasSpy.addFiles as ExcalidrawCanvasHandle['addFiles'],
     });
     return createElement('div', {
+      ref: (el: HTMLDivElement | null) => {
+        const container = el?.closest('.whiteboard-pane')?.parentElement;
+        if (container) canvasSpy.byHost.set(container, props);
+      },
       className: 'mock-excalidraw',
       'data-theme': props.theme,
       'data-board-key': props.boardKey,
+      'data-elements': JSON.stringify(props.initialData.elements ?? []),
     });
   },
 }));
@@ -92,7 +99,11 @@ function makeRecord(overrides: Partial<WhiteboardRecord> = {}): WhiteboardRecord
     createdAt: 1000,
     updatedAt: 1000,
     workspaces: [{ machine: 'local', workspace: 'ws-a' }],
-    data: { elements: [{ id: 'e1', type: 'rectangle' }], appState: { viewBackgroundColor: '#ffffff' }, files: {} },
+    data: {
+      elements: [{ id: 'e1', type: 'rectangle' }],
+      appState: { viewBackgroundColor: '#ffffff' },
+      files: {},
+    },
     ...overrides,
   };
 }
@@ -122,6 +133,7 @@ describe('whiteboard plugin', () => {
 
   beforeEach(() => {
     canvasSpy.lastProps = undefined;
+    canvasSpy.byHost.clear();
     canvasSpy.updateScene.mockClear();
     canvasSpy.addFiles.mockClear();
     useWhiteboards.setState({
@@ -136,8 +148,18 @@ describe('whiteboard plugin', () => {
     });
     useStore.setState({
       machines: {
-        local: { id: 'local', label: 'Local', kind: 'local', state: 'connected' } as never,
-        gpu: { id: 'gpu', label: 'GPU Box', kind: 'ssh', state: 'connected' } as never,
+        local: {
+          id: 'local',
+          label: 'Local',
+          kind: 'local',
+          state: 'connected',
+        } as never,
+        gpu: {
+          id: 'gpu',
+          label: 'GPU Box',
+          kind: 'ssh',
+          state: 'connected',
+        } as never,
       },
     });
     const localLayout: L.Layout = {
@@ -149,7 +171,19 @@ describe('whiteboard plugin', () => {
           name: 'Frontend',
           cwd: '/repo/a',
           selected: 0,
-          tabs: [{ root: { view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId: 'board-1' } }, focused: 'view:v1' }],
+          tabs: [
+            {
+              root: {
+                view: {
+                  id: 'v1',
+                  plugin: 'whiteboard',
+                  kind: 'board',
+                  boardId: 'board-1',
+                },
+              },
+              focused: 'view:v1',
+            },
+          ],
         },
         {
           id: 'ws-b',
@@ -197,7 +231,9 @@ describe('whiteboard plugin', () => {
       expect(list).toHaveBeenCalledOnce();
       expect(pane.keepMounted?.(view)).toBe('document');
       changed.mockClear();
-      useWhiteboards.setState({ boards: { [board.id]: { ...board, title: 'Renamed', revision: 2 } } });
+      useWhiteboards.setState({
+        boards: { [board.id]: { ...board, title: 'Renamed', revision: 2 } },
+      });
       expect(changed).toHaveBeenCalledOnce();
       expect(pane.title('local', view)).toBe('Renamed');
       // A reconnect starts a new ordering even before the canvas activates.
@@ -219,7 +255,11 @@ describe('whiteboard plugin', () => {
   });
 
   it('stores boardId ONLY in the layout view when opening new or existing whiteboards', async () => {
-    const rec = makeRecord({ id: 'abc123', title: 'Secret Title', data: { elements: [{ id: 'big' }], appState: {}, files: {} } });
+    const rec = makeRecord({
+      id: 'abc123',
+      title: 'Secret Title',
+      data: { elements: [{ id: 'big' }], appState: {}, files: {} },
+    });
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => jsonResponse(rec, 201)),
@@ -229,7 +269,11 @@ describe('whiteboard plugin', () => {
     await openNewWhiteboard('local', 'ws-a');
     expect(openView).toHaveBeenCalledTimes(1);
     const [, createdView, createdOpts] = openView.mock.calls[0];
-    expect(createdView).toEqual({ plugin: 'whiteboard', kind: 'board', boardId: 'abc123' });
+    expect(createdView).toEqual({
+      plugin: 'whiteboard',
+      kind: 'board',
+      boardId: 'abc123',
+    });
     expect(Object.keys(createdView).sort()).toEqual(['boardId', 'kind', 'plugin']);
     expect(createdOpts).toEqual({ tab: true });
 
@@ -237,7 +281,11 @@ describe('whiteboard plugin', () => {
     await openExistingWhiteboard('local', 'xyz789');
     expect(openView).toHaveBeenCalledTimes(1);
     const [, existingView] = openView.mock.calls[0];
-    expect(existingView).toEqual({ plugin: 'whiteboard', kind: 'board', boardId: 'xyz789' });
+    expect(existingView).toEqual({
+      plugin: 'whiteboard',
+      kind: 'board',
+      boardId: 'xyz789',
+    });
     expect(Object.keys(existingView).sort()).toEqual(['boardId', 'kind', 'plugin']);
   });
 
@@ -266,8 +314,15 @@ describe('whiteboard plugin', () => {
         { id: 'r2', type: 'rectangle', isDeleted: true },
         { id: 'img1', type: 'image', fileId: 'f1', isDeleted: false },
       ],
-      { viewBackgroundColor: '#fff', selectedElementIds: { r1: true }, scrollX: 42 },
-      { f1: { id: 'f1', dataURL: 'data:image/png;base64,AA==' }, fUnused: { id: 'fUnused', dataURL: 'data:image/png;base64,BB==' } },
+      {
+        viewBackgroundColor: '#fff',
+        selectedElementIds: { r1: true },
+        scrollX: 42,
+      },
+      {
+        f1: { id: 'f1', dataURL: 'data:image/png;base64,AA==' },
+        fUnused: { id: 'fUnused', dataURL: 'data:image/png;base64,BB==' },
+      },
     );
     const s2 = serializeScene(
       [
@@ -284,24 +339,50 @@ describe('whiteboard plugin', () => {
   });
 
   it("leaves Excalidraw's defaults out of the scene, so a board stored without appState is the scene the editor reports", () => {
-    const defaults = { viewBackgroundColor: '#ffffff', gridSize: 20, gridStep: 5, gridModeEnabled: false, objectsSnapModeEnabled: false };
+    const defaults = {
+      viewBackgroundColor: '#ffffff',
+      gridSize: 20,
+      gridStep: 5,
+      gridModeEnabled: false,
+      objectsSnapModeEnabled: false,
+    };
     const reported = serializeScene([], { ...defaults, theme: 'dark', scrollX: 3 }, {});
     expect(reported.data.appState).toEqual({});
     expect(reported.fingerprint).toBe(fingerprintStoredScene({ elements: [], appState: {}, files: {} }));
     // A board saved before with every key spelled out compares the same.
-    expect(fingerprintStoredScene({ elements: [], appState: { ...defaults }, files: {} })).toBe(reported.fingerprint);
+    expect(
+      fingerprintStoredScene({
+        elements: [],
+        appState: { ...defaults },
+        files: {},
+      }),
+    ).toBe(reported.fingerprint);
     // A changed one is kept.
     expect(serializeScene([], { ...defaults, gridModeEnabled: true }, {}).data.appState).toEqual({ gridModeEnabled: true });
   });
 
   it('tells a change of what is saved from an update of the editor that changes nothing saved', () => {
     const watch = sceneWatcher();
-    const el: Record<string, unknown> = { id: 'r1', version: 1, versionNonce: 11 };
+    const el: Record<string, unknown> = {
+      id: 'r1',
+      version: 1,
+      versionNonce: 11,
+    };
     const elements = [el];
     const files = {};
     expect(watch.changed(elements, { viewBackgroundColor: '#ffffff' }, files)).toBe(true);
     // A pointer move: a new appState object, nothing persistent changed.
-    expect(watch.changed(elements, { viewBackgroundColor: '#ffffff', cursorX: 4, selectedElementIds: { r1: true } }, files)).toBe(false);
+    expect(
+      watch.changed(
+        elements,
+        {
+          viewBackgroundColor: '#ffffff',
+          cursorX: 4,
+          selectedElementIds: { r1: true },
+        },
+        files,
+      ),
+    ).toBe(false);
     // Excalidraw changes an element in place, bumping its version.
     el.x = 10;
     el.version = 2;
@@ -361,7 +442,11 @@ describe('whiteboard plugin', () => {
     // A scene save carries no title.
     expect(putBodies[0]).toEqual({
       version: 1,
-      data: { elements: [{ id: 'e1' }, { id: 'e2' }, { id: 'e3' }], appState: {}, files: {} },
+      data: {
+        elements: [{ id: 'e1' }, { id: 'e2' }, { id: 'e3' }],
+        appState: {},
+        files: {},
+      },
     });
     expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v2');
 
@@ -422,7 +507,9 @@ describe('whiteboard plugin', () => {
         await act(async () => host.querySelector<HTMLButtonElement>('[data-whiteboard-unconfirmed] button')!.click());
         await flushMicrotasks();
         expect(boardDraft(copy)?.version).toBe(2);
-        expect(JSON.parse(boardDraft(copy)!.fingerprint)).toMatchObject({ elements: [{ id: 'later' }] });
+        expect(JSON.parse(boardDraft(copy)!.fingerprint)).toMatchObject({
+          elements: [{ id: 'later' }],
+        });
         expect(copy.dirty).toBe(true);
         expect(host.querySelector('[data-whiteboard-conflict]')).toBeNull();
       } else if (outcome === 'truncated') {
@@ -450,7 +537,14 @@ describe('whiteboard plugin', () => {
       .mockResolvedValue([toSummary(remote)]);
     const save = vi.spyOn(whiteboardApi, 'save');
     await act(async () => root.render(pane(rec.id, { debounceMs: 500 })));
-    await act(async () => applyWhiteboardMessage({ t: 'changed', kind: 'updated', boardId: rec.id, version: 2 }));
+    await act(async () =>
+      applyWhiteboardMessage({
+        t: 'changed',
+        kind: 'updated',
+        boardId: rec.id,
+        version: 2,
+      }),
+    );
     expect(read.mock.calls.length).toBeGreaterThan(1);
     act(() => canvasSpy.lastProps!.onSceneChange([{ id: 'local-stroke' }], {}, {}));
     await act(async () => {
@@ -459,7 +553,9 @@ describe('whiteboard plugin', () => {
     });
     const copy = workingCopies.get(whiteboardCopyUri(rec.id));
     expect(copy?.dirty).toBe(true);
-    expect(JSON.parse(boardDraft(copy)!.fingerprint)).toMatchObject({ elements: [{ id: 'local-stroke' }] });
+    expect(JSON.parse(boardDraft(copy)!.fingerprint)).toMatchObject({
+      elements: [{ id: 'local-stroke' }],
+    });
     expect(boardDraft(copy)?.conflict?.serverVersion).toBe(2);
     expect(canvasSpy.updateScene).not.toHaveBeenCalled();
     await act(async () => vi.advanceTimersByTimeAsync(1000));
@@ -476,7 +572,11 @@ describe('whiteboard plugin', () => {
       version: 4,
       revision: 4,
       title: 'Remote Title',
-      data: { elements: [{ id: 'remote-v4' }], appState: { viewBackgroundColor: '#eeeeee' }, files: {} },
+      data: {
+        elements: [{ id: 'remote-v4' }],
+        appState: { viewBackgroundColor: '#eeeeee' },
+        files: {},
+      },
     });
 
     // Edit triggers debounced save with v1 -> server replies 409 (server at v4).
@@ -513,7 +613,13 @@ describe('whiteboard plugin', () => {
     // The scene's appState with the defaults it leaves out, so the editor drops local grid or snap changes too.
     expect(canvasSpy.updateScene).toHaveBeenCalledWith({
       elements: [{ id: 'remote-v4' }],
-      appState: { viewBackgroundColor: '#eeeeee', gridSize: 20, gridStep: 5, gridModeEnabled: false, objectsSnapModeEnabled: false },
+      appState: {
+        viewBackgroundColor: '#eeeeee',
+        gridSize: 20,
+        gridStep: 5,
+        gridModeEnabled: false,
+        objectsSnapModeEnabled: false,
+      },
     });
     expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v4');
 
@@ -540,6 +646,63 @@ describe('whiteboard plugin', () => {
     expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v8');
   });
 
+  it('keeps the conflict phase on a failed reload GET without sending PUT, and applies remote on retry', async () => {
+    vi.useFakeTimers();
+    const server = makeRecord();
+    const putVersions: number[] = [];
+    hubOf({ [server.id]: server }, { beforeSave: (_, body) => void putVersions.push(body.version) });
+    await mountBoard(server.id, 200);
+    Object.assign(server, {
+      version: 4,
+      revision: 4,
+      data: {
+        elements: [{ id: 'remote-v4' }],
+        appState: { viewBackgroundColor: '#eeeeee' },
+        files: {},
+      },
+    });
+
+    act(() => {
+      canvasSpy.lastProps!.onSceneChange([{ id: 'local-edit' }], { viewBackgroundColor: '#ffffff' }, {});
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+    await flushMicrotasks();
+
+    expect(host.querySelector('[data-whiteboard-conflict]')).not.toBeNull();
+    expect(putVersions).toEqual([1]);
+
+    const toast = vi.spyOn(useStore.getState(), 'toast').mockReturnValue(1);
+    const getSpy = vi.spyOn(whiteboardApi, 'get').mockRejectedValueOnce(new TypeError('offline'));
+
+    const reloadBtn = () => host.querySelector<HTMLButtonElement>('[data-whiteboard-conflict] button')!;
+    await act(async () => {
+      reloadBtn().click();
+    });
+    await settle();
+
+    // Read failure must not overwrite conflict with save error or send a PUT.
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-whiteboard-conflict]')).not.toBeNull();
+    expect(host.querySelector('[data-whiteboard-error]')).toBeNull();
+    expect(host.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('conflict');
+    expect(toast).toHaveBeenCalledWith(expect.any(String), undefined, undefined, 'error');
+    expect(putVersions).toEqual([1]);
+
+    // Reloading again succeeds and applies the remote version.
+    getSpy.mockRestore();
+    await act(async () => {
+      reloadBtn().click();
+    });
+    await settle();
+
+    expect(host.querySelector('[data-whiteboard-conflict]')).toBeNull();
+    expect(canvasSpy.updateScene).toHaveBeenCalledWith(expect.objectContaining({ elements: [{ id: 'remote-v4' }] }));
+    expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v4');
+    expect(putVersions).toEqual([1]);
+  });
+
   /** Two boards behind a fake hub; `conflict` makes every save of board-1 answer 409. */
   function twoBoards(opts: { conflict?: boolean } = {}) {
     const boards: Record<string, WhiteboardRecord> = {
@@ -549,7 +712,11 @@ describe('whiteboard plugin', () => {
         title: 'Board Two',
         version: 3,
         workspaces: [],
-        data: { elements: [{ id: 'b2' }], appState: { viewBackgroundColor: '#000000' }, files: {} },
+        data: {
+          elements: [{ id: 'b2' }],
+          appState: { viewBackgroundColor: '#000000' },
+          files: {},
+        },
       }),
     };
     const board2 = structuredClone(boards['board-2']);
@@ -631,7 +798,11 @@ describe('whiteboard plugin', () => {
         id: 'board-1',
         version: 1,
         // Excalidraw's default background is left out.
-        data: { elements: [{ id: 'e1' }, { id: 'drawn' }], appState: {}, files: {} },
+        data: {
+          elements: [{ id: 'e1' }, { id: 'drawn' }],
+          appState: {},
+          files: {},
+        },
       },
     ]);
     expect(boards['board-1'].version).toBe(2);
@@ -671,6 +842,152 @@ describe('whiteboard plugin', () => {
     expect(JSON.parse(boardDraft(workingCopies.get(whiteboardCopyUri('board-1')))!.fingerprint)).toMatchObject({
       elements: [{ id: 'later' }],
     });
+  });
+
+  it('settles an in-flight save when unmounted during a board switch without hanging or mutating layout', async () => {
+    vi.useFakeTimers();
+    const { boards, switches } = twoBoards();
+    let resolveSave!: (summary: WhiteboardSummary) => void;
+    const pendingSave = new Promise<WhiteboardSummary>((resolve) => {
+      resolveSave = resolve;
+    });
+    const save = vi.spyOn(whiteboardApi, 'save').mockReturnValueOnce(pendingSave);
+
+    await act(async () => root.render(pane('board-1')));
+    await settle();
+
+    act(() => {
+      canvasSpy.lastProps!.onSceneChange([{ id: 'e1' }, { id: 'pending-stroke' }], { viewBackgroundColor: '#ffffff' }, {});
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('saving');
+
+    // Start switching to Board Two while PUT is pending, then unmount before PUT resolves.
+    await pickBoard('Board Two');
+    act(() => root.unmount());
+    root = createRoot(host);
+
+    await act(async () => {
+      resolveSave(toSummary({ ...boards['board-1'], version: 2, revision: 2 }));
+      await pendingSave;
+    });
+    await settle();
+
+    expect(switches).toEqual([]);
+  });
+
+  it('keeps draft and reload working when a confirmed discard switch is cancelled or board creation fails', async () => {
+    vi.useFakeTimers();
+    const { boards, switches } = twoBoards({ conflict: true });
+    boards['board-1'].data = { elements: [{ id: 'remote-v5' }], appState: { viewBackgroundColor: '#ffffff' }, files: {} };
+    const uri = whiteboardCopyUri('board-1');
+    await act(async () => root.render(pane('board-1')));
+    await settle();
+
+    const edit = (id: string) => act(() => canvasSpy.lastProps!.onSceneChange([{ id }], { viewBackgroundColor: '#ffffff' }, {}));
+    const triggerCreateHere = async () => {
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('[data-action="whiteboard.new"]')!.click();
+      });
+      const createItem = (useMenu.getState().menu?.entries ?? []).filter(isItem).find((e) => e.label === t('whiteboard.newBoard'));
+      expect(createItem).toBeDefined();
+      await act(async () => {
+        useMenu.setState({ menu: undefined });
+        createItem!.run!();
+      });
+      await settle();
+    };
+    const confirmDontSave = async () => {
+      const req = useDialog.getState().current;
+      if (req?.kind !== 'confirm') throw new Error('expected confirmation');
+      await act(async () => {
+        useDialog.setState({ current: undefined });
+        req.resolve(false, undefined, true);
+      });
+      await flushMicrotasks();
+    };
+
+    // Enter conflict on board-1.
+    edit('mine');
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    await settle();
+    expect(host.querySelector('[data-whiteboard-conflict]')).not.toBeNull();
+
+    // 1. Creation fails after Don't Save -> switch does not happen and draft stays intact.
+    vi.spyOn(useStore.getState(), 'toast').mockReturnValue(1);
+    const createSpy = vi.spyOn(whiteboardApi, 'create').mockRejectedValueOnce(new TypeError('create failed'));
+    await triggerCreateHere();
+    await confirmDontSave();
+    await settle();
+    expect(switches).toEqual([]);
+    expect(workingCopies.get(uri)?.dirty).toBe(true);
+    expect(JSON.parse(boardDraft(workingCopies.get(uri))!.fingerprint)).toMatchObject({ elements: [{ id: 'mine' }] });
+
+    // 2. Draw another stroke while creation is pending -> switch cancelled, conflict Reload still works.
+    let resolveCreate1!: (rec: WhiteboardRecord) => void;
+    const pendingCreate1 = new Promise<WhiteboardRecord>((resolve) => {
+      resolveCreate1 = resolve;
+    });
+    createSpy.mockReturnValueOnce(pendingCreate1);
+    await triggerCreateHere();
+    await confirmDontSave();
+    edit('after-confirm');
+    await act(async () => {
+      resolveCreate1(makeRecord({ id: 'created-1', title: '' }));
+      await pendingCreate1;
+    });
+    await settle();
+    expect(switches).toEqual([]);
+    expect(JSON.parse(boardDraft(workingCopies.get(uri))!.fingerprint)).toMatchObject({ elements: [{ id: 'after-confirm' }] });
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-whiteboard-conflict] button')!.click();
+    });
+    await settle();
+    expect(host.querySelector('[data-whiteboard-conflict]')).toBeNull();
+    expect(canvasSpy.updateScene).toHaveBeenCalledWith(expect.objectContaining({ elements: [{ id: 'remote-v5' }] }));
+    expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v5');
+
+    // 3. Repeat conflict -> Don't Save -> draw while creation pending -> unmount preserves the new stroke.
+    edit('second-conflict');
+    await act(async () =>
+      applyWhiteboardMessage({
+        t: 'changed',
+        kind: 'updated',
+        boardId: 'board-1',
+        version: 6,
+        updatedAt: 6000,
+      }),
+    );
+    await settle();
+    expect(host.querySelector('[data-whiteboard-conflict]')).not.toBeNull();
+
+    let resolveCreate2!: (rec: WhiteboardRecord) => void;
+    const pendingCreate2 = new Promise<WhiteboardRecord>((resolve) => {
+      resolveCreate2 = resolve;
+    });
+    createSpy.mockReturnValueOnce(pendingCreate2);
+    await triggerCreateHere();
+    await confirmDontSave();
+    edit('kept-on-unmount');
+    await act(async () => {
+      resolveCreate2(makeRecord({ id: 'created-2', title: '' }));
+      await pendingCreate2;
+    });
+    await settle();
+    expect(switches).toEqual([]);
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    const retained = workingCopies.get(uri);
+    expect(retained).toBeDefined();
+    expect(retained?.dirty).toBe(true);
+    expect(JSON.parse(boardDraft(retained)!.fingerprint)).toMatchObject({ elements: [{ id: 'kept-on-unmount' }] });
   });
 
   it('asks before switching boards when the pending edit cannot be saved: Cancel keeps the board, Don’t Save switches', async () => {
@@ -715,6 +1032,9 @@ describe('whiteboard plugin', () => {
     await settle();
     expect(switches).toEqual(['board-2']);
     expect(log.filter((l) => l.startsWith('PUT'))).toEqual(['PUT board-1']);
+    await act(async () => root.render(pane('board-2')));
+    await settle();
+    expect(workingCopies.get(whiteboardCopyUri('board-1'))).toBeUndefined();
   });
 
   it('keeps the newest committed summary across a delayed binding receipt and a clock rollback', async () => {
@@ -729,7 +1049,14 @@ describe('whiteboard plugin', () => {
     const first = bindBoard(board, links, null);
     await bindBoard(board, [], null);
     expect(put).toHaveBeenCalledTimes(1);
-    const newer = { ...board, title: 'remote', revision: 6, bindingsVersion: 3, workspaces: [], updatedAt: board.updatedAt - 1 };
+    const newer = {
+      ...board,
+      title: 'remote',
+      revision: 6,
+      bindingsVersion: 3,
+      workspaces: [],
+      updatedAt: board.updatedAt - 1,
+    };
     noteBoardSummary(newer);
     finish({ ...board, revision: 5, bindingsVersion: 2, workspaces: links });
     await first;
@@ -739,7 +1066,12 @@ describe('whiteboard plugin', () => {
     expect(useWhiteboards.getState().bindingWrites).toEqual({});
 
     // A competing change before the next selection must be reread, never retried.
-    const remote = makeRecord({ ...newer, revision: 7, bindingsVersion: 4, workspaces: links });
+    const remote = makeRecord({
+      ...newer,
+      revision: 7,
+      bindingsVersion: 4,
+      workspaces: links,
+    });
     const calls = hubOf({ [board.id]: remote });
     const toast = vi.spyOn(useStore.getState(), 'toast').mockReturnValue(1);
     await bindBoard(newer, board.workspaces, null);
@@ -748,7 +1080,14 @@ describe('whiteboard plugin', () => {
     expect(useWhiteboards.getState().boards[board.id]).toEqual(toSummary(remote));
 
     // A partial acknowledgement cannot establish the next binding version.
-    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ id: board.id, version: 1, workspaces: [], updatedAt: 2000 }));
+    vi.mocked(fetch).mockResolvedValueOnce(
+      jsonResponse({
+        id: board.id,
+        version: 1,
+        workspaces: [],
+        updatedAt: 2000,
+      }),
+    );
     await bindBoard(useWhiteboards.getState().boards[board.id], [], null);
     expect(calls.map((c) => c.method)).toEqual(['PUT', 'GET', 'GET']);
     expect(useWhiteboards.getState().boards[board.id]).toEqual(toSummary(remote));
@@ -791,9 +1130,18 @@ describe('whiteboard plugin', () => {
       { machine: 'gpu', workspace: 'ml' },
     ];
     expect(calls.filter((c) => c.method === 'PUT')).toEqual([
-      { method: 'PUT', url: `/api/p/whiteboard/boards/${rec.id}/workspaces`, body: { workspaces, expectedBindingsVersion: 3 } },
+      {
+        method: 'PUT',
+        url: `/api/p/whiteboard/boards/${rec.id}/workspaces`,
+        body: { workspaces, expectedBindingsVersion: 3 },
+      },
     ]);
-    expect(useWhiteboards.getState().boards[rec.id]).toMatchObject({ version: 1, revision: 6, bindingsVersion: 4, workspaces });
+    expect(useWhiteboards.getState().boards[rec.id]).toMatchObject({
+      version: 1,
+      revision: 6,
+      bindingsVersion: 4,
+      workspaces,
+    });
     // Binding workspaces must never mutate the layout document.
     expect(mutateSpy).not.toHaveBeenCalled();
   });
@@ -852,7 +1200,12 @@ describe('whiteboard plugin', () => {
           if (error) return error;
           if (write.version !== rec.version)
             return jsonResponse(
-              { error: 'version_conflict', message: 'version mismatch', version: rec.version, updatedAt: rec.updatedAt },
+              {
+                error: 'version_conflict',
+                message: 'version mismatch',
+                version: rec.version,
+                updatedAt: rec.updatedAt,
+              },
               409,
             );
           rec.version++;
@@ -869,8 +1222,16 @@ describe('whiteboard plugin', () => {
   it('shows the landing on a tab without a board: New first, then the boards of this workspace and the others, the latest opened or changed first, by keyboard', async () => {
     const now = Date.now();
     const boards = {
-      old: makeRecord({ id: 'old', title: 'Old Plan', updatedAt: now - 10 * 86_400_000 }),
-      fresh: makeRecord({ id: 'fresh', title: 'Fresh Plan', updatedAt: now - 3_600_000 }),
+      old: makeRecord({
+        id: 'old',
+        title: 'Old Plan',
+        updatedAt: now - 10 * 86_400_000,
+      }),
+      fresh: makeRecord({
+        id: 'fresh',
+        title: 'Fresh Plan',
+        updatedAt: now - 3_600_000,
+      }),
       away: makeRecord({
         id: 'away',
         title: 'Elsewhere',
@@ -903,7 +1264,13 @@ describe('whiteboard plugin', () => {
     expect(document.activeElement).toBe(items()[0]);
     const key = (k: string) =>
       act(() => {
-        document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+        document.activeElement!.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: k,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
       });
     key('ArrowDown');
     expect(document.activeElement).toBe(items()[1]);
@@ -922,7 +1289,9 @@ describe('whiteboard plugin', () => {
     const occupied = useTerms.getState().machines.local!.layout!;
     expect(apply(occupied)).toBe(occupied);
     const next = apply(L.setViewFields(occupied, 'view:v1', { boardId: '' }));
-    expect(L.leafOf(next.workspaces[0].tabs[0].root, 'view:v1')).toMatchObject({ view: { id: 'v1', boardId: 'fresh' } });
+    expect(L.leafOf(next.workspaces[0].tabs[0].root, 'view:v1')).toMatchObject({
+      view: { id: 'v1', boardId: 'fresh' },
+    });
     expect(openView).not.toHaveBeenCalled();
     expect(calls.filter((c) => c.method !== 'GET')).toEqual([]);
   });
@@ -930,8 +1299,16 @@ describe('whiteboard plugin', () => {
   it('offers Remove from Recent on a board this browser opened, which then lists by when it changed', async () => {
     const now = Date.now();
     hubOf({
-      old: makeRecord({ id: 'old', title: 'Old Plan', updatedAt: now - 10 * 86_400_000 }),
-      fresh: makeRecord({ id: 'fresh', title: 'Fresh Plan', updatedAt: now - 3_600_000 }),
+      old: makeRecord({
+        id: 'old',
+        title: 'Old Plan',
+        updatedAt: now - 10 * 86_400_000,
+      }),
+      fresh: makeRecord({
+        id: 'fresh',
+        title: 'Fresh Plan',
+        updatedAt: now - 3_600_000,
+      }),
     });
     noteBoardOpened('old', now - 60_000);
     await act(async () => root.render(pane('')));
@@ -939,7 +1316,14 @@ describe('whiteboard plugin', () => {
     const item = (id: string) => host.querySelector<HTMLElement>(`[data-board-id="${id}"]`)!;
     const menuOf = async (id: string) => {
       await act(async () =>
-        item(id).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })),
+        item(id).dispatchEvent(
+          new MouseEvent('contextmenu', {
+            bubbles: true,
+            cancelable: true,
+            clientX: 1,
+            clientY: 1,
+          }),
+        ),
       );
       return (useMenu.getState().menu?.entries ?? []).filter(isItem);
     };
@@ -962,7 +1346,11 @@ describe('whiteboard plugin', () => {
     await act(async () => host.querySelector<HTMLButtonElement>('.whiteboard-landing-new')!.click());
     await settle();
     expect(calls.filter((c) => c.method === 'POST')).toEqual([
-      { method: 'POST', url: '/api/p/whiteboard/boards', body: { workspaces: [{ machine: 'local', workspace: 'ws-a' }] } },
+      {
+        method: 'POST',
+        url: '/api/p/whiteboard/boards',
+        body: { workspaces: [{ machine: 'local', workspace: 'ws-a' }] },
+      },
     ]);
     const apply = mutate.mock.calls[0][1];
     const occupied = useTerms.getState().machines.local!.layout!;
@@ -984,7 +1372,10 @@ describe('whiteboard plugin', () => {
     for (let i = 0; i < WHITEBOARD_RECENT_MAX + 10; i++) rememberOpened(`b${i}`, 1000 + i);
     const list = readRecent();
     expect(list).toHaveLength(WHITEBOARD_RECENT_MAX);
-    expect(list[0]).toEqual({ id: `b${WHITEBOARD_RECENT_MAX + 9}`, at: 1000 + WHITEBOARD_RECENT_MAX + 9 });
+    expect(list[0]).toEqual({
+      id: `b${WHITEBOARD_RECENT_MAX + 9}`,
+      at: 1000 + WHITEBOARD_RECENT_MAX + 9,
+    });
 
     act(() => noteBoardDeleted(list[0].id));
     expect(readRecent().map((r) => r.id)).not.toContain(list[0].id);
@@ -1004,13 +1395,26 @@ describe('whiteboard plugin', () => {
     createElement(
       Fragment,
       null,
-      createElement(WhiteboardHeader, { m: 'local', pane: 'view:v1', view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId } }),
+      createElement(WhiteboardHeader, {
+        m: 'local',
+        pane: 'view:v1',
+        view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId },
+      }),
       pane(boardId),
     );
   const headerTitle = () => host.querySelector<HTMLElement>('[data-whiteboard-title]');
   const renameField = () => host.querySelector<HTMLInputElement>('input.pane-title-edit');
   const key = (el: HTMLElement, k: string) =>
-    act(async () => void el.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })));
+    act(
+      async () =>
+        void el.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: k,
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+    );
 
   it('renames in the header by the title route, leaving the version alone, and saves the scene without the title', async () => {
     vi.useFakeTimers();
@@ -1026,7 +1430,11 @@ describe('whiteboard plugin', () => {
     await settle();
 
     expect(calls.filter((c) => c.method === 'PUT')).toEqual([
-      { method: 'PUT', url: '/api/p/whiteboard/boards/board-1/title', body: { title: 'Renamed Board' } },
+      {
+        method: 'PUT',
+        url: '/api/p/whiteboard/boards/board-1/title',
+        body: { title: 'Renamed Board' },
+      },
     ]);
     expect(renameField()).toBeNull();
     expect(headerTitle()?.textContent).toBe('Renamed Board');
@@ -1044,7 +1452,10 @@ describe('whiteboard plugin', () => {
       ['/api/p/whiteboard/boards/board-1/title', ['title']],
       ['/api/p/whiteboard/boards/board-1', ['data', 'version']],
     ]);
-    expect(boards['board-1']).toMatchObject({ title: 'Renamed Board', version: 2 });
+    expect(boards['board-1']).toMatchObject({
+      title: 'Renamed Board',
+      version: 2,
+    });
   });
 
   it('renames from F2 by the pane’s rename and its menu', async () => {
@@ -1052,7 +1463,12 @@ describe('whiteboard plugin', () => {
     await act(async () => root.render(withHeader('board-1')));
     await settle();
     const def = whiteboardPlugin.paneViews!.board;
-    const view = { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId: 'board-1' } as const;
+    const view = {
+      id: 'v1',
+      plugin: 'whiteboard',
+      kind: 'board',
+      boardId: 'board-1',
+    } as const;
     expect(
       def.menu!('local', view)
         .filter(isItem)
@@ -1069,7 +1485,13 @@ describe('whiteboard plugin', () => {
     board.revision++;
     board.updatedAt = 5000;
     await act(async () =>
-      applyWhiteboardMessage({ t: 'changed', kind: 'renamed', boardId: board.id, version: board.version, updatedAt: board.updatedAt }),
+      applyWhiteboardMessage({
+        t: 'changed',
+        kind: 'renamed',
+        boardId: board.id,
+        version: board.version,
+        updatedAt: board.updatedAt,
+      }),
     );
     await settle();
   }
@@ -1096,10 +1518,16 @@ describe('whiteboard plugin', () => {
       {
         method: 'PUT',
         url: '/api/p/whiteboard/boards/board-1',
-        body: { version: 1, data: { elements: [{ id: 'mine' }], appState: {}, files: {} } },
+        body: {
+          version: 1,
+          data: { elements: [{ id: 'mine' }], appState: {}, files: {} },
+        },
       },
     ]);
-    expect(boards['board-1']).toMatchObject({ title: 'Their Title', version: 2 });
+    expect(boards['board-1']).toMatchObject({
+      title: 'Their Title',
+      version: 2,
+    });
     expect(headerTitle()?.textContent).toBe('Their Title');
     expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v2');
     expect(host.querySelector('[data-whiteboard-conflict]')).toBeNull();
@@ -1132,7 +1560,11 @@ describe('whiteboard plugin', () => {
     await key(renameField()!, 'Enter');
     await settle();
     expect(calls.filter((c) => c.method === 'PUT')).toEqual([
-      { method: 'PUT', url: '/api/p/whiteboard/boards/board-1/title', body: { title: 'Mine' } },
+      {
+        method: 'PUT',
+        url: '/api/p/whiteboard/boards/board-1/title',
+        body: { title: 'Mine' },
+      },
     ]);
     expect(headerTitle()?.textContent).toBe('Mine');
   });
@@ -1160,7 +1592,10 @@ describe('whiteboard plugin', () => {
       '/api/p/whiteboard/boards/board-1/title',
       '/api/p/whiteboard/boards/board-1',
     ]);
-    expect(boards['board-1']).toMatchObject({ title: 'Design Board', version: 2 });
+    expect(boards['board-1']).toMatchObject({
+      title: 'Design Board',
+      version: 2,
+    });
     expect(host.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('saved');
     act(() => useWhiteboardUi.setState({ renaming: undefined }));
   });
@@ -1183,12 +1618,24 @@ describe('whiteboard plugin', () => {
 
   it('reads the list again on a renamed broadcast, which carries no title, also after a read already in flight', async () => {
     const before = toSummary(makeRecord({ title: 'Before', version: 2, updatedAt: 2000 }));
-    const renamed = { ...before, title: 'Renamed', revision: 3, updatedAt: 3000 };
+    const renamed = {
+      ...before,
+      title: 'Renamed',
+      revision: 3,
+      updatedAt: 3000,
+    };
     const list = vi.spyOn(whiteboardApi, 'list').mockResolvedValueOnce([before]).mockResolvedValue([renamed]);
     noteBoardSummary(toSummary(makeRecord()));
     // A read of the list started before the rename, answered with the old title.
     const inFlight = loadWhiteboards();
-    applyWhiteboardMessage({ t: 'changed', kind: 'renamed', boardId: 'board-1', version: 2, title: 'Forged', updatedAt: 3000 });
+    applyWhiteboardMessage({
+      t: 'changed',
+      kind: 'renamed',
+      boardId: 'board-1',
+      version: 2,
+      title: 'Forged',
+      updatedAt: 3000,
+    });
     await inFlight;
     expect(boardTitleOf('board-1')).toBe('Renamed');
     expect(list).toHaveBeenCalledTimes(2);
@@ -1218,7 +1665,15 @@ describe('whiteboard plugin', () => {
     await settle();
 
     // Clear the summary added by get() so the list is empty and could not be read.
-    act(() => useWhiteboards.setState({ boards: {}, order: [], loaded: false, loading: false, listError: 'Could not reach the hub.' }));
+    act(() =>
+      useWhiteboards.setState({
+        boards: {},
+        order: [],
+        loaded: false,
+        loading: false,
+        listError: 'Could not reach the hub.',
+      }),
+    );
     const button = () => host.querySelector<HTMLButtonElement>('[data-action="whiteboard.boards"] .picker-button')!;
     const list = () => document.querySelector<HTMLElement>('.picker');
     // It says why it is empty, not that there are none.
@@ -1260,7 +1715,12 @@ describe('whiteboard plugin', () => {
     });
     act(() => root.unmount());
     expect(save).toHaveBeenCalledOnce();
-    const saved = { ...rec, version: 2, revision: 2, data: JSON.parse(save.mock.calls[0][2]) };
+    const saved = {
+      ...rec,
+      version: 2,
+      revision: 2,
+      data: JSON.parse(save.mock.calls[0][2]),
+    };
     read.mockResolvedValue(saved);
     root = createRoot(host);
     await mountBoard(rec.id);
@@ -1315,5 +1775,466 @@ describe('whiteboard plugin', () => {
     expect(canvasSpy.lastProps!.initialData.elements).toEqual(elements);
     expect(host.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('dirty');
     expect(saves).toHaveLength(1);
+  });
+
+  it('continues saving edits made while a save is in flight without losing them', async () => {
+    vi.useFakeTimers();
+    const rec = makeRecord();
+    let resolveFirst!: (summary: WhiteboardSummary) => void;
+    const firstReply = new Promise<WhiteboardSummary>((r) => {
+      resolveFirst = r;
+    });
+    vi.spyOn(whiteboardApi, 'get').mockResolvedValue(rec);
+    vi.spyOn(whiteboardApi, 'list').mockResolvedValue([toSummary(rec)]);
+    const save = vi
+      .spyOn(whiteboardApi, 'save')
+      .mockReturnValueOnce(firstReply)
+      .mockImplementationOnce(async (_id, base) => toSummary({ ...rec, version: base + 1, revision: base + 1 }));
+
+    await mountBoard(rec.id, 200);
+    act(() => canvasSpy.lastProps!.onSceneChange([{ id: 'stroke-1' }], {}, {}));
+    await act(async () => vi.advanceTimersByTimeAsync(200));
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('saving');
+
+    // Keep drawing while save #1 is in flight: stays in saving and preserves the edit in the draft.
+    act(() => canvasSpy.lastProps!.onSceneChange([{ id: 'stroke-1' }, { id: 'stroke-2' }], {}, {}));
+    expect(host.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('saving');
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    expect(save).toHaveBeenCalledTimes(1);
+
+    // Save #1 finishes -> settles to dirty and schedules follow-up save for stroke-2 on v2.
+    await act(async () => {
+      resolveFirst(toSummary({ ...rec, version: 2, revision: 2 }));
+      await firstReply;
+    });
+    await flushMicrotasks();
+    expect(host.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('dirty');
+
+    await act(async () => vi.advanceTimersByTimeAsync(200));
+    await flushMicrotasks();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[1][1]).toBe(2);
+    expect(JSON.parse(save.mock.calls[1][2])).toMatchObject({
+      elements: [{ id: 'stroke-1' }, { id: 'stroke-2' }],
+    });
+    expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v3');
+  });
+
+  it('enters conflict preserving uncommitted edits when a remote version arrives during flight', async () => {
+    vi.useFakeTimers();
+    const rec = makeRecord();
+    const remoteV3 = makeRecord({
+      version: 3,
+      revision: 3,
+      updatedAt: 3000,
+      data: { elements: [{ id: 'remote-v3' }], appState: {}, files: {} },
+    });
+    let resolveFirst!: (summary: WhiteboardSummary) => void;
+    const firstReply = new Promise<WhiteboardSummary>((r) => {
+      resolveFirst = r;
+    });
+    vi.spyOn(whiteboardApi, 'get').mockResolvedValueOnce(rec).mockResolvedValue(remoteV3);
+    vi.spyOn(whiteboardApi, 'list').mockResolvedValue([toSummary(rec)]);
+    vi.spyOn(whiteboardApi, 'save').mockReturnValueOnce(firstReply);
+
+    await mountBoard(rec.id, 200);
+    act(() => canvasSpy.lastProps!.onSceneChange([{ id: 'first' }], {}, {}));
+    await act(async () => vi.advanceTimersByTimeAsync(200));
+
+    // Remote v3 arrives AND the user keeps editing while save #1 (v1 -> v2) is in flight.
+    act(() => canvasSpy.lastProps!.onSceneChange([{ id: 'first' }, { id: 'uncommitted' }], {}, {}));
+    await act(async () =>
+      applyWhiteboardMessage({
+        t: 'changed',
+        kind: 'updated',
+        boardId: rec.id,
+        version: 3,
+        updatedAt: 3000,
+      }),
+    );
+
+    await act(async () => {
+      resolveFirst(toSummary({ ...rec, version: 2, revision: 2 }));
+      await firstReply;
+    });
+    await flushMicrotasks();
+
+    // Must enter conflict preserving uncommitted edits instead of reloading over them.
+    const banner = host.querySelector('[data-whiteboard-conflict]');
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain('v3');
+    expect(banner?.textContent).toContain('v2');
+    expect(canvasSpy.updateScene).not.toHaveBeenCalled();
+    const copy = workingCopies.get(whiteboardCopyUri(rec.id))!;
+    expect(JSON.parse(boardDraft(copy)!.fingerprint)).toMatchObject({
+      elements: [{ id: 'first' }, { id: 'uncommitted' }],
+    });
+  });
+
+  it('reloads the newer remote scene on settlement when clean and a remote version arrived during flight', async () => {
+    vi.useFakeTimers();
+    const rec = makeRecord();
+    const remoteV3 = makeRecord({
+      version: 3,
+      revision: 3,
+      updatedAt: 3000,
+      data: { elements: [{ id: 'remote-v3' }], appState: {}, files: {} },
+    });
+    let resolveSave!: (summary: WhiteboardSummary) => void;
+    const saveReply = new Promise<WhiteboardSummary>((r) => {
+      resolveSave = r;
+    });
+    vi.spyOn(whiteboardApi, 'get').mockResolvedValueOnce(rec).mockResolvedValue(remoteV3);
+    vi.spyOn(whiteboardApi, 'list').mockResolvedValue([toSummary(rec)]);
+    vi.spyOn(whiteboardApi, 'save').mockReturnValueOnce(saveReply);
+
+    await mountBoard(rec.id, 200);
+    act(() => canvasSpy.lastProps!.onSceneChange([{ id: 'only-submitted' }], {}, {}));
+    await act(async () => vi.advanceTimersByTimeAsync(200));
+    await act(async () =>
+      applyWhiteboardMessage({
+        t: 'changed',
+        kind: 'updated',
+        boardId: rec.id,
+        version: 3,
+        updatedAt: 3000,
+      }),
+    );
+    await act(async () => {
+      resolveSave(toSummary({ ...rec, version: 2, revision: 2 }));
+      await saveReply;
+    });
+    await settle();
+
+    expect(host.querySelector('[data-whiteboard-conflict]')).toBeNull();
+    expect(canvasSpy.updateScene).toHaveBeenCalledWith(expect.objectContaining({ elements: [{ id: 'remote-v3' }] }));
+    expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v3');
+  });
+
+  it('reconciles an unconfirmed save on reconnect during flight and saves later uncommitted strokes', async () => {
+    vi.useFakeTimers();
+    let current = makeRecord();
+    let online = false;
+    let rejectPut!: (err: unknown) => void;
+    const putBlocked = new Promise<Response>((_, rej) => {
+      rejectPut = rej;
+    });
+    const puts: SceneWrite[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith('/boards')) return jsonResponse({ boards: [toSummary(current)] });
+        if (init?.method === 'PUT') {
+          const body = JSON.parse(String(init.body)) as SceneWrite;
+          puts.push(body);
+          current = {
+            ...current,
+            version: body.version + 1,
+            revision: current.revision + 1,
+            data: body.data,
+          };
+          if (puts.length === 1) return putBlocked;
+          return jsonResponse(toSummary(current));
+        }
+        if (puts.length === 1 && !online) throw new TypeError('offline');
+        return jsonResponse(current);
+      }),
+    );
+
+    await mountBoard(current.id, 200);
+    act(() => canvasSpy.lastProps!.onSceneChange([{ id: 'submitted' }], {}, {}));
+    await act(async () => vi.advanceTimersByTimeAsync(200));
+    expect(puts).toHaveLength(1);
+
+    // Draw another stroke and reconnect while the first PUT is still hanging.
+    act(() => canvasSpy.lastProps!.onSceneChange([{ id: 'submitted' }, { id: 'during-flight' }], {}, {}));
+    await act(async () => emitReconnect());
+
+    // First PUT fails (and submitScene's verification GET fails while still offline), then connection is back.
+    await act(async () => {
+      rejectPut(new TypeError('lost reply'));
+      await Promise.resolve();
+      await Promise.resolve();
+      online = true;
+    });
+    await settle();
+
+    // Settlement saw reconnected during flight -> reconciled v2 and scheduled follow-up save for 'during-flight'.
+    await act(async () => vi.advanceTimersByTimeAsync(200));
+    await settle();
+
+    expect(puts).toHaveLength(2);
+    expect(puts[1]).toEqual({
+      version: 2,
+      data: {
+        elements: [{ id: 'submitted' }, { id: 'during-flight' }],
+        appState: {},
+        files: {},
+      },
+    });
+    expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v3');
+    expect(host.querySelector('[data-whiteboard-unconfirmed]')).toBeNull();
+  });
+
+  it('reloads latest after a clean save settles if a reconnect occurred during flight', async () => {
+    vi.useFakeTimers();
+    const rec = makeRecord();
+    const missedRemote = makeRecord({
+      version: 3,
+      revision: 3,
+      data: {
+        elements: [{ id: 'missed-while-offline' }],
+        appState: {},
+        files: {},
+      },
+    });
+    let resolveSave!: (summary: WhiteboardSummary) => void;
+    const saveReply = new Promise<WhiteboardSummary>((r) => {
+      resolveSave = r;
+    });
+    vi.spyOn(whiteboardApi, 'get').mockResolvedValueOnce(rec).mockResolvedValue(missedRemote);
+    vi.spyOn(whiteboardApi, 'list').mockResolvedValue([toSummary(rec)]);
+    vi.spyOn(whiteboardApi, 'save').mockReturnValueOnce(saveReply);
+
+    await mountBoard(rec.id, 200);
+    act(() => canvasSpy.lastProps!.onSceneChange([{ id: 'mine' }], {}, {}));
+    await act(async () => vi.advanceTimersByTimeAsync(200));
+
+    await act(async () => emitReconnect());
+    await act(async () => {
+      resolveSave(toSummary({ ...rec, version: 2, revision: 2 }));
+      await saveReply;
+    });
+    await settle();
+
+    expect(canvasSpy.updateScene).toHaveBeenCalledWith(expect.objectContaining({ elements: [{ id: 'missed-while-offline' }] }));
+    expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v3');
+  });
+
+  function setTwoPaneLayout(boardId: string) {
+    const layout: L.Layout = {
+      version: 2,
+      selected: 0,
+      workspaces: [
+        {
+          id: 'ws-a',
+          name: 'Frontend',
+          cwd: '/repo/a',
+          selected: 0,
+          tabs: [
+            {
+              root: {
+                split: 'horizontal',
+                ratio: 0.5,
+                children: [
+                  { view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId } },
+                  { view: { id: 'v2', plugin: 'whiteboard', kind: 'board', boardId } },
+                ],
+              },
+              focused: 'view:v1',
+            },
+          ],
+        },
+        {
+          id: 'ws-b',
+          name: 'Backend',
+          cwd: '/repo/b',
+          selected: 0,
+          tabs: [],
+        },
+      ],
+    };
+    useTerms.setState((s) => ({
+      machines: {
+        ...s.machines,
+        local: { layout } as never,
+      },
+    }));
+  }
+
+  const paneFor = (id: string, boardId: string, options: { debounceMs?: number; focused?: boolean } = { debounceMs: 300 }) =>
+    createElement(WhiteboardPane, {
+      m: 'local',
+      pane: `view:${id}`,
+      view: { id, plugin: 'whiteboard', kind: 'board', boardId },
+      focused: options.focused ?? true,
+      debounceMs: options.debounceMs,
+    });
+
+  it('keeps another pane’s unsaved draft when a clean pane reloads on reconnect', async () => {
+    vi.useFakeTimers();
+    const rec = makeRecord();
+    const uri = whiteboardCopyUri(rec.id);
+    setTwoPaneLayout(rec.id);
+    const calls = hubOf({ [rec.id]: rec });
+
+    const hostB = document.createElement('div');
+    document.body.append(hostB);
+    let rootB = createRoot(hostB);
+    try {
+      await act(async () => root.render(paneFor('v1', rec.id, { debounceMs: 500 })));
+      await settle();
+
+      await act(async () => rootB.render(paneFor('v2', rec.id, { debounceMs: 500, focused: false })));
+      await settle();
+      const canvasA = canvasSpy.byHost.get(host)!;
+      const canvasB = canvasSpy.byHost.get(hostB)!;
+      expect(canvasA.onSceneChange).not.toBe(canvasB.onSceneChange);
+
+      const bElements = [
+        { id: 'e1', type: 'rectangle' },
+        { id: 'b-stroke', type: 'ellipse' },
+      ];
+      act(() => canvasB.onSceneChange(bElements, { viewBackgroundColor: '#ffffff' }, {}));
+      expect(workingCopies.get(uri)?.dirty).toBe(true);
+
+      const getsBefore = calls.filter((c) => c.method === 'GET' && c.url.endsWith(`/boards/${rec.id}`)).length;
+      await act(async () => emitReconnect());
+      await settle();
+
+      // Pane A reloaded cleanly, without clearing Pane B's pending draft.
+      expect(calls.filter((c) => c.method === 'GET' && c.url.endsWith(`/boards/${rec.id}`)).length).toBeGreaterThan(getsBefore);
+      expect(canvasSpy.updateScene).toHaveBeenCalledTimes(1);
+      expect(host.querySelector('[data-save-state="saved"]')).not.toBeNull();
+      expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(0);
+
+      // Unmount Pane B within its debounce window: working copy keeps B's draft.
+      await act(async () => vi.advanceTimersByTimeAsync(100));
+      act(() => rootB.unmount());
+      await settle();
+
+      expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(0);
+      expect(workingCopies.get(uri)?.dirty).toBe(true);
+      expect(JSON.parse(boardDraft(workingCopies.get(uri))!.fingerprint)).toMatchObject({ elements: bElements });
+
+      // Remount Pane B: its canvas restores B's stroke from the shared draft.
+      rootB = createRoot(hostB);
+      await act(async () => rootB.render(paneFor('v2', rec.id, { debounceMs: 500, focused: false })));
+      await settle();
+
+      expect(JSON.parse(hostB.querySelector('.mock-excalidraw')!.getAttribute('data-elements')!)).toEqual(bElements);
+      expect(hostB.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('dirty');
+    } finally {
+      act(() => rootB.unmount());
+      hostB.remove();
+    }
+  });
+
+  it('keeps another pane’s conflict draft when a pane discards its own scene to switch boards', async () => {
+    vi.useFakeTimers();
+    setTwoPaneLayout('board-1');
+    const { switches } = twoBoards({ conflict: true });
+    const uri = whiteboardCopyUri('board-1');
+
+    const hostB = document.createElement('div');
+    document.body.append(hostB);
+    let rootB = createRoot(hostB);
+    try {
+      await act(async () => root.render(paneFor('v1', 'board-1', { debounceMs: 300 })));
+      await settle();
+
+      await act(async () => rootB.render(paneFor('v2', 'board-1', { debounceMs: 300, focused: false })));
+      await settle();
+      const canvasA = canvasSpy.byHost.get(host)!;
+      const canvasB = canvasSpy.byHost.get(hostB)!;
+      expect(canvasA.onSceneChange).not.toBe(canvasB.onSceneChange);
+
+      // Pane A saves and hits 409, putting both panes in conflict; Pane B edits last.
+      act(() => canvasA.onSceneChange([{ id: 'a-stroke' }], { viewBackgroundColor: '#ffffff' }, {}));
+      await act(async () => vi.advanceTimersByTimeAsync(300));
+      await settle();
+      expect(host.querySelector('[data-whiteboard-conflict]')).not.toBeNull();
+      expect(hostB.querySelector('[data-whiteboard-conflict]')).not.toBeNull();
+
+      act(() => canvasB.onSceneChange([{ id: 'b-stroke' }], { viewBackgroundColor: '#ffffff' }, {}));
+      expect(JSON.parse(boardDraft(workingCopies.get(uri))!.fingerprint)).toMatchObject({ elements: [{ id: 'b-stroke' }] });
+
+      // Pane A switches to Board Two and chooses "Don't Save".
+      await pickBoard('Board Two');
+      const req = useDialog.getState().current;
+      if (req?.kind !== 'confirm') throw new Error('expected confirmation');
+      await act(async () => {
+        useDialog.setState({ current: undefined });
+        req.resolve(false, undefined, true);
+      });
+      await settle();
+      expect(switches).toEqual(['board-2']);
+
+      // Complete Pane A's switch: Pane B's draft must survive Pane A's unmount discard.
+      await act(async () => root.render(paneFor('v1', 'board-2', { debounceMs: 300 })));
+      await settle();
+
+      expect(workingCopies.get(uri)?.dirty).toBe(true);
+      expect(JSON.parse(boardDraft(workingCopies.get(uri))!.fingerprint)).toMatchObject({ elements: [{ id: 'b-stroke' }] });
+      expect(boardDraft(workingCopies.get(uri))?.conflict?.serverVersion).toBe(5);
+
+      // Unmount Pane B: the working copy stays retained with Pane B's conflict draft.
+      act(() => rootB.unmount());
+      await settle();
+
+      const retained = workingCopies.get(uri);
+      expect(retained).toBeDefined();
+      expect(retained?.dirty).toBe(true);
+      expect(JSON.parse(boardDraft(retained)!.fingerprint)).toMatchObject({ elements: [{ id: 'b-stroke' }] });
+
+      // Remount Pane B to verify the retained conflict draft hydrates back into its canvas.
+      rootB = createRoot(hostB);
+      await act(async () => rootB.render(paneFor('v2', 'board-1', { debounceMs: 300, focused: false })));
+      await settle();
+      expect(JSON.parse(hostB.querySelector('.mock-excalidraw')!.getAttribute('data-elements')!)).toEqual([{ id: 'b-stroke' }]);
+      expect(hostB.querySelector('[data-whiteboard-conflict]')).not.toBeNull();
+    } finally {
+      act(() => rootB.unmount());
+      hostB.remove();
+    }
+  });
+
+  it('preserves another pane’s draft on a clean undo while clearing its own draft on undo', async () => {
+    vi.useFakeTimers();
+    const rec = makeRecord();
+    const uri = whiteboardCopyUri(rec.id);
+    setTwoPaneLayout(rec.id);
+    hubOf({ [rec.id]: rec });
+
+    const hostB = document.createElement('div');
+    document.body.append(hostB);
+    const rootB = createRoot(hostB);
+    try {
+      await act(async () => root.render(paneFor('v1', rec.id, { debounceMs: 500 })));
+      await settle();
+
+      await act(async () => rootB.render(paneFor('v2', rec.id, { debounceMs: 500, focused: false })));
+      await settle();
+      const canvasA = canvasSpy.byHost.get(host)!;
+      const canvasB = canvasSpy.byHost.get(hostB)!;
+      expect(canvasA.onSceneChange).not.toBe(canvasB.onSceneChange);
+
+      const savedElements = rec.data.elements;
+      const bElements = [
+        { id: 'e1', type: 'rectangle' },
+        { id: 'b-stroke', type: 'ellipse' },
+      ];
+
+      act(() => canvasA.onSceneChange([{ id: 'e1', type: 'rectangle' }, { id: 'a-stroke' }], { viewBackgroundColor: '#ffffff' }, {}));
+      act(() => canvasB.onSceneChange(bElements, { viewBackgroundColor: '#ffffff' }, {}));
+      expect(JSON.parse(boardDraft(workingCopies.get(uri))!.fingerprint)).toMatchObject({ elements: bElements });
+
+      // Pane A undoes back to the saved scene: must not clear Pane B's draft.
+      act(() => canvasA.onSceneChange(savedElements, { viewBackgroundColor: '#ffffff' }, {}));
+      expect(host.querySelector('[data-save-state="saved"]')).not.toBeNull();
+      expect(workingCopies.get(uri)?.dirty).toBe(true);
+      expect(JSON.parse(boardDraft(workingCopies.get(uri))!.fingerprint)).toMatchObject({ elements: bElements });
+
+      // Pane B undoes its own edit back to the saved scene: owns the draft, so it clears cleanly.
+      act(() => canvasB.onSceneChange(savedElements, { viewBackgroundColor: '#ffffff' }, {}));
+      expect(hostB.querySelector('[data-save-state="saved"]')).not.toBeNull();
+      expect(workingCopies.get(uri)?.dirty).toBe(false);
+      expect(boardDraft(workingCopies.get(uri))).toBeUndefined();
+    } finally {
+      act(() => rootB.unmount());
+      hostB.remove();
+    }
   });
 });

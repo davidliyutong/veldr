@@ -68,6 +68,8 @@ export interface PublisherHost {
   /** A failure of what a flag asks for (or of a headless hub's client.sock)
    * makes start() throw. */
   readonly strictFlags: boolean;
+  /** Offline mode (--offline): blocks Cloud HTTP and signaling WSS traffic. */
+  readonly offline?: boolean;
 }
 
 /** What the publisher reads of the system; tests give their own. */
@@ -234,6 +236,7 @@ export class HubPublisher {
       platform: this.sys.platform,
       execPath: this.sys.execPath,
       env: this.sys.env,
+      ...(o.host.offline ? { offline: o.host.offline } : {}),
       ...o.cloud,
     });
   }

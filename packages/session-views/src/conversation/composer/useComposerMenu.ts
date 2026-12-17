@@ -8,7 +8,7 @@ import { mentionInsert, placeMention } from '../../mentions/insert';
 import { useMentionItems } from '../../mentions/useMentions';
 import type { ChatInfo, SlashCommand } from '@workspace/conversation/model';
 import type { ChatSource, FileSuggestion } from '@workspace/conversation/source';
-import { parentDirOf, type ComposerDraft } from '@workspace/conversation/drafts';
+import { captureImageRead, deliveryOf, parentDirOf, type ComposerDraft } from '@workspace/conversation/drafts';
 import type { ChangeDraftText } from './useComposerDraft';
 import { matchSlashCommands, MAX_MENU, menuAt, SIDE_COMMANDS, type MenuItem } from './mentions';
 
@@ -24,6 +24,7 @@ export function useComposerMenu({
   dismissed,
   setDismissed,
   draftRef,
+  live,
   inputRef,
   nextSelection,
   mergeFileChips,
@@ -45,6 +46,7 @@ export function useComposerMenu({
   dismissed: string | undefined;
   setDismissed: Dispatch<SetStateAction<string | undefined>>;
   draftRef: RefObject<ComposerDraft>;
+  live: RefObject<boolean>;
   inputRef: RefObject<HTMLTextAreaElement | null>;
   nextSelection: RefObject<{ start: number; end: number } | undefined>;
   mergeFileChips: (list: FileSuggestion[]) => FileSuggestion[];
@@ -151,7 +153,11 @@ export function useComposerMenu({
       item.mention && !item.isDir
         ? item.attachAsChip
           ? { attachedFiles: mergeFileChips([item.mention]) }
-          : { mentions: [...draftRef.current.mentions, item.mention] }
+          : {
+              mentions: draftRef.current.mentions.some((m) => m.path === item.mention!.path)
+                ? draftRef.current.mentions
+                : [...draftRef.current.mentions, item.mention],
+            }
         : undefined;
     change(text.slice(0, at.start) + item.insert + tail, caretPos, patch);
     if (item.isDir) setDismissed(undefined);
@@ -164,9 +170,16 @@ export function useComposerMenu({
   const chooseOther = (x: NonNullable<MenuItem['other']>, where: { start: number; end: number }) => {
     const range = { start: where.start, end: where.end };
     const word = text.slice(range.start, range.end);
+    const active = captureImageRead(source);
+    const origin = deliveryOf(draftRef.current);
+    const stillEditable = () => {
+      const status = deliveryOf(draftRef.current).snapshot()?.status;
+      return live.current && active() && origin.snapshot() === undefined && status !== 'pending' && status !== 'accepted';
+    };
     setDismissed(menuKey);
     void mentionInsert(x, 'chat', { m: base?.m, dir: base?.dir }).then(
       (ins) => {
+        if (!stillEditable()) return;
         const now = draftRef.current.text;
         const el = inputRef.current;
         const here = el && document.activeElement === el ? el.selectionStart : now.length;
@@ -175,7 +188,9 @@ export function useComposerMenu({
         change(placed.text, placed.caret);
         inputRef.current?.focus();
       },
-      () => fail?.(t('mentions.unreadable', { name: x.label })),
+      () => {
+        if (stillEditable()) fail?.(t('mentions.unreadable', { name: x.label }));
+      },
     );
   };
 

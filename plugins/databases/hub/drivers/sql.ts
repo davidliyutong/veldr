@@ -17,10 +17,12 @@ import {
   materializeFullCell,
   normalizeRow,
   normalizeRowsBounded,
+  sameStringKeys,
   type DbColumn,
   type DeleteRowsInput,
   type FetchCellInput,
   type QueryRowsInput,
+  type TableWriteCapabilities,
   type UpdateRowInput,
 } from '../../shared/types.ts';
 
@@ -31,6 +33,9 @@ export interface SqlTable {
   columns: DbColumn[];
   knownColumns: Set<string>;
   primaryKeys: string[];
+  capabilities: TableWriteCapabilities;
+  /** Columns whose SQL type lacks an `=` operator (verified under FOR UPDATE instead). */
+  nonEqColumns?: ReadonlySet<string>;
 }
 
 type Dialect = 'mysql' | 'postgres';
@@ -73,6 +78,7 @@ export async function readCell(dialect: Dialect, meta: SqlTable, input: FetchCel
   const rows = await read(buildSelectCellByKeyQuery(dialect, { ...target(meta), key: input.key, column: input.column }));
   if (!rows.length) throw new Fail('not_found', 404, 'row not found');
   if (rows.length > 1) throw ambiguousRowFail(rows.length);
+  if (!sameStringKeys(rows[0]!, input.key)) throw new Fail('not_found', 404, 'row not found');
   return materializeFullCell(rows[0]![input.column], input.maxBytes);
 }
 
@@ -80,13 +86,13 @@ type Edit = { kind: 'update'; row: UpdateRowInput } | { kind: 'delete'; row: Del
 
 function prepare(dialect: Dialect, meta: SqlTable, edit: Edit) {
   const { key, original } = edit.row;
-  const spec = { ...target(meta), key, original };
+  const spec = { ...target(meta), key, original, skipEqColumns: meta.nonEqColumns };
   const statement =
     edit.kind === 'update'
       ? buildUpdateQuery(dialect, { ...spec, changes: edit.row.changes, returning: dialect === 'postgres' })
       : buildDeleteQuery(dialect, spec);
   const byKey = buildSelectByKeyQuery(dialect, spec);
-  const matches = lockedSnapshot(key, original);
+  const matches = lockedSnapshot(key, original, meta.nonEqColumns);
   const lock = matches && { matches, query: buildSelectByKeyQuery(dialect, { ...spec, limit: 2, forUpdate: true }) };
   return async (tx: SqlTransaction) => {
     if (lock) {
@@ -106,7 +112,7 @@ function prepare(dialect: Dialect, meta: SqlTable, edit: Edit) {
 }
 
 export function prepareUpdate(dialect: Dialect, meta: SqlTable, row: UpdateRowInput) {
-  checkAssignments(meta, row.changes);
+  checkAssignments(meta, row.changes, 'update');
   return prepare(dialect, meta, { kind: 'update', row });
 }
 

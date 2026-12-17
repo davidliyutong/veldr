@@ -18,6 +18,7 @@
 import { create } from 'zustand';
 import { host, hostCaps, hostMode, type DownloadSaved } from '@host/desktop';
 import { downloadUrl } from '@host/files';
+import { fileGeneration } from '@host/mediaCache';
 import { useStore } from '@host/windowState';
 import { conn } from '@host/connection';
 import { t } from '@host/i18n';
@@ -91,6 +92,9 @@ interface Live {
   timer?: ReturnType<typeof setTimeout>;
   /** A resume belongs to one interruption, not the entire download. */
   command: 'idle' | 'cancelling' | symbol;
+  /** Target machine generation when started; a replaced machine cannot resume in place. */
+  generation: number;
+  listed: boolean;
 }
 const live = new Map<string, Live>();
 
@@ -175,7 +179,12 @@ export function startDownload(m: string, paths: string[]): string | undefined {
     speed: 0,
     started: now,
   };
-  const l: Live = { speed: new Speed(), command: 'idle' };
+  const l: Live = {
+    speed: new Speed(),
+    command: 'idle',
+    generation: fileGeneration(m),
+    listed: !!useStore.getState().machines[m],
+  };
   if (conn.connected) waitForStart(id, l);
   live.set(id, l);
   list.add([x]);
@@ -276,8 +285,16 @@ export function resyncDownloads() {
 export async function resumeDownload(x: Download): Promise<void> {
   const l = live.get(x.id);
   if (!l || l.command !== 'idle' || find(x.id)?.status !== 'interrupted') return;
+  if (fileGeneration(x.m) !== l.generation || (l.listed && !useStore.getState().machines[x.m])) {
+    end(x.id, { status: 'failed', error: 'unavailable' });
+    return;
+  }
   const attempt = (l.command = Symbol());
-  const current = () => live.get(x.id) === l && l.command === attempt;
+  const current = () =>
+    live.get(x.id) === l &&
+    l.command === attempt &&
+    fileGeneration(x.m) === l.generation &&
+    (!l.listed || !!useStore.getState().machines[x.m]);
   try {
     if (hostCaps().downloads) {
       conn.send({ t: 'download.watch', ids: [x.id] });

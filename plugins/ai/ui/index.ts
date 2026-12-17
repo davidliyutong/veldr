@@ -4,7 +4,7 @@ import { keyHint } from '@host/keymap';
 import type { PaletteItem, PluginDef } from '@host/contributions';
 import { manifestBase } from '@host/manifest';
 import { dictationAvailable } from './available';
-import { disposeDictation, useDictation } from './dictation';
+import { disposeDictation, hasDictationSession, isDictationLive, useDictation } from './dictation';
 import { BatchReviewButton } from './BatchReview';
 import { CommitButton } from './CommitButton';
 import { bindDiffReviews } from './diffReviews';
@@ -65,16 +65,18 @@ export const aiPlugin: PluginDef = {
   paletteItems(): PaletteItem[] {
     if (!dictationAvailable()) return [];
     const phase = useDictation.getState().phase;
-    const listening = phase === 'connecting' || phase === 'listening';
-    const items: PaletteItem[] = [
-      {
+    if (phase === 'ending') return [];
+    const listening = isDictationLive(phase);
+    const items: PaletteItem[] = [];
+    if (phase !== 'switching') {
+      items.push({
         id: 'ai:dictation',
-        label: t(listening ? 'ai.speech.commandPause' : phase === 'paused' ? 'ai.speech.commandResume' : 'ai.speech.commandStart'),
+        label: t(listening ? 'ai.speech.commandPause' : hasDictationSession(phase) ? 'ai.speech.commandResume' : 'ai.speech.commandStart'),
         hint: keyHint(PUSH_TO_TALK) || undefined,
         run: () => void useDictation.getState().toggle(),
-      },
-    ];
-    if (phase === 'listening' || phase === 'connecting' || phase === 'paused')
+      });
+    }
+    if (hasDictationSession(phase))
       items.push({ id: 'ai:dictation-end', label: t('ai.speech.commandEnd'), run: () => void useDictation.getState().finish() });
     return items;
   },

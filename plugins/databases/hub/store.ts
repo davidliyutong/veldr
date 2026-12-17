@@ -3,7 +3,9 @@
 // Metadata and sealed credentials are separate private files. Treat them as
 // one read: losing even one malformed record on the next save can lose a key.
 import { randomBytes } from 'node:crypto';
+import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { BundleRollbackError, commitBundle, recoverBundle, type BundleEntry } from '../../../backend/shared/host/bundle.ts';
 import { missing, readPrivateJson, sameSig, stat, write, type Sig } from '../../../backend/shared/host/userfile.ts';
 import { z } from '../../../backend/shared/vendor/zod.ts';
 import type { Logger } from '../../../backend/shared/lib/log.ts';
@@ -76,12 +78,17 @@ function hasAnySecret(c: DbCredentials): boolean {
 }
 
 type Versions = Record<'meta' | 'credentials' | 'key', Sig>;
-const signature = (path: string): Sig => (path ? stat(path) : missing);
+const signature = (path: string): Sig => (path ? stat(path, { private: true }) : missing);
 
 function encodeMetadata(catalog: Catalog) {
   const connections = [...catalog.connections.values()].map(({ hasPassword: _, ...meta }) => meta);
   connections.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
   return JSON.stringify({ version: 1, connections }, null, 2) + '\n';
+}
+
+function encodeCredentials(catalog: Catalog) {
+  const entries = Object.fromEntries([...catalog.sealed].sort(([a], [b]) => a.localeCompare(b)));
+  return JSON.stringify({ version: 1, entries }, null, 2) + '\n';
 }
 
 export class ConnectionStore {
@@ -153,16 +160,37 @@ export class ConnectionStore {
     return { connections, sealed };
   }
 
+  #bundleDir(): string | undefined {
+    if (!this.metaFile || !this.credentialsFile) return undefined;
+    const dir = dirname(this.metaFile);
+    return dir === dirname(this.credentialsFile) ? dir : undefined;
+  }
+
   /** Invalidate a pool before it can serve new settings. A failed reload
    * leaves summaries available, but cannot authorize connections or edits. */
   reload(invalidate?: (id: string) => void): boolean {
+    const bundleDir = this.#bundleDir();
+    let recoveryConflict: string | undefined;
+    let recovered = false;
+    if (bundleDir) {
+      const rec = recoverBundle(bundleDir, 'databases');
+      if (rec.status === 'committed') {
+        recovered = true;
+        this.#log('databases: recovered interrupted commit journal');
+      } else if (rec.status === 'aborted') {
+        this.#log(`databases: ${rec.reason}`);
+      } else if (rec.status === 'conflict') {
+        recoveryConflict = rec.reason;
+      }
+    }
     const files = this.#signatures();
-    const changed = !isDeepStrictEqual(files, this.#files);
+    const changed = recovered || Boolean(recoveryConflict) || !isDeepStrictEqual(files, this.#files);
     if (!changed && this.#source) return false;
     const previous = this.#source?.catalog;
     const keyChanged = !files || !this.#files || !sameSig(files.key, this.#files.key);
     if (keyChanged) this.close();
     try {
+      if (recoveryConflict) throw new Fail('corrupt', 500, recoveryConflict);
       if (!files) throw new Fail('corrupt', 500, 'unreadable database configuration');
       const next = this.#load(files);
       this.#verify(files);
@@ -209,22 +237,49 @@ export class ConnectionStore {
     }
 
     const files = { ...this.#files! };
+    const stale = () => new Fail('stale', 409, 'database configuration changed');
     const beforeCommit = () => this.#verify(files);
-    if (this.metaFile) files.meta = write(this.metaFile, encodeMetadata(next), { beforeCommit });
-    try {
-      if (this.credentialsFile) {
-        const entries = Object.fromEntries([...next.sealed].sort(([a], [b]) => a.localeCompare(b)));
-        files.credentials = write(this.credentialsFile, JSON.stringify({ version: 1, entries }, null, 2) + '\n', { beforeCommit });
-      }
-    } catch (err) {
-      if (this.metaFile && sameSig(files.meta, stat(this.metaFile))) {
-        this.#files!.meta = write(this.metaFile, encodeMetadata(current), {
-          beforeCommit: () => {
-            if (!sameSig(files.meta, stat(this.metaFile))) throw err;
+    const bundleDir = this.#bundleDir();
+    if (bundleDir) {
+      try {
+        const bundleEntry = (path: string, data: string, expected: Sig, rollbackData: string): BundleEntry =>
+          expected.exists ? { path, data, expected, private: true, rollbackData } : { path, data, expected, private: true };
+        const [metaSig, credsSig] = commitBundle({
+          dir: bundleDir,
+          bundleId: 'databases',
+          entries: [
+            bundleEntry(this.metaFile, encodeMetadata(next), files.meta, encodeMetadata(current)),
+            bundleEntry(this.credentialsFile, encodeCredentials(next), files.credentials, encodeCredentials(current)),
+          ],
+          beforeCommit,
+          changed: stale,
+          onRollback: (index, sig) => {
+            if (index === 0) this.#files!.meta = sig;
+            else if (index === 1) this.#files!.credentials = sig;
           },
         });
+        files.meta = metaSig!;
+        files.credentials = credsSig!;
+      } catch (err) {
+        if (err instanceof BundleRollbackError) {
+          this.#log(`databases: ${err.message}`);
+          this.#source = { kind: 'blocked', catalog: current, error: new Fail('corrupt', 500, 'incomplete database configuration') };
+          this.#files = undefined;
+        }
+        throw err;
       }
-      throw err;
+    } else {
+      if (this.metaFile) {
+        files.meta = write(this.metaFile, encodeMetadata(next), { expected: files.meta, private: true, beforeCommit, changed: stale });
+      }
+      if (this.credentialsFile) {
+        files.credentials = write(this.credentialsFile, encodeCredentials(next), {
+          expected: files.credentials,
+          private: true,
+          beforeCommit,
+          changed: stale,
+        });
+      }
     }
     this.#source = { kind: 'ready', catalog: next };
     this.#files = files;

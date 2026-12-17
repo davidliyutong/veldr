@@ -13,6 +13,7 @@
 // raw sends a file's bytes of the index or a revision as git prints them,
 // within rawMs.
 import { MAX_HEADER_LINE } from '../../../backend/shared/proto/agentproto/index.ts';
+import { BoundedEventQueue, MAX_WATCH_BACKLOG } from '../../../backend/shared/lib/bounded-event-queue.ts';
 import { writeLine } from '../../../backend/shared/lib/streamio.ts';
 import { untilClosed } from '../../../backend/machine/dispatch.ts';
 import { defineMachine, type ActionContext, type ActionStream, type Handlers } from '../../../backend/machine/feature.ts';
@@ -38,8 +39,6 @@ import { reposBelow, summaries } from './repos.ts';
 import { GIT_TIMING, MAX_RUNS, Slots, execGit, findGit, type GitTiming } from './run.ts';
 import { GitWatchSession, MAX_GIT_WATCHED_DIRS, type RecursiveWatcherFactory } from './watchStream.ts';
 import { change, writeIndex, type WriteIndexHooks } from './write.ts';
-
-const MAX_WATCH_BACKLOG = 1024;
 
 export interface GitMachineOptions {
   timing?: Partial<GitTiming>;
@@ -116,22 +115,21 @@ export function gitMachine(o: GitMachineOptions = {}) {
       },
       watchStream: async (_p, ctx, s) => {
         await s.reply({});
-        let backlog = 0;
-        let chain = Promise.resolve();
-        const stop = () => void s.stream.destroy();
+        const stop = () => {
+          queue.close();
+          s.stream.destroy();
+        };
+        const queue = new BoundedEventQueue<unknown>({
+          maxSize: MAX_WATCH_BACKLOG,
+          send: (ev) => writeLine(s.stream, ev),
+          onOverflow: stop,
+          onError: stop,
+        });
         const session = new GitWatchSession({
           dirs: dirWatches,
           expand: (x) => ctx.expand(x),
           recursiveWatch: o.recursiveWatch,
-          send: (ev) => {
-            if (++backlog > MAX_WATCH_BACKLOG) return stop();
-            chain = chain
-              .then(() => writeLine(s.stream, ev))
-              .then(
-                () => void backlog--,
-                () => void stop(),
-              );
-          },
+          send: (ev) => void queue.enqueue(ev),
         });
         ctx.signal.addEventListener('abort', stop, { once: true });
         try {
@@ -146,6 +144,7 @@ export function gitMachine(o: GitMachineOptions = {}) {
           // Stream ended.
         } finally {
           ctx.signal.removeEventListener('abort', stop);
+          queue.close();
           session.close();
         }
       },

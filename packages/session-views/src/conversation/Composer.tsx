@@ -140,6 +140,7 @@ export const Composer = memo(function Composer({
   activity,
   modelPicker,
   compactOptions,
+  pricingEnabled,
   chat,
   usage,
   queued: chatQueued = NO_QUEUED,
@@ -186,7 +187,7 @@ export const Composer = memo(function Composer({
   const inputs = useInputHistory(historyKey ?? (source.id ? `chat:${source.id}` : `composer:${listId}`));
 
   const [caret, setCaret] = useState(0);
-  const { draft, draftRef, updateDraft, clear } = useComposerDraft({
+  const { draft, draftRef, syncState, updateDraft, retrySave, resolveConflict, clear } = useComposerDraft({
     source,
     inputRef,
     backdropRef,
@@ -317,6 +318,7 @@ export const Composer = memo(function Composer({
     dismissed,
     setDismissed,
     draftRef,
+    live,
     inputRef,
     nextSelection,
     mergeFileChips: attach.mergeFileChips,
@@ -509,6 +511,10 @@ export const Composer = memo(function Composer({
           stateError={stateError}
           handedOff={handedOff}
           unsure={submit.unsure}
+          draftSync={syncState}
+          draft={draft}
+          onRetryDraftSave={retrySave}
+          onResolveDraftConflict={resolveConflict}
           failed={failed}
           onShowWaiting={onShowWaiting}
           onDismissFailed={() => setFailed(undefined)}
@@ -590,6 +596,7 @@ export const Composer = memo(function Composer({
         compactDisabledReason={submit.compactDisabledReason}
         compacting={submit.compacting}
         compactOptions={compactOptions}
+        pricingEnabled={pricingEnabled}
         onSetConfig={setConfig}
         onCompact={(instructions) => {
           void submit.runCompact(instructions);

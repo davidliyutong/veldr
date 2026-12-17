@@ -2,6 +2,7 @@
 // rename, enable, reorder), stored in the machines file, and the states and
 // agent events the pages follow.
 import type { Logger } from '#shared/lib/log.ts';
+import { raceTimeout } from '#shared/lib/process-lifecycle.ts';
 import type { DiagnosticHub } from '../diagnostics/ring.ts';
 import { Fail, unknownMachine } from '../fail.ts';
 import { Machine, type Dialer, type StreamHandler, type Timing } from './machine.ts';
@@ -115,10 +116,8 @@ export class Machines {
     const wait = this.o.removeWaitMs ?? 15_000;
     this.stops.set(m.id, async () => {
       ac.abort();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const late = await Promise.race([tracked.then(() => false), new Promise<boolean>((r) => (timer = setTimeout(() => r(true), wait)))]);
-      clearTimeout(timer);
-      if (late) this.o.logger(`machine ${m.label}: session did not end within ${wait / 1000}s`);
+      const finished = await raceTimeout(tracked, wait, { unref: true });
+      if (!finished) this.o.logger(`machine ${m.label}: session did not end within ${wait / 1000}s`);
     });
   }
 

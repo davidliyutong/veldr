@@ -8,8 +8,6 @@
 // (commandsFor), plugin commands with targets, and plugins' menu items by
 // the kind of object, also before a lazy plugin loads.
 
-import { mountResidents } from '../../plugin-host/platform/resident';
-import { installProgramMenu } from '../../../../plugins/terminals/ui/programMenu';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, isValidElement } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -19,8 +17,10 @@ vi.mock('../../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn(), s
 
 import { useSettings } from '../../core/settings';
 import { useStore } from '../../state/store';
-import type { MachineState } from '../../lib/machine';
-import { FakeHub, settle } from '../fakeTerms';
+import { mountResidents } from '../../plugin-host/platform/resident';
+import { registerTerminalPrograms } from '../../plugin-host/terminals';
+import { FakeHub, machineState, readyMachine, seedMachines, settle } from '../fakeTerms';
+import { layoutOf, termTab, workspaceOf } from '../layoutFixtures';
 import { commandItem, commandsFor } from '../../commands/commandItem';
 import { commandDisabledReason, commandEnabled, runCommand, takesTargets, commandDef } from '../../commands/keymap';
 import { commands } from '../../commands/commands';
@@ -37,24 +37,15 @@ import { t } from '../../i18n';
 
 const W1 = 'w1w1w1w1';
 const W2 = 'w2w2w2w2';
-const layout = () => ({
-  version: 2,
-  workspaces: [
-    {
+const layout = () =>
+  layoutOf([
+    workspaceOf([termTab('p1', { name: 'a' }), termTab('p2', { name: 'b' }), termTab('p3', { name: 'd' })], {
       id: W1,
       name: 'one',
       cwd: '/src',
-      tabs: [
-        { root: { terminal: 'p1' }, focused: 'p1', name: 'a' },
-        { root: { terminal: 'p2' }, focused: 'p2', name: 'b' },
-        { root: { terminal: 'p3' }, focused: 'p3', name: 'd' },
-      ],
-      selected: 0,
-    },
-    { id: W2, name: 'two', cwd: '', tabs: [{ root: { terminal: 'p4' }, focused: 'p4' }], selected: 0 },
-  ],
-  selected: 0,
-});
+    }),
+    workspaceOf([termTab('p4')], { id: W2, name: 'two' }),
+  ]);
 
 const pane = (p: string): ObjectRef[] => [{ kind: 'pane', m: 'm', pane: p }];
 const tab = (...keys: string[]): ObjectRef[] => keys.map((k) => ({ kind: 'tab', m: 'm', ws: W1, tab: k }));
@@ -63,19 +54,23 @@ const iconName = (icon: unknown) => (isValidElement(icon) ? ((icon.type as { dis
 let hub: FakeHub;
 const tabNames = () => hub.layout('m')!.workspaces[0].tabs.map((t) => t.name);
 
-beforeAll(() => mountResidents(installProgramMenu));
+beforeAll(() =>
+  mountResidents((plan) =>
+    registerTerminalPrograms(plan, {
+      menu: () => [],
+      unplaced: () => [],
+      tabIcon: () => null,
+      rename: (m, id) => useStore.getState().setRenaming({ kind: 'pane', m, id, save: () => {} }),
+    }),
+  ),
+);
 beforeEach(async () => {
   clearMulti();
   hub = new FakeHub();
   const term = (a: string, cwd: string) => FakeHub.term(a, { cwd });
   hub.machine('m', [term('p1', '/src'), term('p2', '/work'), term('p3', '/src'), term('p4', '/tmp')], layout());
   hub.install();
-  const s = useStore.getState();
-  s.setMachines([
-    { id: 'm', label: 'm', kind: 'local', status: 'ready' } as unknown as MachineState,
-    { id: 'gpu', label: 'gpu', kind: 'ssh', status: 'connecting' } as unknown as MachineState,
-  ]);
-  s.selectMachine('m');
+  seedMachines([readyMachine('m', { kind: 'local' }), machineState('gpu', { status: 'connecting' })], 'm');
   hub.model.subscribe('m');
   await settle();
 });

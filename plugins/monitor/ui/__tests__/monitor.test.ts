@@ -31,6 +31,7 @@ import {
 import { monitorApi, type Metrics, type ProcessInfo, type VolumesListReply } from '../api';
 import { actOnVolume, fetchMetrics, fetchProcesses, fetchVolumes, sendProcessSignal, subscribeMetrics, useMonitor } from '../state';
 import { MachineHoverMonitor, MonitorStatusItem } from '../StatusItem';
+import { Meter, NetworkInterfaceList, rateScale, ThroughputSparkline } from '../MetricViews';
 import { processNames, TaskManagerPanel } from '../TaskManagerPanel';
 import { terminalFinder } from '../terminals';
 import { APP_NAME } from '@workspace/client-core/brand';
@@ -96,6 +97,14 @@ describe('monitor model', () => {
       ['nvme', 1],
     ]);
     expect(groupByChip(undefined)).toEqual([]);
+  });
+
+  it('scales throughput sparklines across KB/s, MB/s and GB/s', () => {
+    expect(rateScale(0)).toEqual({ ceiling: 1024, unit: 'KB/s' });
+    expect(rateScale(Number.NaN)).toEqual({ ceiling: 1024, unit: 'KB/s' });
+    expect(rateScale(500 * 1024)).toEqual({ ceiling: 500 * 1024, unit: 'KB/s' });
+    expect(rateScale(2 * 1024 ** 2)).toEqual({ ceiling: 2 * 1024 ** 2, unit: 'MB/s' });
+    expect(rateScale(3 * 1024 ** 3)).toEqual({ ceiling: 3 * 1024 ** 3, unit: 'GB/s' });
   });
 
   it('builds a cycle-safe process tree sorted by subtree CPU and preserves ancestors when searching', () => {
@@ -695,6 +704,55 @@ describe('monitor UI components', () => {
     };
     expect(menu(100)).toEqual(expect.arrayContaining([t('monitor.tm.terminateTree', { n: 3 }), t('monitor.tm.killTree', { n: 3 })]));
     expect(menu(300).some((label) => label.includes('Tree'))).toBe(false);
+  });
+
+  it('renders shared MetricViews primitives with clamping, summary filtering, and optional interface limits/totals', async () => {
+    await act(async () =>
+      root.render(
+        createElement(
+          'div',
+          null,
+          createElement(Meter, { pct: 120, color: 'var(--ds-chart-blue)', level: 'hot', small: true }),
+          createElement(ThroughputSparkline, {
+            kind: 'network',
+            history: [
+              { ts: 1, cpu: 10, mem: 20 },
+              { ts: 2, cpu: 12, mem: 22, rx: 1024, tx: 512 },
+            ],
+            showScale: true,
+          }),
+          createElement(ThroughputSparkline, {
+            kind: 'diskIO',
+            history: [
+              { ts: 1, cpu: 10, mem: 20, diskRead: 2 * 1024 ** 2, diskWrite: 1024 ** 2 },
+              { ts: 2, cpu: 12, mem: 22, diskRead: 4 * 1024 ** 2, diskWrite: 512 * 1024 },
+            ],
+            showScale: true,
+          }),
+          createElement(NetworkInterfaceList, {
+            interfaces: [
+              { name: 'eth0', rxBytesPerSec: 2048, txBytesPerSec: 1024, rxBytes: 4096, txBytes: 2048 },
+              { name: 'eth1', rxBytesPerSec: 0, txBytesPerSec: 0, rxBytes: 0, txBytes: 0 },
+            ],
+            limit: 1,
+            showTotals: true,
+            dataAttr: 'popover',
+          }),
+        ),
+      ),
+    );
+    const bar = host.querySelector<HTMLElement>('.monitor-meter.small > i')!;
+    expect(bar.style.width).toBe('100%');
+    expect(bar.style.background).toBe('var(--error)');
+    // Only 1 full network sample (<2) -> omitted; 2 full diskIO samples -> rendered in MB/s with scale.
+    const sparks = host.querySelectorAll('[data-rate-spark]');
+    expect(sparks.length).toBe(1);
+    expect(sparks[0]!.getAttribute('data-rate-unit')).toBe('MB/s');
+    expect(sparks[0]!.textContent).toContain('4.0 MB/s');
+    const ifaces = host.querySelector('[data-monitor-ifaces-popover]')!;
+    expect(ifaces.querySelectorAll('.monitor-iface').length).toBe(1);
+    expect(ifaces.textContent).toContain('eth0');
+    expect(ifaces.textContent).toContain('4.00 KiB / 2.00 KiB');
   });
 });
 

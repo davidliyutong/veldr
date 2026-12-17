@@ -27,10 +27,11 @@ import {
   is7dWindow,
   isMergedAccount,
   mergedValueText,
-  money,
+  missingPrice,
   parseThresholds,
   previewAccounts,
   providerName,
+  spendText,
   STATUS_BAR_PROVIDERS,
   statusBarSelection,
   tightestWindow,
@@ -219,7 +220,12 @@ export function UsageStatusItem() {
     .slice(0, MAX_ACCOUNTS);
   // The email tells apart accounts of one service only.
   const shared = new Set(rows.map((r) => r.account.provider).filter((p, i, all) => all.indexOf(p) !== i));
-  const today = cost ? t('usage.hover.today', { cost: money(costOf(cost.rows, 1)), tokens: tokens(tokensOf(cost.rows, 1)) }) : '';
+  const today = cost
+    ? t('usage.hover.today', {
+        cost: spendText(costOf(cost.rows, 1), missingPrice(cost.rows, 1)),
+        tokens: tokens(tokensOf(cost.rows, 1)),
+      })
+    : '';
   const label_ = t('usage.statusTitle', { what, pct: label });
   return (
     <HoverCard

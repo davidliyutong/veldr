@@ -33,7 +33,7 @@ export interface TextExec {
   model: string;
   /** What it sends leaves this computer. */
   cloud: boolean;
-  /** The pricing table's provider (shared/pricing), '' when unknown. */
+  /** The pricing table's provider (plugins/pricing/shared), '' when unknown. */
   pricing: string;
   invoke: (req: GenerateRequest) => Promise<GenerateResult>;
   lane: ConcurrencyLane;
@@ -107,7 +107,7 @@ export function canFallBack(e: unknown, signal: AbortSignal): boolean {
   return !(e instanceof Fail && NOT_THE_MODELS.has(e.code));
 }
 
-/** The pricing table's provider key (`shared/pricing`), or '' when unknown. */
+/** The pricing table's provider key (`plugins/pricing/shared`), or '' when unknown. */
 export function pricingOf(e: Entry): string {
   if (e.type === 'openai') return 'openai';
   if (e.type === 'anthropic') return 'anthropic';

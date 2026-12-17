@@ -3,10 +3,11 @@
 // turns and notices, every text cut to its limit (in UTF-8 bytes, at a
 // character's start) and marked when it was, no
 // image's data, and at most maxLineEvents events.
+import { RE2JS } from 're2js';
 import { SLUG } from '#shared/lib/brand.ts';
 import { formatRFC3339, parseRFC3339 } from '#shared/lib/times.ts';
 import { Transcript, TranscriptLimits, noticeMethod, type TranscriptEvent } from '#shared/proto/agentproto/index.ts';
-import { Decoder, MAX_LINE_NODES, wellFormed } from './json.ts';
+import { Decoder, MAX_LINE_NODES, valid, wellFormed } from './json.ts';
 
 /** A JSON object as the events are built. */
 export type Obj = Record<string, unknown>;
@@ -115,6 +116,16 @@ export class LineOut {
     if (d) this.at = formatRFC3339(d);
   }
 
+  /** Takes an RFC 3339 string or positive numeric epoch (seconds or ms) for the line's events. */
+  setTimeValue(raw: unknown): void {
+    if (typeof raw === 'string') {
+      this.setTime(raw);
+    } else if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      const ms = raw < 1e12 ? Math.trunc(raw * 1000) : Math.trunc(raw);
+      this.at = formatRFC3339(new Date(ms));
+    }
+  }
+
   /** Decodes a field of an already validated JSON line within the line's budget. */
   decode(raw: string | undefined): { v: unknown; ok: boolean } {
     if (!raw) return { v: null, ok: false };
@@ -174,13 +185,36 @@ export class LineOut {
     return b;
   }
 
-  /** A tool call's output as its content, cut to the limit (marked in u);
-   * undefined for no output. */
-  output(u: Obj, s: string): Obj[] | undefined {
-    if (s === '') return undefined;
-    const [t, cut] = cutMiddle(s, this.lim.tool);
+  /** An ACP message or thought chunk update, its text cut to the limit (marked in the update). */
+  chunk(kind: 'agent_message_chunk' | 'agent_thought_chunk', text: string, messageId = ''): Obj {
+    const [s, cut] = this.text(text);
+    const u: Obj = { sessionUpdate: kind, content: { type: 'text', text: s } };
+    if (messageId !== '') u.messageId = messageId;
     if (cut) setMeta(u, 'truncated', true);
-    return [{ type: 'content', content: { type: 'text', text: t } }];
+    return u;
+  }
+
+  /** A tool call's output as its content, cut to the limit (marked in u),
+   * followed by up to MAX_ITEMS image placeholders; undefined when empty. */
+  output(u: Obj, s: string, images = 0): Obj[] | undefined {
+    let content: Obj[] | undefined;
+    if (s !== '') {
+      const [t, cut] = cutMiddle(s, this.lim.tool);
+      if (cut) setMeta(u, 'truncated', true);
+      content = [{ type: 'content', content: { type: 'text', text: t } }];
+    }
+    for (let i = 0; i < Math.min(images, MAX_ITEMS); i++) {
+      (content ??= []).push({ type: 'content', content: imageBlock() });
+    }
+    return content;
+  }
+
+  /** Cuts raw tool output to a bounded sample, strips ANSI escape sequences,
+   * and builds the tool call's content blocks (plus optional image placeholders). */
+  plainOutput(u: Obj, s: string, images = 0): Obj[] | undefined {
+    const [sample, cut] = cutMiddle(s, this.lim.tool * 4);
+    if (cut) setMeta(u, 'truncated', true);
+    return this.output(u, plain(sample), images);
   }
 
   /** v bounded for an event (marked in u when cut). */
@@ -248,7 +282,96 @@ export function cutMiddle(s: string, n: number): [string, boolean] {
   return [head + ELISION + dec.decode(b.subarray(j)), true];
 }
 
-const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
+export const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
+export const asObj = (v: unknown): Obj | null => (isObj(v) ? v : null);
+export const asArr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+export const sval = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+/** The first of m's members that is present and neither null nor undefined. */
+export function first(m: Obj | null, ...keys: string[]): unknown {
+  if (!m) return undefined;
+  for (const k of keys) if (Object.hasOwn(m, k) && m[k] !== null && m[k] !== undefined) return m[k];
+  return undefined;
+}
+
+/** First non-empty trimmed string among `keys` in `input` cut to MAX_TITLE,
+ * else `fallback` (also cut to MAX_TITLE unless `cutFallback` is false). */
+export function pickTitle(input: Obj, keys: readonly string[], fallback: string, cutFallback = true): string {
+  for (const k of keys) {
+    const s = sval(input[k]).trim();
+    if (s !== '') return cutText(s, MAX_TITLE)[0];
+  }
+  return cutFallback ? cutText(fallback, MAX_TITLE)[0] : fallback;
+}
+
+/** Validates and decodes one JSONL line as an object within o's node budget;
+ * increments o.unknown and returns null on invalid JSON or non-object values. */
+export function decodeLineObject(line: string, o: LineOut): Obj | null {
+  if (!valid(line)) {
+    o.unknown++;
+    return null;
+  }
+  const { v, ok } = o.decode(line);
+  const obj = asObj(v);
+  if (!ok || !obj) {
+    o.unknown++;
+    return null;
+  }
+  return obj;
+}
+
+/** Runs a single-line transcript parser standalone and returns its events and unknown count. */
+export function runLineFrame(
+  line: string,
+  lim: Limits | undefined,
+  parse: (trimmed: string, o: LineOut) => void,
+): { events: TranscriptEvent[]; unknown: number } {
+  const o = new LineOut(bounds(lim));
+  const trimmed = line.trim();
+  if (trimmed.length > 0) parse(trimmed, o);
+  if (o.over) o.unknown++;
+  return { events: o.made.map((m) => m.ev), unknown: o.unknown };
+}
+
+/** The entries of an ACP plan update from a list of items whose text is in `key`;
+ * undefined when `items` is not an array. */
+export function planEntries(items: unknown, key: string, o: LineOut): Obj[] | undefined {
+  if (!Array.isArray(items)) return undefined;
+  const entries: Obj[] = [];
+  for (const it of items.slice(0, MAX_ITEMS)) {
+    const m = asObj(it);
+    if (!m) continue;
+    let status = sval(m.status);
+    if (!['pending', 'in_progress', 'completed'].includes(status)) status = 'pending';
+    if (m.completed === true) status = 'completed';
+    let priority = sval(m.priority);
+    if (!['high', 'medium', 'low'].includes(priority)) priority = 'medium';
+    entries.push({ content: o.text(sval(m[key]))[0], status, priority });
+  }
+  return entries;
+}
+
+/** Terminal escape sequences (CSI, OSC), as RE2 reads them. */
+const ANSI = RE2JS.compile('\\x1b\\[[0-9;?]*[ -/]*[@-~]|\\x1b\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)');
+
+/** s without terminal escape sequences. */
+export function plain(s: string): string {
+  return s.includes('\x1b') ? ANSI.matcher(s).replaceAll('') : s;
+}
+
+/** The exit code an error result states: Claude Code's "Exit code N", and
+ * "Exit code: N" and "Process exited with code N" (RE2: \s is ASCII space,
+ * $ ends a line only at "\n"). */
+const EXIT_CODE = RE2JS.compile('(?m)^(?:Error: )?(?:Exit code:? |Process exited with code )(-?\\d+)\\s*$');
+
+/** The exit code the first lines of a command's output state; null for none. */
+export function exitCode(s: string): number | null {
+  const [head] = cutText(s, 512);
+  const m = EXIT_CODE.matcher(head);
+  if (!m.find()) return null;
+  const n = Number(m.group(1));
+  return Number.isSafeInteger(n) && n >= -(2 ** 63) && n < 2 ** 63 ? n : null;
+}
 
 /** A copy of a decoded value with strings cut to text bytes, arrays to
  * MAX_ITEMS items and nothing deeper than MAX_DEPTH; whether anything was

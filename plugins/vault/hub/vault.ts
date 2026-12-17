@@ -1,17 +1,13 @@
 // The vault's hub side: the store (store.ts) behind the pages' routes
-// (hub.ts) and the requests of the MCP servers on machines (op vault).
+// (index.ts) and the requests of the MCP servers on machines (op vault).
 //
-// One gate stands before everything that reads a value or lets one be read,
-// for every caller, the hub host's own programs included: a machine's MCP
-// server gets a value only for a variable that lists it, with the user's
-// approval, or for an app the user exempted there; the pages' approvals,
-// reveals and changes need a vault session, which a page gets only with the
-// passphrase or an authenticator's proof, so a program that calls the
-// hub's API cannot approve its own request or read a value. A lock forgets
-// the key; the passphrase, or an authenticator that keeps it wrapped,
-// unlocks again. docs/features/30-variable-vault.md has the design.
+// Once unlocked (with the master passphrase or a registered biometric unlock
+// entry), paired clients and machines can use the vault directly until it
+// locks (manually or after vault.autoLock of inactivity). Every value release
+// commits a durable access log record first (failing closed on log failure).
+// docs/features/30-variable-vault.md has the design.
 import { SerialQueue } from '../../../backend/shared/lib/wait.ts';
-import { Answer, SESSION_HEADER, VaultCode, type AutoLock, type VaultRequest as PendingRequest } from '../shared/contract.ts';
+import { VaultCode, type AutoLock } from '../shared/contract.ts';
 import { performance } from 'node:perf_hooks';
 import { dirname, basename, join } from 'node:path';
 import { Fail } from '../../../backend/kernel/fail.ts';
@@ -31,14 +27,11 @@ import {
   addDesktop,
   auditRemoved,
   auditRemovedSince,
-  checkProof,
-  checkProofWith,
   desktopCan,
   desktopEntries,
   desktopVerifier,
   dropAuthenticator,
   guardState,
-  markUsed,
   nonceSessionKey,
   nonceSessionMatches,
   originOf,
@@ -46,22 +39,19 @@ import {
   unlockState,
   unlockWith,
 } from './ops/proof.ts';
-import { PendingRequests } from './ops/requests.ts';
+import { serveAgentRequest } from './ops/requests.ts';
 import { sshSecrets, type SSHSecrets } from './ops/ssh.ts';
 import {
   LOCK_CHECK_EVERY,
   ProofError,
-  route,
   shorter,
-  type Fresh,
-  type ProofBody,
   type UnlockBody,
   type UnlockResult,
   type VaultHost,
   type VaultOptions,
   type WorkspaceEnvResult,
 } from './ops/types.ts';
-import { MODE_PASSPHRASE, OpenError, Store, type Authenticator, type StoreVerifier, type Window } from './store.ts';
+import { MODE_PASSPHRASE, OpenError, Store, type Authenticator, type Window } from './store.ts';
 import type { UnlockEntry } from './unlock.ts';
 
 export {
@@ -72,7 +62,6 @@ export {
   ProofError,
   proofError,
   shorter,
-  type Fresh,
   type ProofBody,
   type UnlockBody,
   type UnlockResult,
@@ -85,11 +74,9 @@ export class Vault {
   readonly o: VaultOptions;
   readonly desktop: Desktop | undefined;
   readonly gate: Gate;
-  /** Installing or dropping the key is one step with its sessions: an
-   * unlock and the session it opens, a lock and the end of every session. */
+  /** Serializes installing or dropping the master key with unlock/enroll steps. */
   readonly keyMu = new SerialQueue();
   readonly #host: VaultHost;
-  readonly #requests: PendingRequests;
   readonly #access: AccessRecorder;
   #store: Store | undefined;
   #alog: WorkerAccessLog | undefined;
@@ -121,7 +108,6 @@ export class Vault {
       now: () => this.now(),
       open: () => this.open(),
       accessLog: () => this.accessLog(),
-      approvalTimeout: () => this.approvalTimeout(),
       passphraseDays: () => this.passphraseDays(),
       runLimits: () => this.runLimits(),
       changed: () => this.changed(),
@@ -134,7 +120,6 @@ export class Vault {
         this.#secretDisposers.add(defaultRedactor.register(value, tag));
       },
     };
-    this.#requests = new PendingRequests(this.#host);
     this.#access = new AccessRecorder(this.#host);
   }
 
@@ -168,6 +153,13 @@ export class Vault {
     return this.#store;
   }
 
+  /** Throws 409 no_passphrase or 409 vault_locked when the store is not unlocked. */
+  requireUnlocked(s: Store): void {
+    const st = s.status();
+    if (st.mode !== MODE_PASSPHRASE) throw new Fail('no_passphrase', 409, 'the vault has no passphrase yet');
+    if (st.locked) throw new Fail('vault_locked', 409, 'the vault is locked');
+  }
+
   accessLog(): WorkerAccessLog {
     this.#alog ??= new WorkerAccessLog({ db: hubDBBeside(this.path()), logger: this.ctx.logger, ...this.o.accessLog });
     return this.#alog;
@@ -183,17 +175,6 @@ export class Vault {
       // not a setting of these settings
     }
     return Math.min(Math.max(v, lo), hi);
-  }
-
-  approvalTimeout(): number {
-    return this.o.approvalTimeoutMs ?? this.#setting('vault.approvalTimeout', 60, 10, 600) * 1000;
-  }
-
-  sessionLimits(): { idle: number; most: number } {
-    return {
-      idle: this.#setting('vault.sessionIdle', 30, 1, 240) * 60_000,
-      most: this.#setting('vault.sessionMax', 12, 1, 24) * 3600_000,
-    };
   }
 
   /** vault.passphraseDays: the store takes at most the days it sealed with
@@ -254,29 +235,7 @@ export class Vault {
     this.ctx.audit.log(c ? c.var.who : null, event, fields);
   }
 
-  // ---- sessions and the gate
-
-  sessionKind(c: Ctx, use: boolean): { open: boolean; byProof: boolean } {
-    const r = this.gate.session(c.req.header(SESSION_HEADER) ?? '', this.sessionLimits(), use);
-    if (r.open && use) this.touch();
-    return r;
-  }
-
-  newSession(epoch: number, byProof: boolean): string {
-    return this.gate.open(epoch, this.sessionLimits(), byProof);
-  }
-
-  refuseSession(c: Ctx): never {
-    this.audit(c, 'denied.vault_session', { route: route(c) });
-    throw new Fail(VaultCode.Session, 401, "the vault's passphrase is needed (a vault session)");
-  }
-
-  /** A request that needs a session the passphrase opened. */
-  refusePassphraseSession(c: Ctx, open: boolean): never {
-    if (!open) this.refuseSession(c);
-    this.audit(c, 'denied.vault_passphrase', { route: route(c) });
-    throw new Fail(VaultCode.Passphrase, 401, "this needs a session opened with the vault's passphrase");
-  }
+  // ---- brute-force backoff and proof refusal
 
   /** Reserves a passphrase check, or refuses with 429: wait after wrong
    * passphrases, busy while another check runs. Every reservation ends
@@ -293,9 +252,8 @@ export class Vault {
     this.gate.tried(!e, isCode(e, wrongCode), this.now().getTime());
   }
 
-  /** Checks a passphrase a request brought, which starts the window again
-   * (of an unlocked vault), sealing this unlock's auto-lock with it;
-   * slowed down as every check. */
+  /** Checks a passphrase a request brought (for authenticator enrollment),
+   * which refreshes the biometric window and is slowed down as every check. */
   async passphraseChecked(c: Ctx, s: Store, passphrase: string): Promise<void> {
     this.slowDown(c);
     let e: unknown = null;
@@ -308,92 +266,11 @@ export class Vault {
     if (e) throw e;
   }
 
-  async passphraseCheckedWith(c: Ctx, sv: StoreVerifier, passphrase: string): Promise<void> {
-    this.slowDown(c);
-    let e: unknown = null;
-    try {
-      await sv.verifyPassphrase(passphrase, this.window(this.autoLockAfter()));
-    } catch (x) {
-      e = x;
-    }
-    this.tried(e);
-    if (e) throw e;
-  }
-
-  /** Whether every Allow is verified: the guard's rule, or a guard that
-   * does not open (which cannot say the rule is off). */
-  async strict(s: Store): Promise<boolean> {
-    try {
-      return !!(await s.guard()).verifyEachAllow;
-    } catch (e) {
-      return !isCode(e, 'vault_locked') && !isCode(e, 'no_passphrase');
-    }
-  }
-
-  needFresh(c: Ctx): never {
-    this.audit(c, 'denied.vault_proof', { route: route(c) });
-    throw new Fail(VaultCode.Proof, 401, "every Allow is verified: an authenticator's proof or the vault's passphrase is needed");
-  }
-
   /** A proof that does not hold (a store's error as it is). */
   refuseProof(c: Ctx, e: unknown, p: Purpose): never {
     this.audit(c, 'vault.proved', { ok: false, for: p.for });
     if (!(e instanceof ProofError)) throw e;
     throw new Fail(VaultCode.Proof, 401, "the proof does not hold; the vault's passphrase works");
-  }
-
-  /** What f brings for want: false when nothing; a refusal is thrown. */
-  async verified(c: Ctx, s: Store, f: Fresh, want: Purpose): Promise<boolean> {
-    if (f.proof) {
-      let kind: string;
-      try {
-        kind = await this.checkProof(c, s, f.proof, want);
-      } catch (e) {
-        this.refuseProof(c, e, want);
-      }
-      this.audit(c, 'vault.proved', { ok: true, for: want.for, kind });
-      this.touch();
-      return true;
-    }
-    if (f.passphrase) {
-      const st = s.status();
-      if (st.mode !== MODE_PASSPHRASE || st.locked) throw new VaultError('vault_locked', 'the vault is locked');
-      await this.passphraseChecked(c, s, f.passphrase);
-      this.touch();
-      return true;
-    }
-    return false;
-  }
-
-  /** Lock-held variant of verified() for atomic policy checks inside Store.#mu. */
-  async verifiedWith(c: Ctx, sv: StoreVerifier, f: Fresh, want: Purpose): Promise<boolean> {
-    if (f.proof) {
-      let kind: string;
-      try {
-        kind = await this.checkProofWith(c, sv, f.proof, want);
-      } catch (e) {
-        this.refuseProof(c, e, want);
-      }
-      this.audit(c, 'vault.proved', { ok: true, for: want.for, kind });
-      this.touch();
-      return true;
-    }
-    if (f.passphrase) {
-      const st = sv.status();
-      if (st.mode !== MODE_PASSPHRASE || st.locked) throw new VaultError('vault_locked', 'the vault is locked');
-      await this.passphraseCheckedWith(c, sv, f.passphrase);
-      this.touch();
-      return true;
-    }
-    return false;
-  }
-
-  /** The passphrase again with a request that lets more out than a session
-   * decides alone: none is 403 passphrase_required. */
-  async passphraseAgain(c: Ctx, s: Store, passphrase: string | null | undefined): Promise<void> {
-    if (await this.verified(c, s, { passphrase }, { for: '' })) return;
-    this.audit(c, 'denied.passphrase_required', { route: route(c) });
-    throw new Fail('passphrase_required', 403, "this needs the vault's passphrase with the request");
   }
 
   // ---- proofs and authenticators
@@ -418,20 +295,8 @@ export class Vault {
     return desktopCan(this.#host, c);
   }
 
-  checkProof(c: Ctx, s: Store, pb: ProofBody, want: Purpose): Promise<string> {
-    return checkProof(this.#host, c, s, pb, want);
-  }
-
-  checkProofWith(c: Ctx, sv: StoreVerifier, pb: ProofBody, want: Purpose): Promise<string> {
-    return checkProofWith(this.#host, c, sv, pb, want);
-  }
-
-  used(s: Store, id: string, count?: number): Promise<void> {
-    return markUsed(this.#host, s, id, count);
-  }
-
-  guardState(c: Ctx, s: Store, full: boolean): Promise<Record<string, unknown> | null> {
-    return guardState(this.#host, c, s, full);
+  guardState(c: Ctx, s: Store): Promise<Record<string, unknown> | null> {
+    return guardState(this.#host, c, s);
   }
 
   unlockState(c: Ctx, s: Store): { ways: string[]; due: string } {
@@ -459,17 +324,17 @@ export class Vault {
     this.#secretDisposers.clear();
   }
 
-  /** Locks the vault, with the key's lock held: the key, every session and
-   * nonce, and the unlock's cap go. */
+  /** Locks the vault, with the key's lock held: the key, every nonce, and
+   * the unlock's cap go. */
   async lockStore(s: Store): Promise<void> {
     await s.lock();
-    this.gate.endAll();
+    this.gate.clearNonces();
     this.#clearReleasedSecrets();
     this.#lockCap = undefined;
   }
 
-  // ---- the automatic lock: a use is an unlock, a page's action through
-  // the gate, a value released to a machine; lists and refusals are not.
+  // ---- the automatic lock: a use is an unlock, a page's mutating or release
+  // action, or a value released to a machine; lists and refusals are not.
 
   touch(): void {
     this.#lastUse = this.gate.at();
@@ -556,20 +421,7 @@ export class Vault {
   // ---- the requests of machines
 
   serveAgent(machine: string, conn: AgentStream, h: Header): Promise<void> {
-    return this.#requests.serveAgent(machine, conn, h);
-  }
-
-  answerRequest(id: string, answer: string): PendingRequest | undefined {
-    const decision = Object.values(Answer).find((candidate) => candidate === answer);
-    return decision && this.#requests.answerRequest(id, decision);
-  }
-
-  pendingRequest(id: string): PendingRequest | undefined {
-    return this.#requests.pendingRequest(id);
-  }
-
-  pending(): PendingRequest[] {
-    return this.#requests.pending();
+    return serveAgentRequest(this.#host, machine, conn, h);
   }
 
   // ---- the access log, audit and workspace env
@@ -610,17 +462,15 @@ export class Vault {
     return sshSecrets(this.#host);
   }
 
-  // ---- a removed machine: an id that comes back asks again
+  // ---- a removed machine: clear its workspace links and saved ssh secrets
 
   forgetMachine(id: string): Promise<void> {
-    this.#requests.cancel(id);
     return forgetMachine(this.#host, id);
   }
 
   /** Ends the timers (the hub stops). */
   async stop(): Promise<void> {
     this.#stopped = true;
-    this.#requests.cancel();
     this.#disposeVerifyKey?.();
     this.#disposeVerifyKey = undefined;
     this.#clearReleasedSecrets();

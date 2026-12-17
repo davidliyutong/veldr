@@ -995,3 +995,41 @@ test('browser vibrancy isolates each guest document only while glass is enabled'
   glass.setEnabled(true);
   assert.equal(inserted.length, 2);
 });
+
+test('clearPartitionData tracks sessions for later clearProfile, clearProfile propagates failure, and recreated profile updates UA', async () => {
+  const f = await createFixture(['work'], {
+    apps: [{ id: 'a1', url: 'https://a.example.com/', profile: 'work', userAgent: 'embedded' }],
+  });
+
+  // Clearing partition data without opening a view still registers the session so clearProfile clears it.
+  assert.equal(await f.host.clearPartitionData('work'), true);
+  const workSes = f.sessions.get('persist:profile-work')!;
+  assert.equal(workSes.storageCleared, 1);
+  assert.equal(workSes.cacheCleared, 1);
+
+  // If clearStorageData fails, clearProfile returns false and keeps the session tracked for retry.
+  workSes.clearStorageData = async () => {
+    throw new Error('locked');
+  };
+  assert.equal(await f.host.clearProfile('work'), false);
+  assert.equal(workSes.cacheCleared, 2);
+
+  // Retry succeeds and untracks the session; a subsequent clearProfile with no tracked session is a no-op returning true.
+  workSes.clearStorageData = async () => {
+    workSes.storageCleared++;
+  };
+  assert.equal(await f.host.clearProfile('work'), true);
+  assert.equal(workSes.storageCleared, 2);
+  assert.equal(workSes.cacheCleared, 3);
+  assert.equal(await f.host.clearProfile('work'), true);
+  assert.equal(workSes.storageCleared, 2, 'does not re-clear untracked session');
+
+  // Reconfiguring a previously configured session after profile recreation with a new UA mode updates its UA.
+  f.host.configureSession('persist:profile-work');
+  assert.equal(workSes.getUserAgent(), f.host.userAgentFor('embedded'));
+  assert.equal(await f.host.clearProfile('work'), true);
+  f.setApps([]);
+  await f.profiles.sync();
+  f.host.configureSession('persist:profile-work');
+  assert.equal(workSes.getUserAgent(), f.host.userAgentFor('standard'));
+});

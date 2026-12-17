@@ -118,3 +118,113 @@ test('an offline import cannot hide recoverable programs or replace a known layo
     store.close();
   }
 });
+
+test('retry after a failed stop preserves layout version on identical state and keeps addresses strictly monotonic across edits', () => {
+  const path = join(tempDir('core-retry-'), 'state.db');
+
+  // First attempt writes layout + watermark + fingerprint.
+  let store = TermcoreStore.open(path);
+  try {
+    expect(store.importLegacyLayout(layout, ['t13'], undefined, 'fp-1')).toBe(61);
+    expect(store.getDoc('layout')).toMatchObject({ value: layout, version: 1 });
+  } finally {
+    store.close();
+  }
+
+  // Case A: identical retry after failed stop keeps version 1 and watermark 61.
+  store = TermcoreStore.open(path);
+  try {
+    store.verifyLegacyImport('fp-1', layout, 61);
+    expect(store.importLegacyLayout(layout, ['t13'], undefined, 'fp-1')).toBe(61);
+    expect(store.getDoc('layout')).toMatchObject({ value: layout, version: 1 });
+  } finally {
+    store.close();
+  }
+  store = TermcoreStore.open(path);
+  try {
+    store.verifyLegacyImport('fp-1', layout, 61);
+  } finally {
+    store.close();
+  }
+
+  // Case B: legacy core stayed alive, ran t950 and updated layout, then drained again.
+  const editedLayout = { version: 2, workspaces: [{ id: 'w', tabs: [{ root: { terminal: 't80' } }] }] };
+  store = TermcoreStore.open(path);
+  try {
+    expect(store.importLegacyLayout(editedLayout, ['t950'], undefined, 'fp-2')).toBe(950);
+    expect(store.getDoc('layout')).toMatchObject({ value: editedLayout, version: 2 });
+  } finally {
+    store.close();
+  }
+  store = TermcoreStore.open(path);
+  try {
+    store.verifyLegacyImport('fp-2', editedLayout, 950);
+  } finally {
+    store.close();
+  }
+
+  // Case C: subsequent retry with lower addresses cannot move the watermark backward.
+  const smallerLayout = { version: 2, workspaces: [{ id: 'w', tabs: [{ root: { terminal: 't10' } }] }] };
+  store = TermcoreStore.open(path);
+  try {
+    expect(store.importLegacyLayout(smallerLayout, ['t5'], undefined, 'fp-3')).toBe(950);
+    expect(store.getDoc('layout')).toMatchObject({ value: smallerLayout, version: 3 });
+  } finally {
+    store.close();
+  }
+  store = TermcoreStore.open(path);
+  try {
+    store.verifyLegacyImport('fp-3', smallerLayout, 950);
+    expect(store.nextAddress()).toBe('t951');
+    expect(store.nextAddress()).toBe('t952');
+  } finally {
+    store.close();
+  }
+});
+
+test('verifyLegacyImport rejects layout, version, watermark, and fingerprint mismatches', () => {
+  const path = join(tempDir('core-verify-'), 'state.db');
+  const store = TermcoreStore.open(path);
+  try {
+    expect(store.importLegacyLayout(layout, ['t13'], undefined, 'fp-ok')).toBe(61);
+  } finally {
+    store.close();
+  }
+
+  const checkOpen = (fn: (s: TermcoreStore) => void) => {
+    const s = TermcoreStore.open(path);
+    try {
+      fn(s);
+    } finally {
+      s.close();
+    }
+  };
+
+  checkOpen((s) => {
+    s.verifyLegacyImport('fp-ok', layout, 61);
+    expect(() => s.verifyLegacyImport('fp-wrong', layout, 61)).toThrow('legacy import verification failed');
+    expect(() => s.verifyLegacyImport('', layout, 61)).toThrow('legacy import verification failed');
+    expect(() => s.verifyLegacyImport('fp-ok', { version: 2, workspaces: [] }, 61)).toThrow('legacy import verification failed');
+    expect(() => s.verifyLegacyImport('fp-ok', layout, 60)).toThrow('legacy import verification failed');
+    expect(() => s.verifyLegacyImport('fp-ok', layout, 62)).toThrow('legacy import verification failed');
+  });
+
+  const tamper = (sql: string, ...args: (string | number)[]) => {
+    const db = new DatabaseSync(path);
+    try {
+      db.prepare(sql).run(...args);
+    } finally {
+      db.close();
+    }
+  };
+
+  tamper("UPDATE docs SET version = 0 WHERE name = 'layout'");
+  checkOpen((s) => expect(() => s.verifyLegacyImport('fp-ok', layout, 61)).toThrow('legacy import verification failed'));
+
+  tamper("UPDATE docs SET version = 1, value = '{corrupt' WHERE name = 'layout'");
+  checkOpen((s) => expect(() => s.verifyLegacyImport('fp-ok', layout, 61)).toThrow('legacy import verification failed'));
+
+  tamper("UPDATE docs SET value = ? WHERE name = 'layout'", JSON.stringify(layout));
+  tamper("UPDATE meta SET value = 'tampered' WHERE key = 'legacy_import_v1'");
+  checkOpen((s) => expect(() => s.verifyLegacyImport('fp-ok', layout, 61)).toThrow('legacy import verification failed'));
+});

@@ -9,12 +9,49 @@ import { Notice, noticeMethod } from '../../../../backend/shared/proto/agentprot
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import type { Adapter, PromptParams, Session, Sink, StartParams } from '../adapter.ts';
 import type { AgentProcess } from '../agentproc.ts';
+import { SessionLifecycle } from '../session-lifecycle.ts';
 import { failure, object, PiRpc, type Frame } from './rpc.ts';
 
 const unsupported = async (): Promise<never> => {
   throw failure(chat.Code.Unsupported);
 };
 const STOP = { grace: 2000, term: 5000 };
+
+/** Mutually exclusive single-turn phases of a Pi session. */
+export type PiTurn =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'running'; readonly stopReason: string; readonly message: string }
+  | { readonly kind: 'cancelling'; readonly message: string };
+
+const IDLE_PI_TURN: Extract<PiTurn, { kind: 'idle' }> = { kind: 'idle' };
+
+export function createPiTurn(): PiTurn {
+  return IDLE_PI_TURN;
+}
+
+export function beginPiTurn(message: string = randomUUID()): Extract<PiTurn, { kind: 'running' }> {
+  return { kind: 'running', stopReason: 'end_turn', message };
+}
+
+export function rotatePiTurnMessage(turn: PiTurn, message: string = randomUUID()): PiTurn {
+  if (turn.kind === 'idle') return turn;
+  return { ...turn, message };
+}
+
+export function notePiTurnStopReason(turn: PiTurn, stopReason: string): PiTurn {
+  if (turn.kind !== 'running') return turn;
+  return { ...turn, stopReason };
+}
+
+export function beginPiTurnCancel(turn: PiTurn): PiTurn {
+  if (turn.kind !== 'running') return turn;
+  return { kind: 'cancelling', message: turn.message };
+}
+
+export function finishPiTurn(turn: PiTurn): { readonly next: Extract<PiTurn, { kind: 'idle' }>; readonly reason: string } | null {
+  if (turn.kind === 'idle') return null;
+  return { next: IDLE_PI_TURN, reason: turn.kind === 'cancelling' ? 'cancelled' : turn.stopReason };
+}
 
 class PiSession implements Session {
   readonly pid: number;
@@ -25,11 +62,8 @@ class PiSession implements Session {
   private readonly log: StartParams['logger'];
   private readonly unknown = new Set<string>();
   private readonly bridge?: ReturnType<typeof installBridge>;
-  private closing = false;
-  private active = false;
-  private cancelling = false;
-  private stopReason = 'end_turn';
-  private message = randomUUID();
+  private readonly session = new SessionLifecycle();
+  private turn: PiTurn = createPiTurn();
 
   constructor(proc: AgentProcess, p: StartParams, sink: Sink, release: () => Promise<void>, bridge?: ReturnType<typeof installBridge>) {
     this.bridge = bridge;
@@ -41,22 +75,22 @@ class PiSession implements Session {
     this.done = this.rpc.closed.then(async (err) => {
       await proc.stop(STOP);
       await release().catch(() => this.log('Pi: failed to close session file'));
-      return this.closing ? undefined : err;
+      return this.session.finish(err).error;
     });
     // A descendant may still hold the pipe after the process itself exits.
     void proc.exited.then(() => proc.stop(STOP)).then(() => this.rpc.close());
   }
 
   private finish(code?: string) {
-    if (!this.active) return;
-    this.active = false;
-    const reason = this.cancelling ? 'cancelled' : this.stopReason;
-    if (code || reason === 'error') this.sink.event({ t: 'turn', state: 'error', error: failure(code ?? chat.Code.Failed).error });
-    else this.sink.event({ t: 'turn', state: 'end', stopReason: reason });
+    const ended = finishPiTurn(this.turn);
+    if (!ended) return;
+    this.turn = ended.next;
+    if (code || ended.reason === 'error') this.sink.event({ t: 'turn', state: 'error', error: failure(code ?? chat.Code.Failed).error });
+    else this.sink.event({ t: 'turn', state: 'end', stopReason: ended.reason });
   }
 
   private event(f: Frame) {
-    if (!this.active || this.closing) return;
+    if (this.turn.kind === 'idle' || this.session.isStopping) return;
     switch (f.type) {
       case 'agent_start':
       case 'turn_start':
@@ -66,7 +100,7 @@ class PiSession implements Session {
       case 'tool_execution_end':
         return;
       case 'message_start':
-        this.message = randomUUID();
+        this.turn = rotatePiTurnMessage(this.turn);
         return;
       case 'message_update': {
         const delta = f.assistantMessageEvent;
@@ -77,7 +111,7 @@ class PiSession implements Session {
         this.sink.event({
           t: 'update',
           live: true,
-          item: this.message + '-' + i,
+          item: this.turn.message + '-' + i,
           update: {
             sessionUpdate: delta.type === 'text_delta' ? 'agent_message_chunk' : 'agent_thought_chunk',
             content: out.textBlock(delta.delta),
@@ -88,10 +122,11 @@ class PiSession implements Session {
       case 'message_end': {
         const msg = f.message;
         if (!object(msg) || !(msg.role === 'assistant' || msg.role === 'toolResult')) return;
+        const msgId = this.turn.message;
         const out = new LineOut(bounds());
         piMessage(msg, out);
-        if (msg.role === 'assistant')
-          this.stopReason =
+        if (msg.role === 'assistant') {
+          const reason =
             msg.stopReason === 'error'
               ? 'error'
               : msg.stopReason === 'aborted'
@@ -99,15 +134,17 @@ class PiSession implements Session {
                 : msg.stopReason === 'length'
                   ? 'max_tokens'
                   : 'end_turn';
+          this.turn = notePiTurnStopReason(this.turn, reason);
+        }
         for (const [i, { ev }] of out.made.entries()) {
           if (ev.t !== 'update' || !object(ev.update)) continue;
-          const item = typeof ev.update.toolCallId === 'string' ? ev.update.toolCallId : this.message + '-' + i;
+          const item = typeof ev.update.toolCallId === 'string' ? ev.update.toolCallId : msgId + '-' + i;
           this.sink.event({ t: 'update', item, update: ev.update });
         }
         return;
       }
       case 'agent_end':
-        if (f.willRetry !== true || this.cancelling) this.finish();
+        if (f.willRetry !== true || this.turn.kind === 'cancelling') this.finish();
         return;
       default: {
         if (typeof f.type === 'string' && /^[a-z_]{1,64}$/.test(f.type) && this.unknown.size < 64 && !this.unknown.has(f.type)) {
@@ -120,8 +157,8 @@ class PiSession implements Session {
 
   async prompt(p: PromptParams, signal: AbortSignal) {
     signal.throwIfAborted();
-    if (this.active) throw failure(chat.Code.Busy);
-    if (this.closing) throw failure(chat.Code.Ended);
+    if (this.turn.kind !== 'idle') throw failure(chat.Code.Busy);
+    if (this.session.isStopping) throw failure(chat.Code.Ended);
     try {
       this.bridge?.verify();
     } catch (e) {
@@ -136,9 +173,7 @@ class PiSession implements Session {
       .join('\n');
     const message = p.handoffContext ? p.handoffContext + '\n\n' + text : text;
     if (!p.recorded) this.sink.event({ t: 'user', content: p.content, clientId: p.clientId });
-    this.active = true;
-    this.cancelling = false;
-    this.stopReason = 'end_turn';
+    this.turn = beginPiTurn();
     this.sink.event({ t: 'turn', state: 'start' });
     try {
       const data = await this.rpc.call('prompt', { message }, signal);
@@ -151,8 +186,8 @@ class PiSession implements Session {
     }
   }
   async cancel(signal: AbortSignal) {
-    if (!this.active) return;
-    this.cancelling = true;
+    if (this.turn.kind === 'idle') return;
+    this.turn = beginPiTurnCancel(this.turn);
     try {
       await this.rpc.call('abort', {}, signal);
       this.finish();
@@ -166,7 +201,7 @@ class PiSession implements Session {
   compact = unsupported;
 
   async close() {
-    this.closing = true;
+    this.session.beginClose();
     this.rpc.close();
     await this.done;
   }

@@ -10,7 +10,7 @@ import { agentBody, type Transfer } from '../../../backend/kernel/http/body.ts';
 import { breakableResponse } from '../../../backend/kernel/http/breakable.ts';
 import { FILE_CSP, contentType } from '../../../backend/kernel/http/content.ts';
 import type { Machine } from '../../../backend/kernel/machines/machine.ts';
-import { AgentError, closeStream } from '../../../backend/kernel/machines/transport/session.ts';
+import { AgentError, closeStream, type AgentStream } from '../../../backend/kernel/machines/transport/session.ts';
 
 /** A position in a Range header: digits. */
 const INT = /^\d+$/;
@@ -77,13 +77,17 @@ export class TransferFail extends Fail {
  * connected, or the path is not there. */
 export const failCode = (e: unknown): string => (e instanceof Fail && e.code === 'offline' ? 'unavailable' : 'not_found');
 
-/** Keep three hex fields so earlier editors can still read size and mtime.
- * Older nodes supply an inode or no identity. RFC 9110 §13.1.5 requires a strong validator for
- * If-Range so browsers and Electron can safely resume downloads. */
+/** Keep three hex fields when the node supplies file identity (stamp or inode).
+ * Older nodes without either identity field get a weak validator so RFC 9110
+ * §13.1.5 If-Range fails closed to a full 200 download instead of splicing. */
 export function fileEtag(st: Stat): string {
-  const ino = typeof st.ino === 'number' && Number.isFinite(st.ino) && st.ino >= 0 ? Math.trunc(st.ino) : 0;
-  const identity = st.stamp && /^[a-f0-9]{32}$/.test(st.stamp) ? st.stamp : ino.toString(16);
-  return `"${identity}-${st.size.toString(16)}-${st.mtime.toString(16)}"`;
+  if (st.stamp && /^[a-f0-9]{32}$/.test(st.stamp)) {
+    return `"${st.stamp}-${st.size.toString(16)}-${st.mtime.toString(16)}"`;
+  }
+  if (typeof st.ino === 'number' && Number.isFinite(st.ino) && st.ino > 0) {
+    return `"${Math.trunc(st.ino).toString(16)}-${st.size.toString(16)}-${st.mtime.toString(16)}"`;
+  }
+  return `W/"${st.size.toString(16)}-${st.mtime.toString(16)}"`;
 }
 
 /** RFC 9110 §13.1.2 If-None-Match matching (weak comparison). */
@@ -91,9 +95,10 @@ export function matchesIfNoneMatch(header: string | null, etag: string): boolean
   if (!header) return false;
   const trimmed = header.trim();
   if (trimmed === '*') return true;
+  const target = etag.replace(/^W\//, '');
   for (const raw of trimmed.split(',')) {
     const tag = raw.trim().replace(/^W\//, '');
-    if (tag === etag) return true;
+    if (tag === target) return true;
   }
   return false;
 }
@@ -137,49 +142,109 @@ function fileHeaders(st: Stat, download: boolean): { headers: Headers; etag: str
  * goes. Throws a TransferFail when the file cannot be read. */
 export async function serveFile(m: Machine, req: Request, st: Stat, download: boolean, t: Transfer): Promise<Response> {
   const path = st.path ?? '';
-  const { headers: h, etag } = fileHeaders(st, download);
-  const answer = (status: number, how: 'complete' | 'broken' = 'complete', body: string | null = null) => {
+  const signal = t.cancelled ? AbortSignal.any([t.request, t.cancelled]) : t.request;
+  const { headers: preHeaders, etag } = fileHeaders(st, download);
+  const answer = (headers: Headers, status: number, how: 'complete' | 'broken' = 'complete', body: string | null = null) => {
     t.ended?.(how);
-    return new Response(body, { status, headers: h });
+    return new Response(body, { status, headers });
   };
-  if (matchesIfNoneMatch(req.headers.get('If-None-Match'), etag)) return answer(304);
+  const unsatisfiableRange = (headers: Headers, size: number) => {
+    headers.delete('Content-Disposition');
+    headers.set('Content-Range', `bytes */${size}`);
+    headers.set('Content-Type', 'text/plain; charset=utf-8');
+    t.fail?.('changed');
+    return answer(headers, 416, 'broken', 'invalid range\n');
+  };
+  if (matchesIfNoneMatch(req.headers.get('If-None-Match'), etag)) return answer(preHeaders, 304);
 
   let start = 0;
   let length = st.size;
   let partial = false;
+  let validateIfRange = false;
   const range = req.headers.get('Range');
   const ifRange = req.headers.get('If-Range');
   if (range && matchesIfRange(ifRange, etag, st.mtime)) {
     const r = parseRange(range, st.size);
-    if (r) ({ start, length, partial } = { ...r, partial: true });
-    else if (st.size > 0) {
+    if (r) {
+      ({ start, length } = r);
+      partial = true;
+      validateIfRange = Boolean(ifRange?.trim());
+    } else if (st.size > 0) {
       // A resumed download of a file that shrank since.
-      h.delete('Content-Disposition');
-      h.set('Content-Range', `bytes */${st.size}`);
-      h.set('Content-Type', 'text/plain; charset=utf-8');
-      t.fail?.('changed');
-      return answer(416, 'broken', 'invalid range\n');
+      return unsatisfiableRange(preHeaders, st.size);
     }
   }
-  t.range?.(start, length, st.size);
-  h.set('Content-Length', String(length));
-  if (partial) h.set('Content-Range', `bytes ${start}-${start + length - 1}/${st.size}`);
-  const status = partial ? 206 : 200;
-  if (req.method === 'HEAD' || length === 0) return answer(status);
-
-  // Opened before the status goes out: a file removed since its stat is
-  // still answered as not found.
-  const signal = t.cancelled ? AbortSignal.any([t.request, t.cancelled]) : t.request;
-  let conn;
-  try {
-    ({ conn } = await m.open({ op: Op.FsRead, path, offset: start, length }, { signal }));
-  } catch (e) {
-    const code = failCode(e);
-    t.fail?.(code);
-    throw new TransferFail(code === 'unavailable' ? 502 : 404, (e as Error).message, code);
+  if (req.method === 'HEAD' || length === 0) {
+    preHeaders.set('Content-Length', String(length));
+    if (partial) preHeaders.set('Content-Range', `bytes ${start}-${start + length - 1}/${st.size}`);
+    t.range?.(start, length, st.size);
+    return answer(preHeaders, partial ? 206 : 200);
   }
-  conn.stream.growWindow?.(BULK_STREAM_WINDOW);
-  return breakableResponse(agentBody(conn, { length }, t), { status, headers: h });
+
+  const openRead = async (offset: number, readLength: number): Promise<{ stat: Stat; conn: AgentStream }> => {
+    // Opened before the status goes out: a file removed since its stat is
+    // still answered as not found.
+    let reply;
+    let conn;
+    try {
+      ({ reply, conn } = await m.open({ op: Op.FsRead, path, offset, length: readLength }, { signal }));
+    } catch (e) {
+      const code = failCode(e);
+      t.fail?.(code);
+      throw new TransferFail(code === 'unavailable' ? 502 : 404, (e as Error).message, code);
+    }
+    const opened = reply.stat;
+    if (!opened) {
+      conn.reader.release();
+      conn.stream.destroy();
+      t.fail?.('unavailable');
+      throw new TransferFail(502, 'missing stat', 'unavailable');
+    }
+    if (opened.is_dir) {
+      conn.reader.release();
+      conn.stream.destroy();
+      t.fail?.('is_dir');
+      throw new TransferFail(400, 'is a directory', 'is_dir');
+    }
+    return { stat: { ...opened, path: opened.path || path }, conn };
+  };
+
+  const serveFull = (opened: { stat: Stat; conn: AgentStream }) => {
+    const { headers: h } = fileHeaders(opened.stat, download);
+    const size = opened.stat.size;
+    h.set('Content-Length', String(size));
+    t.range?.(0, size, size);
+    if (size === 0) {
+      opened.conn.reader.release();
+      closeStream(opened.conn.stream);
+      return answer(h, 200);
+    }
+    opened.conn.stream.growWindow?.(BULK_STREAM_WINDOW);
+    return breakableResponse(agentBody(opened.conn, { length: size }, t), { status: 200, headers: h });
+  };
+
+  if (!partial) return serveFull(await openRead(0, 0));
+
+  const opened = await openRead(start, length);
+  // Only an If-Range-validated 206 requires the opened descriptor to match the
+  // pre-open validator; fall back once to a full 200 without re-checking.
+  if (validateIfRange && (fileEtag(opened.stat) !== etag || opened.stat.size !== st.size)) {
+    opened.conn.reader.release();
+    opened.conn.stream.destroy();
+    return serveFull(await openRead(0, 0));
+  }
+  const { headers: h } = fileHeaders(opened.stat, download);
+  if (start >= opened.stat.size) {
+    opened.conn.reader.release();
+    opened.conn.stream.destroy();
+    return unsatisfiableRange(h, opened.stat.size);
+  }
+  const servedLength = Math.min(length, opened.stat.size - start);
+  h.set('Content-Length', String(servedLength));
+  h.set('Content-Range', `bytes ${start}-${start + servedLength - 1}/${opened.stat.size}`);
+  t.range?.(start, servedLength, opened.stat.size);
+  opened.conn.stream.growWindow?.(BULK_STREAM_WINDOW);
+  return breakableResponse(agentBody(opened.conn, { length: servedLength }, t), { status: 206, headers: h });
 }
 
 /** Serves a whole file in one agent round-trip (Op.FsRead returns stat on the

@@ -1,0 +1,8 @@
+{
+  "id": "pricing",
+  "order": 39,
+  "ui": "lazy",
+  "hub": "provided",
+  "operation": "pricing",
+  "hubOrder": 10
+}

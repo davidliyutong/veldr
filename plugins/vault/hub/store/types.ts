@@ -5,29 +5,20 @@ import {
   MAX_VALUE,
   validName,
   VaultCode,
-  type VaultExemption as Exemption,
   type VaultGroup as Group,
   type VaultPreset as Preset,
   type VaultStatus as Status,
   type VaultVariable as Info,
   type VaultWorkspaceLink as WorkspaceLink,
 } from '../../shared/contract.ts';
-import { htmlSafeJSON, sortByUTF8, Subject, unb64, VaultError, type KDF, type Key, type Sealed } from '../crypto.ts';
+import { htmlSafeJSON, open, sortByUTF8, Subject, unb64, VaultError, type KDF, type Key, type Sealed } from '../crypto.ts';
 import { isDesktop, UNLOCK_PRF, validText, type UnlockEntry } from '../unlock.ts';
 
 export const FILE_VERSION = 3;
 export { MAX_LABEL, MAX_VALUE, validName };
-export type { Exemption, Group, Info, Preset, Status, WorkspaceLink };
-export {
-  ALL_MACHINES,
-  MAX_NAME,
-  allows,
-  type GroupUpdate,
-  type PresetUpdate,
-  type VariableUpdate as Update,
-} from '../../shared/contract.ts';
+export type { Group, Info, Preset, Status, WorkspaceLink };
+export { MAX_NAME, type GroupUpdate, type PresetUpdate, type VariableUpdate as Update } from '../../shared/contract.ts';
 export const MAX_DESCRIPTION = 1 << 10;
-export const MAX_MACHINES = 256;
 export const MAX_MACHINE_ID = 256;
 export const MAX_ENTRIES = 1000;
 export const MAX_GROUPS = 128;
@@ -35,10 +26,6 @@ export const MAX_PRESETS = 128;
 export const MAX_WORKSPACE_LINKS = 256;
 export const MAX_PRESETS_PER_WORKSPACE = 32;
 export const MAX_WORKSPACE_ID = 128;
-export const MAX_EXEMPTIONS = 64;
-/** Process names as the kernels keep them (15 bytes on Linux). */
-export const MAX_APP = 15;
-const MAX_APP_FIELD = 64;
 export const MAX_AUTHENTICATORS = 16;
 /** Saved ssh sign-in secrets: one per machine and kind, with bounded fields. */
 export const MAX_SSH_SECRETS = 256;
@@ -94,7 +81,6 @@ export const validMachineID = (m: unknown): m is string => validText(m, MAX_MACH
 export const validLabel = (s: unknown): s is string => validText(s, MAX_LABEL) && s.trim().length > 0 && s.trim() === s;
 export const validEntityId = (s: unknown): s is string => typeof s === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(s);
 export const validWorkspaceId = (s: unknown): s is string => validText(s, MAX_WORKSPACE_ID);
-export const validMachines = (ms: readonly unknown[]) => ms.length <= MAX_MACHINES && ms.every(validMachineID);
 export const dedupe = (ms: readonly string[]) => [...new Set(ms)];
 export const runes = (s: string) => [...s].length;
 export const clampDays = (d: number) => Math.min(Math.max(Math.trunc(d) || 0, MIN_PASSPHRASE_DAYS), MAX_PASSPHRASE_DAYS);
@@ -103,7 +89,9 @@ export interface Entry {
   name: string;
   description?: string;
   group?: string;
-  machines: string[];
+  /** Legacy v3 fields kept on untouched disk entries so pre-change ciphertexts
+   * remain decryptable across saves until the entry is edited or rekeyed. */
+  machines?: string[];
   injectOnly?: boolean;
   value: Sealed | null;
   created: string;
@@ -176,12 +164,10 @@ export interface Authenticator {
   lastUsed?: string;
 }
 
-/** What guards the vault beside its passphrase, sealed with the key: a
- * file edited without it gains no authenticator or exemption. */
+/** Registered authenticators sealed under the master key: a file edited
+ * without the key gains no authenticator. */
 export interface Guard {
   authenticators?: Authenticator[];
-  verifyEachAllow?: boolean;
-  exempt?: Exemption[];
 }
 
 /** How long after the passphrase an authenticator may unlock (days), and
@@ -195,8 +181,6 @@ export interface ExportVariable {
   name: string;
   value: string;
   description?: string;
-  machines: string[];
-  injectOnly?: boolean;
   created: string;
   updated: string;
 }
@@ -205,8 +189,6 @@ export interface Import {
   name: string;
   value: string;
   description: string;
-  machines: string[];
-  injectOnly: boolean;
   /** Kept for a new variable unless it is in the future. */
   created: string;
   overwrite: boolean;
@@ -237,19 +219,6 @@ export interface StoreOptions {
   /** New passphrases' derivation (tests lower it). */
   kdf?: { time: number; memory: number; threads: number };
   now?: () => Date;
-  /** Test hook run right before acquiring the store mutex for an operation. */
-  beforeLock?: (op: string) => void | Promise<void>;
-}
-
-/** Lock-held verification helpers exposed to authorize callbacks running
- * inside Store's write mutex so policy checks, fresh proof/passphrase
- * verification and commits happen atomically without re-entering #mu. */
-export interface StoreVerifier {
-  status(): Status;
-  guard(): Promise<Guard>;
-  strict(): Promise<boolean>;
-  recordProof(id: string, at: Date, count?: number): Promise<void>;
-  verifyPassphrase(passphrase: string, w?: Window): Promise<void>;
 }
 
 /** Why a file does not open: version (of another version), invalid
@@ -267,7 +236,6 @@ export interface StoreInternal {
   readonly path: string;
   getKdf(): { time: number; memory: number; threads: number };
   now(): Date;
-  beforeLock(op: string): void | Promise<void>;
   getState(): FileState;
   getKey(): Key | null;
   setKey(k: Key | null): void;
@@ -280,32 +248,11 @@ export interface StoreInternal {
   findPreset(id: string): Preset | undefined;
   verifyPolicy(k: Key): Promise<Policy | undefined>;
   guardWith(k: Key): Promise<Guard>;
-  strictWith(k: Key): Promise<boolean>;
-  verifier(k: Key): StoreVerifier;
   applyForgotten(k: Key): Promise<void>;
   presetLinked(presetId: string): boolean;
   groupInLinkedPreset(groupId: string): boolean;
   variableInLinkedPreset(name: string): boolean;
 }
-
-/** Why name cannot be exempted as an app; undefined when it can. */
-export function checkApp(name: unknown): VaultError | undefined {
-  if (!validApp(name)) return new VaultError('invalid', `invalid app ${JSON.stringify(name)}`);
-  if (Buffer.byteLength(name) > MAX_APP)
-    return new VaultError('app_too_long', "an app's name is at most 15 bytes, as the kernels keep a process's name");
-  if (GENERIC_APPS.has(name.toLowerCase().replace(/[0-9.]+$/, '')))
-    return new VaultError('app_generic', 'a shell or an interpreter runs any script, so it cannot be exempted');
-  return undefined;
-}
-export const validApp = (s: unknown): s is string => validText(s, MAX_APP_FIELD) && s.trim() === s;
-
-/** Shells, interpreters and launchers: they run any script. */
-const GENERIC_APPS = new Set(
-  (
-    'sh bash zsh fish dash ksh mksh csh tcsh busybox env sudo doas nohup xargs script login node nodejs deno bun python pypy ' +
-    'ruby perl php lua luajit tclsh wish osascript pwsh powershell java uv npx npm pnpm yarn make'
-  ).split(' '),
-);
 
 /** Why a value or a variable of an import cannot be stored; undefined when
  * it can. */
@@ -313,14 +260,33 @@ export function checkImport(im: Import): VaultError | undefined {
   if (!validName(im.name)) return err.invalidName(im.name);
   if (Buffer.byteLength(im.value) > MAX_VALUE) return err.invalid(`value longer than ${MAX_VALUE} bytes`, im.name);
   if (Buffer.byteLength(im.description) > MAX_DESCRIPTION) return err.invalid(`description longer than ${MAX_DESCRIPTION} bytes`, im.name);
-  if (!validMachines(im.machines)) return err.invalid('machines', im.name);
   return undefined;
 }
 
-/** The additional data of a value: the file's version, the variable's
- * name, machines (sorted by their bytes) and flag as HTML-safe JSON. */
-export const adOf = (e: Pick<Entry, 'name' | 'machines' | 'injectOnly'>) =>
-  htmlSafeJSON({ v: FILE_VERSION, name: e.name, machines: sortByUTF8(e.machines), injectOnly: !!e.injectOnly });
+/** The additional data of a value: the file's version and the variable's
+ * name as HTML-safe JSON. */
+export const adOf = (e: Pick<Entry, 'name'>) => htmlSafeJSON({ v: FILE_VERSION, name: e.name });
+
+/** Pre-simplification v3 additional data (bound name, UTF-8-sorted machines
+ * and injectOnly flag), used only as a decryption fallback for existing files. */
+export const legacyAdOf = (e: Pick<Entry, 'name' | 'machines'>, injectOnly: boolean) =>
+  htmlSafeJSON({ v: FILE_VERSION, name: e.name, machines: sortByUTF8(e.machines ?? []), injectOnly });
+
+/** Decrypts an entry's value: tries the clean AD first, then falls back to
+ * legacy v3 ADs using the entry's preserved machines list with both
+ * injectOnly booleans so existing vault files always decrypt cleanly. */
+export async function openEntry(k: Key, e: Entry): Promise<Buffer> {
+  try {
+    return await open(k, e.value, adOf(e));
+  } catch {
+    const first = !!e.injectOnly;
+    try {
+      return await open(k, e.value, legacyAdOf(e, first));
+    } catch {
+      return await open(k, e.value, legacyAdOf(e, !first));
+    }
+  }
+}
 
 /** The additional data of a saved ssh sign-in secret: the file's version,
  * the machine, its target and the kind, so a ciphertext moved to another
@@ -329,12 +295,10 @@ export const adOf = (e: Pick<Entry, 'name' | 'machines' | 'injectOnly'>) =>
 export const sshAdOf = (e: Pick<SSHEntry, 'machine' | 'target' | 'kind'>) =>
   htmlSafeJSON({ v: FILE_VERSION, ssh: e.machine, target: e.target, kind: e.kind });
 
-export const info = (e: Entry, forgotten: readonly string[]): Info => ({
+export const info = (e: Entry): Info => ({
   name: e.name,
   description: e.description ?? '',
   ...(e.group ? { group: e.group } : {}),
-  machines: e.machines.filter((m) => !forgotten.includes(m)),
-  injectOnly: !!e.injectOnly,
   created: e.created,
   updated: e.updated,
 });

@@ -1,7 +1,7 @@
 // Active host adapter entry point for the web UI: desktop (Electron) is the
 // sole runtime, with `setHostForTest` providing injection for unit tests.
 import { capsOf, type HostCaps } from './caps';
-import type { HostMode } from '@workspace/desktop-contract';
+import type { DesktopPluginBridge, EndpointSpecTable, HostMode, TypedPluginBridge } from '@workspace/desktop-contract';
 import { createDesktopHost, currentDesktopHost } from './desktop';
 import type { HostPorts } from './ports';
 
@@ -45,6 +45,7 @@ export {
   type DesktopHubs,
   type DesktopNotificationOptions,
   type DesktopNotifications,
+  type DesktopPluginBridge,
   type DesktopPresenceState,
   type DesktopPrivacy,
   type DesktopProfiles,
@@ -64,6 +65,7 @@ export {
   type EndpointName,
   type EndpointParams,
   type EndpointResult,
+  type EndpointSpecTable,
   type HostMode,
   type HostPlatform,
   type HostWindow,
@@ -98,6 +100,7 @@ export {
   type ShellDiagnosticEntry,
   type ShellDiagnosticLevel,
   type SwipeKey,
+  type TypedPluginBridge,
   type UnknownHubAddress,
   type VerifyKind,
   type ViewRect,
@@ -127,6 +130,14 @@ export function hostCaps(): HostCaps {
 /** Active hub mode ('local' integrated hub vs 'remote' hub). */
 export function hostMode(): HostMode {
   return host().mode;
+}
+
+/** Returns the desktop shell IPC bridge for compiled-in desktop plugin `id`,
+ * or undefined outside desktop or when no endpoints are permitted in this window. */
+export function desktopPlugin<T extends EndpointSpecTable>(id: string, contract: T): TypedPluginBridge<T> | undefined;
+export function desktopPlugin(id: string): DesktopPluginBridge | undefined;
+export function desktopPlugin(id: string): DesktopPluginBridge | undefined {
+  return host().plugin?.(id);
 }
 
 /** Test helper: installs a custom HostPorts override, or clears it with undefined. */

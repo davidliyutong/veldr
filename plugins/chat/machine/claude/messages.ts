@@ -10,6 +10,7 @@ import { markUsageStale } from '../runtime.ts';
 import { MAX_LIMITS, MAX_TEXT, cut, firstOf, slashCommands } from './config.ts';
 import { textBlock } from './content.ts';
 import { eventOf, frameOf, headOf, isChunk, isObj, itemOf, live, num, ownMeta, str, toolCallUpdate, withMeta, type Obj } from './items.ts';
+import type { ReadonlyClaudeTurnLifecycle } from './lifecycle.ts';
 import { MAX_TRACKED, type Run } from './run.ts';
 import type { TaskTracker } from './tasks.ts';
 
@@ -29,7 +30,7 @@ export const noStream = (): Stream => ({ message: '', open: -1, kind: '', tool: 
 
 /** Narrow session seam needed by MessageHandler. */
 export interface MessageHost {
-  turnSeen(): boolean;
+  readonly turn: ReadonlyClaudeTurnLifecycle;
   readonly tasks: TaskTracker;
   emit(ev: Event): void;
   update(fn: (c: chat.Chat) => void): void;
@@ -291,9 +292,9 @@ export class MessageHandler {
       case 'session_state_changed':
         if (m.state === 'running') this.host.ensureTurn();
         // After the turn's result; a turn that had none ends here. Guarded by
-        // turnSeen so a stale idle from the previous turn never closes a newly
-        // drained turn before the program enters running.
-        else if (m.state === 'idle' && this.host.turnSeen())
+        // turn.isConfirmed so a stale idle from the previous turn never closes
+        // a newly drained turn before the program enters running.
+        else if (m.state === 'idle' && this.host.turn.isConfirmed)
           this.host.endTurn({ t: EventType.Turn, state: TurnState.End, stopReason: 'end_turn' });
         return;
       case 'commands_changed':

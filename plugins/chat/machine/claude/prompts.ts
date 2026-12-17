@@ -7,20 +7,29 @@ import { Notice } from '../../../../backend/shared/proto/agentproto/index.ts';
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { Code, EventType, QueuedState, TurnState, type Event } from '../../../../backend/shared/proto/chatproto/index.ts';
 import type { PromptParams } from '../adapter.ts';
+import type { ReadonlySessionLifecycle } from '../session-lifecycle.ts';
 import { claudeContent, textBlock } from './content.ts';
+import type { ClaudeTurnLifecycle } from './lifecycle.ts';
 import { MAX_PENDING_PROMPTS, asError, busy, orAbort, perr, type Run } from './run.ts';
 import { cancelAsyncMessage } from './sdk.ts';
 
-/** A message of the user's sent to the program. */
-export interface Sent {
-  uuid: string;
-  message: string;
-  clientId: string;
-  content: unknown[];
-  /** It was sent while a turn ran; the program took it. */
-  queued: boolean;
-  taken: boolean;
-}
+/** A message of the user's sent to the program:
+ * - 'steered': written mid-turn and still withdrawable before the program takes it
+ * - 'active': started a turn directly or taken by the program */
+export type Sent =
+  | {
+      readonly state: 'steered';
+      readonly uuid: string;
+      readonly message: string;
+      readonly clientId: string;
+      readonly content: unknown[];
+    }
+  | {
+      readonly state: 'active';
+      readonly uuid: string;
+      readonly message: string;
+      readonly clientId: string;
+    };
 
 /** A message held in the adapter's FIFO queue while a turn runs (default
  * Delivery.Queue), withdrawn cleanly via cancelQueued or promoted via
@@ -36,10 +45,9 @@ export interface QueuedPrompt {
 /** Narrow session seam needed by PromptManager. */
 export interface PromptHost {
   readonly cwd: string;
+  readonly session: ReadonlySessionLifecycle;
+  readonly turn: ClaudeTurnLifecycle;
   sessionId(): string;
-  inTurn(): boolean;
-  canDrain(): boolean;
-  isClosed(): boolean;
   activeRun(): Run | null;
   current(): Run;
   call<T>(run: Run, what: string, f: (q: Query) => Promise<T>, signal?: AbortSignal): Promise<T>;
@@ -55,14 +63,14 @@ export interface PromptHost {
 /** Builds a chatproto Queued event from a sent or pending user message. */
 export function queuedEvent(
   state: string,
-  m: Pick<Sent, 'uuid' | 'message' | 'clientId' | 'content'>,
+  m: { readonly uuid: string; readonly message: string; readonly clientId: string; readonly content?: unknown[] },
   content: boolean,
   steered = false,
 ): Event {
   const ev: Event = { t: EventType.Queued, state };
   if (m.message) ev.message = m.message;
   if (steered) ev.steered = true;
-  if (content) ev.content = m.content;
+  if (content && m.content) ev.content = m.content;
   if (m.clientId) ev.clientId = m.clientId;
   if (state === QueuedState.Taken && m.uuid) {
     ev.item = m.uuid;
@@ -95,15 +103,9 @@ export class PromptManager {
   private byMessage = new Map<string, string>();
   /** Adapter-side FIFO queue of messages waiting for the current turn to end. */
   private pendingQueue: QueuedPrompt[] = [];
-  /** Suppresses automatic pendingQueue drain during Delivery.Interrupt. */
-  private interrupting = false;
 
   constructor(host: PromptHost) {
     this.host = host;
-  }
-
-  get isInterrupting(): boolean {
-    return this.interrupting;
   }
 
   forget(m: Sent): void {
@@ -114,17 +116,16 @@ export class PromptManager {
   /** Marks a queued message (sent mid-turn via steer) as taken by the program. */
   taken(uuid: string): void {
     const m = this.sent.get(uuid);
-    if (!m?.queued || m.taken) return;
+    if (m?.state !== 'steered') return;
     this.host.ensureTurn();
-    m.taken = true;
+    this.sent.set(uuid, { state: 'active', uuid: m.uuid, message: m.message, clientId: m.clientId });
     this.host.emit(queuedEvent(QueuedState.Taken, m, true));
-    m.content = [];
   }
 
   /** Tells that the queued message uuid will not run. */
   withdrawn(uuid: string): void {
     const m = this.sent.get(uuid);
-    if (!m || !m.queued || m.taken) return;
+    if (m?.state !== 'steered') return;
     this.forget(m);
     this.host.emit(queuedEvent(QueuedState.Cancelled, m, false));
   }
@@ -142,14 +143,15 @@ export class PromptManager {
     if (m) this.forget(m);
   }
 
-  /** Releases non-queued or already-taken sent messages when a turn finishes. */
+  /** Releases active sent messages when a turn finishes. */
   clearCompletedOnTurnEnd(): void {
-    for (const m of this.sent.values()) if (!m.queued || m.taken) this.forget(m);
+    for (const m of this.sent.values()) if (m.state === 'active') this.forget(m);
   }
 
   /** Schedules FIFO draining of the next queued prompt after a turn ends. */
   scheduleDrain(): void {
-    if (this.host.canDrain() && !this.interrupting && this.pendingQueue.length > 0) queueMicrotask(() => void this.drainNext());
+    if (this.host.session.isLive && !this.host.turn.isInterrupting && this.pendingQueue.length > 0)
+      queueMicrotask(() => void this.drainNext());
   }
 
   /** Withdraws all pending and queued messages when the session finishes. */
@@ -169,12 +171,12 @@ export class PromptManager {
 
   /** Pops one message FIFO from pendingQueue and starts the next turn with it. */
   async drainNext(): Promise<void> {
-    if (!this.host.canDrain() || this.interrupting || this.host.inTurn()) return;
+    if (!this.host.session.isLive || this.host.turn.isBusy) return;
     const run = this.host.activeRun();
     if (!run || run.silent) return;
     const q = this.pendingQueue.shift();
     if (!q) return;
-    const m: Sent = { uuid: q.uuid, message: q.message, clientId: q.clientId, content: [], queued: false, taken: true };
+    const m: Sent = { state: 'active', uuid: q.uuid, message: q.message, clientId: q.clientId };
     this.sent.set(m.uuid, m);
     if (m.message) this.byMessage.set(m.message, m.uuid);
     this.host.emit(queuedEvent(QueuedState.Taken, q, true));
@@ -184,7 +186,7 @@ export class PromptManager {
     } catch (e) {
       if (this.sent.get(m.uuid) === m) {
         this.forget(m);
-        if (this.host.inTurn()) this.host.endTurn({ t: EventType.Turn, state: TurnState.Error, error: asError(e, Code.Ended) });
+        this.host.endTurn({ t: EventType.Turn, state: TurnState.Error, error: asError(e, Code.Ended) });
       }
     }
   }
@@ -208,7 +210,7 @@ export class PromptManager {
     const uuid = p.uuid || randomUUID();
     const delivery = p.delivery ?? chat.Delivery.Queue;
 
-    if (this.host.inTurn()) {
+    if (this.host.turn.isActive) {
       if (delivery === chat.Delivery.Queue) {
         const q: QueuedPrompt = { uuid, message: p.message, clientId: p.clientId, content: p.content, sdkContent: content };
         this.pendingQueue.push(q);
@@ -216,8 +218,7 @@ export class PromptManager {
         return;
       }
       if (delivery === chat.Delivery.Interrupt) {
-        if (this.interrupting) throw busy();
-        this.interrupting = true;
+        if (!this.host.turn.beginInterrupt()) throw busy();
         try {
           await this.cancel(signal, { keepQueue: true });
           await this.host.waitTurnEnd(signal);
@@ -230,12 +231,12 @@ export class PromptManager {
           );
           return;
         } finally {
-          this.interrupting = false;
-          if (!this.host.inTurn()) this.scheduleDrain();
+          this.host.turn.endInterrupt();
+          if (!this.host.turn.isActive) this.scheduleDrain();
         }
       }
       // Delivery.Steer: write directly to run.prompts mid-turn.
-      const m: Sent = { uuid, message: p.message, clientId: p.clientId, content: p.content, queued: true, taken: false };
+      const m: Sent = { state: 'steered', uuid, message: p.message, clientId: p.clientId, content: p.content };
       this.sent.set(m.uuid, m);
       if (p.message) this.byMessage.set(p.message, m.uuid);
       this.host.emit(queuedEvent(QueuedState.Waiting, m, true, true));
@@ -258,16 +259,16 @@ export class PromptManager {
     if (!opts?.keepQueue && this.pendingQueue.length > 0) {
       for (const q of this.pendingQueue.splice(0)) this.host.emit(queuedEvent(QueuedState.Cancelled, q, false));
     }
-    if (!this.host.inTurn()) return;
+    if (!this.host.turn.isActive) return;
     const queued = [...this.sent.values()]
-      .filter((m) => m.queued && !m.taken)
+      .filter((m) => m.state === 'steered')
       .map((m) => m.uuid)
       .sort();
     for (const u of queued) await this.withdraw(run, u, signal).catch(() => false);
     const r = await this.host.call(run, 'interrupt', (q) => q.interrupt(), signal);
     for (const u of r?.still_queued ?? []) {
       const m = this.sent.get(u);
-      if (m && m.queued && !m.taken) await this.withdraw(run, u, signal).catch(() => false);
+      if (m?.state === 'steered') await this.withdraw(run, u, signal).catch(() => false);
     }
   }
 
@@ -291,7 +292,7 @@ export class PromptManager {
     const uuid = this.byMessage.get(message) ?? '';
     const m = this.sent.get(uuid);
     const notFound = perr(Code.NotFound, 'claude: no such queued message');
-    if (!m || !m.queued || m.taken) throw notFound;
+    if (m?.state !== 'steered') throw notFound;
     if (!(await this.withdraw(run, uuid, signal))) throw notFound;
   }
 
@@ -305,26 +306,25 @@ export class PromptManager {
     const idx = this.pendingQueue.findIndex((q) => q.message === message);
     if (idx < 0) {
       const m = this.sent.get(this.byMessage.get(message) ?? '');
-      if (delivery === 'steer' && m?.queued && !m.taken) return;
+      if (delivery === 'steer' && m?.state === 'steered') return;
       throw perr(Code.NotFound, 'claude: no such queued message');
     }
-    if (delivery === 'interrupt' && this.interrupting) throw busy();
+    if (delivery === 'interrupt' && this.host.turn.isInterrupting) throw busy();
     const [q] = this.pendingQueue.splice(idx, 1);
     const item = q!;
 
-    if (!this.host.inTurn()) {
+    if (!this.host.turn.isActive) {
       await this.sendTakenTurn(run, item, signal);
       return;
     }
 
     if (delivery === 'steer') {
       const m: Sent = {
+        state: 'steered',
         uuid: item.uuid,
         message: item.message,
         clientId: item.clientId,
         content: item.content,
-        queued: true,
-        taken: false,
       };
       this.sent.set(m.uuid, m);
       if (m.message) this.byMessage.set(m.message, m.uuid);
@@ -335,7 +335,10 @@ export class PromptManager {
     }
 
     // delivery === 'interrupt'
-    this.interrupting = true;
+    if (!this.host.turn.beginInterrupt()) {
+      this.pendingQueue.splice(idx, 0, item);
+      throw busy();
+    }
     let started = false;
     try {
       await this.cancel(signal, { keepQueue: true });
@@ -346,13 +349,13 @@ export class PromptManager {
       });
     } catch (e) {
       if (!started) {
-        if (!this.host.isClosed()) this.pendingQueue.unshift(item);
+        if (!this.host.session.isStopping) this.pendingQueue.unshift(item);
         else this.host.emit(queuedEvent(QueuedState.Cancelled, item, false));
       }
       throw e;
     } finally {
-      this.interrupting = false;
-      if (!this.host.inTurn()) this.scheduleDrain();
+      this.host.turn.endInterrupt();
+      if (!this.host.turn.isActive) this.scheduleDrain();
     }
   }
 
@@ -361,10 +364,10 @@ export class PromptManager {
   async compact(signal: AbortSignal, instructions?: string): Promise<void> {
     const run = this.host.current();
     signal.throwIfAborted();
-    if (this.host.inTurn() || this.sent.size + this.pendingQueue.length >= MAX_PENDING_PROMPTS) throw busy();
+    if (this.host.turn.isActive || this.sent.size + this.pendingQueue.length >= MAX_PENDING_PROMPTS) throw busy();
     const extra = typeof instructions === 'string' ? instructions.trim() : '';
     const cmd = extra !== '' ? `/compact ${extra}` : '/compact';
-    const m: Sent = { uuid: randomUUID(), message: '', clientId: '', content: [], queued: false, taken: false };
+    const m: Sent = { state: 'active', uuid: randomUUID(), message: '', clientId: '' };
     this.sent.set(m.uuid, m);
     this.host.markUsageStale();
     this.host.startTurn();
@@ -380,7 +383,7 @@ export class PromptManager {
   }
 
   private async sendFreshTurn(run: Run, item: QueuedPrompt, recorded: boolean, signal: AbortSignal): Promise<void> {
-    const m: Sent = { uuid: item.uuid, message: item.message, clientId: item.clientId, content: [], queued: false, taken: false };
+    const m: Sent = { state: 'active', uuid: item.uuid, message: item.message, clientId: item.clientId };
     this.sent.set(m.uuid, m);
     if (item.message) this.byMessage.set(item.message, m.uuid);
     if (!recorded) {
@@ -395,14 +398,14 @@ export class PromptManager {
       if (signal.aborted) throw e;
       if (this.sent.get(m.uuid) === m) {
         this.forget(m);
-        if (this.host.inTurn()) this.host.endTurn({ t: EventType.Turn, state: TurnState.Error, error: asError(e, Code.Ended) });
+        this.host.endTurn({ t: EventType.Turn, state: TurnState.Error, error: asError(e, Code.Ended) });
       }
       throw e;
     }
   }
 
   private async sendTakenTurn(run: Run, item: QueuedPrompt, signal: AbortSignal, onStarted?: () => void): Promise<void> {
-    const m: Sent = { uuid: item.uuid, message: item.message, clientId: item.clientId, content: [], queued: false, taken: true };
+    const m: Sent = { state: 'active', uuid: item.uuid, message: item.message, clientId: item.clientId };
     this.sent.set(m.uuid, m);
     if (m.message) this.byMessage.set(m.message, m.uuid);
     onStarted?.();
@@ -414,7 +417,7 @@ export class PromptManager {
       if (signal.aborted) throw e;
       if (this.sent.get(m.uuid) === m) {
         this.forget(m);
-        if (this.host.inTurn()) this.host.endTurn({ t: EventType.Turn, state: TurnState.Error, error: asError(e, Code.Ended) });
+        this.host.endTurn({ t: EventType.Turn, state: TurnState.Error, error: asError(e, Code.Ended) });
       }
       throw e;
     }

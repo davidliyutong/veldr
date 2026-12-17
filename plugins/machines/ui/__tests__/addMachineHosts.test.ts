@@ -102,7 +102,7 @@ describe('the Add Machine dialog', () => {
     const { machines } = useStore.getState();
     const machine = { id: 'new', kind: 'ssh' as const, label: 'new', target: 'nus-ws-1', enabled: true, updated_at: 0 };
     try {
-      useStore.setState({ machines: { new: { ...machine, status: 'error', retrying: true } } });
+      useStore.setState({ machines: { new: { ...machine, status: 'error', recovery: 'retrying' } } });
       expect(currentDialog().kind).toBe('closed');
       await act(async () => useStore.setState({ machines: { new: { ...machine, status: 'auth_required' } } }));
       expect(currentDialog()).toMatchObject({ kind: 'login', machine: 'new' });

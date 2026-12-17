@@ -13,6 +13,7 @@ import {
   money,
   pastReset,
   providerName,
+  spendText,
   tokens,
   windowSpend,
   type CostReport,
@@ -79,11 +80,11 @@ function hint(a: UsageAccount, staleReason?: StaleReason): string {
 /** What a window has cost so far at API prices, and the whole window at
  * that rate (model.ts windowSpend). */
 function WindowSpendLine({ spend: s }: { spend: WindowSpend }) {
-  const cost = `${s.priced ? '' : '≥'}${money(s.cost)}`;
+  const cost = spendText(s.cost, !s.priced);
   return (
     <div className="usage-window-spend muted" data-spend>
       {t('usage.window.spent', { cost, tokens: tokens(s.tokens) })}
-      {s.full && ` · ${t('usage.window.full', { cost: money(s.full.cost), tokens: tokens(Math.round(s.full.tokens)) })}`}
+      {s.full && ` · ${t('usage.window.full', { cost: spendText(s.full.cost, !s.priced), tokens: tokens(Math.round(s.full.tokens)) })}`}
     </div>
   );
 }

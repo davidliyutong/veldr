@@ -11,10 +11,8 @@ const FLUSH_EVERY = 5000;
 export { released, Result };
 
 /** Lists and refusals: merged, rate-limited in the audit log, no reload of
- * the pages. The user's answer, an expiry and a record that failed are
- * recorded every time. */
-export const noisy = (result: string) =>
-  result !== Result.Denied && result !== Result.Expired && result !== Result.LogFailed && !released(result);
+ * the pages. A release and a record that failed are recorded every time. */
+export const noisy = (result: string) => result !== Result.LogFailed && !released(result);
 
 // Persisted rows always have an id. The page also reads older replies.
 export interface Access extends VaultAccess {

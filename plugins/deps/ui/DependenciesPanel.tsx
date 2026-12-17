@@ -1,4 +1,3 @@
-import { pricingEvidence } from '@host/pricingEvidence';
 // Standalone settings panel for managed external dependency update channels,
 // manual version overrides with rollback, and Dependency Doctor diagnostics
 // (/api/p/deps/*), each a kit Card: the channel with its actions (an
@@ -19,10 +18,6 @@ import { providerName, useProviders } from '@host/providers';
 import { agentKind } from '@workspace/client-core/agents';
 import { ApiError, errorText, knownCodeText } from '@host/http';
 import {
-  checkPricing,
-  applyPricing,
-  pricingStatus,
-  stagePricing,
   checkDepsUpdates,
   getDepsDoctor,
   rollbackDepOverride,
@@ -416,169 +411,6 @@ function OverrideDialog({
   );
 }
 
-async function readPrices(signal: AbortSignal) {
-  const observer = pricingEvidence.capture();
-  const status = await pricingStatus(signal);
-  return { observer, status };
-}
-
-function Prices() {
-  const report = useReport(readPrices);
-  const status = report.value?.status;
-  const [writing, setWriting] = useState(false);
-  const [failure, setFailure] = useState('');
-  const [files, setFiles] = useState<File[]>([]);
-  useLayoutEffect(() => {
-    setWriting(false);
-    setFailure('');
-    setFiles([]);
-  }, [report.access]);
-  const busy = writing || report.pending;
-  const error =
-    failure || (report.error && !(report.error instanceof ApiError && report.error.status === 404) ? depsErrorText(report.error) : '');
-  useLayoutEffect(() => {
-    report.value?.observer.status(report.value.status);
-  }, [report.value]);
-  const run = async (task?: (signal: AbortSignal) => Promise<unknown>) => {
-    const signal = report.signal();
-    if (!signal || signal.aborted || writing) return;
-    setFailure('');
-    if (!task) {
-      report.refresh();
-      return;
-    }
-
-    setWriting(true);
-    try {
-      await task(signal);
-      if (!signal.aborted) report.refresh();
-    } catch (error) {
-      if (!signal.aborted) setFailure(depsErrorText(error));
-    } finally {
-      if (!signal.aborted) setWriting(false);
-    }
-  };
-  const stage = async (signal: AbortSignal) => {
-    const doc = files.find((f) => /\.json$/i.test(f.name));
-    const sig = files.find((f) => /\.sig$/i.test(f.name));
-    if (files.length !== 2 || !doc || !sig || doc.size > 512 << 10 || sig.size > 1024) throw new Error(dt('deps.price.files'));
-    const decode = async (file: File) => new TextDecoder('utf8', { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
-    const [raw, signature] = await Promise.all([decode(doc), decode(sig)]);
-    signal.throwIfAborted();
-    return stagePricing(raw, signature, signal);
-  };
-  const apply = async (revision: string) => {
-    const ctl = report.signal();
-    if (!ctl || ctl.aborted || busy) return;
-    const name = revision === 'bundled' ? dt('deps.price.bundled') : '#' + status?.available?.sequence;
-    if (
-      (await confirmDialog({
-        title: dt('deps.price.confirm'),
-        message: dt('deps.price.message', { name }),
-        confirm: dt('deps.price.apply'),
-      })) &&
-      !ctl.aborted
-    )
-      await run((signal) => applyPricing(revision, signal));
-  };
-  if (!status && !error) return null;
-  const next = status?.available;
-  return (
-    <Card className="deps-card" data-deps-prices="">
-      <div className="deps-card-head">
-        <h4 className="settings-group">{dt('deps.price.title')}</h4>
-        <button className="btn sm" disabled={busy} onClick={() => void run()}>
-          {dt('deps.doctor.refresh')}
-        </button>
-      </div>
-      {error && (
-        <div role="alert" className="callout error">
-          {error}
-        </div>
-      )}
-      {status && (
-        <>
-          <dl className="perf-facts">
-            <dt>{dt('deps.price.active')}</dt>
-            <dd>
-              {status.active ? '#' + status.active.sequence : dt('deps.price.bundled')} ·{' '}
-              <span className="mono">{status.version.slice(0, 12)}</span>
-            </dd>
-            {status.attemptedAt && (
-              <>
-                <dt>{dt('deps.price.attempt')}</dt>
-                <dd>
-                  <When iso={status.attemptedAt} />
-                </dd>
-              </>
-            )}
-            {status.checkedAt && (
-              <>
-                <dt>{dt('deps.price.success')}</dt>
-                <dd>
-                  <When iso={status.checkedAt} />
-                </dd>
-              </>
-            )}
-            {next && (
-              <>
-                <dt>{dt('deps.price.available')}</dt>
-                <dd>
-                  #{next.sequence} · {next.signer} · <span className="mono">{next.version.slice(0, 12)}</span>
-                </dd>
-                <dt>{dt('deps.price.verified')}</dt>
-                <dd>
-                  <When iso={next.verifiedAt} />
-                </dd>
-                <dt>{dt('deps.price.expires')}</dt>
-                <dd>
-                  <When iso={next.expiresAt} />
-                </dd>
-              </>
-            )}
-          </dl>
-          {status.automatic && status.configured && !status.offline && <div className="setting-desc">{dt('deps.price.scheduled')}</div>}
-          {status.failure && !error && <div className="callout error">{depsErrorText(new ApiError(status.failure))}</div>}
-          {status.configured && !status.offline && (
-            <button className="btn sm" disabled={busy} onClick={() => void run(checkPricing)}>
-              {dt('deps.price.check')}
-            </button>
-          )}
-          {status.unavailable?.active && <div className="callout warning">{dt('deps.price.lostSelection')}</div>}
-          {status.unavailable?.available && <div className="callout warning">{dt('deps.price.lostCandidate')}</div>}
-          {status.stale && <div className="callout warning">{dt('deps.price.stale')}</div>}
-          {
-            <>
-              <div className="setting-desc">{dt('deps.price.files')}</div>
-              <input
-                type="file"
-                multiple
-                accept=".json,.sig"
-                aria-label={dt('deps.price.files')}
-                disabled={busy}
-                onChange={(e) => setFiles(Array.from(e.currentTarget.files ?? []))}
-              />
-              <button className="btn sm" disabled={busy || !files.length} onClick={() => void run(stage)}>
-                {dt('deps.price.verify')}
-              </button>
-              {next && next.revision !== status.active?.revision && (
-                <button className="btn sm" disabled={busy} onClick={() => void apply(next.revision)}>
-                  {dt('deps.price.apply')}
-                </button>
-              )}
-              {(status.active || status.unavailable?.active) && (
-                <button className="btn sm" disabled={busy} onClick={() => void apply('bundled')}>
-                  {dt('deps.price.reset')}
-                </button>
-              )}
-            </>
-          }
-        </>
-      )}
-    </Card>
-  );
-}
-
 export function DependenciesPanel() {
   const [checking, setChecking] = useState(false);
   const [rollingBackId, setRollingBackId] = useState<ManagedDepId | null>(null);
@@ -948,8 +780,6 @@ export function DependenciesPanel() {
           </>
         )}
       </Card>
-
-      <Prices />
 
       {/* 2. Managed Dependencies: the version in use, its state, and an override (in a dialog) or its rollback. */}
       <Card className="deps-card" data-deps-table-section="">

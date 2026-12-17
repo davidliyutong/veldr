@@ -37,13 +37,12 @@ import { t } from '@host/i18n';
 import { actions } from '../../../../renderer/src/actions';
 import { isItem, useMenu, type MenuItem } from '@workspace/ui/contextMenu';
 import { createDesktopHost, setHostForTest, type RemoteForward, type RemoteForwardsChangedEvent } from '../../../../renderer/src/host';
-import type { MachineState } from '@host/machine';
 import { useStore } from '../../../../renderer/src/state/store';
 import { useTerms } from '../../../../renderer/src/state/terms';
 import { useDialog } from '@workspace/ui/dialogState';
 import { inPanel } from '@test/panel';
 import { ForwardsPanel, PORTS_POLL_MS, PORTS_TERM_DEBOUNCE_MS } from '../ForwardsPanel';
-import { FakeHub } from '@test/hub';
+import { FakeHub, machineState, readyMachine, seedMachines } from '@test/hub';
 import {
   browserApi,
   forwardRequested,
@@ -140,12 +139,7 @@ beforeEach(() => {
   resetPorts();
   useMenu.setState({ menu: undefined });
   useForwards.setState({ forwards: [], unrestored: [], available: undefined, rev: 0 });
-  const s = useStore.getState();
-  s.setMachines([
-    { id: 'a', label: 'Box A', kind: 'ssh', status: 'ready' } as unknown as MachineState,
-    { id: 'b', label: 'Box B', kind: 'ssh', status: 'offline' } as unknown as MachineState,
-  ]);
-  s.selectMachine('a');
+  seedMachines([readyMachine('a', { label: 'Box A' }), machineState('b', { label: 'Box B', status: 'error' })], 'a');
 });
 
 afterEach(() => {
@@ -540,9 +534,7 @@ describe('Ports panel', () => {
   });
 
   it('offers no new row where ports need no forward, and says why', async () => {
-    const s = useStore.getState();
-    s.setMachines([{ id: 'local', label: 'This Mac', kind: 'local', status: 'ready' } as unknown as MachineState]);
-    s.selectMachine('local');
+    seedMachines([readyMachine('local', { label: 'This Mac', kind: 'local' })], 'local');
     fakeBrowserApi({ forwards: () => json({ forwards: [], available: true, rev: 1 }), listening: () => json({ ports: [] }) });
     const el = await mountPanel();
     const add = addButton(el)!;
@@ -557,11 +549,7 @@ describe('Ports panel', () => {
 
   it('lists the ports of the machine chosen in Listening’s head, the forwards of every machine whatever it is', async () => {
     const s = useStore.getState();
-    s.setMachines([
-      { id: 'a', label: 'Box A', kind: 'ssh', status: 'ready' } as unknown as MachineState,
-      { id: 'b', label: 'Box B', kind: 'ssh', status: 'ready' } as unknown as MachineState,
-    ]);
-    s.selectMachine('a');
+    seedMachines([readyMachine('a', { label: 'Box A' }), readyMachine('b', { label: 'Box B' })], 'a');
     const calls = fakeBrowserApi({
       forwards: () => json({ forwards: [fwd('a', 5173, { local: 45173 }), fwd('b', 8888, { local: 48888 })], available: true, rev: 1 }),
       listening: (_probe, url) => json({ ports: [{ port: url.includes('/m/b/') ? 9000 : 3000, process: 'vite', protocol: 'http' }] }),
@@ -849,7 +837,6 @@ describe('Ports panel', () => {
   });
 
   it('holds the ports’ place with placeholder rows while they are first read, and says when a read fails, with Retry', async () => {
-    const s = useStore.getState();
     let answer: ((r: Response) => void) | undefined;
     let fail = false;
     vi.stubGlobal('fetch', async (url: string) => {
@@ -884,8 +871,7 @@ describe('Ports panel', () => {
     expect(notice.querySelector('button')?.textContent).toBe(t('ui.retry'));
 
     // With no ports read before, the group says it in their place; a press reads again.
-    await act(async () => s.setMachines([{ id: 'b', label: 'Box B', kind: 'ssh', status: 'ready' } as unknown as MachineState]));
-    await act(async () => s.selectMachine('b'));
+    await act(async () => seedMachines([readyMachine('b', { label: 'Box B' })], 'b'));
     await flush();
     const note = el.querySelector('[data-note="detected"]')!;
     expect(note.textContent).toBe(t('browser.portsFailed'));
@@ -918,12 +904,7 @@ describe('Ports panel', () => {
   });
 
   it('hides local listening ports by default without calling /listening, and unfolds them without probing', async () => {
-    const s = useStore.getState();
-    s.setMachines([
-      { id: 'local', label: 'This Mac', kind: 'local', status: 'ready' } as unknown as MachineState,
-      { id: 'a', label: 'Box A', kind: 'ssh', status: 'ready' } as unknown as MachineState,
-    ]);
-    s.selectMachine('local');
+    seedMachines([readyMachine('local', { label: 'This Mac', kind: 'local' }), readyMachine('a', { label: 'Box A' })], 'local');
     const localListeningProbes: boolean[] = [];
     fakeBrowserApi({
       forwards: () => json({ forwards: [fwd('a', 3000, { local: 41000 })], available: true, rev: 1 }),
@@ -965,9 +946,7 @@ describe('Ports panel', () => {
   });
 
   it('keeps the collapsed local listening header reachable even when there are no forwards', async () => {
-    const s = useStore.getState();
-    s.setMachines([{ id: 'local', label: 'This Mac', kind: 'local', status: 'ready' } as unknown as MachineState]);
-    s.selectMachine('local');
+    seedMachines([readyMachine('local', { label: 'This Mac', kind: 'local' })], 'local');
     const localListeningProbes: boolean[] = [];
     fakeBrowserApi({
       forwards: () => json({ forwards: [], available: true, rev: 1 }),
@@ -1123,12 +1102,7 @@ describe('Ports panel', () => {
       }),
     );
 
-    const s = useStore.getState();
-    s.setMachines([
-      { id: 'local', label: 'Lab Host', kind: 'local', status: 'ready' } as unknown as MachineState,
-      { id: 'b', label: 'GPU Node', kind: 'ssh', status: 'ready' } as unknown as MachineState,
-    ]);
-    s.selectMachine('local');
+    seedMachines([readyMachine('local', { label: 'Lab Host', kind: 'local' }), readyMachine('b', { label: 'GPU Node' })], 'local');
 
     // On a remote Hub its own host's ports need a forward too.
     expect(isRemote('local')).toBe(true);
@@ -1425,13 +1399,7 @@ describe('Ports panel', () => {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
     Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
     try {
-      useStore
-        .getState()
-        .setMachines([
-          { id: 'a', label: 'Box A', kind: 'ssh', status: 'ready' } as unknown as MachineState,
-          { id: 'b', label: 'Box B', kind: 'ssh', status: 'ready' } as unknown as MachineState,
-        ]);
-      useStore.getState().selectMachine('a');
+      seedMachines([readyMachine('a', { label: 'Box A' }), readyMachine('b', { label: 'Box B' })], 'a');
       const scanned: string[] = [];
       fakeBrowserApi({
         forwards: () => json({ forwards: [fwd('b', 8080, { local: 18080 })], available: true, rev: 1 }),

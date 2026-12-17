@@ -96,4 +96,23 @@ describe('a commit handed to an agent', () => {
       ].join('\n'),
     );
   });
+
+  it('uses a longer code fence when a commit message holds triple backticks', async () => {
+    api.show.mockResolvedValue({
+      base: 'p',
+      target: 'abcdef1234',
+      commit: {
+        hash: 'abcdef1234',
+        parents: ['p'],
+        author: 'Ann',
+        email: 'a@x',
+        date: 0,
+        subject: 'Docs',
+        message: 'Example:\n```ts\n1\n```\n',
+      },
+      files: [],
+    });
+    const part = await gitContext.commit!.read({ kind: 'commit', m: 'm', repo: '/r', hash: 'abcdef1234' }, o);
+    expect(part?.text).toContain('````\nExample:\n```ts\n1\n```\n````');
+  });
 });

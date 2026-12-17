@@ -3,6 +3,7 @@
 import { openChannel } from '../transport';
 import type {
   BrowserViewResult,
+  DesktopPluginBridge,
   DesktopShell,
   HostMode,
   HubListSnapshot,
@@ -38,6 +39,18 @@ const UNAVAILABLE_FORWARD_LIST: RemoteForwardListResult = {
 export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts {
   const modeOf = (): HostMode => (shell.mode === 'remote' ? 'remote' : 'local');
   const isLocal = () => modeOf() === 'local';
+  // Electron's contextBridge clones returned objects across realms on every call;
+  // memoize per HostPorts instance so desktopPlugin(id) is referentially stable.
+  const pluginBridges = new Map<string, DesktopPluginBridge | undefined>();
+  const plugin =
+    typeof shell.plugin === 'function'
+      ? (id: string) => {
+          if (pluginBridges.has(id)) return pluginBridges.get(id);
+          const bridge = shell.plugin!(id);
+          pluginBridges.set(id, bridge);
+          return bridge;
+        }
+      : undefined;
 
   return {
     get mode() {
@@ -408,7 +421,7 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       },
     },
 
-    inspection: shell.inspection,
+    plugin,
     diagnostics: {
       get available() {
         return Boolean(shell.diagnostics);

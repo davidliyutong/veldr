@@ -50,10 +50,10 @@ jobs:
       - run: diff dist/native-linux/SHA256SUMS dist/native/SHA256SUMS
 
   # Runs ALL repository checks, typechecks, formatting checks, web import-cycle
-  # checks, and ALL Linux unit+extended test suites (backend, web, desktop,
-  # site, mobile, cloud, cloud-web, scripts) without stopping on the first
-  # failure, publishing a consolidated Markdown summary and uploading structured
-  # JSON/JUnit test reports.
+  # checks, and ALL Linux unit+extended test suites (backend, packages, web,
+  # desktop, site, mobile, cloud, cloud-web, scripts) without stopping on the
+  # first failure, publishing a consolidated Markdown summary and uploading
+  # structured JSON/JUnit test reports.
   check:
     runs-on: ubuntu-24.04
     needs: native
@@ -181,10 +181,10 @@ jobs:
       - name: Run platform unit and extended tests (flaky retry-once)
         run: |
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            suites="backend:hub,web,desktop,scripts"
+            suites="backend:hub,packages,web,desktop,scripts"
             title="Windows Test Summary"
           else
-            suites="backend,web,desktop,scripts"
+            suites="backend,packages,web,desktop,scripts"
             title="macOS Test Summary"
           fi
           bun scripts/test-all.ts \

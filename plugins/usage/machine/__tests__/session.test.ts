@@ -4,19 +4,19 @@
 // answer, the cost cache's and the last read's records used, bounds, two
 // reads at once, and the read ending with its request.
 import { afterAll, describe, expect, test } from 'bun:test';
-import { appendFileSync, renameSync, utimesSync, writeFileSync, statSync } from 'node:fs';
+import { appendFileSync, closeSync, openSync, renameSync, utimesSync, writeFileSync, writeSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { waitFor } from '../../../../backend/kernel/testing.ts';
 import { removeHomes, tempHome, testEnv, testNowSec, write } from '../../tests/fixtures/testdata/machine.ts';
 import type { UsageEnv } from '../env.ts';
 import { openRegular } from '../logs.ts';
-import { tierCost } from '../pricing.ts';
 import {
   lookupModelPriceEntry as modelPricing,
   selectPriceTier as tierOf,
+  tierCost,
   type PriceTier as Tier,
-} from '../../../../backend/shared/pricing/index.ts';
+} from '../../../pricing/shared/index.ts';
 import { CostScanner, type CostReport } from '../scan.ts';
 import {
   SESSION_LIMITS,
@@ -914,5 +914,77 @@ describe('bounds and errors', () => {
       }
     }
     await expect(locateKimiSession(e, '', '/work/target-kimi', undefined, 6)).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  test('SessionReader invalidates memo on mid-file in-place edit (>4 KiB before offset) + append', async () => {
+    const { home, cost } = setup();
+    const p = join(home, '.claude/projects/-home-dev-project/mid-edit.jsonl');
+    const firstLine = claudeAssistant(
+      'msg_mid_1',
+      1,
+      'claude-haiku-5-5',
+      '{"input_tokens":100,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":111}',
+      '{"type":"text","text":"hello"}',
+      false,
+    );
+    const padLine = `{"type":"user","message":{"role":"user","content":"${'p'.repeat(5500)}"},"timestamp":"2026-11-21T19:42:42Z"}\n`;
+    write(p, firstLine + padLine);
+
+    const u1 = await cost('claude', byName(p));
+    expect(u1).toMatchObject({ requests: 1, output: 111 });
+
+    // Edit firstLine in-place (111 -> 888) while leaving trailing 4 KiB untouched, then append a second message.
+    const fd = openSync(p, 'r+');
+    try {
+      const idx = firstLine.indexOf('"output_tokens":111') + '"output_tokens":'.length;
+      writeSync(fd, Buffer.from('888', 'utf8'), 0, 3, idx);
+    } finally {
+      closeSync(fd);
+    }
+    const secondLine = claudeAssistant(
+      'msg_mid_2',
+      2,
+      'claude-haiku-5-5',
+      '{"input_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":22}',
+      '{"type":"text","text":"world"}',
+      false,
+    );
+    appendFileSync(p, secondLine);
+    const later = new Date(Date.now() + 60_000);
+    utimesSync(p, later, later);
+
+    const u2 = await cost('claude', byName(p));
+    expect(u2).toMatchObject({ requests: 2, output: 888 + 22 });
+  });
+
+  test('pricingDisabled preserves session token counts and contextUsed while omitting priceVersion and setting priced=false, cost=0', async () => {
+    const { home, e, reader } = setup();
+    const p = join(home, '.claude/projects/-home-dev-project/off.jsonl');
+    write(
+      p,
+      claudeAssistant(
+        'msg_off_1',
+        1,
+        'claude-opus-5-5',
+        '{"input_tokens":1000,"cache_read_input_tokens":2000,"cache_creation_input_tokens":300,"output_tokens":500}',
+        '{"type":"text","text":"hello"}',
+        false,
+      ),
+    );
+    const u = await reader.cost({ ...e, pricingDisabled: true }, 'claude', byName(p), {
+      'claude-opus-5-5': { inputMax: null, input: 1, cached: 0.1, output: 5 },
+    });
+    expect(u.priceVersion).toBeUndefined();
+    expect(u).toMatchObject({
+      model: 'claude-opus-5-5',
+      input: 1000,
+      cached: 2000,
+      cacheWrite: 300,
+      output: 500,
+      requests: 1,
+      contextUsed: 3300,
+      cost: 0,
+      priced: false,
+    });
   });
 });

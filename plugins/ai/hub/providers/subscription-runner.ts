@@ -7,6 +7,7 @@
 import { chmodSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { SLUG } from '../../../../backend/shared/lib/brand.ts';
+import { awaitProcessExit, raceTimeout } from '../../../../backend/shared/lib/process-lifecycle.ts';
 import { VERSION } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { Adapter, chatSpec, oneShots } from '../../../../backend/shared/agents/kinds.ts';
 import type { SubscriptionGatePin } from '../../../../backend/shared/artifacts/manifest.ts';
@@ -254,45 +255,20 @@ export function createSubscriptionRunner(o: SubscriptionRunnerOptions): Subscrip
         if (total >= MAX_VERSION_OUTPUT) break;
       }
     })().catch(() => {});
-    let timedOut = false;
-    let aborted = false;
-    let exitTimer: ReturnType<typeof setTimeout> | undefined;
-    let readTimer: ReturnType<typeof setTimeout> | undefined;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      p.signal('SIGKILL');
-    }, versionProbeTimeoutMs);
-    timer.unref?.();
-    const onAbort = () => {
-      aborted = true;
-      p.signal('SIGKILL');
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    if (signal.aborted) onAbort();
-    try {
-      await Promise.race([
-        p.exited,
-        new Promise<void>((r) => {
-          exitTimer = setTimeout(r, versionProbeTimeoutMs + 200);
-          exitTimer.unref?.();
-        }),
-      ]);
-      await Promise.race([
-        read,
-        new Promise<void>((r) => {
-          readTimer = setTimeout(r, 200);
-          readTimer.unref?.();
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-      clearTimeout(exitTimer);
-      clearTimeout(readTimer);
-      signal.removeEventListener('abort', onAbort);
-      void reader.cancel().catch(() => {});
-      await p.stop({ grace: 0, term: 500, drain: 200 }).catch(() => {});
-    }
-    if (aborted || signal.aborted || timedOut || !p.gone || p.status() !== 'exit status 0') {
+    const outcome = await awaitProcessExit(p, {
+      signal,
+      timeoutMs: versionProbeTimeoutMs,
+      interruptSignal: 'SIGKILL',
+      exitGraceMs: 200,
+      stopTiming: { grace: 0, term: 500, drain: 200 },
+      afterExit: async () => {
+        await raceTimeout(read, 200, { unref: true });
+      },
+      beforeStop: () => {
+        void reader.cancel().catch(() => {});
+      },
+    });
+    if (outcome !== 'exited' || !p.gone || p.status() !== 'exit status 0') {
       return undefined;
     }
     const stdout = Buffer.concat(chunks).toString('utf8');
@@ -552,18 +528,7 @@ export function createSubscriptionRunner(o: SubscriptionRunnerOptions): Subscrip
       // Allow in-flight oneshot finally blocks to finish their graceful
       // stdin-EOF -> grace -> SIGTERM -> SIGKILL teardown before escalating.
       if (activeRuns.size > 0) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          await Promise.race([
-            Promise.allSettled([...activeRuns]),
-            new Promise<void>((r) => {
-              timer = setTimeout(r, closeGraceMs);
-              timer.unref?.();
-            }),
-          ]);
-        } finally {
-          clearTimeout(timer);
-        }
+        await raceTimeout(Promise.allSettled([...activeRuns]), closeGraceMs, { unref: true });
       }
       await o.runtime.acp.closeWarm();
       await o.runtime.drainProcesses(2000);

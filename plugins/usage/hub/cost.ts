@@ -8,8 +8,8 @@
 // an unchanged machine answers notModified without its rows, and a
 // disabled or offline machine's last report stays in the total until the
 // machine is removed.
-import { PRICE_VERSION } from '../../../backend/shared/pricing/index.ts';
-import type { VerifiedPricing } from '../../../backend/shared/pricing/signed.ts';
+import type { UserPrice } from '../../pricing/shared/index.ts';
+import type { VerifiedPricing } from '../../pricing/shared/signed.ts';
 import { createHash } from 'node:crypto';
 import { waitForResult } from '../../../backend/shared/lib/wait.ts';
 import { Fail } from '../../../backend/kernel/fail.ts';
@@ -73,6 +73,24 @@ interface Entry {
   at: number;
 }
 
+export type EffectivePricing =
+  | {
+      readonly enabled: false;
+      readonly key: 'disabled';
+      readonly version: '';
+      readonly revision: '';
+      readonly own?: undefined;
+      readonly selected?: undefined;
+    }
+  | {
+      readonly enabled: true;
+      readonly own?: Readonly<Record<string, UserPrice>>;
+      readonly key: string;
+      readonly selected?: VerifiedPricing;
+      readonly version: string;
+      readonly revision: string;
+    };
+
 /** What the spend uses of the feature. */
 export interface SpendDeps {
   cost(m: string, p: CostParams, signal: AbortSignal, selected?: VerifiedPricing): Promise<CostReport>;
@@ -84,8 +102,8 @@ export interface SpendDeps {
   disabled?(m: string): boolean;
   /** The providers on and the Codex homes. */
   options(): { providers: string[]; codexHomes: string[] };
-  /** The user's prices and the key that tells them apart. */
-  prices(): { own?: CostParams['prices']; key: string; selected?: VerifiedPricing };
+  /** Effective pricing state and the cache key that tells versions/overrides apart. */
+  prices(): EffectivePricing;
   store: UsageStore;
   now(): number;
   /** Ends the scans when the hub stops. */
@@ -179,12 +197,11 @@ export class Spend {
       tzOffset: tz || undefined,
       codexHomes: o.codexHomes.length ? o.codexHomes : undefined,
       providers: o.providers.length ? o.providers : undefined,
-      prices: prices.own,
+      ...(prices.enabled ? { prices: prices.own ? { ...prices.own } : undefined } : { pricingDisabled: true }),
       recentSince,
     };
     const rep: Report = {
-      priceVersion: prices.selected?.snapshot.version ?? PRICE_VERSION,
-      priceRevision: priceRevision(prices.key),
+      ...(prices.enabled ? { priceVersion: prices.version, priceRevision: prices.revision } : {}),
       generatedAt: Math.floor(now / 1000),
       days,
       tzOffset: tz,
@@ -204,7 +221,7 @@ export class Spend {
       if (r.priceVersion) rep.machines[m]!.priceVersion = r.priceVersion;
       // Count once per provider/model on this node across projects and days.
       // A legacy response without provenance cannot prove a zero count.
-      if (!disabled && !r.failed?.length && r.rows.length && r.rows.every((row) => row.priceBasis?.length))
+      if (!disabled && !params.pricingDisabled && !r.failed?.length && r.rows.length && r.rows.every((row) => row.priceBasis?.length))
         rep.machines[m]!.prefixConflicts = new Set(
           r.rows.filter((row) => !row.priced && row.priceBasis?.includes('prefix-conflict')).map((row) => row.provider + '/' + row.model),
         ).size;
@@ -213,8 +230,9 @@ export class Spend {
     };
     // A machine can be forgotten after its own scan completed while
     // another machine is still running. Assemble only after all settle.
+    const selected = prices.enabled ? prices.selected : undefined;
     const scans = await Promise.allSettled(
-      targets.map(({ m, lifetime }) => this.machine(m, key, params, prices.key, signal, lifetime, prices.selected)),
+      targets.map(({ m, lifetime }) => this.machine(m, key, params, prices.key, signal, lifetime, selected)),
     );
     for (const [i, result] of scans.entries()) {
       const { m, lifetime } = targets[i]!;
@@ -311,7 +329,14 @@ export class Spend {
     const got = await waitForResult(this.d.cost(m, req, signal, selected), signal);
     signal.throwIfAborted();
     const rep = got.notModified && prev ? prev.rep : got;
-    if (selected && rep.priceVersion !== selected.snapshot.version) {
+    if (params.pricingDisabled) {
+      if (rep.priceVersion || rep.rows.some((r) => r.priced || r.cost) || rep.recent?.some((s) => s.priced || s.cost)) {
+        rep.rows = rep.rows.map((row) => ({ ...row, priceBasis: undefined, cost: 0, priced: false }));
+        rep.recent = rep.recent?.map((slot) => ({ ...slot, cost: 0, priced: false }));
+        rep.unpriced = rep.rows.length ? [...new Set(rep.rows.map((row) => row.provider + '/' + row.model))].sort() : undefined;
+        rep.priceVersion = undefined;
+      }
+    } else if (selected && rep.priceVersion !== selected.snapshot.version) {
       rep.rows = rep.rows.map((row) => ({ ...row, priceBasis: undefined, cost: 0, priced: false }));
       rep.recent = rep.recent?.map((slot) => ({ ...slot, cost: 0, priced: false }));
       rep.unpriced = [...new Set(rep.rows.map((row) => row.provider + '/' + row.model))].sort();
@@ -371,12 +396,13 @@ export class Spend {
     }
     if (!best) return;
     const report = filtered(best.rep, params);
-    if ((best.priceKey ?? '') !== priceKey) {
+    if (params.pricingDisabled || (best.priceKey ?? '') !== priceKey) {
       // Only aggregates remain offline. Retain activity without attributing
-      // yesterday's prices to the new snapshot or the user's overrides.
+      // yesterday's prices to the new snapshot, the user's overrides, or disabled pricing.
       report.rows = report.rows.map((row) => ({ ...row, priceBasis: undefined, cost: 0, priced: false }));
       report.recent = report.recent?.map((slot) => ({ ...slot, cost: 0, priced: false }));
-      report.unpriced = [...new Set(report.rows.map((row) => row.provider + '/' + row.model))].sort();
+      report.unpriced = report.rows.length ? [...new Set(report.rows.map((row) => row.provider + '/' + row.model))].sort() : undefined;
+      if (params.pricingDisabled) report.priceVersion = undefined;
     }
     return report;
   }

@@ -1,12 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { extended } from '../shared/testdata/extended.ts';
 import { MACHINE_KEYS, keyOfTarget } from '../kernel/machines/transport/builds.ts';
 import { compileTarget } from './targets.ts';
+import { createTestRepo } from './test-repo.ts';
 import {
   checkNative,
   missingEmbeddedHelper,
@@ -60,20 +59,20 @@ describe('native helpers', () => {
   });
 
   test('verified refuses files SHA256SUMS does not record', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'native-'));
-    try {
-      const good = Buffer.from('helper');
-      writeFileSync(join(dir, 'quic-linux-amd64'), good);
-      writeFileSync(join(dir, 'rtc-linux-amd64'), 'tampered');
-      const digest = createHash('sha256').update(good).digest('hex');
-      writeFileSync(join(dir, 'SHA256SUMS'), `${digest}  quic-linux-amd64\n${digest}  rtc-linux-amd64\n`);
-      expect(verified(dir, 'quic-linux-amd64')).toEqual(good);
-      expect(() => verified(dir, 'rtc-linux-amd64')).toThrow(/is not the one/);
-      expect(() => verified(dir, 'gpupick-linux-amd64.so')).toThrow(/does not list/);
-      writeFileSync(join(dir, 'SHA256SUMS'), 'nonsense\n');
-      expect(() => readNativeSums(dir)).toThrow(/malformed/);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    const good = Buffer.from('helper');
+    const digest = createHash('sha256').update(good).digest('hex');
+    const repo = createTestRepo(
+      {
+        'quic-linux-amd64': good,
+        'rtc-linux-amd64': 'tampered',
+        SHA256SUMS: `${digest}  quic-linux-amd64\n${digest}  rtc-linux-amd64\n`,
+      },
+      { prefix: 'native-' },
+    );
+    expect(verified(repo.root, 'quic-linux-amd64')).toEqual(good);
+    expect(() => verified(repo.root, 'rtc-linux-amd64')).toThrow(/is not the one/);
+    expect(() => verified(repo.root, 'gpupick-linux-amd64.so')).toThrow(/does not list/);
+    repo.write('SHA256SUMS', 'nonsense\n');
+    expect(() => readNativeSums(repo.root)).toThrow(/malformed/);
   });
 });

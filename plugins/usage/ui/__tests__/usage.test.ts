@@ -15,16 +15,21 @@ import { pricingEvidence } from '@host/pricingEvidence';
 import { storage } from '@workspace/client-core/brand';
 import { AGENT_KINDS } from '@workspace/client-core/agents';
 import { t } from '@host/i18n';
+import { setLocale } from '../../../../renderer/src/i18n';
+import { UnpricedModelsService } from '@host/services';
+import { serviceRegistry } from '../../../../renderer/src/plugin-host/platform/services';
 import { HOVER_CLOSE_MS } from '@workspace/ui/HoverCard';
 import { useDialog } from '@workspace/ui/dialogState';
 import { useStore } from '../../../../renderer/src/state/store';
 import { useSettings, type SettingValue } from '@host/settings';
-import type { MachineState } from '@host/machine';
 import { usagePlugin } from '..';
+import { machineState, readyMachine, seedMachines } from '@test/hub';
 import { withPlugins, flushMicrotasks, stubPlugin } from '@test/plugins';
 import { inPanel } from '@test/panel';
 import { pointer, tooltipText } from '@workspace/ui/testing';
 import { groupWindows, UsagePanel } from '../UsagePanel';
+import { AccountCard } from '../views/AccountCard';
+import { DailyBars } from '../views/UsageChart';
 import { DeepseekKey } from '../DeepseekKey';
 import { formatStatusBarLabel, UsageStatusItem } from '../StatusItem';
 import {
@@ -224,7 +229,7 @@ describe('usage model', () => {
     const missing = rows.map((r) => ({ ...r, priced: false, cost: 0 }));
     expect(missingPrice(missing, 30, today)).toBe(true);
     expect(rank(missing, 'machine', 30, today).every((r) => r.unpriced)).toBe(true);
-    expect(spendText(0, true)).toBe('—');
+    expect(spendText(0, true)).toBe('Unknown');
     expect(spendText(0, false)).toBe('$0.00');
     expect(spendText(3, true)).toBe('≥$3.00');
     const eq = equivalents(7, 7);
@@ -345,6 +350,12 @@ describe('usage tokens', () => {
     expect(det[2].byProvider.map((p) => [p.provider, p.cost, p.tokens])).toEqual([
       ['claude', 2.5, 60],
       ['codex', 1, 200],
+    ]);
+    expect(det.map((d) => d.priced)).toEqual([true, false, true]);
+    expect(det[1].byProvider.map((p) => [p.provider, p.priced])).toEqual([['codex', false]]);
+    expect(det[2].byProvider.map((p) => [p.provider, p.priced])).toEqual([
+      ['claude', true],
+      ['codex', true],
     ]);
   });
 
@@ -958,7 +969,7 @@ describe('usage panel and status item', () => {
     }
   });
 
-  it('reads the cost again when usage.prices or a provider changes', async () => {
+  it('reads the cost again when pricing.prices, plugins.pricing.enabled, or a provider changes', async () => {
     const setValue = (key: string, value: SettingValue) =>
       useSettings.setState((s) => ({ values: { ...s.values, [key]: { value, source: 'global' } } }));
     await renderPanel();
@@ -967,10 +978,12 @@ describe('usage panel and status item', () => {
     await act(async () => setValue('usage.statusBar', false));
     expect(costReads()).toBe(1);
 
-    await act(async () => setValue('usage.prices', ['claude-opus-5-5 1 0.5 10']));
+    await act(async () => setValue('pricing.prices', ['claude-opus-5-5 1 0.5 10']));
     expect(costReads()).toBe(2);
-    await act(async () => setValue('usage.providers.codex', false));
+    await act(async () => setValue('plugins.pricing.enabled', false));
     expect(costReads()).toBe(3);
+    await act(async () => setValue('usage.providers.codex', false));
+    expect(costReads()).toBe(4);
   });
 
   it('reads the spend again while the panel stays open, once older than usage.costRefresh', async () => {
@@ -1050,7 +1063,7 @@ describe('usage panel and status item', () => {
 
   it('says plainly where Antigravity is not open, and offers to read it with agy once', async () => {
     useStore.setState({ connected: true });
-    useStore.getState().setMachines([{ id: 'local', kind: 'local', label: 'local', enabled: true, status: 'ready', updated_at: now }]);
+    seedMachines([readyMachine('local', { kind: 'local', updated_at: now, info: null })]);
     const a = account('antigravity:a1', [20], {
       issues: [{ machine: 'local', status: 'missing', code: 'not_running' }],
     });
@@ -1131,12 +1144,7 @@ describe('usage panel and status item', () => {
   });
 
   it('renders with ready machines in the store (no render loop)', async () => {
-    useStore
-      .getState()
-      .setMachines([
-        { id: 'local', label: 'This Mac', kind: 'local', status: 'ready' } as unknown as MachineState,
-        { id: 'box', label: 'box', kind: 'ssh', status: 'ready' } as unknown as MachineState,
-      ]);
+    seedMachines([readyMachine('local', { label: 'This Mac', kind: 'local' }), readyMachine('box')]);
     useUsage.setState({ snapshot: snapshot([account('claude:b', [30], { machines: ['local', 'box'] }), account('deepseek:k', [])]) });
     setView({ tab: 'deepseek' });
     await renderPanel();
@@ -1327,12 +1335,10 @@ describe('usage panel and status item', () => {
 
   it('includes disabled machines in usage statistics, machine rankings and accounts', async () => {
     const day = dayOf(new Date());
-    useStore
-      .getState()
-      .setMachines([
-        { id: 'local', label: 'This Mac', kind: 'local', enabled: true, status: 'ready', updated_at: now } as MachineState,
-        { id: 'gpu', label: 'Disabled GPU', kind: 'ssh', enabled: false, status: 'disabled', updated_at: now } as MachineState,
-      ]);
+    seedMachines([
+      readyMachine('local', { label: 'This Mac', kind: 'local', updated_at: now, info: null }),
+      machineState('gpu', { label: 'Disabled GPU', status: 'disabled', updated_at: now, info: null }),
+    ]);
     useUsage.setState({
       snapshot: snapshot([account('claude:b', [40], { machines: ['local', 'gpu'] })]),
       cost: costReport({
@@ -1359,12 +1365,10 @@ describe('usage panel and status item', () => {
   });
 
   it('shows a subtle note instead of error alerts for actively disabled hosts while keeping alerts for enabled ones', async () => {
-    useStore
-      .getState()
-      .setMachines([
-        { id: 'local', label: 'This Mac', kind: 'local', enabled: true, status: 'ready', updated_at: now } as MachineState,
-        { id: 'gpu', label: 'Disabled GPU', kind: 'ssh', enabled: false, status: 'disabled', updated_at: now } as MachineState,
-      ]);
+    seedMachines([
+      readyMachine('local', { label: 'This Mac', kind: 'local', updated_at: now, info: null }),
+      machineState('gpu', { label: 'Disabled GPU', status: 'disabled', updated_at: now, info: null }),
+    ]);
     useUsage.setState({
       snapshot: {
         ...snapshot([
@@ -1392,12 +1396,10 @@ describe('usage panel and status item', () => {
     expect(host.querySelector('.usage-issues')).toBeNull();
     // An enabled host that fails still surfaces the error callout.
     await act(async () => {
-      useStore
-        .getState()
-        .setMachines([
-          { id: 'local', label: 'This Mac', kind: 'local', enabled: true, status: 'ready', updated_at: now } as MachineState,
-          { id: 'gpu', label: 'Active GPU', kind: 'ssh', enabled: true, status: 'error', updated_at: now } as MachineState,
-        ]);
+      seedMachines([
+        readyMachine('local', { label: 'This Mac', kind: 'local', updated_at: now, info: null }),
+        machineState('gpu', { label: 'Active GPU', status: 'error', updated_at: now, info: null }),
+      ]);
       useUsage.setState((s) => ({
         ...s,
         cost: { ...s.cost!, machines: { local: { files: 1 }, gpu: { files: 2, error: 'offline' } } },
@@ -1881,6 +1883,75 @@ describe('usage panel and status item', () => {
     expect(cSpend).toMatchObject({ cost: 50, full: { cost: 100 } });
   });
 
+  it('marks an unpriced Antigravity third-party pool as unknown and bounds partial window projections', async () => {
+    const acc = account('antigravity:unpriced-pool', [], {
+      machines: ['m-mix'],
+      windows: [weekly(25, 'Gemini Models', now + 5 * 86400), weekly(50, 'Claude and GPT models', now + 5 * 86400)],
+    });
+    const rep = cycleCost(
+      [
+        {
+          at: now - 3600,
+          provider: 'antigravity',
+          machine: 'm-mix',
+          tokens: 2000,
+          requests: 2,
+          cost: 1,
+          priced: false,
+        },
+      ],
+      [
+        costRow('antigravity', 'gemini-3-pro', 1, {
+          machine: 'm-mix',
+          input: 1000,
+          output: 0,
+          requests: 1,
+          priced: true,
+        }),
+        costRow('antigravity', 'claude-sonnet-4-6', 0, {
+          machine: 'm-mix',
+          input: 1000,
+          output: 0,
+          requests: 1,
+          priced: false,
+        }),
+      ],
+    );
+    const geminiSpend = windowSpend(rep, acc, acc.windows[0], now)!;
+    const thirdPartySpend = windowSpend(rep, acc, acc.windows[1], now)!;
+    expect(geminiSpend).toMatchObject({ cost: 1, tokens: 1000, priced: true, full: { cost: 4 } });
+    expect(spendText(geminiSpend.cost, !geminiSpend.priced)).toBe('$1.00');
+    expect(thirdPartySpend).toMatchObject({ cost: 0, tokens: 1000, priced: false });
+    expect(spendText(thirdPartySpend.cost, !thirdPartySpend.priced)).toBe(t('usage.cost.unknown'));
+
+    // AccountCard renders Unknown for the unpriced third-party pool and exact $1.00 / $4.00 for Gemini.
+    useUsage.setState({ cost: rep });
+    await act(async () => root.render(createElement(AccountCard, { account: acc, cost: rep, now })));
+    const spends = [...host.querySelectorAll<HTMLElement>('[data-spend]')].map((el) => el.textContent);
+    expect(spends).toHaveLength(2);
+    expect(spends[0]).toContain('$1.00');
+    expect(spends[0]).toContain('$4.00');
+    expect(spends[1]).toContain(t('usage.cost.unknown'));
+    expect(spends[1]).not.toContain('$0.00');
+
+    // Partially unpriced window renders both spent and full-window projection as lower bounds (≥...).
+    const partialAcc = account('claude:partial', [], {
+      machines: ['local'],
+      windows: [{ kind: 'session', usedPct: 20, resetsAt: now + 3600, windowSec: 5 * 3600 }],
+    });
+    const partialCost = cycleCost([
+      slot('claude', 'local', now - 1800, 1, { priced: true }),
+      slot('claude', 'local', now - 900, 1, { priced: false }),
+    ]);
+    await act(async () => {
+      useUsage.setState({ cost: partialCost });
+      root.render(createElement(AccountCard, { account: partialAcc, cost: partialCost, now }));
+    });
+    const partialLine = host.querySelector<HTMLElement>('[data-spend]')!.textContent!;
+    expect(partialLine).toContain('≥$2.00');
+    expect(partialLine).toContain('≥$10.00');
+  });
+
   it('excludes unentitled 100% Antigravity third-party windows from merged capacity and buckets while keeping explicit model lookup', () => {
     // Account A has Gemini (20% used, $40 logs -> $200) and an unentitled 100% Claude/GPT window.
     const accA = account('antigravity:a', [], {
@@ -2159,5 +2230,162 @@ describe('usage panel and status item', () => {
     await act(async () => agTile!.click());
     expect(tooltipText(host.querySelector<HTMLElement>('.usage-diagnostics .ui-badge')!)).toBe('no_ports');
     expect(host.querySelector('.usage-diagnostics')?.textContent).toContain(t('usage.issue.noPorts'));
+  });
+
+  it('publishes live unpriced models via UnpricedModelsService and renders Unknown cost with pricing-off note when pricing is disabled', async () => {
+    const svc = serviceRegistry.get(UnpricedModelsService);
+    expect(svc).toBeDefined();
+    expect(svc!.useUnpriced.getState().models).toEqual([]);
+
+    const today = dayOf(new Date());
+    useUsage.setState({
+      snapshot: snapshot([account('claude:a', [20])]),
+      cost: costReport({
+        machines: {
+          local: { files: 1, unpriced: ['claude/claude-opus-5-5', 'codex/gpt-x'] },
+          box: { files: 1, unpriced: ['claude/claude-opus-5-5'] },
+        },
+        rows: [
+          {
+            day: today,
+            provider: 'claude',
+            model: 'claude-opus-5-5',
+            machine: 'local',
+            input: 1000,
+            cached: 500,
+            cacheWrite: 0,
+            output: 200,
+            requests: 2,
+            cost: 0,
+            priced: false,
+          },
+        ],
+      }),
+    });
+    expect(svc!.useUnpriced.getState().models).toEqual(['claude-opus-5-5', 'gpt-x']);
+
+    // Pricing plugin not active/enabled -> shows pricingOff note and Unknown cost (never $0.00), while keeping token counts.
+    await renderPanel();
+    expect(host.querySelector('.usage-big')?.textContent).toBe('Unknown');
+    expect(host.querySelector('.usage-spend')?.textContent).toContain('1.7k tokens');
+    expect(host.querySelector('.usage-spend')?.textContent).not.toContain('$0.00');
+    const pricingOffNote = host.querySelector<HTMLElement>('[data-pricing-off]');
+    expect(pricingOffNote?.textContent).toContain(t('usage.cost.pricingOff'));
+    await act(async () => pricingOffNote!.querySelector('button')!.click());
+    expect(useStore.getState().settingsTab?.view).toEqual({ page: 'pricing' });
+
+    // Chinese locale renders 未知 instead of Unknown.
+    try {
+      setLocale('zh-CN');
+      await renderPanel();
+      expect(host.querySelector('.usage-big')?.textContent).toBe('未知');
+      expect(host.querySelector('[data-pricing-off]')?.textContent).toContain('模型定价插件已停用');
+    } finally {
+      setLocale('en');
+    }
+  });
+
+  it('distinguishes unknown, partial, free and inactive days in the daily chart', async () => {
+    const todayDate = new Date();
+    const today = dayOf(todayDate);
+    const yesterday = dayOf(new Date(todayDate.getFullYear(), todayDate.getMonth(), todayDate.getDate() - 1));
+
+    // All-unpriced day under spend metric: axis max, aria-valuetext, tooltip total and provider breakdown show Unknown, never $0.00.
+    const unpricedRows: CostRow[] = [
+      costRow('claude', 'unpriced-model', 0, {
+        day: today,
+        input: 1000,
+        output: 0,
+        requests: 1,
+        priced: false,
+      }),
+    ];
+    await act(async () => root.render(createElement(DailyBars, { rows: unpricedRows, days: 7, stacked: true, metric: 'spend' })));
+    expect(host.querySelector('.usage-daily-max')!.textContent).toBe(t('usage.cost.unknown'));
+    const unpricedBars = host.querySelectorAll('.usage-daily g');
+    await act(async () => {
+      unpricedBars[unpricedBars.length - 1].dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    });
+    const svg = host.querySelector<SVGSVGElement>('.usage-daily')!;
+    const tip = host.querySelector<HTMLElement>('.usage-daily-tooltip')!;
+    expect(svg.getAttribute('aria-valuetext')).toContain(t('usage.cost.unknown'));
+    expect(svg.getAttribute('aria-valuetext')).not.toContain('$0.00');
+    expect(tip.querySelector('.usage-daily-tip-total')!.textContent).toBe(t('usage.cost.unknown'));
+    expect(tip.querySelector('.usage-daily-tip-list .usage-daily-tip-val')!.textContent).toContain(t('usage.cost.unknown'));
+    expect(tip.textContent).not.toContain('$0.00');
+
+    // Under tokens metric, the cost subline and provider breakdown also show Unknown rather than $0.00.
+    await act(async () => root.render(createElement(DailyBars, { rows: unpricedRows, days: 7, stacked: true, metric: 'tokens' })));
+    const tokenTip = host.querySelector<HTMLElement>('.usage-daily-tooltip')!;
+    expect(tokenTip.querySelector('.usage-daily-tip-sub')!.textContent).toContain(t('usage.cost.unknown'));
+    expect(tokenTip.querySelector('.usage-daily-tip-list .usage-daily-tip-val')!.textContent).toContain(t('usage.cost.unknown'));
+    expect(tokenTip.textContent).not.toContain('$0.00');
+
+    // Mixed day (priced $1 + unpriced) shows ≥$1.00; free priced day shows $0.00; inactive day shows No usage.
+    const mixedRows: CostRow[] = [
+      costRow('claude', 'claude-opus-4-6', 1, { day: yesterday, input: 500, output: 0, requests: 1, priced: true }),
+      costRow('claude', 'unpriced-model', 0, { day: yesterday, input: 500, output: 0, requests: 1, priced: false }),
+      costRow('codex', 'free-model', 0, { day: today, input: 200, output: 0, requests: 1, priced: true }),
+    ];
+    await act(async () => root.render(createElement(DailyBars, { rows: mixedRows, days: 7, stacked: true, metric: 'spend' })));
+    expect(host.querySelector('.usage-daily-max')!.textContent).toBe('$1.00');
+    const mixedBars = host.querySelectorAll('.usage-daily g');
+    await act(async () => {
+      mixedBars[mixedBars.length - 2].dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    });
+    expect(host.querySelector('.usage-daily')!.getAttribute('aria-valuetext')).toContain('≥$1.00');
+    expect(host.querySelector('.usage-daily-tip-total')!.textContent).toBe('≥$1.00');
+    expect(host.querySelector('.usage-daily-tip-list .usage-daily-tip-val')!.textContent).toContain('≥$1.00');
+
+    // Free priced day still shows $0.00 (not Unknown and not No usage).
+    await act(async () => {
+      mixedBars[mixedBars.length - 1].dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    });
+    expect(host.querySelector('.usage-daily-tip-total')!.textContent).toBe('$0.00');
+    expect(host.querySelector('.usage-daily-tooltip')!.textContent).not.toContain(t('usage.daily.empty'));
+
+    // Inactive day still shows No usage.
+    await act(async () => {
+      mixedBars[0].dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    });
+    expect(host.querySelector('.usage-daily-tooltip')!.textContent).toContain(t('usage.daily.empty'));
+  });
+
+  describe('when pricing plugin is enabled', () => {
+    withPlugins([usagePlugin, stubPlugin('pricing')]);
+
+    it('links unpriced models to Model Pricing custom prices', async () => {
+      const today = dayOf(new Date());
+      useSettings.setState({ values: { 'plugins.pricing.enabled': { value: true, source: 'global' } } as never });
+      useUsage.setState({
+        snapshot: snapshot([account('claude:a', [20])]),
+        cost: costReport({
+          machines: { local: { files: 1, unpriced: ['claude/custom-x'] } },
+          rows: [
+            {
+              day: today,
+              provider: 'claude',
+              model: 'custom-x',
+              machine: 'local',
+              input: 500,
+              cached: 0,
+              cacheWrite: 0,
+              output: 100,
+              requests: 1,
+              cost: 0,
+              priced: false,
+            },
+          ],
+        }),
+      });
+      await renderPanel();
+      expect(host.querySelector('[data-pricing-off]')).toBeNull();
+      const btn = [...host.querySelectorAll<HTMLButtonElement>('.usage-footnote button')].find(
+        (b) => b.textContent === t('usage.cost.setPrices'),
+      );
+      expect(btn).toBeDefined();
+      await act(async () => btn!.click());
+      expect(useStore.getState().settingsTab?.view).toEqual({ page: 'pricing', row: 'pricing.prices' });
+    });
   });
 });

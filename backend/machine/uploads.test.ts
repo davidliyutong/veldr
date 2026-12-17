@@ -12,6 +12,7 @@ import {
   renameSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -26,9 +27,13 @@ import { sendChunks } from '#kernel/http/body.ts';
 import { serveFS } from './fsops.ts';
 import type { Conn } from './stream.ts';
 import { readLeaseNote, sweepPending, writeLeaseNote } from './pending.ts';
-import { copyUploadSource, LeasedUploadStore, receiveChunks } from './uploads.ts';
+import { fileStamp } from './sys/file-stamp.ts';
+import { copyUploadSource, LeasedUploadStore, openWriteTarget, receiveChunks } from './uploads.ts';
 
 const sha256 = (b: Uint8Array): string => createHash('sha256').update(b).digest('hex');
+
+type ReceiveOpts = Omit<Parameters<LeasedUploadStore['receiveAndCommit']>[0], 'chunks'>;
+type StoreOpts = NonNullable<ConstructorParameters<typeof LeasedUploadStore>[0]>;
 
 /** Builds a ChunkReader containing framed chunks of `data`, optionally cut off
  * cleanly (EOF without the end marker, simulating a dropped connection). */
@@ -55,17 +60,60 @@ function uploadDirs() {
   return { hostDir, baseDir, targetDir };
 }
 
+/** Sends `data` through `store.receiveAndCommit`, optionally cutting the stream without an end marker. */
+function sendUpload(store: LeasedUploadStore, data: Buffer | string, opts: ReceiveOpts & { cut?: boolean }) {
+  const { cut, ...rest } = opts;
+  const buf = typeof data === 'string' ? Buffer.from(data) : data;
+  return store.receiveAndCommit({ ...rest, chunks: chunkReaderOf(buf, { cut }) });
+}
+
+/** Stages a failing/interrupted upload, asserts its rejection, and returns its persisted lease note. */
+async function stageInterrupted(
+  store: LeasedUploadStore,
+  hostDir: string,
+  data: Buffer | string,
+  opts: ReceiveOpts & { cut?: boolean; expectErr?: Record<string, unknown> },
+) {
+  const { expectErr, ...rest } = opts;
+  const rejects = expect(sendUpload(store, data, rest)).rejects;
+  if (expectErr) await rejects.toMatchObject(expectErr);
+  else await rejects.toThrow();
+  return rest.uploadId ? readLeaseNote(hostDir, rest.uploadId) : null;
+}
+
+/** Creates isolated upload directories with a controllable fake clock and store factory. */
+function uploadFixture(opts: { useBaseDir?: boolean; leaseMs?: number; maxStagedBytes?: number; startClock?: number } = {}) {
+  const dirs = uploadDirs();
+  let clock = opts.startClock ?? 1_700_000_000_000;
+  const makeStore = (overrides: Omit<StoreOpts, 'hostDir' | 'baseDir'> = {}) =>
+    new LeasedUploadStore({
+      hostDir: dirs.hostDir,
+      ...(opts.useBaseDir ? { baseDir: dirs.baseDir } : {}),
+      ...(opts.leaseMs !== undefined ? { leaseMs: opts.leaseMs } : {}),
+      ...(opts.maxStagedBytes !== undefined ? { maxStagedBytes: opts.maxStagedBytes } : {}),
+      now: () => clock,
+      ...overrides,
+    });
+  return {
+    ...dirs,
+    now: () => clock,
+    advance: (ms: number) => {
+      clock += ms;
+    },
+    store: makeStore(),
+    makeStore,
+  };
+}
+
 describe('LeasedUploadStore & pending leases', () => {
   test('rechecks the resolved upload directory before accepting the stream', async () => {
-    const { hostDir, baseDir, targetDir } = uploadDirs();
+    const { baseDir, targetDir, store } = uploadFixture({ useBaseDir: true });
     const link = join(targetDir, 'link');
     symlinkSync(baseDir, link);
-    const store = new LeasedUploadStore({ hostDir, baseDir });
     const target = join(realpathSync(baseDir), 'protected');
     await expect(
-      store.receiveAndCommit({
+      sendUpload(store, 'data', {
         path: join(link, 'protected'),
-        chunks: chunkReaderOf(Buffer.from('data')),
         limit: 16,
         checkDir: (resolved) => {
           if (resolved === target) throw new Fail('refused', 403, 'protected');
@@ -76,20 +124,14 @@ describe('LeasedUploadStore & pending leases', () => {
   });
 
   test.each(['resume', 'abort', 'expire', 'query'] as const)('%s leaves a replacement at a leased name untouched', async (action) => {
-    const { hostDir, targetDir } = uploadDirs();
-    const store = new LeasedUploadStore({ hostDir });
+    const { hostDir, targetDir, store } = uploadFixture();
     const uploadId = 'lease-replaced';
     const req = { uploadId, path: join(targetDir, 'file'), totalBytes: 8, limit: 16 };
-    await expect(store.receiveAndCommit({ ...req, chunks: chunkReaderOf(Buffer.from('data')) })).rejects.toMatchObject({
-      code: 'incomplete',
-    });
-    const note = (await readLeaseNote(hostDir, uploadId))!;
+    const note = (await stageInterrupted(store, hostDir, 'data', { ...req, expectErr: { code: 'incomplete' } }))!;
     renameSync(note.path, note.path + '.old');
     writeFileSync(note.path, 'peer');
     if (action === 'resume') {
-      await expect(store.receiveAndCommit({ ...req, offset: 4, chunks: chunkReaderOf(Buffer.from('more')) })).rejects.toMatchObject({
-        code: 'upload_mismatch',
-      });
+      await expect(sendUpload(store, 'more', { ...req, offset: 4 })).rejects.toMatchObject({ code: 'upload_mismatch' });
     } else if (action === 'abort') await store.abort(uploadId);
     else if (action === 'expire') await sweepPending(hostDir, discard, note.leaseUntil);
     else expect(await store.query(uploadId)).toBeNull();
@@ -99,23 +141,20 @@ describe('LeasedUploadStore & pending leases', () => {
   });
 
   test.each(['abort', 'expiry', 'quota'] as const)('%s cannot retire the next writer of the same id', async (action) => {
-    const { hostDir, targetDir } = uploadDirs();
+    const { hostDir, targetDir, makeStore } = uploadFixture();
     const uploadId = 'handoff-id';
     const req = { uploadId, path: join(targetDir, 'file'), totalBytes: 8, limit: 16 };
-    const first = new LeasedUploadStore({ hostDir, now: () => 0, leaseMs: 100 });
-    await expect(first.receiveAndCommit({ ...req, chunks: chunkReaderOf(Buffer.from('old!')) })).rejects.toMatchObject({
-      code: 'incomplete',
-    });
+    const first = makeStore({ now: () => 0, leaseMs: 100 });
+    await stageInterrupted(first, hostDir, 'old!', { ...req, expectErr: { code: 'incomplete' } });
 
-    const store = new LeasedUploadStore({ hostDir, now: () => (action === 'expiry' ? 100 : 1), maxStagedBytes: 0 });
+    const store = makeStore({ now: () => (action === 'expiry' ? 100 : 1), maxStagedBytes: 0 });
     const pending = action === 'abort' ? store.abort(uploadId) : action === 'expiry' ? store.query(uploadId) : store.sweep();
     const resume = action === 'quota';
     // The old operation has yielded on disk. Start its successor without
     // waiting, then hold the stream until the cleanup has returned.
-    await store.receiveAndCommit({
+    await sendUpload(store, resume ? 'more' : 'new data', {
       ...req,
       offset: resume ? 4 : 0,
-      chunks: chunkReaderOf(Buffer.from(resume ? 'more' : 'new data')),
       onReady: async () => {
         expect(await pending).toBe(action === 'abort' ? true : action === 'expiry' ? null : undefined);
         expect((await store.query(uploadId))?.offset).toBe(resume ? 4 : 0);
@@ -126,8 +165,7 @@ describe('LeasedUploadStore & pending leases', () => {
   });
 
   test('abort can cancel a waiting body, but cannot undo a started in-place commit', async () => {
-    const { hostDir, targetDir } = uploadDirs();
-    const store = new LeasedUploadStore({ hostDir });
+    const { hostDir, targetDir, store } = uploadFixture();
     const uploadId = 'commit-id';
     const path = join(targetDir, 'file');
     const link = path + '.link';
@@ -135,9 +173,8 @@ describe('LeasedUploadStore & pending leases', () => {
     linkSync(path, link);
     const req = { uploadId, path, limit: 16, mode: 'overwrite' as const };
     await expect(
-      store.receiveAndCommit({
+      sendUpload(store, 'cancelled', {
         ...req,
-        chunks: chunkReaderOf(Buffer.from('cancelled')),
         onReady: async () => {
           expect(await store.abort(uploadId)).toBe(true);
           expect(await readLeaseNote(hostDir, uploadId)).toBeNull();
@@ -145,9 +182,8 @@ describe('LeasedUploadStore & pending leases', () => {
       }),
     ).rejects.toMatchObject({ code: 'cancelled' });
     expect(readFileSync(link, 'utf8')).toBe('old');
-    await store.receiveAndCommit({
+    await sendUpload(store, 'new', {
       ...req,
-      chunks: chunkReaderOf(Buffer.from('new')),
       fill: async (fd, src) => {
         expect(await store.abort(uploadId)).toBe(false);
         await copyUploadSource(fd, src);
@@ -158,7 +194,7 @@ describe('LeasedUploadStore & pending leases', () => {
   });
 
   test('20 MiB upload cut at 13 MiB survives writer PID exit + sweepPending and resumes to exact SHA-256', async () => {
-    const { hostDir, baseDir, targetDir } = uploadDirs();
+    const fx = uploadFixture({ useBaseDir: true });
 
     const total = 20 << 20;
     const cutoff = 13 << 20;
@@ -166,28 +202,26 @@ describe('LeasedUploadStore & pending leases', () => {
     for (let i = 0; i < total; i += 4096) payload.writeUInt32BE(i, i);
     const expectedHash = sha256(payload);
 
-    let clock = 1_700_000_000_000;
     const uploadId = 'upload-resume-test-0001';
     const fp = `v1:${total}:1000:abcd`;
-    const targetPath = join(targetDir, 'dataset.bin');
+    const targetPath = join(fx.targetDir, 'dataset.bin');
+    const baseReq = {
+      path: targetPath,
+      mode: 'overwrite' as const,
+      limit: total + 1024,
+      uploadId,
+      totalBytes: total,
+      sourceFingerprint: fp,
+    };
 
-    const store1 = new LeasedUploadStore({ hostDir, baseDir, now: () => clock });
-    await expect(
-      store1.receiveAndCommit({
-        path: targetPath,
-        mode: 'overwrite',
-        chunks: chunkReaderOf(payload.subarray(0, cutoff), { cut: true }),
-        limit: total + 1024,
-        uploadId,
-        offset: 0,
-        totalBytes: total,
-        sourceFingerprint: fp,
-      }),
-    ).rejects.toThrow();
+    const noteBefore = await stageInterrupted(fx.store, fx.hostDir, payload.subarray(0, cutoff), {
+      ...baseReq,
+      offset: 0,
+      cut: true,
+    });
 
     // Target file must NOT exist yet; staged temp file must exist with 0600 mode.
     expect(existsSync(targetPath)).toBe(false);
-    const noteBefore = await readLeaseNote(hostDir, uploadId);
     expect(noteBefore).not.toBeNull();
     expect(noteBefore!.uploadId).toBe(uploadId);
     expect(existsSync(noteBefore!.path)).toBe(true);
@@ -198,216 +232,273 @@ describe('LeasedUploadStore & pending leases', () => {
 
     // Simulate 15s idle node exit: rewrite note with a guaranteed-dead PID,
     // advance clock by 30s (still well inside 24h lease), and run sweepPending().
-    await writeLeaseNote(hostDir, {
+    await writeLeaseNote(fx.hostDir, {
       ...noteBefore!,
       pid: 999_999_999,
       start: 'dead-start-token',
     });
-    clock += 30_000;
-    await sweepPending(hostDir, discard, clock);
+    fx.advance(30_000);
+    await sweepPending(fx.hostDir, discard, fx.now());
 
     // Staged partial file and lease note survive node restart!
     expect(existsSync(noteBefore!.path)).toBe(true);
-    expect(await readLeaseNote(hostDir, uploadId)).not.toBeNull();
+    expect(await readLeaseNote(fx.hostDir, uploadId)).not.toBeNull();
 
     // A brand-new LeasedUploadStore (new node process) queries offset and resumes the remaining 7 MiB.
-    const store2 = new LeasedUploadStore({ hostDir, baseDir, now: () => clock });
+    const store2 = fx.makeStore();
     const lease = await store2.query(uploadId);
     expect(lease).not.toBeNull();
     expect(lease!.offset).toBe(cutoff);
     expect(lease!.totalBytes).toBe(total);
-    expect(lease!.leaseExpiresAt).toBeGreaterThan(clock);
+    expect(lease!.leaseExpiresAt).toBeGreaterThan(fx.now());
 
-    const committed = await store2.receiveAndCommit({
-      path: targetPath,
-      mode: 'overwrite',
-      chunks: chunkReaderOf(payload.subarray(cutoff)),
-      limit: total + 1024,
-      uploadId,
+    const committed = await sendUpload(store2, payload.subarray(cutoff), {
+      ...baseReq,
       offset: lease!.offset,
       prefixCheckCancelled: () => false,
       onReady: async (ready) => {
         expect(ready?.prefixSha256).toBe(sha256(payload.subarray(0, cutoff)));
       },
-      totalBytes: total,
-      sourceFingerprint: fp,
     });
 
     expect(committed.path).toBe(targetPath);
     expect(committed.stat.size).toBe(total);
     expect(sha256(readFileSync(committed.path))).toBe(expectedHash);
-    expect(await readLeaseNote(hostDir, uploadId)).toBeNull();
-    expect(readdirSync(targetDir)).toEqual(['dataset.bin']);
+    expect(await readLeaseNote(fx.hostDir, uploadId)).toBeNull();
+    expect(readdirSync(fx.targetDir)).toEqual(['dataset.bin']);
   });
 
   test('sweepPending removes expired leases and LRU-evicts oldest leases over quota; abort() destroys immediately', async () => {
-    const { hostDir, baseDir, targetDir } = uploadDirs();
-
-    let clock = 2_000_000_000_000;
     const leaseMs = 60_000;
-    const store = new LeasedUploadStore({ hostDir, baseDir, leaseMs, maxStagedBytes: 100_000, now: () => clock });
+    const fx = uploadFixture({ useBaseDir: true, leaseMs, maxStagedBytes: 100_000, startClock: 2_000_000_000_000 });
 
     // Create 2 interrupted uploads of 600 bytes each (total 1200 > 1000 quota).
     const data = Buffer.alloc(1024, 0x42);
-    await expect(
-      store.receiveAndCommit({
-        path: join(targetDir, 'a.bin'),
-        chunks: chunkReaderOf(data.subarray(0, 600), { cut: true }),
+    const stage = (name: string, uploadId: string, bytes: number) =>
+      stageInterrupted(fx.store, fx.hostDir, data.subarray(0, bytes), {
+        path: join(fx.targetDir, name),
         limit: 4096,
-        uploadId: 'lease-older-00001',
+        uploadId,
         totalBytes: 1024,
         offset: 0,
-      }),
-    ).rejects.toThrow();
-    const olderNote = (await readLeaseNote(hostDir, 'lease-older-00001'))!;
+        cut: true,
+      });
+
+    const olderNote = (await stage('a.bin', 'lease-older-00001', 600))!;
     expect(olderNote).not.toBeNull();
 
-    clock += 10_000;
-    await expect(
-      store.receiveAndCommit({
-        path: join(targetDir, 'b.bin'),
-        chunks: chunkReaderOf(data.subarray(0, 600), { cut: true }),
-        limit: 4096,
-        uploadId: 'lease-newer-00002',
-        totalBytes: 1024,
-        offset: 0,
-      }),
-    ).rejects.toThrow();
-    const newerNote = (await readLeaseNote(hostDir, 'lease-newer-00002'))!;
+    fx.advance(10_000);
+    const newerNote = (await stage('b.bin', 'lease-newer-00002', 600))!;
     expect(newerNote).not.toBeNull();
 
     // Quota sweep (1000 bytes cap) evicts the oldest leaseUntil first, keeping the newer one.
-    await sweepPending(hostDir, discard, clock, { maxStagedBytes: 1000 });
+    await sweepPending(fx.hostDir, discard, fx.now(), { maxStagedBytes: 1000 });
     expect(existsSync(olderNote.path)).toBe(false);
-    expect(await readLeaseNote(hostDir, 'lease-older-00001')).toBeNull();
+    expect(await readLeaseNote(fx.hostDir, 'lease-older-00001')).toBeNull();
     expect(existsSync(newerNote.path)).toBe(true);
-    expect(await readLeaseNote(hostDir, 'lease-newer-00002')).not.toBeNull();
+    expect(await readLeaseNote(fx.hostDir, 'lease-newer-00002')).not.toBeNull();
 
     // Explicit abort() immediately deletes staged partial and note.
-    expect(await store.abort('lease-newer-00002')).toBe(true);
+    expect(await fx.store.abort('lease-newer-00002')).toBe(true);
     expect(existsSync(newerNote.path)).toBe(false);
-    expect(await store.query('lease-newer-00002')).toBeNull();
+    expect(await fx.store.query('lease-newer-00002')).toBeNull();
 
     // Expired lease is swept once now >= leaseUntil.
-    await expect(
-      store.receiveAndCommit({
-        path: join(targetDir, 'c.bin'),
-        chunks: chunkReaderOf(data.subarray(0, 400), { cut: true }),
-        limit: 4096,
-        uploadId: 'lease-expire-0003',
-        totalBytes: 1024,
-        offset: 0,
-      }),
-    ).rejects.toThrow();
-    const expNote = (await readLeaseNote(hostDir, 'lease-expire-0003'))!;
-    clock += leaseMs + 1;
-    await sweepPending(hostDir, discard, clock, { maxStagedBytes: 10_000 });
+    const expNote = (await stage('c.bin', 'lease-expire-0003', 400))!;
+    fx.advance(leaseMs + 1);
+    await sweepPending(fx.hostDir, discard, fx.now(), { maxStagedBytes: 10_000 });
     expect(existsSync(expNote.path)).toBe(false);
-    expect(await readLeaseNote(hostDir, 'lease-expire-0003')).toBeNull();
+    expect(await readLeaseNote(fx.hostDir, 'lease-expire-0003')).toBeNull();
   });
 
   test('offset mismatch and source fingerprint mismatch fail with 409 codes without corrupting partial file', async () => {
-    const { hostDir, baseDir, targetDir } = uploadDirs();
-
-    const store = new LeasedUploadStore({ hostDir, baseDir });
+    const { hostDir, targetDir, store } = uploadFixture({ useBaseDir: true });
     const data = Buffer.alloc(4096, 0x55);
-    const targetPath = join(targetDir, 'f.bin');
+    const baseReq = {
+      path: join(targetDir, 'f.bin'),
+      limit: 8192,
+      uploadId: 'lease-check-00001',
+      totalBytes: 4096,
+      sourceFingerprint: 'fp-original',
+    };
+    await stageInterrupted(store, hostDir, data.subarray(0, 1024), { ...baseReq, offset: 0, cut: true });
+
+    await expect(sendUpload(store, data.subarray(2048), { ...baseReq, offset: 2048 })).rejects.toMatchObject({
+      code: 'offset_mismatch',
+      status: 409,
+    });
+
     await expect(
-      store.receiveAndCommit({
-        path: targetPath,
-        chunks: chunkReaderOf(data.subarray(0, 1024), { cut: true }),
-        limit: 8192,
-        uploadId: 'lease-check-00001',
-        totalBytes: 4096,
-        offset: 0,
-        sourceFingerprint: 'fp-original',
-      }),
-    ).rejects.toThrow();
+      sendUpload(store, data.subarray(1024), { ...baseReq, offset: 1024, sourceFingerprint: 'fp-mutated' }),
+    ).rejects.toMatchObject({
+      code: 'upload_mismatch',
+      status: 409,
+    });
 
-    const errOffset = await store
-      .receiveAndCommit({
-        path: targetPath,
-        chunks: chunkReaderOf(data.subarray(2048)),
-        limit: 8192,
-        uploadId: 'lease-check-00001',
-        totalBytes: 4096,
-        offset: 2048,
-        sourceFingerprint: 'fp-original',
-      })
-      .catch((e) => e);
-    expect([errOffset.code, errOffset.status]).toEqual(['offset_mismatch', 409]);
+    // Omitting sourceFingerprint on resume of a fingerprinted lease fails closed.
+    const { sourceFingerprint: _omitted, ...noFp } = baseReq;
+    await expect(sendUpload(store, data.subarray(1024), { ...noFp, offset: 1024 })).rejects.toMatchObject({
+      code: 'upload_mismatch',
+      status: 409,
+    });
 
-    const errFp = await store
-      .receiveAndCommit({
-        path: targetPath,
-        chunks: chunkReaderOf(data.subarray(1024)),
-        limit: 8192,
-        uploadId: 'lease-check-00001',
-        totalBytes: 4096,
-        offset: 1024,
-        sourceFingerprint: 'fp-mutated',
-      })
-      .catch((e) => e);
-    expect([errFp.code, errFp.status]).toEqual(['upload_mismatch', 409]);
+    // Switching conflict mode (rename -> overwrite) on resume fails closed.
+    await expect(sendUpload(store, data.subarray(1024), { ...baseReq, offset: 1024, mode: 'overwrite' })).rejects.toMatchObject({
+      code: 'upload_mismatch',
+      status: 409,
+    });
 
     // Original partial file is untouched at 1024 bytes.
     expect((await store.query('lease-check-00001'))?.offset).toBe(1024);
   });
 
   test('post-interrupt and incomplete-upload quota sweeps run after clearing active status', async () => {
-    const { hostDir, baseDir, targetDir } = uploadDirs();
-
-    let clock = 3_000_000_000_000;
     // Tight 500-byte quota: a single 600-byte interrupted upload must itself be
     // eligible for eviction once its active token is cleared (not skipped as active).
-    const store = new LeasedUploadStore({ hostDir, baseDir, maxStagedBytes: 500, now: () => clock });
+    const fx = uploadFixture({ useBaseDir: true, maxStagedBytes: 500, startClock: 3_000_000_000_000 });
     const data = Buffer.alloc(1024, 0x33);
 
-    await expect(
-      store.receiveAndCommit({
-        path: join(targetDir, 'over-quota-cut.bin'),
-        chunks: chunkReaderOf(data.subarray(0, 600), { cut: true }),
-        limit: 4096,
-        uploadId: 'lease-over-cut001',
-        totalBytes: 1024,
-        offset: 0,
-      }),
-    ).rejects.toThrow();
+    const cutNote = await stageInterrupted(fx.store, fx.hostDir, data.subarray(0, 600), {
+      path: join(fx.targetDir, 'over-quota-cut.bin'),
+      limit: 4096,
+      uploadId: 'lease-over-cut001',
+      totalBytes: 1024,
+      offset: 0,
+      cut: true,
+    });
     // Because sweep ran after active.delete(), the 600-byte staged file was evicted under the 500-byte cap.
-    expect(await readLeaseNote(hostDir, 'lease-over-cut001')).toBeNull();
-    expect(readdirSync(targetDir)).toEqual([]);
+    expect(cutNote).toBeNull();
+    expect(readdirSync(fx.targetDir)).toEqual([]);
 
     // Same for the `incomplete` (clean EOF with size < totalBytes) branch:
     // keep a 400-byte partial first, then another 400-byte incomplete upload
     // (total 800 > 500) must trigger quota sweep and evict the older lease.
-    await expect(
-      store.receiveAndCommit({
-        path: join(targetDir, 'inc-old.bin'),
-        chunks: chunkReaderOf(data.subarray(0, 400), { cut: false }),
-        limit: 4096,
-        uploadId: 'lease-inc-old0001',
-        totalBytes: 1024,
-        offset: 0,
-      }),
-    ).rejects.toMatchObject({ code: 'incomplete', status: 409 });
-    const oldIncNote = await readLeaseNote(hostDir, 'lease-inc-old0001');
+    const oldIncNote = await stageInterrupted(fx.store, fx.hostDir, data.subarray(0, 400), {
+      path: join(fx.targetDir, 'inc-old.bin'),
+      limit: 4096,
+      uploadId: 'lease-inc-old0001',
+      totalBytes: 1024,
+      offset: 0,
+      cut: false,
+      expectErr: { code: 'incomplete', status: 409 },
+    });
     expect(oldIncNote).not.toBeNull();
 
-    clock += 5_000;
-    await expect(
-      store.receiveAndCommit({
-        path: join(targetDir, 'inc-new.bin'),
-        chunks: chunkReaderOf(data.subarray(0, 400), { cut: false }),
-        limit: 4096,
-        uploadId: 'lease-inc-new0002',
-        totalBytes: 1024,
-        offset: 0,
-      }),
-    ).rejects.toMatchObject({ code: 'incomplete', status: 409 });
+    fx.advance(5_000);
+    const newIncNote = await stageInterrupted(fx.store, fx.hostDir, data.subarray(0, 400), {
+      path: join(fx.targetDir, 'inc-new.bin'),
+      limit: 4096,
+      uploadId: 'lease-inc-new0002',
+      totalBytes: 1024,
+      offset: 0,
+      cut: false,
+      expectErr: { code: 'incomplete', status: 409 },
+    });
 
-    expect(await readLeaseNote(hostDir, 'lease-inc-old0001')).toBeNull();
+    expect(await readLeaseNote(fx.hostDir, 'lease-inc-old0001')).toBeNull();
     expect(existsSync(oldIncNote!.path)).toBe(false);
-    expect(await readLeaseNote(hostDir, 'lease-inc-new0002')).not.toBeNull();
+    expect(newIncNote).not.toBeNull();
+  });
+
+  test('concurrent same-name rename uploads claim distinct names without clobbering or interleaving bytes', async () => {
+    const { targetDir, store } = uploadFixture();
+    const target = join(targetDir, 'same.txt');
+    let readyCount = 0;
+    let releaseBoth!: () => void;
+    const bothReady = new Promise<void>((r) => (releaseBoth = r));
+    const waitBoth = async () => {
+      if (++readyCount === 2) releaseBoth();
+      await bothReady;
+    };
+
+    const [a, b] = await Promise.all([
+      sendUpload(store, 'AAAA', { path: target, mode: 'rename', limit: 64, onReady: waitBoth }),
+      sendUpload(store, 'BBBB', { path: target, mode: 'rename', limit: 64, onReady: waitBoth }),
+    ]);
+    expect([a.path, b.path].sort()).toEqual([join(targetDir, 'same-1.txt'), join(targetDir, 'same.txt')]);
+    expect([readFileSync(a.path, 'utf8'), readFileSync(b.path, 'utf8')].sort()).toEqual(['AAAA', 'BBBB']);
+    expect(readdirSync(targetDir).sort()).toEqual(['same-1.txt', 'same.txt']);
+  });
+
+  test('interleaved leased same-name uploads keep independent staged data and preserve the completed sibling', async () => {
+    const { hostDir, targetDir, store } = uploadFixture();
+    const target = join(targetDir, 'report.bin');
+
+    await stageInterrupted(store, hostDir, 'AAAA', {
+      path: target,
+      mode: 'rename',
+      limit: 64,
+      uploadId: 'same-name-lease-a',
+      totalBytes: 8,
+      sourceFingerprint: 'fp-a',
+      cut: true,
+    });
+
+    const sibling = await sendUpload(store, 'BBBBBBBB', {
+      path: target,
+      mode: 'rename',
+      limit: 64,
+      uploadId: 'same-name-lease-b',
+      totalBytes: 8,
+      sourceFingerprint: 'fp-b',
+    });
+    expect(sibling.path).toBe(target);
+    expect(readFileSync(target, 'utf8')).toBe('BBBBBBBB');
+
+    const resumed = await sendUpload(store, 'aaaa', {
+      path: target,
+      mode: 'rename',
+      limit: 64,
+      uploadId: 'same-name-lease-a',
+      offset: 4,
+      totalBytes: 8,
+      sourceFingerprint: 'fp-a',
+    });
+    expect(resumed.path).toBe(join(targetDir, 'report-1.bin'));
+    expect(readFileSync(target, 'utf8')).toBe('BBBBBBBB');
+    expect(readFileSync(resumed.path, 'utf8')).toBe('AAAAaaaa');
+  });
+
+  test('concurrent same-name overwrite rejects the displaced writer with conflict, and same-length same-mtime overwrite updates fileStamp', async () => {
+    const { targetDir, store } = uploadFixture();
+    const target = join(targetDir, 'target.txt');
+    const fixed = new Date(1_700_000_000_000);
+    writeFileSync(target, 'v000');
+    utimesSync(target, fixed, fixed);
+
+    // Barrier right after opening v000's inode so both concurrent overwrite uploads hold the same target descriptor before either commits.
+    let opened = 0;
+    const bothOpened = Promise.withResolvers<void>();
+    const openTarget = async (p: string) => {
+      const fd = await openWriteTarget(p);
+      if (++opened === 2) bothOpened.resolve();
+      await bothOpened.promise;
+      return fd;
+    };
+    const first = sendUpload(store, 'v111', { path: target, mode: 'overwrite', mtimeMs: fixed.getTime(), limit: 64, openTarget });
+    const second = sendUpload(store, 'v222', { path: target, mode: 'overwrite', mtimeMs: fixed.getTime(), limit: 64, openTarget });
+
+    const results = await Promise.allSettled([first, second]);
+    const fulfilled = results.filter((r): r is PromiseFulfilledResult<Awaited<typeof first>> => r.status === 'fulfilled');
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]!.reason).toMatchObject({ code: 'conflict', status: 409 });
+
+    // Single-link same-length, same-mtime overwrite swaps inodes (distinct fileStamp); hard-linked overwrite rewrites the shared inode in place.
+    const stampBefore = fileStamp(statSync(target));
+    const swapped = await sendUpload(store, 'v333', { path: target, mode: 'overwrite', mtimeMs: fixed.getTime(), limit: 64 });
+    expect([swapped.stat.size, Math.floor(swapped.stat.mtimeMs)]).toEqual([4, fixed.getTime()]);
+    expect(fileStamp(swapped.stat)).not.toBe(stampBefore);
+    expect(readFileSync(target, 'utf8')).toBe('v333');
+
+    const alias = join(targetDir, 'target-link.txt');
+    linkSync(target, alias);
+    const inPlace = await sendUpload(store, 'v444', { path: target, mode: 'overwrite', mtimeMs: fixed.getTime(), limit: 64 });
+    expect([inPlace.stat.size, Math.floor(inPlace.stat.mtimeMs)]).toEqual([4, fixed.getTime()]);
+    expect(fileStamp(inPlace.stat)).toBe(fileStamp(statSync(target)));
+    expect(inPlace.stat.ino).toBe(statSync(alias).ino);
+    expect([readFileSync(target, 'utf8'), readFileSync(alias, 'utf8')]).toEqual(['v444', 'v444']);
   });
 });
 
@@ -502,15 +593,10 @@ describe('serveFsWrite unique non-replace enforcement', () => {
   }
 
   test('ignores upload_mode: overwrite whenever h.unique is true', async () => {
-    const root = tempDir('fsops-unique-');
-    const hostDir = join(root, 'host');
-    const targetDir = join(root, 'work');
-    mkdirSync(hostDir, { recursive: true, mode: 0o700 });
-    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    const { hostDir, targetDir, store } = uploadFixture();
     const existingPath = join(targetDir, 'secret.txt');
     writeFileSync(existingPath, 'do-not-clobber');
 
-    const store = new LeasedUploadStore({ hostDir });
     const rep = await runFsWrite(
       { op: Op.FsWrite, path: existingPath, unique: true, upload_mode: 'overwrite' },
       existingPath,

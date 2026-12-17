@@ -4,6 +4,7 @@ import type { Query } from '../../../../backend/machine/claudeTypes.ts';
 import type { Logger } from '../../../../backend/shared/lib/log.ts';
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { resolvePrePlanMode } from '../adapter.ts';
+import type { ReadonlySessionLifecycle } from '../session-lifecycle.ts';
 import {
   Config,
   EFFORT_DEFAULT,
@@ -23,12 +24,12 @@ import type { Init, Run } from './run.ts';
 
 /** Narrow session seam needed by SessionControls. */
 export interface ControlsHost {
+  readonly session: ReadonlySessionLifecycle;
   readonly startOptions: chat.Options;
   readonly defaultMode?: string;
   readonly contextWindowTokens?: number;
   readonly effectiveModel?: string;
   readonly log: Logger;
-  isClosed(): boolean;
   launchedFull(): boolean;
   allowFull?(): boolean;
   isBusy?(): boolean;
@@ -41,6 +42,15 @@ export interface ControlsHost {
 const isClaudeMode = (m: string): boolean =>
   m === chat.Mode.Default || m === chat.Mode.AcceptEdits || m === chat.Mode.Plan || m === chat.Mode.Full;
 
+/** Mutually exclusive in-memory permission mode override:
+ * - 'none': active mode is cfg.mode
+ * - 'soft-full': host-side bypass when switching to Full mid-turn / after a
+ *   plan on a run started before chat.allowFullAccess was enabled
+ * - 'pending-plan': mode chosen on ExitPlanMode until set_permission_mode settles */
+type ModeOverride = { readonly kind: 'none' } | { readonly kind: 'soft-full' } | { readonly kind: 'pending-plan'; readonly mode: string };
+
+const NO_OVERRIDE: Extract<ModeOverride, { kind: 'none' }> = { kind: 'none' };
+
 /** Manages a Claude session's live Config (model, effort, mode) and the SDK
  * control requests that mutate it. */
 export class SessionControls {
@@ -48,11 +58,7 @@ export class SessionControls {
   private readonly cfg: Config;
   /** Last non-plan permission mode, offered first when approving a plan. */
   private prevMode: string;
-  /** Host-side bypass used when switching to Full mid-turn / after a plan on a
-   * run that started before chat.allowFullAccess was enabled. */
-  private softFull = false;
-  /** Mode chosen on ExitPlanMode until the follow-up set_permission_mode settles. */
-  private pendingPlanMode: string | null = null;
+  private override: ModeOverride = NO_OVERRIDE;
   /** What the program is started with, and was started with last. */
   private modelArg: string;
   private launchModel = '';
@@ -74,29 +80,28 @@ export class SessionControls {
   }
 
   get effectiveMode(): string {
-    return this.pendingPlanMode ?? this.cfg.mode;
+    return this.override.kind === 'pending-plan' ? this.override.mode : this.cfg.mode;
   }
 
   get pendingMode(): string | null {
-    return this.pendingPlanMode;
+    return this.override.kind === 'pending-plan' ? this.override.mode : null;
   }
 
   get isSoftFull(): boolean {
-    return this.softFull;
+    return this.override.kind === 'soft-full';
   }
 
   notePendingPlanMode(mode: string): void {
-    this.pendingPlanMode = mode;
+    this.override = { kind: 'pending-plan', mode };
     if (mode !== chat.Mode.Plan) this.prevMode = mode;
   }
 
   clearPendingPlanMode(): void {
-    this.pendingPlanMode = null;
+    if (this.override.kind === 'pending-plan') this.override = NO_OVERRIDE;
   }
 
   enableSoftFull(): void {
-    this.softFull = true;
-    this.pendingPlanMode = null;
+    this.override = { kind: 'soft-full' };
     this.cfg.mode = chat.Mode.Full;
     this.prevMode = chat.Mode.Full;
     this.configChanged();
@@ -172,8 +177,7 @@ export class SessionControls {
   /** Applies initialize's reported permission mode (forcing Full when launched
    * in full access). */
   applyInitMode(currentPermissionMode: unknown, forceFull: boolean): void {
-    this.softFull = false;
-    this.pendingPlanMode = null;
+    this.override = NO_OVERRIDE;
     const mode = chatMode(currentPermissionMode);
     if (mode !== '') this.cfg.mode = mode;
     if (forceFull) this.cfg.mode = chat.Mode.Full;
@@ -194,9 +198,9 @@ export class SessionControls {
   takeMode(mode: unknown): void {
     const m = chatMode(mode);
     if (m === '') return;
-    if (this.softFull) {
+    if (this.override.kind === 'soft-full') {
       if (m !== chat.Mode.Plan) return;
-      this.softFull = false;
+      this.override = NO_OVERRIDE;
     }
     if (m !== chat.Mode.Plan) this.prevMode = m;
     if (m !== this.cfg.mode) {
@@ -220,7 +224,7 @@ export class SessionControls {
   /** Applies a refreshed model list from another session or probe so setModel
    * accepts newly discovered models without restarting this session. */
   updateModels(models: readonly chat.ModelOption[]): void {
-    if (this.host.isClosed() || models.length === 0) return;
+    if (this.host.session.isStopping || models.length === 0) return;
     this.cfg.mergeModels(models);
     this.configChanged();
   }
@@ -240,8 +244,7 @@ export class SessionControls {
 
   /** Sets the program's permission mode. */
   async applyMode(run: Run, mode: string, signal?: AbortSignal): Promise<void> {
-    this.softFull = false;
-    this.pendingPlanMode = null;
+    this.override = NO_OVERRIDE;
     await this.host.call(run, 'set_permission_mode', (q) => q.setPermissionMode(claudeMode(mode)), signal);
     this.cfg.mode = mode;
     if (mode !== chat.Mode.Plan) this.prevMode = mode;
@@ -284,7 +287,7 @@ export class SessionControls {
         this.enableSoftFull();
         return;
       }
-      this.softFull = false;
+      this.override = NO_OVERRIDE;
       return this.host.restartFull(signal);
     }
     await this.applyMode(this.host.current(), value, signal);

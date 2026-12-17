@@ -20,11 +20,12 @@
 //
 // Node APIs only (no Bun.* / bun:*) so both Bun and Electron/Node run it.
 import { VERSION } from '#shared/proto/agentproto/index.ts';
+import { createOutboundFetch, createProxyWebSocketFactory } from '#shared/lib/outbound.ts';
 import { defaultRedactor } from '#shared/lib/redact.ts';
 import type { DeviceClass } from '../access/index.ts';
 import { Fail } from '../fail.ts';
 import { loadCloudCredentials, removeCloudCredentials, saveCloudCredentials } from './cloud/credentials.ts';
-import { CloudHttpClient, defaultWebSocketFactory } from './cloud/http.ts';
+import { CloudHttpClient } from './cloud/http.ts';
 import { CloudDeviceLogin } from './cloud/login.ts';
 import { CloudQrPairing } from './cloud/pairing.ts';
 import { CloudRevocationSync } from './cloud/revocation.ts';
@@ -45,11 +46,16 @@ import {
   type CloudPairStatusResult,
   type ConfirmCloudPairResult,
   type HubCloudActions,
-  type HubCloudConnectorOptions,
+  type HubCloudConnectorOptions as BaseHubCloudConnectorOptions,
   type StartCloudPairResult,
 } from './cloud/types.ts';
 import { normalizeCloudUrl } from './listen.ts';
 import { RemoteErrorCode, type CloudLoginPending, type OfferEndpoints, type RemoteCloudStatus } from './remote-types.ts';
+
+export interface HubCloudConnectorOptions extends BaseHubCloudConnectorOptions {
+  /** Disable all outbound Cloud HTTP & signaling WebSocket traffic (--offline). */
+  readonly offline?: boolean;
+}
 
 export { loadCloudCredentials, removeCloudCredentials, saveCloudCredentials } from './cloud/credentials.ts';
 export { resolveRtcBinary } from './cloud/rtc.ts';
@@ -68,12 +74,12 @@ export {
   type CloudWebSocketOptions,
   type ConfirmCloudPairResult,
   type HubCloudActions,
-  type HubCloudConnectorOptions,
   type StartCloudPairResult,
 } from './cloud/types.ts';
 
 export class HubCloudConnector implements HubCloudActions {
   private readonly o: HubCloudConnectorOptions;
+  private readonly offline: boolean;
   private readonly http: CloudHttpClient;
   private readonly login: CloudDeviceLogin;
   private readonly pairing: CloudQrPairing;
@@ -96,8 +102,19 @@ export class HubCloudConnector implements HubCloudActions {
 
   constructor(opts: HubCloudConnectorOptions) {
     this.o = opts;
-    const fetchImpl = opts.fetch ?? ((input, init) => globalThis.fetch(input, init));
-    const createWs = opts.createWebSocket ?? defaultWebSocketFactory;
+    this.offline = Boolean(opts.offline);
+    const fetchImpl =
+      opts.fetch ??
+      createOutboundFetch({
+        policy: { kind: 'credentialed', offline: this.offline },
+        env: opts.env,
+      });
+    const createWs =
+      opts.createWebSocket ??
+      createProxyWebSocketFactory({
+        env: opts.env,
+        offline: this.offline,
+      });
     const now = opts.now ?? (() => Date.now());
     const reconnectBaseMs = Math.max(10, opts.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS);
     const reconnectMaxMs = Math.max(reconnectBaseMs, opts.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS);
@@ -261,10 +278,10 @@ export class HubCloudConnector implements HubCloudActions {
 
     this.desiredPublish = cfg.publish;
 
-    if (!this.cloudUrl || !this.creds || !this.desiredPublish) {
+    if (this.offline || !this.cloudUrl || !this.creds || !this.desiredPublish) {
       if (this.published || this.registration || this.signaling.hasSocketOrReconnect) {
-        const shouldUnpublish = Boolean(this.cloudUrl && this.creds && (this.published || this.registration));
-        await this.stopPublishing(shouldUnpublish, 'cloud_disabled');
+        const shouldUnpublish = !this.offline && Boolean(this.cloudUrl && this.creds && (this.published || this.registration));
+        await this.stopPublishing(shouldUnpublish, this.offline ? 'hub_offline' : 'cloud_disabled');
       }
       return;
     }
@@ -312,12 +329,13 @@ export class HubCloudConnector implements HubCloudActions {
    * null while none is configured or the hub is not signed in to it. For the
    * hub's own use only: routes never return it. */
   pushRelay(): { readonly url: string; readonly token: string } | null {
-    if (!this.cloudUrl || !this.creds || normalizeCloudUrl(this.creds.url) !== this.cloudUrl) return null;
+    if (this.offline || !this.cloudUrl || !this.creds || normalizeCloudUrl(this.creds.url) !== this.cloudUrl) return null;
     return { url: `${this.cloudUrl}/v1/push/relay`, token: this.creds.token };
   }
 
   /** Starts the Cloud device-code login flow and polls in the background until approved, denied, expired or cancelled. */
   startLogin(): Promise<CloudLoginPending> {
+    if (this.offline) return Promise.reject(new Fail('offline', 400, 'hub is running in offline mode'));
     return this.login.start();
   }
 
@@ -339,7 +357,7 @@ export class HubCloudConnector implements HubCloudActions {
     const stopping = this.stopPublishing(false, 'cloud_signed_out');
     this.o.audit.log(null, 'remote.publish', { endpoint: 'cloud', state: 'signed_out' });
     this.o.onStateChange();
-    if (prev) {
+    if (prev && !this.offline) {
       const base = normalizeCloudUrl(prev.url);
       if (wasPublished) {
         await this.http
@@ -363,11 +381,13 @@ export class HubCloudConnector implements HubCloudActions {
 
   /** Creates a Cloud QR pairing session (v1 payload) for pairing a Mobile PWA or remote client. */
   startCloudPair(opts: { deviceClass?: DeviceClass } = {}): Promise<StartCloudPairResult> {
+    if (this.offline) return Promise.reject(new Fail('offline', 400, 'hub is running in offline mode'));
     return this.pairing.startCloudPair(opts);
   }
 
   /** Fetches the current status of a Cloud QR pairing session and computes the claimed device's key fingerprint. */
   getCloudPair(sessionId: string): Promise<CloudPairStatusResult> {
+    if (this.offline) return Promise.reject(new Fail('offline', 400, 'hub is running in offline mode'));
     return this.pairing.getCloudPair(sessionId);
   }
 
@@ -376,6 +396,7 @@ export class HubCloudConnector implements HubCloudActions {
     sessionId: string,
     opts: { deviceClass?: DeviceClass; expectedDevicePubkey?: string; confirmedBy?: string } = {},
   ): Promise<ConfirmCloudPairResult> {
+    if (this.offline) return Promise.reject(new Fail('offline', 400, 'hub is running in offline mode'));
     return this.pairing.confirmCloudPair(sessionId, opts);
   }
 
@@ -390,7 +411,7 @@ export class HubCloudConnector implements HubCloudActions {
     this.unsubRevoke = undefined;
     this.login.cancel(false);
     this.pairing.reset();
-    this.signaling.stop(1000, 'server_shutdown');
+    this.signaling.shutdown(1000, 'server_shutdown');
     this.rtc.closeAll('server_shutdown');
     this.o.hublink.closeTransportKind('rtc', 'server_shutdown');
     await this.rtc.shutdownHelper('server_shutdown');

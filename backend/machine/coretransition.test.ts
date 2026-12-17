@@ -2,14 +2,15 @@ import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
-import { closeSync, mkdirSync, lstatSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, lstatSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeDirs, dirsOf } from '#shared/host/hostdirs.ts';
 import { CHAT_HOST_NAME, HIDDEN_LABEL, HIDDEN_CHAT_HOST } from '#shared/proto/agentproto/index.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { TerminalCore } from './core.ts';
 import { holdNodeLease, withDrainedNodes } from './corelease.ts';
-import { migrateTerminalCore } from './coremigration.ts';
+import { confirmExit, migrateTerminalCore, type MigrateHooks, type MigrateOptions } from './coremigration.ts';
+import { startToken } from './sys/proc.ts';
 import { TermcoreStore, termcoreDbPath } from './termcore/store.ts';
 import { FakeCore } from './testdata/fakehc.ts';
 import { dialUnix, listenUnix } from './sockets.ts';
@@ -18,6 +19,32 @@ function isolatedCore() {
   const dirs = dirsOf(join(tempDir('/tmp/hct-'), '.state'));
   makeDirs(dirs);
   return new TerminalCore('it', dirs, { ptyHolderBin: process.execPath });
+}
+
+async function setupLegacyMigration(layout: unknown) {
+  const dirs = dirsOf(join(tempDir('/tmp/hct-'), '.state'));
+  makeDirs(dirs);
+  const exe = Buffer.from('#!/bin/sh\nexit 91\n');
+  const digest = createHash('sha256').update(exe).digest('hex');
+  const options: MigrateOptions = {
+    env: {},
+    carryPtyHolder: () => ({ digest, gz: gzipSync(exe) }),
+    carryHC: () => ({ digest, gz: Buffer.alloc(0) }),
+  };
+  const core = new TerminalCore('it', dirs, options);
+  mkdirSync(core.herdr.dir, { recursive: true, mode: 0o700 });
+  writeFileSync(core.herdr.bin, exe, { mode: 0o700 });
+  const old = new FakeCore();
+  old.doc = { version: 8, value: layout };
+  await old.listen(core.socket);
+  return {
+    dirs,
+    core,
+    old,
+    options,
+    path: termcoreDbPath(dirs.base),
+    migrate: (hooks?: MigrateHooks) => migrateTerminalCore('it', dirs, { ...options, hooks }),
+  };
 }
 
 test('an accepting core with an invalid hello still owns its socket', async () => {
@@ -151,4 +178,377 @@ test('an incomplete or moving source, a live chat host and a failed commit all l
   } finally {
     old.close();
   }
+});
+
+test('a new terminal added at before-import or before-stop aborts without stopping the legacy core', async () => {
+  const layout = { version: 2, workspaces: [{ id: 'w', tabs: [{ root: { terminal: 't10' } }] }] };
+  const cases: Array<{ stage: 'before-import' | 'before-stop'; state: 'live' | 'finished'; error: string }> = [
+    { stage: 'before-import', state: 'live', error: 'terminal core not drained' },
+    { stage: 'before-import', state: 'finished', error: 'legacy state changed before import' },
+    { stage: 'before-stop', state: 'live', error: 'terminal core not drained' },
+    { stage: 'before-stop', state: 'finished', error: 'legacy state changed before stop' },
+  ];
+  for (const c of cases) {
+    const fx = await setupLegacyMigration(layout);
+    let stopCalls = 0;
+    try {
+      await expect(
+        fx.migrate({
+          onStage(stage) {
+            if (stage === c.stage) {
+              fx.old.terminals.set('t77', { address: 't77', state: c.state, argv: ['/bin/sh'], labels: {} });
+            }
+          },
+          async stopLegacy() {
+            stopCalls++;
+          },
+        }),
+      ).rejects.toThrow(c.error);
+      expect(stopCalls).toBe(0);
+      expect((await fx.core.hello())?.core.id).toBe('x');
+      if (c.stage === 'before-import') {
+        const store = TermcoreStore.open(fx.path);
+        try {
+          expect(store.legacyImport()).toBeUndefined();
+          expect(store.getDoc('layout').version).toBe(0);
+        } finally {
+          store.close();
+        }
+      }
+    } finally {
+      fx.old.close();
+    }
+  }
+});
+
+test('a layout mutation at before-import or before-stop aborts without stopping the legacy core', async () => {
+  const initial = { version: 2, workspaces: [{ id: 'w', tabs: [{ root: { terminal: 't10' } }] }] };
+  const mutated = { version: 2, workspaces: [{ id: 'w', tabs: [{ root: { terminal: 't42' } }] }] };
+  for (const targetStage of ['before-import', 'before-stop'] as const) {
+    const fx = await setupLegacyMigration(initial);
+    let stopCalls = 0;
+    try {
+      await expect(
+        fx.migrate({
+          onStage(stage) {
+            if (stage === targetStage) fx.old.doc = { version: 9, value: mutated };
+          },
+          async stopLegacy() {
+            stopCalls++;
+          },
+        }),
+      ).rejects.toThrow(targetStage === 'before-import' ? 'legacy state changed before import' : 'legacy state changed before stop');
+      expect(stopCalls).toBe(0);
+      expect((await fx.core.hello())?.core.id).toBe('x');
+      if (targetStage === 'before-import') {
+        const store = TermcoreStore.open(fx.path);
+        try {
+          expect(store.legacyImport()).toBeUndefined();
+          expect(store.getDoc('layout').version).toBe(0);
+        } finally {
+          store.close();
+        }
+      }
+    } finally {
+      fx.old.close();
+    }
+  }
+});
+
+test('a disk write failure during import rolls back all DB state and never stops the legacy core', async () => {
+  const layout = { version: 2, workspaces: [{ id: 'w', tabs: [{ root: { terminal: 't55' } }] }] };
+  const fx = await setupLegacyMigration(layout);
+  let stopCalls = 0;
+  try {
+    const pre = TermcoreStore.open(fx.path);
+    try {
+      expect(pre.nextAddress()).toBe('t1');
+    } finally {
+      pre.close();
+    }
+    await expect(
+      fx.migrate({
+        onStage(stage) {
+          if (stage !== 'before-import') return;
+          const db = new DatabaseSync(fx.path);
+          try {
+            db.exec("CREATE TRIGGER disk_full BEFORE INSERT ON docs BEGIN SELECT RAISE(ABORT,'disk full'); END");
+          } finally {
+            db.close();
+          }
+        },
+        async stopLegacy() {
+          stopCalls++;
+        },
+      }),
+    ).rejects.toThrow('disk full');
+    expect(stopCalls).toBe(0);
+    expect((await fx.core.hello())?.core.id).toBe('x');
+    const after = TermcoreStore.open(fx.path);
+    try {
+      expect(after.legacyImport()).toBeUndefined();
+      expect(after.getDoc('layout').version).toBe(0);
+      expect(after.nextAddress()).toBe('t2');
+    } finally {
+      after.close();
+    }
+  } finally {
+    fx.old.close();
+  }
+});
+
+test('a tampered readback after import or executable change after verify aborts before stopLegacy', async () => {
+  const layout = { version: 2, workspaces: [{ id: 'w', tabs: [{ root: { terminal: 't33' } }] }] };
+  const tamperSqls = [
+    'UPDATE docs SET value = \'{"version":2,"workspaces":[]}\' WHERE name = \'layout\'',
+    "UPDATE meta SET value = '1' WHERE key = 'next_addr'",
+    "UPDATE meta SET value = 'tampered' WHERE key = 'legacy_import_v1'",
+  ];
+  for (const sql of tamperSqls) {
+    const fx = await setupLegacyMigration(layout);
+    let stopCalls = 0;
+    try {
+      await expect(
+        fx.migrate({
+          onStage(stage) {
+            if (stage !== 'after-import') return;
+            const db = new DatabaseSync(fx.path);
+            try {
+              db.exec(sql);
+            } finally {
+              db.close();
+            }
+          },
+          async stopLegacy() {
+            stopCalls++;
+          },
+        }),
+      ).rejects.toThrow('legacy import verification failed');
+      expect(stopCalls).toBe(0);
+      expect((await fx.core.hello())?.core.id).toBe('x');
+    } finally {
+      fx.old.close();
+    }
+  }
+
+  // Executable tampering detected at after-verify before stopLegacy.
+  const fx = await setupLegacyMigration(layout);
+  let stopCalls = 0;
+  try {
+    await expect(
+      fx.migrate({
+        onStage(stage) {
+          if (stage === 'after-verify') writeFileSync(fx.core.herdr.bin, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+        },
+        async stopLegacy() {
+          stopCalls++;
+        },
+      }),
+    ).rejects.toThrow('terminal executable changed');
+    expect(stopCalls).toBe(0);
+    expect((await fx.core.hello())?.core.id).toBe('x');
+  } finally {
+    fx.old.close();
+  }
+});
+
+test('a stop failure preserves the legacy core and identical retry succeeds without bumping layout version or duplicating addresses', async () => {
+  const layout = { version: 2, workspaces: [{ id: 'w', tabs: [{ root: { terminal: 't61' } }] }] };
+  const fx = await setupLegacyMigration(layout);
+  fx.old.terminals.set('t13', { address: 't13', state: 'finished', argv: [], labels: {} });
+  const observedToken = startToken(process.pid);
+  try {
+    await expect(
+      fx.migrate({
+        async stopLegacy() {
+          throw new Error('legacy stop failed');
+        },
+      }),
+    ).rejects.toThrow('legacy stop failed');
+    // Original core remains reachable after failed stop.
+    expect((await fx.core.hello())?.core.id).toBe('x');
+
+    // Identical retry succeeds, preserves layout version 1, and passes real startToken.
+    let confirmed: { pid: number; token: string | null; socket: string } | undefined;
+    const result = await fx.migrate({
+      async stopLegacy() {
+        fx.old.close();
+        rmSync(fx.core.socket, { force: true });
+      },
+      async confirmExit(pid, token, socket, signal) {
+        confirmed = { pid, token, socket };
+        await confirmExit(pid, token, socket, signal, {
+          wait: async () => {},
+          readStartToken: () => 'recycled-after-stop',
+        });
+      },
+    });
+    expect(result.floor).toBe(61);
+    expect(result.layoutVersion).toBe(1);
+    expect(result.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect(confirmed).toEqual({ pid: process.pid, token: observedToken, socket: fx.core.socket });
+    expect(await fx.core.hello()).toBeNull();
+
+    const store = TermcoreStore.open(fx.path);
+    try {
+      store.verifyLegacyImport(result.fingerprint, layout, 61);
+      expect(store.getDoc('layout')).toMatchObject({ value: layout, version: 1 });
+      expect(store.nextAddress()).toBe('t62');
+      expect(store.nextAddress()).toBe('t63');
+    } finally {
+      store.close();
+    }
+  } finally {
+    fx.old.close();
+  }
+});
+
+test('retry after a failed stop and further legacy activity updates layout and allocates strictly above the new floor', async () => {
+  const layout1 = { version: 2, workspaces: [{ id: 'w', tabs: [{ root: { terminal: 't61' } }] }] };
+  const fx = await setupLegacyMigration(layout1);
+  try {
+    await expect(
+      fx.migrate({
+        async stopLegacy() {
+          throw new Error('temporary stop failure');
+        },
+      }),
+    ).rejects.toThrow('temporary stop failure');
+    expect((await fx.core.hello())?.core.id).toBe('x');
+
+    // Legacy core stays alive, runs & finishes t950, and updates its layout before draining again.
+    fx.old.terminals.set('t950', { address: 't950', state: 'finished', argv: ['/bin/sh'], labels: {} });
+    const layout2 = { version: 2, workspaces: [{ id: 'w', tabs: [{ root: { terminal: 't80' } }] }] };
+    fx.old.doc = { version: 9, value: layout2 };
+
+    const result = await fx.migrate({
+      async stopLegacy() {
+        fx.old.close();
+        rmSync(fx.core.socket, { force: true });
+      },
+      async confirmExit(pid, token, socket, signal) {
+        await confirmExit(pid, token, socket, signal, {
+          wait: async () => {},
+          readStartToken: () => null,
+          probePid: () => {
+            const err = new Error('ESRCH') as NodeJS.ErrnoException;
+            err.code = 'ESRCH';
+            throw err;
+          },
+        });
+      },
+    });
+    expect(result.floor).toBe(950);
+    expect(result.layoutVersion).toBe(2);
+
+    const store = TermcoreStore.open(fx.path);
+    try {
+      store.verifyLegacyImport(result.fingerprint, layout2, 950);
+      expect(store.getDoc('layout')).toMatchObject({ value: layout2, version: 2 });
+      expect(store.nextAddress()).toBe('t951');
+      expect(store.nextAddress()).toBe('t952');
+    } finally {
+      store.close();
+    }
+  } finally {
+    fx.old.close();
+  }
+});
+
+test('confirmExit treats a recycled PID startToken as exited and fails if the socket remains', async () => {
+  const dir = tempDir('/tmp/hct-exit-');
+  const sock = join(dir, 'hc.sock');
+  const ac = new AbortController();
+
+  // Recycled PID: probePid never throws ESRCH, but startToken changes after 2 polls.
+  let polls = 0;
+  let waits = 0;
+  await confirmExit(4242, 'boot:100', sock, ac.signal, {
+    readStartToken: () => (++polls <= 2 ? 'boot:100' : 'boot:999'),
+    probePid: () => {},
+    wait: async () => {
+      waits++;
+    },
+  });
+  expect(polls).toBe(3);
+  expect(waits).toBe(2);
+
+  // If the socket file still exists after PID exit/recycling, confirmExit must fail.
+  writeFileSync(sock, 'stale');
+  await expect(
+    confirmExit(4242, 'boot:100', sock, ac.signal, {
+      readStartToken: () => 'boot:999',
+      probePid: () => {},
+      wait: async () => {},
+    }),
+  ).rejects.toThrow('terminal core socket still present');
+  rmSync(sock, { force: true });
+
+  // Fallback without startToken (null) relies on ESRCH and still enforces socket removal.
+  let probes = 0;
+  await confirmExit(4242, null, sock, ac.signal, {
+    probePid: () => {
+      if (++probes >= 2) {
+        const err = new Error('ESRCH') as NodeJS.ErrnoException;
+        err.code = 'ESRCH';
+        throw err;
+      }
+    },
+    wait: async () => {},
+  });
+  expect(probes).toBe(2);
+});
+
+test('confirmExit requires ESRCH when readStartToken returns null', async () => {
+  const dir = tempDir('/tmp/hct-exit-null-esrch-');
+  const sock = join(dir, 'hc.sock');
+  const ac = new AbortController();
+
+  let probes = 0;
+  let waits = 0;
+  let sawEsrch = false;
+  await confirmExit(4242, 'orig-token', sock, ac.signal, {
+    readStartToken: () => null,
+    probePid: () => {
+      if (++probes === 3) {
+        sawEsrch = true;
+        const err = new Error('ESRCH') as NodeJS.ErrnoException;
+        err.code = 'ESRCH';
+        throw err;
+      }
+    },
+    wait: async () => {
+      waits++;
+    },
+  });
+  expect(sawEsrch).toBe(true);
+  expect(probes).toBe(3);
+  expect(waits).toBe(2);
+});
+
+test('confirmExit rejects on abort when readStartToken returns null and process stays alive', async () => {
+  const dir = tempDir('/tmp/hct-exit-null-alive-');
+  const sock = join(dir, 'hc.sock');
+  const ac = new AbortController();
+
+  let probes = 0;
+  let probesBeforeAbort = 0;
+  let waits = 0;
+  await expect(
+    confirmExit(4242, 'orig-token', sock, ac.signal, {
+      readStartToken: () => null,
+      probePid: () => {
+        probes++;
+      },
+      wait: async () => {
+        if (++waits === 3) {
+          probesBeforeAbort = probes;
+          ac.abort(new Error('aborted waiting for exit'));
+        }
+      },
+    }),
+  ).rejects.toThrow('aborted waiting for exit');
+  expect(waits).toBe(3);
+  expect(probesBeforeAbort).toBe(3);
+  expect(probes).toBe(4);
 });

@@ -104,11 +104,13 @@ export interface DailyProviderBreakdown {
   cost: number;
   tokens: number;
   requests: number;
+  priced: boolean;
 }
 
 export interface DailyDetail {
   day: string;
   cost: number;
+  priced: boolean;
   kinds: TokenKinds;
   byProvider: DailyProviderBreakdown[];
 }
@@ -119,16 +121,20 @@ const providerOrder = new Map<string, number>(PROVIDERS.map((p, i) => [p, i]));
  * oldest first. */
 export function dailyDetails(rows: CostRow[], n: number, today = new Date()): DailyDetail[] {
   const days = lastDays(n, today);
-  const by = new Map(days.map((d) => [d, { cost: 0, kinds: emptyKinds(), providers: new Map<string, DailyProviderBreakdown>() }]));
+  const by = new Map(
+    days.map((d) => [d, { cost: 0, priced: true, kinds: emptyKinds(), providers: new Map<string, DailyProviderBreakdown>() }]),
+  );
   for (const r of rows) {
     const d = by.get(r.day);
     if (!d) continue;
     d.cost += r.cost;
+    d.priced = d.priced && r.priced;
     addRow(d.kinds, r);
-    const p = d.providers.get(r.provider) ?? { provider: r.provider, cost: 0, tokens: 0, requests: 0 };
+    const p = d.providers.get(r.provider) ?? { provider: r.provider, cost: 0, tokens: 0, requests: 0, priced: true };
     p.cost += r.cost;
     p.tokens += rowTokens(r);
     p.requests += r.requests;
+    p.priced = p.priced && r.priced;
     d.providers.set(r.provider, p);
   }
   return days.map((day) => {
@@ -143,7 +149,7 @@ export function dailyDetails(rows: CostRow[], n: number, today = new Date()): Da
         if (ob !== undefined) return 1;
         return a.provider < b.provider ? -1 : a.provider > b.provider ? 1 : 0;
       });
-    return { day, cost: d.cost, kinds: d.kinds, byProvider };
+    return { day, cost: d.cost, priced: d.priced, kinds: d.kinds, byProvider };
   });
 }
 
@@ -296,7 +302,7 @@ export function windowSpend(
       out.cost *= share.costShare;
       out.tokens = Math.round(out.tokens * share.tokenShare);
       out.requests = Math.round(out.requests * share.reqShare);
-      out.priced = share.costShare > 0 ? share.priced : true;
+      out.priced = share.priced;
     } else if (agPool === 'third_party') {
       const ck = cycleKeyOf(w);
       const geminiUsed = (a.windows ?? []).some(

@@ -18,22 +18,45 @@ import { act } from 'react';
 type SpeechCallbacks = {
   onSegment?: (t: string) => void;
   onFinal?: (t: string) => void;
-  onReady?: (b: string) => void;
   onLevel?: (rms: number) => void;
+  onError?: (msg: string) => void;
 };
 /** Each recording the dictation opened: its callbacks, whether it was
  * stopped or cancelled, and the last words a stop brings. */
 const speech = vi.hoisted(() => ({
-  recordings: [] as Array<{ cb: SpeechCallbacks; stopped: boolean; cancelled: boolean; tail: string }>,
+  recordings: [] as Array<{
+    cb: SpeechCallbacks;
+    stopped: boolean;
+    cancelled: boolean;
+    tail: string;
+    stopError?: string;
+    holdStop?: Promise<void>;
+  }>,
 }));
 vi.mock('../speechClient', () => ({
   startSpeechSession: vi.fn(async (cb: SpeechCallbacks) => {
-    const r = { cb, stopped: false, cancelled: false, tail: '' };
+    const r: {
+      cb: SpeechCallbacks;
+      stopped: boolean;
+      cancelled: boolean;
+      tail: string;
+      stopError?: string;
+      holdStop?: Promise<void>;
+    } = {
+      cb,
+      stopped: false,
+      cancelled: false,
+      tail: '',
+    };
     speech.recordings.push(r);
-    cb.onReady?.('cpu');
     return {
       stop: async () => {
         r.stopped = true;
+        if (r.holdStop) await r.holdStop;
+        if (r.stopError) {
+          cb.onError?.(r.stopError);
+          return '';
+        }
         if (r.tail) cb.onFinal?.(r.tail);
         return r.tail;
       },
@@ -73,6 +96,7 @@ import { keyLabel } from '@workspace/input/keys';
 import { setToastSink } from '@workspace/ui/toast';
 import { tooltipText } from '@workspace/ui/testing';
 import { AiHostBridge } from '../HostBridge';
+import { aiPlugin } from '../index';
 import {
   changedPart,
   dictationComposerSent,
@@ -83,6 +107,7 @@ import {
   useDictation,
 } from '../dictation';
 import { DictationHud } from '../DictationHud';
+import { toggleDictation } from '../MicButton';
 import { attachEditorDictation, useEditorDictationTargets } from '../editorDictation';
 import { AI_EVENTS_BATCH, AI_EVENTS_FLUSH_MS, AI_EVENTS_MAX_QUEUED, bindAiEvents, recordAiEvent } from '../events';
 import { installPushToTalk, usePushToTalk } from '../pushToTalk';
@@ -915,10 +940,11 @@ describe('a dictation session', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(SILENCE_PAUSE_MS);
     });
-    expect(useDictation.getState()).toMatchObject({ phase: 'paused', autoPaused: true });
-    expect(document.querySelector('.ai-dictation')).not.toBeNull();
+    expect(useDictation.getState()).toMatchObject({ phase: 'paused', auto: true });
+    expect(document.querySelector('.ai-dictation')?.textContent).toContain(t('ai.speech.autoPaused'));
     await act(async () => useDictation.getState().resume());
-    expect(useDictation.getState()).toMatchObject({ phase: 'listening', autoPaused: false });
+    expect(useDictation.getState().phase).toBe('listening');
+    expect('auto' in useDictation.getState()).toBe(false);
     // Speech all along: no pause, a new recording at nine minutes.
     for (let t = 0; t < RECORDING_ROTATE_MS; t += 30_000) {
       await act(async () => {
@@ -997,6 +1023,307 @@ describe('a dictation session', () => {
     await act(async () => useDictation.getState().cancel());
     expect(pastedA).toEqual([]);
     expect(pastedB).toEqual(['rm -rf /tmp/old']);
+  });
+
+  it('updates HUD target and registration when moving a manually paused pending terminal buffer to another target', async () => {
+    const termA = terminal('move-a', 'Term A', 10, true);
+    const termB = terminal('move-b', 'Term B', 20, true);
+
+    await act(async () => useDictation.getState().start(termA.target));
+    await say('echo move-me');
+    await act(async () => useDictation.getState().pause());
+    expect(useDictation.getState()).toMatchObject({ phase: 'paused', auto: false, target: termA.target });
+
+    await act(async () => useDictation.getState().start(termB.target));
+    expect(useDictation.getState()).toMatchObject({
+      phase: 'paused',
+      auto: false,
+      target: termB.target,
+      buffer: 'echo move-me',
+    });
+    const where = document.querySelector<HTMLElement>('[data-dictation-target]')!;
+    expect(where.getAttribute('aria-label')).toBe(t('ai.speech.goesTo', { target: `${t('ai.speech.target.terminal')} · Term B` }));
+
+    await act(async () => expect(useDictation.getState().insertBuffer()).toBe(true));
+    expect(termB.pasted).toEqual(['echo move-me']);
+    expect(termA.pasted).toEqual([]);
+  });
+
+  it('inserts the trailing final utterance when finish() runs while pause() is still flushing', async () => {
+    const term = terminal('flush-finish', 'zsh', 10, true);
+    await act(async () => useDictation.getState().start(term.target));
+    let release!: () => void;
+    const rec = speech.recordings.at(-1)!;
+    rec.tail = 'last words';
+    rec.holdStop = new Promise<void>((r) => {
+      release = r;
+    });
+
+    let pauseDone!: Promise<void>;
+    let finishDone!: Promise<void>;
+    await act(async () => {
+      pauseDone = useDictation.getState().pause();
+    });
+    expect(useDictation.getState().phase).toBe('flushing');
+
+    await act(async () => {
+      finishDone = useDictation.getState().finish();
+    });
+    expect(useDictation.getState().phase).toBe('ending');
+    expect(document.querySelector('.ai-dictation-state')?.textContent).toContain(t('ai.speech.flushing'));
+    expect(aiPlugin.paletteItems?.()).toEqual([]);
+
+    await act(async () => {
+      release();
+      await Promise.all([pauseDone, finishDone]);
+    });
+    expect(term.pasted).toEqual(['last words']);
+    expect(useDictation.getState().phase).toBe('idle');
+  });
+
+  it('blocks toggle() from opening a second recording while finish() is awaiting the trailing final', async () => {
+    const term = terminal('finish-toggle', 'zsh', 10, true);
+    await act(async () => useDictation.getState().start(term.target));
+    let release!: () => void;
+    const rec = speech.recordings.at(-1)!;
+    rec.tail = 'final phrase';
+    rec.holdStop = new Promise<void>((r) => {
+      release = r;
+    });
+
+    let finishDone!: Promise<void>;
+    await act(async () => {
+      finishDone = useDictation.getState().finish();
+    });
+    expect(useDictation.getState().phase).toBe('ending');
+    expect(speech.recordings).toHaveLength(1);
+
+    await act(async () => {
+      await useDictation.getState().toggle();
+    });
+    expect(speech.recordings).toHaveLength(1);
+    expect(useDictation.getState().phase).toBe('ending');
+
+    await act(async () => {
+      release();
+      await finishDone;
+    });
+    expect(speech.recordings).toHaveLength(1);
+    expect(term.pasted).toEqual(['final phrase']);
+    expect(useDictation.getState().phase).toBe('idle');
+  });
+
+  it('allows resume() while flushing for pause so push-to-talk can overlap the next recording', async () => {
+    const term = terminal('flush-resume', 'zsh', 10, true);
+    await act(async () => useDictation.getState().start(term.target));
+    let releaseFirst!: () => void;
+    const first = speech.recordings.at(-1)!;
+    first.tail = 'first part';
+    first.holdStop = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+
+    let pauseDone!: Promise<void>;
+    await act(async () => {
+      pauseDone = useDictation.getState().pause();
+    });
+    expect(useDictation.getState().phase).toBe('flushing');
+
+    await act(async () => {
+      await useDictation.getState().resume();
+    });
+    expect(speech.recordings).toHaveLength(2);
+    expect(useDictation.getState().phase).toBe('listening');
+
+    await act(async () => {
+      releaseFirst();
+      await pauseDone;
+    });
+    await settleDictation();
+    // Completing the first stop delivers its tail without reverting the active second recording to paused.
+    expect(useDictation.getState().phase).toBe('listening');
+    expect(useDictation.getState().buffer).toBe('first part');
+  });
+
+  it('keeps target-switch handoff exclusive so start() and toggle() cannot open a recording on the old target', async () => {
+    const a = fakeComposer('switch-a', '');
+    const b = fakeComposer('switch-b', '');
+    offs.push(a.off, b.off);
+    await act(async () => useDictation.getState().start(a.target));
+    let release!: () => void;
+    const first = speech.recordings[0]!;
+    first.holdStop = new Promise<void>((r) => {
+      release = r;
+    });
+
+    let switchDone!: Promise<void>;
+    await act(async () => {
+      switchDone = useDictation.getState().start(b.target);
+    });
+    expect(useDictation.getState().phase).toBe('switching');
+    expect(document.querySelector('.ai-dictation-state')?.textContent).toContain(t('ai.speech.flushing'));
+    const resumeBtn = [...document.querySelectorAll<HTMLButtonElement>('.ai-dictation-foot > button')].find((btn) =>
+      btn.textContent?.includes(t('ai.speech.resume')),
+    )!;
+    expect(resumeBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(aiPlugin.paletteItems?.().map((item) => item.id)).toEqual(['ai:dictation-end']);
+
+    await act(async () => {
+      await useDictation.getState().start();
+      await useDictation.getState().toggle();
+      toggleDictation(a.target);
+    });
+    expect(speech.recordings).toHaveLength(1);
+    expect(useDictation.getState().phase).toBe('switching');
+
+    await act(async () => {
+      release();
+      await switchDone;
+    });
+    expect(speech.recordings).toHaveLength(2);
+    expect(useDictation.getState()).toMatchObject({ phase: 'listening', target: { id: 'switch-b' } });
+  });
+
+  it('pauses on the original target with no live recording when the switch destination unregisters mid-handoff', async () => {
+    const a = fakeComposer('drop-a', '');
+    const b = fakeComposer('drop-b', '');
+    offs.push(a.off, b.off);
+    await act(async () => useDictation.getState().start(a.target));
+    let release!: () => void;
+    const first = speech.recordings[0]!;
+    first.holdStop = new Promise<void>((r) => {
+      release = r;
+    });
+
+    let switchDone!: Promise<void>;
+    await act(async () => {
+      switchDone = useDictation.getState().start(b.target);
+    });
+    expect(useDictation.getState().phase).toBe('switching');
+
+    await act(async () => {
+      await useDictation.getState().start();
+      await useDictation.getState().toggle();
+      b.off();
+    });
+    expect(speech.recordings).toHaveLength(1);
+
+    await act(async () => {
+      release();
+      await switchDone;
+    });
+    expect(speech.recordings).toHaveLength(1);
+    expect(first.stopped).toBe(true);
+    expect(useDictation.getState()).toMatchObject({ phase: 'paused', auto: false, target: { id: 'drop-a' } });
+  });
+
+  it('lets the latest target switch win when another target is chosen while handoff is pending', async () => {
+    const a = fakeComposer('latest-a', '');
+    const b = fakeComposer('latest-b', '');
+    const c = fakeComposer('latest-c', '');
+    offs.push(a.off, b.off, c.off);
+    await act(async () => useDictation.getState().start(a.target));
+    let release!: () => void;
+    speech.recordings[0]!.holdStop = new Promise<void>((r) => {
+      release = r;
+    });
+
+    let switchB!: Promise<void>;
+    let switchC!: Promise<void>;
+    await act(async () => {
+      switchB = useDictation.getState().start(b.target);
+      switchC = useDictation.getState().start(c.target);
+    });
+    expect(useDictation.getState().phase).toBe('switching');
+    expect(speech.recordings).toHaveLength(1);
+
+    await act(async () => {
+      release();
+      await Promise.all([switchB, switchC]);
+    });
+    expect(speech.recordings).toHaveLength(2);
+    expect(useDictation.getState()).toMatchObject({ phase: 'listening', target: { id: 'latest-c' } });
+  });
+
+  it('surfaces errors reported by a stopping recording of the current session without losing them on pause', async () => {
+    const a = fakeComposer('stop-err', '');
+    offs.push(a.off);
+    await act(async () => useDictation.getState().start(a.target));
+    speech.recordings[0]!.stopError = 'boom';
+
+    await act(async () => useDictation.getState().pause());
+    expect(useDictation.getState()).toMatchObject({ phase: 'paused', auto: false, error: 'boom' });
+    expect(document.querySelector('.ai-dictation')?.textContent).toContain('boom');
+  });
+
+  it('transitions to paused as soon as the paused recording stops, without waiting on an earlier rotated recording', async () => {
+    vi.useFakeTimers();
+    const a = fakeComposer('rotate-pause', '');
+    offs.push(a.off);
+    await act(async () => useDictation.getState().start(a.target));
+
+    let releaseFirst!: () => void;
+    const first = speech.recordings[0]!;
+    first.holdStop = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+
+    for (let elapsed = 0; elapsed < RECORDING_ROTATE_MS; elapsed += 30_000) {
+      await act(async () => {
+        speech.recordings.at(-1)!.cb.onLevel?.(0.5);
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+    }
+    expect(speech.recordings).toHaveLength(2);
+    expect(first.stopped).toBe(true);
+    expect(useDictation.getState().phase).toBe('listening');
+
+    await act(async () => useDictation.getState().pause());
+    expect(speech.recordings[1]!.stopped).toBe(true);
+    expect(useDictation.getState()).toMatchObject({ phase: 'paused', auto: false });
+
+    await act(async () => {
+      releaseFirst();
+      await Promise.resolve();
+    });
+  });
+
+  it('sequences overlapping recording utterances in recording-start order', async () => {
+    const term = terminal('order-term', 'zsh', 10, true);
+    await act(async () => useDictation.getState().start(term.target));
+    let releaseFirst!: () => void;
+    const first = speech.recordings[0]!;
+    first.tail = 'first';
+    first.holdStop = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+
+    let pauseDone!: Promise<void>;
+    await act(async () => {
+      pauseDone = useDictation.getState().pause();
+    });
+    expect(useDictation.getState().phase).toBe('flushing');
+
+    await act(async () => {
+      await useDictation.getState().resume();
+    });
+    expect(speech.recordings).toHaveLength(2);
+    const second = speech.recordings[1]!;
+
+    await act(async () => {
+      second.cb.onSegment?.('second');
+    });
+    // Queued behind R1: working is already visible, buffer still waits for R1's tail.
+    expect(useDictation.getState().working).toBe(1);
+    expect(useDictation.getState().buffer).toBe('');
+
+    await act(async () => {
+      releaseFirst();
+      await pauseDone;
+    });
+    await settleDictation();
+    expect(useDictation.getState().buffer).toBe('first second');
+    expect(useDictation.getState().working).toBe(0);
   });
 
   it('normalizes newlines to spaces for non-bracketed terminal paste and preserves them when bracketed paste is on', async () => {

@@ -11,13 +11,16 @@
 // engine's models.
 import { projectModels, shows, type Addable, type ProviderModelsResponse } from '../shared/contract.ts';
 import { createHash, randomUUID } from 'node:crypto';
+import { dirname, resolve } from 'node:path';
 import { waitForResult } from '../../../backend/shared/lib/wait.ts';
+import { BundleRollbackError, commitBundle, recoverBundle, type BundleEntry } from '../../../backend/shared/host/bundle.ts';
 import { Fail } from '../../../backend/kernel/fail.ts';
 import type { Settings } from '../../../backend/kernel/config/settings/index.ts';
 import type { Logger } from '../../../backend/shared/lib/log.ts';
+import { createOutboundFetch } from '../../../backend/shared/lib/outbound.ts';
 import { fim as fimCall, generate as generateCall, listModels, MODELS_TIMEOUT_MS, type Call } from './clients.ts';
 import { ProviderFail } from './errors.ts';
-import { Credentials, ProvidersFile } from './files.ts';
+import { Credentials, providerChanged, ProvidersFile, type CredentialChange } from './files.ts';
 import type { ModelCache } from './modelcache.ts';
 import { fallbackKey, LAST, parsePurpose, purposeKey } from '../shared/purpose.ts';
 import {
@@ -161,6 +164,7 @@ export class Registry {
   // A file update replaces only the changed entry. Credential changes
   // also retire its edit token, without exposing a digest of the key.
   readonly #edits = new WeakMap<Entry, { source?: string; revision: string }>();
+  #bundleConflict = false;
   #closed = false;
 
   #retireStale(entry?: Entry) {
@@ -188,10 +192,39 @@ export class Registry {
     this.credentials = new Credentials(o.credentialsFile, o.logger, this.file);
     this.purposes = o.purposes;
     this.#cache = o.cache;
-    this.#fetch = o.fetch ?? ((u, init) => fetch(u, init));
+    this.#fetch = o.fetch ?? createOutboundFetch({ policy: { kind: 'credentialed' } });
     this.#log = o.logger;
     this.#now = o.now ?? Date.now;
-    this.file.load();
+    this.#loadFiles(true);
+  }
+
+  #bundleDir(): string | undefined {
+    if (!this.file.path || !this.credentials.path) return undefined;
+    const dir = dirname(this.file.path);
+    return resolve(dir) === resolve(dirname(this.credentials.path)) ? dir : undefined;
+  }
+
+  #loadFiles(initial: boolean): { fileChanged: boolean; credsChanged: boolean } {
+    const bundleDir = this.#bundleDir();
+    let recovered = false;
+    let conflictChanged = false;
+    if (bundleDir) {
+      const rec = recoverBundle(bundleDir, 'providers');
+      const nextConflict = rec.status === 'conflict';
+      conflictChanged = nextConflict !== this.#bundleConflict;
+      this.#bundleConflict = nextConflict;
+      if (rec.status === 'committed') {
+        recovered = true;
+        this.#log('ai providers: recovered interrupted commit journal');
+      } else if (rec.status === 'aborted') {
+        this.#log(`ai providers: ${rec.reason}`);
+      } else if (rec.status === 'conflict') {
+        if (initial || conflictChanged) this.#log(`ai providers: ${rec.reason}`);
+      }
+    }
+    const fileChanged = initial || recovered || this.file.changedOnDisk() ? this.file.load() : false;
+    const credsChanged = this.credentials.reload() || conflictChanged;
+    return { fileChanged, credsChanged };
   }
 
   /** The hub's settings, which hold the purposes (set by the feature's setup). */
@@ -235,8 +268,7 @@ export class Registry {
 
   /** Reads ai-providers.json and ai-credentials.json again when edited on disk. */
   reload(): boolean {
-    const fileChanged = this.file.changedOnDisk() ? this.file.load() : false;
-    const credsChanged = this.credentials.reload();
+    const { fileChanged, credsChanged } = this.#loadFiles(false);
     if (!fileChanged && !credsChanged) return false;
     for (const id of this.#modelSources.keys()) {
       const active = this.get(id);
@@ -562,6 +594,10 @@ export class Registry {
 
   // ---- edits ----
 
+  #assertWritable(): void {
+    if (this.#bundleConflict) throw providerChanged();
+  }
+
   #newId(type: ProviderType, name: string): string {
     const slug = name
       .toLowerCase()
@@ -570,12 +606,56 @@ export class Registry {
       .replace(/^-+|-+$/g, '')
       .slice(0, 24);
     const stem = slug && ID_RE.test(slug) ? slug : type;
-    const taken = (id: string) => !!this.get(id) || (AGENT_KINDS as readonly string[]).includes(id) || id === LOCAL_ID;
+    const taken = (id: string) =>
+      !!this.get(id) || this.credentials.hasRecord(id) || (AGENT_KINDS as readonly string[]).includes(id) || id === LOCAL_ID;
     if (!taken(stem)) return stem;
     for (let i = 2; ; i++) if (!taken(`${stem}-${i}`)) return `${stem}-${i}`;
   }
 
+  #commitPaired(nextEntries: Entry[], id: string, change: CredentialChange): void {
+    const prov = this.file.prepareSave(nextEntries);
+    const cred = this.credentials.prepareChange(id, change);
+    if (!cred.changed) {
+      this.file.save(nextEntries, () => this.credentials.assertWritable());
+      return;
+    }
+    const bundleDir = this.#bundleDir();
+    if (bundleDir) {
+      const providersEntry: BundleEntry = prov.expected.exists
+        ? { path: this.file.path, data: prov.text, expected: prov.expected, private: false, rollbackData: prov.rollbackData! }
+        : { path: this.file.path, data: prov.text, expected: prov.expected, private: false };
+      const credsEntry: BundleEntry = cred.expected.exists
+        ? { path: this.credentials.path, data: cred.text, expected: cred.expected, private: true, rollbackData: cred.rollbackData! }
+        : { path: this.credentials.path, data: cred.text, expected: cred.expected, private: true };
+      try {
+        const [provSig, credSig] = commitBundle({
+          dir: bundleDir,
+          bundleId: 'providers',
+          entries: [providersEntry, credsEntry],
+          changed: providerChanged,
+          onRollback: (index, sig) => {
+            if (index === 0) this.file.adoptSig(sig);
+            else if (index === 1) this.credentials.adoptSig(sig);
+          },
+        });
+        this.file.commitPrepared(nextEntries, prov.text, provSig!);
+        this.credentials.commitPrepared(id, cred.next, cred.record, credSig!);
+      } catch (err) {
+        if (err instanceof BundleRollbackError) {
+          this.#log(`ai providers: ${err.message}`);
+          this.#bundleConflict = true;
+        }
+        throw err;
+      }
+    } else {
+      this.file.save(nextEntries, () => this.credentials.assertWritable());
+      if (change.kind === 'set') this.credentials.set(id, change.apiKey, change.baseUrl);
+      else this.credentials.delete(id);
+    }
+  }
+
   create(n: NewEntry): Entry {
+    this.#assertWritable();
     let e: Entry;
     switch (n.type) {
       case 'agent': {
@@ -615,13 +695,20 @@ export class Registry {
       if (!isApiEntry(e)) throw bad('only API providers have a key');
       this.#checkKey(n.apiKey);
     }
-    this.file.save([...this.entries(), e], n.apiKey ? () => this.credentials.assertWritable() : undefined);
-    if (n.apiKey && isApiEntry(e)) this.credentials.set(e.id, n.apiKey.trim(), e.baseUrl);
+    const nextEntries = [...this.entries(), e];
+    if (n.apiKey && isApiEntry(e)) {
+      this.#commitPaired(nextEntries, e.id, { kind: 'set', apiKey: n.apiKey.trim(), baseUrl: e.baseUrl });
+    } else if (isApiEntry(e)) {
+      this.file.save(nextEntries, () => this.credentials.assertWritable());
+    } else {
+      this.file.save(nextEntries);
+    }
     this.#changed();
     return e;
   }
 
   update(id: string, p: EntryPatch): Entry {
+    this.#assertWritable();
     const cur = this.get(id);
     if (!cur) throw new Fail('not_found', 404, `no provider ${id}`);
     const next: Entry = { ...cur, visibleModels: [...cur.visibleModels], manualModels: [...cur.manualModels] } as Entry;
@@ -657,12 +744,13 @@ export class Registry {
   }
 
   remove(id: string): void {
+    this.#assertWritable();
     if (!this.get(id)) throw new Fail('not_found', 404, `no provider ${id}`);
-    this.file.save(
+    this.#commitPaired(
       this.entries().filter((e) => e.id !== id),
-      () => this.credentials.assertWritable(),
+      id,
+      { kind: 'delete' },
     );
-    this.credentials.delete(id);
     this.#modelSources.delete(id);
     void this.#cache.delete(id).catch(() => {});
     this.#releasePurposes(id);
@@ -675,6 +763,7 @@ export class Registry {
   }
 
   setKey(id: string, key: string): void {
+    this.#assertWritable();
     const e = this.get(id);
     if (!e) throw new Fail('not_found', 404, `no provider ${id}`);
     if (!isApiEntry(e)) throw bad('only API providers have a key');
@@ -685,6 +774,7 @@ export class Registry {
   }
 
   deleteKey(id: string): boolean {
+    this.#assertWritable();
     if (!this.get(id)) throw new Fail('not_found', 404, `no provider ${id}`);
     const had = this.credentials.delete(id);
     if (had) {

@@ -7,7 +7,18 @@ import { discard } from '../../../../../backend/shared/lib/log.ts';
 import { waitFor } from '../../../../../backend/kernel/testing.ts';
 import { LlamaWorkerManager } from '../../native/llama.ts';
 import type { EngineStatus } from '../../native/worker.ts';
-import { MAX_PCM_FRAME_BYTES, SPEECH_BYTES_PER_MS, SpeechWorkerManager, type SpeechSessionInfo } from '../../native/speech.ts';
+import {
+  canAcceptSpeechPcm,
+  closeSpeechChannel,
+  createSpeechChannelLifecycle,
+  markSpeechChannelReady,
+  MAX_PCM_FRAME_BYTES,
+  requestSpeechChannelStop,
+  SPEECH_BYTES_PER_MS,
+  speechChannelStoppedAt,
+  SpeechWorkerManager,
+  type SpeechSessionInfo,
+} from '../../native/speech.ts';
 
 function worker(source: string, idleMs = 0) {
   const script = join(tempDir('ai-worker-'), 'fake.ts');
@@ -161,6 +172,49 @@ describe('Native worker managers', () => {
     } finally {
       await Promise.all([idle.close(), hang.close()]);
     }
+  });
+
+  test('speech channel lifecycle models starting, active, stopping, closed including stop before init completes', () => {
+    const starting = createSpeechChannelLifecycle();
+    expect(starting).toEqual({ phase: 'starting' });
+    expect(canAcceptSpeechPcm(starting)).toBe(true);
+    expect(speechChannelStoppedAt(starting)).toBeUndefined();
+
+    // Closing while still starting does not cancel a worker session that was never started.
+    expect(closeSpeechChannel(starting)).toEqual({ transitioned: true, state: { phase: 'closed' }, cancelWorkerSession: false });
+
+    // Normal path: starting -> active -> stopping -> closed.
+    const ready = markSpeechChannelReady(starting);
+    expect(ready).toEqual({ transitioned: true, state: { phase: 'active' }, shouldFlush: false });
+    expect(markSpeechChannelReady(ready.state).transitioned).toBe(false);
+    expect(canAcceptSpeechPcm(ready.state)).toBe(true);
+
+    const stop = requestSpeechChannelStop(ready.state, 1000);
+    expect(stop).toEqual({ transitioned: true, state: { phase: 'stopping', stoppedAt: 1000 }, flushNow: true });
+    expect(canAcceptSpeechPcm(stop.state)).toBe(false);
+    expect(speechChannelStoppedAt(stop.state)).toBe(1000);
+    // Duplicate stop is ignored.
+    expect(requestSpeechChannelStop(stop.state, 2000).transitioned).toBe(false);
+
+    const closedActive = closeSpeechChannel(ready.state);
+    expect(closedActive).toEqual({ transitioned: true, state: { phase: 'closed' }, cancelWorkerSession: true });
+    const closedStopping = closeSpeechChannel(stop.state);
+    expect(closedStopping).toEqual({ transitioned: true, state: { phase: 'closed' }, cancelWorkerSession: true });
+    expect(closeSpeechChannel(closedStopping.state)).toEqual({ transitioned: false, state: { phase: 'closed' } });
+    expect(canAcceptSpeechPcm(closedStopping.state)).toBe(false);
+    expect(requestSpeechChannelStop(closedStopping.state, 3000).transitioned).toBe(false);
+
+    // Stop arriving while still starting defers flush until ready and blocks further PCM.
+    const earlyStop = requestSpeechChannelStop(starting, 500);
+    expect(earlyStop).toEqual({ transitioned: true, state: { phase: 'starting', stoppedAt: 500 }, flushNow: false });
+    expect(canAcceptSpeechPcm(earlyStop.state)).toBe(false);
+    expect(speechChannelStoppedAt(earlyStop.state)).toBe(500);
+    expect(requestSpeechChannelStop(earlyStop.state, 600).transitioned).toBe(false);
+    expect(closeSpeechChannel(earlyStop.state)).toEqual({ transitioned: true, state: { phase: 'closed' }, cancelWorkerSession: false });
+
+    const readyAfterStop = markSpeechChannelReady(earlyStop.state);
+    expect(readyAfterStop).toEqual({ transitioned: true, state: { phase: 'stopping', stoppedAt: 500 }, shouldFlush: true });
+    expect(speechChannelStoppedAt(readyAfterStop.state)).toBe(500);
   });
 
   test('speech reserves slots before startup, validates audio and cancels a pending flush on disconnect', async () => {

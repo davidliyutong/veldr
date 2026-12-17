@@ -188,6 +188,7 @@ export function createPaneActions(self: PaneActionDeps) {
      * (confirmBulkClose). */
     async closePane(m: string, pane: string, opts: CloseOptions = {}) {
       const valid = guardClose(m, [pane]);
+      if (!valid([pane])) return;
       if (!(await confirmUnsaved(m, [pane]))) return;
       if (!isDetachedWindow() && !(await confirmDetachedTabs(m, [pane]))) return;
       if (!(await confirmBulkClose(m, [pane], { bulk: false, held: opts.held, title: t('guard.closePaneTitle') }))) return;
@@ -309,6 +310,7 @@ export function createPaneActions(self: PaneActionDeps) {
       if (!layout || !tab) return;
       const panes = L.tabPanes(tab);
       const valid = guardClose(m, panes);
+      if (!valid(panes)) return;
       if (!(await confirmUnsaved(m, panes))) return;
       if (!isDetachedWindow() && !(await confirmDetachedTabs(m, panes))) return;
       if (!(await confirmBulkClose(m, panes, { bulk: false, held: opts.held, title: t('guard.closeTabTitle') }))) return;
@@ -330,6 +332,7 @@ export function createPaneActions(self: PaneActionDeps) {
       if (found.indexes.length === 1) return self.closeTab(m, found.ws.id, found.indexes[0], opts);
       const allPanes = found.indexes.flatMap((i) => L.tabPanes(found.ws.tabs[i]));
       const valid = guardClose(m, allPanes);
+      if (!valid(allPanes)) return;
       if (!(await confirmUnsaved(m, allPanes))) return;
       if (!isDetachedWindow() && !(await confirmDetachedTabs(m, allPanes))) return;
       const title = t('guard.closeTabsTitle', { n: found.indexes.length });

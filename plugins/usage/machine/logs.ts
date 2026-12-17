@@ -7,10 +7,12 @@
 // lines (one line is at most MAX_LINE). Lines longer than MAX_LINE (a
 // tool's output) carry no usage and are skipped.
 import { createReadStream, type BigIntStats } from 'node:fs';
+import { type Hash } from 'node:crypto';
 import { readdir, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { createGunzip } from 'node:zlib';
 import { NotRegular, openRegular as openRegularStat } from '../../../backend/shared/host/regular.ts';
+import { fileStatProof } from '../../../backend/machine/agents/version.ts';
 
 /** Bounds a log line. */
 export const MAX_LINE = 16 << 20;
@@ -23,10 +25,7 @@ export { NotRegular };
 // Appends preserve identity but invalidate the observation. Keep nanoseconds
 // as decimal strings here, since contemporary timestamps exceed safe integers.
 export function logStamp(st: BigIntStats) {
-  if (!st.isFile()) throw new NotRegular();
-  const identity = `${st.dev}:${st.ino}:${st.birthtimeNs}`;
-  const stamp = `${identity}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
-  return { identity, stamp, size: Number(st.size), mtime: Number(st.mtimeNs) };
+  return fileStatProof(st);
 }
 
 /** Opens a regular file for reading without blocking: a FIFO or a device
@@ -118,7 +117,9 @@ class Lines {
 /** Reads fh's lines from byte from up to size, handing each complete one
  * to fn (with final also a last one without a newline); the offset after
  * the last newline. Stops, failing with the signal's reason, once signal
- * ends. */
+ * ends. When hash is provided (and !final), feeds the exact bytes in
+ * [from, from + ended) into hash unless a single line exceeds CHUNK
+ * (in which case hash.overflowed is set so the caller falls back to streaming). */
 export async function readLines(
   fh: FileHandle,
   from: number,
@@ -126,16 +127,41 @@ export async function readLines(
   final: boolean,
   fn: (line: string) => void,
   signal?: AbortSignal,
+  hash?: { h: Hash; overflowed: boolean },
 ): Promise<number> {
   const lines = new Lines(fn);
   const buf = Buffer.alloc(CHUNK);
+  let pending: Buffer[] = [];
+  let pendingBytes = 0;
   let pos = from;
   while (pos < size) {
     signal?.throwIfAborted();
     const { bytesRead } = await fh.read(buf, 0, Math.min(CHUNK, size - pos), pos);
     if (bytesRead === 0) break;
     pos += bytesRead;
-    lines.push(buf.subarray(0, bytesRead));
+    const slice = buf.subarray(0, bytesRead);
+    if (hash && !hash.overflowed) {
+      const lastNl = slice.lastIndexOf(10);
+      if (lastNl >= 0) {
+        for (const p of pending) hash.h.update(p);
+        pending = [];
+        pendingBytes = 0;
+        hash.h.update(slice.subarray(0, lastNl + 1));
+        const tail = slice.subarray(lastNl + 1);
+        if (tail.length > 0) {
+          pending.push(Buffer.from(tail));
+          pendingBytes = tail.length;
+        }
+      } else if (pendingBytes + slice.length <= CHUNK) {
+        pending.push(Buffer.from(slice));
+        pendingBytes += slice.length;
+      } else {
+        pending = [];
+        pendingBytes = 0;
+        hash.overflowed = true;
+      }
+    }
+    lines.push(slice);
   }
   if (final) lines.end();
   return from + lines.ended;

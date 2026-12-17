@@ -20,7 +20,7 @@ Filename filtering follows the visible tree, including files ignored by Git. Set
 
 Reserve a cut through the conflict decision and transfer. A newer selection wins even if the original pane closes. Resolve duplicate source names before changing the destination. Identify each source by its full path, never its basename. Keep a file and a same-named directory separate. A replacement must not trash another source or its ancestor.
 
-Prefer undoable operations. Move a replaced item to trash first and never overwrite a newer occupant on restore. Ask before permanent deletion when private trash is unavailable. A folder upload merges with an existing folder so unrelated contents survive. After a move or undo, retarget open views and dirty copies, including descendants of a moved folder. A later save must not recreate the old path.
+Prefer undoable operations. Move a replaced item to trash first and never overwrite a newer occupant on restore. Ask before permanent deletion when private trash is unavailable, and recheck the destination machine's identity after every confirmation or context menu choice. A folder upload merges with an existing folder so unrelated contents survive; failed nested directories keep the source incomplete rather than clearing a cut selection. After a move or undo, retarget open views and dirty copies, including descendants of a moved folder. A later save must not recreate the old path.
 
 ### Another machine's files are copied directly on the hub
 
@@ -64,7 +64,7 @@ Preview controls share the [pane header](52-ui-components.md#panes) to avoid sta
 
 ### Find and replace
 
-Use the [shared find bar](52-ui-components.md#lists-dropdowns-and-fields) across Monaco editors. Rebinding shortcuts alone still lets the command palette open a second search widget. Keep Monaco's fixed hover and suggestion widgets outside layout and paint containment to avoid clipping them at pane edges.
+Use the [shared find bar](52-ui-components.md#lists-dropdowns-and-fields) across Monaco editors, aligned with [Project Search's Unicode whole-word rule](41-project-search.md#matching-and-word-boundary-semantics-across-engines). Rebinding shortcuts alone still lets the command palette open a second search widget. Keep Monaco's fixed hover and suggestion widgets outside layout and paint containment to avoid clipping them at pane edges.
 
 ## Security
 

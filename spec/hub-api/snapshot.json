@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "api": 2,
+  "api": 3,
   "proto": 1,
   "capabilities": [
     "browser.control",
@@ -1248,27 +1248,27 @@
     },
     {
       "method": "GET",
-      "path": "/api/p/deps/pricing",
-      "kind": "http"
-    },
-    {
-      "method": "POST",
-      "path": "/api/p/deps/pricing/apply",
-      "kind": "http"
-    },
-    {
-      "method": "POST",
-      "path": "/api/p/deps/pricing/check",
-      "kind": "http"
-    },
-    {
-      "method": "POST",
-      "path": "/api/p/deps/pricing/import",
+      "path": "/api/p/deps/status",
       "kind": "http"
     },
     {
       "method": "GET",
-      "path": "/api/p/deps/status",
+      "path": "/api/p/pricing",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/pricing/apply",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/pricing/check",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/pricing/import",
       "kind": "http"
     },
     {
@@ -1348,16 +1348,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/p/vault/exempt",
-      "kind": "http"
-    },
-    {
-      "method": "DELETE",
-      "path": "/api/p/vault/exempt/:id",
-      "kind": "http"
-    },
-    {
-      "method": "POST",
       "path": "/api/p/vault/export",
       "kind": "http"
     },
@@ -1379,11 +1369,6 @@
     {
       "method": "POST",
       "path": "/api/p/vault/groups/assign",
-      "kind": "http"
-    },
-    {
-      "method": "POST",
-      "path": "/api/p/vault/guard",
       "kind": "http"
     },
     {
@@ -1437,23 +1422,8 @@
       "kind": "http"
     },
     {
-      "method": "GET",
-      "path": "/api/p/vault/requests",
-      "kind": "http"
-    },
-    {
       "method": "POST",
-      "path": "/api/p/vault/requests/:id",
-      "kind": "http"
-    },
-    {
-      "method": "DELETE",
-      "path": "/api/p/vault/session",
-      "kind": "http"
-    },
-    {
-      "method": "POST",
-      "path": "/api/p/vault/session",
+      "path": "/api/p/vault/unlock",
       "kind": "http"
     },
     {
@@ -1932,8 +1902,6 @@
     "already_superseded",
     "ambiguous_row",
     "api_mismatch",
-    "app_generic",
-    "app_too_long",
     "approval_already_used",
     "approval_expired",
     "approval_mismatch",
@@ -2115,7 +2083,6 @@
     "parse",
     "partial_write",
     "passphrase_due",
-    "passphrase_required",
     "payload_too_large",
     "permission_denied",
     "plugin_disabled",
@@ -2201,9 +2168,7 @@
     "value_required",
     "vault_changed",
     "vault_locked",
-    "vault_passphrase",
     "vault_proof",
-    "vault_session",
     "version",
     "version_unsupported",
     "volume_busy",

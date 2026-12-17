@@ -140,6 +140,7 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
       const list = ids.map((id) => layout?.workspaces.find((w) => w.id === id)).filter((w) => w !== undefined);
       if (!list.length) return;
       const valid = workspaceGuard(m, list);
+      if (!valid()) return;
       const allPanes = list.flatMap((w) => w.tabs.flatMap(L.tabPanes));
       if (!(await confirmUnsaved(m, allPanes))) return;
       if (!isDetachedWindow() && !(await confirmDetachedTabs(m, allPanes))) return;
@@ -181,6 +182,7 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
         return [m, ids.map((id) => layout?.workspaces.find((w) => w.id === id)).filter((w) => w !== undefined)] as const;
       });
       const checks = lists.map(([m, list]) => workspaceGuard(m, list));
+      if (!checks.every((check) => check())) return;
       const panesOf = lists.map(([m, list]) => [m, list.flatMap((w) => w.tabs.flatMap(L.tabPanes))] as const);
       for (const [m, panes] of panesOf) {
         if (!(await confirmUnsaved(m, panes))) return;

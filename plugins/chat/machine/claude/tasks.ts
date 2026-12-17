@@ -4,6 +4,7 @@ import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { EventType, type Event } from '../../../../backend/shared/proto/chatproto/index.ts';
 import { MAX_TEXT, cut, firstOf } from './config.ts';
 import { isObj, num, ownMeta, str, type Obj } from './items.ts';
+import type { ReadonlyClaudeTurnLifecycle } from './lifecycle.ts';
 import { MAX_TRACKED } from './run.ts';
 
 /** A live task or subagent tracked by a Claude session. */
@@ -26,9 +27,9 @@ export interface TrackedTask {
 
 /** Narrow session seam needed by TaskTracker. */
 export interface TaskTrackerHost {
+  readonly turn: ReadonlyClaudeTurnLifecycle;
   emit(ev: Event): void;
   update(fn: (c: chat.Chat) => void): void;
-  inTurn(): boolean;
 }
 
 /** Tracks live foreground/background tasks, subagent tool-call parentage,
@@ -164,7 +165,7 @@ export class TaskTracker {
    * again, with nothing to end either. */
   lateForeground(tool: string, backgrounded: boolean): boolean {
     if (backgrounded) return false;
-    return !this.host.inTurn() || (tool !== '' && this.returnedTools.has(tool));
+    return !this.host.turn.isActive || (tool !== '' && this.returnedTools.has(tool));
   }
 
   /** A task the program no longer runs leaves the tasks the chat lists. */

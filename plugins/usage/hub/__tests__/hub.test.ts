@@ -20,6 +20,8 @@ import {
   testMachines,
   waitFor,
 } from '../../../../backend/kernel/testing.ts';
+import type { PricingService } from '../../../pricing/hub/index.ts';
+import { fakePricing } from '../../tests/fixtures/testing.ts';
 import { MAX_SESSION_READS, sessionProvider, usageFeature } from '../index.ts';
 
 const SESSION = 'e6cdc860-1055-488f-9ed2-8b8019061bb9';
@@ -65,7 +67,7 @@ async function withHub(
     offline?: boolean;
     now?: () => number;
     useEventDriven?: boolean;
-    pricing?: () => import('../../../../backend/shared/pricing/signed.ts').VerifiedPricing;
+    pricing?: PricingService;
   } = {},
 ) {
   const calls: Array<[string, Record<string, unknown>]> = [];
@@ -215,26 +217,29 @@ const session = (request: Awaited<ReturnType<typeof withHub>>['request'], kind: 
 
 test('a session’s numbers', async () => {
   const marker = 'MARKER-a71d';
-  const { request, of, st } = await withHub((action, p) =>
-    action === 'session'
-      ? {
-          ok: true,
-          plugin: {
-            model: 'gpt-6.1-sol',
-            input: 7,
-            cached: 0,
-            cacheWrite: 0,
-            output: 3,
-            requests: 1,
-            cost: 0.01,
-            priced: true,
-            text: marker,
-            path: marker,
-          },
-        }
-      : answers(action, p),
+  const pricing = fakePricing();
+  pricing.setLines(['gpt-6.1-sol 3 0.3 20']);
+  const { request, of } = await withHub(
+    (action, p) =>
+      action === 'session'
+        ? {
+            ok: true,
+            plugin: {
+              model: 'gpt-6.1-sol',
+              input: 7,
+              cached: 0,
+              cacheWrite: 0,
+              output: 3,
+              requests: 1,
+              cost: 0.01,
+              priced: true,
+              text: marker,
+              path: marker,
+            },
+          }
+        : answers(action, p),
+    { pricing },
   );
-  st.set('usage.prices', '', ['gpt-6.1-sol 3 0.3 20']);
   const res = await session(request, 'codex', SESSION);
   const body = await res.text();
   expect(res.status).toBe(200);
@@ -434,8 +439,9 @@ test('event-driven hub scheduler omits claudeKeychain at startup and enables it 
 
 test('a signed price version crosses the agent protocol only on a miss and separates session caches', async () => {
   const { price, keys, start } = await import('../../../../backend/shared/testdata/pricing.ts');
-  const { verifyPricing } = await import('../../../../backend/shared/pricing/signed.ts');
+  const { verifyPricing } = await import('../../../pricing/shared/signed.ts');
   let selected = verifyPricing(price(1), keys, start);
+  const pricing = fakePricing({ selected });
   let held = '';
   let misses = 0;
   const { request, of } = await withHub(
@@ -457,7 +463,7 @@ test('a signed price version crosses the agent protocol only on a miss and separ
       }
       return answers(action, p);
     },
-    { pricing: () => selected },
+    { pricing },
   );
   const read = async (id: string) => (await session(request, 'codex', id)).json();
   expect(await read(SESSION)).toMatchObject({ priceVersion: selected.info.version, cost: 0.5, priced: true });
@@ -465,17 +471,20 @@ test('a signed price version crosses the agent protocol only on a miss and separ
   expect(await read(SESSION.slice(0, -1) + 'a')).toMatchObject({ priceVersion: selected.info.version });
   expect(of('pricing').filter((p) => p.publication)).toHaveLength(2);
   selected = verifyPricing(price(2, 14), keys, start);
+  pricing.state.selected = selected;
+  pricing.notify();
   expect(await read(SESSION)).toMatchObject({ priceVersion: selected.info.version, priced: true });
   expect(of('pricing').filter((p) => p.publication)).toHaveLength(3);
 });
 
 test('an older node cannot attach baseline spend to the selected publication', async () => {
   const { price, keys, start } = await import('../../../../backend/shared/testdata/pricing.ts');
-  const { verifyPricing } = await import('../../../../backend/shared/pricing/signed.ts');
+  const { verifyPricing } = await import('../../../pricing/shared/signed.ts');
   const selected = verifyPricing(price(1), keys, start);
+  const pricing = fakePricing({ selected });
   const { request, of } = await withHub(
     (action, p) => (action === 'pricing' ? { ok: false, code: 'bad_params', error: 'unknown action "pricing"' } : answers(action, p)),
-    { pricing: () => selected },
+    { pricing },
   );
   expect(await (await session(request, 'codex', SESSION)).json()).toMatchObject({ input: 10, priced: false, cost: 0 });
   const report = (await (await request('GET', '/api/p/usage/cost?days=7')).json()) as {
@@ -486,6 +495,118 @@ test('an older node cannot attach baseline spend to the selected publication', a
   for (const row of report.rows) expect(row).toMatchObject({ priced: false, cost: 0 });
   expect(report.machines.box.priceVersion).toBeUndefined();
   expect(of('pricing').some((p) => p.publication)).toBe(false);
+});
+
+test('disabled pricing passes pricingDisabled, keeps all token counts, omits priceVersion/priceRevision, and skips pricing negotiation', async () => {
+  const { price, keys, start } = await import('../../../../backend/shared/testdata/pricing.ts');
+  const { verifyPricing } = await import('../../../pricing/shared/signed.ts');
+  const selected = verifyPricing(price(1), keys, start);
+  const pricing = fakePricing({ enabled: false, selected, own: { 'gpt-6.1-sol': { inputMax: null, input: 3, cached: 0.3, output: 20 } } });
+  const { request, of } = await withHub(
+    (action, p) => {
+      if (action === 'cost') {
+        return {
+          ok: true,
+          plugin: {
+            files: 1,
+            etag: 'e-off',
+            rows: [
+              {
+                day: '2026-11-16',
+                provider: 'claude',
+                model: 'claude-opus-5-5',
+                input: 1000,
+                cached: 200,
+                cacheWrite: 50,
+                output: 120,
+                reasoning: 30,
+                requests: 2,
+                cost: 0,
+                priced: false,
+              },
+            ],
+            recent: [{ at: 1_800_000_000, provider: 'claude', tokens: 1370, requests: 2, cost: 0, priced: false }],
+          },
+        };
+      }
+      if (action === 'session') {
+        return {
+          ok: true,
+          plugin: {
+            model: 'claude-opus-5-5',
+            input: 10,
+            cached: 2000,
+            cacheWrite: 300,
+            output: 40,
+            reasoning: 12,
+            requests: 2,
+            cost: 0,
+            priced: false,
+            contextUsed: 2310,
+          },
+        };
+      }
+      return answers(action, p);
+    },
+    { pricing },
+  );
+
+  const snap = (await (await request('GET', '/api/p/usage')).json()) as { priceVersion?: string; priceRevision?: string };
+  expect(snap.priceVersion).toBeUndefined();
+  expect(snap.priceRevision).toBeUndefined();
+
+  const cost = (await (await request('GET', '/api/p/usage/cost?days=7')).json()) as {
+    priceVersion?: string;
+    priceRevision?: string;
+    rows: Array<Record<string, unknown>>;
+    recent: Array<Record<string, unknown>>;
+  };
+  expect(cost.priceVersion).toBeUndefined();
+  expect(cost.priceRevision).toBeUndefined();
+  expect(cost.rows).toHaveLength(2);
+  for (const row of cost.rows) {
+    expect(row).toMatchObject({
+      input: 1000,
+      cached: 200,
+      cacheWrite: 50,
+      output: 120,
+      reasoning: 30,
+      requests: 2,
+      cost: 0,
+      priced: false,
+    });
+  }
+  expect(of('cost').every((p) => p.pricingDisabled === true && p.prices === undefined && p.pricingRevision === undefined)).toBe(true);
+  expect(of('pricing')).toEqual([]);
+
+  const sess = (await (await session(request, 'claude', SESSION)).json()) as Record<string, unknown>;
+  expect(sess).toEqual({
+    model: 'claude-opus-5-5',
+    input: 10,
+    cached: 2000,
+    cacheWrite: 300,
+    output: 40,
+    reasoning: 12,
+    requests: 2,
+    cost: 0,
+    priced: false,
+    contextUsed: 2310,
+  });
+  expect(of('session')).toEqual([{ kind: 'claude', session: SESSION, pricingDisabled: true }]);
+  expect(of('pricing')).toEqual([]);
+
+  // Re-enabling pricing notifies usage to invalidate caches and re-query with pricing enabled.
+  pricing.state.enabled = true;
+  pricing.state.selected = undefined;
+  pricing.state.own = undefined;
+  pricing.notify();
+  const snapOn = (await (await request('GET', '/api/p/usage')).json()) as { priceVersion?: string; priceRevision?: string };
+  expect(snapOn.priceVersion).toMatch(/^[0-9a-f]{64}$/);
+  expect(snapOn.priceRevision).toMatch(/^[0-9a-f]{64}$/);
+  const costOn = (await (await request('GET', '/api/p/usage/cost?days=7')).json()) as { priceVersion?: string; priceRevision?: string };
+  expect(costOn.priceVersion).toBe(snapOn.priceVersion);
+  expect(costOn.priceRevision).toBe(snapOn.priceRevision);
+  expect(of('cost').length).toBe(4);
 });
 
 test('a prefix collision counts once per node and model, even with multiple days', async () => {

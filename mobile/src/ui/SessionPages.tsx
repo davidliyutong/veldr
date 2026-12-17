@@ -125,7 +125,7 @@ function SessionError({ message, onDismiss }: { readonly message: string | null;
   return (
     <div className="m-session-error" role="alert">
       <span className="m-session-error-text">{message}</span>
-      <IconButton icon={<X aria-hidden />} label={t('banner.dismiss')} onPress={onDismiss} />
+      <IconButton icon={<X aria-hidden />} label={t('toast.dismiss')} onPress={onDismiss} />
     </div>
   );
 }

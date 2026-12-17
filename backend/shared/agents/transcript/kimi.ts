@@ -4,15 +4,23 @@
 //   { timestamp, message: { type: 'TurnBegin' | 'TurnEnd' | 'StepInterrupted' | 'ContentPart' | 'ToolCall' | 'ToolResult' | 'StatusUpdate' | 'CompactionEnd' | ..., payload } }
 // and flat JSONL records:
 //   { timestamp, type: 'turn.start' | 'turn.end' | 'user.message' | 'assistant.message' | 'assistant.delta' | 'tool.call' | 'tool.result' | 'usage.record' | 'compaction' | 'error', ... }
-import { formatRFC3339 } from '#shared/lib/times.ts';
 import { Notice, Turn } from '#shared/proto/agentproto/index.ts';
-import { exitCode, plain } from './claude.ts';
-import { LineOut, MAX_ITEMS, MAX_TITLE, bounds, cutMiddle, cutText, imageBlock, setMeta, type Limits, type Obj } from './events.ts';
-import { valid } from './json.ts';
-
-const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
-const asObj = (v: unknown): Obj | null => (isObj(v) ? v : null);
-const sval = (v: unknown): string => (typeof v === 'string' ? v : '');
+import {
+  LineOut,
+  MAX_ITEMS,
+  asObj,
+  decodeLineObject,
+  exitCode,
+  imageBlock,
+  isObj,
+  pickTitle,
+  plain,
+  runLineFrame,
+  setMeta,
+  sval,
+  type Limits,
+  type Obj,
+} from './events.ts';
 
 const KIMI_TOOL_KINDS: Readonly<Record<string, string>> = {
   Shell: 'execute',
@@ -35,21 +43,10 @@ const KIMI_TOOL_KINDS: Readonly<Record<string, string>> = {
   SetTodoList: 'other',
 };
 
-function setTimestamp(raw: unknown, o: LineOut): void {
-  if (typeof raw === 'string') {
-    o.setTime(raw);
-  } else if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    const ms = raw < 1e12 ? Math.trunc(raw * 1000) : Math.trunc(raw);
-    o.at = formatRFC3339(new Date(ms));
-  }
-}
+const KIMI_TITLE_KEYS = ['command', 'cmd', 'path', 'file_path', 'url', 'query', 'pattern', 'description'] as const;
 
 function kimiToolTitle(name: string, input: Obj): string {
-  for (const k of ['command', 'cmd', 'path', 'file_path', 'url', 'query', 'pattern', 'description']) {
-    const s = sval(input[k]).trim();
-    if (s !== '') return cutText(s, MAX_TITLE)[0];
-  }
-  return cutText(name, MAX_TITLE)[0];
+  return pickTitle(input, KIMI_TITLE_KEYS, name);
 }
 
 function extractUserBlocks(raw: unknown, o: LineOut): Obj[] {
@@ -147,29 +144,16 @@ function emitToolResult(o: LineOut, id: string, rawOutput: unknown, isError: boo
     status: failed ? 'failed' : 'completed',
   };
   if (code !== null) setMeta(u, 'exitCode', code);
-  const [sample, cut] = cutMiddle(combined, o.lim.tool * 4);
-  if (cut) setMeta(u, 'truncated', true);
-  let content = o.output(u, sample);
-  for (let i = 0; i < Math.min(images, MAX_ITEMS); i++) {
-    (content ??= []).push({ type: 'content', content: imageBlock() });
-  }
+  const content = o.plainOutput(u, combined, images);
   if (content) u.content = content;
   o.update(u);
 }
 
 /** Parses one line of a Kimi Code wire.jsonl transcript into o. */
 export function parseKimiLine(line: string, off: number, o: LineOut): void {
-  if (!valid(line)) {
-    o.unknown++;
-    return;
-  }
-  const { v, ok } = o.decode(line);
-  const root = asObj(v);
-  if (!ok || !root) {
-    o.unknown++;
-    return;
-  }
-  setTimestamp(root.timestamp ?? root.ts ?? root.time, o);
+  const root = decodeLineObject(line, o);
+  if (!root) return;
+  o.setTimeValue(root.timestamp ?? root.ts ?? root.time);
 
   // Envelope form: { timestamp, message: { type, payload } }
   const msg = asObj(root.message);
@@ -208,26 +192,14 @@ export function parseKimiLine(line: string, off: number, o: LineOut): void {
       const id = sval(payload.id) || sval(payload.message_id);
       if (partType === 'think' || partType === 'thinking' || partType === 'reasoning') {
         const text = sval(payload.think) || sval(payload.thinking) || sval(payload.text);
-        if (text !== '') {
-          const [t, cut] = o.text(text);
-          const u: Obj = { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: t } };
-          if (id) u.messageId = id;
-          if (cut) setMeta(u, 'truncated', true);
-          o.update(u);
-        }
+        if (text !== '') o.update(o.chunk('agent_thought_chunk', text, id));
       } else if (partType === 'image' || partType === 'image_url') {
         const u: Obj = { sessionUpdate: 'agent_message_chunk', content: imageBlock() };
         if (id) u.messageId = id;
         o.update(u);
       } else {
         const text = sval(payload.text) || sval(payload.content);
-        if (text !== '') {
-          const [t, cut] = o.text(text);
-          const u: Obj = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t } };
-          if (id) u.messageId = id;
-          if (cut) setMeta(u, 'truncated', true);
-          o.update(u);
-        }
+        if (text !== '') o.update(o.chunk('agent_message_chunk', text, id));
       }
       break;
     }
@@ -236,21 +208,9 @@ export function parseKimiLine(line: string, off: number, o: LineOut): void {
     case 'assistant.delta': {
       const id = sval(payload.id) || sval(payload.message_id);
       const thinking = sval(payload.thinking) || sval(payload.reasoning);
-      if (thinking !== '') {
-        const [t, cut] = o.text(thinking);
-        const u: Obj = { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: t } };
-        if (id) u.messageId = id;
-        if (cut) setMeta(u, 'truncated', true);
-        o.update(u);
-      }
+      if (thinking !== '') o.update(o.chunk('agent_thought_chunk', thinking, id));
       const text = sval(payload.text) || sval(payload.content);
-      if (text !== '') {
-        const [t, cut] = o.text(text);
-        const u: Obj = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t } };
-        if (id) u.messageId = id;
-        if (cut) setMeta(u, 'truncated', true);
-        o.update(u);
-      }
+      if (text !== '') o.update(o.chunk('agent_message_chunk', text, id));
       break;
     }
 
@@ -329,9 +289,5 @@ export function parseKimiLine(line: string, off: number, o: LineOut): void {
 }
 
 export function kimiFrame(line: string, off = 0, lim?: Limits) {
-  const o = new LineOut(bounds(lim));
-  const trimmed = line.trim();
-  if (trimmed.length > 0) parseKimiLine(trimmed, off, o);
-  if (o.over) o.unknown++;
-  return { events: o.made.map((m) => m.ev), unknown: o.unknown };
+  return runLineFrame(line, lim, (trimmed, o) => parseKimiLine(trimmed, off, o));
 }

@@ -595,6 +595,36 @@ export class Settings<S extends Defs = Defs> {
     return Object.keys(own).length;
   }
 
+  /** Moves the global value the file keeps under an unknown key (a setting
+   * that was renamed) to the registered key `to`, once: when `to` already
+   * has a value in the file, the old value is moved to `<from> (not migrated)`
+   * for review (unless that key already exists) so it is never migrated later;
+   * otherwise it moves only when the value validates for `to`. Returns whether
+   * it moved to `to`. Throws as set. */
+  moveUnknown(from: string, to: string): boolean {
+    const d = this.#known(to);
+    this.#fresh(true);
+    if (!this.#problems.some((p) => p.code === 'unknown' && !p.machine && p.key === from)) return false;
+    const tree = parseTree(this.#text);
+    const entry = editableMember(tree, from);
+    if (!entry) return false;
+    const top = members(tree);
+    if (top?.has(to)) {
+      const parked = `${from} (not migrated)`;
+      if (top.has(parked)) return false;
+      let text = removeValue(this.#text, [from]);
+      text = setValue(text, [parked], getNodeValue(entry), globalSlot(parked));
+      this.#save(text, []);
+      return false;
+    }
+    const r = validate(d, getNodeValue(entry));
+    if (!r.ok) return false;
+    let text = removeValue(this.#text, [from]);
+    text = setValue(text, [to], r.value, globalSlot(to));
+    this.#save(text, [{ key: to, machine: '' }]);
+    return true;
+  }
+
   removeUnknown(entries?: readonly string[]): number {
     this.#fresh(true);
     const ignored = this.#problems.filter((p) => p.code === 'unknown');

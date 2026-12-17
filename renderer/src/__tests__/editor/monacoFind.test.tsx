@@ -24,6 +24,7 @@ import { installPageKeys } from '../../commands/keymap';
 import { useKeys, type Binding } from '../../commands/keybindings';
 import { activeFindTarget, resetFindTargets } from '../../workbench/findTarget';
 import { t } from '../../i18n';
+import { findTextMatches } from '@workspace/client-core/textFind';
 import type { CodeEditor, Monaco } from '../../editor/monaco';
 import { EditorSearch, editorSeed, expandReplacement, monacoFindKey, useMonacoFind, type FindQuery } from '../../editor/monacoFind';
 import { addMonacoFindScope, routeMonacoFind, type MonacoFindAction } from '../../editor/monacoFindRoute';
@@ -228,6 +229,63 @@ describe('EditorSearch', () => {
     s.replace('X');
     s.replaceAll('X');
     expect(editor.getModel()!.getValue()).toBe(TEXT);
+  });
+
+  it('aligns whole-word, Unicode, symbol, and regex matching with textFind', () => {
+    const cases: Array<[string, string, string, Partial<FindQuery>]> = [
+      ['ASCII identifiers', 'foo bar foobar _foo foo_ foo1 1foo', 'foo', { wholeWord: true }],
+      ['combining mark base', 'cafe\u0301 cafe', 'cafe', { wholeWord: true }],
+      ['CJK period', '文件 其他文件 文件。', '文件', { wholeWord: true }],
+      ['CJK quotes and commas', '「文件」、文件，文件！', '文件', { wholeWord: true }],
+      ['Unicode connector, numbers, ZWJ', 'foo\u203fbar foo² fooⅢ foo1 foo\u200dbar foo', 'foo', { wholeWord: true }],
+      ['em-dash, NBSP, and emoji', 'foo—bar foo\u00a0bar foo😀 😀foo', 'foo', { wholeWord: true }],
+      ['symbol-only query ++', 'a++ b++c ++ + ++ +', '++', { wholeWord: true }],
+      ['overlapping symbol a+++', 'a+++', '++', { wholeWord: true }],
+      ['leading symbol $foo', '$foo a$foo $foo1 ($foo)', '$foo', { wholeWord: true }],
+      ['leading/trailing spaces', 'a foo b', ' foo ', { wholeWord: true }],
+      ['regex alternation overlap', 'foobar foo', 'foo|foobar', { regex: true, wholeWord: true }],
+      ['regex greedy across non-word', 'xfoo foo bar', 'f.*', { regex: true, wholeWord: true }],
+      ['regex quantifier + wholeWord', 'aa b a', 'a*', { regex: true, wholeWord: true }],
+      ['Unicode case folding (Kelvin)', 'K k \u212A', 'k', { caseSensitive: false }],
+      ['astral dot without wholeWord', '😀', '.', { regex: true }],
+    ];
+    for (const [name, line, query, opts] of cases) {
+      const editor = editorIn(hostEl(), line);
+      const s = new EditorSearch(monaco, editor, () => {});
+      made.push(() => s.dispose());
+      const res = s.search(q(query, opts));
+      expect([name, res.invalid]).toEqual([name, false]);
+      const monacoSpans = decorations(editor, 'findMatch').map((d) => [d.range.startColumn - 1, d.range.endColumn - 1]);
+      const textFindSpans = findTextMatches(line, query, opts).map(({ start, end }) => [start, end]);
+      expect([name, monacoSpans]).toEqual([name, textFindSpans]);
+    }
+
+    // Standalone validation rejects unbalanced parens even with wholeWord enabled.
+    const invalidEd = editorIn(hostEl(), 'ab');
+    const invalidSearch = new EditorSearch(monaco, invalidEd, () => {});
+    made.push(() => invalidSearch.dispose());
+    expect(invalidSearch.search(q('a)(b', { regex: true, wholeWord: true }))).toEqual({
+      total: 0,
+      selected: undefined,
+      invalid: true,
+    });
+
+    // Capture groups remain 1-based for regex + wholeWord replacements.
+    const repEd = editorIn(hostEl(), 'foobar foo bar');
+    const repSearch = new EditorSearch(monaco, repEd, () => {});
+    made.push(() => repSearch.dispose());
+    expect(repSearch.search(q('(foo|bar)', { regex: true, wholeWord: true })).total).toBe(2);
+    repSearch.replaceAll('[$1]');
+    expect(repEd.getModel()!.getValue()).toBe('foobar [foo] [bar]');
+
+    // Deliberate Monaco-specific behavior: interactive editor find retains
+    // zero-length regex matches (e.g. `^`) so Replace All can prefix lines.
+    const zeroEd = editorIn(hostEl(), 'one\ntwo');
+    const zeroSearch = new EditorSearch(monaco, zeroEd, () => {});
+    made.push(() => zeroSearch.dispose());
+    expect(zeroSearch.search(q('^', { regex: true })).total).toBe(2);
+    zeroSearch.replaceAll('// ');
+    expect(zeroEd.getModel()!.getValue()).toBe('// one\n// two');
   });
 });
 

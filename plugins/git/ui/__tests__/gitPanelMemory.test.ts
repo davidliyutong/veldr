@@ -28,7 +28,8 @@ import { t } from '@host/i18n';
 import { useSettings } from '@host/settings';
 import { flush, gitPanel, resetPanel, repoPick, ROOT, shownRepo } from './gitPanelFixture';
 import type { StatusFile } from '../api';
-import { readyMachine } from '@test/hub';
+import { readyMachine, seedMachines } from '@test/hub';
+import { layoutOf, splitLayout, splitTab, termTab, workspaceOf } from '@test/layout';
 
 const INNER = `${ROOT}/vendor/lib`;
 const files: StatusFile[] = [
@@ -100,11 +101,7 @@ describe('the Git panel', () => {
       machines: {
         m: {
           terminals: { t1: { address: 't1', cwd: ROOT } },
-          layout: {
-            version: 2,
-            workspaces: [{ id: 'w1', name: '', cwd: '', tabs: [{ root: { terminal: 't1' }, focused: 't1' }], selected: 0 }],
-            selected: 0,
-          },
+          layout: layoutOf(workspaceOf([termTab('t1')], { id: 'w1', name: '' })),
         },
       },
     });
@@ -134,9 +131,7 @@ describe('the Git panel', () => {
           return cleanRepo(action);
       }
     });
-    const s = useStore.getState();
-    s.setMachines([readyMachine('m')]);
-    s.selectMachine('m');
+    seedMachines([readyMachine('m')], 'm');
     await mount();
   });
 
@@ -261,57 +256,20 @@ describe('the Git panel across machines and workspaces', () => {
   /** The reads asked: machine, action, directory or repository. */
   const asked: Array<{ m: string; action: string; path: string }> = [];
   const title = () => shownRepo(host);
-  const layoutA = (): Layout => ({
-    version: 2,
-    workspaces: [
-      {
-        id: 'a1',
-        name: '',
-        cwd: '',
-        tabs: [
-          {
-            root: {
-              split: 'horizontal',
-              ratio: 0.5,
-              children: [{ terminal: 'at1' }, { view: { id: 'pA', plugin: 'monitor', kind: 'panel', panel: 'monitor' } }],
-            },
-            focused: 'at1',
-          },
-        ],
-        selected: 0,
-      },
-      {
-        id: 'a2',
-        name: '',
-        cwd: '',
-        tabs: [{ root: { terminal: 'at2' }, focused: 'at2' }],
-        selected: 0,
-      },
-    ],
-    selected: 0,
-  });
-  const layoutB = (): Layout => ({
-    version: 2,
-    workspaces: [
-      {
-        id: 'b1',
-        name: '',
-        cwd: '',
-        tabs: [
-          {
-            root: {
-              split: 'horizontal',
-              ratio: 0.5,
-              children: [{ terminal: 'bt1' }, { view: { id: 'pB', plugin: 'monitor', kind: 'panel', panel: 'monitor' } }],
-            },
-            focused: 'view:pB',
-          },
-        ],
-        selected: 0,
-      },
-    ],
-    selected: 0,
-  });
+  const layoutA = (): Layout =>
+    layoutOf([
+      workspaceOf(
+        [splitTab({ terminal: 'at1' }, { view: { id: 'pA', plugin: 'monitor', kind: 'panel', panel: 'monitor' } }, { focused: 'at1' })],
+        { id: 'a1', name: '' },
+      ),
+      workspaceOf([termTab('at2')], { id: 'a2', name: '' }),
+    ]);
+  const layoutB = (): Layout =>
+    splitLayout(
+      { terminal: 'bt1' },
+      { view: { id: 'pB', plugin: 'monitor', kind: 'panel', panel: 'monitor' } },
+      { id: 'b1', name: '', focused: 'view:pB' },
+    );
   const show = async (m: string, ws = 0) => {
     await act(async () => {
       useStore.getState().selectMachine(m);
@@ -351,9 +309,7 @@ describe('the Git panel across machines and workspaces', () => {
         },
       },
     });
-    const s = useStore.getState();
-    s.setMachines([readyMachine('A', { home: '/a' }), readyMachine('B', { home: '/b' })]);
-    s.selectMachine('A');
+    seedMachines([readyMachine('A', { home: '/a' }), readyMachine('B', { home: '/b' })], 'A');
     await mount();
   });
 
@@ -440,37 +396,15 @@ describe('focused editor and diff pane tracking for nested repositories', () => 
       machines: {
         E: {
           terminals: {},
-          layout: {
-            version: 2,
-            workspaces: [
-              {
-                id: 'ew1',
-                name: '',
-                cwd: ROOT,
-                tabs: [
-                  {
-                    root: {
-                      split: 'horizontal',
-                      ratio: 0.5,
-                      children: [
-                        { view: { id: 'ed1', plugin: 'files', kind: 'editor', path: `${INNER}/src/file.ts` } },
-                        { view: { id: 'df1', plugin: 'git', kind: 'diff', repo: ROOT, path: 'top.txt', mode: 'worktree' } },
-                      ],
-                    },
-                    focused: 'view:ed1',
-                  },
-                ],
-                selected: 0,
-              },
-            ],
-            selected: 0,
-          },
+          layout: splitLayout(
+            { view: { id: 'ed1', plugin: 'files', kind: 'editor', path: `${INNER}/src/file.ts` } },
+            { view: { id: 'df1', plugin: 'git', kind: 'diff', repo: ROOT, path: 'top.txt', mode: 'worktree' } },
+            { id: 'ew1', name: '', cwd: ROOT, focused: 'view:ed1' },
+          ),
         },
       },
     });
-    const s = useStore.getState();
-    s.setMachines([readyMachine('E')]);
-    s.selectMachine('E');
+    seedMachines([readyMachine('E')], 'E');
     await mount();
   });
 

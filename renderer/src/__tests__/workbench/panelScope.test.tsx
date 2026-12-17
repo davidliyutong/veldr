@@ -13,8 +13,8 @@ import { withTestRoot } from '@test/teardown';
 
 import { storage } from '@workspace/client-core/brand';
 import { loadIds, loadPanelScopes, loadPref, useStore } from '../../state/store';
-import { FakeHub, settle } from '../fakeTerms';
-import type { MachineState } from '../../lib/machine';
+import { FakeHub, readyMachine, seedMachines, settle } from '../fakeTerms';
+import { layoutOf, termTab, viewTab, workspaceOf } from '../layoutFixtures';
 import {
   panelScopeKey,
   SIDEBAR,
@@ -29,36 +29,24 @@ import { t } from '../../i18n';
 const ui = withTestRoot();
 let hub: FakeHub;
 
-const machine = (id: string) => ({ id, label: id.toUpperCase(), kind: 'ssh', status: 'ready' }) as unknown as MachineState;
+const machine = (id: string, home?: string) => readyMachine(id, { label: id.toUpperCase(), ...(home ? { home } : { info: null }) });
 
 beforeEach(async () => {
   localStorage.clear();
   useStore.setState({ panelScopes: {} });
   hub = new FakeHub();
-  hub.machine('m', [FakeHub.term('t1')], {
-    version: 2,
-    workspaces: [
-      { id: 'mw1mw1mw', name: 'one', cwd: '', tabs: [{ root: { terminal: 't1' }, focused: 't1' }], selected: 0 },
-      { id: 'mw2mw2mw', name: 'two', cwd: '', tabs: [], selected: 0 },
-    ],
-    selected: 1,
-  });
-  hub.machine('n', [], {
-    version: 2,
-    workspaces: [
-      {
-        id: 'nw1nw1nw',
-        name: 'there',
-        cwd: '',
-        tabs: [{ root: { view: { id: 'tm', plugin: 'monitor', kind: 'panel', panel: 'monitor' } }, focused: 'view:tm' }],
-        selected: 0,
-      },
-    ],
-    selected: 0,
-  });
+  hub.machine(
+    'm',
+    [FakeHub.term('t1')],
+    layoutOf([workspaceOf([termTab('t1')], { id: 'mw1mw1mw', name: 'one' }), workspaceOf([], { id: 'mw2mw2mw', name: 'two' })], 1),
+  );
+  hub.machine(
+    'n',
+    [],
+    layoutOf(workspaceOf([viewTab({ id: 'tm', plugin: 'monitor', kind: 'panel', panel: 'monitor' })], { id: 'nw1nw1nw', name: 'there' })),
+  );
   hub.install();
-  useStore.getState().setMachines([machine('m'), machine('n')]);
-  useStore.getState().selectMachine('m');
+  seedMachines([machine('m'), machine('n')], 'm');
   hub.model.subscribe('m');
   hub.model.subscribe('n');
   await settle();
@@ -128,20 +116,12 @@ describe('usePanelScope', () => {
   });
 
   it('useWorkbenchTarget resolves the locked background machine’s active workspace and terminal directory instead of falling back to home', async () => {
-    hub.machine('bg', [FakeHub.term('bg1', { cwd: '/srv/train/exp1' })], {
-      version: 2,
-      workspaces: [
-        { id: 'bgw1bgw1', name: 'train', cwd: '/srv/train', tabs: [{ root: { terminal: 'bg1' }, focused: 'bg1' }], selected: 0 },
-      ],
-      selected: 0,
-    });
-    useStore
-      .getState()
-      .setMachines([
-        { ...machine('m'), info: { home: '/home/m' } } as unknown as MachineState,
-        { ...machine('bg'), info: { home: '/home/bg' } } as unknown as MachineState,
-      ]);
-    useStore.getState().selectMachine('m');
+    hub.machine(
+      'bg',
+      [FakeHub.term('bg1', { cwd: '/srv/train/exp1' })],
+      layoutOf(workspaceOf([termTab('bg1')], { id: 'bgw1bgw1', name: 'train', cwd: '/srv/train' })),
+    );
+    seedMachines([machine('m', '/home/m'), machine('bg', '/home/bg')], 'm');
     hub.model.subscribe('bg');
     await settle();
 

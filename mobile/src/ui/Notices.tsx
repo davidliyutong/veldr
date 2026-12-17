@@ -11,7 +11,7 @@ import { useApp } from '../app/context.ts';
 import { navigate } from '../app/navigation.ts';
 import { t } from '../i18n/index.ts';
 import { hubLabel } from '../model/hubName.ts';
-import { CONNECTION_STATUS } from '../model/status.ts';
+import { CONNECTION_STATUS, connectionStatusLabel } from '../model/status.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { AgentDot } from './rows.tsx';
 import './notices.css';
@@ -45,7 +45,7 @@ export function ConnectionNotice() {
       <div className="m-notice" role="status">
         <span className="m-notice-text">{t('connection.inboxPending')}</span>
         <button type="button" className="sm" disabled={syncing} onClick={() => void hub.syncAllHubData(true)}>
-          {t('hubs.refresh')}
+          {t('ui.refresh')}
         </button>
       </div>
     ) : null;
@@ -54,7 +54,7 @@ export function ConnectionNotice() {
   const fix = message ? fixOf(message) : null;
   return (
     <div className="m-notice" role="status" data-connection={status}>
-      <StatusDot status={CONNECTION_STATUS[status]} title={t(`status.${status}`)} />
+      <StatusDot status={CONNECTION_STATUS[status]} title={connectionStatusLabel(status)} />
       <span className="m-notice-text">{text}</span>
       {fix === 'signIn' && (
         <button type="button" className="sm" onClick={() => navigate({ page: 'menu', menu: 'hubs' })}>
@@ -106,7 +106,7 @@ export function LiveBanner() {
         <span className="m-notice-title ellipsis">{banner.title}</span>
         <span className="m-notice-sub ellipsis">{banner.subtitle}</span>
       </button>
-      <IconButton icon={<X aria-hidden />} label={t('banner.dismiss')} onPress={() => setLiveBanner(null)} />
+      <IconButton icon={<X aria-hidden />} label={t('toast.dismiss')} onPress={() => setLiveBanner(null)} />
     </div>
   );
 }
@@ -139,7 +139,7 @@ export function UndoNotice() {
             undo();
           }}
         >
-          {t('uncertain.undo')}
+          {t('ui.undo')}
         </button>
       )}
     </div>

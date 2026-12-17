@@ -614,6 +614,82 @@ describe.skipIf(process.platform === 'win32')(
       }
     });
 
+    test('AcpWarmPool.close aborts in-flight initialize, cleans up sandbox and process, and rejects subsequent acquires', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'acp-pool-close-'));
+      const scratchRoot = join(dir, 'scratch');
+      const grokHome = makeGrokHome(dir, 'key-v1');
+      const initSeen = join(dir, 'init-seen.txt');
+      try {
+        const fake = writeScript(
+          dir,
+          'hang-init-acp.ts',
+          `
+        import { writeFileSync } from 'node:fs';
+        import { createInterface } from 'node:readline';
+        const rl = createInterface({ input: process.stdin });
+        rl.on('line', (line) => {
+          const msg = JSON.parse(line);
+          if (msg.method === 'initialize') {
+            writeFileSync(${JSON.stringify(initSeen)}, '1');
+            // Intentionally never reply to initialize.
+          }
+        });
+        `,
+        );
+
+        let spawns = 0;
+        const procs = new AgentProcesses();
+        const origSpawn = procs.spawn.bind(procs);
+        procs.spawn = (...args) => {
+          spawns++;
+          return origSpawn(...args);
+        };
+
+        const pool = new AcpWarmPool({ idleTimeoutMs: 60_000 });
+        const userEnv = { PATH: process.env.PATH ?? '/usr/bin', HOME: dir, GROK_HOME: grokHome };
+        const acquire = () =>
+          pool.acquire({
+            kind: 'grok',
+            argv: [process.execPath, 'run', fake],
+            spec: chatSpec('grok')!,
+            userEnv,
+            procs,
+            client: { name: 'test', version: '0.0.0' },
+            scratchRoot,
+            logger: discard,
+            signal: new AbortController().signal,
+          });
+
+        try {
+          const inFlight = acquire();
+          const inFlightErr = inFlight.then(
+            () => undefined,
+            (e: unknown) => e,
+          );
+
+          await waitFor('fake ACP received initialize', () => existsSync(initSeen), 3000);
+          expect(spawns).toBe(1);
+          expect(procs.size).toBe(1);
+          expect(readdirSync(scratchRoot).some((n) => n.startsWith('ai-acp-'))).toBe(true);
+
+          await pool.close();
+
+          expect(await inFlightErr).toMatchObject({ code: 'cancelled', status: 499 });
+          expect(readdirSync(scratchRoot).filter((n) => n.startsWith('ai-acp-'))).toEqual([]);
+          expect(procs.size).toBe(0);
+
+          await expect(acquire()).rejects.toMatchObject({ code: 'cancelled', status: 499 });
+          expect(spawns).toBe(1);
+          expect(procs.size).toBe(0);
+          expect(readdirSync(scratchRoot).filter((n) => n.startsWith('ai-acp-'))).toEqual([]);
+        } finally {
+          await pool.close();
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     test('opt_in ACP kind (agy) preserves user HOME while isolating scratch cwd, env, and permissions, and listAcpModels falls back to currentModelId', async () => {
       const dir = mkdtempSync(join(tmpdir(), 'acp-agy-'));
       const scratchRoot = join(dir, 'scratch');

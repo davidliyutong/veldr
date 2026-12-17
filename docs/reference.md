@@ -190,7 +190,6 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `usage.statusBarProvider` | `auto`, `claude`, `codex`, `antigravity`, `kimi`, `grok` | `"auto"` | – | – | `ui` |
 | `usage.alerts` | `true`, `false` | `true` | – | – | `backend` |
 | `usage.thresholds` | list of strings | `["80","95"]` | – | – | `backend` |
-| `usage.prices` | list of strings | `[]` | – | – | `backend` |
 | `usage.providers.claude` | `true`, `false` | `true` | – | – | `backend` |
 | `usage.claudeKeychain` | `true`, `false` | `true` | – | – | `backend` |
 | `usage.providers.codex` | `true`, `false` | `true` | – | – | `backend` |
@@ -203,10 +202,14 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `usage.providers.deepseek` | `true`, `false` | `true` | – | – | `backend` |
 | `usage.providers.opencode` | `true`, `false` | `true` | – | – | `backend` |
 | `usage.providers.pi` | `true`, `false` | `true` | – | – | `backend` |
+| `pricing.prices` | list of strings | `[]` | – | – | `backend` |
 | `collab.mcp.default` | `true`, `false` | `false` | – | – | `backend` |
+| `pricing.url` | string | `""` | – | – | `backend` |
 | `collab.managedConfig.default` | `true`, `false` | `false` | – | – | `backend` |
+| `pricing.autoUpdate` | `true`, `false` | `false` | – | – | `backend` |
 | `collab.approvalTimeout` | integer, 10–600 | `60` | – | – | `backend` |
 | `collab.waitTimeout` | integer, 1–120 | `30` | – | – | `backend` |
+| `plugins.pricing.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.vscode.enabled` | `true`, `false` | `false` | – | – | `backend` |
 | `plugins.browser.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.files.enabled` | `true`, `false` | `true` | – | – | `backend` |
@@ -255,11 +258,8 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `gui.video` | `true`, `false` | `true` | `--gui-video` | per remote machine | `backend` |
 | `databases.sessionIdle` | integer, 1–1440 | `10` | – | – | `backend` |
 | `databases.maxSessions` | integer, 1–64 | `16` | – | – | `backend` |
-| `vault.approvalTimeout` | integer, 10–600 | `60` | – | – | `backend` |
 | `vault.autoLock` | integer, 0–1440 | `60` | – | – | `backend` |
 | `vault.passphraseDays` | integer, 1–90 | `14` | – | – | `backend` |
-| `vault.sessionIdle` | integer, 1–240 | `30` | – | – | `backend` |
-| `vault.sessionMax` | integer, 1–24 | `12` | – | – | `backend` |
 | `vault.runTimeout` | integer, 5–3600 | `120` | – | – | `backend` |
 | `vault.runMaxTimeout` | integer, 5–3600 | `600` | – | – | `backend` |
 | `vault.runOutput` | integer, 4–1024 | `64` | – | – | `backend` |
@@ -280,8 +280,6 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `deps.channel` | `pinned`, `stable`, `beta` | `"pinned"` | – | – | `backend` |
 | `deps.manifestUrl` | string | `""` | – | – | `backend` |
 | `deps.autoCheck` | `true`, `false` | `false` | – | – | `backend` |
-| `deps.pricesUrl` | string | `""` | – | – | `backend` |
-| `deps.autoPrices` | `true`, `false` | `false` | – | – | `backend` |
 | `machines.download` | `true`, `false` | `true` | `--machine-download` | per machine | `backend` |
 | `machines.transport` | `auto`, `quic`, `yamux` | `"yamux"` | – | per remote machine | `backend` |
 | `machines.terminalCore` | `auto`, `internal` | `"auto"` | – | per machine | `backend` |
@@ -414,9 +412,9 @@ Keys are changed in **Settings → Keyboard Shortcuts** or in `keybindings.json`
 
 Start a **new desktop process** with piped stdin and stdout. Choose exactly one of `--layout-stdio` or `--layout-mcp`. Keep stdin open. A launcher cannot attach to a running desktop or choose a workspace. Headless hubs have no window to inspect.
 
-The main window uses the built-in hub by default. For a paired hub, add `--layout-paired` and switch to the intended hub in the app. Changing hubs after the offer ends the session.
+The main window works with either the built-in hub or a paired hub. Switch to the intended hub and workspace before confirming.
 
-Open the workspace and choose **Review request** once the layout synchronizes. Verify the machine, workspace and any paired hub ID. Choose **Allow for 60 seconds** only if you trust the launcher. **View shared data** shows a current snapshot and the last layout, activity and timing results prepared for the launcher. Opening it can move focus. **Stop sharing** ends the grant. Sharing again requires a new launch.
+Open the workspace and choose **Review request** once the layout synchronizes. Verify the machine, workspace and any paired hub ID. Choose **Allow** only if you trust the launcher. **View shared data** shows a current snapshot and the last layout, activity and timing results prepared for the launcher. Opening it can move focus. **Stop sharing** or closing the pipe/process ends the grant. Sharing again requires a new launch.
 
 ### Calling the desktop
 
@@ -424,19 +422,19 @@ Send one UTF-8 JSON object per line and wait for its reply. Start with `{"op":"w
 
 For MCP, initialize first. Call `list_windows` with empty arguments and pass the returned target to subsequent tools. Results use the first text item except for screenshots, which use image content. The [TypeScript client](../scripts/layout-client.ts) takes the child process’s stdout and stdin and correlates `{id, request}` with `{id, result}`. Plain stdio requests receive plain results.
 
-| stdio operation | MCP tool | SDK method | Additional requirement |
+| stdio operation | MCP tool | SDK method | Notes |
 | --- | --- | --- | --- |
-| `window.list` | `list_windows` | `list()` | None |
-| `window.capabilities` | `window_capabilities` | `capabilities(target)` | None |
-| `layout.read` | `read_layout` | `read(target)` | None |
-| `panes.activity` | `read_pane_activity` | `readPaneActivity(target)` | Built-in hub, `--layout-activity`, separate approval |
-| `plugins.list` | `list_plugins` | `listPlugins(target)` | `--layout-plugins`, separate approval |
-| `performance.sample` | `sample_frame_timing` | `sample(target)` | Check the frame timing box during review |
-| `window.capture` | `capture_window` | `capture(target)` | `--layout-capture`, separate approval for one screenshot |
-| `sidebar.show` | `show_sidebar` | `showSidebar(target)` | Built-in hub, `--layout-show-sidebar`, one approval |
-| `plugins.apply` | `apply_plugin_switch` | `applyPluginSwitch(target)` | Built-in hub, `--layout-plugin-switch`, one approved choice |
+| `window.list` | `list_windows` | `list()` | Returns the active window target |
+| `window.capabilities` | `window_capabilities` | `capabilities(target)` | Reports currently executable operations |
+| `layout.read` | `read_layout` | `read(target)` | Reads workspace layout and pane/panel bounds |
+| `panes.activity` | `read_pane_activity` | `readPaneActivity(target)` | Reads visible terminal, agent and editor activity |
+| `plugins.list` | `list_plugins` | `listPlugins(target)` | Lists visible UI plugins and switch states |
+| `performance.sample` | `sample_frame_timing` | `sample(target)` | Samples 12 frame intervals |
+| `window.capture` | `capture_window` | `capture(target)` | Captures a masked PNG screenshot |
+| `sidebar.show` | `show_sidebar` | `showSidebar(target)` | Shows the workspace sidebar |
+| `plugins.apply` | `apply_plugin_switch` | `applyPluginSwitch(target, plugin)` | Applies `{ id, enabled, scope? }` plugin switch |
 
-Check `capabilities` before calling. Missing or false means unavailable. Checking consumes no grant. Each operation verifies consent and the target again. On `stale_target`, list again. Focus, resizing and plugin changes can invalidate the target even if the saved layout is unchanged. `forbidden` means permission is missing. `invalid_request` rejects unknown operations and extra fields. Stop on `unavailable`, `expired` or pipe closure. The SDK exposes `closeReason()` after disconnection. A malformed frame ends the reader. The channel accepts up to 256 lines of at most 4 KiB each within three minutes of launch.
+Check `capabilities` before calling. Missing or false means unavailable. On `stale_target`, list again. Focus, resizing and plugin changes can invalidate the target even if the saved layout is unchanged. `forbidden` means the user has not confirmed sharing yet or the operation is unavailable in the current window state. `invalid_request` rejects unknown operations and extra fields. Stop on `unavailable` or pipe closure. The SDK exposes `closeReason()` after disconnection. A malformed frame ends the reader. Each request line is limited to 4 KiB.
 
 ### Reading results
 
@@ -446,13 +444,13 @@ Match activity by pane index within the same revision. A missing row means statu
 
 Frame timing covers 12 consecutive intervals. `elapsedMs` and `longestMs` are rounded. `over32Ms` counts intervals strictly over 32 ms before rounding. These measure renderer scheduling and cannot establish when a frame reached the display.
 
-### One-time permissions
+### Actions and screenshots
 
-Keep the main window focused. **Never retry automatically** after a missing reply. A change can persist even if the reply is lost. An already open sidebar or unchanged switch still consumes the action. List again and verify the result in the layout, Settings or separately approved plugin list.
+Keep the main window focused for `sidebar.show` and `plugins.apply`, and avoid retrying automatically after a missing reply because a change can persist even if the reply is lost.
 
 - **Sidebar** saves the same visibility preference as opening it manually. Close any modal first.
-- **Plugin switch** accepts one choice at launch. For an application-only switch use `--layout-plugin-switch=whiteboard:off` or `:on`. Close its panes before disabling it. For a machine override select the intended machine and verify its ID in the prompt. Use `--layout-plugin-switch=gui:machine:off`, `gui:machine:on` or `gui:machine:inherit`. Only inheritance removes an override, even when the chosen value matches the application setting.
-- **Screenshot** shares the whole focused window. The permission is spent before capture even if the image is discarded. The layout preview omits pixels. Detected environment assignments, password controls and likely keys are masked. Images, custom renderers and changing content can still reveal sensitive information. JSON returns base64 PNG data in `image.data` with a 5 MiB limit on the PNG.
+- **Plugin switch** takes `plugin: { id, enabled }` for an application switch or `{ id, scope: 'machine', enabled }` (`true`, `false`, or `null` to inherit) for the current machine. Close a plugin's panes before disabling it.
+- **Screenshot** shares the whole focused window. The layout preview omits pixels. Detected environment assignments, password controls and likely keys are masked. Images, custom renderers and changing content can still reveal sensitive information. JSON returns base64 PNG data in `image.data` with a 5 MiB limit on the PNG.
 
 ## Isolated development inspection
 
@@ -678,13 +676,10 @@ The vault plugin ([30](features/30-variable-vault.md)).
 | `POST /api/p/vault/presets`, `PUT /api/p/vault/presets/{id}`, `DELETE /api/p/vault/presets/{id}` | Presets. |
 | `PUT /api/p/vault/workspaces/{machine}/{workspace}` | The presets linked to a workspace. |
 | `POST /api/p/vault/export`, `POST /api/p/vault/import/preview`, `POST /api/p/vault/import` | Encrypted export and import. |
-| `POST /api/p/vault/session`, `DELETE /api/p/vault/session` | Opens or ends a session. |
+| `POST /api/p/vault/unlock` | Unlocks the vault with the master passphrase or a registered unlock entry. |
 | `POST /api/p/vault/passphrase`, `POST /api/p/vault/lock` | Sets or changes the passphrase; locks. |
-| `POST /api/p/vault/proof`, `GET /api/p/vault/proof/{nonce}` | A nonce for a WebAuthn or desktop proof; what one is for (to the desktop app). |
-| `POST /api/p/vault/authenticators`, `DELETE /api/p/vault/authenticators/{id}` | Authenticators. |
-| `POST /api/p/vault/guard` | Whether every Allow needs a proof or the passphrase. |
-| `POST /api/p/vault/exempt`, `DELETE /api/p/vault/exempt/{id}` | Apps exempt from approval. |
-| `GET /api/p/vault/requests`, `POST /api/p/vault/requests/{id}` | MCP requests waiting for an answer; answers one. |
+| `POST /api/p/vault/proof`, `GET /api/p/vault/proof/{nonce}` | A nonce for biometric/WebAuthn unlock or enrollment; what one is for (to the desktop app). |
+| `POST /api/p/vault/authenticators`, `DELETE /api/p/vault/authenticators/{id}` | Authenticators for unlocking a locked vault. |
 | `GET /api/p/vault/log` | The access log, never values. |
 
 ### Database viewer
@@ -733,12 +728,19 @@ The pinned dependencies and their update channel ([SECURITY.md](../SECURITY.md))
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /api/p/deps/status`, `GET /api/p/deps/doctor` | Channel, verified manifest, overrides, effective pins and health. The doctor report includes the manual pin revision and any cache issue so the panel can display one consistent snapshot. For the model catalog, `sha256` identifies the selected pin and `contentSha256` identifies the parsed model list. If a selected artifact is unusable, the effective pin is the bundled one and Doctor shows the requested version as degraded. |
-| `GET /api/p/deps/pricing` | Effective pricing version, verified publication, signature identity and expiry. The response distinguishes a missing or unverifiable selection from an unavailable staged publication. |
-| `POST /api/p/deps/pricing/check` | Check the configured signed price source and stage the verified result. Disabled offline. |
-| `POST /api/p/deps/pricing/import` | Verify and stage the signed JSON text and its detached signature without changing active estimates. |
-| `POST /api/p/deps/pricing/apply` | Select the staged revision by its envelope digest or restore `bundled`. |
 | `POST /api/p/deps/check` | Fetches and verifies the channel's signed manifest. An unreadable or incompatible local cache blocks the check with `manifest_cache_invalid`. |
 | `PUT /api/p/deps/override`, `DELETE /api/p/deps/override/{id}` | Pins a dependency or removes its pin. Send the doctor's `overrideRevision` as `expectedRevision` in the PUT body or DELETE query. A changed or unreadable file returns HTTP 409. With `toPrevious=1`, a missing predecessor leaves the current pin unchanged. |
+
+### Model pricing
+
+The bundled, custom and release-signed model price tables ([57](features/57-model-pricing.md), `plugins.pricing.enabled`).
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/p/pricing` | Effective pricing version, verified publication, signature identity, expiry and scheduled check status. Distinguishes a missing or unverifiable selection from an unavailable staged publication. |
+| `POST /api/p/pricing/check` | Check the configured signed price source (`pricing.url`) and stage the verified result. Disabled offline. |
+| `POST /api/p/pricing/import` | Verify and stage the signed JSON text and its detached signature without changing active estimates. |
+| `POST /api/p/pricing/apply` | Select the staged revision by its envelope digest or restore `bundled`. |
 
 ## Environment variables
 

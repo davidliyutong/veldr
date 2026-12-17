@@ -13,6 +13,7 @@
 // These operations run on the machine's state worker. The scanner sends
 // only changed entries, unless the worker needs to replace the cache.
 import { createHash } from 'node:crypto';
+import { parsePrefixProof } from '../../../backend/machine/agents/version.ts';
 import { DB, MACHINE_DB, exists, hostFile, openSharedFeature } from '../../../backend/shared/store/index.ts';
 import { rec, type Entry, type Rec } from './parsers.ts';
 
@@ -88,7 +89,9 @@ function entryOf(v: unknown): Entry | undefined {
   const out: Entry = { kind: e.kind, size: Number(e.size) || 0, mtime: Number(e.mtime) || 0, off: Number(e.off) || 0, records };
   if (typeof e.stamp === 'string') out.stamp = e.stamp;
   if (typeof e.identity === 'string') out.identity = e.identity;
-  if (typeof e.tail === 'string') out.tail = e.tail;
+  const prefix = parsePrefixProof(e.prefix);
+  if (prefix) out.prefix = prefix;
+  if (typeof e.companion === 'string') out.companion = e.companion;
   if (e.models && typeof e.models === 'object') out.models = e.models as Record<string, string>;
   if (e.codex && typeof e.codex === 'object') out.codex = e.codex as Entry['codex'];
   return out;
@@ -108,7 +111,8 @@ export function entryJSON(e: Entry): string {
   const o: Record<string, unknown> = { kind: e.kind, size: e.size, mtime: e.mtime };
   if (e.stamp) o.stamp = e.stamp;
   if (e.identity) o.identity = e.identity;
-  if (e.tail) o.tail = e.tail;
+  if (e.prefix) o.prefix = e.prefix;
+  if (e.companion) o.companion = e.companion;
   if (e.off) o.off = e.off;
   if (records.length) o.records = records;
   if (e.models && Object.keys(e.models).length) o.models = e.models;

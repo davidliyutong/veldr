@@ -44,6 +44,7 @@ import {
 import { ensurePrivateDirSync, userCacheDir } from '../../../../backend/shared/host/hostdirs.ts';
 import { SLUG, env as brandEnv } from '../../../../backend/shared/lib/brand.ts';
 import type { Logger } from '../../../../backend/shared/lib/log.ts';
+import { createOutboundFetch } from '../../../../backend/shared/lib/outbound.ts';
 import { Fail } from '../../../../backend/kernel/fail.ts';
 import type { FetchLike } from '../providers/types.ts';
 
@@ -306,7 +307,7 @@ export class RuntimeManager {
     this.seedDirs = (o.seedDirs ?? []).filter((d) => Boolean(d && d.trim()));
     this.extraSeedDirs = o.extraSeedDirs;
     this.offline = Boolean(o.offline);
-    this.doFetch = o.fetch ?? ((u, init) => fetch(u, init));
+    this.doFetch = o.fetch ?? createOutboundFetch({ policy: { kind: 'artifact', offline: this.offline } });
     this.maxArchiveBytes = o.maxArchiveBytes ?? MAX_AI_RUNTIME_ARCHIVE;
     this.onBroadcast = o.onBroadcast;
     this.onBeforeRemove = o.onBeforeRemove;

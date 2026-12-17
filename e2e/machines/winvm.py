@@ -711,6 +711,7 @@ step() {
     if suite in ('all', 'web'):
         step('vt', 'backend-deps', 'bun backend/scripts/fetch-deps.ts --only vt')
         step('renderer-deps', 'client-deps', 'pnpm -C renderer install --frozen-lockfile')
+        step('packages', 'vt renderer-deps', 'EXTENDED_TESTS=1 pnpm -C renderer test:packages')
         step('renderer', 'vt renderer-deps', 'EXTENDED_TESTS=1 pnpm -C renderer test')
     if suite in ('all', 'desktop'):
         step('desktop-deps', 'client-deps', 'pnpm -C desktop install --frozen-lockfile')

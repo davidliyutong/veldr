@@ -64,7 +64,7 @@ export function AppBar({ title, back, actions }: { title: ReactNode; back?: bool
   };
   return (
     <header className="portal-appbar">
-      {back && <IconButton icon={<ChevronLeft aria-hidden />} label={t('nav.back')} onPress={goBack} data-back="" />}
+      {back && <IconButton icon={<ChevronLeft aria-hidden />} label={t('ui.back')} onPress={goBack} data-back="" />}
       <h1 className="portal-appbar-title ellipsis">{title}</h1>
       {actions && <div className="portal-appbar-actions">{actions}</div>}
     </header>

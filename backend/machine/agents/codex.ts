@@ -3,6 +3,7 @@
 // archived_sessions) whose first line, session_meta, names the thread, its
 // directory and its start, and the rollouts of its subagents' threads (a
 // review, a spawned agent), which name their session as their parent.
+import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import { validSessionId } from '#shared/agents/kinds.ts';
 import { parseRFC3339 } from '#shared/lib/times.ts';
@@ -10,6 +11,7 @@ import { CandidateReason, SessionFrom } from '#shared/proto/agentproto/index.ts'
 import { resolvedRoot } from './claude.ts';
 import type { FileId } from '#shared/host/regular.ts';
 import { readMetadata } from './files.ts';
+import { fileStatProof } from './version.ts';
 import {
   LIMITS,
   Search,
@@ -23,7 +25,7 @@ import {
   type Proc,
   type ResolutionResult,
 } from './common.ts';
-import { heldSession, newestHeld, sessionDirs, sessionLock, sessionHomes } from './evidence.ts';
+import { hasArgvFlag, heldSession, newestHeld, sessionDirs, sessionLock, sessionHomes, stampHeldFiles } from './evidence.ts';
 import type { Resolver } from './sessions.ts';
 
 /** The command line, then the threads a candidate process holds open
@@ -110,11 +112,7 @@ async function codexHeld(r: Resolver, homes: string[], pid: number, signal: Abor
  * `codex resume --last` or interactive `codex resume`) without naming a
  * session UUID directly. */
 export function codexResumedArgv(argv: readonly string[]): boolean {
-  for (const a of argv) {
-    if (a === '--') break;
-    if (a === 'resume') return true;
-  }
-  return false;
+  return hasArgvFlag(argv, ['resume']);
 }
 
 /** The session Codex's command line resumes (resume <id>, also after
@@ -221,25 +219,78 @@ export interface RolloutMeta {
   started: number;
 }
 
-/** A rollout's session_meta, kept by path once read. */
+/** Cached Codex rollout header verified against file identity and header digest. */
+export interface CachedRolloutMeta {
+  meta: RolloutMeta;
+  identity: string;
+  stamp: string;
+  headLen: number;
+  headSha256: string;
+}
+
+/** A rollout's session_meta, cached by path and validated against inode identity,
+ * stat stamp, and the first line's SHA-256 so replacements, truncations, and
+ * in-place header edits invalidate stale metadata cleanly. */
 export async function rolloutMeta(r: Resolver, file: string): Promise<RolloutMeta | null> {
-  const known = r.metas.get(file);
-  if (known) return known;
-  let m: RolloutMeta | null;
-  try {
-    const fh = await r.files.openNoFollow(file);
-    try {
-      m = await readMetadata(fh, LIMITS.metaLine, decodeSessionMeta);
-    } finally {
-      await fh.close().catch(() => {});
-    }
-  } catch {
+  const st = await r.files.lstat(file);
+  if (!st?.isFile()) {
+    r.metas.delete(file);
     return null;
   }
-  if (!m) return null;
-  if (r.metas.size >= LIMITS.remembered) r.metas.delete(r.metas.keys().next().value!);
-  r.metas.set(file, m);
-  return m;
+  const proof = fileStatProof(st);
+  const known = r.metas.get(file);
+  if (known && known.stamp === proof.stamp) return known.meta;
+
+  let fh;
+  try {
+    fh = await r.files.openNoFollow(file);
+  } catch {
+    r.metas.delete(file);
+    return null;
+  }
+  try {
+    const fst = await fh.stat({ bigint: true });
+    if (!fst.isFile()) {
+      r.metas.delete(file);
+      return null;
+    }
+    const openProof = fileStatProof(fst);
+    if (known && known.identity === openProof.identity && openProof.size >= known.headLen && known.headLen > 0) {
+      const headBuf = Buffer.allocUnsafe(known.headLen);
+      let got = 0;
+      while (got < known.headLen) {
+        const { bytesRead } = await fh.read(headBuf, got, known.headLen - got, got);
+        if (!bytesRead) break;
+        got += bytesRead;
+      }
+      if (got === known.headLen && createHash('sha256').update(headBuf).digest('hex') === known.headSha256) {
+        known.stamp = openProof.stamp;
+        return known.meta;
+      }
+    }
+    let headLen = 0;
+    let headSha256 = '';
+    const m = await readMetadata(fh, LIMITS.metaLine, (head) => {
+      const decoded = decodeSessionMeta(head);
+      if (decoded) {
+        headLen = head.length;
+        headSha256 = createHash('sha256').update(head).digest('hex');
+      }
+      return decoded;
+    });
+    if (!m) {
+      r.metas.delete(file);
+      return null;
+    }
+    if (!r.metas.has(file) && r.metas.size >= LIMITS.remembered) r.metas.delete(r.metas.keys().next().value!);
+    r.metas.set(file, { meta: m, identity: openProof.identity, stamp: openProof.stamp, headLen, headSha256 });
+    return m;
+  } catch {
+    r.metas.delete(file);
+    return null;
+  } finally {
+    await fh.close().catch(() => {});
+  }
 }
 
 /** A rollout's first line, a session_meta, read member by member until it
@@ -432,14 +483,7 @@ function valueEnd(s: string, i: number): number {
 export async function codexStamp(r: Resolver, p: Proc, last: Found, out: string[]): Promise<void> {
   if (last.source === SessionFrom.Argv) return;
   const homes = await sessionHomes(r, p, 'CODEX_HOME', r.codexHomes());
-  if (r.procs.readsFiles) {
-    const held = (await heldFiles(r, homes, 'ownerPid' in last ? last.ownerPid : p.pid)).sort();
-    for (const f of held) {
-      out.push(`${f}\n`);
-      if (last.source === SessionFrom.Recent) await r.stampFile(out, f);
-    }
-    if (held.length > 0 && (last.source === SessionFrom.FD || last.source === SessionFrom.Recent)) return;
-  }
+  if (await stampHeldFiles(r, last, p.pid, (owner) => heldFiles(r, homes, owner), out)) return;
   const now = r.now();
   const start = (await r.startOf(p.pid)) ?? now;
   for (const h of homes)

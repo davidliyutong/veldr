@@ -20,7 +20,7 @@ export const vaultManifest = {
     ],
   },
   panels: [{ id: 'vault', title: 'plugins.vault.title', icon: KeyRound, command: 'view.panel.vault' }],
-  overlays: [{ id: 'vault.approvals' }, { id: 'vault.dialogs' }],
+  overlays: [{ id: 'vault.dialogs' }],
   workspaceDialogSections: [{ id: 'vault.presets' }],
   onMessage: vaultMessage,
 } as const satisfies LazyPluginStub;

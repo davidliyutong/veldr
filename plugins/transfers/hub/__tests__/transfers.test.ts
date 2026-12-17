@@ -249,6 +249,39 @@ describe('file', () => {
     expect(res.status).toBe(404);
   });
 
+  test('old node omitting stamp and inode emits weak ETag and fails closed on If-Range resume', async () => {
+    const baseServe = fsAgent(undefined, { posix: REMOTE, local: dir });
+    const dial = agentDialer({
+      serve: async (h, conn) => {
+        if (h.op === Op.FsStat && h.path === at('proj/a.txt')) {
+          await writeLine(conn.stream, {
+            ok: true,
+            stat: { name: 'a.txt', path: at('proj/a.txt'), size: 5, mode: 0o644, mtime: 1_700_000_000_000, is_dir: false },
+          });
+          conn.reader.release();
+          closeStream(conn.stream);
+          return;
+        }
+        return baseServe(h, conn);
+      },
+    });
+    const machines = testMachines([localSpec()], { dial });
+    const tc = testHub({ features: [fileTransfersFeature()], machines });
+    const stopHub = running(tc.hub);
+    try {
+      await waitFor('legacy local ready', () => machines.get('local')!.ready);
+      const head = await tc.request('HEAD', `/api/m/local/file?${query({ path: at('proj/a.txt') })}`);
+      const etag = head.headers.get('ETag')!;
+      expect(etag).toMatch(/^W\/"5-[0-9a-f]+"$/);
+      const resumed = await tc.request('GET', `/api/m/local/file?${query({ path: at('proj/a.txt') })}`, {
+        headers: { Range: 'bytes=2-4', 'If-Range': etag },
+      });
+      expect([resumed.status, resumed.headers.get('Content-Range'), await resumed.text()]).toEqual([200, null, 'alpha']);
+    } finally {
+      await stopHub();
+    }
+  });
+
   test('statStatus', () => {
     const refused = (code: string | undefined, error: string) =>
       new AgentError('agent fs.stat: failed', { ok: false, error, ...(code ? { code } : {}) });

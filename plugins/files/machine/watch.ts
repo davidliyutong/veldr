@@ -17,6 +17,12 @@
 // clients poll its stat.
 import { realpath as realpathAsync } from 'node:fs/promises';
 import { posix } from 'node:path';
+import {
+  WatchScope,
+  type CoalescedRunContext,
+  type CoalescedTask,
+  type WatchDisposerSlot,
+} from '../../../backend/shared/lib/watch-scheduler.ts';
 import { THROTTLE_MS, WatchRefused, type DirWatches } from '../../../backend/machine/dirwatch.ts';
 import { MAX_WATCH, WatchError, type Entry, type WatchEvent } from '../protocol.ts';
 
@@ -39,24 +45,20 @@ export interface WatchSessionOptions {
 }
 
 interface Watched {
-  path: string;
-  base: string;
-  unsubscribe?: () => void;
+  readonly path: string;
+  readonly abs: string;
+  readonly base: string;
+  readonly scope: WatchScope;
   /** Extra parent watch when path resolves through a symbolic link. */
+  readonly target: WatchDisposerSlot;
   targetPath?: string;
-  targetUnsub?: () => void;
+  /** A directory's own watch, and the changes seen in it. */
+  readonly inside: WatchDisposerSlot;
+  insideDir?: string;
+  readonly checkTask: CoalescedTask;
   /** The state sent last, as a key. */
   last?: string;
-  timer?: ReturnType<typeof setTimeout>;
-  lastStat: number;
-  statting: boolean;
-  again: boolean;
-  closed: boolean;
-  /** A directory's own watch, and the changes seen in it. */
-  insideDir?: string;
-  inside?: () => void;
   rev: number;
-  abs: string;
 }
 
 const stateKey = (e: Entry, rev: number) => (e.exists ? `${e.size}:${e.mtime}:${e.is_dir ? `d${rev}` : 'f' + (e.stamp ?? '')}` : 'gone');
@@ -92,20 +94,37 @@ export class WatchSession {
     } catch {
       return refuse(WatchError.Unsupported);
     }
-    const w: Watched = { path: p, abs, base: posix.basename(abs), lastStat: 0, statting: false, again: false, closed: false, rev: 0 };
+    const scope = new WatchScope();
+    const w: Watched = {
+      path: p,
+      abs,
+      base: posix.basename(abs),
+      scope,
+      target: scope.createSlot(),
+      inside: scope.createSlot(),
+      checkTask: scope.coalesce((ctx) => this.check(w, ctx), {
+        coalesceMs: this.o.coalesceMs,
+        throttleMs: this.o.throttleMs,
+      }),
+      rev: 0,
+    };
     this.paths.set(p, w);
     try {
-      const unsubscribe = await this.o.dirs.subscribe(posix.dirname(abs), (name) => {
-        if (name === null || name === w.base) this.schedule(w);
-      });
-      if (w.closed) return unsubscribe();
-      w.unsubscribe = unsubscribe;
+      const unsubscribe = await this.o.dirs.subscribe(
+        posix.dirname(abs),
+        scope.guard((name) => {
+          if (name === null || name === w.base) w.checkTask.trigger();
+        }),
+      );
+      if (!scope.addDisposer(unsubscribe)) return;
     } catch (e) {
       if (this.paths.get(p) === w) this.paths.delete(p);
-      if (!w.closed) refuse(e instanceof WatchRefused ? e.code : WatchError.Unsupported);
+      const active = scope.active;
+      scope.close();
+      if (active) refuse(e instanceof WatchRefused ? e.code : WatchError.Unsupported);
       return;
     }
-    await this.check(w, true);
+    await w.checkTask.runNow();
   }
 
   /** Stops following p. */
@@ -113,27 +132,13 @@ export class WatchSession {
     const w = this.paths.get(p);
     if (!w) return;
     this.paths.delete(p);
-    this.end(w);
+    w.scope.close();
   }
 
   /** Stops following every path (the stream ended). */
   close(): void {
-    for (const w of this.paths.values()) this.end(w);
+    for (const w of this.paths.values()) w.scope.close();
     this.paths.clear();
-  }
-
-  private end(w: Watched): void {
-    w.closed = true;
-    clearTimeout(w.timer);
-    w.timer = undefined;
-    w.unsubscribe?.();
-    w.unsubscribe = undefined;
-    w.targetUnsub?.();
-    w.targetUnsub = undefined;
-    w.targetPath = undefined;
-    w.inside?.();
-    w.inside = undefined;
-    w.insideDir = undefined;
   }
 
   /** Follows a symbolic link's resolved parent directory so mutations to the
@@ -141,21 +146,19 @@ export class WatchSession {
   private async syncTarget(w: Watched, real: string | undefined): Promise<string | undefined> {
     const want = real && real !== w.abs ? real : undefined;
     if (want === w.targetPath) return undefined;
-    w.targetUnsub?.();
-    w.targetUnsub = undefined;
+    w.target.clear();
     w.targetPath = undefined;
-    if (!want || w.closed) return undefined;
+    if (!want || !w.scope.active) return undefined;
     const targetBase = posix.basename(want);
     try {
-      const off = await this.o.dirs.subscribe(posix.dirname(want), (name) => {
-        if (name === null || name === targetBase) this.schedule(w);
-      });
-      if (w.closed) {
-        off();
-        return undefined;
-      }
+      const off = await this.o.dirs.subscribe(
+        posix.dirname(want),
+        w.scope.guard((name) => {
+          if (name === null || name === targetBase) w.checkTask.trigger();
+        }),
+      );
+      if (!w.target.replace(off)) return undefined;
       w.targetPath = want;
-      w.targetUnsub = off;
       return undefined;
     } catch (e) {
       return e instanceof WatchRefused ? e.code : WatchError.Unsupported;
@@ -168,25 +171,22 @@ export class WatchSession {
    * degrading cleanly to polling instead of silently missing child changes. */
   private async syncInside(w: Watched, dir: boolean, realDir: string): Promise<string | undefined> {
     if (!dir) {
-      w.inside?.();
-      w.inside = undefined;
+      w.inside.clear();
       w.insideDir = undefined;
       return undefined;
     }
-    if (w.inside && w.insideDir === realDir) return undefined;
-    w.inside?.();
-    w.inside = undefined;
+    if (w.inside.occupied && w.insideDir === realDir) return undefined;
+    w.inside.clear();
     w.insideDir = undefined;
     try {
-      const off = await this.o.dirs.subscribe(realDir, () => {
-        w.rev++;
-        this.schedule(w);
-      });
-      if (w.closed) {
-        off();
-        return undefined;
-      }
-      w.inside = off;
+      const off = await this.o.dirs.subscribe(
+        realDir,
+        w.scope.guard(() => {
+          w.rev++;
+          w.checkTask.trigger();
+        }),
+      );
+      if (!w.inside.replace(off)) return undefined;
       w.insideDir = realDir;
       return undefined;
     } catch (e) {
@@ -194,62 +194,40 @@ export class WatchSession {
     }
   }
 
-  private schedule(w: Watched): void {
-    if (w.closed) return;
-    if (w.statting) {
-      w.again = true;
-      return;
-    }
-    if (w.timer) return;
-    const wait = Math.max(this.o.coalesceMs, w.lastStat + this.o.throttleMs - Date.now());
-    w.timer = setTimeout(() => {
-      w.timer = undefined;
-      void this.check(w, false);
-    }, wait);
-  }
-
   /** Degrades w when a child/symlink target directory cannot be watched. */
   private degrade(w: Watched, error: string): void {
-    if (w.closed) return;
+    if (!w.scope.active) return;
     if (this.paths.get(w.path) === w) this.paths.delete(w.path);
-    this.end(w);
+    w.scope.close();
     this.o.send({ path: w.path, exists: false, size: 0, mtime: 0, error });
   }
 
-  /** Stats w and sends its state when it changed (always with first). */
-  private async check(w: Watched, first: boolean): Promise<void> {
-    if (w.closed) return;
-    w.statting = true;
-    w.lastStat = Date.now();
+  /** Stats w and sends its state when it changed (always on the initial check). */
+  private async check(w: Watched, ctx: CoalescedRunContext): Promise<void> {
+    if (!ctx.isCurrent()) return;
     let e: Entry;
     let real: string | undefined;
     try {
       [e, real] = await Promise.all([this.o.stat(w.path), this.o.realpath(w.abs).catch(() => undefined)]);
     } catch {
       e = { path: w.path, exists: false, size: 0, mtime: 0, error: 'failed' };
-    } finally {
-      w.statting = false;
     }
-    if (w.closed) return;
+    if (!ctx.isCurrent()) return;
     // A state not known (a stat that failed or timed out) is no change.
     if (!e.error) {
       const targetErr = await this.syncTarget(w, e.exists ? real : undefined);
-      if (w.closed) return;
+      if (!ctx.isCurrent()) return;
       if (targetErr) return this.degrade(w, targetErr);
       const insideErr = await this.syncInside(w, e.exists && !!e.is_dir, real ?? w.abs);
-      if (w.closed) return;
+      if (!ctx.isCurrent()) return;
       if (insideErr) return this.degrade(w, insideErr);
       const key = stateKey(e, w.rev);
-      if (first || key !== w.last) {
+      if (ctx.immediate || key !== w.last) {
         w.last = key;
         this.o.send({ ...e, path: w.path, ...(e.is_dir ? { rev: w.rev } : {}) });
       }
-    } else if (first) {
+    } else if (ctx.immediate) {
       this.o.send({ ...e, path: w.path });
-    }
-    if (w.again) {
-      w.again = false;
-      this.schedule(w);
     }
   }
 }

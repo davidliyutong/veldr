@@ -16,6 +16,7 @@ import { useSettings } from '@host/settings';
 import { useStore } from '@host/windowState';
 import { t } from '@host/i18n';
 import { codeText } from '@host/http';
+import { usePluginOn } from '@host/registry';
 import { OverviewLogo, ProviderLogo, providerColor } from '@workspace/session-views/components/AgentIcon';
 import {
   ErrorState,
@@ -121,10 +122,12 @@ export function UsagePanel() {
     };
     return startVisiblePolling(60_000, look, { maxBackoffMs: 60_000, immediate: true, runOnShow: true });
   }, [access]);
-  // The user's prices and the providers shown change what the logs cost:
-  // the report is read again when they change, not at its next refresh.
-  // Legacy hubs did not publish effective price changes.
-  const own = useSettings((s) => JSON.stringify(s.values['usage.prices']?.value));
+  // The user's prices, pricing plugin state, and the providers shown change
+  // what the logs cost: the report is read again when they change, not at its
+  // next refresh. Legacy hubs did not publish effective price changes.
+  const pricingOn = usePluginOn('pricing');
+  const pricingEnabled = useSettings((s) => s.values['plugins.pricing.enabled']?.value);
+  const own = useSettings((s) => JSON.stringify(s.values['pricing.prices']?.value));
   const pricing = useSettings((s) =>
     JSON.stringify(
       Object.entries(s.values)
@@ -132,12 +135,18 @@ export function UsagePanel() {
         .map(([k, v]) => [k, v?.value]),
     ),
   );
-  const pricingSeen = useRef({ pricing, own });
+  const pricingSeen = useRef({ pricing, own, pricingOn, pricingEnabled });
   useEffect(() => {
     const previous = pricingSeen.current;
-    pricingSeen.current = { pricing, own };
-    if (previous.pricing !== pricing || (!snapshot?.priceRevision && previous.own !== own)) void fetchCost();
-  }, [pricing, own, snapshot?.priceRevision]);
+    pricingSeen.current = { pricing, own, pricingOn, pricingEnabled };
+    if (
+      previous.pricing !== pricing ||
+      previous.pricingOn !== pricingOn ||
+      previous.pricingEnabled !== pricingEnabled ||
+      (!snapshot?.priceRevision && previous.own !== own)
+    )
+      void fetchCost();
+  }, [pricing, own, pricingOn, pricingEnabled, snapshot?.priceRevision]);
   const now = useNow();
   const accounts = useMemo(() => sortAccounts(snapshot?.accounts ?? [], now, cost), [snapshot, now, cost]);
   const providers = useMemo(() => shownProviders(accounts, cost, snapshot), [accounts, cost, snapshot]);

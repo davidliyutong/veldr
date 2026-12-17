@@ -25,12 +25,13 @@ import { createHash } from 'node:crypto';
 import { stat, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { validSessionId, validSessionIdFor } from '#shared/agents/kinds.ts';
-import { rolloutMeta, type RolloutMeta } from './codex.ts';
+import { rolloutMeta, type CachedRolloutMeta, type RolloutMeta } from './codex.ts';
 import { driverOf } from './driver.ts';
 import { sameFile, type FileId } from '#shared/host/regular.ts';
 import { Files } from './files.ts';
 import { systemProcs, type ProcEntry, type ProcSource } from './procs.ts';
 import { ReadOnlySQLiteWorker } from './sqlworker.ts';
+import { sqliteStamp } from './version.ts';
 import {
   Format,
   LIMITS,
@@ -131,9 +132,8 @@ export class Resolver {
   /** A terminal's pid and the Claude Code record that last named its
    * session (stamp watches it). */
   private readonly records = new Map<number, string>();
-  /** Codex rollouts' first lines by path: a first line never changes once
-   * written. */
-  readonly metas = new Map<string, RolloutMeta>();
+  /** Codex rollouts' first lines by path, validated by file identity and header hash. */
+  readonly metas = new Map<string, CachedRolloutMeta>();
   /** locate's answers, checked again on use. */
   private readonly located = new Map<string, Location>();
   /** locate's misses, by format and id. */
@@ -532,13 +532,27 @@ export class Resolver {
     return rolloutMeta(this, file);
   }
 
-  /** Writes p's mtime and size, or that it is missing, to out. */
+  /** Writes p's full stat fingerprint (dev, ino, birthtimeNs, mtimeNs, ctimeNs, size),
+   * or that it is missing, to out. */
   async stampFile(out: string[], p: string): Promise<void> {
     try {
       const st = await stat(p, { bigint: true });
-      out.push(`${p}\0${st.mtimeNs}\0${st.size}\n`);
+      out.push(`${p}\0${st.dev}\0${st.ino}\0${st.birthtimeNs}\0${st.mtimeNs}\0${st.ctimeNs}\0${st.size}\n`);
     } catch {
       out.push(`${p}\0-\n`);
+    }
+  }
+
+  /** Writes a SQLite database's header + WAL/SHM/journal stamp to out,
+   * falling back to stat stamps when the database does not exist yet. */
+  async stampSqlite(out: string[], p: string): Promise<void> {
+    try {
+      const s = await sqliteStamp(p, this.files.uid);
+      out.push(`${p}\0sqlite\0${s.stamp}\n`);
+    } catch {
+      await this.stampFile(out, p);
+      await this.stampFile(out, p + '-wal');
+      await this.stampFile(out, p + '-shm');
     }
   }
 }

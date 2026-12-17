@@ -45,10 +45,6 @@ import {
   type NpmTarball,
   type SubscriptionGatePin,
 } from '../../../backend/shared/artifacts/index.ts';
-import { hubDBBeside } from '../../../backend/shared/store/index.ts';
-import { publication, type VerifiedPricing } from '../../../backend/shared/pricing/signed.ts';
-import { PriceUpdates } from './price-updates.ts';
-import { PricingStore } from './pricing.ts';
 import { watchFile } from '../../../backend/shared/host/userfile.ts';
 import { shownURL } from '../../../backend/shared/lib/urls.ts';
 import { besideSettings } from '../../../backend/kernel/config/paths.ts';
@@ -169,8 +165,6 @@ export interface DepsOptions {
 }
 
 export interface DepsFeature extends FeatureDef, DepsResolver {
-  pricing(): VerifiedPricing | undefined;
-  onPricingChanged(fn: () => void): () => void;
   /** Effective `@anthropic-ai/claude-agent-sdk` pin (override -> verified manifest -> compiled CLAUDE_SDK). */
   effectiveClaudeSdk(): NpmTarball;
   /** Effective subscription isolation gate table (override -> verified manifest -> compiled defaults). */
@@ -237,11 +231,9 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
   const pubkeys = o.pubkeys ?? PINNED_MANIFEST_PUBKEYS;
   const offline = Boolean(o.offline);
   const listeners = new Set<() => void>();
-  const pricingListeners = new Set<() => void>();
 
   let ctxRef: FeatureContext | undefined;
   let store: ArtifactStore | undefined;
-  let prices: PricingStore | undefined;
   let overrides: OverridesStore | undefined;
   let cachedCatalog: CachedModelCatalog | undefined;
   let machineSdkStatusProbe = o.machineSdkStatus;
@@ -593,57 +585,6 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
         o.overridesFile !== undefined ? o.overridesFile : settingsFile ? besideSettings(settingsFile, 'deps-overrides') : '';
 
       store = new ArtifactStore({ rootDir: cacheDir, logger: ctx.logger, now, pubkeys });
-      const pricing = (prices = new PricingStore(hubDBBeside(settingsFile, 'settings'), pubkeys, now));
-      const activated = () => {
-        for (const changed of pricingListeners) {
-          try {
-            changed();
-          } catch {
-            ctx.logger('deps: price update listener failed');
-          }
-        }
-      };
-      const updates = new PriceUpdates({
-        store: pricing,
-        offline,
-        fetch: o.fetch,
-        activated,
-        policy: () => ({
-          url: ctx.settings.string(DepsKey.PricesUrl as never).trim(),
-          automatic: ctx.settings.bool(DepsKey.AutoPrices as never),
-        }),
-      });
-      const status = () => ({ ...pricing.status(), ...updates.state() });
-      ctx.api.post('/pricing/check', ctx.mutating('pricing_check'), async (c) => {
-        const info = await updates.check('manual', c.req.raw.signal);
-        c.var.audit.seq = info.sequence;
-        c.header('Cache-Control', 'no-store');
-        return c.json(info);
-      });
-      ctx.api.get('/pricing', (c) => {
-        c.header('Cache-Control', 'no-store');
-        return c.json(status());
-      });
-      ctx.api.post('/pricing/import', ctx.mutating('pricing_import'), jsonBody(publication, { limit: 2 << 20 }), (c) => {
-        const info = pricing.stage(c.req.valid('json'));
-        updates.cancel();
-        c.var.audit.seq = info.sequence;
-        c.header('Cache-Control', 'no-store');
-        return c.json(info);
-      });
-      ctx.api.post(
-        '/pricing/apply',
-        ctx.mutating('pricing_apply'),
-        jsonBody(z.strictObject({ revision: z.union([z.literal('bundled'), z.string().regex(/^[a-f0-9]{64}$/)]) }), { limit: 1024 }),
-        (c) => {
-          const version = pricing.apply(c.req.valid('json').revision);
-          updates.cancel();
-          c.var.audit.version = version;
-          activated();
-          c.header('Cache-Control', 'no-store');
-          return c.json({ version });
-        },
-      );
       overrides = new OverridesStore({ path: overridesFile, logger: ctx.logger, now });
       if (overridesFile) {
         ctx.service('overridesFile', (signal) =>
@@ -707,6 +648,7 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
           }
           const resolved = await resolveClaudeSdkFromRegistry(body.version, {
             registry: o.npmRegistry,
+            offline,
             fetch: o.fetch,
             allowLoopback: o.allowLoopback,
             signal: c.req.raw.signal,
@@ -806,41 +748,8 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
           }
         };
 
-        let priceTimer: ReturnType<typeof setTimeout> | undefined;
-        let generation = 0;
-        const schedule = (delay: number) => {
-          const policy = updates.policy();
-          if (signal.aborted || offline || !policy.automatic || !policy.configured) return;
-          const mine = generation;
-          priceTimer = setTimeout(async () => {
-            if (signal.aborted || generation !== mine) return;
-            try {
-              await updates.check('scheduled', signal);
-            } catch (e) {
-              if (!signal.aborted && generation === mine)
-                ctx.logger('deps: scheduled price check failed (' + (e instanceof Fail ? e.code : 'failed') + ')');
-            }
-            if (generation === mine) {
-              ctx.broadcast({ t: 'changed' });
-              schedule(updates.delay(intervalMs));
-            }
-          }, delay);
-          priceTimer.unref?.();
-        };
-        const resetPrices = () => {
-          generation++;
-          clearTimeout(priceTimer);
-          updates.reset();
-        };
-        schedule(0);
         syncTimer();
         const unsub = ctx.settings.onChange((changes) => {
-          if (!changes.some((ch) => ch.key.startsWith('deps.'))) return;
-          if (changes.some((ch) => ch.key === DepsKey.AutoPrices || ch.key === DepsKey.PricesUrl)) {
-            resetPrices();
-            schedule(0);
-            ctx.broadcast({ t: 'changed' });
-          }
           if (!changes.some((ch) => ch.key === DepsKey.AutoCheck || ch.key === DepsKey.ManifestUrl || ch.key === DepsKey.Channel)) return;
           syncTimer();
           notify();
@@ -852,8 +761,6 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
         });
         unsub();
         disarm();
-        resetPrices();
-        pricing.close();
       });
     },
   });
@@ -876,20 +783,6 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
     },
     effectiveModelCatalog: () => resolveDep('model-catalog').pin,
     artifactDir,
-    onPricingChanged(fn: () => void) {
-      pricingListeners.add(fn);
-      return () => {
-        pricingListeners.delete(fn);
-      };
-    },
-    pricing: () => {
-      try {
-        return prices?.current();
-      } catch {
-        ctxRef?.logger('deps: pricing state unavailable, using bundled prices');
-        return undefined;
-      }
-    },
     status: buildStatus,
     doctor: buildDoctor,
     onChange(fn: () => void): () => void {

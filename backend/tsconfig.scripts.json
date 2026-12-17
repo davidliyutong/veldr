@@ -1,5 +1,11 @@
 {
   "extends": "./tsconfig.base.json",
-  "compilerOptions": { "types": ["bun"] },
+  "compilerOptions": {
+    "types": ["bun"],
+    "paths": {
+      "@workspace/desktop-contract": ["../packages/desktop-contract/src/contract.ts"],
+      "@workspace/desktop-contract/*": ["../packages/desktop-contract/src/*"]
+    }
+  },
   "include": ["scripts", "../scripts/**/*.ts", "../scripts/**/*.mts"]
 }

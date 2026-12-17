@@ -219,6 +219,7 @@ function makeHarness(
     now?: () => number;
     reconnectBaseMs?: number;
     pingIntervalMs?: number;
+    offline?: boolean;
   } = {},
 ) {
   const dir = tempDir('hl-cloud-');
@@ -255,6 +256,7 @@ function makeHarness(
     reconnectBaseMs: opts.reconnectBaseMs ?? 20,
     reconnectMaxMs: 60,
     pingIntervalMs: opts.pingIntervalMs ?? 60_000,
+    offline: opts.offline,
   });
 
   cleanups.push(() => cloud.close());
@@ -1372,5 +1374,37 @@ describe('Cloud QR pairing lifecycle', () => {
     ws2.open();
     ws2.deliver({ type: 'welcome', hubId: h.identity.hubId });
     expect(h.cloud.status().connected).toBe(true);
+  });
+
+  test('offline mode blocks Cloud publishing, pushRelay, login, pairing, and remote logout with zero network calls', async () => {
+    const credFile = join(tempDir('hl-cloud-offline-'), 'hub-cloud.json');
+    saveCloudCredentials(credFile, {
+      url: 'https://cloud.example.com',
+      token: 'hubtok_offline',
+      user: { id: 'u1', username: 'alice', email: null, displayName: null },
+      savedAt: Date.now(),
+    });
+    let fetches = 0;
+    const h = makeHarness({
+      credentialsFile: credFile,
+      offline: true,
+      fetch: async () => {
+        fetches++;
+        return jsonRes({ ok: true });
+      },
+    });
+    await h.cloud.reconcile({ url: 'https://cloud.example.com', publish: true, locked: false, endpoints: {} });
+    expect(h.cloud.status()).toMatchObject({ signedIn: true, published: false, connected: false });
+    expect(h.cloud.pushRelay()).toBeNull();
+    expect(h.sockets).toHaveLength(0);
+    await expect(h.cloud.startLogin()).rejects.toMatchObject({ code: 'offline' });
+    await expect(h.cloud.startCloudPair()).rejects.toMatchObject({ code: 'offline' });
+    await expect(h.cloud.getCloudPair('s1')).rejects.toMatchObject({ code: 'offline' });
+    await expect(h.cloud.confirmCloudPair('s1')).rejects.toMatchObject({ code: 'offline' });
+    // Local logout still clears credentials without touching network
+    await h.cloud.logout();
+    expect(h.cloud.status().signedIn).toBe(false);
+    expect(fetches).toBe(0);
+    expect(h.sockets).toHaveLength(0);
   });
 });

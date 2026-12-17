@@ -591,7 +591,7 @@ async function fetchRefused(url: string): Promise<boolean> {
       await vaultPanel.getByRole('textbox', { name: 'New passphrase' }).fill('askpass vault passphrase');
       await vaultPanel.getByRole('textbox', { name: 'Repeat the passphrase' }).fill('askpass vault passphrase');
       await vaultPanel.getByRole('button', { name: 'Create Vault' }).click();
-      await expect(vaultPanel).toContainText('Unlocked on this page', { timeout: 15_000 });
+      await expect(vaultPanel).toContainText('Unlocked', { timeout: 15_000 });
 
       // 2. Add the password-only SSH machine on the Desktop built-in Hub.
       const added = await desktop.api<{ id: string }>('POST', '/api/machines', { target: alias, label: 'pwd-box' });

@@ -37,20 +37,30 @@ export function ChatUsageItem() {
   const focused = useFocusedChat();
   const usage = useChats((s) => (focused ? s.live[liveKey(focused.m, focused.chat)]?.usage : undefined));
   const usageOn = usePluginOn('usage');
+  const pricingOn = usePluginOn('pricing');
   if (!focused || !usage) return null;
-  const cost = usage.cost ? formatCost(usage.cost, locale) : undefined;
+  const cost = pricingOn && usage.cost ? formatCost(usage.cost, locale) : undefined;
   const pct = contextPercent(usage);
-  if (cost === undefined && pct === undefined) return null;
-  const parts = [cost, pct !== undefined ? t('chat.usage.context', { pct: Math.round(pct) }) : undefined].filter((x): x is string => !!x);
+  const tokenPart =
+    pct !== undefined
+      ? t('chat.usage.context', { pct: Math.round(pct) })
+      : usage.used > 0
+        ? t('conversation.usage.tokens', { n: formatTokens(usage.used) })
+        : undefined;
+  if (cost === undefined && tokenPart === undefined) return null;
+  const parts = [cost, tokenPart].filter((x): x is string => !!x);
+  const cardCost = cost ?? t('chat.usage.costUnknown');
   const agent = agentName(focused.kind);
   const Icon = focused.kind ? kindIcon(focused.kind) : undefined;
   const label = t('chat.usage.label', { agent, usage: parts.join(', ') });
   const context =
-    pct === undefined
-      ? undefined
-      : usage.size > 0
+    pct !== undefined
+      ? usage.size > 0
         ? t('chat.usage.contextOf', { used: formatTokens(usage.used), size: formatTokens(usage.size), pct: Math.round(pct) })
-        : t('chat.usage.context', { pct: Math.round(pct) });
+        : t('chat.usage.context', { pct: Math.round(pct) })
+      : usage.used > 0
+        ? t('conversation.usage.tokens', { n: formatTokens(usage.used) })
+        : undefined;
   return (
     <HoverCard
       label={t('chat.usage.title')}
@@ -64,12 +74,8 @@ export function ChatUsageItem() {
       onPinAsPanel={usageOn ? () => showPanel('usage') : undefined}
       content={
         <dl className="chat-usage-facts" data-chat-usage-card="">
-          {cost !== undefined && (
-            <>
-              <dt>{t('chat.usage.cost')}</dt>
-              <dd>{cost}</dd>
-            </>
-          )}
+          <dt>{t('chat.usage.cost')}</dt>
+          <dd>{cardCost}</dd>
           {context !== undefined && (
             <>
               <dt>{t('chat.usage.contextWindow')}</dt>

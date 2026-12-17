@@ -4,16 +4,24 @@
 // portal shows it (main.tsx), and again when the user picks another, so the
 // kit's words and the portal's are always one language.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { loadLocale as loadKitLocale, setLocale as setKitLocale } from '@workspace/ui/kit';
+import { loadLocale as loadKitLocale, setLocale as setKitLocale, translate as translateKit, type KitKey } from '@workspace/ui/kit';
 import { ApiError } from '../api/client.ts';
 import { storage } from '../brand.ts';
-import { en, type MessageKey, type Messages } from './en.ts';
+import { en, type PortalMessageKey, type Messages } from './en.ts';
 import { zhCN } from './zh-CN.ts';
 
-import { isLocale, systemLocale, formatMessage, type Locale } from '@workspace/ui/locale';
-export { systemLocale, localeName, locales as LOCALES, detectLocale, type Locale } from '@workspace/ui/locale';
-/** What the user chose: a language, or the browser's ('auto'). */
-export type LanguageChoice = 'auto' | Locale;
+import { isLocale, resolveLocale, formatMessage, type LanguageChoice, type Locale } from '@workspace/ui/locale';
+export {
+  systemLocale,
+  localeName,
+  locales as LOCALES,
+  detectLocale,
+  resolveLocale,
+  type LanguageChoice,
+  type Locale,
+} from '@workspace/ui/locale';
+
+export type MessageKey = PortalMessageKey | KitKey;
 
 const dicts: Record<Locale, Messages> = {
   en,
@@ -26,8 +34,6 @@ export function readLanguageChoice(): LanguageChoice {
   return isLocale(saved) ? saved : 'auto';
 }
 
-export const resolveLocale = (choice: LanguageChoice): Locale => (choice === 'auto' ? systemLocale() : choice);
-
 /** Loads the kit's messages of the language this browser shows and gives
  * that language (main.tsx, before the first paint). */
 export async function bootLocale(): Promise<Locale> {
@@ -36,7 +42,8 @@ export async function bootLocale(): Promise<Locale> {
 }
 
 export function translate(locale: Locale, key: MessageKey, vars?: Record<string, string | number>): string {
-  return formatMessage(dicts[locale][key] ?? en[key], vars);
+  if (key in dicts[locale]) return formatMessage(dicts[locale][key as PortalMessageKey] ?? en[key as PortalMessageKey], vars);
+  return translateKit(locale, key as KitKey, vars);
 }
 
 export function formatErrorMessage(locale: Locale, err: unknown): string {
@@ -118,4 +125,4 @@ export function useI18n(): I18nContextValue {
   return ctx;
 }
 
-export type { MessageKey, Messages };
+export type { PortalMessageKey, Messages };

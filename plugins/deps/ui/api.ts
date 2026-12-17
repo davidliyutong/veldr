@@ -1,7 +1,7 @@
 // Typed HTTP client for Hub managed external dependency endpoints (/api/p/deps/*).
 import { shareResident, type ResidentInstaller } from '@host/resident';
 import { registerCoreMessages } from '@host/registry';
-import { ApiError, answer, jsonInit, request } from '@host/http';
+import { answer, jsonInit, request } from '@host/http';
 import { onReconnect } from '@host/reconnect';
 
 export type DepsChannel = 'pinned' | 'stable' | 'beta';
@@ -225,54 +225,3 @@ export const installMessages: ResidentInstaller = (plan) => {
     if (data && typeof data === 'object' && (data as { t?: unknown }).t === 'changed') notifyDepsChanged();
   });
 };
-
-export interface PriceRevision {
-  sequence: number;
-  verifiedAt: string;
-  expiresAt: string;
-  sha256: string;
-  version: string;
-  revision: string;
-  signer: string;
-}
-export interface PricingStatus {
-  unavailable?: { active: boolean; available: boolean };
-  attemptedAt?: string;
-  checkedAt?: string;
-  failure?: string;
-  automatic?: boolean;
-  configured?: boolean;
-  offline?: boolean;
-  version: string;
-  bundled: string;
-  active?: PriceRevision;
-  available?: PriceRevision;
-  stale: boolean;
-}
-
-export async function pricingStatus(signal: AbortSignal) {
-  const status = await answer<PricingStatus>(await request('/api/p/deps/pricing', { signal }));
-  const digest = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
-  if (
-    !status ||
-    (status.unavailable !== undefined &&
-      (typeof status.unavailable?.active !== 'boolean' || typeof status.unavailable?.available !== 'boolean')) ||
-    !digest(status.version) ||
-    !digest(status.bundled) ||
-    [status.active, status.available].some(
-      (row) => row && (!digest(row.version) || !digest(row.revision) || !Number.isSafeInteger(row.sequence)),
-    )
-  )
-    throw new ApiError('invalid_result');
-  return status;
-}
-export async function stagePricing(raw: string, signature: string, signal: AbortSignal) {
-  return answer<PriceRevision>(await request('/api/p/deps/pricing/import', { ...jsonInit('POST', { raw, signature }), signal }));
-}
-export async function applyPricing(revision: string, signal: AbortSignal) {
-  return answer<{ version: string }>(await request('/api/p/deps/pricing/apply', { ...jsonInit('POST', { revision }), signal }));
-}
-
-export async function checkPricing(signal: AbortSignal) {
-  return answer<PriceRevision>(await request('/api/p/deps/pricing/check', { method: 'POST', signal }));
-}

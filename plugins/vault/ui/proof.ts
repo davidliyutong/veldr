@@ -1,25 +1,18 @@
-// The vault's authenticators from the page's side (the hub's model is in
-// plugins/vault): a proof is the user's word, made by
-// the desktop app's system prompt or by a WebAuthn credential, that stands
-// for the passphrase while the vault is unlocked. The hub issues a nonce
-// for one purpose, the page has it signed, and the hub checks it. A
-// locked vault has forgotten its key: an authenticator unlocks it only
-// with an unlock entry, the key wrapped under what the authenticator alone
-// gives (the desktop app's Secure Enclave or Windows Hello key, which the
-// app answers sealed for the hub; a credential's PRF output), and only
-// within vault.passphraseDays of the passphrase.
+// The vault's biometric/WebAuthn authenticators from the page's side (the
+// hub's model is in plugins/vault/hub): a locked vault has forgotten its key,
+// so an authenticator unlocks it using an unlock entry that keeps the master
+// key wrapped under what the authenticator alone produces (the desktop app's
+// Secure Enclave or Windows Hello key, sealed in a relay for the hub; or a
+// WebAuthn credential's PRF output), within vault.passphraseDays of the
+// passphrase.
 import { APP_NAME } from '@workspace/client-core/brand';
 import { host, type VaultVerifyUser } from '@host/desktop';
 import {
   addAuthenticator,
-  openSessionWithUnlock,
+  unlockVaultWithEntry,
   vaultApi,
-  VaultCode,
   VaultError,
-  type DesktopProof,
-  type Proof,
   type ProofChallenge,
-  type ProofPurpose,
   type VaultGuard,
   type VaultUnlock,
   type WebAuthnProof,
@@ -56,12 +49,10 @@ function browserCan(): boolean {
   return window.isSecureContext && typeof PublicKeyCredential !== 'undefined' && !!navigator.credentials;
 }
 
-/** What this page can do with WebAuthn credentials (the page is the
- * desktop app's, at a `.localhost` name, never an IP address):
+/** What this page can do with WebAuthn credentials:
  * - 'unavailable': the page or the connection has no WebAuthn;
  * - 'untrusted': the hub does not vouch for this origin, so a credential
- *   is neither added nor taken here (another program may answer on a
- *   localhost address, and its page would collect the user's touch);
+ *   is neither added nor taken here;
  * - 'ready': credentials can be added and used from this origin. */
 export function webauthnState(guard?: VaultGuard | null): WebAuthnState {
   if (!browserCan()) return 'unavailable';
@@ -72,22 +63,6 @@ export function webauthnState(guard?: VaultGuard | null): WebAuthnState {
  * call, not at load, which is also what lets a test supply one. */
 export function verifyUser(): VaultVerifyUser | undefined {
   return host().vault.verifyUser;
-}
-
-export interface Ways {
-  /** The app's own prompt. */
-  desktop: boolean;
-  /** A WebAuthn credential added from this page's origin. */
-  webauthn: boolean;
-}
-
-/** Which proofs this page can make now. */
-export function ways(guard?: VaultGuard | null): Ways {
-  const list = guard?.authenticators ?? [];
-  return {
-    desktop: !!guard?.desktop && !!verifyUser() && list.some((a) => a.kind === 'desktop'),
-    webauthn: webauthnState(guard) === 'ready' && list.some((a) => a.kind === 'webauthn' && a.origin === location.origin),
-  };
 }
 
 /** How this page can unlock a locked vault without the passphrase. */
@@ -109,7 +84,7 @@ export function unlockWays(u: VaultUnlock | undefined, canUnlock: boolean, now =
   return { desktop: desktop as UnlockWays['desktop'], prf: u.ways.includes('prf') && browserCan() };
 }
 
-// ---- making a proof ----
+// ---- WebAuthn assertion helper ----
 
 const cancelled = (e: unknown) => e instanceof DOMException && (e.name === 'NotAllowedError' || e.name === 'AbortError');
 
@@ -134,7 +109,7 @@ function assertionProof(nonce: string, cred: Credential | null): WebAuthnProof {
 async function webauthnAssert(
   ch: ProofChallenge,
   ids: string[],
-  prf?: Record<string, string>,
+  prf: Record<string, string>,
 ): Promise<{ proof: WebAuthnProof; output?: string } | null> {
   try {
     const cred = await navigator.credentials.get({
@@ -144,15 +119,12 @@ async function webauthnAssert(
         allowCredentials: ids.map((id) => ({ type: 'public-key' as const, id: b64urlDecode(id) })),
         userVerification: 'required',
         timeout: ch.ttl * 1000,
-        ...(prf && {
-          extensions: {
-            prf: { evalByCredential: Object.fromEntries(Object.entries(prf).map(([id, salt]) => [id, { first: b64urlDecode(salt) }])) },
-          },
-        }),
+        extensions: {
+          prf: { evalByCredential: Object.fromEntries(Object.entries(prf).map(([id, salt]) => [id, { first: b64urlDecode(salt) }])) },
+        },
       },
     });
     const proof = assertionProof(ch.nonce, cred);
-    if (!prf) return { proof };
     const first = (cred as PublicKeyCredential).getClientExtensionResults?.().prf?.results?.first;
     const bytes = first ? bytesOf(first) : undefined;
     const output = bytes ? b64urlEncode(bytes) : undefined;
@@ -162,29 +134,6 @@ async function webauthnAssert(
     if (cancelled(e)) return null;
     throw e instanceof VaultError ? e : failed();
   }
-}
-
-async function webauthnGet(ch: ProofChallenge, ids: string[]): Promise<WebAuthnProof | null> {
-  return (await webauthnAssert(ch, ids))?.proof ?? null;
-}
-
-async function desktopMac(nonce: string): Promise<DesktopProof | null> {
-  try {
-    const mac = await verifyUser()?.prove(nonce);
-    return mac ? { nonce, mac } : null;
-  } catch {
-    throw failed();
-  }
-}
-
-/** Asks the hub for a nonce for the purpose and has it proved: by the
- * desktop prompt when the app has one on, else by a WebAuthn credential of
- * this origin (the hub lists only those). Null when the user did not confirm. */
-export async function prove(purpose: ProofPurpose): Promise<Proof | null> {
-  const ch = await vaultApi.proof(purpose);
-  if (ch.desktop && verifyUser()) return desktopMac(ch.nonce);
-  if (browserCan() && ch.credentials.length) return webauthnGet(ch, ch.credentials);
-  throw new VaultError(VaultCode.Proof);
 }
 
 // ---- unlocking a locked vault ----
@@ -204,7 +153,7 @@ export async function unlockWithDesktop(): Promise<boolean> {
   }
   if (r === 'none') throw new VaultError('unlock_stale');
   if (!r) return false;
-  await openSessionWithUnlock({ nonce: ch.nonce, id: r.id, relay: r.relay });
+  await unlockVaultWithEntry({ nonce: ch.nonce, id: r.id, relay: r.relay });
   return true;
 }
 
@@ -227,7 +176,7 @@ export async function unlockWithPrf(): Promise<boolean> {
     authenticatorData: p.authenticatorData,
     signature: p.signature,
   };
-  await openSessionWithUnlock({ nonce: ch.nonce, prf: { credential: p.credential, output: got.output }, assertion });
+  await unlockVaultWithEntry({ nonce: ch.nonce, prf: { credential: p.credential, output: got.output }, assertion });
   return true;
 }
 
@@ -286,10 +235,10 @@ export async function registerWebAuthn(label: string, passphrase: string): Promi
   }
 }
 
-/** Turns the desktop app's prompt on: the user answers it once for the
- * hub's nonce, and the app makes this install's unlock key, which it
- * hands the hub sealed (the relay). False when the user did not confirm
- * or the key could not be made. */
+/** Turns the desktop app's biometric unlock on: the user answers the system
+ * prompt once for the hub's nonce, and the app makes this install's unlock
+ * key, which it hands the hub sealed (the relay). False when the user did
+ * not confirm or the key could not be made. */
 export async function registerDesktop(label: string, passphrase: string): Promise<boolean> {
   const ch = await vaultApi.proof({ for: 'register' });
   let r;
@@ -301,54 +250,4 @@ export async function registerDesktop(label: string, passphrase: string): Promis
   if (!r) return false;
   await addAuthenticator({ kind: 'desktop', label, passphrase, nonce: ch.nonce, mac: r.mac, relay: r.relay });
   return true;
-}
-
-// ---- a proof or the passphrase for one action ----
-
-/** What goes with an action where every Allow is verified. */
-export type Fresh = { proof: Proof } | { passphrase: string };
-
-export type FreshResult<T> =
-  | { done: true; value: T }
-  /** The user did not confirm the proof. */
-  | { done: false; reason: 'cancelled' }
-  /** No proof can be made here: the passphrase is needed. */
-  | { done: false; reason: 'passphrase' };
-
-/** Runs send for an action of the vault that, where every Allow is
- * verified, needs the user's word made for it (purpose): a proof when the
- * page can make one, else the passphrase given. `needed` is what the page
- * knows of the rule; a hub that refuses with vault_proof anyway (the rule
- * was turned on elsewhere) gets the same. A proof the hub refuses, or a
- * wrong passphrase, is thrown for the caller to say. */
-export async function withFresh<T>(o: {
-  guard?: VaultGuard | null;
-  purpose: ProofPurpose;
-  needed: boolean;
-  passphrase?: string;
-  send: (fresh?: Fresh) => Promise<T>;
-}): Promise<FreshResult<T>> {
-  const make = async (): Promise<Fresh | 'passphrase' | null> => {
-    if (o.passphrase) return { passphrase: o.passphrase };
-    const w = ways(o.guard);
-    if (!w.desktop && !w.webauthn) return 'passphrase';
-    const proof = await prove(o.purpose);
-    return proof ? { proof } : null;
-  };
-  const sent = async (f: Fresh | undefined): Promise<FreshResult<T>> => ({ done: true, value: await o.send(f) });
-  if (o.needed || o.passphrase) {
-    const f = await make();
-    if (f === null) return { done: false, reason: 'cancelled' };
-    if (f === 'passphrase') return { done: false, reason: 'passphrase' };
-    return sent(f);
-  }
-  try {
-    return await sent(undefined);
-  } catch (e) {
-    if (!(e instanceof VaultError && e.code === VaultCode.Proof)) throw e;
-    const f = await make();
-    if (f === null) return { done: false, reason: 'cancelled' };
-    if (f === 'passphrase') return { done: false, reason: 'passphrase' };
-    return sent(f);
-  }
 }

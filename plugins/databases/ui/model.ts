@@ -4,13 +4,20 @@
 // rows a page shows.
 import type { MatchRange } from '@workspace/ui/match';
 import {
+  ColumnWriteMode,
   DEFAULT_PORTS,
   Engine,
+  isBsonScalarTag,
   isBytesValue,
   isObjectIdValue,
   isTruncatedCell,
+  parseCellInput,
+  toOriginalRef,
+  valueToInput,
   type CreateConnectionBody,
+  type DbColumn,
   type DbConnectionSummary,
+  type DbEngine,
   type DbObject,
   type QueryRowsResult,
   type RemoteEngine,
@@ -95,18 +102,20 @@ export function updateBody(f: ConnFormState): UpdateConnectionBody {
   return { ...commonBody(f), ...(f.clearPassword ? { password: null } : f.password ? { password: f.password } : {}) };
 }
 
-export interface RowField {
-  text: string;
-  isNull: boolean;
-  /** Present while the cell is still truncated (read-only until full value is loaded). */
-  truncated?: Pick<TruncatedCellValue, 'byteLength' | 'sha256' | 'preview'>;
-  /** True while fetching the full cell value from the hub/node. */
-  loadingFull?: boolean;
-  /** Baseline full value loaded on demand, used to detect whether the user modified it. */
-  loadedValue?: unknown;
-  /** True once a truncated cell's full value has been loaded (distinguishes undefined/null loaded values). */
-  loaded?: boolean;
-}
+/** Whether a column is generated / non-assignable by the client. */
+export const isReadOnlyColumn = (c: DbColumn): boolean => Boolean(c.generated || c.writeMode === ColumnWriteMode.ReadOnly);
+
+/** Mutually exclusive states of a field in the row editor. */
+export type RowField =
+  | { kind: 'plain'; text: string; isNull: boolean }
+  | {
+      kind: 'truncated';
+      text: string;
+      isNull: false;
+      truncated: Pick<TruncatedCellValue, 'byteLength' | 'sha256' | 'preview'>;
+      loadingFull: boolean;
+    }
+  | { kind: 'loaded'; text: string; isNull: boolean; loadedValue: unknown };
 
 /** What the row dialog does: add a row, or change one. */
 export const EditorMode = {
@@ -115,11 +124,127 @@ export const EditorMode = {
 } as const;
 export type EditorMode = (typeof EditorMode)[keyof typeof EditorMode];
 
-export interface RowEditorState {
-  mode: EditorMode;
-  original?: Record<string, unknown>;
-  key?: Record<string, unknown>;
+export type InsertEditorState = {
+  /** Monotonic per-open identifier so reloading or switching rows resets dirty baseline & aborts late fetches. */
+  id: number;
+  mode: typeof EditorMode.Insert;
   fields: Record<string, RowField>;
+};
+
+export type EditEditorState = {
+  id: number;
+  mode: typeof EditorMode.Edit;
+  original: Record<string, unknown>;
+  key: Record<string, unknown>;
+  fields: Record<string, RowField>;
+};
+
+export type RowEditorState = InsertEditorState | EditEditorState;
+
+export function openInsertEditorState(id: number, columns: readonly DbColumn[]): InsertEditorState {
+  const fields: Record<string, RowField> = {};
+  for (const c of columns) {
+    if (isReadOnlyColumn(c)) continue;
+    fields[c.name] = { kind: 'plain', text: '', isNull: c.nullable };
+  }
+  return { id, mode: EditorMode.Insert, fields };
+}
+
+export function openEditEditorState(
+  id: number,
+  columns: readonly DbColumn[],
+  row: Record<string, unknown>,
+  primaryKeys: readonly string[],
+): EditEditorState {
+  const fields: Record<string, RowField> = {};
+  for (const c of columns) {
+    if (isReadOnlyColumn(c)) continue;
+    const v = row[c.name];
+    if (isTruncatedCell(v)) {
+      fields[c.name] = {
+        kind: 'truncated',
+        text: v.preview,
+        isNull: false,
+        truncated: { byteLength: v.byteLength, sha256: v.sha256, preview: v.preview },
+        loadingFull: false,
+      };
+    } else {
+      fields[c.name] = { kind: 'plain', text: valueToInput(v), isNull: v === null || v === undefined };
+    }
+  }
+  return {
+    id,
+    mode: EditorMode.Edit,
+    original: toOriginalRef(row),
+    key: extractKey(row, primaryKeys),
+    fields,
+  };
+}
+
+export function updateEditorField(
+  state: RowEditorState | null,
+  openId: number,
+  column: string,
+  patch: { text: string; isNull: boolean },
+): RowEditorState | null {
+  if (!state || state.id !== openId) return state;
+  const cur = state.fields[column];
+  if (cur?.kind === 'truncated') return state;
+  const next: RowField =
+    cur?.kind === 'loaded'
+      ? { kind: 'loaded', text: patch.text, isNull: patch.isNull, loadedValue: cur.loadedValue }
+      : { kind: 'plain', text: patch.text, isNull: patch.isNull };
+  return { ...state, fields: { ...state.fields, [column]: next } };
+}
+
+export function startFieldLoad(state: RowEditorState | null, openId: number, column: string): RowEditorState | null {
+  if (!state || state.id !== openId) return state;
+  const cur = state.fields[column];
+  if (!cur || cur.kind !== 'truncated' || cur.loadingFull) return state;
+  return { ...state, fields: { ...state.fields, [column]: { ...cur, loadingFull: true } } };
+}
+
+export function completeFieldLoad(state: RowEditorState | null, openId: number, column: string, value: unknown): RowEditorState | null {
+  if (!state || state.id !== openId) return state;
+  const cur = state.fields[column];
+  if (!cur || cur.kind !== 'truncated') return state;
+  return {
+    ...state,
+    fields: {
+      ...state.fields,
+      [column]: {
+        kind: 'loaded',
+        text: valueToInput(value),
+        isNull: value === null || value === undefined,
+        loadedValue: value,
+      },
+    },
+  };
+}
+
+export function failFieldLoad(state: RowEditorState | null, openId: number, column: string): RowEditorState | null {
+  if (!state || state.id !== openId) return state;
+  const cur = state.fields[column];
+  if (!cur || cur.kind !== 'truncated' || !cur.loadingFull) return state;
+  return { ...state, fields: { ...state.fields, [column]: { ...cur, loadingFull: false } } };
+}
+
+/** Computes ONLY the edited columns for an update request, leaving untouched,
+ * read-only and still-truncated columns out of `changes`. */
+export function diffEditorChanges(state: EditEditorState, columns: readonly DbColumn[], engine: DbEngine): Record<string, unknown> {
+  const changes: Record<string, unknown> = {};
+  for (const c of columns) {
+    if (isReadOnlyColumn(c)) continue;
+    const f = state.fields[c.name];
+    if (!f || f.kind === 'truncated') continue;
+    const origVal = f.kind === 'loaded' ? (f.loadedValue ?? null) : (state.original[c.name] ?? null);
+    if (f.isNull === (origVal === null) && (f.isNull || f.text === valueToInput(origVal))) continue;
+    const nextVal = parseCellInput(f.text, c.type, f.isNull, engine, origVal);
+    if (JSON.stringify(nextVal) !== JSON.stringify(origVal)) {
+      changes[c.name] = nextVal;
+    }
+  }
+  return changes;
 }
 
 /** A save or delete refused as the row changed meanwhile: the row as it
@@ -213,7 +338,7 @@ export function cellKind(v: unknown): CellKind {
   if (v === null || v === undefined) return CellKind.Null;
   if (isTruncatedCell(v)) return CellKind.Truncated;
   if (isBytesValue(v)) return CellKind.Bytes;
-  if (typeof v !== 'object' || isObjectIdValue(v)) return CellKind.Value;
+  if (typeof v !== 'object' || isObjectIdValue(v) || isBsonScalarTag(v)) return CellKind.Value;
   return CellKind.Object;
 }
 

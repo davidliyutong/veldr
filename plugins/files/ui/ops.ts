@@ -47,7 +47,7 @@ import { isMac, keyLabel } from '@workspace/input/keys';
 import { renameKeyHint } from '@host/rowKeys';
 import * as L from '@host/layout';
 import { terms } from '@host/terminals';
-import { captureWrite, writeClaims } from '@host/writeContext';
+import { captureMachine, captureWrite, writeClaims } from '@host/writeContext';
 import { useStore, type ToastKind } from '@host/windowState';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
 import { copyWithFeedback, undoToast } from '@workspace/ui';
@@ -129,6 +129,15 @@ import {
 
 const toast = (msg: string, kind: ToastKind = 'error') => useStore.getState().toast(msg, undefined, undefined, kind);
 const mod = isMac ? 'cmd' : 'ctrl';
+
+/** Captures window write authority plus the destination (and optional source)
+ * machine identity across confirmation dialogs and context menus. */
+function captureTargetWrite(m: string, from?: string): () => boolean {
+  const write = captureWrite();
+  const dest = captureMachine(m);
+  const src = from && from !== m ? captureMachine(from) : undefined;
+  return () => write() && dest() && (!src || src());
+}
 /** The keys the tree takes, as menus show them. */
 export const treeKeys = {
   cut: () => keyLabel(`${mod}+x`),
@@ -514,6 +523,7 @@ export async function trash(m: string, paths: string[]) {
   paths = topmost(paths);
   if (!paths.length) return;
   const tree = activeTree();
+  const permitted = captureTargetWrite(m);
   if (settingValue('files.confirmTrash') === true) {
     const what = paths.length === 1 ? baseName(paths[0]) : t('files.items', { n: paths.length });
     const ok = await confirmOrStopAsking({
@@ -523,7 +533,7 @@ export async function trash(m: string, paths: string[]) {
       message: t('files.confirm.trash', { what }),
       confirm: t('files.trash'),
     });
-    if (!ok) return;
+    if (!ok || !permitted()) return;
   }
   let r: Result;
   try {
@@ -588,6 +598,7 @@ async function untrash(m: string, trashed: ReadonlyArray<readonly [string, strin
 export async function remove(m: string, paths: string[], why?: string) {
   paths = topmost(paths);
   if (!paths.length) return;
+  const permitted = captureTargetWrite(m);
   const what = paths.length === 1 ? baseName(paths[0]) : t('files.items', { n: paths.length });
   const ok = await confirmDialog({
     title: t('files.confirm.deleteTitle'),
@@ -595,7 +606,7 @@ export async function remove(m: string, paths: string[], why?: string) {
     confirm: t('files.delete'),
     danger: true,
   });
-  if (!ok) return;
+  if (!ok || !permitted()) return;
   await attempt(m, () =>
     busy(
       () => t('files.busy.remove', { what: whatOf(paths) }),
@@ -757,7 +768,7 @@ async function clearPlaces(
  * when it failed or was cancelled. */
 async function placeInto(m: string, paths: string[], dir: string, copy: boolean): Promise<Set<string> | undefined> {
   const tree = activeTree();
-  const permitted = captureWrite();
+  const permitted = captureTargetWrite(m);
   if (!permitted()) return;
   const placing = await askPlacing(m, paths, dir, copy);
   if (!placing || !permitted()) return undefined;
@@ -1171,7 +1182,7 @@ function treeMenu(m: string, paths: string[], isDir: (p: string) => boolean, el?
   if (clipboard) {
     // Another machine's are copied over.
     const label = clipboard.m === m ? t('files.paste') : t('files.pasteFrom', { machine: machineName(clipboard.m) });
-    const permitted = captureWrite();
+    const permitted = captureTargetWrite(m, clipboard.m);
     out.push({
       label,
       hint: treeKeys.paste(),

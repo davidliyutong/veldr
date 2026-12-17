@@ -105,9 +105,31 @@ exit 0
   };
 
   for (const tc of [
-    { name: 'curl', help: '', want: ['-q', '-fsSL', '--retry', '2', '--proto', '=http,https', '--proto-redir', '=http,https', '-o'] },
-    { name: 'wget', help: '       --no-config               do not read any config file', want: ['--no-config', '-q', '-O'] },
-    { name: 'wget', help: 'BusyBox v1.36.1 multi-call binary.', want: ['-q', '-O'] },
+    {
+      name: 'curl',
+      help: '',
+      want: [
+        '-q',
+        '-fsSL',
+        '--retry',
+        '2',
+        '--max-redirs',
+        '5',
+        '--connect-timeout',
+        '10',
+        '--proto',
+        '=https',
+        '--proto-redir',
+        '=https',
+        '-o',
+      ],
+    },
+    {
+      name: 'wget',
+      help: '       --no-config               do not read any config file',
+      want: ['--no-config', '--max-redirect=5', '-t', '3', '-q', '-T', '10', '-O'],
+    },
+    { name: 'wget', help: 'BusyBox v1.36.1 multi-call binary.', want: ['-q', '-T', '10', '-O'] },
   ])
     extended(`${tc.name} ${tc.help ? `(${tc.help.trim().split(' ')[0]})` : ''} is given no configuration`.trim(), async () => {
       const { dir, log } = standIn(tc.name, tc.help);
@@ -167,5 +189,23 @@ exit 0
     expect(msg).toContain('download https://mirror.example/npm/x.tgz: exit status 22');
     expect(msg).toContain('https://mirror.example/a');
     expect(msg).not.toMatch(/s3cret|t0ken/);
+  });
+
+  test('proxy env passed to curl/wget always preserves loopback NO_PROXY exclusions and pins https redirects', async () => {
+    const { dir, log } = standIn('curl', '');
+    const home = tempDir();
+    await run(home, 'https://mirror.example/npm/x.tgz', {
+      HOME: home,
+      PATH: dir,
+      HTTPS_PROXY: 'http://corp.proxy:3128',
+      NO_PROXY: 'corp.internal',
+    });
+    const argv = readFileSync(`${log}.argv`, 'utf8').trim().split('\n');
+    expect(argv).toContain('--proto');
+    expect(argv[argv.indexOf('--proto') + 1]).toBe('=https');
+    expect(argv[argv.indexOf('--proto-redir') + 1]).toBe('=https');
+    const env = readFileSync(`${log}.env`, 'utf8');
+    expect(env).toContain('NO_PROXY=corp.internal,localhost,.localhost,127.0.0.1,::1');
+    expect(env).toContain('no_proxy=corp.internal,localhost,.localhost,127.0.0.1,::1');
   });
 });

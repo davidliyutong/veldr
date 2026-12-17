@@ -2,7 +2,8 @@ import { fileCopyUri, normalizePosix, workingCopies, workingCopyState, type Work
 
 export interface GitIndexBaseline {
   exists: boolean;
-  oid: string;
+  /** Undefined when an older node omitted index identity fields. */
+  oid?: string;
   mode?: '100644' | '100755' | '120000';
   size: number;
   binary?: boolean;

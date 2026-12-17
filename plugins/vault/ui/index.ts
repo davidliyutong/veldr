@@ -1,13 +1,12 @@
 // The variable vault (docs/features/30-variable-vault.md): environment
 // variables kept encrypted on the hub host, which coding agents on the
 // machines read through an MCP server. Its panel in the right sidebar, and
-// the approval prompts and the file dialogs (export, import) on every page:
-// openVaultExport() and openVaultImport() open them from anywhere.
+// the file dialogs (export, import) on every page: openVaultExport() and
+// openVaultImport() open them from anywhere.
 import type { PluginDef } from '@host/contributions';
 import { manifestBase } from '@host/manifest';
 import { onBeforeTerminalLaunch } from '@host/terminals';
 import { WorkspaceEnvService } from '@host/services';
-import { VaultApprovals } from './Approvals';
 import { vaultManifest } from './manifest';
 import { VaultSettingsExtra } from './SettingsExtra';
 import { VaultDialogs } from './Transfer';
@@ -24,10 +23,7 @@ export const vaultPlugin: PluginDef = {
     onBeforeTerminalLaunch(ctx, warnBeforeLaunch);
   },
   panels: [{ ...vaultManifest.panels[0], component: VaultPanel }],
-  overlays: [
-    { ...vaultManifest.overlays[0], component: VaultApprovals },
-    { ...vaultManifest.overlays[1], component: VaultDialogs },
-  ],
+  overlays: [{ ...vaultManifest.overlays[0], component: VaultDialogs }],
   workspaceDialogSections: [{ ...vaultManifest.workspaceDialogSections[0], component: VaultWorkspaceSection }],
   workspaceIndicator: vaultWorkspaceIndicator,
 };

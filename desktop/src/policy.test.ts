@@ -1,7 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { NAME, SLUG } from '../../backend/shared/lib/brand';
-import { CONTRACT_LIMITS, HOST_ENDPOINT_LIST, HOST_ENDPOINTS, type HostMode, type HostPlatform } from '@workspace/desktop-contract';
+import {
+  CONTRACT_LIMITS,
+  HOST_ENDPOINT_LIST,
+  HOST_ENDPOINTS,
+  type EndpointSpec,
+  type HostMode,
+  type HostPlatform,
+} from '@workspace/desktop-contract';
+import {
+  ALL_MODES,
+  LOCAL_ONLY,
+  MAC_ONLY,
+  MAIN_ONLY,
+  booleanSchema,
+  intRangeSchema,
+  voidSchema,
+} from '@workspace/desktop-contract/contract/schema';
 import { channels } from './bridge';
 import {
   createIpcRouter,
@@ -751,4 +767,106 @@ test('createIpcRouter guards ipcMain listeners, rejects unlisted/duplicate regis
     else if (ep.kind === 'send') router.on(ep.name as never, () => {});
   }
   assert.deepEqual(router.missingEndpoints(), []);
+});
+
+test('plugin IPC endpoints share main-process validation, scope registration per plugin, and track installed plugins only', async () => {
+  const sampleEndpoints = {
+    ping: {
+      name: 'sample.ping',
+      channel: 'desktop:plugin:sample:ping',
+      kind: 'call',
+      windows: MAIN_ONLY,
+      modes: LOCAL_ONLY,
+      platforms: MAC_ONLY,
+      params: intRangeSchema(1, 10),
+      result: booleanSchema,
+      fallback: false,
+    },
+    stop: {
+      name: 'sample.stop',
+      channel: 'desktop:plugin:sample:stop',
+      kind: 'send',
+      windows: MAIN_ONLY,
+      modes: ALL_MODES,
+      params: voidSchema,
+    },
+  } as const satisfies Record<string, EndpointSpec<unknown, unknown>>;
+
+  const makeRouter = (
+    opts: { mode?: HostMode; platform?: HostPlatform } = {},
+    plugins: Record<string, Record<string, EndpointSpec<unknown, unknown>>> = { sample: sampleEndpoints },
+  ) => {
+    const f = ipcFixture(opts);
+    const handles = new Map<string, (event: IpcEventLike, ...args: unknown[]) => unknown>();
+    const ons = new Map<string, (event: IpcEventLike, ...args: unknown[]) => void>();
+    const fakeIpc: IpcMainLike = {
+      handle(channel, listener) {
+        handles.set(channel, listener);
+      },
+      on(channel, listener) {
+        ons.set(channel, listener);
+      },
+    };
+    return { f, handles, ons, router: createIpcRouter(fakeIpc, f.policy, plugins) };
+  };
+
+  // Without sample installed, missingEndpoints() covers core endpoints only (no absent plugin errors).
+  const withoutPlugin = makeRouter({}, {});
+  assert.equal(withoutPlugin.router.missingEndpoints().includes('sample.ping'), false);
+  assert.throws(() => withoutPlugin.router.plugin('sample').handle('ping', () => true), /unlisted IPC call endpoint/);
+
+  // With sample installed, missingEndpoints() includes sample's endpoints until registered.
+  const { f, handles, router } = makeRouter({ mode: 'local', platform: 'darwin' });
+  assert.ok(router.missingEndpoints().includes('sample.ping'));
+  assert.ok(router.missingEndpoints().includes('sample.stop'));
+
+  // Plugin registrar cannot register undeclared endpoints, core endpoints, or another plugin's endpoints.
+  const sampleIpc = router.plugin<typeof sampleEndpoints>('sample');
+  assert.throws(() => sampleIpc.handle('undeclared' as never, () => true as never), /unlisted IPC call endpoint/);
+  assert.throws(() => sampleIpc.handle('metrics.sample' as never, () => [] as never), /unlisted IPC call endpoint/);
+  assert.throws(() => router.plugin('other').handle('ping', () => true), /unlisted IPC call endpoint/);
+
+  let pingCalls = 0;
+  sampleIpc.handle('ping', (_ctx, n) => {
+    pingCalls++;
+    return n > 5;
+  });
+  let stops = 0;
+  sampleIpc.on('stop', () => {
+    stops++;
+  });
+  assert.equal(router.missingEndpoints().includes('sample.ping'), false);
+  assert.equal(router.missingEndpoints().includes('sample.stop'), false);
+
+  // Guarded plugin handle enforces sender, window, params, and returns fallback on denial.
+  assert.equal(await handles.get('desktop:plugin:sample:ping')!(f.detachedEvent, 7), false);
+  assert.equal(await handles.get('desktop:plugin:sample:ping')!(f.mainSubframeEvent, 7), false);
+  assert.equal(await handles.get('desktop:plugin:sample:ping')!(f.mainEvent, 99), false);
+  assert.equal(await handles.get('desktop:plugin:sample:ping')!(f.mainEvent, 7, 'extra'), false);
+  assert.equal(pingCalls, 0);
+  assert.equal(await handles.get('desktop:plugin:sample:ping')!(f.mainEvent, 7), true);
+  assert.equal(pingCalls, 1);
+
+  // Undeclared plugin channels are rejected.
+  assert.deepEqual(await router.dispatch('desktop:plugin:sample:undeclared', 'call', f.mainEvent), {
+    allowed: false,
+    code: 'unlisted_channel',
+  });
+  assert.deepEqual(await router.dispatch('desktop:plugin:sample:stop', 'send', f.mainEvent), { allowed: true });
+  assert.equal(stops, 1);
+
+  // Remote mode and non-macOS platforms are rejected via the same validation path.
+  const remote = makeRouter({ mode: 'remote', platform: 'darwin' });
+  remote.router.plugin<typeof sampleEndpoints>('sample').handle('ping', () => true);
+  assert.deepEqual(await remote.router.dispatch('desktop:plugin:sample:ping', 'call', remote.f.mainEvent, 7), {
+    allowed: false,
+    code: 'mode_not_allowed',
+  });
+
+  const linux = makeRouter({ mode: 'local', platform: 'linux' });
+  linux.router.plugin<typeof sampleEndpoints>('sample').handle('ping', () => true);
+  assert.deepEqual(await linux.router.dispatch('desktop:plugin:sample:ping', 'call', linux.f.mainEvent, 7), {
+    allowed: false,
+    code: 'platform_not_allowed',
+  });
 });

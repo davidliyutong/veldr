@@ -1,16 +1,33 @@
-// Composer draft state, cross-window draft sync, and textarea auto-grow/selection lifecycle.
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
+// Composer draft state, cross-window draft sync, conflict/unsaved recovery, and textarea auto-grow/selection lifecycle.
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type Dispatch,
+  type RefObject,
+  type SetStateAction,
+} from 'react';
 import type { ChatSource } from '@workspace/conversation/source';
 import {
   acknowledgeDraft,
+  deliveryOf,
   draftOf,
+  draftSyncStateOf,
   emptyDraft,
   grow,
   invalidateTextareaMetrics,
   isEmptyDraft,
   keepDraft,
+  normalizeDraft,
+  resolveDraftConflict,
+  retryDraftSave,
   subscribeDraft,
+  subscribeDraftSync,
   type ComposerDraft,
+  type DraftSyncState,
 } from '@workspace/conversation/drafts';
 
 export function useComposerDraft({
@@ -41,6 +58,18 @@ export function useComposerDraft({
     draftRef.current = next;
     setDraft(next);
   }, []);
+
+  const subscribeSync = useCallback(
+    (onChange: () => void) => (source.id ? subscribeDraftSync(source.id, onChange) : () => {}),
+    [source.id],
+  );
+  // Only re-render the composer when sync enters, changes, or leaves an actionable state
+  // (conflict or unsaved), avoiding redundant re-renders on normal debounced flushes.
+  const getSyncSnapshot = useCallback((): DraftSyncState | undefined => {
+    const state = draftSyncStateOf(source);
+    return state.kind === 'unsaved' || state.kind === 'conflict' ? state : undefined;
+  }, [source]);
+  const syncState = useSyncExternalStore(subscribeSync, getSyncSnapshot, getSyncSnapshot);
 
   // Sync named drafts with peer windows (e.g. detached tab windows and docking
   // back) so unsent text survives moving a tab across windows.
@@ -107,29 +136,52 @@ export function useComposerDraft({
 
   const updateDraft = useCallback(
     (patch: Partial<ComposerDraft>) => {
-      const next: ComposerDraft = { ...draftRef.current, ...patch };
+      const next = normalizeDraft({ ...draftRef.current, ...patch });
       display(next);
       keepDraft(source, next);
     },
     [source, display],
   );
 
+  const retrySave = useCallback(() => {
+    retryDraftSave(source);
+  }, [source]);
+
+  const resolveConflict = useCallback(
+    (choice: 'mine' | 'theirs') => {
+      const { draft: next } = resolveDraftConflict(source, choice);
+      if (!live.current) return;
+      display(next);
+      if (choice === 'theirs') {
+        hasUserCaretRef.current = false;
+        setCaret(next.text.length);
+        setPreview(false);
+      }
+    },
+    [source, live, display, hasUserCaretRef, setCaret, setPreview],
+  );
+
   const clear = useCallback(
     (sent: ComposerDraft | 'alreadyAccepted') => {
-      const next =
-        sent === 'alreadyAccepted' ? emptyDraft() : acknowledgeDraft(source, live.current ? draftRef.current : draftOf(source), sent);
+      let next: ComposerDraft | undefined;
+      if (sent === 'alreadyAccepted') {
+        const stored = draftOf(source);
+        next = deliveryOf(stored) === deliveryOf(draftRef.current) ? emptyDraft() : stored;
+      } else {
+        next = acknowledgeDraft(source, live.current ? draftRef.current : draftOf(source), sent);
+      }
       if (!next) return false;
       if (!live.current) return true;
       hasUserCaretRef.current = false;
       display(next);
-      setCaret(0);
+      setCaret(next.text.length);
       setPreview(false);
       return true;
     },
     [source, hasUserCaretRef, live, display, setCaret, setPreview],
   );
 
-  return { draft, draftRef, updateDraft, clear };
+  return { draft, draftRef, syncState, updateDraft, retrySave, resolveConflict, clear };
 }
 
 export type ChangeDraftText = (text: string, pos?: number, patch?: Partial<Omit<ComposerDraft, 'text'>>) => void;

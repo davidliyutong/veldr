@@ -6,7 +6,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
+import type { ActivePricing, PricingService } from '../../../pricing/hub/index.ts';
+import { bundledPricing, parsePrices, type UserPrice } from '../../../pricing/shared/index.ts';
+import type { VerifiedPricing } from '../../../pricing/shared/signed.ts';
 import { account, costReport, window, type Account, type CostParams, type CostReport, type LimitsParams } from '../../protocol.ts';
+import { jsonETag, priceRevision } from '../../hub/cost.ts';
 import { settings } from '../../hub/settings.ts';
 import { hubDBFile, Store } from '../../hub/store.ts';
 import { Usage, type Snapshot, type UsageDeps } from '../../hub/usage.ts';
@@ -60,10 +64,67 @@ export interface View {
 
 export const find = (s: { accounts: View[] }, key: string) => s.accounts.find((a) => a.key === key);
 
+/** A mutable PricingService stub for unit tests (enabled/disabled, custom
+ * lines, or a verified signed publication). */
+export function fakePricing(
+  initial: { enabled?: boolean; own?: Record<string, UserPrice>; selected?: VerifiedPricing } = {},
+): PricingService & {
+  state: { enabled: boolean; own?: Record<string, UserPrice>; selected?: VerifiedPricing };
+  setLines(lines: readonly string[]): void;
+  notify(): void;
+} {
+  const listeners = new Set<() => void>();
+  const state = {
+    enabled: initial.enabled ?? true,
+    own: initial.own,
+    selected: initial.selected,
+  };
+  const notify = () => {
+    for (const fn of [...listeners]) fn();
+  };
+  return {
+    state,
+    setLines(lines: readonly string[]) {
+      const parsed = parsePrices(lines);
+      state.own = Object.keys(parsed).length ? parsed : undefined;
+      notify();
+    },
+    notify,
+    enabled: () => state.enabled,
+    active(): ActivePricing {
+      if (!state.enabled) return { enabled: false, key: 'disabled', version: '', revision: '' };
+      const snapshot = state.selected?.snapshot ?? bundledPricing;
+      const key = state.own ? snapshot.version + jsonETag('own', state.own) : snapshot.version;
+      return {
+        enabled: true,
+        snapshot,
+        ...(state.selected ? { selected: state.selected } : {}),
+        ...(state.own ? { own: state.own } : {}),
+        key,
+        version: snapshot.version,
+        revision: priceRevision(key),
+      };
+    },
+    aiCost: () => ({ costStatus: 'missing_price', costUsdMicros: 0, priceVersion: '' }),
+    onChanged(fn: () => void) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+  };
+}
+
 /** A scheduler of the machines ready (env.ready) whose agents answer with
  * f, its settings file in dir, at a clock that starts at T0. */
 export function testUsage(
-  o: { offline?: boolean; ready?: string[]; disabled?: string[]; dir?: string; known?: string[]; now?: number } = {},
+  o: {
+    offline?: boolean;
+    pricing?: PricingService;
+    ready?: string[];
+    disabled?: string[];
+    dir?: string;
+    known?: string[];
+    now?: number;
+  } = {},
 ) {
   const dir = o.dir ?? tempDir();
   const st = new Settings(join(dir, 'settings-dev.json'), { modules: [settings] });
@@ -77,6 +138,7 @@ export function testUsage(
   const env = { ready: o.ready ?? ['local'], disabled: o.disabled ?? [] };
   const u = new Usage({
     settings: st,
+    pricing: o.pricing,
     limits: async (m, p) => f.limits(m, p),
     cost: async (m, p, signal) => f.cost(m, p, signal),
     ready: () => env.ready,

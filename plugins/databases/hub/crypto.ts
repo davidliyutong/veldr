@@ -151,7 +151,7 @@ export function loadOrCreateHubKey(keyPath: string, mode: 'existing' | 'create' 
   if (!key && mode === 'create') {
     const fresh = randomBytes(HUB_KEY_BYTES);
     try {
-      writeUserFile(keyPath, fresh.toString('hex') + '\n', { mode: 'create' });
+      writeUserFile(keyPath, fresh.toString('hex') + '\n', { mode: 'create', private: true });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'ENOSYS' || code === 'EPERM') {

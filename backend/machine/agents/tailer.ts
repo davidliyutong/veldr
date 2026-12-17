@@ -15,9 +15,18 @@
 //     decoding, so multi-byte characters split across chunk boundaries are never
 //     corrupted into U+FFFD.
 //   - Oversized lines are discarded cleanly through their terminating newline.
+import type { Hash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, readSync, realpathSync } from 'node:fs';
 import { posix } from 'node:path';
 import { openNoLinks } from '#machine/sys/fs.ts';
+import {
+  MAX_FULL_PREFIX_BYTES,
+  advancePrefixSync,
+  computePrefixSync,
+  fileStatProof,
+  verifyPrefixSync,
+  type PrefixProof,
+} from './version.ts';
 
 /** Default chunk read cap per poll (1 MiB). */
 export const DEFAULT_MAX_READ_BYTES = 1 << 20;
@@ -56,6 +65,8 @@ export interface OpenedRegular {
   size: number;
   dev: number;
   ino: number;
+  identity: string;
+  stamp: string;
 }
 
 /** Opens a user-owned regular file strictly inside allowedRoots without following
@@ -64,12 +75,12 @@ export function openContainedRegular(path: string, allowedRoots: readonly string
   if (!path || !posix.isAbsolute(path)) return null;
   let lst;
   try {
-    lst = lstatSync(path);
+    lst = lstatSync(path, { bigint: true });
   } catch {
     return null;
   }
   if (!lst.isFile() || lst.isSymbolicLink()) return null;
-  if (uid >= 0 && lst.uid !== uid) return null;
+  if (uid >= 0 && Number(lst.uid) !== uid) return null;
 
   let real: string;
   try {
@@ -85,11 +96,19 @@ export function openContainedRegular(path: string, allowedRoots: readonly string
   let fd = -1;
   try {
     fd = openNoLinks(real, OPEN_FLAGS);
-    const fst = fstatSync(fd);
+    const fst = fstatSync(fd, { bigint: true });
     if (!fst.isFile()) return null;
-    if (uid >= 0 && fst.uid !== uid) return null;
+    if (uid >= 0 && Number(fst.uid) !== uid) return null;
     if (fst.dev !== lst.dev || fst.ino !== lst.ino) return null;
-    const out: OpenedRegular = { fd, size: fst.size, dev: fst.dev, ino: fst.ino };
+    const proof = fileStatProof(fst);
+    const out: OpenedRegular = {
+      fd,
+      size: proof.size,
+      dev: Number(fst.dev),
+      ino: Number(fst.ino),
+      identity: proof.identity,
+      stamp: proof.stamp,
+    };
     fd = -1;
     return out;
   } catch {
@@ -158,22 +177,32 @@ export interface TailerOptions {
   maxReadBytes?: number;
   /** Max bytes kept for a single JSONL line (default 2 MiB). */
   maxLineBytes?: number;
+  /** Threshold below which exact full-prefix SHA-256 is verified (default 16 MiB). */
+  maxFullPrefixBytes?: number;
 }
 
 export interface PollResult<T> {
   items: T[];
   bytesRead: number;
   more: boolean;
+  /** True when rotation, truncation, or an in-place rewrite before offset forced a reset to 0. */
+  reset?: boolean;
 }
 
-/** Incremental, UTF-8-safe, symlink-contained JSONL file tailer. */
+/** Incremental, UTF-8-safe, symlink-contained JSONL file tailer with prefix
+ * verification (append-log policy): detects rotation, truncation, and
+ * in-place rewrites before the current offset and resets cleanly to 0. */
 export class SafeFileTailer {
   readonly path: string;
   private readonly allowedRoots: readonly string[];
   private readonly uid: number;
   private readonly maxReadBytes: number;
   private readonly maxLineBytes: number;
+  private readonly maxFullPrefixBytes: number;
   private offset: number;
+  private identity: string | null = null;
+  private lastStamp: string | null = null;
+  private prefix: PrefixProof | undefined;
   private rem: Buffer = Buffer.alloc(0);
   private remOverflow = false;
 
@@ -184,6 +213,7 @@ export class SafeFileTailer {
     this.offset = o.startOffset ?? 0;
     this.maxReadBytes = o.maxReadBytes ?? DEFAULT_MAX_READ_BYTES;
     this.maxLineBytes = o.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
+    this.maxFullPrefixBytes = o.maxFullPrefixBytes ?? MAX_FULL_PREFIX_BYTES;
   }
 
   /** Current byte offset into the file. */
@@ -197,6 +227,12 @@ export class SafeFileTailer {
     if (!opened) return;
     try {
       this.offset = opened.size;
+      this.identity = opened.identity;
+      this.lastStamp = opened.stamp;
+      this.prefix = computePrefixSync(opened.fd, this.offset, {
+        maxFullPrefixBytes: this.maxFullPrefixBytes,
+        requireNewline: false,
+      });
       this.rem = Buffer.alloc(0);
       this.remOverflow = false;
     } finally {
@@ -212,13 +248,77 @@ export class SafeFileTailer {
   poll(maxBytes = this.maxReadBytes): PollResult<Record<string, unknown>> {
     const cap = Math.min(this.maxReadBytes, maxBytes);
     if (cap <= 0) return { items: [], bytesRead: 0, more: false };
-    const chunk = safeReadContainedChunk(this.path, this.offset, this.allowedRoots, this.uid, cap);
-    if (!chunk || chunk.bytes.length === 0) {
+    const opened = openContainedRegular(this.path, this.allowedRoots, this.uid);
+    if (!opened) return { items: [], bytesRead: 0, more: false };
+    try {
+      let reset = false;
+      let verifiedHash: Hash | undefined;
+
+      const identityChanged = this.identity !== null && this.identity !== opened.identity;
+      const truncated = opened.size < this.offset;
+
+      if (identityChanged || truncated) {
+        reset = true;
+      } else if (this.offset > 0) {
+        if (this.lastStamp === opened.stamp && opened.size === this.offset) {
+          return { items: [], bytesRead: 0, more: false };
+        }
+        if (this.prefix) {
+          const check = verifyPrefixSync(opened.fd, this.offset, this.prefix, { requireNewline: false });
+          if (!check.ok) {
+            reset = true;
+          } else {
+            verifiedHash = check.hash;
+            if (opened.size === this.offset) {
+              this.lastStamp = opened.stamp;
+              return { items: [], bytesRead: 0, more: false };
+            }
+          }
+        }
+      }
+
+      if (reset) {
+        this.offset = 0;
+        this.prefix = undefined;
+        this.rem = Buffer.alloc(0);
+        this.remOverflow = false;
+        verifiedHash = undefined;
+      }
+
+      this.identity = opened.identity;
+      this.lastStamp = opened.stamp;
+
+      if (opened.size <= this.offset) {
+        return { items: [], bytesRead: 0, more: false, ...(reset ? { reset: true } : {}) };
+      }
+
+      const prevOffset = this.offset;
+      const toRead = Math.min(opened.size - prevOffset, cap);
+      const buf = Buffer.allocUnsafe(toRead);
+      const n = readSync(opened.fd, buf, 0, toRead, prevOffset);
+      const bytes = buf.subarray(0, n);
+      const nextOffset = prevOffset + n;
+      this.offset = nextOffset;
+      this.prefix = advancePrefixSync(opened.fd, prevOffset, nextOffset, verifiedHash, {
+        maxFullPrefixBytes: this.maxFullPrefixBytes,
+        requireNewline: false,
+      });
+      const items = this.consumeBytes(bytes);
+      return {
+        items,
+        bytesRead: n,
+        more: n > 0 && nextOffset < opened.size,
+        ...(reset ? { reset: true } : {}),
+      };
+    } catch {
       return { items: [], bytesRead: 0, more: false };
+    } finally {
+      try {
+        closeSync(opened.fd);
+      } catch {
+        // closed
+      }
     }
-    this.offset = chunk.nextOffset;
-    const items = this.consumeBytes(chunk.bytes);
-    return { items, bytesRead: chunk.bytes.length, more: chunk.more };
   }
 
   /** Drains multiple chunks until EOF or maxTotalBytes is reached. */
@@ -227,6 +327,7 @@ export class SafeFileTailer {
     let total = 0;
     while (total < maxTotalBytes) {
       const res = this.poll(Math.min(this.maxReadBytes, maxTotalBytes - total));
+      if (res.reset) out.length = 0;
       if (res.items.length > 0) out.push(...res.items);
       total += res.bytesRead;
       if (!res.more || res.bytesRead === 0) break;

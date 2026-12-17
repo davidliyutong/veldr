@@ -10,7 +10,7 @@ A development server's `localhost` belongs to its machine. The browser runs on t
 
 For a local window the built-in hub owns the loopback listener. A paired desktop opens its own listener and sends each connection through hublink. The remote hub refuses requests to create a listener on its host. This distinction keeps a remote port reachable where the user asked for it.
 
-The node connects only to its own loopback. Each connection gets a separate stream. Keep bytes intact because rewriting URLs under a proxy prefix can break absolute paths, WebSockets and Host checks. Prefer the original port when available and unprivileged. Check IPv4 and IPv6 loopback together because browsers can resolve `localhost` to either.
+The node connects only to its own loopback. Each connection gets a separate stream. Keep bytes intact because rewriting URLs under a proxy prefix can break absolute paths, WebSockets and Host checks. Prefer the original port when available and unprivileged. Check IPv4 and IPv6 loopback together because browsers can resolve `localhost` to either. For forwards through a machine node, the machine side (yamux and `backend/machine/pipe.ts`) closes both directions on the first EOF, so clients that half-close and wait for a reply are not supported end-to-end across a machine.
 
 Both paths depend on the same browser plugin activation at the hub. Disabling it ends active streams and retires pending dials. A late result cannot reopen a stopped forward, even if another request reused the port.
 

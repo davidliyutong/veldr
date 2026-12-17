@@ -40,7 +40,7 @@ The UI (`renderer/`, React) is the renderer of the Electron desktop app (`deskto
 | Preview two built-in template builds in both orders (`--run` builds the desktop UI, Mobile and Portal in temporary copies) | `bun scripts/dev.ts plugin verify` |
 | Check the UI Playground in isolated Chromium | `make playground PLAYGROUND_ARGS=--check` |
 | Install JS deps | `make deps` |
-| Unit tests (backend, web, desktop, site, Mobile PWA), every suite, not fail-fast (`TEST_ARGS='--suites ... --retry 1'`) | `make test` |
+| Unit tests (backend, packages, web, desktop, site, Mobile PWA), every suite, not fail-fast (`TEST_ARGS='--suites ... --retry 1'`) | `make test` |
 | Cloud Worker and Cloud Portal unit tests | `make test-cloud` |
 | Only the unit tests affected by git-changed files (`CHANGED_ARGS='--list'` / `'--base origin/main'` / `'--evidence dist/change.json'`) | `make test-changed` |
 | Extended tests of every suite, `site` and `cloud` included | `make test-extended` |
@@ -74,16 +74,17 @@ Every test belongs to one group, selected by location and name. A plugin's tests
 
 - A plugin: `make test TEST_ARGS='--plugin git'`; server only: `cd backend && bun run test --plugin git`; its web UI: `pnpm -C renderer test git`; its Electron scenarios in `plugins/<id>/tests/*.spec.ts`: `make e2e E2E_ARGS='plugins/git/tests/git.spec.ts'`.
 - A kernel part: `bun test kernel/config` (in `backend/`); the machine side: `bun test machine`; the hosts: `bun test hosts`; a shared library: `bun test shared/store`; the build's scripts: `bun test scripts`.
+- Shared packages (`packages/<pkg>/__tests__`): `make test TEST_ARGS='--suites packages'` or `pnpm -C renderer test:packages <filter>` (imports nothing from `renderer/` or `plugins/`).
 - A web UI area, in `renderer/src/__tests__` or under `plugins/<id>/ui/__tests__`: `pnpm -C renderer test term`.
 - The desktop shell, beside its sources in `desktop/src`: `pnpm -C desktop test hub` (no argument: the whole shell).
 - The Mobile PWA, one file per area in `mobile/src/__tests__`: `pnpm -C mobile test hubSession` (no argument: the whole PWA).
-- Cross-cutting contracts: the wire protocols (`bun test shared/proto`), the agents' kinds and transcripts with the vectors of `spec/vectors` (`bun test shared/agents`, `pnpm -C renderer test transcriptVectors`, the terminal keys' `vt-keys.json` run by the vt tests).
+- Cross-cutting contracts: the wire protocols (`bun test shared/proto`), the agents' kinds and transcripts with the vectors of `spec/vectors` (`bun test shared/agents`, `pnpm -C renderer test:packages transcriptVectors`, the terminal keys' `vt-keys.json` run by `packages/terminal/__tests__/vt.test.ts`).
 - Integration (`make it`), end-to-end (`make e2e`) and the machine matrix, each with its own target above.
 
 The hub's tests are `<name>.test.ts` beside their sources. Each group is split into **standard** and **extended** tests:
 
 - **Standard** tests run in `make test`: fast, deterministic, independent of the machine they run on (a temporary `HOME`, no network, no fixed ports, no tools beyond the documented toolchain; a test that needs an optional tool is extended and skips with a reason when it is absent).
-- **Extended** tests wait on real time, programs, compiles, Docker or large inputs, or give little benefit for their cost; a test that waits on what runs in the background waits generously and is extended. Mark them with `extended`/`extendedDescribe` of the package's `extended.ts` (in `backend/shared/testdata`, `renderer/src/__tests__`, `desktop/src`, `mobile/src/__tests__`, `cloud/test`), while the site's tests read `EXTENDED_TESTS` themselves; `EXTENDED_TESTS=1` runs them, also for one file or name.
+- **Extended** tests wait on real time, programs, compiles, Docker or large inputs, or give little benefit for their cost; a test that waits on what runs in the background waits generously and is extended. Mark them with `extended`/`extendedDescribe` of the package's `extended.ts` (in `backend/shared/testdata`, `packages/ui/__tests__`, `renderer/src/__tests__`, `desktop/src`, `mobile/src/__tests__`, `cloud/test`), while the site's tests read `EXTENDED_TESTS` themselves; `EXTENDED_TESTS=1` runs them, also for one file or name.
 - Finish a change, then test it: `make check` and `make test-changed` (or the groups it touches). Run `make test` before merging and after a change that crosses groups (a protocol, a shared module), never after each edit. `make it`, `make e2e` and the machine matrix cost minutes and load the machine: run them only for what they cover, the whole set before a release.
 - Every test removes the temporary files and directories it made, also when it fails: a hub test makes them with `tempDir` of `backend/shared/testdata/tempdir.ts` or removes them itself in a `finally` or an `afterEach`/`afterAll`.
 - The authenticated CLI acceptance probes use only a dedicated disposable account and require explicit selection ([CONTRIBUTING.md](CONTRIBUTING.md#subscription-cli-acceptance)). Keep normal test runs free of real provider requests.

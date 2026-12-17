@@ -560,4 +560,42 @@ describe('page', () => {
     await deskPg.expect('ack');
     expect(r.hub.presence.decideMobilePush(ownerPhone)).toBe('hold_desktop_active');
   });
+
+  test('finish drains queued messages under backpressure and ignores late input', async () => {
+    const r = await start({ limits: { pageBuffered: 1 } });
+    const id = newChat(r);
+    const pg = await r.page();
+    pg.send({ op: 'attach', sub: 's1', m: 'gpu', chat: id });
+    await pg.expect('attached');
+    await waitFor('the page', () => r.board.pages.size === 1);
+    const page = [...r.board.pages][0]!;
+    pg.pause(true);
+    page.enqueue('{"t":"ack","id":"queued"}');
+    page.finish('plugin_disabled');
+    expect(page.closed).toBe(false);
+    // Client traffic while draining is ignored rather than processed.
+    pg.send({ op: 'attach', sub: 'late', m: 'gpu', chat: id });
+    pg.pause(false);
+    expect(await pg.expect('ack')).toEqual({ t: 'ack', id: 'queued' });
+    const det = await pg.expect('detached');
+    expect([det.sub, errCode(det)]).toEqual(['s1', 'plugin_disabled']);
+    expect(await pg.closed()).toBe(1001);
+    expect(page.closed).toBe(true);
+  });
+
+  // A backpressured drain that makes no progress for pageWriteMs aborts with 1013.
+  test('finish aborts with 1013 when a backpressured drain stalls', async () => {
+    const r = await start({ limits: { pageBuffered: 1 }, timing: { pageWriteMs: 50 } });
+    const id = newChat(r);
+    const pg = await r.page();
+    pg.send({ op: 'attach', sub: 's1', m: 'gpu', chat: id });
+    await pg.expect('attached');
+    await waitFor('the page', () => r.board.pages.size === 1);
+    const page = [...r.board.pages][0]!;
+    pg.pause(true);
+    page.enqueue('{"t":"ack","id":"stuck"}');
+    page.finish('plugin_disabled');
+    expect(await pg.closed()).toBe(1013);
+    expect(page.closed).toBe(true);
+  });
 });

@@ -68,7 +68,7 @@ export function bundledRg(home: string): string {
  * --max-filesize), links not followed, the query after "--", the directory as
  * ".". */
 export function rgArgs(q: Pick<Query, 'query' | 'regex' | 'caseSensitive' | 'wholeWord' | 'noIgnore' | 'includes' | 'excludes'>): string[] {
-  const args = ['--json', '--no-config', '--hidden'];
+  const args = ['--json', '--no-config', '--hidden', '--crlf'];
   if (q.noIgnore) args.push('--no-ignore');
   args.push('--max-filesize', RG_MAX_FILE_SIZE);
   args.push(q.caseSensitive ? '--case-sensitive' : '--ignore-case');
@@ -117,10 +117,13 @@ function addRg(c: Collector, m: RgMessage): void {
   const spans: Span[] = [];
   for (const s of d.submatches ?? []) {
     if (spans.length >= left) break;
-    const start = s.start ?? 0;
-    const end = s.end ?? 0;
-    if (start < 0 || end <= start || end > text.length + 2) continue;
-    spans.push([Math.min(start, text.length), Math.min(end, text.length)]);
+    const rawStart = s.start ?? 0;
+    const rawEnd = s.end ?? 0;
+    if (rawStart < 0 || rawEnd <= rawStart || rawEnd > text.length + 2) continue;
+    const start = Math.min(rawStart, text.length);
+    const end = Math.min(rawEnd, text.length);
+    if (end <= start) continue;
+    spans.push([start, end]);
   }
   c.add(path, d.line_number ?? 0, text, spans);
 }

@@ -13,6 +13,7 @@ import { base64UrlDecode, base64UrlEncode } from '../../../backend/shared/push/h
 import type { MobileAppProps } from '../App.tsx';
 import { DirectPairingErrorCode, MobileCloudClient, type CloudServerInfo, type CloudUser } from '../auth/index.ts';
 import { en } from '../i18n/en.ts';
+import { kitZhCN } from '@workspace/ui/kit.zh-CN';
 import { setLocale, t } from '../i18n/index.ts';
 import { zhCN } from '../i18n/zh-CN.ts';
 import { MobileActionUncertainError } from '../ops/index.ts';
@@ -294,7 +295,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     );
     await until(() => true);
     expect((await store.getSession('acc_1', 'hub_1'))?.uncertainActions).toEqual([]);
-    await act(async () => button(container.querySelector('[data-notice="put-aside"]')!, t('uncertain.undo'))!.click());
+    await act(async () => button(container.querySelector('[data-notice="put-aside"]')!, t('ui.undo'))!.click());
     expect(row(container, 'uncertain:u_reload_2')).not.toBeNull();
     expect(opsClient.getUncertainActions().map((a) => a.id)).toEqual(['u_reload_2']);
     await act(async () => {
@@ -329,11 +330,11 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
 
     // The menu's Appearance switches the language, and keeps it on this phone.
     act(() => navigate({ page: 'menu', menu: 'appearance' }));
-    expect(container.textContent).toContain(t('appearance.language'));
+    expect(container.textContent).toContain(t('ui.language'));
     await act(async () => {
       (container.querySelector('[role="radiogroup"][aria-label="Language"] [data-value="zh-CN"]') as HTMLButtonElement).click();
     });
-    await until(() => container.textContent!.includes(zhCN['appearance.language']));
+    await until(() => container.textContent!.includes(kitZhCN['ui.language']));
     expect(JSON.parse(localStorage.getItem(APPEARANCE_KEY)!)).toMatchObject({ language: 'zh-CN' });
     localStorage.removeItem(APPEARANCE_KEY);
   });
@@ -401,7 +402,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     expect(container.textContent).toContain(t('uncertain.none'));
     const notice = container.querySelector('[data-notice="put-aside"]')!;
     expect(notice.textContent).toContain(t('uncertain.putAsideAll', { count: 2 }));
-    await act(async () => button(notice, t('uncertain.undo'))!.click());
+    await act(async () => button(notice, t('ui.undo'))!.click());
     expect(opsClient.getUncertainActions().map((a) => a.id)).toEqual(['u_t1', 'u_c1']);
 
     // A row opens its terminal, over the list: back leads to it again.
@@ -656,7 +657,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     expect(container.textContent).toContain(t('pair.waitingConfirm'));
     await elapse(10);
     await until(() => !!button(container, t('pair.done')));
-    expect(button(container, t('pair.cancel'))).toBeUndefined();
+    expect(button(container, t('dialog.cancel'))).toBeUndefined();
     expect(pollCalls).toBe(2);
     const pinned = await store.getPairing('acc_1', 'hub_new');
     expect(container.textContent).toContain(t('pair.paired', { hub: hubLabel(pinned!) }));
@@ -771,7 +772,7 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
     const publishedCard = root.querySelector('[data-testid="published-hubs-card"]');
     expect(publishedCard).not.toBeNull();
     expect(publishedCard!.textContent).toContain('GPU Workstation');
-    expect(publishedCard!.textContent).toContain(t('hubs.online'));
+    expect(publishedCard!.textContent).toContain(t('ui.status.online'));
 
     // Sign out asks first, naming what it does, the keyboard on Cancel;
     // then it clears account and published hubs cleanly.
@@ -811,7 +812,7 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
 
     // Cancelling MFA clears the pending session and returns to username/password login
     await act(async () => {
-      button(root, t('auth.mfaCancel'))!.click();
+      button(root, t('dialog.cancel'))!.click();
       await Promise.resolve();
     });
     await until(() => root.querySelector('#mobile-auth-username') !== null);
@@ -987,7 +988,7 @@ describe('pairing by code, without a cloud account', () => {
     expect(hub.claimFingerprint).toBe(keyFingerprint(keys.noisePublicKeyRaw));
     expect(root.textContent).toContain(t('pair.waitingApproval', { hub: 'Lab Hub' }));
     expect(root.querySelector('.pair-countdown')!.textContent).toMatch(/\d+:\d\d/);
-    expect(button(root, t('pair.cancel'))).toBeDefined();
+    expect(button(root, t('dialog.cancel'))).toBeDefined();
 
     await act(async () => {
       await hub.approve();
@@ -1009,7 +1010,7 @@ describe('pairing by code, without a cloud account', () => {
     const { rig, hub, store, root } = await waitForApproval();
 
     await act(async () => {
-      button(root, t('pair.cancel'))!.click();
+      button(root, t('dialog.cancel'))!.click();
     });
     await until(() => root.textContent!.includes(t('pair.cancelled')));
     expect(root.querySelector('.pair-fingerprint')).toBeNull();
@@ -1087,7 +1088,7 @@ describe('pairing by code, without a cloud account', () => {
     // Refresh failure keeps existing list and shows error note.
     failDirectory = true;
     await act(async () => {
-      button(container, t('hubs.refresh'))!.click();
+      button(container, t('ui.refresh'))!.click();
       await Promise.resolve();
     });
     await until(() => container.textContent!.includes(t('error.timeout')));
@@ -1117,7 +1118,7 @@ describe('pairing by code, without a cloud account', () => {
       await Promise.resolve();
     });
     expect(copied).toBe(keyFingerprint(base64UrlDecode(pubkey)));
-    expect(row(container, 'key')!.textContent).toContain(t('session.copied'));
+    expect(row(container, 'key')!.textContent).toContain(t('ui.copied'));
   });
 
   it('dismisses session queueError and resets it when switching to another session', async () => {

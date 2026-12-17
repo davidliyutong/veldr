@@ -23,6 +23,7 @@ import type { DesktopError, HubHost } from '../hub';
 import type { DesktopBrowserBridge } from '../hubBridge';
 import type { RemoteHubManager } from '../hubs';
 import type { ResolvedIpcSender } from '../ipcContract';
+import type { DesktopPluginController } from '../pluginHost';
 import { DEFAULT_MATERIAL } from '../material';
 import type { Binding } from '../menu';
 import type { createNotifications } from '../notifications';
@@ -82,7 +83,7 @@ export interface MainState {
   readonly sessionOrigins: WeakMap<Session, { origin: string; partition: string }>;
   readonly windows: Map<string, TrackedWindow>;
 
-  layoutScope?: ReturnType<typeof import('../inspection').launchLayout>;
+  plugins?: DesktopPluginController;
   hub?: HubHost;
   profileWhitelist?: ProfileWhitelist;
   webAppIcons?: WebAppIcons;
@@ -279,7 +280,10 @@ export function retireWindow(state: MainState, entry: TrackedWindow): boolean {
   state.vscodeHost?.destroyWindow(id);
   state.presence?.removeWindow(id);
   state.remoteHubs?.detachWindow(id);
-  if (entry.kind === 'main') forgetMainPage(state);
+  if (entry.kind === 'main') {
+    state.plugins?.emitMainWindowClosing(win);
+    forgetMainPage(state);
+  }
   resetWindowPage(entry);
   state.windows.delete(id);
   if (state.quitTarget === win) state.quitTarget = undefined;

@@ -42,10 +42,13 @@
 #      `backend/scripts/hub-api.ts`) stays in sync with live backend routes,
 #      WS protocols and error codes, requiring an `api` version bump on
 #      breaking removals or changes
-#  18. committed Wrangler deployment templates (cloud/wrangler.toml,
-#      mobile/wrangler.toml, site/wrangler.jsonc) contain no non-commented
-#      account_id, no non-placeholder database_id, and no custom-domain
-#      routes, and no wrangler.local.* files are tracked in git
+#  18. external sources, embedded pins, Wrangler templates, and GitHub workflows
+#      (backend/scripts/external-sources.ts): every hardcoded external host
+#      across TS and non-TS files is declared and HTTPS-only, embedded artifact
+#      pins match their digests/versions, Wrangler templates stay free of
+#      personal IDs/routes/secrets, and GitHub Actions workflows pin actions by
+#      commit SHA and reference existing scripts; no wrangler.local.* files are
+#      tracked in git
 #  19. web plugin import & string boundaries (backend/scripts/plugin-boundaries.ts):
 #      no plugin under plugins/<id>/ui/ imports from another plugin's
 #      directory, renderer/src/plugin-host/platform/ imports no plugin directory, the
@@ -247,11 +250,11 @@ xref_specs() {
     | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)' \
     | sed -E "s/^([^:]+:[0-9]+):.*(from[[:space:]]+|import[[:space:]]+|import\(|require\()[[:space:]]*['\"](\.[^'\"]*)['\"].*/\1:\3/"
 }
-xref_runtime() { grep -vE '(\.test\.tsx?$|/__tests__/|/testdata/|/testing\.ts$|/node_modules/)'; }
+xref_runtime() { grep -vE '(\.(test|spec)\.tsx?$|/__tests__/|/tests/harness/|/testdata/|/testing\.ts$|/node_modules/)'; }
 while IFS= read -r entry; do
   f=${entry%%:*}; rest=${entry#*:}; line=${rest%%:*}; spec=${rest#*:}
   target=$(xref_resolve "$f" "$spec")
-  if [[ "$target" == packages/desktop-contract/* && "$f" != renderer/* && "$f" != desktop/* && "$f" != plugins/*/ui/* ]]; then
+  if [[ "$target" == packages/desktop-contract/* && "$f" != renderer/* && "$f" != desktop/* && "$f" != plugins/*/ui/* && "$f" != plugins/*/desktop/* ]]; then
     echo "$f:$line: desktop-only contract '$spec'"
     xref_bad=1
   fi
@@ -261,6 +264,14 @@ while IFS= read -r entry; do
     if [[ " $renderer_entries " == *" $f "* || "$f" == plugins/*/build.ts ]]; then
       continue
     fi
+    # Generated desktop plugin catalog and endpoint registry wire plugins/<id>/desktop/{index,contract}.
+    if [[ ( "$f" == desktop/src/plugins.ts || "$f" == desktop/src/pluginEndpoints.ts ) && "$target" =~ ^plugins/[^/]+/desktop(/|$) ]]; then
+      continue
+    fi
+    # A plugin's own UI may import its own desktop IPC contract.
+    if [[ "$f" =~ ^plugins/([^/]+)/ui/ && "$target" =~ ^plugins/${BASH_REMATCH[1]}/desktop/contract(\.ts)?$ ]]; then
+      continue
+    fi
     # The shell shares only the import-free Web App catalog contract.
     if [[ "$f" == desktop/* && "$target" =~ ^plugins/browser/shared/contract(\.ts)?$ ]]; then
       continue
@@ -268,7 +279,10 @@ while IFS= read -r entry; do
     if [[ "$target" =~ ^plugins/[^/]+/ui(/|$) && "$f" != plugins/*/ui/* ]]; then
       echo "$f:$line: only the renderer plugin host and the owning plugin may import '$spec'"
       xref_bad=1
-    elif [[ ! "$target" =~ ^plugins/[^/]+/ui(/|$) && "$f" != backend/* && "$f" != plugins/* ]]; then
+    elif [[ "$target" =~ ^plugins/[^/]+/desktop(/|$) && "$f" != plugins/*/desktop/* ]]; then
+      echo "$f:$line: only the desktop plugin catalog and the owning plugin may import '$spec'"
+      xref_bad=1
+    elif [[ ! "$target" =~ ^plugins/[^/]+/(ui|desktop)(/|$) && "$f" != backend/* && "$f" != plugins/* ]]; then
       echo "$f:$line: '$spec' belongs to a server plugin"
       xref_bad=1
     fi
@@ -282,6 +296,11 @@ while IFS= read -r entry; do
     renderer/*|plugins/*/ui/*|plugins/*/build.ts)
       if [[ "$target" =~ ^(backend|desktop|mobile|cloud)/ || ( "$target" == spec/* && "$target" != *.json ) ]]; then
         echo "$f:$line: the renderer imports '$spec' (nothing of backend/, desktop/, mobile/ or cloud/; spec/'s JSON only)"
+        xref_bad=1
+      fi ;;
+    plugins/*/desktop/*)
+      if [[ "$target" =~ ^(renderer|mobile|cloud)/ || ("$target" == desktop/* && ! "$target" =~ ^desktop/src/pluginHost(\.ts)?$) || ("$target" == backend/* && "$target" != backend/shared/*) ]]; then
+        echo "$f:$line: desktop plugin imports forbidden module '$spec'"
         xref_bad=1
       fi ;;
     backend/*|plugins/*)
@@ -344,7 +363,7 @@ echo "==> flags and endpoints documented"
 
 echo "==> external reference dataset ownership and imports"
 bun scripts/dev-datasets.ts || fail=1
-bun backend/scripts/price-review.ts || fail=1
+bun plugins/pricing/scripts/price-review.ts || fail=1
 
 echo "==> hub UI vs backend ownership and dependency direction"
 # Every HTTP route, WebSocket endpoint, /ws event and setting carries an
@@ -387,66 +406,17 @@ bun backend/scripts/fetch-deps.ts --check || fail=1
 echo "==> native helpers"
 bun backend/scripts/native.ts --check || fail=1
 
-echo "==> CLI installer shell syntax"
-sh -n scripts/install.sh || fail=1
+echo "==> shell scripts syntax"
+for sh_file in scripts/*.sh native/scripts/*.sh; do
+  if head -n1 "$sh_file" | grep -q 'bash'; then
+    bash -n "$sh_file" || fail=1
+  else
+    sh -n "$sh_file" || fail=1
+  fi
+done
 
-echo "==> wrangler templates free of personal IDs"
-# Committed Wrangler templates must remain safe for open-source distribution:
-# no non-commented account_id, no real non-zero database_id (placeholder
-# 00000000-0000-0000-0000-000000000000 only), and no non-commented routes.
-bun - <<'EOF' || fail=1
-import { readFileSync } from 'node:fs';
-
-const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
-const templates = ['cloud/wrangler.toml', 'mobile/wrangler.toml', 'site/wrangler.jsonc'];
-let bad = false;
-
-function inspect(file: string, value: unknown, path: string): void {
-  if (Array.isArray(value)) {
-    value.forEach((item, i) => inspect(file, item, `${path}[${i}]`));
-    return;
-  }
-  if (!value || typeof value !== 'object') return;
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    const loc = path ? `${path}.${k}` : k;
-    if (k === 'account_id') {
-      console.error(`${file}: forbidden non-commented ${loc} (move personal account IDs to git-ignored wrangler.local.*)`);
-      bad = true;
-    } else if (k === 'database_id' || k === 'preview_database_id') {
-      if (v !== ZERO_UUID) {
-        console.error(`${file}: forbidden non-placeholder ${loc}=${JSON.stringify(v)} (template must use ${ZERO_UUID})`);
-        bad = true;
-      }
-    } else if (k === 'routes' || k === 'route' || k === 'custom_domain') {
-      console.error(`${file}: forbidden non-commented ${loc} (move live custom-domain routes to git-ignored wrangler.local.*)`);
-      bad = true;
-    }
-    inspect(file, v, loc);
-  }
-}
-
-for (const file of templates) {
-  let raw: string;
-  try {
-    raw = readFileSync(file, 'utf8');
-  } catch (err) {
-    console.error(`${file}: failed to read template (${(err as Error).message})`);
-    bad = true;
-    continue;
-  }
-  let parsed: unknown;
-  try {
-    parsed = file.endsWith('.toml') ? Bun.TOML.parse(raw) : Bun.JSONC.parse(raw);
-  } catch (err) {
-    console.error(`${file}: failed to parse template (${(err as Error).message})`);
-    bad = true;
-    continue;
-  }
-  inspect(file, parsed, '');
-}
-
-if (bad) process.exit(1);
-EOF
+echo "==> external sources, embedded pins, wrangler templates and workflows"
+bun backend/scripts/external-sources.ts --check || fail=1
 if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   tracked_local=$(git ls-files '*wrangler.local.toml' '*wrangler.local.jsonc' '*.dev.vars*' 2>/dev/null || true)
   if [[ -n "$tracked_local" ]]; then
@@ -497,9 +467,12 @@ function walk(dir: string, match: RegExp, out: string[] = []): string[] {
   return out;
 }
 
-const testSources = [...walk('renderer/src', /\.test\.tsx?$/), ...walk('plugins', /\.test\.tsx?$/).filter(f=>f.replaceAll('\\','/').includes('/ui/')), ...walk('desktop/src', /\.test\.tsx?$/)].map((f) =>
-  readFileSync(f, 'utf8'),
-);
+const testSources = [
+  ...walk('packages', /\.test\.tsx?$/),
+  ...walk('renderer/src', /\.test\.tsx?$/),
+  ...walk('plugins', /\.test\.tsx?$/).filter((f) => f.replaceAll('\\', '/').includes('/ui/')),
+  ...walk('desktop/src', /\.test\.tsx?$/),
+].map((f) => readFileSync(f, 'utf8'));
 const vectors = walk('spec/vectors', /\.json$/).sort();
 let bad = false;
 for (const v of vectors) {

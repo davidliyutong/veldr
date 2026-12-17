@@ -47,7 +47,9 @@ import { sha256File } from '../../../backend/shared/host/checksum.ts';
 import { userCacheDir } from '../../../backend/shared/host/hostdirs.ts';
 import { NotRegular, openRegular as openRegularStat, readRegularStream } from '../../../backend/shared/host/regular.ts';
 import { SLUG } from '../../../backend/shared/lib/brand.ts';
+import type { FetchLike } from '../../../backend/shared/lib/http.ts';
 import type { Logger } from '../../../backend/shared/lib/log.ts';
+import { createOutboundFetch } from '../../../backend/shared/lib/outbound.ts';
 import { shownURL } from '../../../backend/shared/lib/urls.ts';
 import { retryDelay, waitForResult } from '../../../backend/shared/lib/wait.ts';
 import { DEFAULT_TIMING } from './timing.ts';
@@ -120,7 +122,7 @@ export interface ArtifactsOptions {
   pinned?: Readonly<Record<string, string>>;
   /** Bounds a download. */
   downloadMs?: number;
-  fetch?: typeof fetch;
+  fetch?: FetchLike;
 }
 
 export class Artifacts {
@@ -135,7 +137,7 @@ export class Artifacts {
   private readonly logger: Logger;
   private readonly staticPinned: Readonly<Record<string, string>>;
   private readonly downloadMs: number;
-  private readonly fetch: typeof fetch;
+  private readonly fetch: FetchLike;
   /** Each artifact has its own queue so a download cannot block other cache hits. */
   private readonly queues = new Map<string, Promise<string>>();
 
@@ -151,7 +153,7 @@ export class Artifacts {
     this.extensions = o.extensions ?? DEFAULT_EXTENSIONS;
     this.staticPinned = o.pinned ?? PINNED;
     this.downloadMs = o.downloadMs ?? DEFAULT_TIMING.downloadMs;
-    this.fetch = o.fetch ?? globalThis.fetch;
+    this.fetch = o.fetch ?? createOutboundFetch({ policy: { kind: 'artifact', offline: this.offline } });
   }
 
   private currentPin(): CodeServerPinResolution | undefined {

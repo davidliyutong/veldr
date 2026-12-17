@@ -1,7 +1,7 @@
 // Render-state reader for libghostty-vt: updates a Frame in place with dirty
 // rows, colors, cursor, selection diffs, graphemes, and resolved cell styles.
 
-import { SUCCESS, type Vt } from '../module';
+import { OUT_OF_SPACE, SUCCESS, type Vt } from '../module';
 import {
   F_BLINK,
   F_BOLD,
@@ -301,24 +301,40 @@ export class TerminalRenderState {
     }
   }
 
-  /** The grapheme cluster of the selected cell. */
-  private graphemes(): string {
+  /** The grapheme cluster of the selected cell, or undefined if unreadable. */
+  private graphemes(): string | undefined {
     const vt = this.vt;
     const buf = this.scratch + 1024;
     const B = 'GhosttyBuffer';
     const data = buf + 16;
     const cap = 256;
+    const offPtr = vt.off(B, 'ptr');
+    const offCap = vt.off(B, 'cap');
+    const offLen = vt.off(B, 'len');
+    const cellData = vt.enumValue('GhosttyRenderStateRowCellsData', 'GRAPHEMES_UTF8');
     const d = vt.dv();
-    d.setUint32(buf + vt.off(B, 'ptr'), data, true);
-    d.setUint32(buf + vt.off(B, 'cap'), cap, true);
-    d.setUint32(buf + vt.off(B, 'len'), 0, true);
-    const r = vt.fn('ghostty_render_state_row_cells_get')(
-      this.cells,
-      vt.enumValue('GhosttyRenderStateRowCellsData', 'GRAPHEMES_UTF8'),
-      buf,
-    );
-    if (r !== SUCCESS) return '';
-    return vt.decode(data, vt.dv().getUint32(buf + vt.off(B, 'len'), true));
+    d.setUint32(buf + offPtr, data, true);
+    d.setUint32(buf + offCap, cap, true);
+    d.setUint32(buf + offLen, 0, true);
+    let r = vt.fn('ghostty_render_state_row_cells_get')(this.cells, cellData, buf);
+    if (r === OUT_OF_SPACE) {
+      const need = vt.dv().getUint32(buf + offLen, true);
+      if (need === 0 || need > 64 * 1024) return undefined;
+      const big = vt.alloc(need);
+      try {
+        const d2 = vt.dv();
+        d2.setUint32(buf + offPtr, big, true);
+        d2.setUint32(buf + offCap, need, true);
+        d2.setUint32(buf + offLen, 0, true);
+        r = vt.fn('ghostty_render_state_row_cells_get')(this.cells, cellData, buf);
+        if (r !== SUCCESS) return undefined;
+        return vt.decode(big, vt.dv().getUint32(buf + offLen, true));
+      } finally {
+        vt.free(big, need);
+      }
+    }
+    if (r !== SUCCESS) return undefined;
+    return vt.decode(data, vt.dv().getUint32(buf + offLen, true));
   }
 
   /** The selected cell's style, its colors resolved through the palette. */

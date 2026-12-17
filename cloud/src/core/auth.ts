@@ -27,7 +27,17 @@ import {
 import { assertRateLimit, resolveRateLimits } from './rateLimit';
 import { getSettings } from './settings';
 import { newTotpSecret, otpauthUrl, verifyTotp } from './totp';
-import { getUserById, hasActiveAdmin, normalizeOptionalEmail, toPublicUser, validatePassword, validateUsername } from './users';
+import {
+  assertEmailAvailable,
+  assertUsernameAvailable,
+  getUserById,
+  hasActiveAdmin,
+  normalizeOptionalEmail,
+  toPublicUser,
+  touchUserLastLogin,
+  validatePassword,
+  validateUsername,
+} from './users';
 
 const DAY_MS = 86_400_000;
 export const DEFAULT_WEB_SESSION_TTL_MS = 30 * DAY_MS;
@@ -88,6 +98,22 @@ interface DeviceCodeRow {
   approved_at: number | null;
   consumed_at: number | null;
   created_at: number;
+}
+
+function mapSessionRow(row: SessionRow): SessionRecord {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    kind: row.kind,
+    name: row.name,
+    deviceId: row.device_id,
+    mfaPending: row.mfa_pending === 1,
+    mfaFailures: row.mfa_failures,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+    lastUsedAt: row.last_used_at,
+    revokedAt: row.revoked_at,
+  };
 }
 
 export function toPublicSession(row: SessionRecord, isCurrent: boolean): PublicSession {
@@ -246,12 +272,18 @@ export async function createSession(
   };
 }
 
-export function extractSessionToken(request: Request): string | null {
+export function extractBearerToken(request: Request): string | null {
   const authHeader = request.headers.get('authorization');
   if (authHeader && /^Bearer\s+/i.test(authHeader)) {
     const token = authHeader.replace(/^Bearer\s+/i, '').trim();
     if (token) return token;
   }
+  return null;
+}
+
+export function extractSessionToken(request: Request): string | null {
+  const bearer = extractBearerToken(request);
+  if (bearer) return bearer;
   const cookies = parseCookies(request.headers.get('cookie'));
   return cookies[SESSION_COOKIE_NAME] ?? null;
 }
@@ -393,15 +425,9 @@ export async function setupFirstAdmin(
   const pw = validatePassword(input.password);
   const email = normalizeOptionalEmail(input.email);
 
-  const dupName = await ctx.db.first<{ x: number }>('SELECT 1 AS x FROM users WHERE username = ? COLLATE NOCASE', [username]);
-  if (dupName) {
-    throw new CloudError(409, 'name_taken', 'Username already exists');
-  }
+  await assertUsernameAvailable(ctx.db, username);
   if (email) {
-    const dupEmail = await ctx.db.first<{ x: number }>('SELECT 1 AS x FROM users WHERE email = ? COLLATE NOCASE', [email]);
-    if (dupEmail) {
-      throw new CloudError(409, 'email_taken', 'Email already exists');
-    }
+    await assertEmailAvailable(ctx.db, email);
   }
 
   const id = randomId('usr');
@@ -495,11 +521,7 @@ export async function loginWithPassword(
     mfaPending: mfaRequired,
   });
 
-  let finalUser = user;
-  if (!mfaRequired) {
-    await ctx.db.run('UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?', [now, now, user.id]);
-    finalUser = (await getUserById(ctx.db, user.id)) ?? user;
-  }
+  const finalUser = mfaRequired ? user : await touchUserLastLogin(ctx.db, user, now);
 
   return {
     user: toPublicUser(finalUser),
@@ -508,14 +530,47 @@ export async function loginWithPassword(
   };
 }
 
+function parseTotpCode(rawCode: unknown): string {
+  if (typeof rawCode !== 'string' || !rawCode.trim() || rawCode.length > 16) {
+    throw new CloudError(400, 'invalid_code', 'Wrong verification code');
+  }
+  return rawCode.trim();
+}
+
+async function verifyCurrentPasswordIfSet(user: UserRow, rawPassword: unknown): Promise<void> {
+  if (!user.password_hash) return;
+  const cur = typeof rawPassword === 'string' ? rawPassword : '';
+  if (!(await verifyPassword(cur, user.password_hash))) {
+    throw new CloudError(401, 'invalid_credentials', 'Current password is wrong');
+  }
+}
+
+async function verifyUserTotpCode(appSecret: string, user: UserRow, code: string, now: number): Promise<number | null> {
+  if (!user.totp_secret) return null;
+  const secret = await decryptSecret(appSecret, user.totp_secret);
+  return verifyTotp(secret, code, now, user.totp_last_step);
+}
+
+function mfaAttemptsExceededError(): CloudError {
+  return new CloudError(401, 'mfa_attempts_exceeded', 'Too many invalid codes, please sign in again', {
+    clearCookie: true,
+  });
+}
+
+async function failMfaAttempt(ctx: CloudServiceContext, sessionId: string, mfaFailures: number): Promise<never> {
+  if (mfaFailures >= MAX_MFA_FAILURES) {
+    await ctx.db.run('DELETE FROM sessions WHERE id = ? AND mfa_pending = 1', [sessionId]);
+    throw mfaAttemptsExceededError();
+  }
+  throw new CloudError(400, 'invalid_code', 'Wrong verification code');
+}
+
 export async function verifyMfaStep(ctx: CloudServiceContext, auth: AuthenticatedSession, rawCode: unknown): Promise<{ user: PublicUser }> {
   const appSecret = requireAppSecret(ctx.config);
   if (!auth.session.mfaPending) {
     return { user: toPublicUser(auth.user) };
   }
-  if (typeof rawCode !== 'string' || !rawCode.trim() || rawCode.length > 16) {
-    throw new CloudError(400, 'invalid_code', 'Wrong verification code');
-  }
+  const code = parseTotpCode(rawCode);
 
   const now = ctx.now();
   // Atomically reserve an MFA attempt BEFORE checking the TOTP code so concurrent
@@ -529,23 +584,12 @@ export async function verifyMfaStep(ctx: CloudServiceContext, auth: Authenticate
   );
   if (!attempt) {
     await ctx.db.run('DELETE FROM sessions WHERE id = ? AND mfa_pending = 1', [auth.session.id]);
-    throw new CloudError(401, 'mfa_attempts_exceeded', 'Too many invalid codes, please sign in again', {
-      clearCookie: true,
-    });
+    throw mfaAttemptsExceededError();
   }
 
-  const matchedStep = auth.user.totp_secret
-    ? await verifyTotp(await decryptSecret(appSecret, auth.user.totp_secret), rawCode.trim(), now, auth.user.totp_last_step)
-    : null;
-
+  const matchedStep = await verifyUserTotpCode(appSecret, auth.user, code, now);
   if (matchedStep === null) {
-    if (attempt.mfa_failures >= MAX_MFA_FAILURES) {
-      await ctx.db.run('DELETE FROM sessions WHERE id = ? AND mfa_pending = 1', [auth.session.id]);
-      throw new CloudError(401, 'mfa_attempts_exceeded', 'Too many invalid codes, please sign in again', {
-        clearCookie: true,
-      });
-    }
-    throw new CloudError(400, 'invalid_code', 'Wrong verification code');
+    await failMfaAttempt(ctx, auth.session.id, attempt.mfa_failures);
   }
 
   // Atomically claim the TOTP time step to prevent same-step/older-step replay (including concurrent races).
@@ -554,13 +598,7 @@ export async function verifyMfaStep(ctx: CloudServiceContext, auth: Authenticate
     [matchedStep, now, now, auth.user.id, matchedStep],
   );
   if (stepClaim.changes !== 1) {
-    if (attempt.mfa_failures >= MAX_MFA_FAILURES) {
-      await ctx.db.run('DELETE FROM sessions WHERE id = ? AND mfa_pending = 1', [auth.session.id]);
-      throw new CloudError(401, 'mfa_attempts_exceeded', 'Too many invalid codes, please sign in again', {
-        clearCookie: true,
-      });
-    }
-    throw new CloudError(400, 'invalid_code', 'Wrong verification code');
+    await failMfaAttempt(ctx, auth.session.id, attempt.mfa_failures);
   }
 
   const fullTtlMs = resolveWebSessionTtlMs(ctx.config);
@@ -569,9 +607,7 @@ export async function verifyMfaStep(ctx: CloudServiceContext, auth: Authenticate
     [now + fullTtlMs, auth.session.id, now],
   );
   if (sessUpdate.changes !== 1) {
-    throw new CloudError(401, 'mfa_attempts_exceeded', 'Too many invalid codes, please sign in again', {
-      clearCookie: true,
-    });
+    throw mfaAttemptsExceededError();
   }
 
   const refreshed = await getUserById(ctx.db, auth.user.id);
@@ -589,12 +625,7 @@ export async function changeUserPassword(
   auth: AuthenticatedSession,
   input: { current_password?: unknown; new_password: unknown },
 ): Promise<void> {
-  if (auth.user.password_hash) {
-    const cur = typeof input.current_password === 'string' ? input.current_password : '';
-    if (!(await verifyPassword(cur, auth.user.password_hash))) {
-      throw new CloudError(401, 'invalid_credentials', 'Current password is wrong');
-    }
-  }
+  await verifyCurrentPasswordIfSet(auth.user, input.current_password);
   const newPw = validatePassword(input.new_password, 'new_password');
   const hash = await hashPassword(newPw);
   const now = ctx.now();
@@ -644,11 +675,8 @@ export async function enableUserTotp(ctx: CloudServiceContext, auth: Authenticat
     now,
     'rate_limited',
   );
-  if (typeof rawCode !== 'string' || !rawCode.trim() || rawCode.length > 16) {
-    throw new CloudError(400, 'invalid_code', 'Wrong verification code');
-  }
-  const secret = await decryptSecret(appSecret, auth.user.totp_secret);
-  const matchedStep = await verifyTotp(secret, rawCode.trim(), now, auth.user.totp_last_step);
+  const code = parseTotpCode(rawCode);
+  const matchedStep = await verifyUserTotpCode(appSecret, auth.user, code, now);
   if (matchedStep === null) {
     throw new CloudError(400, 'invalid_code', 'Wrong verification code');
   }
@@ -680,17 +708,9 @@ export async function disableUserTotp(
     now,
     'rate_limited',
   );
-  if (auth.user.password_hash) {
-    const cur = typeof input.current_password === 'string' ? input.current_password : '';
-    if (!(await verifyPassword(cur, auth.user.password_hash))) {
-      throw new CloudError(401, 'invalid_credentials', 'Current password is wrong');
-    }
-  }
-  if (typeof input.code !== 'string' || !input.code.trim() || input.code.length > 16) {
-    throw new CloudError(400, 'invalid_code', 'Wrong verification code');
-  }
-  const secret = await decryptSecret(appSecret, auth.user.totp_secret);
-  const matchedStep = await verifyTotp(secret, input.code.trim(), now, auth.user.totp_last_step);
+  await verifyCurrentPasswordIfSet(auth.user, input.current_password);
+  const code = parseTotpCode(input.code);
+  const matchedStep = await verifyUserTotpCode(appSecret, auth.user, code, now);
   if (matchedStep === null) {
     throw new CloudError(400, 'invalid_code', 'Wrong verification code');
   }
@@ -712,15 +732,7 @@ export async function listUserSessions(ctx: CloudServiceContext, auth: Authentic
      ORDER BY last_used_at DESC`,
     [auth.user.id, ctx.now()],
   );
-  return rows.map((r) => ({
-    id: r.id,
-    kind: r.kind,
-    name: r.name,
-    created_at: r.created_at,
-    last_used_at: r.last_used_at,
-    expires_at: r.expires_at,
-    current: r.id === auth.session.id,
-  }));
+  return rows.map((r) => toPublicSession(mapSessionRow(r), r.id === auth.session.id));
 }
 
 export async function deleteUserSession(
@@ -808,6 +820,19 @@ export async function startDeviceCodeLogin(
   };
 }
 
+async function requireDeviceCodeByUserCode(ctx: CloudServiceContext, rawCode: string): Promise<DeviceCodeRow> {
+  const userCode = normalizeUserCode(rawCode);
+  const row = await ctx.db.first<DeviceCodeRow>('SELECT * FROM device_codes WHERE user_code = ?', [userCode]);
+  if (!row) {
+    throw new CloudError(404, 'device_code_not_found', 'Verification code not found');
+  }
+  return row;
+}
+
+async function expirePendingDeviceCode(ctx: CloudServiceContext, deviceCodeHash: string): Promise<void> {
+  await ctx.db.run("UPDATE device_codes SET status = 'expired' WHERE device_code_hash = ? AND status = 'pending'", [deviceCodeHash]);
+}
+
 export async function getDeviceCodeInfo(
   ctx: CloudServiceContext,
   rawCode: string,
@@ -820,16 +845,10 @@ export async function getDeviceCodeInfo(
   expires_at: number;
 }> {
   const now = ctx.now();
-  const userCode = normalizeUserCode(rawCode);
-  const row = await ctx.db.first<DeviceCodeRow>('SELECT * FROM device_codes WHERE user_code = ?', [userCode]);
-  if (!row) {
-    throw new CloudError(404, 'device_code_not_found', 'Verification code not found');
-  }
+  const row = await requireDeviceCodeByUserCode(ctx, rawCode);
   let status = row.status;
   if (status === 'pending' && row.expires_at <= now) {
-    await ctx.db.run("UPDATE device_codes SET status = 'expired' WHERE device_code_hash = ? AND status = 'pending'", [
-      row.device_code_hash,
-    ]);
+    await expirePendingDeviceCode(ctx, row.device_code_hash);
     status = 'expired';
   }
   return {
@@ -847,15 +866,9 @@ export async function resolveDeviceCodeLogin(
   input: { userCode: string; userId: string; approve: boolean },
 ): Promise<void> {
   const now = ctx.now();
-  const userCode = normalizeUserCode(input.userCode);
-  const row = await ctx.db.first<DeviceCodeRow>('SELECT * FROM device_codes WHERE user_code = ?', [userCode]);
-  if (!row) {
-    throw new CloudError(404, 'device_code_not_found', 'Verification code not found');
-  }
+  const row = await requireDeviceCodeByUserCode(ctx, input.userCode);
   if (row.expires_at <= now) {
-    await ctx.db.run("UPDATE device_codes SET status = 'expired' WHERE device_code_hash = ? AND status = 'pending'", [
-      row.device_code_hash,
-    ]);
+    await expirePendingDeviceCode(ctx, row.device_code_hash);
     throw new CloudError(410, 'expired_token', 'Verification code has expired');
   }
   if (row.status !== 'pending') {

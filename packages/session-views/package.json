@@ -56,7 +56,8 @@
     "./terminalPreview/state": "./src/terminalPreview/state.ts",
     "./terminalPreview/terminalComposer": "./src/terminalPreview/terminalComposer.ts",
     "./terminalPreview/terminalPreview.css": "./src/terminalPreview/terminalPreview.css",
-    "./terminalPreview/transcript": "./src/terminalPreview/transcript.ts"
+    "./terminalPreview/transcript": "./src/terminalPreview/transcript.ts",
+    "./testing/conversationFixture": "./__tests__/conversationFixture.ts"
   },
   "dependencies": {
     "@shikijs/langs": "4.6.0",

@@ -8,11 +8,11 @@
 // marks lines that differ from the quick diff provider's text.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { withDownloadLinks, withTransfers } from '@test/transfers';
+import { withTransfers } from '@test/transfers';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
-withTransfers();
+const transfers = withTransfers();
 
 vi.mock('../../../../renderer/src/lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 
@@ -305,12 +305,12 @@ import { useGoneFiles, watchMessage } from '../gone';
 import { fakeSettingsApi, savedSettingResponse } from '@test/settings';
 import { useSettings } from '@host/settings';
 import { MIXED_LINE_ENDINGS } from '@host/eol';
-import { FakeHub, readyMachine, settle } from '@test/hub';
+import { FakeHub, settle } from '@test/hub';
 import { tooltipText } from '@workspace/ui/testing';
 import { createPaneHeaderStore, fitActions, PaneHeaderSlot, type ActionBarItem } from '@workspace/ui';
 
 /** The file on the machine. */
-let file: { text: string | Uint8Array<ArrayBuffer>; size: number; mtime: number } | undefined;
+let file: { text: string | Uint8Array<ArrayBuffer>; size: number; mtime: number; stamp?: string } | undefined;
 /** The status /file answers with instead of the file (a stat that failed),
  * and its code (the header of a plain-text failure). */
 let fileStatus: number | undefined;
@@ -351,7 +351,9 @@ function stubFetch() {
           headers: fileErrorCode ? { 'X-Error-Code': fileErrorCode } : {},
         });
       if (!file) return new Response('not found', { status: 404 });
-      const etag = `W/"${file.size.toString(16)}-${file.mtime.toString(16)}"`;
+      const etag = file.stamp
+        ? `"${file.stamp}-${file.size.toString(16)}-${file.mtime.toString(16)}"`
+        : `W/"${file.size.toString(16)}-${file.mtime.toString(16)}"`;
       // A range of the file's first bytes, as the hub answers one (serve.ts).
       const first = range && /^bytes=0-(\d+)$/.exec(range);
       if (first) {
@@ -367,7 +369,11 @@ function stubFetch() {
       statRequests.push(paths);
       return new Response(
         JSON.stringify({
-          entries: paths.map((path) => (file ? { path, exists: true, size: file.size, mtime: file.mtime } : { path, exists: false })),
+          entries: paths.map((path) =>
+            file
+              ? { path, exists: true, size: file.size, mtime: file.mtime, ...(file.stamp ? { stamp: file.stamp } : {}) }
+              : { path, exists: false },
+          ),
         }),
       );
     }
@@ -987,8 +993,6 @@ describe('EditorPane', () => {
   });
 
   describe('downloads', () => {
-    const { expectFollowed } = withDownloadLinks();
-
     it('offers files that are not text for download', async () => {
       file = { text: new Uint8Array([0x89, 0x50, 0, 1]), size: 4, mtime: 1 };
       expect((await loadText('m', '/a.bin')).kind).toBe('binary');
@@ -1002,7 +1006,7 @@ describe('EditorPane', () => {
       expect(host.textContent).toContain(t('files.binary', { name: 'a.bin' }));
       expect(host.querySelector('a[href*="download=1"]')).toBeNull();
       await act(async () => host.querySelector<HTMLButtonElement>('.files-editor-note button.btn')!.click());
-      expectFollowed('m', '/home/u/a.bin');
+      expect(transfers.downloads).toEqual([{ m: 'm', paths: ['/home/u/a.bin'] }]);
     });
 
     it('offers a tracked media download only for files outside this desktop', async () => {
@@ -1010,9 +1014,9 @@ describe('EditorPane', () => {
       await render(path);
       expect(host.querySelector('a[href*="download=1"]')).toBeNull();
       await act(async () => button(t('preview.download'))!.click());
-      expectFollowed('m', path);
+      expect(transfers.downloads).toEqual([{ m: 'm', paths: [path] }]);
 
-      await act(async () => useStore.getState().setMachines([readyMachine('m', { kind: 'local' })]));
+      transfers.downloadable = () => false;
       await render('/Users/u/clip.mp4');
       expect(host.querySelector('video')).not.toBeNull();
       expect(button(t('preview.download'))).toBeUndefined();
@@ -1370,6 +1374,32 @@ describe('EditorPane', () => {
       await advance(0);
       expect(editor.model?.getValue()).toBe('# My Unsaved Edit\n');
       expect(host.querySelector('[data-notice="conflict"]')?.textContent).toContain(t('files.conflict.changed', { name: 'bg.md' }));
+    });
+
+    it('reloads a clean editor and flags conflict in a dirty editor on same-length same-mtime overwrite via stamp', async () => {
+      file = { text: 'AAAA', size: 4, mtime: 5000, stamp: 'a'.repeat(32) };
+      await renderNow();
+      expect(editor.model?.getValue()).toBe('AAAA');
+
+      // 1. Clean editor: same-length, same-mtime rewrite with new stamp reloads silently.
+      file = { text: 'BBBB', size: 4, mtime: 5000, stamp: 'b'.repeat(32) };
+      await advance(CHECK_MS);
+      expect(editor.model?.getValue()).toBe('BBBB');
+
+      // 2. Dirty editor: same-length, same-mtime rewrite with new stamp raises conflict banner.
+      await edit('mine');
+      file = { text: 'CCCC', size: 4, mtime: 5000, stamp: 'c'.repeat(32) };
+      await advance(CHECK_MS);
+      expect(host.querySelector('[data-notice="conflict"]')?.textContent).toContain(t('files.conflict.changed', { name: 'notes.txt' }));
+
+      // 3. After Keep Editing dismisses stamp 'c', another same-length same-mtime rewrite ('d') raises conflict again.
+      await act(async () => button(t('files.conflict.keep'))!.click());
+      await advance(CHECK_MS);
+      expect(host.querySelector('[data-notice="conflict"]')).toBeNull();
+
+      file = { text: 'DDDD', size: 4, mtime: 5000, stamp: 'd'.repeat(32) };
+      await advance(CHECK_MS);
+      expect(host.querySelector('[data-notice="conflict"]')?.textContent).toContain(t('files.conflict.changed', { name: 'notes.txt' }));
     });
   });
 

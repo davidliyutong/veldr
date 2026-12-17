@@ -11,8 +11,8 @@ import { constants, lstatSync } from 'node:fs';
 import { chmod, lstat, open, readdir, rename, rm, utimes, unlink, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ensurePrivateDir, ensurePrivateDirSync } from '#shared/host/hostdirs.ts';
-import { openRegular, readHandleMax, readRegularSync } from '#shared/host/regular.ts';
-import { write as writeUserFile } from '#shared/host/userfile.ts';
+import { openRegular, readHandleMax } from '#shared/host/regular.ts';
+import { missing, read as readUserFile, write as writeUserFile, type Sig } from '#shared/host/userfile.ts';
 import { artifactBusy, sameArtifact, withArtifactPaths } from './paths.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
@@ -155,6 +155,7 @@ export class ArtifactStore {
   private readonly now: () => number;
   private readonly pubkeys: readonly ManifestPublicKey[];
   private snapshot?: Buffer;
+  private manifestSig?: Sig;
   private memoryCache: ManifestCacheState = emptyManifestCache();
 
   constructor(o: ArtifactStoreOptions) {
@@ -390,13 +391,26 @@ export class ArtifactStore {
   // store always verifies against this build's non-retired signing keys.
   readManifestCache(): ManifestCacheState {
     if (!this.rootDir) return structuredClone(this.memoryCache);
-    const invalid = (): ManifestCacheState => ({ version: 1, lastSeq: this.memoryCache.lastSeq, issue: 'invalid' });
+    const invalid = (): ManifestCacheState => {
+      this.manifestSig = undefined;
+      return { version: 1, lastSeq: this.memoryCache.lastSeq, issue: 'invalid' };
+    };
     try {
       const dir = lstatSync(this.rootDir, { throwIfNoEntry: false });
       if (dir && !dir.isDirectory()) return invalid();
-      const data = dir && readRegularSync(this.manifestCachePath, 4 * MAX_MANIFEST_BYTES, { noFollow: true });
-      if (!data) return this.memoryCache.lastSeq ? invalid() : emptyManifestCache();
-      if (this.snapshot?.equals(data)) return structuredClone(this.memoryCache);
+      const loaded = dir
+        ? readUserFile(this.manifestCachePath, { private: true, maxBytes: 4 * MAX_MANIFEST_BYTES })
+        : { data: null, sig: missing };
+      const data = loaded.data;
+      if (!data) {
+        if (this.memoryCache.lastSeq) return invalid();
+        this.manifestSig = loaded.sig;
+        return emptyManifestCache();
+      }
+      if (this.snapshot?.equals(data)) {
+        this.manifestSig = loaded.sig;
+        return structuredClone(this.memoryCache);
+      }
       const raw = cacheSchema.parse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data)));
       if (raw.lastSeq < this.memoryCache.lastSeq) return invalid();
       const base: ManifestCacheState = {
@@ -430,6 +444,7 @@ export class ArtifactStore {
         }
       }
       this.snapshot = data;
+      this.manifestSig = loaded.sig;
       this.memoryCache = state;
       return structuredClone(state);
     } catch {
@@ -450,7 +465,11 @@ export class ArtifactStore {
     if (this.rootDir) {
       ensurePrivateDirSync(this.rootDir, 'artifact directory');
       const data = Buffer.from(JSON.stringify({ ...header, bytes: rawJson.toString('base64'), signature }) + '\n');
-      writeUserFile(this.manifestCachePath, data);
+      this.manifestSig = writeUserFile(this.manifestCachePath, data, {
+        expected: this.manifestSig ?? missing,
+        private: true,
+        changed: () => new Fail('manifest_cache_changed', 409, 'manifest cache changed on disk'),
+      });
       this.snapshot = data;
     }
     this.memoryCache = { ...header, manifest: structuredClone(manifest) };

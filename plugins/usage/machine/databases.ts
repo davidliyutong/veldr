@@ -29,10 +29,9 @@
 // The project of an Antigravity generation and its time come from
 // protobuf blobs, decoded by a reader of the wire format that checks every
 // length against what is left (protoFields).
-import { lstat } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
+import { sqliteStamp } from '../../../backend/machine/agents/version.ts';
 import { firstNonEmpty, isObj, obj, str } from './env.ts';
-import { logStamp } from './logs.ts';
 import { projectName, rec, type Rec } from './parsers.ts';
 import { NO_ANSWER, SQLiteWorker, type SQLReply, type SQLRow, type SQLValue } from './sqlworker.ts';
 
@@ -92,39 +91,17 @@ export class DBError extends Error {
   }
 }
 
-/** The names SQLite opens besides a database's own. */
-const SIDE_FILES = ['-wal', '-shm', '-journal'];
-
 /** Looks at the database p and the files beside it that SQLite opens:
  * each one there must be a regular file of uid (no link, FIFO or device),
- * else DBError unreadable. Whether it has a write-ahead log; the stamp,
- * size and time (ns) of the database and its log together. */
+ * else DBError unreadable. Whether it has a write-ahead log; the stamp
+ * (stat + SQLite header/WAL/SHM/journal version), size and time (ns) of
+ * the database and its log together. */
 export async function dbFiles(p: string, uid = -1): Promise<{ wal: boolean; stamp: string; size: number; mtime: number }> {
-  const parts: string[] = [];
-  let wal = false;
-  let size = 0;
-  let mtime = 0;
-  for (const suffix of ['', ...SIDE_FILES]) {
-    let st;
-    try {
-      st = await lstat(p + suffix, { bigint: true });
-    } catch (err) {
-      if (suffix !== '' && (err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-        if (suffix === '-wal') parts.push('-');
-        continue;
-      }
-      throw new DBError('unreadable');
-    }
-    if (!st.isFile() || (uid >= 0 && Number(st.uid) !== uid)) throw new DBError('unreadable');
-    if (suffix === '' || suffix === '-wal') {
-      const file = logStamp(st);
-      parts.push(file.stamp);
-      size += file.size;
-      mtime = Math.max(mtime, file.mtime);
-      if (suffix === '-wal') wal = true;
-    }
+  try {
+    return await sqliteStamp(p, uid);
+  } catch {
+    throw new DBError('unreadable');
   }
-  return { wal, stamp: parts.join('|'), size, mtime };
 }
 
 /** The error of SQLite's code. */

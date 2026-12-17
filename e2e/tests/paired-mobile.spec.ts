@@ -448,7 +448,7 @@ test('a paired phone answers requests after reconnect, opens sheets and controls
     expect(baseColor).toMatch(/^#[0-9a-f]{6}$/i);
 
     // Open the chat row's MenuSheet (touch action sheet over backdrop -> registers dialog overlay).
-    await chatRow.getByRole('button', { name: /^Actions of / }).click();
+    await chatRow.getByRole('button', { name: /^Actions for / }).click();
     await expect(page.getByRole('dialog')).toBeVisible({ timeout: 10_000 });
     const dimmedColor = await waitFor(
       async () => {

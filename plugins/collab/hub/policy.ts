@@ -318,12 +318,10 @@ export class SensitiveActionGate {
     return { ...rec, detail: { ...rec.detail } };
   }
 
-  /** Immediately cancels all pending and unconsumed approvals for a workspace
-   * (called when Collaboration MCP is disabled on that workspace). */
-  cancelWorkspace(wsKey: string): string[] {
+  private cancelMatching(match: (rec: ApprovalRecord) => boolean): string[] {
     const cancelled: string[] = [];
     for (const [id, entry] of [...this.pending.entries()]) {
-      if (entry.record.workspaceKey !== wsKey) continue;
+      if (!match(entry.record)) continue;
       this.pending.delete(id);
       clearTimeout(entry.timer);
       entry.cleanupSignal?.();
@@ -334,63 +332,9 @@ export class SensitiveActionGate {
       this.onResolved?.(snap);
       entry.resolve(snap);
     }
-    // Also revoke any approved-but-not-yet-consumed grants for that workspace.
+    // Also revoke any approved-but-not-yet-consumed grants matching the filter.
     for (const rec of this.records.values()) {
-      if (rec.workspaceKey === wsKey && rec.status === 'approved' && !rec.consumed) {
-        rec.status = 'cancelled';
-        rec.resolvedAt = this.now();
-        if (!cancelled.includes(rec.id)) cancelled.push(rec.id);
-      }
-    }
-    if (cancelled.length > 0) this.onCancelledWorkspace?.(wsKey, cancelled);
-    return cancelled;
-  }
-
-  /** Cancels all pending and unconsumed approvals for a session. */
-  cancelSession(sessionId: string): string[] {
-    const cancelled: string[] = [];
-    for (const [id, entry] of [...this.pending.entries()]) {
-      if (entry.record.agentSessionId !== sessionId) continue;
-      this.pending.delete(id);
-      clearTimeout(entry.timer);
-      entry.cleanupSignal?.();
-      entry.record.status = 'cancelled';
-      entry.record.resolvedAt = this.now();
-      cancelled.push(id);
-      const snap = { ...entry.record, detail: { ...entry.record.detail } };
-      this.onResolved?.(snap);
-      entry.resolve(snap);
-    }
-    for (const rec of this.records.values()) {
-      if (rec.agentSessionId === sessionId && rec.status === 'approved' && !rec.consumed) {
-        rec.status = 'cancelled';
-        rec.resolvedAt = this.now();
-        if (!cancelled.includes(rec.id)) cancelled.push(rec.id);
-      }
-    }
-    return cancelled;
-  }
-
-  /** Cancels all pending and unconsumed approvals for an object (e.g. a browser
-   * view taken over by the user). */
-  cancelObject(objectId: string, actionPrefix?: string): string[] {
-    const cancelled: string[] = [];
-    for (const [id, entry] of [...this.pending.entries()]) {
-      if (entry.record.objectId !== objectId) continue;
-      if (actionPrefix && !entry.record.action.startsWith(actionPrefix)) continue;
-      this.pending.delete(id);
-      clearTimeout(entry.timer);
-      entry.cleanupSignal?.();
-      entry.record.status = 'cancelled';
-      entry.record.resolvedAt = this.now();
-      cancelled.push(id);
-      const snap = { ...entry.record, detail: { ...entry.record.detail } };
-      this.onResolved?.(snap);
-      entry.resolve(snap);
-    }
-    for (const rec of this.records.values()) {
-      if (rec.objectId !== objectId) continue;
-      if (actionPrefix && !rec.action.startsWith(actionPrefix)) continue;
+      if (!match(rec)) continue;
       if (rec.status === 'approved' && !rec.consumed) {
         rec.status = 'cancelled';
         rec.resolvedAt = this.now();
@@ -398,6 +342,25 @@ export class SensitiveActionGate {
       }
     }
     return cancelled;
+  }
+
+  /** Immediately cancels all pending and unconsumed approvals for a workspace
+   * (called when Collaboration MCP is disabled on that workspace). */
+  cancelWorkspace(wsKey: string): string[] {
+    const cancelled = this.cancelMatching((rec) => rec.workspaceKey === wsKey);
+    if (cancelled.length > 0) this.onCancelledWorkspace?.(wsKey, cancelled);
+    return cancelled;
+  }
+
+  /** Cancels all pending and unconsumed approvals for a session. */
+  cancelSession(sessionId: string): string[] {
+    return this.cancelMatching((rec) => rec.agentSessionId === sessionId);
+  }
+
+  /** Cancels all pending and unconsumed approvals for an object (e.g. a browser
+   * view taken over by the user). */
+  cancelObject(objectId: string, actionPrefix?: string): string[] {
+    return this.cancelMatching((rec) => rec.objectId === objectId && (!actionPrefix || rec.action.startsWith(actionPrefix)));
   }
 
   /** Cancels every pending and unconsumed approval across all workspaces. */

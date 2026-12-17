@@ -12,14 +12,14 @@ import type { Gate, Purpose } from '../gate.ts';
 import type { Authenticator, Store, StoreOptions, Window } from '../store.ts';
 import { verifyAssertion, type Assertion } from '../webauthn.ts';
 
-export const MAX_PENDING_PER_MACHINE = 4;
 export const MAX_NAMES = 64;
 export const NOISY_EVERY = 60_000;
 export const CHANGED_EVERY = 1000;
 export const LOCK_CHECK_EVERY = 60_000;
 
-/** The proof's purposes. */
-export const For = { Session: 'session', Answer: 'answer', Register: 'register', Reveal: 'reveal', Change: 'change' } as const;
+/** The proof's purposes: biometric unlock ('session') and authenticator
+ * enrollment ('register'). */
+export const For = { Session: 'session', Register: 'register' } as const;
 
 export interface VaultOptions {
   /** The desktop app's verify key of this launch (its hello); without one
@@ -31,7 +31,6 @@ export interface VaultOptions {
    * settings otherwise, and steps run inside the key's lock. */
   store?: StoreOptions;
   mono?: () => number;
-  approvalTimeoutMs?: number;
   autoLockMs?: number;
   lockCheckMs?: number;
   noisyEveryMs?: number;
@@ -43,21 +42,14 @@ export interface VaultOptions {
   addStep?: () => void | Promise<void>;
 }
 
-/** A proof as a page sends it: the desktop shell's MAC (hex), or a
- * WebAuthn assertion (base64url). */
+/** A WebAuthn assertion (base64url) sent with registration or PRF unlock. */
 export interface ProofBody {
-  nonce: string;
+  nonce?: string;
   mac?: string | null;
   credential?: string | null;
   clientDataJSON?: string | null;
   authenticatorData?: string | null;
   signature?: string | null;
-}
-
-/** The user's word for one action: a proof made for it, or the passphrase. */
-export interface Fresh {
-  proof?: ProofBody | null;
-  passphrase?: string | null;
 }
 
 export interface WorkspaceEnvResult {
@@ -70,7 +62,7 @@ export interface WorkspaceEnvResult {
   corrupt?: boolean;
 }
 
-/** An unlock as a page sends it in POST session: the desktop app's entry
+/** An unlock as a page sends it in POST /unlock: the desktop app's entry
  * and relay, or a credential's PRF output with its assertion. */
 export interface UnlockBody {
   nonce: string;
@@ -108,7 +100,6 @@ export interface VaultHost {
   now(): Date;
   open(): Store;
   accessLog(): WorkerAccessLog;
-  approvalTimeout(): number;
   passphraseDays(): number;
   runLimits(): VaultRun;
   changed(): void;

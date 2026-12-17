@@ -1,8 +1,11 @@
-import { en, type MessageKey, type Messages } from './en.ts';
+import { setLocale as setKitLocale, translate as translateKit, type KitKey } from '@workspace/ui/kit';
+import { en, type MobileMessageKey, type Messages } from './en.ts';
 import { zhCN } from './zh-CN.ts';
 
 import { detectLocale, systemLocale, formatMessage, type Locale } from '@workspace/ui/locale';
 export { detectLocale, locales, type Locale } from '@workspace/ui/locale';
+
+export type MessageKey = MobileMessageKey | KitKey;
 
 const dicts: Record<Locale, Messages> = { en, 'zh-CN': zhCN };
 
@@ -14,16 +17,18 @@ export function getLocale(): Locale {
 
 export function setLocale(setting: string): Locale {
   currentLocale = detectLocale(setting);
+  setKitLocale(currentLocale);
   if (typeof document !== 'undefined') document.documentElement.lang = currentLocale;
   return currentLocale;
 }
 
 export function translate(l: Locale, key: MessageKey, vars?: Record<string, string | number>): string {
-  return formatMessage(dicts[l][key] ?? en[key], vars);
+  if (key in dicts[l]) return formatMessage(dicts[l][key as MobileMessageKey] ?? en[key as MobileMessageKey], vars);
+  return translateKit(l, key as KitKey, vars);
 }
 
 export function t(key: MessageKey, vars?: Record<string, string | number>): string {
   return translate(currentLocale, key, vars);
 }
 
-export type { MessageKey, Messages };
+export type { MobileMessageKey, Messages };

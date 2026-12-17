@@ -19,6 +19,11 @@ test('proxy selection uses the approved hostname and port before dialing the IP'
   expect(metadataProxy(ipv6, { ...env, NO_PROXY: '[2606:4700:4700::1111]:443' })).toBe(proxy);
   expect(metadataProxy(new URL('https://[::1]'), env)).toBe(false);
   expect(metadataProxy(new URL('https://catalog.example.org.'), { ...env, NO_PROXY: 'example.org' })).toBe(false);
+  // Regression: ALL_PROXY fallback and CIDR rules in NO_PROXY apply to metadata transport too.
+  expect(metadataProxy(origin, { ALL_PROXY: 'http://all-proxy.invalid:3128' })).toBe('http://all-proxy.invalid:3128');
+  expect(metadataProxy(new URL('https://10.1.2.3/feed'), { ...env, NO_PROXY: '10.0.0.0/8' })).toBe(false);
+  expect(metadataProxy(ipv6, { ...env, NO_PROXY: '2606:4700::/32' })).toBe(false);
+  expect(() => metadataProxy(origin, { ALL_PROXY: 'socks5://127.0.0.1:1080' })).toThrow('unsupported proxy');
 });
 
 test('a private TLS fixture verifies the original certificate name and sends the correct authority', async () => {

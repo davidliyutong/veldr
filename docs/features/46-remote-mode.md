@@ -36,7 +36,7 @@ Cloud discovery, signaling and [push delivery](53-mobile-pwa.md#notifications) c
 
 Heartbeat and publication requests can overlap. Change only the directory fields each request supplies and recheck ownership when committing. Omitting an endpoint list preserves it. Sending an empty list clears it.
 
-WebRTC can outlive signaling. Recheck eligibility through leases and close revoked peers independently. A Cloud worker can receive stale frames after waking or miss a close event. The directory assigns each new hub connection a generation so a late close cannot mark its replacement offline.
+WebRTC can outlive signaling. Recheck eligibility through leases and close revoked peers independently. A Cloud worker can receive stale frames after waking or miss a close event. The directory assigns each new hub connection a generation so a late close cannot mark its replacement offline. Stopping or shutting down Cloud signaling cancels any in-flight ticket fetch, socket, keepalive, or reconnect timer so late callbacks cannot reschedule a reconnect.
 
 The hub runtime needs a WebRTC helper. Separate credit by session and lane so file transfers cannot starve input on the shared pipe.
 
@@ -48,7 +48,7 @@ Probe quiet peers because transports can take minutes to detect loss. Deliver th
 
 ## Protocol boundaries
 
-[Upgrade together](../deployment.md#upgrading) for hublink protocol 1 and Hub API 2. Check capabilities on the connection carrying the operation. Older hubs could silently drop save conditions. Require `save.preconditions` for digest-guarded file writes and all direct index edits because index conditions travel inside the body.
+[Upgrade together](../deployment.md#upgrading) for hublink protocol 1 and Hub API 2. L2 sessions always require Noise IK; the built-in desktop stdio channel uses L0 and L1 directly without L2. Check capabilities on the connection carrying the operation. Older hubs could silently drop save conditions. Require `save.preconditions` for digest-guarded file writes and all direct index edits because index conditions travel inside the body.
 
 The first read can contain a handshake and later frames. Preserve their order across receiver changes and replay a probed handshake only once. Bound both bytes and queued messages because even an empty frame takes memory.
 

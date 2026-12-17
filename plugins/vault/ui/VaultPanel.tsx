@@ -1,14 +1,13 @@
 // The variable vault's panel. Under its header the gate's bar (Gate.tsx):
-// unlocked on this page with Lock, the passphrase to unlock it, or a card
-// creating the vault's passphrase (biometrics are set in the vault's page
-// of Settings: Biometrics.tsx). Then requests waiting for an answer and
-// four views, each a tab of the header's second row or a section of its own
-// (the kit's PanelViews): the variables (Variables.tsx: never their values,
-// except one revealed on request), the presets (Presets.tsx), the access log
-// (AccessLog.tsx: filtered by machine and outcome, by day) and how to
-// connect a coding agent's CLI on each machine (SetupGuide.tsx). Each view
-// says its part of a header (New, Select, its filter); the panel's "⋯" ends
-// with the gate's items.
+// unlocked with Lock, the passphrase to unlock it, or a card creating the
+// vault's passphrase (biometrics are set in the vault's page of Settings:
+// Biometrics.tsx). Then four views, each a tab of the header's second row or a
+// section of its own (the kit's PanelViews): the variables (Variables.tsx:
+// never their values, except one revealed on request), the presets
+// (Presets.tsx), the access log (AccessLog.tsx: filtered by machine and
+// outcome, by day) and how to connect a coding agent's CLI on each machine
+// (SetupGuide.tsx). Each view says its part of a header (New, Select, its
+// filter); the panel's "⋯" ends with the gate's items.
 import { useEffect, useState, type ReactNode } from 'react';
 import {
   EmptyState,
@@ -21,8 +20,7 @@ import {
   type PanelView,
 } from '@workspace/ui';
 import { t } from '@host/i18n';
-import { loadErrorText, loadRequests, loadVault, useVault } from './api';
-import { RequestCard } from './Approvals';
+import { isVaultUnlocked, loadErrorText, loadVault, useVault } from './api';
 import { Gate, useGateMenu } from './Gate';
 import { Variables } from './Variables';
 import { Presets } from './Presets';
@@ -43,7 +41,7 @@ function LoadError({ code }: { code: string }) {
   const [busy, setBusy] = useState(false);
   const retry = () => {
     setBusy(true);
-    void Promise.all([loadVault(), loadRequests()]).finally(() => setBusy(false));
+    void loadVault().finally(() => setBusy(false));
   };
   return (
     <div className="vault-load-error" data-error={code}>
@@ -59,7 +57,7 @@ function Header({ config }: { config: PanelHeaderConfig }) {
 }
 
 export function VaultPanel() {
-  const { status, variables, presets, error, requests, session } = useVault();
+  const { status, variables, presets, error } = useVault();
   // The tab shown last is shown again (the panel unmounts when another is shown).
   const [tab, setTab] = usePersistentChoice('vault.tab', 'variables', TABS);
   // A variable pointed at (a name in the access log) is on the Variables tab.
@@ -72,17 +70,16 @@ export function VaultPanel() {
   const gateMenu = useGateMenu(changing, setChanging, unlockEntry);
   useEffect(() => {
     void loadVault();
-    void loadRequests();
   }, []);
   if (error === 'unavailable') return <EmptyState>{t('vault.unavailable')}</EmptyState>;
   if (!status) return error ? <LoadError code={error} /> : <LoadingState />;
-  const pending = Object.values(requests);
+  const unlocked = isVaultUnlocked(status);
   const count: Partial<Record<Tab, number>> = { variables: variables.length, presets: presets.length };
   const tabbed = status.mode === 'passphrase' || variables.length > 0 || presets.length > 0;
   const header: PanelHeaderConfig = { menu: gateMenu };
   const content: Record<Tab, () => ReactNode> = {
-    variables: () => <Variables session={session} />,
-    presets: () => <Presets session={session} />,
+    variables: () => <Variables unlocked={unlocked} />,
+    presets: () => <Presets unlocked={unlocked} />,
     log: () => <AccessLog />,
     connect: () => <SetupGuide />,
   };
@@ -92,13 +89,6 @@ export function VaultPanel() {
       <Gate changing={changing} onChanging={setChanging} onUnlockEntry={setUnlockEntry} />
       <div className="vault-body">
         {error && <LoadError code={error} />}
-        {pending.length > 0 && (
-          <section className="vault-pending" aria-label={t('vault.requests')}>
-            {pending.map((r) => (
-              <RequestCard key={r.id} req={r} />
-            ))}
-          </section>
-        )}
         {tabbed ? (
           <PanelViews
             id="vault"

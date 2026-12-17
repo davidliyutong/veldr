@@ -3,10 +3,9 @@
 // The vault's export and import dialogs and the variable list's choice
 // (plugins/vault) against a stand-in for the hub: the hub builds the
 // export file and reads an import, so the page sends passphrases and the
-// file's text and never gets a value; an export asks for the vault's
-// passphrase again; an import previews, takes a choice per variable and
-// imports in one call; chosen variables are exported, deleted or given
-// other machines together.
+// file's text and never gets a value; export/import ask for the vault's
+// passphrase only when locked; an import previews, takes a choice per variable
+// and imports in one call; chosen variables are exported or deleted together.
 
 import { dispatchInput, fillInput } from '@workspace/ui/testing/input';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -21,7 +20,7 @@ import { withPlugins } from '@test/plugins';
 import { inPanel } from '@test/panel';
 import { VaultPanel } from '../VaultPanel';
 import { VaultDialogs } from '../Transfer';
-import { endSession, loadVault, openSession, useVault, vaultApi } from '../api';
+import { loadVault, unlockVault, useVault, vaultApi } from '../api';
 import { openVaultExport, openVaultImport, vaultPlugin } from '..';
 import { VaultSettingsExtra } from '../SettingsExtra';
 import { useVaultDialog } from '../dialogs';
@@ -29,13 +28,11 @@ import { useVaultDialog } from '../dialogs';
 interface Call {
   method: string;
   url: string;
-  token?: string;
   body?: Record<string, unknown>;
 }
 
 const PASS = 'right passphrase';
 const FILE_PASS = 'a long file phrase';
-const TOKEN = 'tok-1';
 const FILE = '{"format":"x-vault-export","version":1,"ciphertext":"c2VhbGVk"}';
 
 const flush = () => act(async () => new Promise((r) => setTimeout(r, 0)));
@@ -58,12 +55,11 @@ describe('vault files and choices', () => {
   let saved: { name: string; text: string }[];
   let vaultStatus: { mode: string; locked: boolean; setup?: boolean };
 
-  beforeEach(async () => {
+  beforeEach(() => {
     calls = [];
     saved = [];
-    vaultStatus = { mode: 'passphrase', locked: false };
-    await endSession().catch(() => undefined);
-    useVault.setState({ status: undefined, variables: [], log: [], requests: {}, error: undefined, session: false });
+    vaultStatus = { mode: 'passphrase', locked: true };
+    useVault.setState({ status: undefined, variables: [], log: [], error: undefined });
     useVaultDialog.setState({ dialog: undefined });
     useStore.setState({
       order: ['local', 'gpu'],
@@ -71,33 +67,27 @@ describe('vault files and choices', () => {
     });
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       const method = init?.method ?? 'GET';
-      const headers = (init?.headers ?? {}) as Record<string, string>;
-      const token = headers['X-Vault-Session'];
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-      calls.push({ method, url, token, body });
+      calls.push({ method, url, body });
       const json = (v: unknown, code = 200) => new Response(JSON.stringify(v), { status: code });
       if (url === '/api/p/vault' && method === 'GET')
         return json({
           status: vaultStatus,
-          session: token === TOKEN,
           variables: ['A', 'B', 'C', 'D'].map((name) => ({
             name,
             description: '',
-            machines: [],
-            injectOnly: false,
             created: '',
             updated: '',
           })),
         });
       if (url === '/api/p/vault/log') return json({ log: [] });
-      if (url === '/api/p/vault/requests') return json({ requests: [] });
-      if (url === '/api/p/vault/session' && method === 'POST')
-        return body.passphrase === PASS
-          ? json({ session: TOKEN, status: { mode: 'passphrase', locked: false } })
-          : json({ error: 'wrong_passphrase' }, 403);
-      if (token !== TOKEN) return json({ error: 'vault_session' }, 401);
-      if (url === '/api/p/vault/export') {
+      if (url === '/api/p/vault/unlock' && method === 'POST') {
         if (body.passphrase !== PASS) return json({ error: 'wrong_passphrase' }, 403);
+        vaultStatus = { mode: 'passphrase', locked: false };
+        return json({ status: vaultStatus });
+      }
+      if (vaultStatus.locked) return json({ error: 'vault_locked' }, 409);
+      if (url === '/api/p/vault/export') {
         return new Response(FILE, { status: 200 });
       }
       if (url === '/api/p/vault/import/preview') {
@@ -105,14 +95,10 @@ describe('vault files and choices', () => {
         return json({
           exported: '2026-01-02T03:04:05Z',
           variables: [
-            { name: 'NEW', description: 'new one', injectOnly: false, machines: ['gpu'], unknown: ['m9'], exists: false },
-            { name: 'A', description: '', injectOnly: true, machines: ['*'], exists: true },
-            { name: 'B', description: '', injectOnly: false, machines: [], exists: true },
-            { name: 'bad-name', description: '', injectOnly: false, machines: [], exists: false, invalid: 'invalid_name' },
-          ],
-          machines: [
-            { id: 'gpu', label: 'GPU box', local: false, known: true },
-            { id: 'm9', label: 'old server', local: false, known: false },
+            { name: 'NEW', description: 'new one', exists: false },
+            { name: 'A', description: '', exists: true },
+            { name: 'B', description: '', exists: true },
+            { name: 'bad-name', description: '', exists: false, invalid: 'invalid_name' },
           ],
         });
       }
@@ -134,7 +120,7 @@ describe('vault files and choices', () => {
     vi.restoreAllMocks();
   });
 
-  it('exports the chosen variables once the vault’s passphrase is given again', async () => {
+  it('unlocks when locked and exports the chosen variables', async () => {
     await ui.renderAsync(createElement(VaultDialogs));
     await act(async () => openVaultExport(['A', 'C']));
     await flush();
@@ -156,18 +142,17 @@ describe('vault files and choices', () => {
     await act(async () => type(field(t('vault.passphraseRepeat')), FILE_PASS));
     await act(async () => submit().click());
     await flush();
-    // A page without a session opens one first, with the same passphrase.
+    // Locked: unlocks first, then exports without sending the vault passphrase.
     const urls = calls.map((c) => c.url);
-    expect(urls.indexOf('/api/p/vault/session')).toBeLessThan(urls.indexOf('/api/p/vault/export'));
+    expect(urls.indexOf('/api/p/vault/unlock')).toBeLessThan(urls.indexOf('/api/p/vault/export'));
     const exp = calls.find((c) => c.url === '/api/p/vault/export')!;
-    expect(exp).toMatchObject({ method: 'POST', token: TOKEN, body: { passphrase: PASS, filePassphrase: FILE_PASS, names: ['A', 'C'] } });
+    expect(exp).toMatchObject({ method: 'POST', body: { filePassphrase: FILE_PASS, names: ['A', 'C'] } });
     expect(saved).toHaveLength(1);
     expect(saved[0].name).toMatch(new RegExp(`^${APP_SLUG}-vault-\\d{4}-\\d\\d-\\d\\d\\.json$`));
     expect(document.querySelector('.vault-transfer')).toBeNull();
   });
 
-  it('exports all when nothing is chosen, and says why it failed', async () => {
-    await openSession(PASS);
+  it('exports all when unlocked without asking for the vault passphrase, and reports unlock errors when locked', async () => {
     await ui.renderAsync(createElement(VaultDialogs));
     await act(async () => openVaultExport());
     await flush();
@@ -181,16 +166,29 @@ describe('vault files and choices', () => {
     await act(async () => submit().click());
     await flush();
     expect(document.querySelector('.vault-transfer .callout.error')?.textContent).toBe(t('vault.error.wrong_passphrase'));
-    expect(calls.find((c) => c.url === '/api/p/vault/export')?.body).toMatchObject({ all: true });
     expect(saved).toHaveLength(0);
+
+    // Once unlocked, no vault passphrase field is shown.
+    await act(async () => unlockVault(PASS));
+    await act(async () => openVaultExport());
+    await flush();
+    expect(document.querySelectorAll('.vault-transfer input[type="password"]')).toHaveLength(2);
+    await act(async () => {
+      type(field(t('vault.export.filePassphrase')), FILE_PASS);
+      type(field(t('vault.passphraseRepeat')), FILE_PASS);
+    });
+    await act(async () => submit().click());
+    await flush();
+    expect(calls.find((c) => c.url === '/api/p/vault/export')?.body).toEqual({ all: true, filePassphrase: FILE_PASS });
+    expect(saved).toHaveLength(1);
   });
 
   it('previews a file without values, takes a choice per variable and imports in one call', async () => {
-    await openSession(PASS);
+    await unlockVault(PASS);
     await ui.renderAsync(createElement(VaultDialogs));
     await act(async () => openVaultImport());
     await flush();
-    // The page has a session: no vault passphrase is asked.
+    // Unlocked: no vault passphrase is asked.
     expect(document.querySelectorAll('.vault-transfer input[type="password"]')).toHaveLength(1);
     // The file is chosen with the kit's file field: its button, then its name.
     expect(document.querySelector('[data-field="file"] [data-file-choose]')).not.toBeNull();
@@ -214,7 +212,7 @@ describe('vault files and choices', () => {
     let reply!: () => void;
     vi.spyOn(vaultApi, 'importPreview').mockImplementationOnce(async () => {
       await new Promise<void>((resolve) => (reply = resolve));
-      return { variables: [], machines: [] };
+      return { variables: [] };
     });
     await act(async () => submit().click());
     await flush();
@@ -245,8 +243,6 @@ describe('vault files and choices', () => {
     await act(async () => action(3).click());
     expect(listed()).toEqual(['skip', 'rename'].map(label));
     await choose(action(3), 'skip');
-    expect(rows[0].textContent).toContain('GPU box');
-    expect(rows[0].querySelector('[data-unknown]')?.textContent).toContain('old server');
     // Names that exist: overwrite them all; then rename one of them.
     await choose(document.querySelector<HTMLButtonElement>(`.picker-button[aria-label="${t('vault.import.existing')}"]`)!, 'overwrite');
     expect([1, 2].map((i) => action(i).textContent)).toEqual(['overwrite', 'overwrite'].map(label));
@@ -281,8 +277,8 @@ describe('vault files and choices', () => {
   const click = (el: Element, o: MouseEventInit = {}) =>
     act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...o })));
 
-  it('chooses variables (all, a range with shift) and deletes or changes them together', async () => {
-    await openSession(PASS);
+  it('chooses variables (all, a range with shift) and exports or deletes them together', async () => {
+    await unlockVault(PASS);
     await ui.renderAsync(createElement('div', null, inPanel(VaultPanel), createElement(VaultDialogs)));
     await flush();
     // No lone Select All: the header's Select starts choosing, its bar has Select All.
@@ -306,18 +302,6 @@ describe('vault files and choices', () => {
     await act(async () => ui.host.querySelector<HTMLButtonElement>('[data-bulk="export"]')!.click());
     expect(useVaultDialog.getState().dialog).toEqual({ kind: 'export', names: ['B', 'D'] });
     act(() => useVaultDialog.setState({ dialog: undefined }));
-
-    // Who may read them: a form under the button; all machines, one call each.
-    await act(async () => ui.host.querySelector<HTMLButtonElement>('[data-bulk="access"]')!.click());
-    const form = document.querySelector<HTMLElement>('[data-form="access"]')!;
-    expect(form.getAttribute('role')).toBe('dialog');
-    await act(async () => form.querySelectorAll<HTMLButtonElement>('[role="radio"]')[2].click());
-    await act(async () => form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
-    await flush();
-    const puts = calls.filter((c) => c.method === 'PUT');
-    expect(puts.map((c) => c.url)).toEqual(['/api/p/vault/vars/B', '/api/p/vault/vars/D']);
-    for (const p of puts) expect(p.body).toEqual({ machines: ['*'] });
-    expect(document.querySelector('[data-form="access"]')).toBeNull();
 
     // Delete them after one confirmation that says how many and names them: one request.
     await click(rowOf('C'));
@@ -350,7 +334,7 @@ describe('vault files and choices', () => {
   });
 
   it('chooses rows with Ctrl- and Shift-clicks, keeps only rows shown, and clears with Escape', async () => {
-    await openSession(PASS);
+    await unlockVault(PASS);
     await ui.renderAsync(createElement('div', null, inPanel(VaultPanel), createElement(VaultDialogs)));
     await flush();
     // A plain click on a row chooses nothing; jsdom is no Mac, so Ctrl toggles.
@@ -393,7 +377,7 @@ describe('vault files and choices', () => {
   });
 
   it('renames a variable in its row: a double click on the name; a bad or taken name keeps the field open', async () => {
-    await openSession(PASS);
+    await unlockVault(PASS);
     await ui.renderAsync(createElement('div', null, inPanel(VaultPanel), createElement(VaultDialogs)));
     await flush();
     const name = (n: string) => ui.host.querySelector<HTMLElement>(`.vault-row[data-name="${n}"] .vault-name`)!;
@@ -417,7 +401,7 @@ describe('vault files and choices', () => {
     await type('B2');
     await enter();
     await flush();
-    expect(calls.filter((c) => c.method === 'PUT').at(-1)).toMatchObject({ url: '/api/p/vault/vars/B', body: { to: 'B2' }, token: TOKEN });
+    expect(calls.filter((c) => c.method === 'PUT').at(-1)).toMatchObject({ url: '/api/p/vault/vars/B', body: { to: 'B2' } });
     expect(field()).toBeNull();
     // Escape leaves the name as it was.
     await act(async () => void name('D').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));

@@ -2,8 +2,9 @@
 // paired device's hublink session through it, as a hub with --wss-listen
 // serves it (on loopback, a free port, files in a temporary directory).
 import { afterEach, describe, expect, test } from 'bun:test';
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { hooks as userfileHooks } from '#shared/host/userfile.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { discard } from '#shared/lib/log.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
@@ -70,6 +71,49 @@ describe('the self-signed certificate', () => {
     // A file that is not one: a new key.
     writeFileSync(file, 'not json');
     expect(formatSpkiPin(computeSpkiSha256(loadOrCreateSelfSignedCert(file).certPem))).not.toBe(pin);
+  });
+
+  test.skipIf(process.platform === 'win32')('tightens loose permissions on read and refuses symlinks', () => {
+    const file = join(tempDir('hl-wss-perm-'), 'hub-wss.json');
+    loadOrCreateSelfSignedCert(file);
+
+    chmodSync(file, 0o644);
+    loadOrCreateSelfSignedCert(file);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+
+    const link = join(tempDir('hl-wss-link-'), 'hub-wss.json');
+    symlinkSync(file, link);
+    expect(() => loadOrCreateSelfSignedCert(link)).toThrow();
+  });
+
+  test('adopts a concurrent winner on simultaneous first start and renewal', () => {
+    const dir = tempDir('hl-wss-race-');
+    const file = join(dir, 'hub-wss.json');
+    const winner = generateSelfSignedCert({
+      commonName: 'hublink-wss',
+      ipAddresses: ['127.0.0.1', '::1'],
+      validDays: SELF_SIGNED_VALID_DAYS,
+    });
+    const winnerPayload = JSON.stringify({ version: 1, keyPem: winner.keyPem, certPem: winner.certPem }, null, 2) + '\n';
+
+    const origSync = userfileHooks.syncFile;
+    let injected = false;
+    try {
+      userfileHooks.syncFile = (fd, p) => {
+        origSync(fd, p);
+        if (!injected) {
+          injected = true;
+          writeFileSync(file, winnerPayload, { flag: 'wx', mode: 0o600 });
+        }
+      };
+      const adopted = loadOrCreateSelfSignedCert(file);
+      expect(adopted.certPem).toBe(winner.certPem);
+      expect(adopted.keyPem).toBe(winner.keyPem);
+      expect(adopted.renewed).toBe(false);
+    } finally {
+      userfileHooks.syncFile = origSync;
+    }
+    expect(JSON.parse(readFileSync(file, 'utf8')).certPem).toBe(winner.certPem);
   });
 });
 

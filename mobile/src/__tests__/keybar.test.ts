@@ -10,8 +10,7 @@ import { resolve } from 'node:path';
 import keyTable from '../../../spec/vectors/vt-keys.json';
 import { vtFromBytes } from '@workspace/terminal/vt/module';
 import { Terminal } from '@workspace/terminal/vt/terminal';
-import { en } from '../i18n/en.ts';
-import { zhCN } from '../i18n/zh-CN.ts';
+import { translate } from '../i18n/index.ts';
 import { ALL_KEYS, FIXED_ROW, PAGES, type BarKeyEvent } from '../terminal/keybar.ts';
 import {
   barKeyInput,
@@ -121,12 +120,12 @@ describe('the key bar against the key table', () => {
 
   it('names every key for a screen reader in both languages, and lays out two rows', () => {
     for (const k of ALL_KEYS) {
-      expect(en[k.aria], k.id).toBeTruthy();
-      expect(zhCN[k.aria], k.id).toBeTruthy();
+      expect(translate('en', k.aria), k.id).not.toBe(k.aria);
+      expect(translate('zh-CN', k.aria), k.id).not.toBe(k.aria);
     }
     for (const p of PAGES) {
-      expect(en[p.label]).toBeTruthy();
-      expect(zhCN[p.label]).toBeTruthy();
+      expect(translate('en', p.label)).not.toBe(p.label);
+      expect(translate('zh-CN', p.label)).not.toBe(p.label);
     }
     expect(FIXED_ROW.map((k) => k.id)).toEqual(['esc', 'tab', 'ctrl', 'alt', 'shift', 'left', 'down', 'up', 'right', 'hideKeyboard']);
     expect(PAGES.map((p) => p.id)).toEqual(['combos', 'navigation', 'symbols', 'agent']);

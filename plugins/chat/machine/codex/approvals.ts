@@ -11,8 +11,10 @@ import {
   type QuestionAnswer,
   type Sink,
 } from '../adapter.ts';
+import type { ReadonlySessionLifecycle } from '../session-lifecycle.ts';
 import type { ServerRequests, UserInput } from './appserver.gen.ts';
 import { isMode, type Settings } from './config.ts';
+import type { ReadonlyCodexTurnLifecycle } from './lifecycle.ts';
 import {
   ItemType,
   MAX_TITLE,
@@ -54,12 +56,8 @@ import {
 
 /** Narrow session surface needed to bridge approvals, plans, and questions. */
 export interface ApprovalHost {
-  readonly ended: boolean;
-  readonly closing: boolean;
-  readonly active: boolean;
-  readonly turn: string;
-  readonly turnMode: string;
-  readonly compacting: boolean;
+  readonly session: ReadonlySessionLifecycle;
+  readonly turn: ReadonlyCodexTurnLifecycle;
   readonly st: Settings;
   readonly prevMode: string;
   readonly signal: AbortSignal;
@@ -68,7 +66,6 @@ export interface ApprovalHost {
   readonly mapper: Mapper;
   readonly items: ReadonlyMap<string, OpenItem>;
   readonly queue: Message[];
-  readonly steers: Message[];
   allowFull(): boolean;
   applyPlanMode(mode: string): void;
   current(srv: AppServer): boolean;
@@ -85,12 +82,31 @@ export interface ApprovalHost {
 export class ApprovalBridge {
   private readonly host: ApprovalHost;
   readonly pending: Map<string, Pending>;
-  ask: PlanAsk | null = null;
+  private ask: PlanAsk | null = null;
   private asyncAsk: PlanAsk | null = null;
 
   constructor(host: ApprovalHost, pending = new Map<string, Pending>()) {
     this.host = host;
     this.pending = pending;
+  }
+
+  get hasPlanAsk(): boolean {
+    return this.ask !== null;
+  }
+
+  /** Supersedes an open plan approval ask and returns its settlement promise,
+   * or null synchronously when no plan ask is active. */
+  supersedePlanAsk(): Promise<void> | null {
+    const a = this.ask;
+    if (!a) return null;
+    a.superseded = true;
+    a.ac.abort();
+    return a.done;
+  }
+
+  /** Aborts any open plan approval ask without waiting. */
+  cancelPlanAsk(): void {
+    this.ask?.ac.abort();
   }
 
   /** Empties the requests that wait (or only blocking ones when blockingOnly). */
@@ -148,7 +164,7 @@ export class ApprovalBridge {
   /** Launches a non-blocking question ask for an agentMessage's async
    * questions; supersedes any prior unanswered async question ask. */
   startAsyncAsk(qs: AsyncQuestion[], itemId: string, parent: string): void {
-    if (this.host.ended || this.host.closing || qs.length === 0) return;
+    if (this.host.session.isStopping || qs.length === 0) return;
     this.supersedeAsyncAsk();
     const { promise: done, resolve } = Promise.withResolvers<void>();
     const a: PlanAsk = { ac: new AbortController(), done, superseded: false };
@@ -203,7 +219,7 @@ export class ApprovalBridge {
     if (
       (this.host.st.mode === Mode.Full && this.host.allowFull()) ||
       (this.host.st.mode === Mode.AcceptEdits &&
-        this.host.turnMode === Mode.Default &&
+        this.host.turn.mode === Mode.Default &&
         kind === chat.PermissionKind.File &&
         !params.grantRoot)
     ) {
@@ -339,7 +355,7 @@ export class ApprovalBridge {
     if (mode === Mode.Full && !this.host.allowFull()) return;
     if (!(await this.host.lock.acquire(this.host.signal))) return;
     try {
-      if (this.host.ended || this.host.closing || this.host.active || a.superseded) return;
+      if (this.host.session.isStopping || this.host.turn.isActive || a.superseded) return;
       if (mode === Mode.Full && !this.host.allowFull()) return;
       this.host.applyPlanMode(mode);
       this.host.emit(userEvent({ content: [textBlock(IMPLEMENT_PLAN)], message: '', clientId: '' }));
@@ -387,13 +403,13 @@ export class ApprovalBridge {
     if (reply === '') return;
     if (!(await this.host.lock.acquire(this.host.signal))) return;
     try {
-      if (this.host.ended || this.host.closing || a.superseded) return;
+      if (this.host.session.isStopping || a.superseded) return;
       const content = [textBlock(reply)];
       const msg: Message = { content, message: newID(), clientId: '' };
       const input = toUserInput(content);
-      if (this.host.active) {
-        if (this.host.queue.length + this.host.steers.length >= MAX_QUEUE) throw perr(Code.Busy, 'too many messages wait for the turn');
-        if (this.host.turn !== '' && !this.host.compacting) return await this.host.steerMessage(msg, input, true, this.host.signal);
+      if (this.host.turn.isActive) {
+        if (this.host.queue.length + this.host.turn.steerCount >= MAX_QUEUE) throw perr(Code.Busy, 'too many messages wait for the turn');
+        if (this.host.turn.steerableTurnId !== null) return await this.host.steerMessage(msg, input, true, this.host.signal);
         this.host.queue.push(msg);
         this.host.emit(queuedEvent(msg, QueuedState.Waiting, true));
         return;

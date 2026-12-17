@@ -14,7 +14,7 @@ import { FakeUpload } from '../fakeUpload';
 import { pathRef, type ObjectRef } from '@workspace/ui/objects';
 import type { DragOffer } from '@workspace/ui/objectTransfer';
 
-withTransfers();
+const transfers = withTransfers();
 
 vi.mock('../../lib/conn', () => ({ conn: { send: () => {}, sendNow: () => {}, setTheme: () => {} } }));
 
@@ -197,13 +197,12 @@ describe('a terminal’s drop', () => {
     expect(reads).toEqual(['/w/notes.md']);
   });
 
-  it('of a file its machine cannot read: says why, pastes nothing', async () => {
+  it('of a file its machine cannot read: fails the transfer and pastes nothing', async () => {
     LISTINGS['/w'].push({ name: 'gone.md', is_dir: false, size: 1 });
     try {
       const text = await drops.terminalDropText('ws2', 't1', { refs: [pathRef('local', '/w/gone.md')], alt: false });
       expect(text).toBeUndefined();
-      expect(toasts().at(-1)).toMatch(/^Upload failed: /);
-      expect(store.useStore.getState().toasts.at(-1)?.kind).toBe('error');
+      expect(transfers.errors).toHaveLength(1);
     } finally {
       LISTINGS['/w'].pop();
     }

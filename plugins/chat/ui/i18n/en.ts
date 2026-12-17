@@ -256,6 +256,7 @@ export const en = {
   'chat.usage.limit': '{window} limit {pct}%',
   'chat.usage.label': '{agent}: {usage}',
   'chat.usage.cost': 'Cost so far',
+  'chat.usage.costUnknown': 'Unknown',
   'chat.usage.contextWindow': 'Context',
   'chat.usage.contextOf': '{used} of {size} tokens · {pct}%',
   'command.chat.new': 'New Agent Chat',

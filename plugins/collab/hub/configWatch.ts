@@ -8,6 +8,7 @@
 // followed too.
 import * as fs from 'node:fs';
 import { join } from 'node:path';
+import { WatchScope } from '../../../backend/shared/lib/watch-scheduler.ts';
 import { ALLOWED_CONFIG_CATEGORIES } from '../shared/managedConfig.ts';
 
 /** How long the folders must be still after a change before it counts: an
@@ -47,41 +48,46 @@ function foldersOf(dir: string): string[] {
  * after a change. Throws when the platform refuses to watch dir itself. */
 export const watchConfigFolders: ConfigWatch = (dir, onChange) => {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const watchers = new Map<string, fs.FSWatcher>();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let stopped = false;
-  const changed = () => {
-    if (stopped) return;
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      timer = undefined;
-      if (stopped) return;
+  const scope = new WatchScope();
+  const watchers = new Map<string, () => void>();
+  const settle = scope.debounce(
+    () => {
       follow();
       onChange();
-    }, CONFIG_SETTLE_MS);
-    timer.unref?.();
-  };
+    },
+    { delayMs: CONFIG_SETTLE_MS, unref: true },
+  );
   const watch = (abs: string) => {
-    const w = fs.watch(abs, { persistent: false }, (_event, name) => {
-      // The repository's own files (.git) and those beside the folders are
-      // no part of a version.
-      if (abs === dir && name !== null && !(ALLOWED_CONFIG_CATEGORIES as readonly string[]).includes(String(name))) return;
-      changed();
-    });
-    w.on('error', () => {
-      w.close();
-      watchers.delete(abs);
-    });
-    watchers.set(abs, w);
+    const w = fs.watch(
+      abs,
+      { persistent: false },
+      scope.guard((_event, name) => {
+        // The repository's own files (.git) and those beside the folders are
+        // no part of a version.
+        if (abs === dir && name !== null && !(ALLOWED_CONFIG_CATEGORIES as readonly string[]).includes(String(name))) return;
+        settle.trigger();
+      }),
+    );
+    const dispose = scope.addDisposer(() => w.close());
+    if (!dispose) return;
+    w.on(
+      'error',
+      scope.guard(() => {
+        watchers.delete(abs);
+        dispose();
+      }),
+    );
+    watchers.set(abs, dispose);
   };
   /** Watches the directories there are now, and no more those that are
    * gone. */
   const follow = () => {
+    if (!scope.active) return;
     const now = new Set(foldersOf(dir));
-    for (const [abs, w] of watchers) {
+    for (const [abs, dispose] of watchers) {
       if (now.has(abs)) continue;
-      w.close();
       watchers.delete(abs);
+      dispose();
     }
     for (const abs of now) {
       if (watchers.has(abs)) continue;
@@ -94,11 +100,14 @@ export const watchConfigFolders: ConfigWatch = (dir, onChange) => {
       }
     }
   };
-  follow();
+  try {
+    follow();
+  } catch (e) {
+    scope.close();
+    throw e;
+  }
   return () => {
-    stopped = true;
-    clearTimeout(timer);
-    for (const w of watchers.values()) w.close();
     watchers.clear();
+    scope.close();
   };
 };

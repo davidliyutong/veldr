@@ -5,9 +5,9 @@
 //
 //   bun backend/scripts/native.ts --check   the matrix, the toolchain pins
 //                                           and, when built, dist/native
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { sha256Hex } from './script-utils.ts';
 
 export const REPO = join(import.meta.dir, '..', '..');
 export const NATIVE_DIR = join(REPO, 'dist', 'native');
@@ -62,7 +62,6 @@ export function missingEmbeddedHelper(image: Buffer, platform: string, extra: Re
   });
 }
 
-const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 const LINE = /^([0-9a-f]{64}) {2}([A-Za-z0-9._-]+)$/;
 
 /** <dir>/SHA256SUMS as file name → digest; throws on a malformed line. */
@@ -86,7 +85,7 @@ export function verified(dir: string, file: string, sums: Map<string, string> = 
   const path = join(dir, file);
   if (!existsSync(path)) throw new Error(`${path} is missing; run 'native/build.sh release'`);
   const b = readFileSync(path);
-  if (sha256(b) !== want) throw new Error(`${path} is not the one ${join(dir, 'SHA256SUMS')} records; run 'native/build.sh release'`);
+  if (sha256Hex(b) !== want) throw new Error(`${path} is not the one ${join(dir, 'SHA256SUMS')} records; run 'native/build.sh release'`);
   return b;
 }
 

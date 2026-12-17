@@ -8,7 +8,6 @@
 // ReadOnlySQLiteWorker so slow mounts, large scans, or TOCTOU FIFOs never
 // stall the single-threaded event loop.
 import { posix } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { validSessionId } from '#shared/agents/kinds.ts';
 import { CandidateLimits, CandidateReason, SessionFrom } from '#shared/proto/agentproto/index.ts';
 import { resolvedRoot } from './claude.ts';
@@ -27,11 +26,19 @@ import {
   type Proc,
   type ResolutionResult,
 } from './common.ts';
-import { heldSession, newestHeld, sessionDirs, sessionLock } from './evidence.ts';
+import {
+  firstArgvOption,
+  firstArgvSession,
+  hasArgvFlag,
+  heldSession,
+  newestHeld,
+  sessionDirs,
+  sessionLock,
+  stampHeldFiles,
+} from './evidence.ts';
 import type { Resolver } from './sessions.ts';
-import type { SQLRow } from './sqlworker.ts';
+import { safeDbTarget, tableColumns } from './sqlworker.ts';
 
-const SIDE_FILES = ['-wal', '-shm', '-journal'];
 const MAX_SUMMARIES = 512;
 const MAX_TRAJ_META = 64 << 10;
 const MAX_TRAJ_ROWS = 64;
@@ -40,27 +47,13 @@ const MAX_TRAJ_ROWS = 64;
  * -r); only a lower-case UUID counts, and arguments after "--" are not
  * looked at. "" for none. */
 export function agyArgv(argv: readonly string[]): string {
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]!;
-    if (a === '--') break;
-    const next = argv[i + 1] ?? '';
-    let cand = '';
-    if (a === '--conversation' || a === '--resume' || a === '-r') cand = next;
-    else if (a.startsWith('--conversation=')) cand = a.slice('--conversation='.length);
-    else if (a.startsWith('--resume=')) cand = a.slice('--resume='.length);
-    if (validSessionId(cand)) return cand;
-  }
-  return '';
+  return firstArgvSession(argv, { long: ['--conversation', '--resume'], short: ['-r'] });
 }
 
 /** Whether Antigravity's command line resumes an existing conversation
  * without naming its UUID directly (e.g. `agy --continue`). */
 export function agyResumedArgv(argv: readonly string[]): boolean {
-  for (const a of argv) {
-    if (a === '--') break;
-    if (a === '--continue' || a === '-c' || a === '--resume' || a === '-r') return true;
-  }
-  return false;
+  return hasArgvFlag(argv, ['--continue', '-c', '--resume', '-r']);
 }
 
 /** The conversation id of a database file name (<uuid>.db or its SQLite
@@ -78,13 +71,7 @@ export function agyConvId(name: string): string {
 
 /** The --app-data-dir argument from argv (if any); "" for none. */
 function appDataArg(argv: readonly string[]): string {
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]!;
-    if (a === '--') break;
-    if (a === '--app-data-dir' && i + 1 < argv.length) return argv[i + 1]!;
-    if (a.startsWith('--app-data-dir=')) return a.slice('--app-data-dir='.length);
-  }
-  return '';
+  return firstArgvOption(argv, { long: ['--app-data-dir'] });
 }
 
 /** The Antigravity data directories a process may write in: its own
@@ -173,49 +160,10 @@ interface SummaryRow {
   modifiedMs: number | null;
 }
 
-/** Checks that a SQLite database and any side files beside it are regular
- * user-owned files (never symlinks or FIFOs) and returns the worker open spec. */
-async function safeDbTarget(r: Resolver, dbPath: string): Promise<{ path?: string; url?: string } | null> {
-  // Reject a symlink at dbPath itself before resolving parent symlinks.
-  const directSt = await r.files.lstatOwn(dbPath);
-  if (!directSt) return null;
-  for (const suffix of SIDE_FILES) {
-    const st = await r.files.lstat(dbPath + suffix);
-    if (!st) continue;
-    if (!st.isFile() || (r.files.uid >= 0 && Number(st.uid) !== r.files.uid)) return null;
-  }
-  const real = await r.files.realpath(dbPath);
-  if (!real) return null;
-  const mainSt = await r.files.lstatOwn(real);
-  if (!mainSt || mainSt.dev !== directSt.dev || mainSt.ino !== directSt.ino) return null;
-  let wal = false;
-  for (const suffix of SIDE_FILES) {
-    const st = await r.files.lstat(real + suffix);
-    if (!st) continue;
-    if (!st.isFile() || (r.files.uid >= 0 && Number(st.uid) !== r.files.uid)) return null;
-    if (suffix === '-wal') wal = true;
-  }
-  if (!wal) {
-    const u = pathToFileURL(real);
-    u.searchParams.set('immutable', '1');
-    return { url: u.href };
-  }
-  return { path: real };
-}
-
-async function tableColumns(
-  all: (sql: string, params?: (string | number)[]) => Promise<SQLRow[] | null>,
-  table: string,
-): Promise<Set<string>> {
-  const rows = await all('SELECT name FROM pragma_table_info(?)', [table]);
-  if (!rows) return new Set();
-  return new Set(rows.map((r) => String(r.name ?? '')));
-}
-
 /** Reads recent rows from <dir>/conversation_summaries.db safely off the main thread. */
 async function readSummaries(r: Resolver, dir: string, onlyId?: string, signal?: AbortSignal): Promise<SummaryRow[]> {
   const dbPath = posix.join(dir, 'conversation_summaries.db');
-  const target = await safeDbTarget(r, dbPath);
+  const target = await safeDbTarget(r.files, dbPath);
   if (!target) return [];
   const rows = await r.sqlWorker().withDb(
     target,
@@ -455,17 +403,9 @@ export async function agyCandidates(r: Resolver, p: Proc, signal: AbortSignal): 
 export async function agyStamp(r: Resolver, p: Proc, last: Found, out: string[]): Promise<void> {
   if (last.source === SessionFrom.Argv) return;
   const dirs = await agyDirsOf(r, p.argv, p.cwd);
-  if (r.procs.readsFiles) {
-    const held = (await agyHeldFiles(r, dirs, 'ownerPid' in last ? last.ownerPid : p.pid)).sort();
-    for (const f of held) {
-      out.push(`${f}\n`);
-      if (last.source === SessionFrom.Recent) await r.stampFile(out, f);
-    }
-    if (held.length > 0 && (last.source === SessionFrom.FD || last.source === SessionFrom.Recent)) return;
-  }
+  if (await stampHeldFiles(r, last, p.pid, (owner) => agyHeldFiles(r, dirs, owner), out)) return;
   for (const d of dirs) {
-    await r.stampFile(out, posix.join(d, 'conversation_summaries.db'));
-    await r.stampFile(out, posix.join(d, 'conversation_summaries.db-wal'));
+    await r.stampSqlite(out, posix.join(d, 'conversation_summaries.db'));
     await r.stampFile(out, posix.join(d, 'conversations'));
   }
 }
@@ -591,7 +531,7 @@ export async function agyInfo(r: Resolver, id: string, dbPath: string): Promise<
       return { cwd: hit.workspaces[0]!, started: hit.modifiedMs };
     }
   }
-  const target = await safeDbTarget(r, dbPath);
+  const target = await safeDbTarget(r.files, dbPath);
   if (!target) return { cwd: '', started: null };
   const info = await r.sqlWorker().withDb(target, async (all) => {
     const cols = await tableColumns(all, 'trajectory_metadata_blob');

@@ -1,7 +1,9 @@
+import { handleCloudHttpRequest } from '../src/app';
 import { DEFAULT_VAPID_SUBJECT } from '../src/brand';
 import { adminCreateUser } from '../src/core/admin';
 import { createSession, setupFirstAdmin } from '../src/core/auth';
 import { generateVapidKeyPair } from '../src/core/push';
+import { totpCode } from '../src/core/totp';
 import { applyLocalMigrations } from '../src/db/migrations';
 import { BunSqliteAdapter, createD1Shim } from '../src/db/sqlite';
 import { HubSignalingDO, type SignalingDOState, type SignalingDOStorage } from '../src/do/hubSignaling';
@@ -135,6 +137,139 @@ export async function createTestUser(
     mfaPending: false,
   });
   return { user, token: sess.token, sessionId: sess.session.id };
+}
+
+export const DEFAULT_CLOUD_ORIGIN = 'https://cloud.example.test';
+
+/** Returns all Set-Cookie header values from a Response. */
+export function getSetCookies(res: Response): string[] {
+  const hdrs = res.headers as Headers & { getSetCookie?: () => string[] };
+  if (typeof hdrs.getSetCookie === 'function') return hdrs.getSetCookie();
+  const single = res.headers.get('set-cookie');
+  return single ? [single] : [];
+}
+
+/** Extracts `name=value` from Set-Cookie (matching `name` if provided, else the first cookie). */
+export function extractCookiePair(res: Response, name?: string): string {
+  if (name) {
+    const found = getSetCookies(res).find((c) => c.startsWith(`${name}=`));
+    return found ? (found.split(';')[0] ?? '') : '';
+  }
+  const raw = res.headers.get('set-cookie') ?? '';
+  return raw.split(';')[0] ?? '';
+}
+
+export interface AuthCredentials {
+  /** Bearer token -> sets `Authorization: Bearer <token>`. */
+  token?: string;
+  /** Cookie header value (e.g. from `extractCookiePair`). */
+  cookie?: string;
+}
+
+export interface CloudRequestOptions extends AuthCredentials {
+  method?: string;
+  /** JSON payload -> serialized with JSON.stringify and sets `Content-Type: application/json` unless already specified. */
+  json?: unknown;
+  /** Raw request body (does not auto-set Content-Type). */
+  body?: BodyInit | null;
+  headers?: Record<string, string>;
+  origin?: string;
+}
+
+/** Builds a Request targeting the cloud test origin with optional auth headers and JSON/raw body. */
+export function buildCloudRequest(pathOrUrl: string, options: CloudRequestOptions = {}): Request {
+  const url = /^https?:\/\//.test(pathOrUrl) ? pathOrUrl : new URL(pathOrUrl, options.origin ?? DEFAULT_CLOUD_ORIGIN).toString();
+  const headers = new Headers(options.headers);
+  if (options.token && !headers.has('authorization')) headers.set('Authorization', `Bearer ${options.token}`);
+  if (options.cookie && !headers.has('cookie')) headers.set('Cookie', options.cookie);
+  let body: BodyInit | null | undefined = options.body;
+  if (options.json !== undefined) {
+    if (!headers.has('content-type')) headers.set('Content-Type', 'application/json');
+    body = JSON.stringify(options.json);
+  }
+  const init: RequestInit = { method: options.method ?? 'GET', headers };
+  if (body !== undefined) init.body = body;
+  return new Request(url, init);
+}
+
+/** Dispatches a single HTTP request through `handleCloudHttpRequest`. */
+export function cloudRequest(ctx: CloudServiceContext, pathOrUrl: string, options?: CloudRequestOptions): Promise<Response> {
+  return handleCloudHttpRequest(buildCloudRequest(pathOrUrl, options), ctx);
+}
+
+export interface CloudHttpClient {
+  request(pathOrUrl: string, options?: CloudRequestOptions): Promise<Response>;
+  get(pathOrUrl: string, options?: Omit<CloudRequestOptions, 'method'>): Promise<Response>;
+  post(pathOrUrl: string, options?: Omit<CloudRequestOptions, 'method'>): Promise<Response>;
+  put(pathOrUrl: string, options?: Omit<CloudRequestOptions, 'method'>): Promise<Response>;
+  patch(pathOrUrl: string, options?: Omit<CloudRequestOptions, 'method'>): Promise<Response>;
+  delete(pathOrUrl: string, options?: Omit<CloudRequestOptions, 'method'>): Promise<Response>;
+  login(username: string, password: string, options?: Omit<CloudRequestOptions, 'method' | 'json'>): Promise<Response>;
+  loginCookie(
+    username: string,
+    password: string,
+    options?: Omit<CloudRequestOptions, 'method' | 'json'>,
+  ): Promise<{ res: Response; cookie: string }>;
+  me(auth: AuthCredentials, options?: Omit<CloudRequestOptions, 'method' | 'token' | 'cookie'>): Promise<Response>;
+  submitMfa(cookie: string, code: string, options?: Omit<CloudRequestOptions, 'method' | 'cookie' | 'json'>): Promise<Response>;
+  setupTotp(auth: AuthCredentials, options?: Omit<CloudRequestOptions, 'method' | 'token' | 'cookie'>): Promise<Response>;
+  enableTotp(
+    auth: AuthCredentials,
+    code: string,
+    options?: Omit<CloudRequestOptions, 'method' | 'token' | 'cookie' | 'json'>,
+  ): Promise<Response>;
+  disableTotp(
+    auth: AuthCredentials,
+    payload: { code: string; current_password?: string },
+    options?: Omit<CloudRequestOptions, 'method' | 'token' | 'cookie' | 'json'>,
+  ): Promise<Response>;
+  enrollTotp(auth: AuthCredentials, clock: FakeClock): Promise<{ secret: string; otpauthUrl: string; step: number; code: string }>;
+  startDeviceCode(payload: Record<string, unknown>, options?: Omit<CloudRequestOptions, 'method' | 'json'>): Promise<Response>;
+  pollDeviceCode(deviceCode: string, options?: Omit<CloudRequestOptions, 'method' | 'json'>): Promise<Response>;
+}
+
+/** Creates a bound HTTP & auth request helper for a CloudServiceContext. */
+export function createCloudClient(ctx: CloudServiceContext, origin = DEFAULT_CLOUD_ORIGIN): CloudHttpClient {
+  const request = (pathOrUrl: string, options?: CloudRequestOptions) => cloudRequest(ctx, pathOrUrl, { origin, ...options });
+  const post = (pathOrUrl: string, options?: Omit<CloudRequestOptions, 'method'>) => request(pathOrUrl, { ...options, method: 'POST' });
+  const login = (username: string, password: string, options?: Omit<CloudRequestOptions, 'method' | 'json'>) =>
+    post('/api/auth/login', { ...options, json: { username, password } });
+  const setupTotp = (auth: AuthCredentials, options?: Omit<CloudRequestOptions, 'method' | 'token' | 'cookie'>) =>
+    post('/api/auth/totp/setup', { ...options, ...auth });
+  const enableTotp = (auth: AuthCredentials, code: string, options?: Omit<CloudRequestOptions, 'method' | 'token' | 'cookie' | 'json'>) =>
+    post('/api/auth/totp/enable', { ...options, ...auth, json: { code } });
+
+  return {
+    request,
+    get: (pathOrUrl, options) => request(pathOrUrl, { ...options, method: 'GET' }),
+    post,
+    put: (pathOrUrl, options) => request(pathOrUrl, { ...options, method: 'PUT' }),
+    patch: (pathOrUrl, options) => request(pathOrUrl, { ...options, method: 'PATCH' }),
+    delete: (pathOrUrl, options) => request(pathOrUrl, { ...options, method: 'DELETE' }),
+    login,
+    async loginCookie(username, password, options) {
+      const res = await login(username, password, options);
+      if (res.status !== 200) throw new Error(`Expected login status 200, got ${res.status}`);
+      return { res, cookie: extractCookiePair(res) };
+    },
+    me: (auth, options) => request('/api/auth/me', { ...options, ...auth, method: 'GET' }),
+    submitMfa: (cookie, code, options) => post('/api/auth/mfa', { ...options, cookie, json: { code } }),
+    setupTotp,
+    enableTotp,
+    disableTotp: (auth, payload, options) => post('/api/auth/totp/disable', { ...options, ...auth, json: payload }),
+    async enrollTotp(auth, clock) {
+      const setupRes = await setupTotp(auth);
+      if (setupRes.status !== 200) throw new Error(`Expected TOTP setup status 200, got ${setupRes.status}`);
+      const { secret, otpauth_url: otpauthUrl } = (await setupRes.json()) as { secret: string; otpauth_url: string };
+      const step = Math.floor(clock.now() / 30_000);
+      const code = await totpCode(secret, step);
+      const enableRes = await enableTotp(auth, code);
+      if (enableRes.status !== 204) throw new Error(`Expected TOTP enable status 204, got ${enableRes.status}`);
+      return { secret, otpauthUrl, step, code };
+    },
+    startDeviceCode: (payload, options) => post('/api/device-code/start', { ...options, json: payload }),
+    pollDeviceCode: (deviceCode, options) => post('/api/device-code/poll', { ...options, json: { device_code: deviceCode } }),
+  };
 }
 
 /**

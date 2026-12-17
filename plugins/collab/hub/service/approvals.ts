@@ -2,8 +2,74 @@
 import { OWNER_USER } from '../../../../backend/kernel/access/types.ts';
 import { Fail } from '../../../../backend/kernel/fail.ts';
 import { evaluateActionPolicy } from '../policy.ts';
-import { type CollabSession, type TrackedObject, validCollabId } from '../../shared/types.ts';
+import { type CollabSession, type ObjectKind, type TrackedObject, validCollabId } from '../../shared/types.ts';
 import type { EnforcePolicyInput, ServiceContext } from './types.ts';
+
+export interface PolicyTarget {
+  nodeId: string;
+  workspaceId: string;
+  objectId: string;
+  objectKind: ObjectKind;
+  targetObject?: TrackedObject;
+  targetSession?: CollabSession;
+}
+
+export type PolicyActionOptions = Omit<
+  EnforcePolicyInput,
+  'session' | 'targetNodeId' | 'targetWorkspaceId' | 'objectId' | 'objectKind' | 'targetObject' | 'targetSession'
+>;
+
+/** Verifies and consumes a single-use approval bound strictly to
+ * (agentSessionId, objectId, action, workspaceKey). */
+export function verifyApproval(ctx: ServiceContext, approvalId: string, session: CollabSession, objectId: string, action: string): void {
+  ctx.approvals.verifyAndConsume(approvalId, {
+    agentSessionId: session.sessionId,
+    objectId,
+    action,
+    workspaceKey: session.workspaceKey,
+  });
+}
+
+/** Resolves an active target session in the caller's same-user trust pool.
+ * Checks ownerUser before closed status so cross-user probes never leak state. */
+export function resolveTargetSession(
+  ctx: ServiceContext,
+  session: CollabSession,
+  targetSessionId: string,
+  notFoundMessage: string,
+): CollabSession {
+  const target = ctx.store.getSession(targetSessionId);
+  if (!target) {
+    throw new Fail('recipient_not_found', 404, notFoundMessage);
+  }
+  if (target.ownerUser !== session.ownerUser) {
+    throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
+  }
+  if (target.status === 'closed') {
+    throw new Fail('recipient_not_found', 404, notFoundMessage);
+  }
+  return target;
+}
+
+/** Runs ctx.enforcePolicy with common session/target fields while keeping each
+ * operation's own action and sensitive-action flags explicit at the call site. */
+export function enforceTargetPolicy(
+  ctx: ServiceContext,
+  session: CollabSession,
+  target: PolicyTarget,
+  opts: PolicyActionOptions,
+): Promise<void> {
+  return ctx.enforcePolicy({
+    session,
+    targetNodeId: target.nodeId,
+    targetWorkspaceId: target.workspaceId,
+    objectId: target.objectId,
+    objectKind: target.objectKind,
+    ...(target.targetObject ? { targetObject: target.targetObject } : {}),
+    ...(target.targetSession ? { targetSession: target.targetSession } : {}),
+    ...opts,
+  });
+}
 
 export function requireActiveSession(ctx: ServiceContext, sessionId: string, principal: string, verifiedNodeId?: string): CollabSession {
   if (!principal) throw new Fail('unauthenticated', 401, 'collaboration calls need an authenticated caller');
@@ -111,12 +177,7 @@ export async function enforcePolicy(ctx: ServiceContext, input: EnforcePolicyInp
   if (decision.decision === 'allow') {
     // Even when allowed, if caller explicitly passed an approvalId, verify binding so mismatched tokens never sneak through.
     if (input.approvalId) {
-      ctx.approvals.verifyAndConsume(input.approvalId, {
-        agentSessionId: input.session.sessionId,
-        objectId: input.objectId,
-        action: input.action,
-        workspaceKey: input.session.workspaceKey,
-      });
+      verifyApproval(ctx, input.approvalId, input.session, input.objectId, input.action);
     }
     return;
   }
@@ -128,12 +189,7 @@ export async function enforcePolicy(ctx: ServiceContext, input: EnforcePolicyInp
   // Sensitive action confirmation required!
   if (input.approvalId) {
     // Strictly verify binding to (agentSessionId, objectId, action, workspaceKey) and single-use!
-    ctx.approvals.verifyAndConsume(input.approvalId, {
-      agentSessionId: input.session.sessionId,
-      objectId: input.objectId,
-      action: input.action,
-      workspaceKey: input.session.workspaceKey,
-    });
+    verifyApproval(ctx, input.approvalId, input.session, input.objectId, input.action);
     if (!ctx.isWorkspaceMcpEnabled(input.session.nodeId, input.session.workspaceId)) {
       throw new Fail('collab_mcp_disabled', 403, 'collaboration MCP was disabled');
     }
@@ -166,10 +222,5 @@ export async function enforcePolicy(ctx: ServiceContext, input: EnforcePolicyInp
     throw new Fail('collab_mcp_disabled', 403, 'collaboration MCP was disabled');
   }
   // Consume strictly with (agentSessionId, objectId, action).
-  ctx.approvals.verifyAndConsume(record.id, {
-    agentSessionId: input.session.sessionId,
-    objectId: input.objectId,
-    action: input.action,
-    workspaceKey: input.session.workspaceKey,
-  });
+  verifyApproval(ctx, record.id, input.session, input.objectId, input.action);
 }

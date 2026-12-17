@@ -61,12 +61,12 @@ export async function loadSides(
     if (mediaPair) {
       if (f.y === 'D') return EMPTY;
       if (f.y !== '.' && typeof f.size === 'number' && f.size > 0) {
-        return { exists: true, binary: true, text: '', size: f.size, mtime: f.mtime };
+        return { exists: true, binary: true, text: '', size: f.size, mtime: f.mtime, ...(f.stamp ? { stamp: f.stamp } : {}) };
       }
       return undefined;
     }
     if (f.y !== '.' && f.y !== 'D' && typeof f.size === 'number' && f.size > MAX_TEXT_BLOB_BYTES) {
-      return { exists: true, tooLarge: true, text: '', size: f.size, mtime: f.mtime };
+      return { exists: true, tooLarge: true, text: '', size: f.size, mtime: f.mtime, ...(f.stamp ? { stamp: f.stamp } : {}) };
     }
     return undefined;
   };

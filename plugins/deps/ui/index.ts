@@ -10,7 +10,6 @@ export const install: ResidentInstaller = (plan) => {
     footer: DependenciesPanel,
     refreshOnSave: (key) => key.startsWith('deps.'),
     items: [
-      { label: 'deps.price.title', keywords: ['pricing', 'prices'] },
       { label: 'deps.channel.title', keywords: ['manifest', 'mirror'] },
       { label: 'deps.table.title', keywords: ['pin', 'rollback', 'override'] },
       { label: 'deps.doctor.title', keywords: ['doctor'] },

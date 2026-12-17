@@ -33,7 +33,7 @@ import { schemeColors, schemes } from '../../core/schemes';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import { registerPane } from '@workspace/terminal/panes';
-import type { MachineState } from '../../lib/machine';
+import { transitionMachineConnection, type MachineState } from '../../lib/machine';
 import { matchScore } from '../../components/Palette';
 import { useDialog } from '@workspace/ui/dialogState';
 import { closeMenu, useMenu } from '@workspace/ui/contextMenu';
@@ -520,7 +520,7 @@ describe('settings page', () => {
         return new Response(JSON.stringify([{ alias: 'lab', hostname: '10.0.0.5', user: 'u' }]), { status: 200 });
       if (String(url) === '/api/m/gpu/target' && init?.method === 'PUT') {
         const state = useStore.getState();
-        state.setMachines([state.machines.local, { ...created, status: 'ready' }]);
+        state.setMachines([state.machines.local, transitionMachineConnection(created, { status: 'ready' })]);
         return new Response(JSON.stringify(created), { status: 200 });
       }
       return new Response(JSON.stringify({ values: useSettings.getState().values, problems: [] }), { status: 200 });

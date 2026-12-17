@@ -1,47 +1,65 @@
 // @vitest-environment jsdom
 //
-// A pane's header: its terminal's title, agent and folder (VS Code's
-// folder), and buttons that act on its own pane, whichever has the focus.
+// A pane's header: its terminal's title, agent and folder, plugin header
+// buttons and folding, and buttons that act on its own pane, whichever has
+// the focus.
 
-import { mountResidents } from '../../plugin-host/platform/resident';
-import { installProgramMenu } from '../../../../plugins/terminals/ui/programMenu';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act, createElement, Fragment } from 'react';
 import { withTestRoot } from '@test/teardown';
 import { mockActionWidths } from '@test/panel';
 
-const command = vi.fn((..._args: unknown[]) => Promise.resolve());
-vi.mock('../../../../plugins/vscode/ui/bridge', () => ({
-  bridge: { command: (...a: unknown[]) => command(...a) },
-  hasFrame: () => false,
-  noteFocusedTerminal: () => {},
-  resetBridgeState: () => {},
-  sendTarget: () => undefined,
-}));
-
 import { useStore } from '../../state/store';
+import { terms } from '../../state/terms';
 import { terminalTitle } from '../../lib/machine';
 import { PaneHeader } from '../../components/PaneHeader';
+import { mountResidents } from '../../plugin-host/platform/resident';
+import { registerTerminalPrograms } from '../../plugin-host/terminals';
 import * as rowKeys from '../../platform/rowKeys';
 import * as L from '../../core/layout';
 import { isItem, useMenu } from '@workspace/ui/contextMenu';
 import { FakeHub, readyMachine, settle } from '../fakeTerms';
-import { vscodePlugin } from '../../../../plugins/vscode/ui';
+import { splitLayout } from '../layoutFixtures';
 import { definePlugins, PANEL_VIEW } from '../../plugin-host/registry';
 import type { PluginDef, TerminalHeaderProps } from '../../plugin-host/api';
 import { Files } from 'lucide-react';
 import { t } from '../../i18n';
-import { vscodeOn } from '../fakeSettings';
-import { withPlugins } from '../fixtures';
+import { stubPlugin, withPlugins } from '../fixtures';
 import { key, tooltipText } from '@workspace/ui/testing';
 
-// VS Code is a plugin, off by default: these tests have it on.
-withPlugins([vscodePlugin]);
-beforeAll(() => mountResidents(installProgramMenu));
-beforeEach(() => vscodeOn());
+const headerButton = (label: string, onClick?: () => void) => (_p: TerminalHeaderProps) =>
+  createElement('button', { type: 'button', 'aria-label': label, tabIndex: -1, onClick });
+
+const pluginButtons = ['Action One', 'Action Two', 'Action Three'];
+const DemoHeaderGroup = (_p: TerminalHeaderProps) =>
+  createElement(
+    Fragment,
+    null,
+    ...pluginButtons.map((label) => createElement('button', { key: label, type: 'button', 'aria-label': label, tabIndex: -1 })),
+  );
+const headerPlugin = stubPlugin('demo', {
+  headerActions: [{ id: 'demo.terminal', priority: 5, component: DemoHeaderGroup }],
+});
+
+withPlugins([headerPlugin]);
+beforeAll(() =>
+  mountResidents((plan) =>
+    registerTerminalPrograms(plan, {
+      menu: () => [],
+      unplaced: () => [],
+      tabIcon: () => null,
+      rename: (m, id) =>
+        useStore.getState().setRenaming({
+          kind: 'pane',
+          m,
+          id,
+          save: (name) => void terms.call(m, 'terminal.label', { terminal: id, labels: { name } }),
+        }),
+    }),
+  ),
+);
 
 describe('PaneHeader', () => {
-  const vscodeButtons = ['Open in VS Code', 'Show Changes in VS Code', 'Open Git Graph'];
   const paneButtons = ['Split Right', 'Split Down', 'Maximize Pane', 'More Pane Actions', 'Close Pane'];
   const writeText = vi.fn(async (_path: string) => {});
   let hub: FakeHub;
@@ -50,7 +68,6 @@ describe('PaneHeader', () => {
     ui.render(createElement(PaneHeader, { m: 'm', pane, leaf, ws: 'w1w1w1w1', focused: false, zoomed: false }));
 
   beforeEach(async () => {
-    command.mockClear();
     hub = new FakeHub();
     hub.machine(
       'm',
@@ -58,19 +75,7 @@ describe('PaneHeader', () => {
         FakeHub.term('p1', { cwd: '/home/u/src', labels: { name: 'build' }, agent: 'claude', agent_status: 'working' }),
         FakeHub.term('p2', { cwd: '/tmp' }),
       ],
-      {
-        version: 2,
-        workspaces: [
-          {
-            id: 'w1w1w1w1',
-            name: 'one',
-            cwd: '',
-            tabs: [{ root: { split: 'horizontal', ratio: 0.5, children: [{ terminal: 'p1' }, { terminal: 'p2' }] }, focused: 'p2' }],
-            selected: 0,
-          },
-        ],
-        selected: 0,
-      },
+      splitLayout({ terminal: 'p1' }, { terminal: 'p2' }, { id: 'w1w1w1w1', name: 'one', focused: 'p2' }),
     );
     await hub.mount(readyMachine('m', { kind: 'local' }));
     writeText.mockClear();
@@ -89,7 +94,7 @@ describe('PaneHeader', () => {
     expect(ui.host.querySelector('.pane-agent')?.textContent).toBe('claude');
     expect(ui.host.querySelector('.dot-working')).not.toBeNull();
     expect(ui.host.querySelector('.pane-cwd')?.textContent).toBe('~/src');
-    expect(buttons().map((b) => b.getAttribute('aria-label'))).toEqual([...vscodeButtons, ...paneButtons]);
+    expect(buttons().map((b) => b.getAttribute('aria-label'))).toEqual([...pluginButtons, ...paneButtons]);
     await act(async () => buttons()[4].click());
     await act(settle);
     // The split starts in p1's folder and goes below p1.
@@ -105,33 +110,9 @@ describe('PaneHeader', () => {
     await act(async () => buttons()[5].click());
     expect(useStore.getState().zoomed).toEqual({ m: 'm', pane: 'p1' });
     useStore.getState().setZoomed(undefined);
-    // The changes open in VS Code beside p1, for p1's folder.
-    await act(async () => buttons()[1].click());
-    await act(settle);
-    expect(command).toHaveBeenLastCalledWith('m', expect.any(String), '/home/u/src', { cmd: 'openDiff', repo: '/home/u/src' }, true);
-    const [view] = L.codeViews(L.parseLayout(hub.layout('m')).workspaces[0]);
-    expect(L.parseLayout(hub.layout('m')).workspaces[0].tabs[0].root).toMatchObject({
-      children: [{ split: 'vertical', children: [{ split: 'horizontal', children: [{ terminal: 'p1' }, { code: view.view }] }, {}] }, {}],
-    });
     // The menu's button has the pane's commands.
     await act(async () => buttons()[6].click());
     expect(useMenu.getState().menu?.entries.length).toBeGreaterThan(5);
-  });
-
-  it("names a VS Code pane by its folder and has VS Code's buttons", async () => {
-    hub.model.mutate('m', (l) => L.splitPane(l, 'p2', 'vertical', { code: { id: 'c1', folder: '/home/u/src/app' } }));
-    await render('code:c1', { code: { id: 'c1', folder: '/home/u/src/app' } });
-    expect(ui.host.querySelector('.pane-title')?.textContent).toBe('app');
-    // The pane header every plugin pane has: its folder's name and path
-    // (VS Code's own body puts Reload among the actions, codePanes.test.ts).
-    expect(tooltipText(ui.host.querySelector<HTMLElement>('.pane-title')!)).toBe('VS Code · /home/u/src/app');
-    expect(ui.host.querySelector('.pane-cwd')?.textContent).toBe('~/src/app');
-    expect(ui.host.querySelector('.code-icon')).not.toBeNull();
-    expect(buttons().map((b) => b.getAttribute('aria-label'))).toEqual(paneButtons);
-    await act(async () => buttons()[4].click());
-    await act(settle);
-    expect(L.findLeaf(L.parseLayout(hub.layout('m')), 'code:c1')).toBeNull();
-    expect(hub.calls.filter((c) => c.method === 'terminal.kill')).toEqual([]);
   });
 
   it('focuses its terminal when pressed, renames it by a double click on its title and has its menu', async () => {
@@ -175,7 +156,7 @@ describe('PaneHeader', () => {
     key('ArrowRight');
     expect(document.activeElement).toBe(ui.host.querySelector('.pane-title'));
     key('ArrowRight');
-    expect((document.activeElement as HTMLElement).getAttribute('aria-label')).toBe('Open in VS Code');
+    expect((document.activeElement as HTMLElement).getAttribute('aria-label')).toBe('Action One');
     key('End');
     expect((document.activeElement as HTMLElement).getAttribute('aria-label')).toBe('Close Pane');
     key('Home');
@@ -262,34 +243,32 @@ describe('PaneHeader', () => {
   });
 
   it("folds the plugins' buttons by their priority into the pane's menu, a pinned one and Close staying", async () => {
-    const button = (label: string) => (_p: TerminalHeaderProps) =>
-      createElement('button', { type: 'button', 'aria-label': label, tabIndex: -1 });
     const plugin: PluginDef = {
       id: 'extra',
       title: 'plugins.gui.title',
       icon: Files,
       headerActions: [
-        { id: 'low', component: button('Low') },
-        { id: 'pin', component: button('Pinned'), keepInNarrow: true },
+        { id: 'low', component: headerButton('Low') },
+        { id: 'pin', component: headerButton('Pinned'), keepInNarrow: true },
       ],
     };
-    definePlugins([vscodePlugin, plugin]);
+    definePlugins([headerPlugin, plugin]);
     const resize = mockActionWidths();
     await render();
     const shown = () =>
       buttons()
         .filter((b) => !b.closest('[data-folded]'))
         .map((b) => b.getAttribute('aria-label'));
-    expect(shown()).toEqual([...vscodeButtons, 'Low', 'Pinned', ...paneButtons]);
+    expect(shown()).toEqual([...pluginButtons, 'Low', 'Pinned', ...paneButtons]);
     // 10 buttons of 24; at 200 the lowest priority, the last of equals
-    // first, folds: Low, then VS Code's.
+    // first, folds: Low, then the earlier plugin's.
     await resize(200);
     expect(shown()).toEqual(['Pinned', ...paneButtons]);
     // Folded, they stay mounted and keep the header's one Tab stop.
     expect(buttons().every((b) => b.tabIndex === -1)).toBe(true);
     await act(async () => ui.host.querySelector<HTMLElement>('[data-action-more]')!.click());
     const labels = useMenu.getState().menu!.entries.map((e) => (isItem(e) ? e.label : e));
-    expect(labels.slice(0, 5)).toEqual([...vscodeButtons, 'Low', 'sep']);
+    expect(labels.slice(0, 5)).toEqual([...pluginButtons, 'Low', 'sep']);
     // The pane's menu follows, with what folded of the pane's own.
     expect(labels).toContain('Split Right');
     useMenu.setState({ menu: undefined });
@@ -306,7 +285,7 @@ describe('PaneHeader', () => {
       icon: Files,
       panels: [{ id: 'notes', title: 'plugins.gui.title', icon: Files, component: () => null, actions: Declared }],
     };
-    definePlugins([vscodePlugin, notes]);
+    definePlugins([headerPlugin, notes]);
     await render('view:n1', { view: { id: 'n1', plugin: 'notes', kind: PANEL_VIEW, panel: 'notes' } });
     expect(ui.host.querySelector('.pane-header .ui-panel-header-title')!.textContent).toBe(t('plugins.gui.title'));
     // One row: the panel's actions, then the pane's (they fold the same way).

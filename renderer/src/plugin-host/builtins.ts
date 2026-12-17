@@ -51,6 +51,7 @@ import { install as install_terminals } from '../../../plugins/terminals/ui/inde
 import { install as install_remoteaccess } from '../../../plugins/remoteaccess/ui/index';
 import { install as install_performance } from '../../../plugins/performance/ui/index';
 import { install as install_quicklook } from '../../../plugins/quicklook/ui/index';
+import { install as install_inspection } from '../../../plugins/inspection/ui/index';
 import { install as install_agents } from '../../../plugins/agents/ui/window';
 export const builtinResidents = [
   install_providers,
@@ -60,6 +61,7 @@ export const builtinResidents = [
   install_remoteaccess,
   install_performance,
   install_quicklook,
+  install_inspection,
   install_agents,
 ];
 import { panels as panels_chat } from '../../../plugins/chat/ui/providerPanels';
@@ -77,6 +79,7 @@ import { mdpreviewPlugin } from '../../../plugins/mdpreview/ui/index';
 import { searchManifest } from '../../../plugins/search/ui/manifest';
 import { gitManifest } from '../../../plugins/git/ui/manifest';
 import { monitorManifest } from '../../../plugins/monitor/ui/manifest';
+import { pricingManifest } from '../../../plugins/pricing/ui/manifest';
 import { usageManifest } from '../../../plugins/usage/ui/manifest';
 import { vaultManifest } from '../../../plugins/vault/ui/manifest';
 import { agentsPlugin } from '../../../plugins/agents/ui/index';
@@ -122,6 +125,7 @@ export const builtins: PluginDef[] = [
   lazyPlugin({ ...searchManifest }, () => import('../../../plugins/search/ui').then((m) => m.searchPlugin)),
   lazyPlugin({ ...gitManifest }, () => import('../../../plugins/git/ui').then((m) => m.gitPlugin)),
   lazyPlugin({ ...monitorManifest }, () => import('../../../plugins/monitor/ui').then((m) => m.monitorPlugin)),
+  lazyPlugin({ ...pricingManifest }, () => import('../../../plugins/pricing/ui').then((m) => m.pricingPlugin)),
   lazyPlugin({ ...usageManifest }, () => import('../../../plugins/usage/ui').then((m) => m.usagePlugin)),
   lazyPlugin({ ...vaultManifest }, () => import('../../../plugins/vault/ui').then((m) => m.vaultPlugin)),
   agentsPlugin,

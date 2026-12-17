@@ -16,6 +16,7 @@ import { X } from 'lucide-react';
 import { t } from '../i18n/kit';
 import { dismissedByPress, escapeTop, useOverlay } from './overlay';
 import { IconButton } from './IconButton';
+import { Spinner } from './Spinner';
 
 type Data = Record<`data-${string}`, string | undefined>;
 
@@ -135,5 +136,63 @@ function Frame({ title, onCancel, onSubmit, className, head, closeLabel, childre
     >
       {content}
     </div>
+  );
+}
+
+export interface ConfirmDialogProps extends Data {
+  title: string;
+  body?: ReactNode;
+  confirm: string;
+  cancel?: string;
+  danger?: boolean;
+  busy?: boolean;
+  error?: ReactNode;
+  /** Initial focus on Cancel (default: true, per docs/features/52-ui-components.md#guards). */
+  cancelFocus?: boolean;
+  onConfirm(): void;
+  onCancel(): void;
+}
+
+/** A declarative confirmation dialog: names what happens, starts keyboard focus
+ * on Cancel by default, and prevents dismissal while an async action runs. */
+export function ConfirmDialog({
+  title,
+  body,
+  confirm,
+  cancel,
+  danger,
+  busy,
+  error,
+  cancelFocus = true,
+  onConfirm,
+  onCancel,
+  ...data
+}: ConfirmDialogProps) {
+  return (
+    <Dialog title={title} onCancel={() => !busy && onCancel()} {...data}>
+      {(body != null || error != null) && (
+        <div className="dialog-body">
+          {body}
+          {error}
+        </div>
+      )}
+      <div className="dialog-actions">
+        <button type="button" autoFocus={cancelFocus} disabled={busy} onClick={onCancel}>
+          {cancel ?? t('dialog.cancel')}
+        </button>
+        <button
+          type="button"
+          className={danger ? 'primary danger' : 'primary'}
+          autoFocus={!cancelFocus}
+          disabled={busy}
+          aria-busy={busy || undefined}
+          data-answer="confirm"
+          onClick={onConfirm}
+        >
+          {busy && <Spinner />}
+          <span>{confirm}</span>
+        </button>
+      </div>
+    </Dialog>
   );
 }

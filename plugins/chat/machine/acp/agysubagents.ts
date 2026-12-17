@@ -15,6 +15,7 @@ import { closeSync } from 'node:fs';
 import { posix } from 'node:path';
 import { validSessionId } from '../../../../backend/shared/agents/kinds.ts';
 import { SLUG } from '../../../../backend/shared/lib/brand.ts';
+import { ExitController } from '../../../../backend/shared/lib/process-lifecycle.ts';
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { SafeFileTailer, openContainedRegular } from '../../../../backend/machine/agents/tailer.ts';
 import type { SessionObserver } from '../observer.ts';
@@ -425,6 +426,86 @@ export function parseChildMessage(content: string): { sender: string; content: s
   return { sender, content: m[2]!.trim() };
 }
 
+export type SubagentTerminalStatus = 'completed' | 'failed' | 'cancelled';
+
+/** Mutually exclusive task completion phases of a tracked subagent.
+ * Recorded separately from parent receipt delivery (ParentReceiptState). */
+export type SubagentTaskState =
+  | { readonly phase: 'running'; readonly finalResponse: boolean }
+  | { readonly phase: 'completing' }
+  | { readonly phase: 'settled'; readonly status: SubagentTerminalStatus };
+
+export function createSubagentTaskState(): SubagentTaskState {
+  return { phase: 'running', finalResponse: false };
+}
+
+export function isSubagentActive(state: SubagentTaskState): boolean {
+  return state.phase !== 'settled';
+}
+
+export function subagentStatus(state: SubagentTaskState): 'in_progress' | SubagentTerminalStatus {
+  return state.phase === 'settled' ? state.status : 'in_progress';
+}
+
+export function markSubagentFinalResponse(state: SubagentTaskState): SubagentTaskState {
+  if (state.phase !== 'running' || state.finalResponse) return state;
+  return { phase: 'running', finalResponse: true };
+}
+
+export function beginSubagentCompletion(state: SubagentTaskState): { readonly state: SubagentTaskState; readonly started: boolean } {
+  if (state.phase !== 'running') return { state, started: false };
+  return { state: { phase: 'completing' }, started: true };
+}
+
+export function finishSubagentCompletion(state: SubagentTaskState): SubagentTaskState {
+  if (state.phase !== 'completing') return state;
+  return { phase: 'settled', status: 'completed' };
+}
+
+export function settleSubagentTask(
+  state: SubagentTaskState,
+  status: SubagentTerminalStatus,
+): { readonly state: SubagentTaskState; readonly changed: boolean } {
+  if (state.phase !== 'running') return { state, changed: false };
+  return { state: { phase: 'settled', status }, changed: true };
+}
+
+/** Mutually exclusive parent receipt delivery states for a tracked subagent,
+ * independent of task completion (SubagentTaskState). */
+export type ParentReceiptState =
+  | { readonly status: 'none' }
+  | { readonly status: 'sent'; readonly message: string }
+  | { readonly status: 'received'; readonly message: string };
+
+export function createParentReceiptState(): ParentReceiptState {
+  return { status: 'none' };
+}
+
+export function hasParentReceipt(state: ParentReceiptState): boolean {
+  return state.status !== 'none';
+}
+
+/** Records that the child's `send_message` to the parent completed.
+ * Never regresses an already-received parent receipt. */
+export function recordChildReceiptSent(
+  state: ParentReceiptState,
+  message: string,
+): { readonly state: ParentReceiptState; readonly changed: boolean } {
+  if (state.status !== 'none') return { state, changed: false };
+  return { state: { status: 'sent', message }, changed: true };
+}
+
+/** Records that the parent transcript received the child's SYSTEM_MESSAGE.
+ * Upgrades `none` or `sent` to `received`; idempotent once received. */
+export function recordParentReceiptReceived(
+  state: ParentReceiptState,
+  message: string,
+): { readonly state: ParentReceiptState; readonly changed: boolean } {
+  if (state.status === 'received') return { state, changed: false };
+  const resolved = message || (state.status === 'sent' ? state.message : '');
+  return { state: { status: 'received', message: resolved }, changed: true };
+}
+
 interface PendingChildTool {
   id: string;
   name: string;
@@ -443,8 +524,8 @@ interface TrackedSubagent {
   childId: string;
   tailer: SafeFileTailer | null;
   pendingTools: PendingChildTool[];
-  status: 'in_progress' | 'completed' | 'failed' | 'cancelled';
-  completing: boolean;
+  task: SubagentTaskState;
+  receipt: ParentReceiptState;
   startedMs: number;
   startedAt: string;
   tokens: number;
@@ -452,8 +533,6 @@ interface TrackedSubagent {
   lastTool: string;
   summary: string;
   emitted: number;
-  sentReplyToParent: boolean;
-  hadFinalResponse: boolean;
 }
 
 export interface AgySubagentHost {
@@ -487,9 +566,9 @@ export class AgySubagentTracker implements SessionObserver {
   private readonly byChildId = new Map<string, TrackedSubagent>();
   private readonly earlyCreated: Array<{ conversationId: string; logPath: string }> = [];
   private readonly earlyReports = new Map<string, string>();
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private readonly lifecycle = new ExitController();
+  private cancelPoll: (() => void) | null = null;
   private lastTasksJson = '';
-  private stopped = false;
 
   constructor(host: AgySubagentHost, opts: AgySubagentOptions) {
     this.host = host;
@@ -552,7 +631,7 @@ export class AgySubagentTracker implements SessionObserver {
   /** Intercepts an ACP `tool_call` / `tool_call_update` for `invoke_subagent`.
    * Returns the normalized update to pass on to `Items`, or null if unchanged. */
   onToolUpdate(raw: Obj): Obj | null {
-    if (this.stopped) return null;
+    if (!this.lifecycle.running) return null;
     const id = str(raw.toolCallId);
     if (!id) return null;
     let sub = this.subs.get(id);
@@ -577,8 +656,8 @@ export class AgySubagentTracker implements SessionObserver {
         childId: '',
         tailer: null,
         pendingTools: [],
-        status: 'in_progress',
-        completing: false,
+        task: createSubagentTaskState(),
+        receipt: createParentReceiptState(),
         startedMs: now,
         startedAt: new Date(now).toISOString(),
         tokens: 0,
@@ -586,8 +665,6 @@ export class AgySubagentTracker implements SessionObserver {
         lastTool: '',
         summary: '',
         emitted: 0,
-        sentReplyToParent: false,
-        hadFinalResponse: false,
       };
       this.subs.set(id, sub);
     } else {
@@ -596,9 +673,12 @@ export class AgySubagentTracker implements SessionObserver {
 
     const acpStatus = str(raw.status) ?? '';
     if (acpStatus === 'failed' || acpStatus === 'cancelled') {
-      sub.status = acpStatus;
-      this.publishTasks();
-      this.maybeStopTimer();
+      const settled = settleSubagentTask(sub.task, acpStatus);
+      sub.task = settled.state;
+      if (settled.changed) {
+        this.publishTasks();
+        this.maybeStopTimer();
+      }
       return this.buildParentUpdate(sub);
     }
     if (acpStatus === 'completed') {
@@ -606,13 +686,15 @@ export class AgySubagentTracker implements SessionObserver {
     }
 
     // If a child creation was already read before this tool call arrived, link it now.
-    if (!sub.childId && this.earlyCreated.length > 0) {
+    if (sub.task.phase === 'running' && !sub.childId && this.earlyCreated.length > 0) {
       const next = this.earlyCreated.shift()!;
       this.linkChild(sub, next.conversationId, next.logPath);
     }
 
-    this.ensureTimer();
-    this.publishTasks();
+    if (sub.task.phase === 'running') {
+      this.ensureTimer();
+      this.publishTasks();
+    }
     return this.buildParentUpdate(sub);
   }
 
@@ -620,18 +702,25 @@ export class AgySubagentTracker implements SessionObserver {
    * settles any unlinked calls whose ACP spawn already completed (e.g. when
    * transcripts do not exist on disk). */
   onTurnEnd(aborted = false): void {
-    if (this.stopped) return;
+    if (!this.lifecycle.running) return;
     this.poll();
     let changed = false;
     for (const sub of this.subs.values()) {
-      if (sub.status !== 'in_progress') continue;
+      if (sub.task.phase !== 'running') continue;
       // If we never found a child transcript on disk, or the child already sent
       // its reply / finished its final response and the parent turn is now done, settle it.
       if (aborted && !sub.childId && !sub.acpCompleted) {
-        sub.status = 'cancelled';
-        this.emitParentUpdate(sub);
-        changed = true;
-      } else if ((!sub.childId && sub.acpCompleted) || sub.sentReplyToParent || (sub.hadFinalResponse && sub.pendingTools.length === 0)) {
+        const settled = settleSubagentTask(sub.task, 'cancelled');
+        sub.task = settled.state;
+        if (settled.changed) {
+          this.emitParentUpdate(sub);
+          changed = true;
+        }
+      } else if (
+        (!sub.childId && sub.acpCompleted) ||
+        hasParentReceipt(sub.receipt) ||
+        (sub.task.finalResponse && sub.pendingTools.length === 0)
+      ) {
         this.completeSubagent(sub);
         changed = true;
       }
@@ -649,7 +738,7 @@ export class AgySubagentTracker implements SessionObserver {
 
   /** Performs one synchronous poll of the parent and active child transcripts. */
   poll(): void {
-    if (this.stopped) return;
+    if (!this.lifecycle.running) return;
     const parent = this.resolveParentTailer(false);
     if (parent) {
       for (const step of parent.poll().items) {
@@ -657,7 +746,7 @@ export class AgySubagentTracker implements SessionObserver {
       }
     }
     for (const sub of this.subs.values()) {
-      if (sub.status !== 'in_progress' || !sub.childId) continue;
+      if (sub.task.phase !== 'running' || !sub.childId) continue;
       if (!sub.tailer) {
         const spec = this.childTranscriptSpec(sub.childId, '');
         if (spec) sub.tailer = this.makeTailer(spec.path, spec.root);
@@ -666,10 +755,10 @@ export class AgySubagentTracker implements SessionObserver {
       const { items: lines } = sub.tailer.poll();
       if (lines.length === 0) continue;
       for (const step of lines) {
-        if (sub.status !== 'in_progress') break;
+        if (sub.task.phase !== 'running') break;
         this.handleChildStep(sub, step);
       }
-      if (sub.status === 'in_progress') {
+      if (sub.task.phase === 'running') {
         this.emitParentUpdate(sub);
         this.publishTasks();
       }
@@ -679,46 +768,47 @@ export class AgySubagentTracker implements SessionObserver {
 
   /** Stops polling and settles open transcript items when the session ends. */
   stop(): void {
-    if (this.stopped) return;
-    this.stopped = true;
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-    for (const sub of this.subs.values()) {
-      if (sub.status !== 'in_progress') continue;
-      for (const pending of sub.pendingTools) {
-        this.emitChild(sub, pending.id, { ...pending.update, status: 'cancelled' });
+    this.lifecycle.stopSync('stopped', () => {
+      this.cancelPoll = null;
+      for (const sub of this.subs.values()) {
+        const settled = settleSubagentTask(sub.task, 'cancelled');
+        if (!settled.changed) continue;
+        for (const pending of sub.pendingTools) {
+          this.emitChild(sub, pending.id, { ...pending.update, status: 'cancelled' });
+        }
+        sub.pendingTools = [];
+        sub.task = settled.state;
+        this.emitParentUpdate(sub);
       }
-      sub.pendingTools = [];
-      sub.status = 'cancelled';
-      this.emitParentUpdate(sub);
-    }
-    if (this.lastTasksJson !== '') {
-      this.lastTasksJson = '';
-      this.host.updateTasks([]);
-    }
+      if (this.lastTasksJson !== '') {
+        this.lastTasksJson = '';
+        this.host.updateTasks([]);
+      }
+    });
   }
 
   private ensureTimer(): void {
-    if (this.stopped || this.timer || this.pollMs <= 0) return;
-    this.timer = setInterval(() => {
-      try {
-        this.poll();
-      } catch (e) {
-        this.host.logf(`agy subagent poll: ${(e as Error).message}`);
-      }
-    }, this.pollMs);
-    this.timer.unref?.();
+    if (!this.lifecycle.running || this.cancelPoll || this.pollMs <= 0) return;
+    this.cancelPoll = this.lifecycle.setInterval(
+      () => {
+        try {
+          this.poll();
+        } catch (e) {
+          this.host.logf(`agy subagent poll: ${(e as Error).message}`);
+        }
+      },
+      this.pollMs,
+      { unref: true },
+    );
   }
 
   private maybeStopTimer(): void {
-    if (!this.timer) return;
+    if (!this.cancelPoll) return;
     for (const sub of this.subs.values()) {
-      if (sub.status === 'in_progress') return;
+      if (isSubagentActive(sub.task)) return;
     }
-    clearInterval(this.timer);
-    this.timer = null;
+    this.cancelPoll();
+    this.cancelPoll = null;
   }
 
   private handleParentStep(step: Obj): void {
@@ -740,20 +830,21 @@ export class AgySubagentTracker implements SessionObserver {
     if (type === 'SYSTEM_MESSAGE') {
       const msg = parseChildMessage(content);
       if (!msg) return;
+      const clipped = msg.content ? clip(msg.content, MAX_SUMMARY_CHARS) : '';
       const sub = this.byChildId.get(msg.sender);
       if (sub) {
-        if (msg.content && !sub.summary) sub.summary = clip(msg.content, MAX_SUMMARY_CHARS);
-        sub.sentReplyToParent = true;
+        if (clipped && !sub.summary) sub.summary = clipped;
+        sub.receipt = recordParentReceiptReceived(sub.receipt, clipped).state;
         this.completeSubagent(sub);
       } else if (this.earlyReports.size < MAX_SUBAGENTS) {
-        this.earlyReports.set(msg.sender, clip(msg.content, MAX_SUMMARY_CHARS));
+        this.earlyReports.set(msg.sender, clipped);
       }
     }
   }
 
   private findUnlinkedSubagent(): TrackedSubagent | undefined {
     for (const sub of this.subs.values()) {
-      if (sub.status === 'in_progress' && !sub.childId) return sub;
+      if (sub.task.phase === 'running' && !sub.childId) return sub;
     }
     return undefined;
   }
@@ -766,8 +857,8 @@ export class AgySubagentTracker implements SessionObserver {
     const earlySummary = this.earlyReports.get(childId);
     if (earlySummary !== undefined) {
       this.earlyReports.delete(childId);
-      sub.summary = earlySummary;
-      sub.sentReplyToParent = true;
+      if (earlySummary && !sub.summary) sub.summary = earlySummary;
+      sub.receipt = recordParentReceiptReceived(sub.receipt, earlySummary).state;
       this.completeSubagent(sub);
       return;
     }
@@ -775,7 +866,7 @@ export class AgySubagentTracker implements SessionObserver {
     this.publishTasks();
   }
 
-  private handleChildStep(sub: TrackedSubagent, step: Obj, allowComplete = true): void {
+  private handleChildStep(sub: TrackedSubagent, step: Obj): void {
     if (sub.emitted >= MAX_CHILD_EVENTS) return;
     const type = str(step.type) ?? '';
     const idx = typeof step.step_index === 'number' ? step.step_index : sub.emitted;
@@ -826,8 +917,8 @@ export class AgySubagentTracker implements SessionObserver {
       // If the subagent emitted a final response (no tool calls) after sending
       // its reply to the parent, we can mark it completed right away.
       if (tcs.length === 0 && sub.pendingTools.length === 0) {
-        sub.hadFinalResponse = true;
-        if (allowComplete && sub.sentReplyToParent) {
+        sub.task = markSubagentFinalResponse(sub.task);
+        if (sub.task.phase === 'running' && hasParentReceipt(sub.receipt)) {
           this.completeSubagent(sub);
         }
       }
@@ -840,22 +931,26 @@ export class AgySubagentTracker implements SessionObserver {
       const next = applyGenericStep(pending, step);
       this.emitChild(sub, pending.id, next);
       if (pending.sentMessageToParent && next.status === 'completed') {
-        sub.sentReplyToParent = true;
-        if (!sub.summary) sub.summary = clip(pending.sentMessageToParent, MAX_SUMMARY_CHARS);
+        const clipped = clip(pending.sentMessageToParent, MAX_SUMMARY_CHARS);
+        sub.receipt = recordChildReceiptSent(sub.receipt, clipped).state;
+        if (!sub.summary) sub.summary = clipped;
       }
     }
   }
 
   private completeSubagent(sub: TrackedSubagent): void {
-    if (sub.status !== 'in_progress' || sub.completing) return;
-    sub.completing = true;
+    const prev = sub.task;
+    const begun = beginSubagentCompletion(prev);
+    if (!begun.started) return;
+    sub.task = begun.state;
+    let finished = false;
     try {
       // Drain all remaining lines from the child transcript before closing it out
-      // (bounded to MAX_DRAIN_BYTES, with recursive completion suppressed).
+      // (bounded to MAX_DRAIN_BYTES; re-entrant completion is prevented by phase === 'completing').
       if (sub.tailer) {
         for (const step of sub.tailer.drainAll(MAX_DRAIN_BYTES)) {
           if (sub.emitted >= MAX_CHILD_EVENTS) break;
-          this.handleChildStep(sub, step, false);
+          this.handleChildStep(sub, step);
         }
       }
       // Settle any tool call that never received a GENERIC step.
@@ -863,12 +958,13 @@ export class AgySubagentTracker implements SessionObserver {
         this.emitChild(sub, pending.id, { ...pending.update, status: 'completed' });
       }
       sub.pendingTools = [];
-      sub.status = 'completed';
+      sub.task = finishSubagentCompletion(sub.task);
+      finished = true;
       this.emitParentUpdate(sub);
       this.publishTasks();
       this.maybeStopTimer();
     } finally {
-      sub.completing = false;
+      if (!finished) sub.task = prev;
     }
   }
 
@@ -886,7 +982,7 @@ export class AgySubagentTracker implements SessionObserver {
   private buildParentUpdate(sub: TrackedSubagent): Obj {
     const durationMs = Math.max(0, Date.now() - sub.startedMs);
     return normalizeAgySubagentCall(sub.raw, {
-      status: sub.status,
+      status: subagentStatus(sub.task),
       ...(sub.childId ? { childId: sub.childId } : {}),
       role: sub.role,
       typeName: sub.typeName,
@@ -907,10 +1003,10 @@ export class AgySubagentTracker implements SessionObserver {
   }
 
   private publishTasks(): void {
-    if (this.stopped) return;
+    if (!this.lifecycle.running) return;
     const tasks: chat.BackgroundTask[] = [];
     for (const sub of this.subs.values()) {
-      if (sub.status !== 'in_progress') continue;
+      if (!isSubagentActive(sub.task)) continue;
       const desc = clip(sub.role || sub.typeName || 'subagent', MAX_NAME);
       tasks.push({
         id: sub.childId || sub.toolCallId,

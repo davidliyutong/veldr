@@ -1,4 +1,4 @@
-import { locale, t } from '../i18n/kit';
+import { locale, t, type Locale } from '../i18n/kit';
 
 const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
   ['day', 86_400_000],
@@ -6,6 +6,17 @@ const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
   ['minute', 60_000],
   ['second', 1000],
 ];
+
+const CALENDAR_UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
+  ['year', 365 * 86_400_000],
+  ['month', 30 * 86_400_000],
+  ['week', 7 * 86_400_000],
+  ['day', 86_400_000],
+  ['hour', 3_600_000],
+  ['minute', 60_000],
+];
+
+const toMs = (ts: number) => (ts < 1_000_000_000_000 ? ts * 1000 : ts);
 
 /** How long ago (or from now) a time (ms) is, in the UI's language:
  * "just now", "3 minutes ago", "in 2 hours". */
@@ -41,4 +52,22 @@ export function when(ms: number): string {
   return today
     ? d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })
     : d.toLocaleString(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+/** Relative time for timestamps that may span months or years (seconds or ms).
+ * Missing timestamps render as an em dash. */
+export function formatRelative(ts: number | null | undefined, inLocale: Locale = locale, now = Date.now()): string {
+  if (!ts) return '—';
+  const ms = toMs(ts);
+  const diff = ms - now;
+  const abs = Math.abs(diff);
+  try {
+    const rtf = new Intl.RelativeTimeFormat(inLocale, { numeric: 'auto' });
+    for (const [unit, size] of CALENDAR_UNITS) {
+      if (abs >= size) return rtf.format(Math.round(diff / size), unit);
+    }
+    return rtf.format(Math.round(diff / 1000), 'second');
+  } catch {
+    return new Date(ms).toISOString();
+  }
 }

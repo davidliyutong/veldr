@@ -183,7 +183,7 @@ describe('the page', () => {
     replace({ state: 'exited' });
     expect(badge.at(-1)).toBe(1);
     // Offline/disabled machine clears remaining badge immediately.
-    useStore.getState().setMachines([{ ...machine, status: 'error' }]);
+    useStore.getState().setMachines([{ ...machine, status: 'error', recovery: 'retrying' }]);
     expect(badge.at(-1)).toBe('clear');
     expect(document.title).not.toMatch(/^\(/);
   });

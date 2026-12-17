@@ -10,15 +10,15 @@ import { assertNoTransferableSecretsOrApprovals } from '../policy.ts';
 import {
   FIRST_WAVE_AGENT_KINDS,
   isFirstWaveAgentKind,
-  isMessagePriority,
   MAX_MESSAGE_BYTES,
   nodePrincipal,
   type CollabSession,
   validCollabId,
 } from '../../shared/types.ts';
 import { agentView } from './agents.ts';
+import { enforceTargetPolicy, resolveTargetSession } from './approvals.ts';
 import { send, tellMessage, waitForReply } from './messages.ts';
-import { validCleanPosixPath, type ServiceContext } from './types.ts';
+import { priorityOf, resolveTargetWorkspace, validCleanPosixPath, type ServiceContext } from './types.ts';
 
 /** The most characters of an agent's nickname. */
 export const MAX_NICKNAME = 64;
@@ -46,8 +46,7 @@ export async function toolStartAgent(
   if (!isFirstWaveAgentKind(agentKind)) {
     throw new Fail('unsupported_agent_kind', 400, `agentKind must be one of: ${FIRST_WAVE_AGENT_KINDS.join(', ')}`);
   }
-  const nodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId;
-  const workspaceId = typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId;
+  const { nodeId, workspaceId } = resolveTargetWorkspace(session, args);
   const cwd = typeof args.cwd === 'string' && args.cwd ? args.cwd : session.cwd;
   const prompt = typeof args.prompt === 'string' ? args.prompt : undefined;
   const focus = args.focus === true;
@@ -61,19 +60,18 @@ export async function toolStartAgent(
 
   ctx.store.verifyWorkspace({ nodeId, workspaceId });
 
-  await ctx.enforcePolicy({
+  await enforceTargetPolicy(
+    ctx,
     session,
-    targetNodeId: nodeId,
-    targetWorkspaceId: workspaceId,
-    objectId: `start_agent:${nodeId}/${workspaceId}/${agentKind}`,
-    objectKind: 'agent',
-    action: 'start_agent',
-
-    changesFocus: focus,
-    approvalId,
-    detail: { agentKind, cwd, focus, ...(nickname ? { nickname } : {}) },
-    signal,
-  });
+    { nodeId, workspaceId, objectId: `start_agent:${nodeId}/${workspaceId}/${agentKind}`, objectKind: 'agent' },
+    {
+      action: 'start_agent',
+      changesFocus: focus,
+      approvalId,
+      detail: { agentKind, cwd, focus, ...(nickname ? { nickname } : {}) },
+      signal,
+    },
+  );
 
   const spawnedId = ctx.chats
     ? (await ctx.chats.startAgent({ nodeId, workspaceId, agentKind, cwd, ...(nickname ? { title: nickname } : {}), signal })).sessionId
@@ -228,25 +226,20 @@ async function agentToEnd(
   if (!validCollabId(sessionId)) throw new Fail('invalid_params', 400, `${action} requires sessionId`);
   if (sessionId === session.sessionId)
     throw new Fail('cannot_end_self', 400, 'an agent cannot stop or delete itself; end the turn instead');
-  const target = ctx.store.getSession(sessionId);
-  if (!target) throw new Fail('recipient_not_found', 404, 'agent session not found');
-  if (target.ownerUser !== session.ownerUser) throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
-  if (target.status === 'closed') throw new Fail('recipient_not_found', 404, 'agent session not found');
-  await ctx.enforcePolicy({
+  const target = resolveTargetSession(ctx, session, sessionId, 'agent session not found');
+  await enforceTargetPolicy(
+    ctx,
     session,
-    targetNodeId: target.nodeId,
-    targetWorkspaceId: target.workspaceId,
-    objectId: sessionId,
-    objectKind: 'agent',
-    action,
-
-    targetObject: ctx.store.getObject(sessionId),
-    targetSession: target,
-    endingAgent: true,
-    approvalId,
-    detail: { sessionId, agentKind: target.agentKind },
-    signal,
-  });
+    {
+      nodeId: target.nodeId,
+      workspaceId: target.workspaceId,
+      objectId: sessionId,
+      objectKind: 'agent',
+      targetObject: ctx.store.getObject(sessionId),
+      targetSession: target,
+    },
+    { action, endingAgent: true, approvalId, detail: { sessionId, agentKind: target.agentKind }, signal },
+  );
   if (!ctx.chats) throw new Fail('chat_unavailable', 503, 'chat bridge unavailable');
   return target;
 }
@@ -346,32 +339,24 @@ export async function toolHandoff(
   if (targetSessionId === session.sessionId) {
     throw new Fail('invalid_params', 400, 'an agent cannot hand off to itself');
   }
-  const receiver = ctx.store.getSession(targetSessionId);
-  if (!receiver) {
-    throw new Fail('recipient_not_found', 404, 'handoff target session not found');
-  }
-  if (receiver.ownerUser !== session.ownerUser) {
-    throw new Fail('workspace_unreachable', 403, 'target workspace is unreachable');
-  }
-  if (receiver.status === 'closed') {
-    throw new Fail('recipient_not_found', 404, 'handoff target session not found');
-  }
+  const receiver = resolveTargetSession(ctx, session, targetSessionId, 'handoff target session not found');
 
   // A target this handoff started was allowed with its start (the same
   // operation in the same workspace): do not check again.
-  if (!startsTarget)
-    await ctx.enforcePolicy({
+  if (!startsTarget) {
+    await enforceTargetPolicy(
+      ctx,
       session,
-      targetNodeId: receiver.nodeId,
-      targetWorkspaceId: receiver.workspaceId,
-      objectId: receiver.sessionId,
-      objectKind: 'agent',
-      action: 'handoff',
-
-      targetSession: receiver,
-      detail: { fromSessionId: session.sessionId, toSessionId: receiver.sessionId },
-      signal,
-    });
+      {
+        nodeId: receiver.nodeId,
+        workspaceId: receiver.workspaceId,
+        objectId: receiver.sessionId,
+        objectKind: 'agent',
+        targetSession: receiver,
+      },
+      { action: 'handoff', detail: { fromSessionId: session.sessionId, toSessionId: receiver.sessionId }, signal },
+    );
+  }
 
   const deliveryId = typeof args.deliveryId === 'string' && args.deliveryId ? args.deliveryId : undefined;
   const chainId = session.chainId ?? `chain_${randomBytes(8).toString('hex')}`;
@@ -383,6 +368,27 @@ export async function toolHandoff(
     ...(redirectedFrom ? { redirectedFrom } : {}),
     approvalsTransferred: false,
     credentialsTransferred: false,
+  };
+  const supersedeAndCloseSource = (closeSource: boolean) => {
+    const sup = ctx.supersedeSession({ fromSessionId: session.sessionId, toSessionId: receiver.sessionId, reason: 'handoff' });
+    if (closeSource && ctx.chats?.handoffAgent) {
+      // Detach from caller's MCP stream signal and do not await: stopping the
+      // caller's own agent process tears down its collab-mcp child and stream.
+      void Promise.resolve(
+        ctx.chats.handoffAgent({
+          nodeId: receiver.nodeId,
+          fromNodeId: session.nodeId,
+          fromSessionId: session.sessionId,
+          toSessionId: receiver.sessionId,
+          summary,
+        }),
+      ).catch(() => {});
+    }
+    return {
+      superseded: true,
+      redirectedMessages: sup.redirectedMessages,
+      reparentedChildren: sup.reparentedChildren,
+    };
   };
 
   if (startsTarget) {
@@ -397,20 +403,6 @@ export async function toolHandoff(
       deliveryId,
       signal,
     });
-    const sup = ctx.supersedeSession({ fromSessionId: session.sessionId, toSessionId: receiver.sessionId, reason: 'handoff' });
-    if (ctx.chats?.handoffAgent) {
-      // Detach from caller's MCP stream signal and do not await: stopping the
-      // caller's own agent process tears down its collab-mcp child and stream.
-      void Promise.resolve(
-        ctx.chats.handoffAgent({
-          nodeId: receiver.nodeId,
-          fromNodeId: session.nodeId,
-          fromSessionId: session.sessionId,
-          toSessionId: receiver.sessionId,
-          summary,
-        }),
-      ).catch(() => {});
-    }
     return {
       ...common,
       handoffMessageId: task.messageId,
@@ -419,9 +411,7 @@ export async function toolHandoff(
       deduplicated: false,
       delivery: 'first_task',
       firstTask: task.firstTask,
-      superseded: true,
-      redirectedMessages: sup.redirectedMessages,
-      reparentedChildren: sup.reparentedChildren,
+      ...supersedeAndCloseSource(true),
     };
   }
   const sent = send(ctx, {
@@ -435,20 +425,6 @@ export async function toolHandoff(
     chainId,
     deliveryId,
   });
-  const sup = ctx.supersedeSession({ fromSessionId: session.sessionId, toSessionId: receiver.sessionId, reason: 'handoff' });
-  if (!sent.deduplicated && ctx.chats?.handoffAgent) {
-    // Detach from caller's MCP stream signal and do not await: stopping the
-    // caller's own agent process tears down its collab-mcp child and stream.
-    void Promise.resolve(
-      ctx.chats.handoffAgent({
-        nodeId: receiver.nodeId,
-        fromNodeId: session.nodeId,
-        fromSessionId: session.sessionId,
-        toSessionId: receiver.sessionId,
-        summary,
-      }),
-    ).catch(() => {});
-  }
   return {
     ...common,
     handoffMessageId: sent.message.id,
@@ -456,14 +432,6 @@ export async function toolHandoff(
     deliveryId: deliveryId ?? sent.message.id,
     deduplicated: sent.deduplicated,
     delivery: sent.delivery,
-    superseded: true,
-    redirectedMessages: sup.redirectedMessages,
-    reparentedChildren: sup.reparentedChildren,
+    ...supersedeAndCloseSource(!sent.deduplicated),
   };
-}
-
-function priorityOf(v: unknown) {
-  if (v === undefined || v === null || v === '') return 'normal' as const;
-  if (!isMessagePriority(v)) throw new Fail('invalid_params', 400, 'priority: normal, priority or urgent');
-  return v;
 }

@@ -28,18 +28,19 @@ import { commandItem, commandsFor } from '../../../../renderer/src/commands/comm
 import { setTerminalPreviewHost } from '@workspace/session-views/terminalPreview/host';
 import { isItem, type MenuEntry, type MenuItem } from '@workspace/ui/contextMenu';
 import { t } from '@host/i18n';
-import type { MachineState } from '@host/machine';
 import { OBJECTS_MIME, encodeRefs, type ObjectRef } from '@workspace/ui/objects';
 import { objectKindType } from '@workspace/ui/objectTransfer';
 import { registerPane, type PaneHandle } from '@workspace/terminal/panes';
 import { useStore } from '../../../../renderer/src/state/store';
 import { terms } from '../../../../renderer/src/state/terms';
-import { FakeHub, settle } from '@test/hub';
+import { FakeHub, machineState, readyMachine, seedMachines, settle } from '@test/hub';
+import { layoutOf, termTab, workspaceOf } from '@test/layout';
 import type { HandContext, HandTarget, PluginDef } from '../../../../renderer/src/plugin-host/api';
 import { definePlugins } from '../../../../renderer/src/plugin-host/registry';
 import { basketPlugin } from '..';
 import { BasketPanel } from '../BasketPanel';
-import { captureContext, cut, fenced, MAX_CONTEXT, MAX_PART, readContext } from '../context';
+import { fenceFor, fenced } from '@workspace/text/markdown';
+import { captureContext, cut, MAX_CONTEXT, MAX_PART, readContext } from '../context';
 import { handMenu, handTo, terminalTargets, terminalText } from '../hand';
 import { itemLabel } from '../labels';
 import {
@@ -96,30 +97,14 @@ beforeEach(async () => {
   files.list.mockReset();
   definePlugins([basketPlugin, chatsPlugin]);
   hub = new FakeHub();
-  hub.machine('m', [FakeHub.term('p1', { cwd: '/src', agent: 'claude', agent_status: 'idle' }), FakeHub.term('p2', { cwd: '/tmp' })], {
-    version: 2,
-    workspaces: [
-      {
-        id: 'w1w1w1w1',
-        name: 'one',
-        cwd: '/src',
-        tabs: [
-          { root: { terminal: 'p1' }, focused: 'p1' },
-          { root: { terminal: 'p2' }, focused: 'p2' },
-        ],
-        selected: 0,
-      },
-    ],
-    selected: 0,
-  });
+  hub.machine(
+    'm',
+    [FakeHub.term('p1', { cwd: '/src', agent: 'claude', agent_status: 'idle' }), FakeHub.term('p2', { cwd: '/tmp' })],
+    layoutOf(workspaceOf([termTab('p1'), termTab('p2')], { id: 'w1w1w1w1', name: 'one', cwd: '/src' })),
+  );
   hub.install();
-  const s = useStore.getState();
-  s.setConnected(true);
-  s.setMachines([
-    { id: 'm', label: 'mac', kind: 'local', status: 'ready' } as unknown as MachineState,
-    { id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready' } as unknown as MachineState,
-  ]);
-  s.selectMachine('m');
+  useStore.getState().setConnected(true);
+  seedMachines([readyMachine('m', { label: 'mac', kind: 'local' }), readyMachine('gpu')], 'm');
   hub.model.subscribe('m');
   await settle();
   setTerminalPreviewHost({ record: (m, a) => terms.terminal(m, a) });
@@ -185,6 +170,11 @@ describe('the basket', () => {
 
 describe('what objects give an agent', () => {
   it('fences text longer than any run of backticks in it, and cuts what is too long', () => {
+    expect(fenceFor('')).toBe('```');
+    expect(fenceFor('inline `one` and ``two``')).toBe('```');
+    expect(fenceFor('a ``` b')).toBe('````');
+    expect(fenceFor('a ``` b ````` c ````')).toBe('``````');
+    expect(fenced('')).toBe('```\n\n```');
     expect(fenced('a ``` b')).toBe('````\na ``` b\n````');
     expect(fenced('x\n\n', 'diff')).toBe('```diff\nx\n```');
     expect(cut('abcdef', 3)).toBe(`abc\n${t('basket.context.cut', { size: '3 B' })}`);
@@ -264,7 +254,7 @@ describe('handing to an agent', () => {
     chats = [];
     starts = [];
     // The terminal's agent is on a machine no longer connected.
-    useStore.getState().setMachines([{ id: 'm', label: 'mac', kind: 'local', status: 'disconnected' } as unknown as MachineState]);
+    seedMachines([machineState('m', { label: 'mac', kind: 'local', status: 'error' })]);
     expect(handMenu([file('/a')])).toEqual([{ label: t('basket.noAgents'), disabled: true }]);
   });
 
@@ -333,11 +323,11 @@ describe('handing to an agent', () => {
 
   it("refuses a terminal agent that waits for the user's answer", async () => {
     hub = new FakeHub();
-    hub.machine('m', [FakeHub.term('p1', { cwd: '/src', agent: 'claude', agent_status: 'blocked' })], {
-      version: 2,
-      workspaces: [{ id: 'w1w1w1w1', name: 'one', cwd: '/src', tabs: [{ root: { terminal: 'p1' }, focused: 'p1' }], selected: 0 }],
-      selected: 0,
-    });
+    hub.machine(
+      'm',
+      [FakeHub.term('p1', { cwd: '/src', agent: 'claude', agent_status: 'blocked' })],
+      layoutOf(workspaceOf([termTab('p1')], { id: 'w1w1w1w1', name: 'one', cwd: '/src' })),
+    );
     hub.install();
     hub.model.subscribe('m');
     await settle();

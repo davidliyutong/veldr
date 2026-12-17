@@ -33,6 +33,7 @@ export type RouteOperation =
   | 'git'
   | 'search'
   | 'monitor'
+  | 'pricing'
   | 'usage'
   | 'history'
   | 'ai'
@@ -347,11 +348,11 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('GET', '/api/p/deps/doctor', 'backend', 'settings'),
   r('PUT', '/api/p/deps/override', 'backend', 'settings'),
   r('DELETE', '/api/p/deps/override/:id', 'backend', 'settings'),
-  r('GET', '/api/p/deps/pricing', 'backend', 'settings'),
-  r('POST', '/api/p/deps/pricing/apply', 'backend', 'settings'),
-  r('POST', '/api/p/deps/pricing/check', 'backend', 'settings'),
-  r('POST', '/api/p/deps/pricing/import', 'backend', 'settings'),
   r('GET', '/api/p/deps/status', 'backend', 'settings'),
+  r('GET', '/api/p/pricing', 'backend', 'pricing'),
+  r('POST', '/api/p/pricing/apply', 'backend', 'pricing'),
+  r('POST', '/api/p/pricing/check', 'backend', 'pricing'),
+  r('POST', '/api/p/pricing/import', 'backend', 'pricing'),
   r('GET', '/api/p/providers', 'backend', 'ai'),
   r('POST', '/api/p/providers', 'backend', 'ai'),
   r('DELETE', '/api/p/providers/:pid', 'backend', 'ai'),
@@ -367,14 +368,11 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('GET', '/api/p/vault', 'backend', 'vault'),
   r('POST', '/api/p/vault/authenticators', 'backend', 'vault'),
   r('DELETE', '/api/p/vault/authenticators/:id', 'backend', 'vault'),
-  r('POST', '/api/p/vault/exempt', 'backend', 'vault'),
-  r('DELETE', '/api/p/vault/exempt/:id', 'backend', 'vault'),
   r('POST', '/api/p/vault/export', 'backend', 'vault'),
   r('POST', '/api/p/vault/groups', 'backend', 'vault'),
   r('DELETE', '/api/p/vault/groups/:id', 'backend', 'vault'),
   r('PUT', '/api/p/vault/groups/:id', 'backend', 'vault'),
   r('POST', '/api/p/vault/groups/assign', 'backend', 'vault'),
-  r('POST', '/api/p/vault/guard', 'backend', 'vault'),
   r('POST', '/api/p/vault/import', 'backend', 'vault'),
   r('POST', '/api/p/vault/import/preview', 'backend', 'vault'),
   r('POST', '/api/p/vault/lock', 'backend', 'vault'),
@@ -385,10 +383,7 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('PUT', '/api/p/vault/presets/:id', 'backend', 'vault'),
   r('POST', '/api/p/vault/proof', 'backend', 'vault'),
   r('GET', '/api/p/vault/proof/:nonce', 'backend', 'vault'),
-  r('GET', '/api/p/vault/requests', 'backend', 'vault'),
-  r('POST', '/api/p/vault/requests/:id', 'backend', 'vault'),
-  r('DELETE', '/api/p/vault/session', 'backend', 'vault'),
-  r('POST', '/api/p/vault/session', 'backend', 'vault'),
+  r('POST', '/api/p/vault/unlock', 'backend', 'vault'),
   r('DELETE', '/api/p/vault/vars/:name', 'backend', 'vault'),
   r('PUT', '/api/p/vault/vars/:name', 'backend', 'vault'),
   r('POST', '/api/p/vault/vars/:name/reveal', 'backend', 'vault'),

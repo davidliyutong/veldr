@@ -5,14 +5,18 @@ import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { summarize, tasks } from '@workspace/ui';
 import { useDialog } from '@workspace/ui/dialogState';
 import { t } from '@host/i18n';
-import type { MachineState } from '@host/machine';
+import { machineState, type MachineStateOptions } from '@test/hub';
 import { mountResidents } from '../../../../renderer/src/plugin-host/platform/resident';
 import { useStore } from '../../../../renderer/src/state/store';
 import { deployTaskId, installDeployProgress } from '../DeployProgress';
 import { currentDialog } from '../dialogState';
 import { MachineStatus } from '../MachineStatus';
 
-const conn = vi.hoisted(() => ({ retry: vi.fn(), stop: vi.fn(), setTheme: () => {} }));
+const conn = vi.hoisted(() => ({
+  retry: vi.fn(),
+  stop: vi.fn(),
+  setTheme: () => {},
+}));
 vi.mock('../../../../renderer/src/lib/conn', () => ({ conn }));
 
 const initial = useStore.getState();
@@ -33,16 +37,11 @@ afterEach(async () => {
   conn.retry.mockClear();
 });
 
-const machine = (patch: Partial<MachineState>): MachineState => ({
-  id: 'gpu',
-  label: 'gpu',
-  kind: 'ssh',
-  status: 'connecting',
-  enabled: true,
-  updated_at: 0,
-  ...patch,
-});
-const show = (patch: Partial<MachineState>, backendError?: string) =>
+const machine = (patch: MachineStateOptions & { id?: string } = {}) => {
+  const { id = 'gpu', ...rest } = patch;
+  return machineState(id, { status: 'connecting', info: null, ...rest });
+};
+const show = (patch: MachineStateOptions & { id?: string }, backendError?: string) =>
   act(async () => {
     const m = machine(patch);
     useStore.getState().setMachines([m]);
@@ -83,26 +82,34 @@ it('offers enable for a disabled machine and no retry for a refused target', asy
   await show({ status: 'error', code: 'invalid_target' });
   expect(ui.host.textContent).toContain('never connected');
   expect(labels()).not.toContain('Retry');
-  await show({ id: 'local', kind: 'local', status: 'error', code: 'local_unsupported' });
+  await show({
+    id: 'local',
+    kind: 'local',
+    status: 'error',
+    code: 'local_unsupported',
+  });
   expect(ui.host.textContent).toContain('needs Linux or macOS');
   expect(labels()).toEqual([]);
 });
 
 it('keeps the full error available while retrying and after stopping', async () => {
-  const failure = { status: 'error', error: 'ssh: connection refused' } as const;
-  await show({ ...failure, retrying: true });
+  const failure = {
+    status: 'error',
+    error: 'ssh: connection refused',
+  } as const;
+  await show({ ...failure, recovery: 'retrying' });
   expect(labels()).toEqual(['Retry', 'Stop', 'Disable', 'Copy Error']);
   expect(ui.host.textContent).toContain('Retrying automatically…');
   await press('Retry');
   await press('Stop');
   expect(conn.retry).toHaveBeenCalledWith('gpu');
   expect(conn.stop).toHaveBeenCalledWith('gpu');
-  await show({ ...failure, stopped: true });
+  await show({ ...failure, recovery: 'stopped' });
   expect(ui.host.textContent).toContain('Stopped');
   expect(labels()).toEqual(['Retry', 'Disable', 'Copy Error']);
   await press('Retry');
   expect(conn.retry).toHaveBeenCalledTimes(2);
-  await show(failure);
+  await show({ ...failure, recovery: 'stopped' });
   const error = ui.host.querySelector<HTMLButtonElement>('[data-machine-error]')!;
   expect(error.textContent).toBe(failure.error);
   await act(async () => error.click());
@@ -113,7 +120,10 @@ it('keeps the full error available while retrying and after stopping', async () 
   expect(useDialog.getState().current).toBeUndefined();
   expect(fetch).toHaveBeenCalledWith(
     '/api/m/gpu/enabled',
-    expect.objectContaining({ method: 'PUT', body: JSON.stringify({ before: true, after: false }) }),
+    expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ before: true, after: false }),
+    }),
   );
 });
 
@@ -151,7 +161,12 @@ it('moves Stop into the deployment task and replaces upload progress on each ste
 it('tracks the upload even when no status view is mounted', () => {
   const s = useStore.getState();
   s.setMachines([machine({ deploy: { step: 'upload', sent: 1, total: 4 } })]);
-  expect(task()).toMatchObject({ done: 1, total: 4, unit: 'bytes', percent: 25 });
+  expect(task()).toMatchObject({
+    done: 1,
+    total: 4,
+    unit: 'bytes',
+    percent: 25,
+  });
   expect(summarize(tasks()).running).toBe(1);
   s.setMachines([]);
   expect(task()).toBeUndefined();

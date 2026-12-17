@@ -1,6 +1,6 @@
 // @state vault-records | Hub namespace and vault file signature | lock or external edit | reload while locked and reject writes to a changed file | discard the unlocked key on lock and remove entries explicitly | Encrypted vault and sealed policy
 // @state-input host-file-versions | Publishing a vault change requires the file version the store read or wrote
-// The additional data binds each value to its name and machine policy.
+// The additional data binds each value to its name (with legacy v3 AD fallback).
 import { SerialQueue } from '../../../backend/shared/lib/wait.ts';
 import type { GroupInput, PresetInput } from '../shared/contract.ts';
 import * as userfile from '../../../backend/shared/host/userfile.ts';
@@ -11,23 +11,18 @@ import {
   addEnclaveOp,
   addHelloOp,
   addPRFOp,
-  authorizeAllowOp,
   changePassphraseOp,
-  exemptOp,
   forgetPassphraseOp,
   guardOp,
-  makeVerifier,
   recordProofOp,
   removeUnlockOp,
   setPassphraseOp,
-  strictWith,
   unlockOp,
   unlockWithOp,
   updateGuardOp,
   verifyOp,
 } from './store/auth.ts';
 import {
-  allowMachine,
   applyForgotten,
   deleteVariable,
   exportVariablesOp,
@@ -80,31 +75,24 @@ import {
   type Status,
   type StoreInternal,
   type StoreOptions,
-  type StoreVerifier,
   type Update,
   type Window,
   type WorkspaceLink,
 } from './store/types.ts';
 
 export {
-  ALL_MACHINES,
-  allows,
-  checkApp,
   checkImport,
   DEFAULT_KDF,
   FILE_VERSION,
   kdfProblem,
   KIND_DESKTOP,
   KIND_WEBAUTHN,
-  MAX_APP,
   MAX_AUTHENTICATORS,
   MAX_DESCRIPTION,
   MAX_ENTRIES,
-  MAX_EXEMPTIONS,
   MAX_GROUPS,
   MAX_LABEL,
   MAX_MACHINE_ID,
-  MAX_MACHINES,
   MAX_NAME,
   MAX_PASSPHRASE_DAYS,
   MAX_PRESETS,
@@ -123,7 +111,6 @@ export {
   validWorkspaceId,
   type Authenticator,
   type Entry,
-  type Exemption,
   type ExportVariable,
   type Group,
   type GroupUpdate,
@@ -138,7 +125,6 @@ export {
   type SSHSecretKind,
   type Status,
   type StoreOptions,
-  type StoreVerifier,
   type Update,
   type Window,
   type WorkspaceLink,
@@ -148,7 +134,6 @@ export class Store {
   readonly path: string;
   kdf: { time: number; memory: number; threads: number };
   now: () => Date;
-  #beforeLock?: (op: string) => void | Promise<void>;
   #f: FileState;
   /** The version of the file #f was read from or written as. */
   #sig: userfile.Sig;
@@ -162,12 +147,10 @@ export class Store {
     this.#sig = sig;
     this.kdf = o.kdf ?? DEFAULT_KDF;
     this.now = o.now ?? (() => new Date());
-    this.#beforeLock = o.beforeLock;
     this.#ctx = {
       path,
       getKdf: () => this.kdf,
       now: () => this.now(),
-      beforeLock: (op) => this.#beforeLock?.(op),
       getState: () => this.#f,
       getKey: () => this.#key,
       setKey: (k) => {
@@ -182,8 +165,6 @@ export class Store {
       findPreset: (id) => this.#f.presets.find((p) => p.id === id),
       verifyPolicy: (k) => verifyFilePolicy(k, this.#f),
       guardWith: (k) => openGuard(k, this.#f.guard),
-      strictWith: (k) => strictWith(this.#ctx, k),
-      verifier: (k) => makeVerifier(this.#ctx, k),
       applyForgotten: (k) => applyForgotten(this.#ctx, k),
       presetLinked: (presetId) => presetLinked(this.#f, presetId),
       groupInLinkedPreset: (groupId) => groupInLinkedPreset(this.#f, groupId),
@@ -210,12 +191,12 @@ export class Store {
 
   /** The variables by name, without their values. */
   list(): Info[] {
-    return this.#f.entries.map((e) => info(e, this.#f.forgotten)).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    return this.#f.entries.map((e) => info(e)).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   }
 
   get(name: string): Info | undefined {
     const e: Entry | undefined = this.#f.entries.find((x) => x.name === name);
-    return e && info(e, this.#f.forgotten);
+    return e && info(e);
   }
 
   /** The key, or why there is none: a new vault needs its passphrase. */
@@ -224,19 +205,15 @@ export class Store {
     throw this.#f.mode === '' ? err.noPassphrase() : err.locked();
   }
 
-  value(name: string, authorize?: (v: StoreVerifier) => Promise<void>): Promise<string> {
-    return readValue(this.#ctx, name, authorize);
+  value(name: string): Promise<string> {
+    return readValue(this.#ctx, name);
   }
 
-  set(name: string, u: Update, authorize?: (v: StoreVerifier, existing: boolean) => Promise<void>): Promise<Info> {
-    return setVariable(this.#ctx, name, u, authorize);
+  set(name: string, u: Update): Promise<Info> {
+    return setVariable(this.#ctx, name, u);
   }
 
-  allow(name: string, m: string): Promise<void> {
-    return allowMachine(this.#ctx, name, m);
-  }
-
-  forgetMachine(m: string): Promise<string[]> {
+  forgetMachine(m: string): Promise<boolean> {
     return forgetMachineOp(this.#ctx, m);
   }
 
@@ -266,8 +243,8 @@ export class Store {
     return deleteGroupOp(this.#ctx, id);
   }
 
-  assignGroup(names: readonly string[], groupId: string, authorize?: (v: StoreVerifier) => Promise<void>): Promise<void> {
-    return assignGroupOp(this.#ctx, names, groupId, authorize);
+  assignGroup(names: readonly string[], groupId: string): Promise<void> {
+    return assignGroupOp(this.#ctx, names, groupId);
   }
 
   listPresets(): Preset[] {
@@ -282,8 +259,8 @@ export class Store {
     return createPresetOp(this.#ctx, input);
   }
 
-  updatePreset(id: string, u: PresetUpdate, authorize?: (v: StoreVerifier) => Promise<void>): Promise<Preset> {
-    return updatePresetOp(this.#ctx, id, u, authorize);
+  updatePreset(id: string, u: PresetUpdate): Promise<Preset> {
+    return updatePresetOp(this.#ctx, id, u);
   }
 
   deletePreset(id: string): Promise<void> {
@@ -310,13 +287,8 @@ export class Store {
     return variableInLinkedPreset(this.#f, name);
   }
 
-  setWorkspacePresets(
-    machine: string,
-    workspace: string,
-    presetIds: readonly string[],
-    authorize?: (v: StoreVerifier) => Promise<void>,
-  ): Promise<WorkspaceLink | null> {
-    return setWorkspacePresetsOp(this.#ctx, machine, workspace, presetIds, authorize);
+  setWorkspacePresets(machine: string, workspace: string, presetIds: readonly string[]): Promise<WorkspaceLink | null> {
+    return setWorkspacePresetsOp(this.#ctx, machine, workspace, presetIds);
   }
 
   resolveWorkspaceEnv(machine: string, workspace: string): Promise<ResolvedWorkspaceEnv> {
@@ -345,24 +317,16 @@ export class Store {
 
   // ---- guard, passphrases and unlock entries
 
-  authorizeAllow<T>(fn: (v: StoreVerifier) => Promise<T>): Promise<T> {
-    return authorizeAllowOp(this.#ctx, fn);
-  }
-
   guard(): Promise<Guard> {
     return guardOp(this.#ctx);
   }
 
-  updateGuard(fn: (g: Guard) => void, authorize?: (v: StoreVerifier, strict: boolean) => Promise<void>): Promise<void> {
-    return updateGuardOp(this.#ctx, fn, authorize);
+  updateGuard(fn: (g: Guard) => void): Promise<void> {
+    return updateGuardOp(this.#ctx, fn);
   }
 
   recordProof(id: string, at: Date, count?: number): Promise<void> {
     return recordProofOp(this.#ctx, id, at, count);
-  }
-
-  exempt(m: string, app: string): Promise<boolean> {
-    return exemptOp(this.#ctx, m, app);
   }
 
   /** Forgets the key until an unlock. */
@@ -462,7 +426,7 @@ export class Store {
   reloadIfLocked(): Promise<boolean> {
     return this.#mu.run(async () => {
       if (this.#key !== null) return false;
-      if (userfile.sameSig(userfile.stat(this.path), this.#sig)) return false;
+      if (!userfile.changedOnDisk(this.path, this.#sig, { private: true })) return false;
       const { f, sig } = readVaultFile(this.path);
       this.#f = f;
       this.#sig = sig;

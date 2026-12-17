@@ -127,7 +127,7 @@ export function SecurityPage() {
                 <code className="mono" aria-label={t('totp.manualSecret')}>
                   {setup.secret}
                 </code>
-                <CopyButton text={setup.secret} label={t('common.copy')} />
+                <CopyButton text={setup.secret} label={t('ui.copy')} />
               </div>
             </div>
           </div>

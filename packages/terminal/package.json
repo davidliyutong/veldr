@@ -28,7 +28,8 @@
     "./vt/host": "./src/vt/host.ts",
     "./vt/pane/hoverMath": "./src/vt/pane/hoverMath.ts",
     "./vite": "./vite.ts",
-    "./agent": "./src/agent.ts"
+    "./agent": "./src/agent.ts",
+    "./testing/paneLink": "./__tests__/paneLink.ts"
   },
   "dependencies": {
     "@workspace/client-core": "link:../client-core",

@@ -55,6 +55,97 @@ export interface SpeechSessionInfo {
   errorCode?: string;
 }
 
+export type SpeechChannelPhase = 'starting' | 'active' | 'stopping' | 'closed';
+
+export interface SpeechChannelStarting {
+  readonly phase: 'starting';
+  /** Present when the client requested stop before worker init completed. */
+  readonly stoppedAt?: number;
+}
+
+export interface SpeechChannelActive {
+  readonly phase: 'active';
+}
+
+export interface SpeechChannelStopping {
+  readonly phase: 'stopping';
+  readonly stoppedAt: number;
+}
+
+export interface SpeechChannelClosed {
+  readonly phase: 'closed';
+}
+
+export type SpeechChannelLifecycle = SpeechChannelStarting | SpeechChannelActive | SpeechChannelStopping | SpeechChannelClosed;
+
+export type MarkSpeechChannelReadyResult =
+  | { readonly transitioned: true; readonly state: SpeechChannelActive; readonly shouldFlush: false }
+  | { readonly transitioned: true; readonly state: SpeechChannelStopping; readonly shouldFlush: true }
+  | { readonly transitioned: false; readonly state: SpeechChannelActive | SpeechChannelStopping | SpeechChannelClosed };
+
+export type RequestSpeechChannelStopResult =
+  | { readonly transitioned: true; readonly state: SpeechChannelStarting & { readonly stoppedAt: number }; readonly flushNow: false }
+  | { readonly transitioned: true; readonly state: SpeechChannelStopping; readonly flushNow: true }
+  | { readonly transitioned: false; readonly state: SpeechChannelLifecycle };
+
+export type CloseSpeechChannelResult =
+  | { readonly transitioned: true; readonly state: SpeechChannelClosed; readonly cancelWorkerSession: boolean }
+  | { readonly transitioned: false; readonly state: SpeechChannelClosed };
+
+const SPEECH_CHANNEL_STARTING: SpeechChannelStarting = Object.freeze({ phase: 'starting' });
+const SPEECH_CHANNEL_ACTIVE: SpeechChannelActive = Object.freeze({ phase: 'active' });
+const SPEECH_CHANNEL_CLOSED: SpeechChannelClosed = Object.freeze({ phase: 'closed' });
+
+/** Initial channel phase: waiting for the speech worker to initialize. */
+export function createSpeechChannelLifecycle(): SpeechChannelLifecycle {
+  return SPEECH_CHANNEL_STARTING;
+}
+
+/** Whether the channel has reached its terminal closed phase. */
+export function isSpeechChannelClosed(state: SpeechChannelLifecycle): state is SpeechChannelClosed {
+  return state.phase === 'closed';
+}
+
+/** Whether inbound PCM frames are accepted (before stop or close). */
+export function canAcceptSpeechPcm(state: SpeechChannelLifecycle): boolean {
+  return state.phase === 'active' || (state.phase === 'starting' && state.stoppedAt === undefined);
+}
+
+/** Timestamp recorded when stop was requested, if any. */
+export function speechChannelStoppedAt(state: SpeechChannelLifecycle): number | undefined {
+  return state.phase === 'stopping' || state.phase === 'starting' ? state.stoppedAt : undefined;
+}
+
+/** Worker init completed: enters active, or stopping directly when stop arrived during startup. */
+export function markSpeechChannelReady(state: SpeechChannelLifecycle): MarkSpeechChannelReadyResult {
+  if (state.phase !== 'starting') return { transitioned: false, state };
+  if (state.stoppedAt !== undefined) {
+    return { transitioned: true, state: { phase: 'stopping', stoppedAt: state.stoppedAt }, shouldFlush: true };
+  }
+  return { transitioned: true, state: SPEECH_CHANNEL_ACTIVE, shouldFlush: false };
+}
+
+/** Client requested stop: records pending stop while starting, or enters stopping and flushes immediately when active. */
+export function requestSpeechChannelStop(state: SpeechChannelLifecycle, now: number): RequestSpeechChannelStopResult {
+  if (state.phase === 'starting' && state.stoppedAt === undefined) {
+    return { transitioned: true, state: { phase: 'starting', stoppedAt: now }, flushNow: false };
+  }
+  if (state.phase === 'active') {
+    return { transitioned: true, state: { phase: 'stopping', stoppedAt: now }, flushNow: true };
+  }
+  return { transitioned: false, state };
+}
+
+/** Closes the channel from any non-closed phase, indicating whether the worker session was started. */
+export function closeSpeechChannel(state: SpeechChannelLifecycle): CloseSpeechChannelResult {
+  if (state.phase === 'closed') return { transitioned: false, state };
+  return {
+    transitioned: true,
+    state: SPEECH_CHANNEL_CLOSED,
+    cancelWorkerSession: state.phase === 'active' || state.phase === 'stopping',
+  };
+}
+
 export class SpeechWorkerManager extends NativeWorker {
   private readonly initTimeoutMs: number;
   private readonly maxConcurrent: number;
@@ -242,23 +333,23 @@ export class SpeechWorkerManager extends NativeWorker {
     const startedAt = o.now();
     let audioBytes = 0;
     let chars = 0;
-    let stoppedAt: number | undefined;
     let finalMs: number | undefined;
     let sid = 0;
-    let started = false;
-    let closed = false;
-    let stopping = false;
+    let lifecycle = createSpeechChannelLifecycle();
+    const pendingPcm: Uint8Array[] = [];
     const ac = new AbortController();
 
     const finish = (outcome: 'ok' | 'error' | 'cancel', errorCode?: string, closeCode = 1000) => {
-      if (closed) return;
-      closed = true;
+      const closed = closeSpeechChannel(lifecycle);
+      if (!closed.transitioned) return;
+      lifecycle = closed.state;
+      pendingPcm.length = 0;
       ac.abort();
       clearTimeout(maxTimer);
       o.hubSignal?.removeEventListener('abort', onHubAbort);
       if (sid > 0 && this.sessions.has(sid)) {
         this.sessions.delete(sid);
-        if (started) {
+        if (closed.cancelWorkerSession) {
           try {
             this.sendJson({ op: 'session.cancel', sid });
           } catch {
@@ -312,11 +403,12 @@ export class SpeechWorkerManager extends NativeWorker {
     sid = this.nextSid++;
     this.sessions.set(sid, {
       onSegment: (text) => {
-        if (!closed && text) ch.send(JSON.stringify({ t: 'segment', text }));
+        if (lifecycle.phase !== 'closed' && text) ch.send(JSON.stringify({ t: 'segment', text }));
       },
       onFinal: (text) => {
-        if (closed) return;
+        if (lifecycle.phase === 'closed') return;
         chars = [...text.trim()].length;
+        const stoppedAt = speechChannelStoppedAt(lifecycle);
         if (stoppedAt !== undefined) finalMs = Math.max(0, o.now() - stoppedAt);
         ch.send(JSON.stringify({ t: 'final', text }));
         finish('ok', undefined, 1000);
@@ -324,24 +416,35 @@ export class SpeechWorkerManager extends NativeWorker {
       onError: (code) => finish('error', code, 1011),
     });
 
-    const readyPromise = this.ensureReady(models, ac.signal).then(
-      () => {
-        if (closed || !this.sessions.has(sid)) return;
-        started = true;
+    void this.ensureReady(models, ac.signal)
+      .then(() => {
+        if (!this.sessions.has(sid)) return;
+        const ready = markSpeechChannelReady(lifecycle);
+        if (!ready.transitioned) return;
+        lifecycle = ready.state;
         this.sendJson({ op: 'session.start', sid });
         ch.send(JSON.stringify({ t: 'ready', backend: this.activeBackend ?? 'cpu' }));
-      },
-      (e) => {
+        for (const frame of pendingPcm.splice(0)) {
+          if (isSpeechChannelClosed(lifecycle)) return;
+          if (!this.sendPcm(sid, frame)) {
+            finish('error', 'busy', 1013);
+            return;
+          }
+        }
+        if (ready.shouldFlush && !isSpeechChannelClosed(lifecycle)) {
+          this.sendJson({ op: 'session.flush', sid });
+        }
+      })
+      .catch((e) => {
         const code = e instanceof Fail ? e.code : 'provider_error';
         finish('error', code, 1011);
-      },
-    );
+      });
 
     return {
       message: (data: Message) => {
-        if (closed) return;
+        if (lifecycle.phase === 'closed') return;
         if (typeof data !== 'string') {
-          if (stopping) return;
+          if (!canAcceptSpeechPcm(lifecycle)) return;
           if (data.byteLength > MAX_PCM_FRAME_BYTES || data.byteLength % 2 !== 0) {
             finish('error', 'bad_request', 1003);
             return;
@@ -351,13 +454,11 @@ export class SpeechWorkerManager extends NativeWorker {
             return;
           }
           audioBytes += data.byteLength;
-          void readyPromise.then(() => {
-            if (!closed && started && sid > 0) {
-              if (!this.sendPcm(sid, data)) {
-                finish('error', 'busy', 1013);
-              }
-            }
-          });
+          if (lifecycle.phase === 'starting') {
+            pendingPcm.push(data);
+          } else if (!this.sendPcm(sid, data)) {
+            finish('error', 'busy', 1013);
+          }
           return;
         }
         let msg: { t?: unknown };
@@ -368,18 +469,16 @@ export class SpeechWorkerManager extends NativeWorker {
           return;
         }
         if (msg.t === 'stop') {
-          if (stopping) return;
-          stopping = true;
-          stoppedAt = o.now();
-          void readyPromise.then(() => {
-            if (!closed && started && sid > 0) {
-              try {
-                this.sendJson({ op: 'session.flush', sid });
-              } catch {
-                finish('error', 'provider_error', 1011);
-              }
+          const stop = requestSpeechChannelStop(lifecycle, o.now());
+          if (!stop.transitioned) return;
+          lifecycle = stop.state;
+          if (stop.flushNow) {
+            try {
+              this.sendJson({ op: 'session.flush', sid });
+            } catch {
+              finish('error', 'provider_error', 1011);
             }
-          });
+          }
         } else if (msg.t === 'cancel') {
           finish('cancel', undefined, 1000);
         }

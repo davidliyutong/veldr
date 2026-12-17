@@ -194,24 +194,22 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
       );
     if (
       file === 'scripts/layout-client.ts' ||
-      file.startsWith('desktop/src/inspection') ||
-      file === 'desktop/src/pairedInspection.ts' ||
+      file.startsWith('plugins/inspection/') ||
+      file === 'desktop/src/pluginHost.ts' ||
       file === 'backend/kernel/access/routes.ts' ||
       file === 'backend/kernel/hublink/server/types.ts' ||
       file.startsWith('packages/desktop-contract/src/contract/inspection') ||
-      file.startsWith('renderer/src/workbench/inspection') ||
-      file === 'renderer/src/workbench/fixtureInspection.ts' ||
-      file === 'renderer/src/components/LayoutNotice.tsx' ||
       file === 'renderer/src/state/terms.ts' ||
       file === 'desktop/src/main/ipc.ts' ||
       file === 'desktop/src/preload.ts' ||
       file === 'desktop/src/main.ts' ||
-      file === 'e2e/tests/layout-pipe.spec.ts' ||
-      file === 'e2e/tests/inspection.spec.ts'
+      file === 'desktop/src/pluginEndpoints.ts' ||
+      file === 'plugins/inspection/tests/layout-pipe.spec.ts' ||
+      file === 'plugins/inspection/tests/inspection.spec.ts'
     )
       add(
         file,
-        "make e2e E2E_ARGS='tests/layout-pipe.spec.ts tests/inspection.spec.ts'",
+        "make e2e E2E_ARGS='plugins/inspection/tests/layout-pipe.spec.ts plugins/inspection/tests/inspection.spec.ts'",
         'Check native consent for local and paired windows, cancellation on disconnect or revocation, and the layout SDK and MCP clients. Launch-pipe fixtures need POSIX.',
       );
     const sample = playgroundSample(file);
@@ -288,7 +286,7 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
         'bun scripts/dev.ts dataset model-catalog',
         'Check the model catalog consumed by the manager against the effective pin and its fallback.',
       );
-    if (file.startsWith('spec/pricing/') || file.startsWith('backend/shared/pricing/'))
+    if (file.startsWith('plugins/pricing/'))
       add(file, 'bun scripts/dev.ts dataset pricing', 'Offline pricing, historical estimates and scan cache coverage.');
     if (sharedScenario.test(file) && existsSync(join(root, file)) && !checks.some((c) => c.path === file)) addScenario(file, file);
   }

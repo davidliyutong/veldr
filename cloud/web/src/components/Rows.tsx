@@ -17,7 +17,8 @@ import type { SortDescriptor } from '@workspace/ui/collectionRows';
 import { IconButton } from '@workspace/ui/IconButton';
 import { List, ListRow } from '@workspace/ui/ListRow';
 import { EmptyState, ErrorState, LoadingState } from '@workspace/ui/States';
-import { StatusDot } from '@workspace/ui/Badge';
+import { StatusDot, StatusText } from '@workspace/ui/Badge';
+export { StatusText };
 import type { Status } from '@workspace/ui/status';
 import { Tooltip } from '@workspace/ui/Tooltip';
 import { disabledTriggerProps } from '@workspace/ui/disabled';
@@ -25,16 +26,6 @@ import { useContextMenuTrigger } from '@workspace/ui/useContextMenuTrigger';
 import { useI18n } from '../i18n/index.tsx';
 import { menuEntries, useActions, type Command, type CommandEntry } from '../lib/commands.tsx';
 import { useLayout } from '../lib/layout.tsx';
-
-/** A state as a dot and its name, never a color alone. */
-export function StatusText({ status, children }: { status: Status; children: ReactNode }) {
-  return (
-    <span className="portal-status" data-status={status}>
-      <StatusDot status={status} />
-      <span>{children}</span>
-    </span>
-  );
-}
 
 export interface RowsColumn<T> {
   key: string;
@@ -169,7 +160,7 @@ function NarrowRow<T>({ item, ...p }: RowsProps<T> & { item: T }) {
         <span className="portal-row-more" onPointerDown={(e) => e.stopPropagation()}>
           <IconButton
             icon={<Ellipsis aria-hidden />}
-            label={t('row.actions', { name: title })}
+            label={t('ui.row.actions', { name: title })}
             hasPopup="menu"
             onPress={(e) => open(title, commands(), e.currentTarget)}
             data-row-menu=""

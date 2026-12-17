@@ -12,7 +12,15 @@ import { deliverPushJob, enqueuePushRelay, registerPushSubscription, validatePus
 import { totpCode, verifyTotp } from '../src/core/totp';
 import { assertSafeOutboundUrl, isExactLoopbackHost } from '../src/core/urlGuard';
 import type { FetchLike } from '../src/types';
-import { createTestAdmin, createTestHarness, createTestUser, type TestHarness } from './helpers';
+import {
+  buildCloudRequest,
+  createCloudClient,
+  createTestAdmin,
+  createTestHarness,
+  createTestUser,
+  extractCookiePair,
+  type TestHarness,
+} from './helpers';
 import { extendedDescribe } from './extended';
 
 const REPO_ROOT = resolve(import.meta.dir, '../..');
@@ -27,11 +35,6 @@ afterEach(() => {
   harness?.close();
   harness = null;
 });
-
-function extractCookiePair(res: Response): string {
-  const raw = res.headers.get('set-cookie') ?? '';
-  return raw.split(';')[0] ?? '';
-}
 
 async function makePushSubscriberKeys() {
   const kp = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits'])) as CryptoKeyPair;
@@ -51,144 +54,79 @@ describe('Security Audit Regressions (#3, #4, #5, #6, #7, #9, #10)', () => {
       },
     });
     const { ctx } = harness;
+    const api = createCloudClient(ctx);
     await createTestAdmin(harness, { username: 'csrfadmin', password: 'admin-password-123' });
 
-    const loginRes = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'csrfadmin', password: 'admin-password-123' }),
-      }),
-      ctx,
-    );
-    expect(loginRes.status).toBe(200);
-    const cookie = extractCookiePair(loginRes);
+    const { cookie } = await api.loginCookie('csrfadmin', 'admin-password-123');
 
     // Start a device code that an attacker on a sibling subdomain will try to approve via CSRF.
-    const dcStart = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/device-code/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ client_name: 'attacker-cli' }),
-      }),
-      ctx,
-    );
+    const dcStart = await api.startDeviceCode({ client_name: 'attacker-cli' });
     const { user_code } = (await dcStart.json()) as { user_code: string };
 
     // 1. Sibling subdomain Origin with valid cookie -> 403 csrf_origin_mismatch
-    const evilApprove = await handleCloudHttpRequest(
-      new Request(`https://cloud.example.test/api/device-code/${user_code}/approve`, {
-        method: 'POST',
-        headers: {
-          Cookie: cookie,
-          Origin: 'https://evil.example.test',
-        },
-      }),
-      ctx,
-    );
+    const evilApprove = await api.post(`/api/device-code/${user_code}/approve`, {
+      cookie,
+      headers: { Origin: 'https://evil.example.test' },
+    });
     expect(evilApprove.status).toBe(403);
     expect(await evilApprove.json()).toMatchObject({ error: 'csrf_origin_mismatch' });
 
     // 2. Origin: null (sandboxed iframe / data URL) -> 403 csrf_origin_mismatch
-    const nullOrigin = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/sessions/revoke-all', {
-        method: 'POST',
-        headers: {
-          Cookie: cookie,
-          Origin: 'null',
-        },
-      }),
-      ctx,
-    );
+    const nullOrigin = await api.post('/api/auth/sessions/revoke-all', {
+      cookie,
+      headers: { Origin: 'null' },
+    });
     expect(nullOrigin.status).toBe(403);
     expect(await nullOrigin.json()).toMatchObject({ error: 'csrf_origin_mismatch' });
 
     // 3. Absent Origin + Sec-Fetch-Site: same-site or cross-site -> 403 csrf_origin_mismatch
     for (const sfs of ['same-site', 'cross-site']) {
-      const sfsRes = await handleCloudHttpRequest(
-        new Request(`https://cloud.example.test/api/device-code/${user_code}/approve`, {
-          method: 'POST',
-          headers: {
-            Cookie: cookie,
-            'Sec-Fetch-Site': sfs,
-          },
-        }),
-        ctx,
-      );
+      const sfsRes = await api.post(`/api/device-code/${user_code}/approve`, {
+        cookie,
+        headers: { 'Sec-Fetch-Site': sfs },
+      });
       expect(sfsRes.status).toBe(403);
       expect(await sfsRes.json()).toMatchObject({ error: 'csrf_origin_mismatch' });
     }
 
     // 4. Absent Origin + mismatched Referer -> 403 csrf_origin_mismatch
-    const badReferer = await handleCloudHttpRequest(
-      new Request(`https://cloud.example.test/api/device-code/${user_code}/approve`, {
-        method: 'POST',
-        headers: {
-          Cookie: cookie,
-          Referer: 'https://evil.example.test/csrf.html',
-        },
-      }),
-      ctx,
-    );
+    const badReferer = await api.post(`/api/device-code/${user_code}/approve`, {
+      cookie,
+      headers: { Referer: 'https://evil.example.test/csrf.html' },
+    });
     expect(badReferer.status).toBe(403);
     expect(await badReferer.json()).toMatchObject({ error: 'csrf_origin_mismatch' });
 
     // 5. Simple text/plain POST with JSON body -> 415 unsupported_media_type
-    const textPlainCreate = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/admin/users', {
-        method: 'POST',
-        headers: {
-          Cookie: cookie,
-          Origin: 'https://cloud.example.test',
-          'Content-Type': 'text/plain',
-        },
-        body: JSON.stringify({ username: 'sneaky', password: 'password-1234', role: 'admin' }),
-      }),
-      ctx,
-    );
+    const textPlainCreate = await api.post('/api/admin/users', {
+      cookie,
+      headers: { Origin: 'https://cloud.example.test', 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ username: 'sneaky', password: 'password-1234', role: 'admin' }),
+    });
     expect(textPlainCreate.status).toBe(415);
     expect(await textPlainCreate.json()).toMatchObject({ error: 'unsupported_media_type' });
 
     // Missing Content-Type with non-empty body -> 415 unsupported_media_type
-    const noCtCreate = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/admin/users', {
-        method: 'POST',
-        headers: {
-          Cookie: cookie,
-          Origin: 'https://cloud.example.test',
-        },
-        body: JSON.stringify({ username: 'sneaky2', password: 'password-1234' }),
-      }),
-      ctx,
-    );
+    const noCtCreate = await api.post('/api/admin/users', {
+      cookie,
+      headers: { Origin: 'https://cloud.example.test' },
+      body: JSON.stringify({ username: 'sneaky2', password: 'password-1234' }),
+    });
     expect(noCtCreate.status).toBe(415);
 
     // 6. Allowed origin from CORS_ALLOWED_ORIGINS (same-site PWA) succeeds with valid cookie + application/json
-    const allowedOriginCreate = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/admin/users', {
-        method: 'POST',
-        headers: {
-          Cookie: cookie,
-          Origin: 'https://m.example.test',
-          'Content-Type': 'application/json; charset=utf-8',
-        },
-        body: JSON.stringify({ username: 'legituser', password: 'password-1234' }),
-      }),
-      ctx,
-    );
+    const allowedOriginCreate = await api.post('/api/admin/users', {
+      cookie,
+      headers: { Origin: 'https://m.example.test', 'Content-Type': 'application/json; charset=utf-8' },
+      json: { username: 'legituser', password: 'password-1234' },
+    });
     expect(allowedOriginCreate.status).toBe(201);
 
     // 7. Same-origin Sec-Fetch-Site without Origin succeeds
-    const sameOriginApprove = await handleCloudHttpRequest(
-      new Request(`https://cloud.example.test/api/device-code/${user_code}/approve`, {
-        method: 'POST',
-        headers: {
-          Cookie: cookie,
-          'Sec-Fetch-Site': 'same-origin',
-        },
-      }),
-      ctx,
-    );
+    const sameOriginApprove = await api.post(`/api/device-code/${user_code}/approve`, {
+      cookie,
+      headers: { 'Sec-Fetch-Site': 'same-origin' },
+    });
     expect(sameOriginApprove.status).toBe(204);
   });
 
@@ -201,6 +139,7 @@ describe('Security Audit Regressions (#3, #4, #5, #6, #7, #9, #10)', () => {
       },
     });
     const { ctx } = harness;
+    const api = createCloudClient(ctx);
     await createTestUser(harness, { username: 'fwduser', password: 'password-1234' });
 
     const spoofHeaders = {
@@ -208,7 +147,7 @@ describe('Security Audit Regressions (#3, #4, #5, #6, #7, #9, #10)', () => {
       'X-Forwarded-Proto': 'http',
     };
 
-    const rawReq = new Request('https://cloud.example.test/api/info', { headers: spoofHeaders });
+    const rawReq = buildCloudRequest('/api/info', { headers: spoofHeaders });
     expect(resolvePublicOrigin(rawReq, ctx.config)).toBe('https://cloud.example.test');
 
     const infoRes = await handleCloudHttpRequest(rawReq, ctx);
@@ -217,27 +156,13 @@ describe('Security Audit Regressions (#3, #4, #5, #6, #7, #9, #10)', () => {
     expect(await infoRes.json()).toMatchObject({ public_url: 'https://cloud.example.test' });
 
     // Login cookie must STILL carry Secure even with spoofed X-Forwarded-Proto: http
-    const loginRes = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...spoofHeaders },
-        body: JSON.stringify({ username: 'fwduser', password: 'password-1234' }),
-      }),
-      ctx,
-    );
+    const loginRes = await api.login('fwduser', 'password-1234', { headers: spoofHeaders });
     expect(loginRes.status).toBe(200);
     expect(loginRes.headers.get('set-cookie')).toContain('Secure');
     expect(loginRes.headers.get('strict-transport-security')).toContain('max-age=');
 
     // Device-code verification URL must use the real origin, never X-Forwarded-Host
-    const dcRes = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/device-code/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...spoofHeaders },
-        body: JSON.stringify({ client_name: 'hub-1' }),
-      }),
-      ctx,
-    );
+    const dcRes = await api.startDeviceCode({ client_name: 'hub-1' }, { headers: spoofHeaders });
     expect(dcRes.status).toBe(200);
     expect(await dcRes.json()).toMatchObject({
       verification_url: 'https://cloud.example.test/device',
@@ -423,14 +348,15 @@ describe('Security Audit Regressions (#3, #4, #5, #6, #7, #9, #10)', () => {
       return baseIdpFetch(input, init);
     };
     const oidcCtx = { ...ctx, fetchImpl: trackingOidcFetch };
+    const oidcApi = createCloudClient(oidcCtx);
     await adminUpdateSettings(oidcCtx, {
       publicOrigin: 'https://cloud.example.test',
       oidc: { enabled: true, issuer: idp.issuer, client_id: idp.clientId, client_secret: idp.clientSecret, auto_register: true },
     });
-    const startRes = await handleCloudHttpRequest(new Request('https://cloud.example.test/api/auth/oidc/start'), oidcCtx);
-    const stateCookie = (startRes.headers.get('set-cookie') ?? '').split(';')[0]!;
+    const startRes = await oidcApi.get('/api/auth/oidc/start');
+    const stateCookie = extractCookiePair(startRes);
     const idpRes = await idp.handleRequest(new Request(startRes.headers.get('location')!));
-    const cbRes = await handleCloudHttpRequest(new Request(idpRes.headers.get('location')!, { headers: { Cookie: stateCookie } }), oidcCtx);
+    const cbRes = await oidcApi.get(idpRes.headers.get('location')!, { cookie: stateCookie });
     expect(cbRes.status).toBe(302);
     expect(cbRes.headers.get('location')).toBe('/');
     expect(oidcFetchRedirects.length).toBeGreaterThanOrEqual(4); // discovery, token, jwks, userinfo
@@ -485,6 +411,7 @@ describe('Security Audit Regressions (#3, #4, #5, #6, #7, #9, #10)', () => {
   test('#6 enforces mfa_pending 10-min TTL, atomic concurrent failure cap, TOTP step replay guard, and TOTP manage rate-limits', async () => {
     harness = await createTestHarness();
     const { ctx, clock, db } = harness;
+    const api = createCloudClient(ctx);
     const { user, token } = await createTestUser(harness, {
       username: 'totphard',
       email: 'totphard@example.com',
@@ -492,13 +419,7 @@ describe('Security Audit Regressions (#3, #4, #5, #6, #7, #9, #10)', () => {
     });
 
     // Direct verifyTotp unit check: returns matched step and rejects <= lastAcceptedStep
-    const setupRes = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/totp/setup', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      }),
-      ctx,
-    );
+    const setupRes = await api.setupTotp({ token });
     const { secret } = (await setupRes.json()) as { secret: string };
     const step0 = Math.floor(clock.now() / 30_000);
     const code0 = await totpCode(secret, step0);
@@ -507,100 +428,39 @@ describe('Security Audit Regressions (#3, #4, #5, #6, #7, #9, #10)', () => {
     expect(await verifyTotp(secret, code0, clock.now(), step0 + 1)).toBeNull();
 
     // Enable TOTP with step0 -> sets totp_last_step = step0
-    const enOk = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/totp/enable', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: code0 }),
-      }),
-      ctx,
-    );
-    expect(enOk.status).toBe(204);
+    expect((await api.enableTotp({ token }, code0)).status).toBe(204);
 
     // 1. mfa_pending session has 10-minute TTL (not 30 days!) and expires after 10 min
-    const loginShort = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'totphard', password: 'strong-password-999' }),
-      }),
-      ctx,
-    );
-    expect(loginShort.status).toBe(200);
+    const { res: loginShort, cookie: shortCookie } = await api.loginCookie('totphard', 'strong-password-999');
     expect(loginShort.headers.get('set-cookie')).toContain(`Max-Age=${Math.floor(MFA_PENDING_SESSION_TTL_MS / 1000)}`);
-    const shortCookie = extractCookiePair(loginShort);
 
     // Replaying step0 code during MFA login is rejected!
-    const replayMfa = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/mfa', {
-        method: 'POST',
-        headers: { Cookie: shortCookie, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: code0 }),
-      }),
-      ctx,
-    );
+    const replayMfa = await api.submitMfa(shortCookie, code0);
     expect(replayMfa.status).toBe(400);
     expect(await replayMfa.json()).toMatchObject({ error: 'invalid_code' });
 
     // Advance past 10-minute mfa_pending TTL -> session expired!
     clock.advance(MFA_PENDING_SESSION_TTL_MS + 1_000);
-    const expiredMfa = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/me', { headers: { Cookie: shortCookie } }),
-      ctx,
-    );
+    const expiredMfa = await api.me({ cookie: shortCookie });
     expect(expiredMfa.status).toBe(401);
     expect(await expiredMfa.json()).toMatchObject({ error: 'session_expired' });
 
     // 2. Concurrent brute-force burst against one mfa_pending session cannot exceed MAX_MFA_FAILURES (5)
-    const loginBurst = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'totphard', password: 'strong-password-999' }),
-      }),
-      ctx,
-    );
-    const burstCookie = extractCookiePair(loginBurst);
+    const { cookie: burstCookie } = await api.loginCookie('totphard', 'strong-password-999');
     const stepNow = Math.floor(clock.now() / 30_000);
     const validNow = await totpCode(secret, stepNow);
     const badCode = validNow === '123456' ? '654321' : '123456';
 
-    const burstRes = await Promise.all(
-      Array.from({ length: 10 }, () =>
-        handleCloudHttpRequest(
-          new Request('https://cloud.example.test/api/auth/mfa', {
-            method: 'POST',
-            headers: { Cookie: burstCookie, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code: badCode }),
-          }),
-          ctx,
-        ),
-      ),
-    );
+    const burstRes = await Promise.all(Array.from({ length: 10 }, () => api.submitMfa(burstCookie, badCode)));
     const status400 = burstRes.filter((r) => r.status === 400);
     const status401 = burstRes.filter((r) => r.status === 401);
     expect(status400.length).toBe(4);
     expect(status401.length).toBe(6);
 
     // 3. Valid MFA completion upgrades expires_at to full 30-day web TTL and refreshes cookie Max-Age
-    const loginFull = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'totphard', password: 'strong-password-999' }),
-      }),
-      ctx,
-    );
-    const fullCookie = extractCookiePair(loginFull);
+    const { cookie: fullCookie } = await api.loginCookie('totphard', 'strong-password-999');
     const mfaStartMs = clock.now();
-    const mfaSuccess = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/mfa', {
-        method: 'POST',
-        headers: { Cookie: fullCookie, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: validNow }),
-      }),
-      ctx,
-    );
+    const mfaSuccess = await api.submitMfa(fullCookie, validNow);
     expect(mfaSuccess.status).toBe(200);
     expect(mfaSuccess.headers.get('set-cookie')).toContain(`Max-Age=${Math.floor(DEFAULT_WEB_SESSION_TTL_MS / 1000)}`);
 
@@ -619,64 +479,22 @@ describe('Security Audit Regressions (#3, #4, #5, #6, #7, #9, #10)', () => {
     const raceStep = Math.floor(clock.now() / 30_000);
     const raceCode = await totpCode(secret, raceStep);
     const [raceLoginA, raceLoginB] = await Promise.all([
-      handleCloudHttpRequest(
-        new Request('https://cloud.example.test/api/auth/login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username: 'totphard', password: 'strong-password-999' }),
-        }),
-        ctx,
-      ),
-      handleCloudHttpRequest(
-        new Request('https://cloud.example.test/api/auth/login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username: 'totphard', password: 'strong-password-999' }),
-        }),
-        ctx,
-      ),
+      api.loginCookie('totphard', 'strong-password-999'),
+      api.loginCookie('totphard', 'strong-password-999'),
     ]);
     const [raceMfaA, raceMfaB] = await Promise.all([
-      handleCloudHttpRequest(
-        new Request('https://cloud.example.test/api/auth/mfa', {
-          method: 'POST',
-          headers: { Cookie: extractCookiePair(raceLoginA), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code: raceCode }),
-        }),
-        ctx,
-      ),
-      handleCloudHttpRequest(
-        new Request('https://cloud.example.test/api/auth/mfa', {
-          method: 'POST',
-          headers: { Cookie: extractCookiePair(raceLoginB), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code: raceCode }),
-        }),
-        ctx,
-      ),
+      api.submitMfa(raceLoginA.cookie, raceCode),
+      api.submitMfa(raceLoginB.cookie, raceCode),
     ]);
     const raceStatuses = [raceMfaA.status, raceMfaB.status].sort((a, b) => a - b);
     expect(raceStatuses).toEqual([200, 400]);
 
     // 4. Rate-limit on POST /api/auth/totp/disable (5 attempts / 15 min per user)
     for (let i = 0; i < 5; i++) {
-      const r = await handleCloudHttpRequest(
-        new Request('https://cloud.example.test/api/auth/totp/disable', {
-          method: 'POST',
-          headers: { Cookie: fullCookie, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code: badCode, current_password: 'strong-password-999' }),
-        }),
-        ctx,
-      );
+      const r = await api.disableTotp({ cookie: fullCookie }, { code: badCode, current_password: 'strong-password-999' });
       expect(r.status).toBe(400);
     }
-    const sixthDisable = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/totp/disable', {
-        method: 'POST',
-        headers: { Cookie: fullCookie, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: badCode, current_password: 'strong-password-999' }),
-      }),
-      ctx,
-    );
+    const sixthDisable = await api.disableTotp({ cookie: fullCookie }, { code: badCode, current_password: 'strong-password-999' });
     expect(sixthDisable.status).toBe(429);
     expect(sixthDisable.headers.get('retry-after')).toBeTruthy();
 
@@ -687,61 +505,23 @@ describe('Security Audit Regressions (#3, #4, #5, #6, #7, #9, #10)', () => {
       password: 'temp-password-123',
     });
     await db.run('UPDATE users SET password_hash = NULL WHERE id = ?', [ssoUser.user.id]);
-    const ssoSetup = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/totp/setup', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${ssoUser.token}` },
-      }),
-      ctx,
-    );
+    const ssoSetup = await api.setupTotp({ token: ssoUser.token });
     const { secret: ssoSecret } = (await ssoSetup.json()) as { secret: string };
 
     // 5 bad enable attempts trigger 429 on the 6th
     for (let i = 0; i < 5; i++) {
-      const r = await handleCloudHttpRequest(
-        new Request('https://cloud.example.test/api/auth/totp/enable', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${ssoUser.token}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code: '000000' }),
-        }),
-        ctx,
-      );
-      expect(r.status).toBe(400);
+      expect((await api.enableTotp({ token: ssoUser.token }, '000000')).status).toBe(400);
     }
-    const sixthEnable = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/totp/enable', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${ssoUser.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: '000000' }),
-      }),
-      ctx,
-    );
-    expect(sixthEnable.status).toBe(429);
+    expect((await api.enableTotp({ token: ssoUser.token }, '000000')).status).toBe(429);
 
     // Advance past 15-minute rate-limit window -> enable then disable without current_password works
     clock.advance(16 * 60_000);
     const ssoStep1 = Math.floor(clock.now() / 30_000);
-    const ssoEn = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/totp/enable', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${ssoUser.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: await totpCode(ssoSecret, ssoStep1) }),
-      }),
-      ctx,
-    );
-    expect(ssoEn.status).toBe(204);
+    expect((await api.enableTotp({ token: ssoUser.token }, await totpCode(ssoSecret, ssoStep1))).status).toBe(204);
 
     clock.advance(30_000);
     const ssoStep2 = Math.floor(clock.now() / 30_000);
-    const ssoDis = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/totp/disable', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${ssoUser.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: await totpCode(ssoSecret, ssoStep2) }),
-      }),
-      ctx,
-    );
-    expect(ssoDis.status).toBe(204);
+    expect((await api.disableTotp({ token: ssoUser.token }, { code: await totpCode(ssoSecret, ssoStep2) })).status).toBe(204);
   });
 
   // ---- Finding #7: Cloud Portal SPA _headers ----

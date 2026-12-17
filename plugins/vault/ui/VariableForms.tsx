@@ -1,90 +1,13 @@
-// The vault's forms about variables: the editor (a dialog: many fields, a
-// value), and three small forms anchored where they were asked for (a
-// popover each, docs/features/30-variable-vault.md): a group's name, the
-// group chosen variables move to, and who may read them without asking.
-// Where every Allow is verified, a change that lets more read a value asks
-// for the passphrase in the same form.
-import { ALL_MACHINES, MAX_LABEL, validName, widens } from '../shared/contract.ts';
-import { useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+// The vault's forms about variables: the editor (a dialog: name, description,
+// group, value), and two small forms anchored where they were asked for: a
+// group's name and moving chosen variables to a group.
+import { MAX_LABEL, validName } from '../shared/contract.ts';
+import { useId, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import { Eye, EyeOff, Folder, Trash2 } from 'lucide-react';
-import { useStore } from '@host/windowState';
 import { confirmDialog } from '@workspace/ui/dialogState';
 import { t } from '@host/i18n';
-import { errorText, loadVault, useVault, vaultApi, VaultCode, VaultError, type VaultGroup, type VaultVariable } from './api';
-import { FreshPassphrase } from './fields';
-import { ways, withFresh } from './proof';
-import { machineItems } from './shared';
-import {
-  Dialog,
-  Dropdown,
-  IconButton,
-  InlineFormPopover,
-  Popover,
-  Segmented,
-  Switch,
-  type DropdownItem,
-  type PopoverAnchor,
-} from '@workspace/ui';
-
-type AccessMode = 'ask' | 'some' | 'all';
-
-function useMachineAccess(initial: string[]) {
-  const [mode, onMode] = useState<AccessMode>(initial.includes(ALL_MACHINES) ? 'all' : initial.length ? 'some' : 'ask');
-  const [picked, onPicked] = useState(() => initial.filter((m) => m !== ALL_MACHINES));
-  return {
-    chooser: { mode, picked, onMode, onPicked },
-    machines: mode === 'all' ? [ALL_MACHINES] : mode === 'some' ? picked : [],
-    missing: mode === 'some' && !picked.length,
-  };
-}
-
-/** Runs change for each variable in turn (one call each: a failure leaves
- * the others changed) and says which failed, and why. */
-async function eachVariable(names: string[], change: (name: string) => Promise<unknown>): Promise<string> {
-  const failed: string[] = [];
-  for (const n of names) {
-    try {
-      await change(n);
-    } catch (e) {
-      failed.push(`${n}: ${errorText(e)}`);
-      // Without the session, the others fail alike.
-      if (e instanceof VaultError && e.code === VaultCode.Session) break;
-    }
-  }
-  return failed.length ? t('vault.bulk.failed', { failed: failed.join('; ') }) : '';
-}
-
-/** Who may read without asking: ask every time, chosen machines (with
- * their state), all machines. Three ways that will stay three: a
- * segmented control, the chosen one explained under it. */
-function AccessChooser({ mode, picked, onMode, onPicked }: ReturnType<typeof useMachineAccess>['chooser']) {
-  const machines = useStore((s) => s.machines);
-  const order = useStore((s) => s.order);
-  return (
-    <div className="vault-field" data-access-chooser="">
-      <span>{t('vault.machines')}</span>
-      <Segmented<AccessMode>
-        aria-label={t('vault.machines')}
-        options={(['ask', 'some', 'all'] as const).map((m) => ({ value: m, label: t(`vault.access.${m}`) }))}
-        value={mode}
-        onChange={onMode}
-      />
-      <small className="vault-mode-hint">{t(`vault.access.${mode}Hint`)}</small>
-      {mode === 'some' && (
-        <Dropdown
-          multiple
-          className="vault-machines-picker"
-          aria-label={t('vault.machines')}
-          label={t('vault.machines')}
-          noneLabel={t('vault.access.pickMachines')}
-          items={machineItems(order, machines, picked)}
-          value={picked}
-          onChange={onPicked}
-        />
-      )}
-    </div>
-  );
-}
+import { errorText, loadVault, useVault, vaultApi, type VaultGroup, type VaultVariable } from './api';
+import { Dialog, Dropdown, IconButton, InlineFormPopover, Popover, type DropdownItem, type PopoverAnchor } from '@workspace/ui';
 
 /** Searchable single-choice selector for a variable's group (or ungrouped). */
 function GroupPicker({ groups, value, onChange }: { groups: readonly VaultGroup[]; value: string; onChange(groupId: string): void }) {
@@ -208,52 +131,25 @@ export function GroupFormPopover({ group, anchor, onDone }: { group?: VaultGroup
 /** Moves variables to a chosen group (or ungrouped) in one call. */
 export function MovePopover({ names, anchor, onDone }: { names: string[]; anchor: PopoverAnchor; onDone(err?: string): void }) {
   const groups = useVault((s) => s.groups);
-  const presets = useVault((s) => s.presets);
-  const workspaceLinks = useVault((s) => s.workspaceLinks);
-  const guard = useVault((s) => s.guard);
   const variables = useVault((s) => s.variables);
   const one = names.length === 1 ? variables.find((v) => v.name === names[0]) : undefined;
   const [group, setGroup] = useState(one?.group ?? '');
-  const [asking, setAsking] = useState(false);
-  const [pass, setPass] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
 
   // Drop deleted group IDs so the form never submits 404 group_not_found.
   const effectiveGroup = group && groups.some((g) => g.id === group) ? group : '';
 
-  const inLinkedPreset = (gid: string) => {
-    if (!gid) return false;
-    const linked = new Set(workspaceLinks.flatMap((l) => l.presets));
-    return presets.some((p) => linked.has(p.id) && p.groups.includes(gid));
-  };
-  const needsFresh = inLinkedPreset(effectiveGroup);
-  useEffect(() => {
-    if (asking && !needsFresh) {
-      setAsking(false);
-      setPass('');
-    }
-  }, [asking, needsFresh]);
-
   const save = async () => {
     if (!names.length) return;
-    if (!!guard?.verifyEachAllow && needsFresh && !asking) {
-      setAsking(true);
-      return;
-    }
     setErr('');
     setBusy(true);
     try {
-      await vaultApi.assignGroup(names, effectiveGroup, asking && pass ? { passphrase: pass } : undefined);
+      await vaultApi.assignGroup(names, effectiveGroup);
       await loadVault();
       onDone();
     } catch (e) {
-      if (e instanceof VaultError && e.code === VaultCode.Proof && !asking) {
-        setAsking(true);
-        setErr('');
-      } else {
-        setErr(errorText(e));
-      }
+      setErr(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -264,129 +160,36 @@ export function MovePopover({ names, anchor, onDone }: { names: string[]; anchor
       anchor={anchor}
       title={names.length === 1 ? t('vault.move.titleOne', { name: names[0] }) : t('vault.bulk.groupTitle', { n: names.length })}
       submit={t('vault.move.submit')}
-      disabled={busy || names.length === 0 || (asking && !pass)}
+      disabled={busy || names.length === 0}
       onSubmit={() => void save()}
       onCancel={() => onDone()}
       data-form="move"
     >
       <Names names={names} />
       <GroupPicker groups={groups} value={effectiveGroup} onChange={setGroup} />
-      {asking && (
-        <div className="vault-field" data-fresh="group-assign">
-          <small>{t('vault.fresh.groupAssign')}</small>
-          <FreshPassphrase value={pass} onChange={setPass} />
-        </div>
-      )}
       {err && <div className="callout error">{err}</div>}
     </FormPopover>
   );
 }
 
-/** Changes who may read the variables named without asking, one call
- * each (their values are sealed again with their machines). */
-export function AccessPopover({ names, anchor, onDone }: { names: string[]; anchor: PopoverAnchor; onDone(err?: string): void }) {
-  const variables = useVault((s) => s.variables);
-  // One variable's form starts at who reads it now.
-  const initial = names.length === 1 ? (variables.find((v) => v.name === names[0])?.machines ?? []) : [];
-  const { chooser, machines, missing } = useMachineAccess(initial);
-  const [busy, setBusy] = useState(false);
-  const guard = useVault((s) => s.guard);
-  const [asking, setAsking] = useState(false);
-  const [pass, setPass] = useState('');
-  const widensVariable = (n: string) => {
-    const cur = variables.find((x) => x.name === n);
-    return !!cur && widens(cur, { machines });
-  };
-  const anyWidens = names.some(widensVariable);
-  useEffect(() => {
-    if (asking && !anyWidens) {
-      setAsking(false);
-      setPass('');
-    }
-  }, [asking, anyWidens]);
-  const save = async () => {
-    if (!names.length) return;
-    const verify = !!guard?.verifyEachAllow;
-    const w = ways(guard);
-    // The passphrase is asked once for all, where no proof can be made.
-    if (!asking && !w.desktop && !w.webauthn && verify && anyWidens) return setAsking(true);
-    setBusy(true);
-    const err = await eachVariable(names, async (n) => {
-      // A proof is made for one variable: each is asked.
-      const r = await withFresh({
-        guard,
-        purpose: { for: 'change', request: n },
-        needed: verify && widensVariable(n),
-        passphrase: asking ? pass : undefined,
-        send: (fresh) => vaultApi.set(n, { machines }, fresh),
-      });
-      if (!r.done) throw new VaultError('proof_cancelled');
-    });
-    setBusy(false);
-    await loadVault();
-    onDone(err);
-  };
-  return (
-    <FormPopover
-      anchor={anchor}
-      title={names.length === 1 ? t('vault.access.titleOne', { name: names[0] }) : t('vault.bulk.accessTitle', { n: names.length })}
-      submit={t('vault.save')}
-      disabled={busy || names.length === 0 || missing || (asking && !pass)}
-      onSubmit={() => void save()}
-      onCancel={() => onDone()}
-      data-form="access"
-    >
-      <Names names={names} />
-      <AccessChooser {...chooser} />
-      {asking && <FreshPassphrase value={pass} onChange={setPass} />}
-    </FormPopover>
-  );
-}
-
 /** Adds or changes a variable, in a dialog: the value field only sets a new
- * value; optional group assignment; who may read it without asking; inject-only. */
+ * value; optional group assignment. */
 export function Editor({ variable, defaultGroup, onDone }: { variable?: VaultVariable; defaultGroup?: string; onDone(): void }) {
   const groups = useVault((s) => s.groups);
-  const presets = useVault((s) => s.presets);
-  const workspaceLinks = useVault((s) => s.workspaceLinks);
   const [name, setName] = useState(variable?.name ?? '');
   const [description, setDescription] = useState(variable?.description ?? '');
   const [group, setGroup] = useState(variable?.group ?? defaultGroup ?? '');
   const [value, setValue] = useState('');
   const [showValue, setShowValue] = useState(false);
-  const [injectOnly, setInjectOnly] = useState(variable?.injectOnly ?? false);
-  const initial = variable?.machines ?? [];
-  const { chooser, machines, missing } = useMachineAccess(initial);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
-  const guard = useVault((s) => s.guard);
-  // Where every Allow is verified and no authenticator can answer, a change
-  // that lets more read the value asks for the passphrase.
-  const [asking, setAsking] = useState(false);
-  const [pass, setPass] = useState('');
   const target = name.trim();
   const nameOk = validName(target);
   // Drop externally deleted group IDs so save never submits 404 group_not_found.
   const effectiveGroup = group && groups.some((g) => g.id === group) ? group : '';
-  const linkedPresetIds = useMemo(() => new Set(workspaceLinks.flatMap((l) => l.presets)), [workspaceLinks]);
-  const groupWidens =
-    !!effectiveGroup &&
-    effectiveGroup !== (variable?.group ?? '') &&
-    presets.some((p) => linkedPresetIds.has(p.id) && p.groups.includes(effectiveGroup));
-  const varWidens =
-    !!target && (!variable || target !== variable.name) && presets.some((p) => linkedPresetIds.has(p.id) && p.variables.includes(target));
-  const needsWidening = variable ? widens(variable, { machines, injectOnly }) || groupWidens || varWidens : groupWidens || varWidens;
-  useEffect(() => {
-    if (asking && !needsWidening) {
-      setAsking(false);
-      setPass('');
-    }
-  }, [asking, needsWidening]);
+
   const save = async () => {
     setErr('');
-    // A new variable cannot be proved via POST /proof (it does not exist yet):
-    // when verifyEachAllow requires confirmation for a linked group or name, ask
-    // for the passphrase directly.
     const to = variable && target !== variable.name ? { to: target } : {};
     const groupField = variable
       ? effectiveGroup !== (variable.group ?? '')
@@ -398,43 +201,16 @@ export function Editor({ variable, defaultGroup, onDone }: { variable?: VaultVar
     const body = {
       ...to,
       description,
-      machines,
-      injectOnly,
       ...groupField,
       ...(value !== '' || !variable ? { value } : {}),
     };
-    if (!variable && !!guard?.verifyEachAllow && (groupWidens || varWidens) && !asking) {
-      setAsking(true);
-      return;
-    }
     setBusy(true);
     try {
-      if (!variable) {
-        await vaultApi.set(target, body, asking && pass ? { passphrase: pass } : undefined);
-      } else {
-        const r = await withFresh({
-          guard,
-          purpose: { for: 'change', request: variable.name },
-          needed: !!guard?.verifyEachAllow && needsWidening,
-          passphrase: asking ? pass : undefined,
-          send: (fresh) => vaultApi.set(variable.name, body, fresh),
-        });
-        if (!r.done) {
-          // The editor stays as it is.
-          if (r.reason === 'passphrase') setAsking(true);
-          else setErr(t('vault.proof.cancelled'));
-          return;
-        }
-      }
+      await vaultApi.set(variable ? variable.name : target, body);
       await loadVault();
       onDone();
     } catch (e) {
-      if (!variable && e instanceof VaultError && e.code === VaultCode.Proof && !asking) {
-        setAsking(true);
-        setErr('');
-      } else {
-        setErr(errorText(e));
-      }
+      setErr(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -510,20 +286,6 @@ export function Editor({ variable, defaultGroup, onDone }: { variable?: VaultVar
             />
           </span>
         </label>
-        <AccessChooser {...chooser} />
-        <div className="vault-field vault-switch-row">
-          <span className="vault-switch-text">
-            <b>{t('vault.injectOnly.title')}</b>
-            <small>{t('vault.injectOnly')}</small>
-          </span>
-          <Switch checked={injectOnly} aria-label={t('vault.injectOnly.title')} onChange={setInjectOnly} />
-        </div>
-        {asking && (
-          <div className="vault-field" data-fresh="change">
-            <small>{t('vault.fresh.change')}</small>
-            <FreshPassphrase value={pass} onChange={setPass} />
-          </div>
-        )}
         {err && <div className="callout error">{err}</div>}
       </div>
       <div className="dialog-actions">
@@ -536,7 +298,7 @@ export function Editor({ variable, defaultGroup, onDone }: { variable?: VaultVar
         <button type="button" onClick={onDone}>
           {t('dialog.cancel')}
         </button>
-        <button className="primary" type="submit" disabled={busy || !nameOk || (!variable && !value) || missing || (asking && !pass)}>
+        <button className="primary" type="submit" disabled={busy || !nameOk || (!variable && !value)}>
           {t('vault.save')}
         </button>
       </div>

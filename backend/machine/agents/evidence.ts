@@ -7,6 +7,71 @@ import { SessionFrom } from '#shared/proto/agentproto/index.ts';
 import { uniq, type FileSession, type Found, type Proc, type ResolutionResult } from './common.ts';
 import type { Resolver } from './sessions.ts';
 
+export interface ArgvFlagSpec {
+  /** Long flags matching `--name <val>` and `--name=<val>`. */
+  readonly long?: readonly string[];
+  /** Short flags matching `-x <val>` (and `-x<val>` when `attachedShort` is true). */
+  readonly short?: readonly string[];
+  /** When true, short flags also accept attached values like `-S<val>`. */
+  readonly attachedShort?: boolean;
+}
+
+/** Extracts the value attached to or following a CLI option at `argv[i]`, or
+ * `undefined` when `argv[i]` does not match `spec`. */
+export function matchArgvFlag(argv: readonly string[], i: number, spec: ArgvFlagSpec): string | undefined {
+  const a = argv[i]!;
+  if (spec.long) {
+    for (const f of spec.long) {
+      if (a === f) return argv[i + 1] ?? '';
+      if (a.startsWith(f + '=')) return a.slice(f.length + 1);
+    }
+  }
+  if (spec.short) {
+    for (const f of spec.short) {
+      if (a === f) return argv[i + 1] ?? '';
+      if (spec.attachedShort && a.startsWith(f) && a.length > f.length) return a.slice(f.length);
+    }
+  }
+  return undefined;
+}
+
+/** First string value of an option in `argv` before `--`; `''` when absent. */
+export function firstArgvOption(argv: readonly string[], spec: ArgvFlagSpec): string {
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--') break;
+    const v = matchArgvFlag(argv, i, spec);
+    if (v !== undefined) return v;
+  }
+  return '';
+}
+
+/** First valid session id named by `spec` in `argv` before `--`; `''` for none.
+ * Does not skip `argv[i + 1]` on invalid values so sequences like
+ * `--resume --session <id>` still inspect the following flag. */
+export function firstArgvSession(
+  argv: readonly string[],
+  spec: ArgvFlagSpec,
+  normalize: (raw: string) => string = (raw) => (validSessionId(raw) ? raw : ''),
+): string {
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--') break;
+    const v = matchArgvFlag(argv, i, spec);
+    if (v === undefined) continue;
+    const id = normalize(v);
+    if (id) return id;
+  }
+  return '';
+}
+
+/** Whether `argv` contains any of `flags` before `--`. */
+export function hasArgvFlag(argv: readonly string[], flags: readonly string[]): boolean {
+  for (const a of argv) {
+    if (a === '--') break;
+    if (flags.includes(a)) return true;
+  }
+  return false;
+}
+
 export async function sessionHomes(r: Resolver, p: Proc, variable: string, defaults: string[]): Promise<string[]> {
   const env = p.pid > 0 ? await r.procs.environ(p.pid) : null;
   const own = env ? r.expand(env.get(variable) ?? '', p.cwd) : '';
@@ -82,6 +147,25 @@ export async function stampHeldLog(r: Resolver, homes: string[], last: Found, ma
   if (!files?.length) return false;
   out.push(...files.sort());
   return true;
+}
+
+/** Stamps held session files (locks/rollouts/dbs) for drivers that track
+ * both FD and Recent mtimes (Codex, Antigravity). Returns true when the
+ * held-file stamp is sufficient and broader directory/DB stamps can be skipped. */
+export async function stampHeldFiles(
+  r: Resolver,
+  last: Found,
+  pid: number,
+  heldFiles: (ownerPid: number) => Promise<string[]>,
+  out: string[],
+): Promise<boolean> {
+  if (!r.procs.readsFiles) return false;
+  const held = (await heldFiles('ownerPid' in last ? last.ownerPid : pid)).sort();
+  for (const f of held) {
+    out.push(`${f}\n`);
+    if (last.source === SessionFrom.Recent) await r.stampFile(out, f);
+  }
+  return held.length > 0 && (last.source === SessionFrom.FD || last.source === SessionFrom.Recent);
 }
 
 // A resumed process can have only stale matches. Even a single one needs

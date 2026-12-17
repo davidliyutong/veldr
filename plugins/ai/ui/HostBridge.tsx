@@ -26,7 +26,7 @@ import { addEditorMenuItems, editorSelection } from '@host/editorMenu';
 import { sliceUtf8Head, sliceUtf8Tail } from '@workspace/client-core/bytes';
 import { dictationAvailable } from './available';
 import { DictationHud } from './DictationHud';
-import { prepareDictationSend, useDictation } from './dictation';
+import { isDictationLive, prepareDictationSend, useDictation } from './dictation';
 import { attachEditorDictation } from './editorDictation';
 import { createInlineCompleteManager } from './inlineComplete';
 import { toggleDictation } from './MicButton';
@@ -216,7 +216,7 @@ export function AiHostBridge() {
 
     const offPtt = installPushToTalk({
       isEnabled: dictationAvailable,
-      isListening: () => ['connecting', 'listening'].includes(useDictation.getState().phase),
+      isListening: () => isDictationLive(useDictation.getState().phase),
       // Listening goes on in a dictation already open; letting a held key
       // go pauses; Esc ends it.
       onStart: () => void useDictation.getState().start(),

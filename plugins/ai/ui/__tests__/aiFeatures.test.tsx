@@ -780,7 +780,7 @@ describe('SpeechClient teardown, SpeechButton, Dictation Escape & HostBridge cle
     await render(<AiHostBridge />);
     await act(async () => {
       useAi.setState({
-        overlay: { open: true, task: 'explain', text: 'x', targetLanguage: 'en', loading: true },
+        overlay: { status: 'running', task: 'explain', text: 'x', targetLanguage: 'en' },
       });
     });
     await render(null);

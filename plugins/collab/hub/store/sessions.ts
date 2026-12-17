@@ -180,6 +180,13 @@ export function deleteWorkspace(ctx: StoreContext, nodeId: string, workspaceId: 
   });
 }
 
+/** Removes non-agent objects bound to a removed node, including any created in
+ * implicit workspaces that never had an explicit `collab_workspaces` row. */
+export function forgetNodeObjects(ctx: StoreContext, nodeId: string): void {
+  const db = ctx.open();
+  db.run("DELETE FROM collab_objects WHERE hub_id = ? AND node_id = ? AND object_kind != 'agent'", ctx.hubId(), nodeId);
+}
+
 /** Distinct owner_user values of active (or all) sessions in a workspace. */
 export function sessionOwnersInWorkspace(ctx: StoreContext, nodeId: string, workspaceId: string): Set<string> {
   const rows = ctx
@@ -389,6 +396,17 @@ export function pruneClosedSessions(ctx: StoreContext, cutoff: number): number {
     const res = db.run("DELETE FROM collab_sessions WHERE status = 'closed' AND updated_at < ? AND hub_id = ?", cutoff, ctx.hubId());
     return Number(res.changes);
   });
+}
+
+/** When the oldest closed session kept was closed. */
+export function oldestClosedSessionAt(ctx: StoreContext): number | undefined {
+  const row = ctx
+    .open()
+    .get<{ oldest: number | null }>(
+      "SELECT MIN(updated_at) AS oldest FROM collab_sessions WHERE status = 'closed' AND hub_id = ?",
+      ctx.hubId(),
+    );
+  return row?.oldest === null || row?.oldest === undefined ? undefined : Number(row.oldest);
 }
 
 export function bindObject(ctx: StoreContext, input: BindObjectInput): TrackedObject {

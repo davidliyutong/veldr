@@ -92,6 +92,8 @@ export interface HubPushNotifierOptions {
   /** Optional multi-device presence arbitrator coordinating mobile foreground
    * and desktop activity suppression / deferred delivery. */
   readonly presence?: PresenceArbitrator;
+  /** Offline mode (--offline): suppresses all outbound Cloud push relay traffic. */
+  readonly offline?: boolean;
   /** The hub's key of the notifications' event ids (shared/push/dedup.ts
    * eventIdKeyOf), so that the Cloud learns nothing from them. */
   readonly eventIdKey?: Uint8Array;
@@ -173,6 +175,7 @@ export class HubPushNotifier {
       ...(o.now ? { now: o.now } : {}),
       ...(o.timeoutMs !== undefined ? { timeoutMs: o.timeoutMs } : {}),
       ...(o.eventIdKey ? { eventIdKey: o.eventIdKey } : {}),
+      ...(o.offline ? { offline: o.offline } : {}),
       signal: this.ac.signal,
     });
     const src = o.layouts;

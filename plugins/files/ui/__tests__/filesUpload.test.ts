@@ -8,12 +8,13 @@
 
 import { setClipboard, useFileClipboard } from '../clipboard';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { TransfersService } from '../../../../renderer/src/plugin-host/platform/contracts';
+import { TransfersService, type PlacedUpload } from '../../../../renderer/src/plugin-host/platform/contracts';
 import { serviceRegistry } from '../../../../renderer/src/plugin-host/platform/services';
+import { fileCopyUri, workingCopies } from '../../../../renderer/src/editor/workingCopy';
 import { withTransfers } from '@test/transfers';
 import { FakeUpload } from '@test/upload';
 
-withTransfers();
+const transfers = withTransfers();
 
 vi.mock('../../../../renderer/src/lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 vi.mock('../../../../renderer/src/editor/monaco', () => ({ createEditor: vi.fn(), loadMonaco: vi.fn() }));
@@ -25,11 +26,12 @@ import { useDialog, type DialogRequest } from '@workspace/ui/dialogState';
 import { t } from '@host/i18n';
 import { act } from 'react';
 import { innerFolders, readEntries, uploadInto, type Picked } from '../upload';
-import { paste, clip, copyInto, menuFor, moveInto, numbered, panelMenu, pasteFiles } from '../ops';
+import { getCachedFile, putCachedFile, resetFileCache } from '../fileCache';
+import { paste, clip, copyInto, menuFor, moveInto, numbered, panelMenu, pasteFiles, remove, trash } from '../ops';
+import { useSettings } from '@host/settings';
+import { readyMachine } from '@test/hub';
 import { dragOutUrl } from '../FilesPanel';
 import { useTree } from '../tree';
-import { cancelUpload, uploadPlaced, useTransfers } from '../../../transfers/ui/uploads';
-import { UploadCancelled } from '@host/files';
 import { settle } from '@test/hub';
 import { resetTransferTree, withTransferTree } from './transferTree';
 
@@ -154,12 +156,7 @@ describe('uploading into a folder', () => {
     await answer('keep');
     await done;
     expect(uploads()).toHaveLength(2);
-    expect(
-      useTransfers
-        .getState()
-        .history.map((h) => h.size)
-        .sort(),
-    ).toEqual([3, 7]);
+    expect(transfers.placed.map((h) => h.sizes.reduce((sum, n) => sum + n, 0)).sort((a, b) => a - b)).toEqual([3, 7]);
   });
   it('identifies each selected tree and finishes all decisions before creating a directory', async () => {
     there = { '/r/photos': true };
@@ -205,10 +202,9 @@ describe('uploading into a folder', () => {
       ['/r/photos/2024/b.jpg', false],
       ['/r/photos/c.jpg', false],
     ]);
-    const h = useTransfers.getState().history;
-    expect(h.map((x) => [x.name, x.status, x.size, x.path])).toEqual([
-      ['photos', 'done', 12, '/r/photos'],
-      ['a.txt', 'done', 3, '/r/a.txt'],
+    expect(transfers.placed.map((x) => [x.name, x.dir, x.path, x.sizes])).toEqual([
+      ['a.txt', '/r', undefined, [3]],
+      ['photos', '/r', '/r/photos', [5, 7]],
     ]);
   });
 
@@ -261,6 +257,93 @@ describe('uploading into a folder', () => {
     expect(posts.some(([a]) => a === 'mkdir')).toBe(false);
     expect(posts.find(([a]) => a === 'mkdirs')).toEqual(['mkdirs', { paths: ['/r/photos/sub'] }]);
     expect(uploads()).toEqual([['/r/photos/sub/a.jpg', true]]);
+  });
+
+  it('invalidates fileCache and notifies live WorkingCopy on same-name replacing upload', async () => {
+    resetFileCache();
+    workingCopies.reset();
+    there = { '/r/report.txt': false, '/r/photos': true };
+    putCachedFile('m', '/r/report.txt', 'old!', { size: 4, mtime: 1000, stamp: 'a'.repeat(32) }, Date.now());
+    putCachedFile('m', '/r/photos/note.txt', 'old!', { size: 4, mtime: 1000, stamp: 'b'.repeat(32) }, Date.now());
+    const { copy, release } = workingCopies.acquire(
+      { uri: fileCopyUri('m', '/r/report.txt'), m: 'm', path: '/r/report.txt', name: 'report.txt' },
+      'view:e1',
+    );
+    const events: string[] = [];
+    const off = copy.subscribe((ev) => events.push(ev.type));
+    try {
+      const single = uploadInto('m', '/r', [pick('report.txt', 4)]);
+      await answer('replace');
+      await single;
+      expect(getCachedFile('m', '/r/report.txt')).toBeUndefined();
+      expect(events).toContain('external-changed');
+
+      const merged = uploadInto('m', '/r', [{ rel: 'photos' }, pick('photos/note.txt', 4)]);
+      await answer('replace');
+      await merged;
+      expect(getCachedFile('m', '/r/photos/note.txt')).toBeUndefined();
+    } finally {
+      off();
+      release();
+      resetFileCache();
+      workingCopies.reset();
+    }
+  });
+
+  it('retries a transiently failed subdirectory in mkdirs when a partially failed folder upload is retried', async () => {
+    let mkdirsCalls = 0;
+    acts.mkdirs = (body: { paths: string[] }) => {
+      mkdirsCalls++;
+      if (mkdirsCalls === 1) {
+        there['/r/photos/ok'] = true;
+        return { paths: ['/r/photos/ok'], failed: { '/r/photos/sub': 'offline' } };
+      }
+      for (const p of body.paths) there[p] = true;
+      return { paths: body.paths };
+    };
+
+    const captured: PlacedUpload[] = [];
+    const baseTransfers = serviceRegistry.peek(TransfersService)!;
+    let resumeFrom = -1;
+    serviceRegistry.provide(TransfersService, {
+      ...baseTransfers,
+      async uploadPlaced(_m, items) {
+        captured.push(...items);
+        const item = items[0]!;
+        for (let k = 0; k < item.files.length; k++) {
+          try {
+            await item.send(k, {});
+          } catch (e) {
+            if ((e as { code?: string }).code === 'offline') {
+              resumeFrom = k;
+              return [undefined];
+            }
+            throw e;
+          }
+        }
+        return [item.path];
+      },
+    });
+
+    await uploadInto('m', '/r', [{ rel: 'photos' }, pick('photos/ok/a.txt', 3), pick('photos/sub/b.txt', 4), pick('photos/sub/c.txt', 5)]);
+    expect(resumeFrom).toBe(1);
+    expect(uploads()).toEqual([['/r/photos/ok/a.txt', false]]);
+
+    // Retry from the failed index: recreates /r/photos/sub once and uploads b.txt and c.txt without resending a.txt.
+    const item = captured[0]!;
+    for (let k = resumeFrom; k < item.files.length; k++) {
+      await item.send(k, {});
+    }
+    expect(mkdirsCalls).toBe(2);
+    expect(posts.filter(([a]) => a === 'mkdirs')).toEqual([
+      ['mkdirs', { paths: ['/r/photos/ok', '/r/photos/sub'] }],
+      ['mkdirs', { paths: ['/r/photos/sub'] }],
+    ]);
+    expect(uploads()).toEqual([
+      ['/r/photos/ok/a.txt', false],
+      ['/r/photos/sub/b.txt', false],
+      ['/r/photos/sub/c.txt', false],
+    ]);
   });
 });
 
@@ -395,57 +478,43 @@ describe('moving and copying onto names taken', () => {
     expect(changed()).toEqual([]);
     expect(lastToast()?.kind).toBe('error');
   });
-});
 
-describe('a folder as one upload', () => {
-  it('adds up its files, fails once its files went, and stops when cancelled', async () => {
-    FakeUpload.reply = undefined;
-    const files = [file('a', 10), file('b', 20), file('c', 30)];
-    const sent: number[] = [];
-    let fail = 1;
-    const done = uploadPlaced('m', [
-      {
-        name: 'dir',
-        dir: '/r',
-        files,
-        path: '/r/dir',
-        send: async (k, o) => {
-          sent.push(k);
-          o.onProgress?.(files[k].size / 2);
-          if (k === fail) throw new Error('nope');
-          return `/r/dir/${files[k].name}`;
-        },
-      },
-    ]);
-    await done;
-    expect(sent).toEqual([0, 1, 2]);
-    const x = useTransfers.getState().history[0];
-    expect(x).toMatchObject({ name: 'dir', status: 'failed', size: 60 });
-    expect(x.error).toBe(t('transfers.someFailed', { n: 1, total: 3, name: 'b', error: 'nope' }));
+  it('aborts trash, permanent delete, move conflict, and stale menu paste when the target machine changes', async () => {
+    const swapTarget = () => useStore.getState().setMachines([readyMachine('m', { label: 'box', target: 'replacement-host' })]);
 
-    // Cancelled: the files after it are not sent.
-    sent.length = 0;
-    fail = -1;
-    let id = '';
-    const second = uploadPlaced('m', [
-      {
-        name: 'dir2',
-        dir: '/r',
-        files,
-        send: (k, o) =>
-          new Promise((resolve, reject) => {
-            sent.push(k);
-            id = useTransfers.getState().active[0].id;
-            o.signal?.addEventListener('abort', () => reject(new UploadCancelled()));
-            if (k === 0) resolve('/r/dir2/a');
-          }),
-      },
-    ]);
-    for (let i = 0; i < 50 && sent.length < 2; i++) await new Promise((r) => setTimeout(r));
-    cancelUpload(id);
-    await second;
-    expect(sent).toEqual([0, 1]);
-    expect(useTransfers.getState().history[0]).toMatchObject({ name: 'dir2', status: 'cancelled' });
+    // 1. Trash confirmation invalidated by target replacement.
+    useSettings.setState({ values: { 'files.confirmTrash': { value: true, source: 'user' } } as never });
+    const pendingTrash = trash('m', ['/r/a.txt']);
+    swapTarget();
+    await answer('replace');
+    await pendingTrash;
+    expect(changed()).toEqual([]);
+
+    // 2. Permanent delete confirmation invalidated by target replacement.
+    useStore.getState().setMachines([readyMachine('m', { label: 'box', target: 'host-2' })]);
+    const pendingRemove = remove('m', ['/r/a.txt']);
+    useStore.getState().setMachines([readyMachine('m', { label: 'box', target: 'host-3' })]);
+    await answer('replace');
+    await pendingRemove;
+    expect(changed()).toEqual([]);
+
+    // 3. Move conflict dialog invalidated by target replacement.
+    there = { '/r/a.txt': false };
+    const pendingMove = moveInto('m', ['/s/a.txt'], '/r');
+    useStore.getState().setMachines([readyMachine('m', { label: 'box', target: 'host-4' })]);
+    await answer('replace');
+    await pendingMove;
+    expect(changed()).toEqual([]);
+
+    // 4. Stale context menu Paste item invalidated by target replacement or clipboard change.
+    there = {};
+    setClipboard({ m: 'm', paths: ['/s/a.txt'], cut: true, marker: 'm1' });
+    const menu = menuFor('m', ['/r/dir'], (p) => p === '/r/dir');
+    const pasteItem = menu.find((e): e is MenuItem => isItem(e) && e.label === t('files.paste'))!;
+    useStore.getState().setMachines([readyMachine('m', { label: 'box', target: 'host-5' })]);
+    pasteItem.run!();
+    await settle();
+    expect(changed()).toEqual([]);
   });
 });
 
@@ -460,7 +529,7 @@ describe('menus', () => {
     expect(labels(empty)).toEqual(expect.arrayContaining([t('files.uploadFiles'), t('files.showTransfers')]));
     const show = empty.find((e): e is MenuItem => isItem(e) && e.label === t('files.showTransfers'))!;
     show.run!();
-    expect(useTransfers.getState().panel).toBe(true);
+    expect(transfers.panelShown).toBe(1);
     useTree.setState({ selection: ['/r/a.txt', '/r/dir'] });
     expect(labels(panelMenu('m', isDir))).toEqual(
       expect.arrayContaining([t('files.uploadFiles'), t('files.uploadFolder'), t('files.download'), t('files.showTransfers')]),

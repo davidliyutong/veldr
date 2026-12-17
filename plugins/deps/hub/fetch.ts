@@ -10,6 +10,7 @@ import {
   type FetchLike,
   type MetadataOptions,
 } from '../../../backend/shared/lib/http.ts';
+import { createOutboundFetch } from '../../../backend/shared/lib/outbound.ts';
 import { receiveResponse } from '../../../backend/shared/lib/response-body.ts';
 import { MAX_MANIFEST_BYTES, MAX_SIG_BYTES, isValidSemver, type ManifestChannel } from '../../../backend/shared/artifacts/manifest.ts';
 import { sha256Hex, sha512Sri } from '../../../backend/shared/artifacts/store.ts';
@@ -164,12 +165,16 @@ export async function resolveClaudeSdkFromRegistry(
   version: string,
   opts: {
     readonly registry?: string;
+    readonly offline?: boolean;
     readonly fetch?: FetchLike;
     readonly allowLoopback?: boolean;
     readonly signal?: AbortSignal;
     readonly timeoutMs?: number;
   } = {},
 ): Promise<ResolvedSdkFromRegistry> {
+  if (opts.offline) {
+    throw new Fail('offline', 400, 'hub is offline; supply explicit integrity and entrySha256 digests instead');
+  }
   if (!isValidSemver(version)) {
     throw new Fail('bad_request', 400, 'version must be a valid semver string');
   }
@@ -184,7 +189,7 @@ export async function resolveClaudeSdkFromRegistry(
 
   const file = `claude-agent-sdk-${version}.tgz`;
   const url = tarballURL({ ...CLAUDE_SDK, version, file }, registry);
-  const fetcher = opts.fetch ?? globalThis.fetch;
+  const fetcher = opts.fetch ?? createOutboundFetch({ policy: { kind: 'metadata', offline: opts.offline } });
   const timeout = AbortSignal.timeout(opts.timeoutMs ?? REGISTRY_FETCH_TIMEOUT_MS);
   const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
 

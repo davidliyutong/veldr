@@ -16,7 +16,10 @@
 // lines scrolls a full-screen program for everyone who watches it
 // (AGENTS.md), and the screen is what the user saw when they named it.
 import { t } from '@workspace/session-i18n';
+import { fenceFor } from '@workspace/text/markdown';
 import { mentionContent, type Mention, type MentionContext } from './model';
+
+export { fenceFor };
 
 export type MentionStyle = 'chat' | 'plain';
 
@@ -24,13 +27,6 @@ export type MentionStyle = 'chat' | 'plain';
 export interface MentionInsert {
   text: string;
   block?: boolean;
-}
-
-/** A fence longer than any run of backticks in text (CommonMark). */
-export function fenceFor(text: string): string {
-  let longest = 0;
-  for (const run of text.match(/`+/g) ?? []) longest = Math.max(longest, run.length);
-  return '`'.repeat(Math.max(3, longest + 1));
 }
 
 /** The text a mention inserts in an input of that style; rejects when

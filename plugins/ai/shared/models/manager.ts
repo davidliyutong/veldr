@@ -28,6 +28,7 @@ import {
 import { ensurePrivateDirSync, userCacheDir } from '../../../../backend/shared/host/hostdirs.ts';
 import { SLUG } from '../../../../backend/shared/lib/brand.ts';
 import type { Logger } from '../../../../backend/shared/lib/log.ts';
+import { createOutboundFetch } from '../../../../backend/shared/lib/outbound.ts';
 import { classifySystemError } from '../../../../backend/shared/lib/syserr.ts';
 import { Fail } from '../../../../backend/kernel/fail.ts';
 import type { FetchLike } from '../providers/types.ts';
@@ -207,8 +208,8 @@ export class ModelManager {
     this.dir = o.modelsDir ?? defaultModelsDir();
     this.staticCatalog = o.catalog ?? MODEL_CATALOG;
     this.resolveCatalog = o.resolveCatalog;
-    this.doFetch = o.fetch ?? ((u, init) => fetch(u, init));
     this.offline = Boolean(o.offline);
+    this.doFetch = o.fetch ?? createOutboundFetch({ policy: { kind: 'artifact', offline: this.offline } });
     this.seedDirs = (o.seedDirs ?? []).filter((d) => Boolean(d && d.trim()));
     this.onBroadcast = o.onBroadcast;
     this.onBeforeRemove = o.onBeforeRemove;

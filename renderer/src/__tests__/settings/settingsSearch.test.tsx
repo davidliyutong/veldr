@@ -3,19 +3,16 @@
 // The settings' search (components/settings/SettingsSearch.tsx): settings
 // whose title matches come first, each run under "Page › Group"; what pages
 // show besides rows (a core page's tabs, a plugin's extra) finds its page;
-// and the rows of settings a panel's button sets over in this browser say
-// so with a way back (localOverrides.ts), as do the machines' pages their
-// links to each other (settings/MachinesArea.tsx).
+// and the rows of settings overridden in this browser say so with a way back
+// (localOverrides.ts).
 
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { withTestRoot } from '@test/teardown';
 
 import { t } from '../../i18n';
-import type { MachineState } from '../../lib/machine';
 import { localOverride, localOverridesChanged, registerLocalOverride } from '../../plugin-host/localOverrides';
 import { mountResidents } from '../../plugin-host/platform/resident';
-import { MachinesLinks } from '../../../../plugins/machines/ui/MachinesArea';
 import {
   registerCoreControl,
   registerCorePage,
@@ -31,9 +28,7 @@ import { searchPages, searchRows, SettingsSearchResults } from '../../components
 import type { PluginDef } from '../../plugin-host/api';
 import { definePlugins } from '../../plugin-host/registry';
 import { useSettings, type Section, type SettingDef } from '../../core/settings';
-import { loadPref, savePref, useStore } from '../../state/store';
-import { registerExplorerOverrides } from '../../../../plugins/files/ui/overrides';
-import { DisposableStore } from '../../plugin-host/platform';
+import { useStore } from '../../state/store';
 
 const sections: Section[] = [
   { id: 'appearance', order: 10, domain: 'general' },
@@ -82,7 +77,6 @@ beforeEach(() => {
 afterEach(async () => {
   await ui.unmount();
   useStore.setState({ hiddenStatusWidgets: [] });
-  savePref('files.hidden', null);
 });
 
 describe('settings search', () => {
@@ -168,20 +162,26 @@ describe('settings overridden in this browser', () => {
   const row = (d: SettingDef) =>
     ui.renderAsync(createElement(SettingRow, { d, state: useSettings.getState().values[d.key], problems: [] }));
 
-  it('says so on the row of a setting a panel’s button set over, with a way back', async () => {
-    const overrides = new DisposableStore();
-    registerExplorerOverrides({ onDeactivate: (fn) => overrides.addFn(fn) });
-    onTestFinished(() => overrides.dispose());
+  it('says so on the row of a setting overridden in this browser, with a way back', async () => {
+    let localVal: boolean | undefined;
+    const off = registerLocalOverride({
+      key: 'files.showHidden',
+      value: () => localVal,
+      reset: () => {
+        localVal = undefined;
+        localOverridesChanged();
+      },
+    });
+    onTestFinished(off);
     const d = defs.find((x) => x.key === 'files.showHidden')!;
     await row(d);
     expect(ui.host.querySelector('[data-local-override]')).toBeNull();
-    // The explorer's button: this browser shows hidden files.
-    savePref('files.hidden', true);
+    localVal = true;
     await act(async () => localOverridesChanged());
     const note = ui.host.querySelector('[data-local-override]')!;
     expect(note.textContent).toContain(t('settings.localOverride', { value: t('settings.on') }));
     await act(async () => note.querySelector<HTMLButtonElement>('button')!.click());
-    expect(loadPref('files.hidden', 'unset')).toBeNull();
+    expect(localVal).toBeUndefined();
     expect(ui.host.querySelector('[data-local-override]')).toBeNull();
   });
 
@@ -212,29 +212,5 @@ describe('settings overridden in this browser', () => {
     expect(localOverride('demo.statusBar', false)).toBeUndefined();
     o.reset();
     expect(useStore.getState().hiddenStatusWidgets).not.toContain('demo.item');
-  });
-});
-
-describe('the machines’ area', () => {
-  it('links each of its pages to the others', async () => {
-    useStore
-      .getState()
-      .setMachines([
-        { id: 'a', label: 'ws-0', kind: 'ssh', status: 'ready' } as unknown as MachineState,
-        { id: 'b', label: 'ws-1', kind: 'ssh', status: 'ready' } as unknown as MachineState,
-      ]);
-    useSettings.setState({
-      defs: [{ key: 'history.capture', type: 'bool', default: false, scope: 'machine', section: 'history', order: 1 }],
-    });
-    const links = () => [...ui.host.querySelectorAll<HTMLButtonElement>('[data-machines-links] button')].map((b) => b.dataset.link);
-    await ui.renderAsync(createElement(MachinesLinks, { here: 'all' }));
-    expect(links()).toEqual(['one', 'diff']);
-    await ui.renderAsync(createElement(MachinesLinks, { here: 'diff' }));
-    expect(links()).toEqual(['all', 'one']);
-    await ui.renderAsync(createElement(MachinesLinks, { here: 'one', machine: 'a' }));
-    expect(links()).toEqual(['all', 'one', 'diff']);
-    await act(async () => ui.host.querySelector<HTMLButtonElement>('[data-link="all"]')!.click());
-    expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'machines' });
-    expect(useStore.getState().settingsTab?.view.machine).toBeUndefined();
   });
 });

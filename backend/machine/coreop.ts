@@ -43,8 +43,13 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
         return ensure(conn, h, core, signal, failed);
       case 'start':
       case 'restart': {
-        const c = await core.choose(pref, signal);
-        if (c.kind === 'internal') {
+        const { decision } = await core.decide(pref, signal);
+        if (decision.action === 'refuse-occupied') {
+          return failed(HCCode.StartFailed, new Fail(HCCode.StartFailed, 409, `terminal core socket is occupied (${decision.reason})`));
+        }
+        const kind = decision.kind;
+        const running = decision.action === 'adopt';
+        if (kind === 'internal') {
           try {
             if (h.action === 'restart') await core.internal.restart();
             else await core.internal.start();
@@ -53,7 +58,8 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
           }
           break;
         }
-        if (c.running && h.action === 'start') break;
+        // TEMPORARY herdr-core compatibility (AGENTS.md Rule 7): adopt running legacy core.
+        if (running && h.action === 'start') break;
         const herdr = core.herdr;
         if (h.digest) {
           const got = await herdr.digest(true);
@@ -64,7 +70,7 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
         // herdr-core starts the core detached from the node (a user service
         // or launchd job); a restart's successor adopts the programs.
         try {
-          if (!c.running) await prepareCoreSocket(core.socket);
+          if (!running) await prepareCoreSocket(core.socket);
           await herdr.run(['server', h.action, '--json'], signal);
         } catch (e) {
           return failed(codeOf(e, HCCode.StartFailed), e);
@@ -112,8 +118,15 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
  * the completed state. */
 async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSignal, failed: Failed): Promise<void> {
   const pref = h.core ?? 'auto';
-  const c = await core.choose(pref, signal);
-  if (c.kind === 'internal') {
+  const { decision } = await core.decide(pref, signal);
+  if (decision.action === 'refuse-occupied') {
+    return failed(HCCode.StartFailed, new Fail(HCCode.StartFailed, 409, `terminal core socket is occupied (${decision.reason})`), {
+      hc_installed: false,
+    });
+  }
+  const kind = decision.kind;
+  const running = decision.action === 'adopt';
+  if (kind === 'internal') {
     // Started when this node does not serve it yet (none runs, or another
     // node of the instance still does, which lets go first).
     const action: 'start' | 'restart' | undefined = !core.internal.running ? 'start' : h.restart ? 'restart' : undefined;
@@ -135,8 +148,9 @@ async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSi
     } satisfies Reply);
     return;
   }
-  // A reconnect is never authority to rotate a running legacy executable.
-  if (c.running && !h.restart)
+  // TEMPORARY herdr-core compatibility (AGENTS.md Rule 7): a reconnect is
+  // never authority to rotate a running legacy executable or start a parallel core.
+  if (running && !h.restart)
     return writeLine(conn.stream, { ok: true, hc: await core.status(signal, pref), hc_installed: false } satisfies Reply);
   const herdr = core.herdr;
   const before = await herdr.digest();
@@ -158,13 +172,13 @@ async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSi
     }
   }
   const digest = expected || before;
-  const action = c.running ? 'restart' : 'start';
+  const action = running ? 'restart' : 'start';
   if (!digest) return failed(HCCode.NotInstalled, new Error('herdr-core is not installed'));
   const extra = { hc_installed: installed };
   if ((await herdr.digest(true)) !== digest) return failed(HCCode.BadDigest, new Error("herdr-core's executable changed"), extra);
   try {
     signal.throwIfAborted();
-    if (!c.running) await prepareCoreSocket(core.socket);
+    if (!running) await prepareCoreSocket(core.socket);
     await herdr.run(['server', action, '--json'], signal);
   } catch (e) {
     const sys = classifySystemError(e);

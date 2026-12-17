@@ -125,6 +125,8 @@ interface ReceiveUploadOptions {
   readonly rename?: (from: string, to: string) => void;
   /** In-place fill callback (injectable for tests). */
   readonly fill?: UploadFill;
+  /** Target opener for overwrite commits (injectable for tests). */
+  readonly openTarget?: (path: string) => Promise<number | null>;
 }
 
 interface UploadCommitResult {
@@ -438,13 +440,14 @@ async function commitStaged(
     throw new Fail('exists', 409, `no free name for ${path}`);
   }
 
-  let opened = await openWriteTarget(target);
+  const openTarget = opts.openTarget ?? openWriteTarget;
+  let opened = await openTarget(target);
   if (opened === null) {
     try {
       return { path, stat: await create(target) };
     } catch (e) {
       if (errCode(e) !== 'EEXIST') throw uploadErrorOf(e);
-      opened = await openWriteTarget(target);
+      opened = await openTarget(target);
       if (opened === null) throw conflictFail(path, null);
     }
   }
@@ -624,7 +627,8 @@ export class LeasedUploadStore {
         }
         if (existing) {
           if (existing.targetPath !== path) throw new Fail('upload_mismatch', 409, 'upload target path mismatch');
-          if (existing.sourceFingerprint && opts.sourceFingerprint && existing.sourceFingerprint !== opts.sourceFingerprint) {
+          if (existing.mode !== mode) throw new Fail('upload_mismatch', 409, 'upload conflict mode mismatch');
+          if ((existing.sourceFingerprint ?? '') !== (opts.sourceFingerprint ?? '')) {
             throw new Fail('upload_mismatch', 409, 'upload source file changed');
           }
           if (existing.totalBytes !== undefined && totalBytes !== undefined && existing.totalBytes !== totalBytes) {

@@ -1,7 +1,7 @@
 // Build-time sources only. A script can choose a pinned release or a Codex
 // tag, never an arbitrary destination, headers or redirect policy.
-import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, existsSync, lstatSync, openSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { sha256File } from '../shared/host/checksum.ts';
 import { readRegularSync } from '../shared/host/regular.ts';
@@ -11,6 +11,7 @@ import { BoundedBody, discardResponse, receiveResponse, streamResponseBody } fro
 import { waitForResult } from '../shared/lib/wait.ts';
 import { depUrlOf, type SubmoduleRelease } from './deps.ts';
 import { urlOf, type Artifact } from './hcdist.ts';
+import { withAtomicTempFile } from './script-utils.ts';
 
 /** Fixtures replace both network operations together. */
 export interface DownloadTransport {
@@ -119,11 +120,9 @@ export async function pinnedArchive(
   }
 
   const url = release ? depUrlOf(release, artifact) : urlOf(artifact);
-  mkdirSync(cacheDir, { recursive: true });
-  const tmp = `${path}.${randomUUID()}.tmp`;
-  const hash = createHash('sha256');
-  const fd = openSync(tmp, 'wx', 0o600);
-  try {
+  return withAtomicTempFile(path, async (tmp) => {
+    const hash = createHash('sha256');
+    const fd = openSync(tmp, 'wx', 0o600);
     try {
       await download(url, maxBytes, timeoutMs, transport, (chunk) => {
         hash.update(chunk);
@@ -138,10 +137,6 @@ export async function pinnedArchive(
     }
     const got = hash.digest('hex');
     if (got !== artifact.sha256) throw new Error(`${artifact.name}: sha256 ${got} does not match the pinned ${artifact.sha256}`);
-    chmodSync(tmp, 0o644);
-    renameSync(tmp, path);
     return path;
-  } finally {
-    rmSync(tmp, { force: true });
-  }
+  });
 }

@@ -20,6 +20,7 @@ import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'rea
 import { createPortal } from 'react-dom';
 import type * as MonacoNs from 'monaco-editor';
 import { APP_SLUG } from '@workspace/client-core/brand';
+import { buildFindSource } from '@workspace/client-core/textFind';
 import { PaneFindBar } from '../workbench/FindBar';
 import { paneFindKey, useFindTarget } from '../workbench/findTarget';
 import { t } from '../i18n';
@@ -247,17 +248,19 @@ export class EditorSearch {
     this.matches = [];
     const { query, regex, caseSensitive, wholeWord } = this.q;
     if (!model || !query) return;
-    if (regex) {
-      try {
-        // As Monaco compiles it (unicode).
-        new RegExp(query, 'gmu');
-      } catch {
-        this.invalid = true;
-        return;
-      }
+    if (!regex && !wholeWord) {
+      this.matches = model.findMatches(query, false, false, caseSensitive, null, false, MATCHES_LIMIT);
+      return;
     }
-    const separators = wholeWord ? this.editor.getOption(this.monaco.editor.EditorOption.wordSeparators) : null;
-    this.matches = model.findMatches(query, false, regex, caseSensitive, separators, regex, MATCHES_LIMIT);
+    const built = buildFindSource(query, { caseSensitive, wholeWord, regex });
+    if (!built.source) {
+      this.invalid = !!built.error;
+      return;
+    }
+    // Use the shared Unicode word-boundary expression instead of Monaco's ASCII
+    // wordSeparators post-filter so CJK/Unicode punctuation, symbol queries, and
+    // regex alternations share semantics with document preview and project search.
+    this.matches = model.findMatches(built.source, false, true, caseSensitive, null, regex, MATCHES_LIMIT);
   }
 
   private selectionStart(): Position {

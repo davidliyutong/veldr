@@ -32,7 +32,7 @@ describe('the MCP server', () => {
         case 'list':
           return { ok: true, variables: [{ name: 'TOKEN', description: 'd' }] };
         case 'get':
-          return req.names![0] === 'SECRET' ? { ok: false, code: 'inject_only', error: 'no' } : { ok: true, values: { TOKEN: 'tok-123' } };
+          return req.names![0] === 'MISSING' ? { ok: false, code: 'not_found', error: 'no' } : { ok: true, values: { TOKEN: 'tok-123' } };
       }
       return { ok: true, values: { TOKEN: 'tok-123', SECRET: 'hunter2hunter2' } };
     });
@@ -67,9 +67,9 @@ describe('the MCP server', () => {
     expect([first.client, first.terminal, first.cwd]).toEqual(['claude', 't7', process.cwd()]);
     t = await c.tool('get_variable', { name: 'TOKEN' });
     expect(t).toEqual({ text: 'tok-123', isError: false });
-    t = await c.tool('get_variable', { name: 'SECRET' });
+    t = await c.tool('get_variable', { name: 'MISSING' });
     expect(t.isError).toBe(true);
-    expect(t.text.startsWith('inject_only')).toBe(true);
+    expect(t.text.startsWith('not_found')).toBe(true);
     t = await c.tool('run_with_env', {
       command: `echo "token=$TOKEN"; echo "secret=$SECRET" >&2; printf %s "$SECRET" | cut -c1-6`,
       names: ['TOKEN', 'SECRET'],
@@ -97,12 +97,12 @@ describe('the MCP server', () => {
   });
 
   test("the hub's refusals and an absent agent reach the model as the tool's errors", async () => {
-    const fc = await hub(() => ({ ok: false, code: 'denied', error: 'the user denied the request' }));
+    const fc = await hub(() => ({ ok: false, code: 'vault_locked', error: 'the vault is locked' }));
     let c = client(fc.path);
     await c.init();
     let t = await c.tool('get_variable', { name: 'X' });
     expect(t.isError).toBe(true);
-    expect(t.text).toContain('denied');
+    expect(t.text).toContain('vault_locked');
     c = client(join(tmpdir(), 'no-such-dir-x', 'vault.sock'));
     await c.init();
     t = await c.tool('list_variables');

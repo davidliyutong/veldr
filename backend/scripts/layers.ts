@@ -4,7 +4,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { pluginClientSource } from '../../scripts/lib/workspace.mts';
+import { pluginClientSource, pluginDesktopSource } from '../../scripts/lib/workspace.mts';
 import { loadAllowlist, reconcileAllowlist } from './allowlists.ts';
 import { BACKEND_ALIASES, extractImports, isBackendTest as isTest, type ImportRef } from './import-graph.ts';
 
@@ -22,6 +22,9 @@ export const ALLOWED: Readonly<Record<string, string>> = {
   'chat -> providers': 'providers, always on, is the foundation every feature reaches models through: chats with an agent are its purposes',
   'deps -> providers':
     'providers, always on, is the foundation every feature reaches models through: the Dependency Doctor reports its status',
+  'usage -> pricing':
+    'pricing owns the canonical model price table, signed verification, and cost calculation used by usage hub and machine scans',
+  'ai -> pricing': 'pricing owns the canonical model price table and cost calculation used by AI assistant runs',
 };
 
 /** Loads the shrink-only allowlist of known backend layer violations from
@@ -128,7 +131,10 @@ export function checkLayers(
   const foundKeys = new Set<string>();
   const allFindings: Array<LayerViolation & { key: string }> = [];
   const files = LAYERS.flatMap((layer) => sourceFiles(join(backend, layer), layer))
-    .filter((file) => !isTest(file) && !pluginClientSource(file.replace(/^\.\.\//, '')))
+    .filter((file) => {
+      const repoPath = file.replace(/^\.\.\//, '');
+      return !isTest(file) && !pluginClientSource(repoPath) && !pluginDesktopSource(repoPath);
+    })
     .sort();
   for (const file of files) {
     const from = layerOf(file)!;
@@ -142,8 +148,11 @@ export function checkLayers(
       const pluginPath = target.slice('../'.length);
       if (isTest(target)) {
         reason = 'production code cannot depend on test fixtures';
-      } else if (to === '../plugins' && (pluginClientSource(pluginPath) || pluginClientSource(pluginPath + '.ts'))) {
-        reason = 'server modules cannot import a renderer implementation';
+      } else if (
+        to === '../plugins' &&
+        (pluginClientSource(pluginPath) || pluginClientSource(pluginPath + '.ts') || pluginDesktopSource(pluginPath))
+      ) {
+        reason = 'server modules cannot import a client or desktop plugin implementation';
       } else if (to && LAYERS.indexOf(to) > LAYERS.indexOf(from)) {
         reason = `${from}/ imports ${to}/: a layer imports only the layers before it (${LAYERS.join(', ')})`;
       } else if (feature && to === '../plugins') {

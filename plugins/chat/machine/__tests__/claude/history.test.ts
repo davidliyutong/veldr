@@ -5,10 +5,11 @@
 import { describe, expect, test } from 'bun:test';
 import { mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { CLAUDE_MAX_NAME, claudeEscape } from '../../../../../backend/machine/agents/sessions.ts';
+import { CLAUDE_MAX_NAME, Resolver, claudeEscape } from '../../../../../backend/machine/agents/sessions.ts';
 import { ChatProtoError, Code, EventType, type Event } from '../../../../../backend/shared/proto/chatproto/index.ts';
 import type { HistoryParams, RunParams, SessionsParams } from '../../adapter.ts';
 import { claudeAdapter } from '../../claude/adapter.ts';
+import { historyOf } from '../../claude/history.ts';
 import { GOLDEN, VECTORS, devSdk, isolateHome, tempDir } from './testing.ts';
 
 isolateHome();
@@ -168,6 +169,53 @@ describe('history', () => {
     expect(forkedText).toContain('answer one');
     expect(forkedText).not.toContain('second prompt');
     expect(forkedText).not.toContain('answer two');
+  });
+
+  test('historyOf retries cleanly if an in-place rewrite shifts offsets between find and resume passes', async () => {
+    const { home, dir } = claudeHome();
+    const sid = '00000000-0000-4000-8000-000000000022';
+    const filePath = join(dir, sid + '.jsonl');
+    const a1 = JSON.stringify({
+      type: 'assistant',
+      cwd: '/work',
+      message: { id: 'msg_a', role: 'assistant', content: [{ type: 'text', text: 'first' }] },
+    });
+    const a2 = JSON.stringify({
+      type: 'assistant',
+      cwd: '/work',
+      message: { id: 'msg_b', role: 'assistant', content: [{ type: 'text', text: 'second' }] },
+    });
+    writeFileSync(filePath, transcriptLines('/work', 'hello', a1, a2), { mode: 0o600 });
+
+    const r = new Resolver({ home });
+    const origOpen = r.openLocated.bind(r);
+    let mutated = false;
+    r.openLocated = async (kind, id) => {
+      const res = await origOpen(kind, id);
+      const origRead = res.fh.read.bind(res.fh);
+      let passStarts = 0;
+      res.fh.read = (async (...args: unknown[]) => {
+        const pos = args[3];
+        if (pos === 0) passStarts++;
+        // On the 3rd read starting from an offset (right as the resume pass begins after describeOpen + find),
+        // rewrite the file in place with extra prefix padding so the old byte offset no longer points at msg_a!
+        if (!mutated && passStarts === 2 && typeof pos === 'number' && pos > 0) {
+          mutated = true;
+          writeFileSync(filePath, transcriptLines('/work', 'hello with extra prefix padding that shifts all byte offsets', a1, a2), {
+            mode: 0o600,
+          });
+        }
+        return (origRead as (...a: unknown[]) => unknown)(...args);
+      }) as typeof origRead;
+      return res;
+    };
+
+    const emitted: Event[] = [];
+    await historyOf(r, { sessionId: sid, cwd: '/work', after: 'msg_a/0' }, (ev) => emitted.push(ev), sig());
+    expect(mutated).toBe(true);
+    expect(emitted.some((e) => e.item === 'msg_b/0')).toBe(true);
+    expect(emitted.some((e) => e.item === 'msg_a/0')).toBe(false);
+    r.close();
   });
 });
 

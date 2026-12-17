@@ -29,6 +29,8 @@ import {
   type SqliteEdit,
 } from '../shared/contract.ts';
 export {
+  ColumnWriteMode,
+  effectiveTableCapabilities,
   Engine,
   REMOTE_ENGINES,
   DEFAULT_PORTS,
@@ -37,6 +39,8 @@ export {
   needsValue,
   ObjectKind,
   SortDir,
+  WriteDenyReason,
+  WriteWarning,
   type DbEngine,
   type RemoteEngine,
   type DbConnectionSummary,
@@ -47,6 +51,9 @@ export {
   type RowSort,
   type QueryRowsInput as QueryRowsParams,
   type QueryRowsResult,
+  type TableWriteCapabilities,
+  type WriteCapability,
+  type WriteOp,
 } from '../shared/contract.ts';
 
 /** A save or delete of a row changed or removed since it was read: the
@@ -258,6 +265,15 @@ export const isBytesValue = (v: unknown): v is { $type: typeof BYTES_TAG; base64
 export const isObjectIdValue = (v: unknown): v is { $oid: string } =>
   isRecord(v) && typeof v.$oid === 'string' && Object.keys(v).length === 1;
 
+/** Tagged scalar values (BSON Date, Decimal128, Long; and SQLite no-affinity Long) preserved across JSON round-trips. */
+export const isBsonScalarTag = (v: unknown): v is { $type: 'date' | 'decimal128' | 'long'; value: string } =>
+  isRecord(v) &&
+  (v.$type === 'date' || v.$type === 'decimal128' || v.$type === 'long') &&
+  typeof v.value === 'string' &&
+  Object.keys(v).length === 2;
+
+const isLongValue = (v: unknown): v is { $type: 'long'; value: string } => isBsonScalarTag(v) && v.$type === 'long';
+
 /** A cell stub truncated by the server because it exceeded MAX_CELL_PREVIEW_BYTES. */
 export const isTruncatedCell = (v: unknown): v is TruncatedCellValue =>
   isRecord(v) && v.truncated === true && typeof v.byteLength === 'number' && typeof v.sha256 === 'string' && typeof v.preview === 'string';
@@ -290,6 +306,7 @@ export function formatCellValue(v: unknown): { text: string; isNull: boolean } {
     return { text: t('databases.rows.bytes', { n: approx }), isNull: false };
   }
   if (isObjectIdValue(v)) return { text: v.$oid, isNull: false };
+  if (isBsonScalarTag(v)) return { text: v.value, isNull: false };
   if (typeof v === 'object') return { text: JSON.stringify(v), isNull: false };
   return { text: String(v), isNull: false };
 }
@@ -323,6 +340,11 @@ function mongoNumber(value: number, source?: string) {
   return value;
 }
 
+const INT_COLUMN_RE = /\b(?:tiny|small|medium|big)?int(?:eger|\d+)?\b|\b(?:small|big)?serial\d?\b/;
+const DECIMAL_COLUMN_RE = /\b(?:numeric|decimal)\b/;
+const FLOAT_COLUMN_RE = /\b(?:real|double|float\d*)\b/;
+const CANONICAL_INT_INPUT_RE = /^-?(?:0|[1-9]\d*)$/;
+
 /** Parses user input back to a typed value according to column type. */
 export function parseCellInput(raw: string, columnType: string, isNull: boolean, engine: DbEngine, original?: unknown): unknown {
   if (isNull) return null;
@@ -354,11 +376,20 @@ export function parseCellInput(raw: string, columnType: string, isNull: boolean,
     if (t0 === 'true' || t0 === '1') return true;
     if (t0 === 'false' || t0 === '0') return false;
   }
-  if (/(int|serial|numeric|decimal|real|double|float)/.test(lower) && raw.trim() !== '') {
-    if (/(numeric|decimal)/.test(lower)) return raw.trim();
-    const n = Number(raw.trim());
-    if (/(int|serial)/.test(lower) && !Number.isSafeInteger(n)) return raw.trim();
-    if (!Number.isNaN(n) && Number.isFinite(n)) return n;
+  const trimmed = raw.trim();
+  if (trimmed !== '') {
+    if (DECIMAL_COLUMN_RE.test(lower)) return trimmed;
+    if (INT_COLUMN_RE.test(lower)) {
+      if (CANONICAL_INT_INPUT_RE.test(trimmed)) {
+        const n = Number(trimmed);
+        if (Number.isSafeInteger(n) && String(n) === trimmed) return n;
+      }
+      return trimmed;
+    }
+    if (FLOAT_COLUMN_RE.test(lower)) {
+      const n = Number(trimmed);
+      if (!Number.isNaN(n) && Number.isFinite(n)) return n;
+    }
   }
   if (/(json|jsonb)/.test(lower)) {
     try {
@@ -367,11 +398,15 @@ export function parseCellInput(raw: string, columnType: string, isNull: boolean,
       return raw;
     }
   }
-  const trimmed = raw.trim();
   if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
     try {
       const parsed: unknown = JSON.parse(trimmed);
-      if (isBytesValue(parsed) && Object.keys(parsed).length === 2) return parsed;
+      if (
+        (isBytesValue(parsed) && Object.keys(parsed).length === 2) ||
+        (engine === Engine.SQLite && isLongValue(original) && isLongValue(parsed))
+      ) {
+        return parsed;
+      }
     } catch {
       // keep raw string
     }

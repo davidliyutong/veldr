@@ -58,7 +58,16 @@ function mysql(execute: MysqlPoolLike['execute'], trace: string[] = [], database
   return keep(new MysqlDriver(pool, { database, readOnly: false }));
 }
 
-function mongo(table: string, docs: Record<string, unknown>[], handlers: Partial<MongoCollectionLike>) {
+function mongo(
+  table: string,
+  docs: Record<string, unknown>[],
+  handlers: Partial<MongoCollectionLike>,
+  opts: {
+    hello?: Record<string, unknown>;
+    collectionInfo?: { name: string; type?: string; options?: { capped?: boolean } };
+    withSession?: boolean;
+  } = {},
+) {
   const unexpected = async (): Promise<never> => {
     throw new Error('unexpected document mutation');
   };
@@ -86,15 +95,38 @@ function mongo(table: string, docs: Record<string, unknown>[], handlers: Partial
     deleteMany: unexpected,
     ...handlers,
   };
+  const info = opts.collectionInfo ?? { name: table };
   const client = {
+    ...(opts.withSession
+      ? {
+          startSession: () => {
+            let active = false;
+            return {
+              startTransaction() {
+                active = true;
+              },
+              inTransaction: () => active,
+              async commitTransaction() {
+                active = false;
+              },
+              async abortTransaction() {
+                active = false;
+              },
+              async endSession() {
+                active = false;
+              },
+            };
+          },
+        }
+      : {}),
     db: () => ({
-      command: async () => ({ ok: 1 }),
-      listCollections: () => ({ toArray: async () => [{ name: table }] }),
+      command: async (cmd: Record<string, unknown>) => (cmd.hello ? (opts.hello ?? { ok: 1 }) : { ok: 1 }),
+      listCollections: () => ({ toArray: async () => [info] }),
       collection: () => collection,
     }),
     async close() {},
   };
-  return keep(new MongoDriver(client, { database: 'app', readOnly: false }));
+  return keep(new MongoDriver(client as never, { database: 'app', readOnly: false }));
 }
 
 /** Return the snapshot that the caller can reload after an optimistic conflict. */
@@ -582,7 +614,7 @@ describe('deleteRows: several rows at once, all or none', () => {
     expect(mysqlTransactions).toEqual(['BEGIN', 'DELETE', 'DELETE', 'DELETE', 'ROLLBACK']);
   });
 
-  test('MongoDB checks every document first and deletes them with one deleteMany of the same checks', async () => {
+  test('MongoDB checks every document inside a snapshot transaction on a replica set and restricts multi-row delete on standalone', async () => {
     const a = new ObjectId();
     const b = new ObjectId();
     const docs: Record<string, unknown>[] = [
@@ -597,7 +629,7 @@ describe('deleteRows: several rows at once, all or none', () => {
       if (Array.isArray(f.$and)) return (f.$and as Record<string, unknown>[]).every((x) => matches(doc, x));
       return Object.entries(f).every(([k, cond]) => String(doc[k]) === String((cond as { $eq: unknown }).$eq));
     };
-    const drv = mongo('w', docs, {
+    const handlers: Partial<MongoCollectionLike> = {
       findOne: async (f: Record<string, unknown>) => docs.find((d) => matches(d, f)) ?? null,
       countDocuments: async (f: Record<string, unknown>, options?: unknown) => {
         comparisons.push(options);
@@ -610,19 +642,39 @@ describe('deleteRows: several rows at once, all or none', () => {
         for (const d of gone) docs.splice(docs.indexOf(d), 1);
         return { deletedCount: gone.length };
       },
-    });
+    };
     const ref = (id: ObjectId, v: number) => ({
       key: { _id: { $oid: id.toHexString() } },
       original: { _id: { $oid: id.toHexString() }, v },
     });
 
-    // b changed since it was read: nothing goes.
-    await expect(drv.deleteRows({ table: 'w', rows: [ref(a, 1), ref(b, 1)] })).rejects.toMatchObject({ code: 'conflict' });
+    // Standalone MongoDB cannot guarantee all-or-nothing batch deletes.
+    const standalone = mongo('w', docs, handlers);
+    expect((await standalone.queryRows({ table: 'w' })).capabilities?.deleteMany).toEqual({
+      allowed: false,
+      reason: 'transactions',
+    });
+    await expect(standalone.deleteRows({ table: 'w', rows: [ref(a, 1), ref(b, 2)] })).rejects.toMatchObject({
+      code: 'read_only',
+      status: 403,
+    });
     expect(deleteManyFilters).toHaveLength(0);
     expect(docs).toHaveLength(2);
 
-    expect(await drv.deleteRows({ table: 'w', rows: [ref(a, 1), ref(b, 2)] })).toEqual({ deleted: 2 });
-    expect(comparisons).toEqual(Array(3).fill({ collation: { locale: 'simple' } }));
+    // Replica set runs every check and deleteMany inside one snapshot transaction.
+    comparisons.length = 0;
+    const rs = mongo('w', docs, handlers, { hello: { ok: 1, setName: 'rs0' }, withSession: true });
+    expect((await rs.queryRows({ table: 'w' })).capabilities?.deleteMany).toEqual({ allowed: true });
+
+    // b changed since it was read: nothing goes.
+    await expect(rs.deleteRows({ table: 'w', rows: [ref(a, 1), ref(b, 1)] })).rejects.toMatchObject({ code: 'conflict' });
+    expect(deleteManyFilters).toHaveLength(0);
+    expect(docs).toHaveLength(2);
+
+    expect(await rs.deleteRows({ table: 'w', rows: [ref(a, 1), ref(b, 2)] })).toEqual({ deleted: 2 });
+    expect(
+      comparisons.filter((c) => c !== undefined).every((c) => (c as { collation?: unknown }).collation && 'session' in (c as object)),
+    ).toBe(true);
     expect(deleteManyFilters).toHaveLength(1);
     expect(Object.keys(deleteManyFilters[0]!)).toEqual(['$or']);
     expect(docs).toHaveLength(0);
@@ -981,5 +1033,412 @@ describe('SQLite fidelity', () => {
     await expect(
       d.updateRow({ table: 'sqliteX', key: { id: 1 }, original: result.rows[0]!, changes: { upper_name: 'X' } }),
     ).rejects.toMatchObject({ code: 'bad_request' });
+  });
+
+  test('writes only edited columns so untouched column-scoped SQLite triggers do not fire and MongoDB $set omits untouched fields', async () => {
+    const path = tempSqlite(`
+      CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT NOT NULL, secret TEXT NOT NULL, count INTEGER NOT NULL);
+      CREATE TABLE touched_cols (col TEXT NOT NULL);
+      CREATE TRIGGER tr_secret AFTER UPDATE OF secret ON docs BEGIN
+        INSERT INTO touched_cols (col) VALUES ('secret');
+      END;
+      CREATE TRIGGER tr_count AFTER UPDATE OF count ON docs BEGIN
+        INSERT INTO touched_cols (col) VALUES ('count');
+      END;
+      INSERT INTO docs VALUES (1, 'Orig', 'keep-me', 42);
+    `);
+    const drv = sqlite(path, { readOnly: false });
+    const row = (await drv.queryRows({ table: 'docs' })).rows[0]!;
+    const upd = await drv.updateRow({
+      table: 'docs',
+      key: { id: 1 },
+      original: row,
+      changes: { title: 'Edited' },
+    });
+    expect(upd.row).toEqual({ id: 1, title: 'Edited', secret: 'keep-me', count: 42 });
+    expect(withSqlite(path, (db) => db.prepare('SELECT col FROM touched_cols').all())).toEqual([]);
+
+    const oid = new ObjectId();
+    const docs: Record<string, unknown>[] = [{ _id: oid, title: 'Orig', secret: 'keep-me', count: 42 }];
+    let capturedUpdate: Record<string, unknown> | undefined;
+    const mdrv = mongo('docs', docs, {
+      updateOne: async (_filter, update) => {
+        capturedUpdate = update;
+        Object.assign(docs[0]!, (update.$set as Record<string, unknown>) ?? {});
+        return { matchedCount: 1, modifiedCount: 1 };
+      },
+    });
+    const key = { _id: { $oid: oid.toHexString() } };
+    await mdrv.updateRow({
+      table: 'docs',
+      key,
+      original: { ...key, title: 'Orig', secret: 'keep-me', count: 42 },
+      changes: { title: 'Edited' },
+    });
+    expect(capturedUpdate).toEqual({ $set: { title: 'Edited' } });
+  });
+
+  test('distinguishes adjacent unsafe 64-bit integer keys 9007199254740992 and 9007199254740993 across INTEGER and untyped primary keys', async () => {
+    const id992 = '9007199254740992';
+    const id993 = '9007199254740993';
+    const nextVal = '9007199254740995';
+    const long992 = { $type: 'long', value: id992 };
+    const long993 = { $type: 'long', value: id993 };
+    const longNext = { $type: 'long', value: nextVal };
+    const path = tempSqlite(`
+      CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL, owner TEXT NOT NULL);
+      INSERT INTO accounts VALUES (9007199254740992, 9007199254740992, 'Alice'), (9007199254740993, 9007199254740993, 'Bob');
+      CREATE TABLE dyn_pk (k NOT NULL PRIMARY KEY, note TEXT NOT NULL);
+      INSERT INTO dyn_pk VALUES (9007199254740992, 'row-992'), (9007199254740993, 'row-993');
+      CREATE TABLE mixed_pk (k NOT NULL PRIMARY KEY, note TEXT NOT NULL);
+      INSERT INTO mixed_pk VALUES (9007199254740993, 'as-int'), ('9007199254740993', 'as-text');
+    `);
+    const drv = sqlite(path, { readOnly: false });
+
+    // Filter, fetchCell, conflict check (off by 1), update, and delete hit ONLY 9007199254740993, never 9007199254740992.
+    const filtered = await drv.queryRows({ table: 'accounts', filters: [{ column: 'id', op: 'eq', value: id993 }] });
+    expect(filtered.rows).toEqual([{ id: id993, balance: id993, owner: 'Bob' }]);
+    expect((await drv.fetchCell({ table: 'accounts', key: { id: id993 }, column: 'owner' })).value).toBe('Bob');
+
+    // Off-by-1 stale balance beyond MAX_SAFE_INTEGER must conflict.
+    const stale = await conflict(
+      drv.updateRow({
+        table: 'accounts',
+        key: { id: id993 },
+        original: { id: id993, balance: id992, owner: 'Bob' },
+        changes: { owner: 'Wrong' },
+      }),
+    );
+    expect(stale).toEqual({ id: id993, balance: id993, owner: 'Bob' });
+
+    const upd = await drv.updateRow({
+      table: 'accounts',
+      key: { id: id993 },
+      original: filtered.rows[0]!,
+      changes: { balance: nextVal },
+    });
+    expect(upd.row).toEqual({ id: id993, balance: nextVal, owner: 'Bob' });
+    const allAccounts = await drv.queryRows({ table: 'accounts', sort: [{ column: 'id', dir: 'asc' }] });
+    expect(allAccounts.rows).toEqual([
+      { id: id992, balance: id992, owner: 'Alice' },
+      { id: id993, balance: nextVal, owner: 'Bob' },
+    ]);
+
+    // Untyped (no-affinity) primary key tags unsafe integers with LongTag across queryRows, fetchCell, insert, update, and delete.
+    const dynPage = await drv.queryRows({ table: 'dyn_pk', sort: [{ column: 'note', dir: 'asc' }] });
+    expect(dynPage.rows).toEqual([
+      { k: long992, note: 'row-992' },
+      { k: long993, note: 'row-993' },
+    ]);
+    expect((await drv.fetchCell({ table: 'dyn_pk', key: { k: long993 }, column: 'note' })).value).toBe('row-993');
+    expect((await drv.fetchCell({ table: 'dyn_pk', key: { k: long993 }, column: 'k' })).value).toEqual(long993);
+    const dynUpd = await drv.updateRow({
+      table: 'dyn_pk',
+      key: { k: long993 },
+      original: dynPage.rows[1]!,
+      changes: { note: 'row-993-edited' },
+    });
+    expect(dynUpd.row).toEqual({ k: long993, note: 'row-993-edited' });
+    expect((await drv.deleteRow({ table: 'dyn_pk', key: { k: long993 }, original: dynUpd.row! })).deleted).toBe(1);
+    expect((await drv.queryRows({ table: 'dyn_pk' })).rows).toEqual([{ k: long992, note: 'row-992' }]);
+
+    // Inserting with LongTag stores INTEGER and rejects invalid/out-of-range LongTag values.
+    const dynIns = await drv.insertRow({ table: 'dyn_pk', values: { k: longNext, note: 'row-995' } });
+    expect(dynIns.row).toEqual({ k: longNext, note: 'row-995' });
+    expect(withSqlite(path, (db) => db.prepare("SELECT typeof(k) AS t FROM dyn_pk WHERE note = 'row-995'").get())).toEqual({
+      t: 'integer',
+    });
+    for (const bad of ['9223372036854775808', '-9223372036854775809', '007', 'abc']) {
+      await expect(drv.insertRow({ table: 'dyn_pk', values: { k: { $type: 'long', value: bad }, note: 'bad' } })).rejects.toMatchObject({
+        code: 'bad_request',
+        status: 400,
+      });
+    }
+
+    // Coexistence: untyped PK holding both INTEGER 9007199254740993 and TEXT '9007199254740993' addresses each independently.
+    const mixedPage = await drv.queryRows({ table: 'mixed_pk', sort: [{ column: 'note', dir: 'asc' }] });
+    expect(mixedPage.rows).toEqual([
+      { k: long993, note: 'as-int' },
+      { k: id993, note: 'as-text' },
+    ]);
+    expect((await drv.fetchCell({ table: 'mixed_pk', key: { k: long993 }, column: 'note' })).value).toBe('as-int');
+    expect((await drv.fetchCell({ table: 'mixed_pk', key: { k: id993 }, column: 'note' })).value).toBe('as-text');
+    expect((await drv.queryRows({ table: 'mixed_pk', filters: [{ column: 'k', op: 'eq', value: long993 }] })).rows).toEqual([
+      { k: long993, note: 'as-int' },
+    ]);
+    expect((await drv.queryRows({ table: 'mixed_pk', filters: [{ column: 'k', op: 'eq', value: id993 }] })).rows).toEqual([
+      { k: id993, note: 'as-text' },
+    ]);
+
+    const updInt = await drv.updateRow({
+      table: 'mixed_pk',
+      key: { k: long993 },
+      original: mixedPage.rows[0]!,
+      changes: { note: 'as-int-edited' },
+    });
+    expect(updInt.row).toEqual({ k: long993, note: 'as-int-edited' });
+    expect((await drv.fetchCell({ table: 'mixed_pk', key: { k: id993 }, column: 'note' })).value).toBe('as-text');
+
+    const updText = await drv.updateRow({
+      table: 'mixed_pk',
+      key: { k: id993 },
+      original: mixedPage.rows[1]!,
+      changes: { note: 'as-text-edited' },
+    });
+    expect(updText.row).toEqual({ k: id993, note: 'as-text-edited' });
+    expect((await drv.fetchCell({ table: 'mixed_pk', key: { k: long993 }, column: 'note' })).value).toBe('as-int-edited');
+
+    expect((await drv.deleteRow({ table: 'mixed_pk', key: { k: long993 }, original: updInt.row! })).deleted).toBe(1);
+    expect((await drv.queryRows({ table: 'mixed_pk' })).rows).toEqual([{ k: id993, note: 'as-text-edited' }]);
+    expect((await drv.deleteRow({ table: 'mixed_pk', key: { k: id993 }, original: updText.row! })).deleted).toBe(1);
+    expect((await drv.queryRows({ table: 'mixed_pk' })).rows).toEqual([]);
+  });
+
+  test('detects storage-type-only ABA swaps (INTEGER <-> TEXT) on untyped and STRICT ANY primary keys', async () => {
+    const digits = '9007199254740993';
+    const path = tempSqlite(`
+      CREATE TABLE untyped_aba (k NOT NULL PRIMARY KEY, note TEXT NOT NULL);
+      INSERT INTO untyped_aba VALUES (9007199254740993, 'same');
+      CREATE TABLE strict_aba (k ANY NOT NULL PRIMARY KEY, note TEXT NOT NULL) STRICT;
+      INSERT INTO strict_aba VALUES (9007199254740993, 'same');
+    `);
+    const drv = sqlite(path, { readOnly: false });
+
+    for (const table of ['untyped_aba', 'strict_aba'] as const) {
+      // Read INTEGER row, then swap it out-of-band to same-digits TEXT with identical other columns.
+      const intRow = (await drv.queryRows({ table })).rows[0]!;
+      expect(intRow).toEqual({ k: { $type: 'long', value: digits }, note: 'same' });
+      withSqlite(path, (db) => {
+        db.exec(`DELETE FROM ${table}; INSERT INTO ${table} VALUES ('${digits}', 'same');`);
+      });
+
+      await expect(drv.updateRow({ table, key: { k: intRow.k }, original: intRow, changes: { note: 'wrong' } })).rejects.toBeInstanceOf(
+        ConflictFail,
+      );
+      await expect(drv.deleteRows({ table, rows: [{ key: { k: intRow.k }, original: intRow }] })).rejects.toBeInstanceOf(ConflictFail);
+      expect(withSqlite(path, (db) => db.prepare(`SELECT typeof(k) AS t, note FROM ${table}`).all())).toEqual([
+        { t: 'text', note: 'same' },
+      ]);
+
+      // Reverse: read TEXT row, then swap it out-of-band to INTEGER with identical other columns.
+      const textRow = (await drv.queryRows({ table })).rows[0]!;
+      expect(textRow).toEqual({ k: digits, note: 'same' });
+      withSqlite(path, (db) => {
+        db.exec(`DELETE FROM ${table}; INSERT INTO ${table} VALUES (${digits}, 'same');`);
+      });
+
+      await expect(drv.updateRow({ table, key: { k: textRow.k }, original: textRow, changes: { note: 'wrong' } })).rejects.toBeInstanceOf(
+        ConflictFail,
+      );
+      await expect(drv.deleteRows({ table, rows: [{ key: { k: textRow.k }, original: textRow }] })).rejects.toBeInstanceOf(ConflictFail);
+      expect(withSqlite(path, (db) => db.prepare(`SELECT typeof(k) AS t, note FROM ${table}`).all())).toEqual([
+        { t: 'integer', note: 'same' },
+      ]);
+    }
+  });
+
+  test('handles unsafe 64-bit integer keys on non-STRICT ANY, NUMERIC, DECIMAL, and BLOB primary keys by SQLite affinity', async () => {
+    const id993 = '9007199254740993';
+    const path = tempSqlite(`
+      CREATE TABLE any_pk (k ANY NOT NULL PRIMARY KEY, note TEXT NOT NULL);
+      INSERT INTO any_pk VALUES (9007199254740993, 'orig');
+      CREATE TABLE num_pk (k NUMERIC NOT NULL PRIMARY KEY, note TEXT NOT NULL);
+      INSERT INTO num_pk VALUES (9007199254740993, 'orig');
+      CREATE TABLE dec_pk (k DECIMAL(20,0) NOT NULL PRIMARY KEY, note TEXT NOT NULL);
+      INSERT INTO dec_pk VALUES (9007199254740993, 'orig');
+      CREATE TABLE blob_pk (k BLOB NOT NULL PRIMARY KEY, note TEXT NOT NULL);
+      INSERT INTO blob_pk VALUES (9007199254740993, 'orig');
+    `);
+    const drv = sqlite(path, { readOnly: false });
+
+    // Non-STRICT ANY, NUMERIC, and DECIMAL(20,0) have NUMERIC affinity: plain decimal string, single exact match.
+    for (const table of ['any_pk', 'num_pk', 'dec_pk'] as const) {
+      const page = await drv.queryRows({ table });
+      expect(page.rows).toEqual([{ k: id993, note: 'orig' }]);
+      expect((await drv.fetchCell({ table, key: { k: id993 }, column: 'note' })).value).toBe('orig');
+      const upd = await drv.updateRow({
+        table,
+        key: { k: id993 },
+        original: page.rows[0]!,
+        changes: { note: 'edited' },
+      });
+      expect(upd.row).toEqual({ k: id993, note: 'edited' });
+      expect((await drv.deleteRow({ table, key: { k: id993 }, original: upd.row! })).deleted).toBe(1);
+      expect((await drv.queryRows({ table })).rows).toEqual([]);
+    }
+
+    // BLOB affinity has no affinity: unsafe integer carries LongTag and round-trips cleanly.
+    const long993 = { $type: 'long', value: id993 };
+    const blobPage = await drv.queryRows({ table: 'blob_pk' });
+    expect(blobPage.rows).toEqual([{ k: long993, note: 'orig' }]);
+    expect((await drv.fetchCell({ table: 'blob_pk', key: { k: long993 }, column: 'note' })).value).toBe('orig');
+    const blobUpd = await drv.updateRow({
+      table: 'blob_pk',
+      key: { k: long993 },
+      original: blobPage.rows[0]!,
+      changes: { note: 'edited' },
+    });
+    expect(blobUpd.row).toEqual({ k: long993, note: 'edited' });
+    expect((await drv.deleteRow({ table: 'blob_pk', key: { k: long993 }, original: blobUpd.row! })).deleted).toBe(1);
+    expect((await drv.queryRows({ table: 'blob_pk' })).rows).toEqual([]);
+  });
+
+  test('rejects LongTag on non-integer affinity SQLite columns (TEXT, REAL) while still binding it on no-affinity columns', async () => {
+    const long993 = { $type: 'long', value: '9007199254740993' };
+    const path = tempSqlite(`
+      CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, r REAL, u);
+      INSERT INTO t VALUES (1, 'old', 1.5, 'init');
+    `);
+    const drv = sqlite(path, { readOnly: false });
+    const row = (await drv.queryRows({ table: 't' })).rows[0]!;
+    const badReq = { code: 'bad_request', status: 400 };
+
+    await expect(drv.updateRow({ table: 't', key: { id: 1 }, original: row, changes: { v: long993 } })).rejects.toMatchObject(badReq);
+    await expect(drv.updateRow({ table: 't', key: { id: 1 }, original: row, changes: { r: long993 } })).rejects.toMatchObject(badReq);
+    await expect(drv.insertRow({ table: 't', values: { id: 2, v: long993, r: 2.5, u: 'x' } })).rejects.toMatchObject(badReq);
+    await expect(drv.queryRows({ table: 't', filters: [{ column: 'v', op: 'eq', value: long993 }] })).rejects.toMatchObject(badReq);
+
+    expect(withSqlite(path, (db) => db.prepare('SELECT id, v, typeof(v) AS vt, r, typeof(r) AS rt FROM t').all())).toEqual([
+      { id: 1, v: 'old', vt: 'text', r: 1.5, rt: 'real' },
+    ]);
+
+    const upd = await drv.updateRow({ table: 't', key: { id: 1 }, original: row, changes: { u: long993 } });
+    expect(upd.row).toEqual({ id: 1, v: 'old', r: 1.5, u: long993 });
+    expect(withSqlite(path, (db) => db.prepare('SELECT typeof(u) AS ut FROM t WHERE id = 1').get())).toEqual({ ut: 'integer' });
+  });
+
+  test('rejects float64-rounded 64-bit integer key mismatch (9007199254740992 for 9007199254740993) on Postgres and MySQL fetchCell and updateRow', async () => {
+    const id992 = '9007199254740992';
+    const id993 = '9007199254740993';
+    for (const engine of ['mysql', 'postgres'] as const) {
+      const trace: string[] = [];
+      const roundedRow = { id: id992, label: 'wrong-row' };
+      function answer(sql: string) {
+        trace.push(sql);
+        if (sql.includes('information_schema.tables')) return [{ table_schema: 'public', table_name: 'bigs', table_type: 'BASE TABLE' }];
+        if (sql.includes('information_schema.TABLES'))
+          return [{ TABLE_SCHEMA: 'public', TABLE_NAME: 'bigs', TABLE_TYPE: 'BASE TABLE', TRANSACTIONS: 'YES' }];
+        if (sql.includes('information_schema.columns'))
+          return [
+            { column_name: 'id', data_type: 'bigint', is_nullable: 'NO', is_pk: true, pk_pos: 1 },
+            { column_name: 'label', data_type: 'text', is_nullable: 'NO', is_pk: false, pk_pos: 0 },
+          ];
+        if (sql.includes('information_schema.COLUMNS'))
+          return [
+            { COLUMN_NAME: 'id', DATA_TYPE: 'bigint', IS_NULLABLE: 'NO', COLUMN_KEY: 'PRI' },
+            { COLUMN_NAME: 'label', DATA_TYPE: 'varchar', IS_NULLABLE: 'NO', COLUMN_KEY: '' },
+          ];
+        if (sql.includes('FOR UPDATE') || sql.includes('AS "label"') || sql.includes('AS `label`')) return [roundedRow];
+        return [];
+      }
+      const drv =
+        engine === 'mysql'
+          ? mysql(async (sql) => [answer(sql), []], trace, 'public')
+          : postgres(async (sql) => ({ rows: answer(sql), rowCount: 1 }));
+
+      await expect(drv.fetchCell({ table: 'bigs', key: { id: id993 }, column: 'label' })).rejects.toMatchObject({
+        code: 'not_found',
+        status: 404,
+      });
+      const cur = await conflict(
+        drv.updateRow({
+          table: 'bigs',
+          key: { id: id993 },
+          original: { id: id993, label: 'wrong-row' },
+          changes: { label: 'mutated' },
+        }),
+      );
+      expect(cur).toEqual(roundedRow);
+      expect(trace.some((s) => s.startsWith('UPDATE'))).toBe(false);
+    }
+  });
+
+  test('detects case-only concurrent conflicts on SQLite sibling updates, NOCASE primary keys, and rolls back batch deleteRows', async () => {
+    const path = tempSqlite(`
+      CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE NOT NULL, role TEXT NOT NULL);
+      INSERT INTO users VALUES (1, 'Alice', 'user'), (2, 'Bob', 'user');
+      CREATE TABLE ci_pk (k TEXT NOT NULL PRIMARY KEY COLLATE NOCASE, role TEXT NOT NULL);
+      INSERT INTO ci_pk VALUES ('ALICE', 'user');
+    `);
+    const drv = sqlite(path, { readOnly: false });
+    const page = await drv.queryRows({ table: 'users', sort: [{ column: 'id', dir: 'asc' }] });
+    const [alice, bob] = page.rows as [Record<string, unknown>, Record<string, unknown>];
+
+    // Concurrent case-only change to `name` ('Alice' -> 'alice') must block editing sibling column `role`.
+    withSqlite(path, (db) => db.prepare("UPDATE users SET name = 'alice' WHERE id = 1").run());
+    const cur = await conflict(drv.updateRow({ table: 'users', key: { id: 1 }, original: alice, changes: { role: 'admin' } }));
+    expect(cur).toEqual({ id: 1, name: 'alice', role: 'user' });
+    expect((await drv.queryRows({ table: 'users', filters: [{ column: 'id', op: 'eq', value: 1 }] })).rows[0]).toEqual({
+      id: 1,
+      name: 'alice',
+      role: 'user',
+    });
+
+    // Batch deleteRows: row 2 changed case ('Bob' -> 'bob') -> entire batch rolls back, keeping both rows.
+    withSqlite(path, (db) => db.prepare("UPDATE users SET name = 'bob' WHERE id = 2").run());
+    const batchCur = await conflict(
+      drv.deleteRows({
+        table: 'users',
+        rows: [
+          { key: { id: 1 }, original: { id: 1, name: 'alice', role: 'user' } },
+          { key: { id: 2 }, original: bob },
+        ],
+      }),
+    );
+    expect(batchCur).toEqual({ id: 2, name: 'bob', role: 'user' });
+    expect(countRows(path, 'users')).toBe(2);
+
+    // COLLATE NOCASE primary key whose casing changed ('Alice' vs 'ALICE') conflicts on update and delete.
+    const pkTarget = { table: 'ci_pk', key: { k: 'Alice' }, original: { k: 'Alice', role: 'user' } };
+    expect(await conflict(drv.updateRow({ ...pkTarget, changes: { role: 'admin' } }))).toEqual({ k: 'ALICE', role: 'user' });
+    expect(await conflict(drv.deleteRow(pkTarget))).toEqual({ k: 'ALICE', role: 'user' });
+    expect((await drv.queryRows({ table: 'ci_pk' })).rows).toEqual([{ k: 'ALICE', role: 'user' }]);
+  });
+
+  test('enforces simple binary collation in MongoDriver so case-only concurrent changes conflict instead of overwriting', async () => {
+    const oid = new ObjectId();
+    const docs: Record<string, unknown>[] = [{ _id: oid, name: 'alice', role: 'user' }];
+    const seenCollations: unknown[] = [];
+
+    // Simulate a MongoDB collection with a case-insensitive default collation (strength: 2)
+    // that compares case-sensitively ONLY when `{ collation: { locale: 'simple' } }` is passed.
+    const eqValue = (actual: unknown, expected: unknown, simple: boolean): boolean => {
+      if (typeof actual === 'string' && typeof expected === 'string') {
+        return simple ? actual === expected : actual.toLowerCase() === expected.toLowerCase();
+      }
+      return String(actual) === String(expected);
+    };
+    const matches = (doc: Record<string, unknown>, filter: Record<string, unknown>, simple: boolean): boolean => {
+      if (Array.isArray(filter.$and)) return (filter.$and as Record<string, unknown>[]).every((c) => matches(doc, c, simple));
+      return Object.entries(filter).every(([k, cond]) => eqValue(doc[k], (cond as { $eq: unknown }).$eq, simple));
+    };
+
+    const drv = mongo('users', docs, {
+      updateOne: async (filter, update, options) => {
+        seenCollations.push(options?.collation);
+        const simple = options?.collation?.locale === 'simple';
+        const hit = docs.find((d) => matches(d, filter, simple));
+        if (!hit) return { matchedCount: 0, modifiedCount: 0 };
+        Object.assign(hit, (update.$set as Record<string, unknown>) ?? {});
+        return { matchedCount: 1, modifiedCount: 1 };
+      },
+      deleteOne: async (filter, options) => {
+        seenCollations.push(options?.collation);
+        const simple = options?.collation?.locale === 'simple';
+        const idx = docs.findIndex((d) => matches(d, filter, simple));
+        if (idx < 0) return { deletedCount: 0 };
+        docs.splice(idx, 1);
+        return { deletedCount: 1 };
+      },
+    });
+
+    const key = { _id: { $oid: oid.toHexString() } };
+    const stale = { table: 'users', key, original: { ...key, name: 'Alice', role: 'user' } };
+    const updCur = await conflict(drv.updateRow({ ...stale, changes: { role: 'admin' } }));
+    expect(updCur).toEqual({ ...key, name: 'alice', role: 'user' });
+    const delCur = await conflict(drv.deleteRow(stale));
+    expect(delCur).toEqual({ ...key, name: 'alice', role: 'user' });
+    expect(docs).toEqual([{ _id: oid, name: 'alice', role: 'user' }]);
+    expect(seenCollations).toEqual([{ locale: 'simple' }, { locale: 'simple' }]);
   });
 });

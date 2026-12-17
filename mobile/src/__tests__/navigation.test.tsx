@@ -325,7 +325,7 @@ describe('the app on the history', () => {
     act(() => window.history.back());
     await until(() => useMobileStore.getState().nav.length === 2);
     // The bar's back button.
-    await act(async () => button(container!, t('nav.back'))!.click());
+    await act(async () => button(container!, t('ui.back'))!.click());
     await until(() => useMobileStore.getState().nav.length === 1);
     expect(container!.querySelector('.m-layer')).toBeNull();
   });

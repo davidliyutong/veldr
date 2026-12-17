@@ -181,12 +181,6 @@ export const channels = {
   downloadsOpen: HOST_ENDPOINTS['downloads.open'].channel,
   /** page → shell, answered: resume an interrupted download in place. */
   downloadsResume: HOST_ENDPOINTS['downloads.resume'].channel,
-  /** Main window only, one native grant per launch. */
-  inspectionOffer: HOST_ENDPOINTS['inspection.offer'].channel,
-  inspectionAllow: HOST_ENDPOINTS['inspection.allow'].channel,
-  inspectionNext: HOST_ENDPOINTS['inspection.next'].channel,
-  inspectionClaimAction: HOST_ENDPOINTS['inspection.claimAction'].channel,
-  inspectionStop: HOST_ENDPOINTS['inspection.stop'].channel,
   /** page → shell, answered: snapshot of desktop shell diagnostic entries. */
   diagnosticsList: HOST_ENDPOINTS['diagnostics.list'].channel,
   /** main page → shell, answered: clear desktop shell diagnostic entries. */

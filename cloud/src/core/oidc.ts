@@ -21,7 +21,7 @@ import {
 } from './crypto';
 import { getSettings, oidcReady } from './settings';
 import { assertSafeOutboundUrl } from './urlGuard';
-import { getUserById, normalizeEmail, toPublicUser, uniqueUsername } from './users';
+import { getUserById, isEmailTaken, normalizeEmail, toPublicUser, touchUserLastLogin, uniqueUsername } from './users';
 
 export const OIDC_STATE_TTL_SEC = 600;
 export const OIDC_COOKIE_PATH = '/api/auth/oidc';
@@ -132,6 +132,16 @@ export function formatClearOidcStateCookie(secure: boolean): string {
   return formatOidcStateCookie('', 0, secure);
 }
 
+export function assertSafeOidcIssuer(issuer: string, allowLoopbackHttp: boolean): void {
+  assertSafeOutboundUrl(issuer, {
+    allowLoopbackHttp,
+    rejectQueryOrFragment: true,
+    errorCode: 'invalid_oidc_issuer',
+    status: 400,
+    label: 'OIDC issuer',
+  });
+}
+
 export async function discoverOidc(
   issuer: string,
   fetchImpl: FetchLike,
@@ -140,13 +150,7 @@ export async function discoverOidc(
   options?: { allowLoopbackHttp?: boolean },
 ): Promise<OidcDiscoveryDocument> {
   const allowLoopbackHttp = Boolean(options?.allowLoopbackHttp);
-  assertSafeOutboundUrl(issuer, {
-    allowLoopbackHttp,
-    rejectQueryOrFragment: true,
-    errorCode: 'invalid_oidc_issuer',
-    status: 400,
-    label: 'OIDC issuer',
-  });
+  assertSafeOidcIssuer(issuer, allowLoopbackHttp);
   const normalizedIssuer = issuer.trim().replace(/\/+$/, '');
   const discoveryUrl = `${normalizedIssuer}/.well-known/openid-configuration`;
   assertSafeOutboundUrl(discoveryUrl, {
@@ -607,11 +611,7 @@ export async function completeOidcBrowserCallback(
       mfaPending,
     });
 
-    let finalUser = user;
-    if (!mfaPending) {
-      await ctx.db.run('UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?', [now, now, user.id]);
-      finalUser = (await getUserById(ctx.db, user.id)) ?? user;
-    }
+    const finalUser = mfaPending ? user : await touchUserLastLogin(ctx.db, user, now);
 
     const safeTarget = validateOidcRedirect(st.redirect, input.publicOrigin, ctx.config.allowedOrigins);
     const redirectTo = mfaPending ? `/login?mfa=1&redirect=${encodeURIComponent(safeTarget)}` : safeTarget;
@@ -657,12 +657,8 @@ export async function upsertOidcUser(
     }
     // Only backfill email if missing and verified (and not owned by another user).
     let emailToSet = bySub.email;
-    if (!emailToSet && normalizedEmail && input.emailVerified) {
-      const collision = await db.first<{ id: string }>('SELECT id FROM users WHERE email = ? COLLATE NOCASE AND id != ?', [
-        normalizedEmail,
-        bySub.id,
-      ]);
-      if (!collision) emailToSet = normalizedEmail;
+    if (!emailToSet && normalizedEmail && input.emailVerified && !(await isEmailTaken(db, normalizedEmail, bySub.id))) {
+      emailToSet = normalizedEmail;
     }
     await db.run(
       `UPDATE users

@@ -6,6 +6,25 @@ import { backendSource, sourceProjects } from '../../scripts/lib/workspace.mts';
 import { API, type Project } from 'typescript/unstable/async';
 import * as ts from 'typescript/unstable/ast';
 
+function isExecutableScope(node: ts.Node) {
+  return (
+    ts.isBlock(node) ||
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isConstructorDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node) ||
+    ts.isForStatement(node) ||
+    ts.isForInStatement(node) ||
+    ts.isForOfStatement(node) ||
+    ts.isCatchClause(node)
+  );
+}
+
+// Skip declarations nested inside executable function/block bodies so local
+// variables, loop bindings and callbacks never masquerade as state symbols.
 function declarations(file: ts.SourceFile, name: string) {
   const matches: ts.Identifier[] = [];
   function visit(node: ts.Node) {
@@ -23,6 +42,7 @@ function declarations(file: ts.SourceFile, name: string) {
       node.name.text === name
     )
       matches.push(node.name);
+    if (isExecutableScope(node)) return;
     node.forEachChild(visit);
   }
   visit(file);

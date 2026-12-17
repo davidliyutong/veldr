@@ -162,7 +162,7 @@ export function PairPage() {
                   if (transition(step.request, { kind: 'cancelled' })) handleCancelPair();
                 }}
               >
-                {t('pair.cancel')}
+                {t('dialog.cancel')}
               </button>
             )}
           </div>

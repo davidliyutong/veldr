@@ -87,7 +87,7 @@ export function NotOpenPage() {
       actions={
         <IconButton
           icon={<RefreshCw className={state.loading ? 'spin' : undefined} aria-hidden />}
-          label={t('hubs.refresh')}
+          label={t('ui.refresh')}
           busy={state.loading}
           disabledReason={!connected ? notConnected() : state.loading ? 'running' : undefined}
           onPress={load}

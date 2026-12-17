@@ -157,7 +157,7 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
       { label: t('command.workspace.new'), icon: <FolderPlus />, run: () => void actions.movePaneToNewWorkspace(m, pane) },
     ],
   });
-  const close = commandItem('pane.close', target);
+  const close = paneCloseItem(m, pane);
   const adapted = leaf ? leafView(leaf) : undefined;
   if (adapted) {
     const own = viewEntries(m, leaf);
@@ -221,7 +221,7 @@ function terminalPaneEntries(m: string, pane: string | undefined): { arrange: Me
   return {
     arrange: [commandItem('pane.splitRight', target), commandItem('pane.splitDown', target)],
     program: programEntries(m, pane),
-    close: [commandItem('pane.close', target)],
+    close: [paneCloseItem(m, pane)],
   };
 }
 
@@ -411,6 +411,50 @@ export function moveTabsSubmenu(m: string, ws: string, keys: string[]): MenuEntr
   return ownedMenu(workspaceMoves(m, ws, [...keys]), selectedTabs(m, ws, keys));
 }
 
+// Guard a close menu item against session changes, restarted/reopened
+// terminals, membership changes and newly busy panes while the menu is open.
+function guardMenuClose(
+  targets: ReadonlyArray<readonly [m: string, read: () => { panes: string[]; ok?: boolean } | undefined]>,
+  item: MenuItem,
+): MenuItem {
+  if (item.disabled || !item.run) return item;
+  const checks = targets.map(([m, read]) => {
+    const initial = read();
+    return {
+      read,
+      navigation: captureNavigation(m),
+      valid: initial && initial.ok !== false ? guardClose(m, initial.panes) : () => false,
+    };
+  });
+  const run = item.run;
+  return {
+    ...item,
+    run() {
+      for (const c of checks) {
+        if (!c.navigation()) return;
+        const now = c.read();
+        if (!now || now.ok === false || !c.valid(now.panes)) return;
+      }
+      run();
+    },
+  };
+}
+
+function paneCloseItem(m: string, pane: string): MenuItem {
+  return guardMenuClose(
+    [
+      [
+        m,
+        () => {
+          const l = terms.layout(m);
+          return l && L.findLeaf(l, pane) ? { panes: [pane] } : undefined;
+        },
+      ],
+    ],
+    commandItem('pane.close', paneRef(m, pane)),
+  );
+}
+
 // A hold names the panes that would close when the menu opened. Recompute
 // the side of the anchor, but never extend that hold to new occupants.
 function closeItem(m: string, keys: string[], current: () => string[], item: MenuItem): MenuItem {
@@ -441,7 +485,7 @@ export function tabsMenu(m: string, ws: string, keys: string[]): MenuEntry[] {
     [
       { label: t('menu.moveToWorkspace'), icon: <ArrowRightLeft />, submenu: workspaceMoves(m, ws, [...keys]) },
       'sep',
-      commandItem('tab.close', tabRefs(m, ws, keys)),
+      guardMenuClose([[m, () => ({ panes: tabsPanes(m, keys) })]], commandItem('tab.close', tabRefs(m, ws, keys))),
     ],
     selectedTabs(m, ws, keys),
   );
@@ -518,7 +562,23 @@ export function workspacesMenu(keys: string[]): MenuEntry[] {
   const muted = by.every(([m, ids]) => ids.every((id) => terms.layout(m)!.workspaces.find((w) => w.id === id)?.muted));
   // Those of machines with a layout, which the items count.
   const targets = by.flatMap(([m, ids]) => ids.map((ws): ObjectRef => ({ kind: 'workspace', m, ws })));
-  return [commandItem(muted ? 'workspace.unmute' : 'workspace.mute', targets), 'sep', commandItem('workspace.close', targets)];
+  return [
+    commandItem(muted ? 'workspace.unmute' : 'workspace.mute', targets),
+    'sep',
+    guardMenuClose(
+      by.map(([m, ids]) => [
+        m,
+        () => {
+          const l = terms.layout(m);
+          if (!l) return undefined;
+          const list = ids.map((id) => l.workspaces.find((w) => w.id === id));
+          if (list.some((w) => !w)) return undefined;
+          return { panes: list.flatMap((w) => w!.tabs.flatMap(L.tabPanes)) };
+        },
+      ]),
+      commandItem('workspace.close', targets),
+    ),
+  ];
 }
 
 /** A tab's menu: rename, new tab, move left or right or to another workspace, close. */
@@ -572,7 +632,19 @@ export function tabMenu(m: string, ws: string, index: number): MenuEntry[] {
         },
       },
       'sep',
-      commandItem('tab.close', target),
+      guardMenuClose(
+        [
+          [
+            m,
+            () => {
+              const now = resolve();
+              const tab = now === undefined ? undefined : workspaceOf(m, ws)?.tabs[now];
+              return tab ? { panes: L.tabPanes(tab) } : undefined;
+            },
+          ],
+        ],
+        commandItem('tab.close', target),
+      ),
       // Closing several tabs is held while that ends terminals.
       beside('others', commandItem('tab.closeOthers', target)),
       beside('right', commandItem('tab.closeRight', target)),
@@ -609,6 +681,8 @@ export function workspaceMenu(m: string, ws: string): MenuEntry[] {
       const now = l.workspaces.findIndex((w) => w.id === ws);
       return now < 0 ? l : L.moveWorkspace(l, ws, now + by);
     });
+  const otherIds = layout.workspaces.filter((w) => w.id !== ws).map((w) => w.id);
+  const sameOthers = L.capturePanes(otherIds);
   return [
     commandItem('workspace.edit', target),
     commandItem(layout.workspaces[i]?.muted ? 'workspace.unmute' : 'workspace.mute', target),
@@ -619,9 +693,33 @@ export function workspaceMenu(m: string, ws: string): MenuEntry[] {
     { label: t('menu.moveUp'), icon: <ArrowUp />, ...unless(i <= 0, because('menu.disabled.first')), run: move(-1) },
     { label: t('menu.moveDown'), icon: <ArrowDown />, ...unless(i < 0 || i >= n - 1, because('menu.disabled.last')), run: move(1) },
     'sep',
-    commandItem('workspace.close', target),
+    guardMenuClose(
+      [
+        [
+          m,
+          () => {
+            const w = workspaceOf(m, ws);
+            return w ? { panes: w.tabs.flatMap(L.tabPanes) } : undefined;
+          },
+        ],
+      ],
+      commandItem('workspace.close', target),
+    ),
     // Held while closing the others ends terminals.
-    commandItem('workspace.closeOthers', target),
+    guardMenuClose(
+      [
+        [
+          m,
+          () => {
+            const l = terms.layout(m);
+            if (!l?.workspaces.some((w) => w.id === ws)) return undefined;
+            const others = l.workspaces.filter((w) => w.id !== ws);
+            return { panes: others.flatMap((w) => w.tabs.flatMap(L.tabPanes)), ok: sameOthers(others.map((w) => w.id)) };
+          },
+        ],
+      ],
+      commandItem('workspace.closeOthers', target),
+    ),
   ];
 }
 

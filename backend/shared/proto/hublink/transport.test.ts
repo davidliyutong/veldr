@@ -8,7 +8,7 @@ import { extended } from '../../testdata/extended';
 import { ByteStreamFramer, FramingError, byteStreamTransport, encodeLengthPrefixed } from './framing';
 import { createMemoryTransportPair } from './memory';
 import { DIAL_RELAY_MAGIC, canUseSocketOwner, connectSocket, isSocketOwnerOp, listenSocket } from './socket';
-import { remoteDialCommand, shQuote, sshControlArgs, sshDialArgs, sshTransport } from './ssh';
+import { remoteDialCommand, remoteHubCommand, shQuote, sshControlArgs, sshDialArgs, sshHubArgs, sshTransport } from './ssh';
 import { stdioTransport } from './stdio';
 import { MIN_MAX_MESSAGE, isSinglePipe, firstControl } from './transport';
 
@@ -235,9 +235,17 @@ describe('L0 ssh transport', () => {
     expect(remoteDialCommand({ bin: 'custom-bin' })).toContain(`exec 'custom-bin' dial`);
     expect(remoteDialCommand({ bin: 'custom-bin' })).not.toContain('--instance');
 
-    // Rejects invalid target / instance
+    // Shared hub subcommand builder covers both `dial` and `pair`
+    expect(remoteHubCommand('pair', { bin: 'custom-bin', instance: 'lab-1' })).toContain(`exec 'custom-bin' pair --instance 'lab-1'`);
+    const pairArgs = sshHubArgs('pair', { target: 'dev@box.example', instance: 'lab-1', controlDir: '/tmp/ctl' });
+    expect(pairArgs.slice(0, -1)).toEqual(args.slice(0, -1));
+    expect(pairArgs.at(-1)).toContain('pair --instance');
+
+    // Rejects invalid target / instance / bin
     expect(() => sshDialArgs({ target: 'bad\nhost' })).toThrow();
+    expect(() => sshHubArgs('pair', { target: 'bad\nhost' })).toThrow();
     expect(() => remoteDialCommand({ instance: 'BAD_INST' })).toThrow();
+    expect(() => remoteHubCommand('pair', { bin: 'bad\nbin' })).toThrow();
     expect(shQuote("a'b")).toBe(`'a'"'"'b'`);
   });
 

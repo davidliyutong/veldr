@@ -98,10 +98,10 @@ describe('the vault socket', () => {
     expect(
       vaultRefusal([
         { ok: false, code: 'busy' },
-        { ok: false, code: 'denied' },
+        { ok: false, code: 'vault_locked' },
         { ok: false, code: 'unavailable' },
       ]).code,
-    ).toBe('denied');
+    ).toBe('vault_locked');
     expect(vaultRefusal([]).code).toBe('unavailable');
     expect(
       mergeLists({ ok: true, variables: [{ name: 'A', description: 'first' }] }, { ok: true, variables: [{ name: 'A', description: 'x' }] })

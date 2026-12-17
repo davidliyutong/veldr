@@ -16,6 +16,7 @@ import { pluginAgentContext } from '@host/registry';
 import { t } from '@host/i18n';
 import { listDir, readFileHead } from '@host/files';
 import { terminalTitle } from '@host/machine';
+import { fenced } from '@workspace/text/markdown';
 import type { ObjectKind, ObjectRef, ObjectRefOf } from '@workspace/ui/objects';
 import { paneHandle } from '@workspace/terminal/panes';
 import { useStore } from '@host/windowState';
@@ -41,14 +42,6 @@ export const machineName = (m: string): string => useStore.getState().machines[m
  * when that is not the agent's. */
 export function at(what: string, m: string, target: string): string {
   return m && m !== target ? t('basket.context.at', { what, machine: machineName(m) }) : what;
-}
-
-/** Text in a fence longer than any run of backticks it holds. */
-export function fenced(text: string, lang = ''): string {
-  let longest = 2;
-  for (const run of text.match(/`{3,}/g) ?? []) longest = Math.max(longest, run.length);
-  const fence = '`'.repeat(longest + 1);
-  return `${fence}${lang}\n${text.replace(/\n+$/, '')}\n${fence}`;
 }
 
 /** A size for people: 64 KB. */

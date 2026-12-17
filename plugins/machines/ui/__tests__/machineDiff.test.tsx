@@ -13,11 +13,11 @@ import { withTestRoot } from '@test/teardown';
 
 import { useMenu, type MenuItem } from '@workspace/ui/contextMenu';
 import { useDialog } from '@workspace/ui/dialogState';
-import type { MachineState } from '@host/machine';
 import { MachineDiffPage } from '../MachineDiff';
 import { t } from '@host/i18n';
 import { useSettings, type SettingDef } from '@host/settings';
 import { useStore } from '../../../../renderer/src/state/store';
+import { readyMachine, seedMachines } from '@test/hub';
 
 const defs: SettingDef[] = [
   { key: 'history.capture', type: 'bool', default: false, scope: 'machine', section: 'history', order: 1 },
@@ -41,13 +41,11 @@ beforeEach(() => {
     }),
   );
   useStore.setState({ connected: true });
-  useStore
-    .getState()
-    .setMachines([
-      { id: 'a', label: 'nus-ws-0', kind: 'ssh', status: 'ready' } as unknown as MachineState,
-      { id: 'b', label: 'nus-ws-1', kind: 'ssh', status: 'ready' } as unknown as MachineState,
-      { id: 'c', label: 'robot-0', kind: 'ssh', status: 'ready' } as unknown as MachineState,
-    ]);
+  seedMachines([
+    readyMachine('a', { label: 'nus-ws-0' }),
+    readyMachine('b', { label: 'nus-ws-1' }),
+    readyMachine('c', { label: 'robot-0' }),
+  ]);
   useSettings.setState({
     loaded: true,
     defs,

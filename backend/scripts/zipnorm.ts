@@ -4,10 +4,11 @@
 // VSIX the hub's executable embeds; scripts/build.sh).
 //
 //   bun backend/scripts/zipnorm.ts FILE
-import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { buffer } from 'node:stream/consumers';
 import { fromBufferPromise } from 'yauzl';
 import { ZipFile } from 'yazl';
+import { runScriptMain, writeFileAtomic } from './script-utils.ts';
 
 /** The time every entry gets: the DOS date's epoch, whatever the time zone. */
 const EPOCH = new Date(1980, 0, 1, 0, 0, 0);
@@ -65,17 +66,11 @@ if (import.meta.main) {
     console.error('usage: bun backend/scripts/zipnorm.ts FILE');
     process.exit(2);
   }
-  try {
-    const out = await normalize(readFileSync(file));
-    const tmp = `${file}.${process.pid}.tmp`;
-    try {
-      writeFileSync(tmp, out, { mode: 0o644 });
-      renameSync(tmp, file);
-    } finally {
-      rmSync(tmp, { force: true });
-    }
-  } catch (e) {
-    console.error(`zipnorm: ${(e as Error).message}`);
-    process.exit(1);
-  }
+  await runScriptMain(
+    async () => {
+      const out = await normalize(readFileSync(file));
+      writeFileAtomic(file, out, 0o644);
+    },
+    { prefix: 'zipnorm' },
+  );
 }

@@ -12,7 +12,7 @@ import { withTransfers } from '@test/transfers';
 import { answerConfirm } from '@test/dialog';
 import { FakeUpload } from '@test/upload';
 
-withTransfers();
+const transfers = withTransfers();
 
 vi.mock('../../../../renderer/src/lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 vi.mock('../../../../renderer/src/editor/monaco', () => ({ createEditor: vi.fn(), loadMonaco: vi.fn() }));
@@ -21,7 +21,6 @@ import { act } from 'react';
 import { useStore } from '../../../../renderer/src/state/store';
 import type { MachineState } from '@host/machine';
 import { pathRef, type ObjectRef } from '@workspace/ui/objects';
-import { useTransfers } from '../../../transfers/ui/uploads';
 import { endObjectDrag, startObjectDrag, type DragOffer } from '@workspace/ui/objectTransfer';
 import { hideDropHint } from '@workspace/ui/DropTarget';
 import { copyAcross, explorerDropVerdict, paste } from '../ops';
@@ -204,6 +203,64 @@ describe('copying from another machine', () => {
     expect(directCopies.map((c) => c.fromPath)).toEqual(['/data/fail.txt', '/data/log.txt', '/data/fail.txt']);
   });
 
+  it('merges a remote folder when a destination subdirectory conflicts with a file and keeps the cut intact', async () => {
+    there = { '/r/run': true, '/r/run/out': false };
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      const url = new URL(input, 'http://x');
+      if (url.pathname === '/api/m/m/p/files/mkdirs') {
+        const body = JSON.parse(String(init?.body)) as { paths: string[] };
+        const failed: Record<string, string> = {};
+        const paths: string[] = [];
+        for (const p of body.paths) {
+          if (p === '/r/run/out') failed[p] = 'exists';
+          else {
+            there[p] = true;
+            paths.push(p);
+          }
+        }
+        return json({ paths, failed });
+      }
+      return origFetch(input, init);
+    });
+    const cut = { m: 'gpu', paths: ['/data/run'], cut: true };
+    setClipboard(cut);
+    const pending = paste('m', '/r');
+    await answerConfirm(); // Replace (merge) /r/run
+    await pending;
+    // Blocked subdir file /r/run/out/b.png is NOT sent; sibling /r/run/a.csv still copies.
+    expect(directCopies.map((c) => c.path)).toEqual(['/r/run/a.csv']);
+    expect(transfers.errors).toHaveLength(1);
+    // Incomplete merge never clears the cut clipboard.
+    expect(useFileClipboard.getState()).toEqual(cut);
+  });
+
+  it('retains the cut clipboard and reports an error when an empty subdirectory fails during merge', async () => {
+    GPU['/data/empty-merge'] = [{ name: 'blocked', is_dir: true, size: 0 }];
+    GPU['/data/empty-merge/blocked'] = [];
+    there = { '/r/empty-merge': true, '/r/empty-merge/blocked': false };
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      const url = new URL(input, 'http://x');
+      if (url.pathname === '/api/m/m/p/files/mkdirs') {
+        return json({ paths: [], failed: { '/r/empty-merge/blocked': 'exists' } });
+      }
+      return origFetch(input, init);
+    });
+    try {
+      const cut = { m: 'gpu', paths: ['/data/empty-merge'], cut: true };
+      setClipboard(cut);
+      const pending = paste('m', '/r');
+      await answerConfirm(); // Replace (merge)
+      await pending;
+      expect(useFileClipboard.getState()).toEqual(cut);
+      expect(toasts()).toContain('That name is taken.');
+    } finally {
+      delete GPU['/data/empty-merge'];
+      delete GPU['/data/empty-merge/blocked'];
+    }
+  });
+
   it('copies files and folders directly on the hub without reading bytes through the page', async () => {
     const copy = () => copyAcross('gpu', ['/data/run', '/data/log.txt'], 'm', '/r');
     const { machines, setMachines } = useStore.getState();
@@ -228,11 +285,11 @@ describe('copying from another machine', () => {
     expect(directCopies).toEqual([copied('run/out/b.png', 3), copied('run/a.csv', 2), copied('log.txt', 4)]);
     expect(uploads()).toEqual([]);
     expect(reads).toEqual([]);
-    const done = useTransfers.getState().history.map((x) => [x.name, x.m, x.status]);
-    expect(done).toEqual([
-      ['log.txt', 'm', 'done'],
-      ['run', 'm', 'done'],
+    expect(transfers.placed.map((x) => [x.name, x.m, x.dir, x.path, x.sizes])).toEqual([
+      ['run', 'm', '/r', '/r/run', [3, 2]],
+      ['log.txt', 'm', '/r', undefined, [4]],
     ]);
+    expect(transfers.errors).toEqual([]);
     expect(toasts()).toContain('Copying 3 file(s) from gpu into /r on box…');
   });
 

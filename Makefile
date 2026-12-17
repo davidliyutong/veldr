@@ -41,7 +41,7 @@ native:
 native-test:
 	native/build.sh test
 
-# Runs every standard unit test suite (backend, web, desktop, site, mobile)
+# Runs every standard unit test suite (backend, packages, web, desktop, site, mobile)
 # without stopping at the first failure, printing a summary table and failure
 # digest at the end. Pass TEST_ARGS='--suites ...' or TEST_ARGS='--retry 1'.
 test:

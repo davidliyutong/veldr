@@ -19,7 +19,6 @@ import {
 } from '@workspace/desktop-contract';
 import { hasMessage, t, type MessageKey } from '../../i18n';
 import { codeText } from '../../lib/api';
-import { confirmDialog } from '@workspace/ui/dialogState';
 import { openMenu, openMenuAt, type MenuEntry } from '@workspace/ui/contextMenu';
 import {
   Badge,
@@ -38,9 +37,10 @@ import {
 import { IconButtonSize } from '@workspace/ui/IconButton';
 import { useSecondTick } from '@workspace/ui/scheduler';
 import { useHubList } from './hubList';
+import { hubDisplayName, removePairedHub } from './hubOps';
 import './hubs.css';
 
-export { useHubList };
+export { hubDisplayName, removePairedHub, useHubList };
 
 /** What a hub's connection state means to the user (ui/status.ts): an
  * unreachable hub is offline, not an error; what the user must act on
@@ -206,25 +206,9 @@ export function HubSwitcher() {
     }
   };
 
-  const onRemove = async (hubId: string, name: string) => {
+  const onRemove = (hub: PairedHubSummary) => {
     if (busyId) return;
-    // Pairing again needs a new code an administrator approves.
-    if (
-      !(await confirmDialog({
-        title: t('hubs.removeTitle', { hub: name }),
-        message: t('hubs.removeMessage'),
-        confirm: t('hubs.remove'),
-        danger: true,
-      }))
-    )
-      return;
-    setBusyId(hubId);
-    try {
-      await host().hubs.remove(hubId);
-      await refresh();
-    } finally {
-      setBusyId(null);
-    }
+    return removePairedHub(hub, { refresh, onBusyChange: setBusyId });
   };
 
   /** A paired hub's menu (its row's right click and "⋯"): switch to it,
@@ -234,7 +218,7 @@ export function HubSwitcher() {
       catalogError,
       busy: busyId !== null,
       notify: () => void onToggleNotifications(hub),
-      remove: () => void onRemove(hub.id, hub.name || hub.id),
+      remove: () => void onRemove(hub),
     });
     if (catalogError || !hub.supportedAddress) return actions;
     const busy = busyId !== null ? { disabled: true, disabledReason: 'running' as const } : {};

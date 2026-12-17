@@ -3,8 +3,7 @@
 // user's processes), and each request is asked of every hub of the
 // agent's sessions over a stream with op vault, the process chain behind
 // it in the header, as the kernel names it (the request's own claims about
-// its client are not trusted). Values live in the hubs' vaults, and the
-// user may answer on any of them.
+// its client are not trusted). Values live in the hubs' vaults.
 import type { Socket } from 'node:net';
 import { posix } from 'node:path';
 import { Reader } from '../../../backend/shared/lib/streamio.ts';
@@ -204,10 +203,9 @@ export function mergeLists(list: VaultResponse | null, resp: VaultResponse): Vau
   return list;
 }
 
-/** Refusals ranked: the user's own answer first, then what the user can
- * change, then what the request got wrong, then a hub that could not
- * answer. */
-const REFUSAL_ORDER = ['denied', 'vault_locked', 'inject_only', 'not_found', 'busy', 'bad_request'];
+/** Refusals ranked: what the user can unlock first, then what the request got
+ * wrong, then a hub that could not answer. */
+const REFUSAL_ORDER = ['vault_locked', 'not_found', 'busy', 'bad_request'];
 
 /** The refusal of a request every hub refused. */
 export function vaultRefusal(refusals: VaultResponse[]): VaultResponse {

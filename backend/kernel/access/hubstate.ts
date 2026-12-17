@@ -20,6 +20,36 @@ const HUB_SECRET_FILES: ReadonlySet<string> = new Set([
 
 const CASE_INSENSITIVE = process.platform === 'darwin' || process.platform === 'win32';
 const MAX_SYMLINK_HOPS = 40;
+const STAGED_HEX_RE = /^[0-9a-f]{12}$/;
+
+/** Whether name is a canonical hub secret file or a createTemp staged copy
+ * (.<secret>-<12 hex chars>) of one. */
+function isSecretFilename(name: string): boolean {
+  const norm = CASE_INSENSITIVE ? name.toLowerCase() : name;
+  if (HUB_SECRET_FILES.has(norm)) return true;
+  if (!norm.startsWith('.') || norm.length <= 14) return false;
+  const dash = norm.length - 13;
+  if (norm[dash] !== '-') return false;
+  return STAGED_HEX_RE.test(norm.slice(dash + 1)) && HUB_SECRET_FILES.has(norm.slice(1, dash));
+}
+
+function secretGlobs(secret: string): readonly [string, string] {
+  return [secret, `.${secret}-*`];
+}
+
+function dirHasSecretFile(dir: string): boolean {
+  try {
+    for (const name of readdirSync(dir)) {
+      if (isSecretFilename(name)) return true;
+    }
+    return false;
+  } catch {
+    for (const secret of HUB_SECRET_FILES) {
+      if (identity(join(dir, secret), true) !== null) return true;
+    }
+    return false;
+  }
+}
 
 type FileID = string;
 const idOf = (st: BigIntStats): FileID => `${st.dev}:${st.ino}`;
@@ -139,10 +169,13 @@ interface DirFacts {
   id: FileID | null;
   /** The identities of dir's direct entries (hard links), read when first asked. */
   entries(): ReadonlySet<FileID>;
+  /** The identities of dir's secret files and their staged copies, read when first asked. */
+  secretIds(): ReadonlySet<FileID>;
 }
 
 function factsOf(dir: string): DirFacts {
   let entries: Set<FileID> | undefined;
+  let secretIds: Set<FileID> | undefined;
   return {
     dir,
     real: realDir(dir),
@@ -160,6 +193,29 @@ function factsOf(dir: string): DirFacts {
         }
       }
       return entries;
+    },
+    secretIds() {
+      if (!secretIds) {
+        secretIds = new Set();
+        let listed = false;
+        try {
+          for (const name of readdirSync(dir)) {
+            if (!isSecretFilename(name)) continue;
+            const id = identity(join(dir, name), true);
+            if (id !== null) secretIds.add(id);
+          }
+          listed = true;
+        } catch {
+          // dir may not exist or cannot be listed
+        }
+        if (!listed) {
+          for (const secret of HUB_SECRET_FILES) {
+            const id = identity(join(dir, secret), true);
+            if (id !== null) secretIds.add(id);
+          }
+        }
+      }
+      return secretIds;
     },
   };
 }
@@ -186,24 +242,14 @@ function reaches(r: Resolved, f: DirFacts): boolean {
 
 function isSecret(r: Resolved, f: DirFacts): boolean {
   if (r.followed === null) return true;
-  const targetId = identity(r.followed, true);
-  for (const secret of HUB_SECRET_FILES) {
-    const expected = join(f.dir, secret);
-    const expectedReal = join(f.real, secret);
-    if (
-      samePath(r.noFollow, expected) ||
-      samePath(r.noFollow, expectedReal) ||
-      samePath(r.followed, expected) ||
-      samePath(r.followed, expectedReal)
-    ) {
+  for (const cand of [r.noFollow, r.followed]) {
+    const parent = dirname(cand);
+    if ((samePath(parent, f.dir) || samePath(parent, f.real)) && isSecretFilename(basename(cand))) {
       return true;
     }
-    if (targetId !== null) {
-      const secretId = identity(expected, true);
-      if (secretId !== null && secretId === targetId) return true;
-    }
   }
-  return false;
+  const targetId = identity(r.followed, true);
+  return targetId !== null && f.secretIds().has(targetId);
 }
 
 /** Whether abs reaches dir or anything inside dir, by normalized name,
@@ -339,11 +385,7 @@ export function isLocalHubPathDenied(o: HubFileGuardInput): boolean {
       if (o.action === HubFileAction.Upload && isNewUpload(abs, uploadDir, dataDirs)) continue;
       for (const dir of dataDirs) {
         // A directory download archives every descendant on the node.
-        if (o.action === HubFileAction.Download && containsDir(abs, dir)) {
-          for (const secret of HUB_SECRET_FILES) {
-            if (identity(join(dir, secret), true) !== null) return true;
-          }
-        }
+        if (o.action === HubFileAction.Download && containsDir(abs, dir) && dirHasSecretFile(dir)) return true;
         // Generic upload (fs.write) bypasses machine/guard.ts, so block
         // uploading into the hub state directory.
         if (o.action === HubFileAction.Upload && reachesDir(abs, dir)) return true;
@@ -419,7 +461,9 @@ export function hubStateExcludes(o: HubReadScope & { dir: string }): string[] | 
           if (!withinPath(dir, top)) continue;
           const rel = samePath(dir, top) ? '' : dir.slice(top === '/' ? 1 : top.length + 1);
           if (rel && !PLAIN_REL.test(rel)) return undefined;
-          for (const secret of HUB_SECRET_FILES) out.add(`/${rel ? `${rel}/` : ''}${secret}`);
+          for (const secret of HUB_SECRET_FILES) {
+            for (const pattern of secretGlobs(secret)) out.add(`/${rel ? `${rel}/` : ''}${pattern}`);
+          }
         }
       }
     }

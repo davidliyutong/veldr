@@ -1,7 +1,7 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowRightLeft, BellOff, ChevronDown, Columns2, List, PanelLeft, Pin, Plus, Settings, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
-import { LayoutNotice } from './LayoutNotice';
+import { WorkspaceBanners } from '../workbench/workspaceBanners';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import * as L from '../core/layout';
@@ -480,6 +480,14 @@ const TabItem = memo(function TabItem({
   const about = [tb.name && tb.name !== title ? `${tb.name} · ${title}` : title, count > 1 && t('workspace.paneCount', { n: count })]
     .filter(Boolean)
     .join(' · ');
+  // Resolve the tab by its pane set at interaction time so a reorder before
+  // React commits cannot target whichever tab moved into the old index.
+  const liveTab = () => {
+    const matches = L.capturePanes(L.tabPanes(tb));
+    const tabs = terms.layout(m)?.workspaces.find((ws) => ws.id === wsId)?.tabs;
+    const at = tabs?.findIndex((t) => matches(L.tabPanes(t))) ?? -1;
+    return at >= 0 && tabs ? { index: at, tab: tabs[at] } : undefined;
+  };
   return (
     <Tooltip content={about} placement="bottom">
       <div
@@ -518,11 +526,17 @@ const TabItem = memo(function TabItem({
         onAuxClick={(e) => {
           if (e.button !== 1 || editing || tb.pinned) return;
           e.preventDefault();
-          void actions.closeTab(m, wsId, index);
+          const live = liveTab();
+          if (!live || live.tab.pinned) return;
+          void actions.closeTab(m, wsId, live.index);
         }}
         // A middle click's scrolling is not started either.
         onMouseDown={selectPress}
-        onContextMenu={(e) => !editing && openMenu(e, tabMenuFor(m, wsId, index, key))}
+        onContextMenu={(e) => {
+          if (editing) return;
+          const live = liveTab();
+          if (live) openMenu(e, tabMenuFor(m, wsId, live.index, tabId(live.tab)));
+        }}
         aria-label={tb.name ? name : t('workspace.tabNumber', { n: index + 1, title: spoken })}
         data-tab={index}
         data-tab-pane={tb.focused}
@@ -598,7 +612,8 @@ const TabItem = memo(function TabItem({
                 // Its own tab alone, also one of several selected (the rest
                 // stay selected): the menu's Close N Tabs and Delete close
                 // them all.
-                void actions.closeTab(m, wsId, index);
+                const live = liveTab();
+                if (live) void actions.closeTab(m, wsId, live.index);
               }}
             >
               <X />
@@ -765,7 +780,7 @@ export const Workspace = memo(function Workspace() {
         }
       />
       <RemoteHubNotice />
-      <LayoutNotice />
+      <WorkspaceBanners />
       <TabSwitcher m={m} ws={ws} />
       <div ref={body} {...region} className="workspace-body">
         {/* The settings tab lies over the layout's tab, which stays mounted

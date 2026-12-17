@@ -12,35 +12,31 @@ import { installProgramMenu } from '../../../../plugins/terminals/ui/programMenu
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useAccess } from '../../platform/access';
-import { FakeHub, settle } from '../fakeTerms';
+import { FakeHub, readyMachine, seedMachines, settle } from '../fakeTerms';
+import { layoutOf, termTab, viewTab, workspaceOf } from '../layoutFixtures';
 import { answerConfirm } from '../answerDialog';
 import { actions, closeCount, confirmBulkClose, holdFor, lostText } from '../../actions';
+import '../../commands/commands';
 import { rememberClosed, resetClosed } from '../../workbench/closedPanes';
 import { useDialog } from '@workspace/ui/dialogState';
 import { resetDismissed } from '../../state/dismissedAttention';
-import type { MachineState } from '../../lib/machine';
 import { machineMenu } from '../../plugin-host/machineSidebar';
+import { paneMenu, tabMenu, tabsMenu, workspaceMenu } from '../../commands/menus';
 import { isItem, type MenuEntry } from '@workspace/ui/contextMenu';
 import { TOAST_PAUSE_MAX, pauseToasts, resumeToasts, useStore } from '../../state/store';
 import { useSettings } from '../../core/settings';
 import { t } from '../../i18n';
 import * as L from '../../core/layout';
 
-const tab = (terminal: string, name: string): L.Tab => ({ root: { terminal }, focused: terminal, name });
-const layout = (): L.Layout => ({
-  version: 2,
-  workspaces: [
-    { id: 'w1w1w1w1', name: 'one', cwd: '/src', tabs: [tab('p1', 'a'), tab('p2', 'b'), tab('p3', 'c')], selected: 0 },
-    {
-      id: 'w2w2w2w2',
-      name: 'two',
-      cwd: '',
-      tabs: [{ root: { view: { id: 'v1', plugin: 'none', kind: 'k' } } as L.Node, focused: 'view:v1', name: 'v' }],
-      selected: 0,
-    },
-  ],
-  selected: 0,
-});
+const layout = (): L.Layout =>
+  layoutOf([
+    workspaceOf([termTab('p1', { name: 'a' }), termTab('p2', { name: 'b' }), termTab('p3', { name: 'c' })], {
+      id: 'w1w1w1w1',
+      name: 'one',
+      cwd: '/src',
+    }),
+    workspaceOf([viewTab({ id: 'v1', plugin: 'none', kind: 'k' }, { name: 'v' })], { id: 'w2w2w2w2', name: 'two' }),
+  ]);
 
 let hub: FakeHub;
 const tabNames = (ws = 0) => hub.layout('m')!.workspaces[ws]?.tabs.map((t) => t.name);
@@ -67,9 +63,7 @@ beforeEach(async () => {
     layout(),
   );
   hub.install();
-  const s = useStore.getState();
-  s.setMachines([{ id: 'm', label: 'm', kind: 'local', status: 'ready' } as unknown as MachineState]);
-  s.selectMachine('m');
+  seedMachines([readyMachine('m', { kind: 'local' })], 'm');
   hub.model.subscribe('m');
   await settle();
 });
@@ -358,6 +352,146 @@ describe('close identity', () => {
     hub.event('m', 'labels', 'p1', { labels: { closing: String(hub.model.closingAt('m', 'p1')) } });
     await vi.advanceTimersByTimeAsync(1100);
     expect(find(machineMenu('m'), 'Other Terminals')?.label).toBe('Other Terminals (2)');
+  });
+  it('closes original tab and workspace identities after reorder in bulk close and open menus', async () => {
+    // Bulk close confirmation survives tab reorder and closes only the confirmed identities.
+    const bulk = actions.closeTabs('m', ['p1', 'p3']);
+    await settle();
+    hub.model.mutate('m', (l) => L.moveTab(L.moveTab(l, 'w1w1w1w1', 0, 2), 'w1w1w1w1', 1, 2));
+    expect(tabNames()).toEqual(['b', 'a', 'c']);
+    await answerConfirm();
+    await bulk;
+    await settle();
+    expect(tabNames()).toEqual(['b']);
+    expect(hub.model.closingAt('m', 'p2')).toBeUndefined();
+
+    // Undo restores a and c at their closed positions, then an open tabMenu('Close Tab') follows tab 'a' across a reorder.
+    actions.undoClose();
+    await settle();
+    expect(tabNames()).toEqual(['b', 'a', 'c']);
+    const menuForA = tabMenu('m', 'w1w1w1w1', 1);
+    hub.model.mutate('m', (l) => L.moveTab(l, 'w1w1w1w1', 2, 0));
+    expect(tabNames()).toEqual(['c', 'b', 'a']);
+    find(menuForA, 'Close Tab')!.run!();
+    await settle();
+    expect(tabNames()).toEqual(['c', 'b']);
+    expect(hub.model.closingAt('m', 'p3')).toBeUndefined();
+
+    // Open workspaceMenu('Close Workspace') closes 'two' by id even after workspaces swap order.
+    const wsMenuForTwo = workspaceMenu('m', 'w2w2w2w2');
+    hub.model.mutate('m', (l) => L.moveWorkspace(l, 'w2w2w2w2', 0));
+    expect(hub.layout('m')!.workspaces.map((w) => w.name)).toEqual(['two', 'one']);
+    find(wsMenuForTwo, 'Close Workspace')!.run!();
+    await settle();
+    expect(hub.layout('m')!.workspaces.map((w) => w.name)).toEqual(['one']);
+  });
+  it.each(['restarted', 'recreated', 'snapshot'])(
+    'invalidates a pending close confirmation on %s even when pid and created_ms are reused',
+    async (change) => {
+      const closing = actions.closeTab('m', 'w1w1w1w1', 1);
+      await settle();
+      if (change === 'restarted') {
+        hub.event('m', 'restarted', 'p2', FakeHub.term('p2', { cwd: '/src', agent: 'claude', agent_status: 'working' }));
+      } else if (change === 'recreated') {
+        // Terminal removed, recreated with the same address/pid/created_ms, and reopened in the workspace.
+        hub.event('m', 'removed', 'p2');
+        hub.event('m', 'created', 'p2', FakeHub.term('p2', { cwd: '/src', agent: 'claude', agent_status: 'working' }));
+        hub.model.mutate('m', (l) => L.openTerminal(l, 'p2', 'w1w1w1w1'));
+      } else {
+        // Missed-events snapshot on the same connection repeating every record and layout.
+        hub.push({ t: 'snapshot', m: 'm', terminals: hub.machines.get('m')!.terminals });
+      }
+      await settle();
+      await answerConfirm();
+      await closing;
+      await settle();
+      expect(L.workspaceTerminals(hub.layout('m')!.workspaces[0])).toContain('p2');
+      expect(hub.model.closingAt('m', 'p2')).toBeUndefined();
+      expect(hub.calls.filter((c) => c.method === 'terminal.label' || c.method === 'terminal.kill')).toHaveLength(0);
+    },
+  );
+  it('invalidates open pane, tab, multi-tab and workspace close menus when a terminal restarts or a workspace is added', async () => {
+    const closePaneItem = find(paneMenu('m', 'p1'), 'Close Pane')!;
+    const closeTabItem = find(tabMenu('m', 'w1w1w1w1', 0), 'Close Tab')!;
+    const closeTabsItem = find(tabsMenu('m', 'w1w1w1w1', ['p1', 'p3']), 'Close 2 Tabs')!;
+    const closeOtherWsItem = find(workspaceMenu('m', 'w2w2w2w2'), 'Close Other Workspaces')!;
+    // Same address, same pid, same created_ms restart invalidates every open close menu for p1.
+    hub.event('m', 'restarted', 'p1', FakeHub.term('p1', { cwd: '/src', foreground: { pid: 1, name: 'zsh', cwd: '/src' } }));
+    await settle();
+    closePaneItem.run!();
+    closeTabItem.run!();
+    closeTabsItem.run!();
+    closeOtherWsItem.run!();
+    await settle();
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(tabNames()).toEqual(['a', 'b', 'c']);
+    expect(hub.layout('m')!.workspaces.map((w) => w.name)).toEqual(['one', 'two']);
+    expect(hub.calls.filter((c) => c.method === 'terminal.label' || c.method === 'terminal.kill')).toHaveLength(0);
+
+    // Adding a third workspace invalidates an open Close Other Workspaces hold.
+    const staleCloseOthers = find(workspaceMenu('m', 'w1w1w1w1'), 'Close Other Workspaces')!;
+    hub.model.mutate('m', (l) => L.createWorkspace(l, 'w3w3w3w3', 'three'));
+    await settle();
+    staleCloseOthers.run!();
+    await settle();
+    expect(hub.layout('m')!.workspaces.map((w) => w.name)).toEqual(['one', 'two', 'three']);
+  });
+  it.each(['stale-version', 'partial'])('invalidates a pending close confirmation when a %s layout reply arrives late', async (kind) => {
+    const closing = actions.closeTab('m', 'w1w1w1w1', 1);
+    await settle();
+    const pendingReads: unknown[] = [];
+    const handle = hub.handle.bind(hub);
+    hub.handle = (msg) => {
+      if (msg.t === 'call' && msg.method === 'doc.get') pendingReads.push(msg.rid);
+      else handle(msg);
+    };
+    const fm = hub.machines.get('m')!;
+    const oldVersion = fm.version;
+    const oldLayout = structuredClone(fm.layout);
+    fm.version++;
+    hub.event('m', 'doc', '', { name: 'layout', version: fm.version });
+    await settle();
+    expect(pendingReads).toHaveLength(1);
+    if (kind === 'stale-version') {
+      // Older layout revision arrives late while the client expects fm.version.
+      hub.push({ t: 'res', rid: pendingReads[0], result: { name: 'layout', version: oldVersion, value: oldLayout } });
+    } else {
+      // Lossy/partial layout document arrives for the new version.
+      hub.push({
+        t: 'res',
+        rid: pendingReads[0],
+        result: {
+          name: 'layout',
+          version: fm.version,
+          value: { version: 2, workspaces: [{ id: 'w1w1w1w1', tabs: [termTab('p2'), null] }] },
+        },
+      });
+    }
+    await settle();
+    const setsBefore = hub.calls.filter((c) => c.method === 'doc.set').length;
+    await answerConfirm();
+    await closing;
+    await settle();
+    expect(hub.calls.filter((c) => c.method === 'doc.set')).toHaveLength(setsBefore);
+    expect(tabNames()).toEqual(['a', 'b', 'c']);
+    expect(hub.model.closingAt('m', 'p2')).toBeUndefined();
+  });
+  it('refuses to open a close confirmation against an unsynced stale layout', async () => {
+    const setsBefore = hub.calls.filter((c) => c.method === 'doc.set' || c.method === 'terminal.label').length;
+    const handle = hub.handle.bind(hub);
+    hub.handle = (msg) => {
+      if (msg.t === 'call' && msg.method === 'doc.get') return;
+      handle(msg);
+    };
+    const fm = hub.machines.get('m')!;
+    fm.version++;
+    hub.event('m', 'doc', '', { name: 'layout', version: fm.version });
+    await settle();
+    void actions.closeTab('m', 'w1w1w1w1', 1);
+    void actions.closePane('m', 'p2');
+    await settle();
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(hub.calls.filter((c) => c.method === 'doc.set' || c.method === 'terminal.label')).toHaveLength(setsBefore);
   });
 });
 

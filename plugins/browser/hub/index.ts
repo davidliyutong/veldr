@@ -36,6 +36,7 @@
 // own, hence an origin of its own, which the hub's Origin guard refuses.
 import { z } from '../../../backend/shared/vendor/zod.ts';
 import { CoalesceCache } from '../../../backend/shared/lib/cache.ts';
+import { PeriodicTask } from '../../../backend/shared/lib/periodic-task.ts';
 import { defineFeature, type FeatureDef } from '../../../backend/kernel/feature.ts';
 import { open } from '../../../backend/kernel/agent.ts';
 import type { ForwardDialer } from '../../../backend/kernel/hublink/forward.ts';
@@ -75,8 +76,6 @@ export interface BrowserFeature extends FeatureDef {
   /** Whether a single-shot idle-reap timer is currently armed (for tests). */
   hasReapTimer(): boolean;
 }
-
-const MAX_TIMEOUT_MS = 2_147_483_647;
 
 const forwardMode = z.enum(['auto', 'manual']);
 
@@ -169,42 +168,6 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
         const idle = ctx.settings.number('browser.forwardIdle');
         return (Number.isFinite(idle) ? idle : DEFAULT_IDLE) * 60_000;
       };
-      let reapTimer: ReturnType<typeof setTimeout> | undefined;
-      let serviceActive = false;
-      hasReapTimerRef = () => reapTimer !== undefined;
-
-      const clearReapTimer = () => {
-        if (reapTimer !== undefined) {
-          clearTimeout(reapTimer);
-          reapTimer = undefined;
-        }
-      };
-
-      const scheduleReap = () => {
-        clearReapTimer();
-        if (!serviceActive || !forwards) return;
-        const idleMs = idleMsOf();
-        if (idleMs <= 0) return;
-        let earliest = Infinity;
-        for (const f of forwards.list()) {
-          if (f.mode !== 'auto') continue;
-          const used = forwards.entry(f.m, f.port)?.used;
-          if (used !== undefined && used < earliest) earliest = used;
-        }
-        if (!Number.isFinite(earliest)) return;
-        // Forwards.reap expires when `now - used > idleMs` (strict >).
-        let delay = Math.max(1, earliest + idleMs - now() + 1);
-        if (o.reapEveryMs !== undefined) delay = Math.min(delay, Math.max(1, o.reapEveryMs));
-        delay = Math.min(delay, MAX_TIMEOUT_MS);
-        reapTimer = setTimeout(() => {
-          reapTimer = undefined;
-          if (!serviceActive || !forwards) return;
-          forwards.reap(idleMsOf(), !ctx.enabled());
-          scheduleReap();
-        }, delay);
-        reapTimer.unref?.();
-      };
-
       // The manual forwards are kept in the hub's database; a hub without a
       // settings file keeps none.
       const store = o.store ?? (ctx.settings.path ? new SavedForwards(forwardsDBFile(ctx.settings.path), ctx.logger) : undefined);
@@ -228,7 +191,7 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
         logger: ctx.logger,
         onChange: (rev, stopped) => {
           ctx.broadcast(stopped?.length ? { t: 'forwards', rev, stopped } : { t: 'forwards', rev });
-          scheduleReap();
+          reaper.reschedule();
         },
         // A connection of a forward: a stream to the machine's agent, which
         // dials the port on the machine's own loopback.
@@ -240,18 +203,39 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
       });
       forwards = fw;
 
+      const reaper = new PeriodicTask({
+        nextDelay: () => {
+          const idleMs = idleMsOf();
+          if (idleMs <= 0) return undefined;
+          let earliest = Infinity;
+          for (const f of fw.list()) {
+            if (f.mode !== 'auto') continue;
+            const used = fw.entry(f.m, f.port)?.used;
+            if (used !== undefined && used < earliest) earliest = used;
+          }
+          if (!Number.isFinite(earliest)) return undefined;
+          // Forwards.reap expires when `now - used > idleMs` (strict >).
+          let delay = Math.max(1, earliest + idleMs - now() + 1);
+          if (o.reapEveryMs !== undefined) delay = Math.min(delay, Math.max(1, o.reapEveryMs));
+          return delay;
+        },
+        run: () => {
+          fw.reap(idleMsOf(), !ctx.enabled());
+        },
+      });
+      hasReapTimerRef = () => reaper.armed;
+
       // Idle auto forwards end on a single-shot expiry timer armed only while
       // at least one auto forward exists; disabling the feature closes all
       // forwards immediately, and every forward ends when the hub stops.
       ctx.service('forwards', async (signal) => {
-        serviceActive = true;
         const offSwitch = ctx.onEnabledChange((enabled) => {
           if (enabled) fw.restore();
           else fw.reap(idleMsOf(), true);
-          scheduleReap();
+          reaper.reschedule();
         });
         const unsubSettings = ctx.settings.onChange((changes) => {
-          if (changes.some((ch) => ch.key === 'browser.forwardIdle')) scheduleReap();
+          if (changes.some((ch) => ch.key === 'browser.forwardIdle')) reaper.reschedule();
         });
         // The kept forwards are made again when the hub starts, and those
         // that could not be are tried once more when their machine connects.
@@ -264,10 +248,9 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
           },
         });
         if (ctx.enabled()) fw.restore();
-        scheduleReap();
+        reaper.start();
         await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
-        serviceActive = false;
-        clearReapTimer();
+        reaper.dispose();
         offSwitch();
         unsubSettings();
         unsubMachines();

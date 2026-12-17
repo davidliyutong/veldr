@@ -92,8 +92,8 @@ describe('the attention list', () => {
 
   it('leaves offline and disabled machines out until they reconnect', () => {
     const machine = readyMachine('m');
-    for (const status of ['error', 'disabled'] as const) {
-      useStore.getState().setMachines([{ ...machine, status }]);
+    for (const conn of [{ status: 'error', recovery: 'retrying' }, { status: 'disabled' }] as const) {
+      useStore.getState().setMachines([{ ...machine, ...conn }]);
       expect(attentionList()).toEqual([]);
     }
     useStore.getState().setMachines([machine]);

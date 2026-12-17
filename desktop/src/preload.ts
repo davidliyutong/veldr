@@ -11,22 +11,28 @@ import {
   decodeEndpointResult,
   decodeNotificationOptions,
   decodeOpenTabOptions,
+  decodeSpecParams,
+  decodeSpecResult,
   endpointPermits,
   HOST_ENDPOINTS,
   type CallEndpointName,
   type CloseReason,
+  type DesktopPluginBridge,
   type DesktopShell,
   type DetachedDesktopShell,
   type EndpointParams,
   type EndpointResult,
+  type EndpointSpec,
   type EventEndpointName,
   type HostMode,
   type HostWindow,
+  type PluginEndpointRegistry,
   type SendEndpointName,
 } from '@workspace/desktop-contract';
 import { setUpFrame } from './frames';
 import { materialsFor } from './material';
 import { APP_ORIGIN, isRemoteHubOrigin } from './origin';
+import { builtinDesktopPluginEndpoints } from './pluginEndpoints';
 import { MAC_TITLEBAR_INSET, MAC_TITLEBAR_MIN_HEIGHT, MAC_TITLEBAR_TOP_SPACE } from './titlebar';
 
 /** The system's version (sandboxed preloads have process.getSystemVersion). */
@@ -84,6 +90,71 @@ async function invokeValidated<K extends CallEndpointName>(name: K, arg: Endpoin
   const decoded = decodeEndpointParams(name, arg);
   if (!decoded.ok) return ep.fallback as EndpointResult<K>;
   return await invokeWith(name, decoded.value);
+}
+
+/** Validates params and result for any contract `call` endpoint spec (used by plugin bridges). */
+async function invokeSpecValidated(ep: EndpointSpec<unknown, unknown>, arg: unknown): Promise<unknown> {
+  const decoded = decodeSpecParams(ep, arg);
+  if (!decoded.ok) return ep.fallback;
+  try {
+    const raw: unknown =
+      ep.params.type === 'void' ? await ipcRenderer.invoke(ep.channel) : await ipcRenderer.invoke(ep.channel, decoded.value);
+    const result = decodeSpecResult(ep, raw);
+    return result.ok ? result.value : ep.fallback;
+  } catch {
+    return ep.fallback;
+  }
+}
+
+/** Validates params for any contract `send` endpoint spec; drops invalid payloads. */
+function sendSpecValidated(ep: EndpointSpec<unknown, unknown>, arg: unknown): void {
+  const decoded = decodeSpecParams(ep, arg);
+  if (!decoded.ok) return;
+  if (ep.params.type === 'void') ipcRenderer.send(ep.channel);
+  else ipcRenderer.send(ep.channel, decoded.value);
+}
+
+/** Builds a memoized plugin-scoped IPC accessor exposing only endpoints of
+ * `pluginId` that are permitted for this window, hub mode, and OS platform. */
+function pluginAccessorFor(
+  win: HostWindow,
+  mode: HostMode,
+  platform: string,
+  registry: PluginEndpointRegistry,
+): (id: string) => DesktopPluginBridge | undefined {
+  const cache = new Map<string, DesktopPluginBridge | undefined>();
+  return (id: string) => {
+    if (typeof id !== 'string') return undefined;
+    if (cache.has(id)) return cache.get(id);
+    const table = Object.hasOwn(registry, id) ? registry[id] : undefined;
+    if (!table) {
+      cache.set(id, undefined);
+      return undefined;
+    }
+    const permitted = new Map<string, EndpointSpec<unknown, unknown>>();
+    for (const [name, ep] of Object.entries(table)) {
+      if ((ep.kind === 'call' || ep.kind === 'send') && endpointPermits(ep, win, mode, platform)) {
+        permitted.set(name, ep);
+      }
+    }
+    const bridge: DesktopPluginBridge | undefined =
+      permitted.size > 0
+        ? {
+            async call(name: string, params?: unknown) {
+              const ep = typeof name === 'string' ? permitted.get(name) : undefined;
+              if (!ep || ep.kind !== 'call') return undefined;
+              return await invokeSpecValidated(ep, params);
+            },
+            send(name: string, params?: unknown) {
+              const ep = typeof name === 'string' ? permitted.get(name) : undefined;
+              if (!ep || ep.kind !== 'send') return;
+              sendSpecValidated(ep, params);
+            },
+          }
+        : undefined;
+    cache.set(id, bridge);
+    return bridge;
+  };
 }
 
 const isString = (v: unknown): v is string => typeof v === 'string';
@@ -255,23 +326,38 @@ export type { DetachedDesktopShell };
 /** The bridge of a system (process.platform, process.getSystemVersion()) for a
  * window kind (`detached`) and hub mode (`local` | `remote`): each capability is
  * exposed only when its contract endpoint permits that window, mode, and OS. */
-export function desktopShellFor(platform: string, detached?: false, version?: string, mode?: HostMode): DesktopShell;
-export function desktopShellFor(platform: string, detached: true, version?: string, mode?: HostMode): DetachedDesktopShell;
+export function desktopShellFor(
+  platform: string,
+  detached?: false,
+  version?: string,
+  mode?: HostMode,
+  pluginEndpoints?: PluginEndpointRegistry,
+): DesktopShell;
+export function desktopShellFor(
+  platform: string,
+  detached: true,
+  version?: string,
+  mode?: HostMode,
+  pluginEndpoints?: PluginEndpointRegistry,
+): DetachedDesktopShell;
 export function desktopShellFor(
   platform: string,
   detached?: boolean,
   version?: string,
   mode?: HostMode,
+  pluginEndpoints?: PluginEndpointRegistry,
 ): DesktopShell | DetachedDesktopShell;
 export function desktopShellFor(
   platform: string,
   detached = false,
   version = systemVersion(),
   mode: HostMode = 'local',
+  pluginEndpoints: PluginEndpointRegistry = builtinDesktopPluginEndpoints,
 ): DesktopShell | DetachedDesktopShell {
   const materials = Object.freeze(materialsFor(platform, version));
   const win: HostWindow = detached ? 'detached' : 'main';
   const permits = (name: keyof typeof HOST_ENDPOINTS) => endpointPermits(HOST_ENDPOINTS[name], win, mode, platform);
+  const plugin = pluginAccessorFor(win, mode, platform, pluginEndpoints);
 
   if (detached) {
     return {
@@ -289,6 +375,7 @@ export function desktopShellFor(
       vscode: shared.vscode,
       ...(permits('forwards.list') && { forwards: shared.forwards }),
       downloads: shared.downloads,
+      plugin,
       diagnostics: shared.diagnosticsDetached,
       materials,
     } satisfies DetachedDesktopShell;
@@ -310,16 +397,7 @@ export function desktopShellFor(
     ...(permits('hubs.list') && { hubs: shared.hubs }),
     ...(permits('forwards.list') && { forwards: shared.forwards }),
     downloads: shared.downloads,
-    ...(permits('inspection.offer') && {
-      inspection: {
-        allow: (scope: EndpointParams<'inspection.allow'>) => invokeValidated('inspection.allow', scope),
-        offer: () => invokeVoid('inspection.offer'),
-        next: (reply: EndpointParams<'inspection.next'>) => invokeValidated('inspection.next', reply),
-        claimAction: (id: number) =>
-          permits('inspection.claimAction') ? invokeValidated('inspection.claimAction', id) : Promise.resolve(false),
-        stop: () => ipcRenderer.send(HOST_ENDPOINTS['inspection.stop'].channel),
-      },
-    }),
+    plugin,
     diagnostics: shared.diagnosticsMain,
     metrics: shared.metrics,
     notifications: shared.notifications,

@@ -9,6 +9,7 @@
 
 import { mapLimit } from '../lib/wait.ts';
 import { cloudRequest } from '../lib/cloud-http.ts';
+import { createOutboundFetch } from '../lib/outbound.ts';
 import { AgentPushDeduplicator, type DedupSuppressReason, type HubAgentStatusEvent } from './dedup.ts';
 import { DEFAULT_HPKE_AEAD_ID, type HpkeAeadId } from './hpke.ts';
 import {
@@ -67,7 +68,7 @@ export interface DeviceDeliveryResult {
 
 export interface DispatchPushResult {
   readonly dispatched: boolean;
-  readonly suppressedReason?: DedupSuppressReason | 'no_targets' | 'no_relay';
+  readonly suppressedReason?: DedupSuppressReason | 'no_targets' | 'no_relay' | 'offline';
   readonly eventId?: string;
   readonly targetKey: string;
   readonly deliveries: readonly DeviceDeliveryResult[];
@@ -97,6 +98,8 @@ export interface HubPushDispatcherOptions {
   readonly maxConcurrency?: number;
   /** How long one relay request may take (default DEFAULT_RELAY_TIMEOUT_MS). */
   readonly timeoutMs?: number;
+  /** Disable all outbound push relay traffic (--offline). */
+  readonly offline?: boolean;
   /** Ends every relay request in flight (the hub shuts down). */
   readonly signal?: AbortSignal;
 }
@@ -185,6 +188,7 @@ export async function prepareDevicePush(input: {
  */
 export class HubPushDispatcher {
   private readonly relay: () => PushRelay | null;
+  private readonly offline: boolean;
   private readonly fetchImpl: FetchLike;
   private readonly now: () => number;
   private readonly aeadId: HpkeAeadId;
@@ -195,7 +199,8 @@ export class HubPushDispatcher {
 
   constructor(opts: HubPushDispatcherOptions) {
     this.relay = opts.relay;
-    this.fetchImpl = opts.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+    this.offline = Boolean(opts.offline);
+    this.fetchImpl = opts.fetchImpl ?? createOutboundFetch({ policy: { kind: 'credentialed', offline: this.offline } });
     this.now = opts.now ?? (() => Date.now());
     this.aeadId = opts.aeadId ?? DEFAULT_HPKE_AEAD_ID;
     this.maxConcurrency = Math.max(1, Math.min(16, opts.maxConcurrency ?? 4));
@@ -239,6 +244,7 @@ export class HubPushDispatcher {
   /** Delivers a notification decide() made to targets through the relay. */
   async deliver(decision: PushDecision & { notify: true }, targets: readonly MobilePushTarget[]): Promise<DispatchPushResult> {
     const base = { eventId: decision.eventId, targetKey: decision.targetKey };
+    if (this.offline) return { ...base, dispatched: false, suppressedReason: 'offline', deliveries: [] };
     const relay = this.relay();
     if (!relay) return { ...base, dispatched: false, suppressedReason: 'no_relay', deliveries: [] };
     const active = targets.filter((t) => t.routingId.trim() && t.pushPubkey.trim());

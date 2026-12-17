@@ -17,12 +17,14 @@
 import { browserStorage } from '@workspace/client-core/preferences';
 import { create } from 'zustand';
 import { openDialogs, watchDialogs } from '@workspace/ui/dialogClose';
-import { accentAttribute, colorThemes } from '@workspace/ui/themes';
+import { LANGUAGE_CHOICES, type LanguageChoice } from '@workspace/ui/locale';
+import { isColorTheme } from '@workspace/ui/themes';
 import { APP_SLUG } from '../brand.ts';
 import { barColor } from './manifest.ts';
 
 import {
   applySystemAccess,
+  applyThemeAttributes,
   resolveTheme,
   systemAppearance,
   THEME_CHOICES,
@@ -30,7 +32,7 @@ import {
   type ThemeKind,
 } from '@workspace/ui/appearance';
 export { resolveTheme, type ThemeChoice, type ThemeKind } from '@workspace/ui/appearance';
-export type LanguageChoice = 'auto' | 'en' | 'zh-CN';
+export type { LanguageChoice };
 export type TerminalFontSize = 'sm' | 'md' | 'lg';
 
 export interface Appearance {
@@ -46,7 +48,6 @@ export const DEFAULT_APPEARANCE: Appearance = { theme: 'system', colorTheme: nul
 /** Where the choices are kept on this phone. */
 export const APPEARANCE_KEY = `${APP_SLUG}.mobile.appearance`;
 
-const LANGUAGES: readonly LanguageChoice[] = ['auto', 'en', 'zh-CN'];
 const TERMINAL_FONTS: readonly TerminalFontSize[] = ['sm', 'md', 'lg'];
 
 const pick = <T extends string>(v: unknown, of: readonly T[], fallback: T): T => (of.includes(v as T) ? (v as T) : fallback);
@@ -60,11 +61,11 @@ export function readAppearance(storage: Pick<Storage, 'getItem'> | null = browse
   } catch {
     // unreadable: the defaults
   }
-  const colorTheme = typeof raw.colorTheme === 'string' && colorThemes.some((c) => c.id === raw.colorTheme) ? raw.colorTheme : null;
+  const colorTheme = isColorTheme(raw.colorTheme) ? raw.colorTheme : null;
   return {
     theme: pick(raw.theme, THEME_CHOICES, DEFAULT_APPEARANCE.theme),
     colorTheme,
-    language: pick(raw.language, LANGUAGES, DEFAULT_APPEARANCE.language),
+    language: pick(raw.language, LANGUAGE_CHOICES, DEFAULT_APPEARANCE.language),
     terminalFont: pick(raw.terminalFont, TERMINAL_FONTS, DEFAULT_APPEARANCE.terminalFont),
   };
 }
@@ -103,11 +104,7 @@ export function under(hex: string, [r, g, b, a]: readonly [number, number, numbe
  * chosen; dimmed: a dialog or a sheet is open, whose backdrop the bar takes. */
 export function applyAppearance(appearance: Appearance, systemDark: boolean, doc: Document = document, dimmed = false): ThemeKind {
   const kind = resolveTheme(appearance.theme, systemDark);
-  const root = doc.documentElement;
-  root.dataset.theme = kind;
-  const accent = accentAttribute(appearance.colorTheme ?? undefined);
-  if (accent) root.dataset.accent = accent;
-  else delete root.dataset.accent;
+  applyThemeAttributes(kind, appearance.colorTheme ?? undefined, doc);
   // index.html has one per color scheme for the first paint; the theme in
   // use (the user's choice, which may differ from the system's) sets each.
   const metas = Array.from(doc.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'));

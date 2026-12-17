@@ -15,6 +15,7 @@ import {
   type DeviceRegistration,
   getDeviceById,
   registerDeviceStatement,
+  requireActiveOwnedDevice,
   sanitizeDeviceName,
   validateDeviceClass,
   validateDeviceRegistration,
@@ -238,13 +239,9 @@ export async function claimPairingSession(
   let pushPubkey: string | null = input.pushPubkey ? validatePublicKey(input.pushPubkey, 'push_pubkey') : null;
 
   if (input.deviceId) {
-    const dev = await getDeviceById(ctx.db, input.deviceId);
-    if (!dev || dev.accountId !== input.accountId) {
-      throw new CloudError(404, 'device_not_found', 'Device not found');
-    }
-    if (dev.revokedAt !== null) {
-      throw new CloudError(403, 'device_revoked', 'Revoked devices cannot pair');
-    }
+    const dev = await requireActiveOwnedDevice(ctx.db, input.accountId, input.deviceId, {
+      revokedMessage: 'Revoked devices cannot pair',
+    });
     resolvedDeviceId = dev.id;
     devicePubkey = dev.pubkey;
     signingPubkey = dev.signingPubkey;
@@ -324,13 +321,10 @@ async function confirmableDevice(
   accountId: string,
 ): Promise<{ register?: DeviceRegistration; match: SqlBatchStatement }> {
   if (row.claimed_device_id) {
-    const dev = await getDeviceById(ctx.db, row.claimed_device_id);
-    if (!dev || dev.accountId !== accountId) {
-      throw new CloudError(404, 'device_not_found', 'Claimed device no longer exists');
-    }
-    if (dev.revokedAt !== null) {
-      throw new CloudError(403, 'device_revoked', 'Claimed device has been revoked');
-    }
+    const dev = await requireActiveOwnedDevice(ctx.db, accountId, row.claimed_device_id, {
+      notFoundMessage: 'Claimed device no longer exists',
+      revokedMessage: 'Claimed device has been revoked',
+    });
     return { match: { sql: 'SELECT id FROM devices WHERE id = ? AND account_id = ? AND revoked_at IS NULL', params: [dev.id, accountId] } };
   }
   if (!row.claimed_device_pubkey || !row.claimed_device_class) {

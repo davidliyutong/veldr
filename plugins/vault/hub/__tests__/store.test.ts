@@ -1,15 +1,26 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { copyFileSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  copyFileSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { createECDH, randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { REPO_ROOT } from '../../../../backend/shared/lib/repo.ts';
 import { hooks } from '../../../../backend/shared/host/userfile.ts';
 import { deriveSessionVerifyKey, SESSION_VERIFY_KEY_INFO } from '../../../../backend/shared/proto/hublink/verify.ts';
-import { b64, unb64 } from '../crypto.ts';
+import { b64, derive, htmlSafeJSON, seal, unb64 } from '../crypto.ts';
 import { desktopOf, proofMessage, relayKey } from '../desktop.ts';
 import { openExport, sealExport } from '../exportfile.ts';
-import { checkApp, KIND_DESKTOP, KIND_WEBAUTHN, Store, type Window } from '../store.ts';
+import { KIND_DESKTOP, KIND_WEBAUTHN, Store, type Window } from '../store.ts';
 import { enclaveKEK, helloKEK, helloKeyName, MAX_DESKTOP_UNLOCKS, prfKEK, type UnlockEntry } from '../unlock.ts';
 
 const dirs: string[] = [];
@@ -29,10 +40,14 @@ const WINDOW: Window = { days: 14, autoLockMs: 3600_000 };
 /** The vault of format 3 (testdata), in a temporary directory, at the
  * time it was made plus ms. */
 function savedVault(ms = 0): Store {
+  return savedVaultWithPath(ms).s;
+}
+
+function savedVaultWithPath(ms = 0): { s: Store; path: string } {
   const path = join(temp(), 'vault.json');
   copyFileSync(join(testdata, 'vault-v3.json'), path);
   const now = Date.parse(about.now) + ms;
-  return Store.open(path, { kdf: FAST, now: () => new Date(now) });
+  return { s: Store.open(path, { kdf: FAST, now: () => new Date(now) }), path };
 }
 
 describe('vectors', () => {
@@ -83,8 +98,8 @@ describe('vectors', () => {
 });
 
 describe('files an earlier release wrote', () => {
-  test('the passphrase opens them: Argon2id, values, guard, exemptions', async () => {
-    const s = savedVault();
+  test('the passphrase opens them: Argon2id, legacy v3 values, guard, and untouched legacy ciphertexts survive writes', async () => {
+    const { s, path } = savedVaultWithPath();
     expect(s.status()).toEqual({ mode: 'passphrase', locked: true, passphraseSet: '2026-11-20T10:00:00.123456789Z' });
     await expect(s.value('GITHUB_TOKEN')).rejects.toMatchObject({ code: 'vault_locked' });
     await expect(s.unlock('wrong passphrase', WINDOW)).rejects.toMatchObject({ code: 'wrong_passphrase', status: 403 });
@@ -92,9 +107,108 @@ describe('files an earlier release wrote', () => {
     for (const [n, v] of Object.entries(about.values)) expect(await s.value(n)).toBe(v as string);
     const g = await s.guard();
     expect(g.authenticators?.map((a) => a.kind)).toEqual(['webauthn', 'desktop']);
-    expect(await s.exempt('m1', 'claude')).toBe(true);
-    expect(await s.exempt('m2', 'claude')).toBe(false);
     expect(s.unlockEntries().map((e) => e.kind)).toEqual(['prf', 'enclave']);
+
+    // Adding another variable and saving to disk must NOT invalidate untouched legacy ciphertexts.
+    await s.set('NEW_VAR', { value: 'fresh-value' });
+    const afterAdd = JSON.parse(readFileSync(path, 'utf8'));
+    const rawNew = afterAdd.entries.find((e: { name: string }) => e.name === 'NEW_VAR');
+    const rawGithub = afterAdd.entries.find((e: { name: string }) => e.name === 'GITHUB_TOKEN');
+    const rawOpenai = afterAdd.entries.find((e: { name: string }) => e.name === 'OPENAI_KEY');
+    expect(rawNew.machines).toBeUndefined();
+    expect(rawNew.injectOnly).toBeUndefined();
+    expect(rawGithub.machines).toEqual(['m1', 'local']);
+    expect(rawOpenai.machines).toEqual(['*']);
+    expect(rawOpenai.injectOnly).toBe(true);
+
+    // Reopen from disk: all legacy entries and the new entry decrypt cleanly.
+    const reopened = Store.open(path, { kdf: FAST, now: () => new Date(Date.parse(about.now)) });
+    await reopened.unlock(about.passphrase, WINDOW);
+    for (const [n, v] of Object.entries(about.values)) expect(await reopened.value(n)).toBe(v as string);
+    expect(await reopened.value('NEW_VAR')).toBe('fresh-value');
+
+    // Editing a legacy entry re-seals it under the clean AD and drops its legacy fields.
+    await reopened.set('OPENAI_KEY', { description: 'updated' });
+    const afterEdit = JSON.parse(readFileSync(path, 'utf8'));
+    const editedOpenai = afterEdit.entries.find((e: { name: string }) => e.name === 'OPENAI_KEY');
+    expect(editedOpenai.machines).toBeUndefined();
+    expect(editedOpenai.injectOnly).toBeUndefined();
+    expect(await reopened.value('OPENAI_KEY')).toBe(about.values.OPENAI_KEY);
+
+    // Rekeying (changePassphrase) re-seals all remaining legacy entries under the clean AD.
+    await reopened.changePassphrase(about.passphrase, 'new passphrase 2', WINDOW);
+    const afterRekey = JSON.parse(readFileSync(path, 'utf8'));
+    for (const entry of afterRekey.entries) {
+      expect(entry.machines).toBeUndefined();
+      expect(entry.injectOnly).toBeUndefined();
+    }
+    const finalStore = Store.open(path, { kdf: FAST, now: () => new Date(Date.parse(about.now)) });
+    await finalStore.unlock('new passphrase 2', WINDOW);
+    for (const [n, v] of Object.entries(about.values)) expect(await finalStore.value(n)).toBe(v as string);
+    expect(await finalStore.value('NEW_VAR')).toBe('fresh-value');
+  });
+
+  test('synthesized pre-change v3 ciphertexts (injectOnly true and false, with or without field) decrypt and survive disk writes', async () => {
+    const path = join(temp(), 'vault.json');
+    const s = Store.open(path, { kdf: FAST });
+    await s.setPassphrase(PASS, WINDOW);
+    await s.set('CLEAN', { value: 'clean-v' });
+    await s.lock();
+
+    // Synthesize pre-change v3 ciphertexts using the exact old AD format:
+    // htmlSafeJSON({ v: 3, name, machines: sortByUTF8(machines), injectOnly }).
+    const raw = JSON.parse(readFileSync(path, 'utf8'));
+    const key = await derive(PASS, raw.kdf, false);
+    const oldAd = (name: string, machines: string[], injectOnly: boolean) =>
+      htmlSafeJSON({ v: 3, name, machines: [...machines].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))), injectOnly });
+    const now = new Date().toISOString();
+    raw.entries.push(
+      {
+        name: 'LEGACY_TRUE',
+        description: '',
+        machines: ['m2', 'm1'],
+        injectOnly: true,
+        value: await seal(key, Buffer.from('secret-true'), oldAd('LEGACY_TRUE', ['m2', 'm1'], true)),
+        created: now,
+        updated: now,
+      },
+      {
+        name: 'LEGACY_TRUE_NO_FIELD',
+        description: '',
+        machines: ['*'],
+        // injectOnly omitted on disk, but ciphertext was sealed with injectOnly: true
+        value: await seal(key, Buffer.from('secret-true-omitted'), oldAd('LEGACY_TRUE_NO_FIELD', ['*'], true)),
+        created: now,
+        updated: now,
+      },
+      {
+        name: 'LEGACY_FALSE',
+        description: '',
+        machines: ['local', 'm1'],
+        injectOnly: false,
+        value: await seal(key, Buffer.from('secret-false'), oldAd('LEGACY_FALSE', ['local', 'm1'], false)),
+        created: now,
+        updated: now,
+      },
+    );
+    writeFileSync(path, JSON.stringify(raw));
+
+    const t = Store.open(path, { kdf: FAST });
+    await t.unlock(PASS, WINDOW);
+    expect(await t.value('CLEAN')).toBe('clean-v');
+    expect(await t.value('LEGACY_TRUE')).toBe('secret-true');
+    expect(await t.value('LEGACY_TRUE_NO_FIELD')).toBe('secret-true-omitted');
+    expect(await t.value('LEGACY_FALSE')).toBe('secret-false');
+
+    // Adding and deleting unrelated variables preserves all legacy ciphertexts across restarts.
+    await t.set('ADDED', { value: 'added-v' });
+    await t.delete('CLEAN');
+    const reopened = Store.open(path, { kdf: FAST });
+    await reopened.unlock(PASS, WINDOW);
+    expect(await reopened.value('ADDED')).toBe('added-v');
+    expect(await reopened.value('LEGACY_TRUE')).toBe('secret-true');
+    expect(await reopened.value('LEGACY_TRUE_NO_FIELD')).toBe('secret-true-omitted');
+    expect(await reopened.value('LEGACY_FALSE')).toBe('secret-false');
   });
 
   test('its unlock entries unlock: prf and enclave', async () => {
@@ -135,15 +249,14 @@ describe('files an earlier release wrote', () => {
     expect(before.passphraseDue()).toBeNull();
   });
 
-  test('the export file opens, and one sealed now opens again', async () => {
+  test('the export file opens (ignoring legacy machines/injectOnly), and one sealed now opens again', async () => {
     const b = readFileSync(join(testdata, 'export-v1.json'));
     await expect(openExport(b, 'wrong passphrase!!')).rejects.toMatchObject({ code: 'file_passphrase' });
     const e = await openExport(b, about.export.passphrase);
-    expect(e.variables.map((v) => [v.name, v.value, v.machines, !!v.injectOnly])).toEqual([
-      ['GITHUB_TOKEN', 'ghp_secret', ['m1', 'local'], false],
-      ['OPENAI_KEY', about.values.OPENAI_KEY, ['*'], true],
+    expect(e.variables.map((v) => [v.name, v.value])).toEqual([
+      ['GITHUB_TOKEN', 'ghp_secret'],
+      ['OPENAI_KEY', about.values.OPENAI_KEY],
     ]);
-    expect(e.machines[0]).toEqual({ id: 'm1', label: 'box', kind: 'ssh', target: 'u@box' });
     await expect(sealExport(e, 'too short', FAST)).rejects.toMatchObject({ code: 'weak_export_passphrase' });
     const again = await sealExport(e, 'another passphrase', FAST);
     expect((await openExport(again, 'another passphrase')).variables).toEqual(e.variables);
@@ -168,12 +281,11 @@ describe('the store', () => {
     return { s, path };
   };
 
-  test('values are bound to their name, machines and flag', async () => {
+  test('values are bound to their name', async () => {
     const { s, path } = await fresh();
-    await s.set('TOKEN', { value: 'v1', machines: ['m1'] });
+    await s.set('TOKEN', { value: 'v1' });
     await s.set('OTHER', { value: 'v2' });
     const f = JSON.parse(readFileSync(path, 'utf8'));
-    f.entries[0].machines.push('m2');
     [f.entries[1].value, f.entries[0].value] = [f.entries[0].value, f.entries[1].value];
     writeFileSync(path, JSON.stringify(f));
     const t = Store.open(path, { kdf: FAST });
@@ -188,9 +300,9 @@ describe('the store', () => {
 
   test('a lock forgets the key; a new passphrase seals everything again and ends the unlock entries', async () => {
     const { s, path } = await fresh();
-    await s.set('A', { value: 'a', description: 'd', injectOnly: true });
-    await s.set('A', { to: 'B', machines: ['m1', 'm1'] });
-    expect(s.get('B')).toMatchObject({ name: 'B', description: 'd', machines: ['m1'], injectOnly: true });
+    await s.set('A', { value: 'a', description: 'd' });
+    await s.set('A', { to: 'B' });
+    expect(s.get('B')).toMatchObject({ name: 'B', description: 'd' });
     await s.lock();
     expect(s.status().locked).toBe(true);
     await expect(s.value('B')).rejects.toMatchObject({ code: 'vault_locked' });
@@ -210,7 +322,6 @@ describe('the store', () => {
           created: 'x',
         },
       ];
-      g.verifyEachAllow = true;
     });
     await s.addPRF('w', 'http://localhost:1', 'localhost', Buffer.from('c'), Buffer.alloc(32, 2), Buffer.alloc(32, 3), 'correct horse');
     await expect(
@@ -221,7 +332,7 @@ describe('the store', () => {
     expect(s.unlockEntries()).toHaveLength(1);
     await s.changePassphrase('correct horse', 'new passphrase', WINDOW);
     expect(s.unlockEntries()).toHaveLength(0);
-    expect(await s.guard()).toEqual({ verifyEachAllow: true });
+    expect(await s.guard()).toEqual({});
     const t = Store.open(path, { kdf: FAST });
     await t.unlock('new passphrase', WINDOW);
     expect(await t.value('B')).toBe('a');
@@ -264,16 +375,20 @@ describe('the store', () => {
     expect(t.unlockEntries()).toHaveLength(0);
   });
 
-  test('removed machines leave the lists, also while locked', async () => {
+  test('removed machines drop their workspace links, also while locked', async () => {
     const { s, path } = await fresh();
-    await s.set('A', { value: 'a', machines: ['m1', 'm2'] });
+    await s.set('A', { value: 'a' });
+    const p = await s.createPreset({ name: 'P', variables: ['A'] });
+    await s.setWorkspacePresets('m1', 'ws1', [p.id]);
+    await s.setWorkspacePresets('m2', 'ws2', [p.id]);
     await s.lock();
-    expect(await s.forgetMachine('m1')).toEqual(['A']);
-    expect(s.get('A')?.machines).toEqual(['m2']);
+    expect(await s.forgetMachine('m1')).toBe(true);
+    expect(s.listWorkspaceLinks().map((l) => l.machine)).toEqual(['m2']);
     expect(JSON.parse(readFileSync(path, 'utf8')).forgotten).toEqual(['m1']);
     await s.unlock('correct horse', WINDOW);
     expect(JSON.parse(readFileSync(path, 'utf8')).forgotten).toBeUndefined();
-    expect(await s.value('A')).toBe('a');
+    expect(s.listWorkspaceLinks().map((l) => l.machine)).toEqual(['m2']);
+    expect((await s.resolveWorkspaceEnv('m2', 'ws2')).env).toEqual({ A: 'a' });
   });
 
   test('other versions, damaged files and derivations out of bounds do not open', () => {
@@ -302,28 +417,15 @@ describe('the store', () => {
     return s.setPassphrase('correct horse', WINDOW).then(() => expect(JSON.parse(readFileSync(p, 'utf8')).future).toEqual({ x: 1 }));
   });
 
-  test('apps that can be exempted', () => {
-    expect(checkApp('claude')).toBeUndefined();
-    expect(checkApp('python3.12')?.code).toBe('app_generic');
-    expect(checkApp('a-very-long-name-x')?.code).toBe('app_too_long');
-    expect(checkApp(' x')?.code).toBe('invalid');
-  });
-
   // Each sealed content's additional data is one text that tells it apart:
-  // a value's is the JSON of its name, machines and flag, so lists that
-  // read alike when joined differ, and a machine id cannot hold a control
-  // character; the guard, the check and the passphrase's window have their
-  // own, so none opens in the place of another or of a value.
+  // a value's is the JSON of its version and name; the guard, the check and
+  // the passphrase's window have their own, so none opens in the place of
+  // another or of a value.
   test("additional data is one text per content: values, the guard, the check and the window do not open in each other's place", async () => {
     const f = await withAuthenticators();
     const { s, path } = f;
-    await expect(s.set('A', { value: 'x', machines: ['a\x01b'] })).rejects.toMatchObject({ code: 'invalid' });
-    await s.set('A', { value: 'x', machines: ['a,b'] });
-    await expect(s.allow('A', 'a\nb')).rejects.toMatchObject({ code: 'invalid' });
-    await s.set('B', { value: 'y', injectOnly: true });
-    await s.updateGuard((g) => {
-      g.verifyEachAllow = true;
-    });
+    await s.set('A', { value: 'x' });
+    await s.set('B', { value: 'y' });
     const { e, kek } = await f.prf();
     await s.lock();
 
@@ -348,11 +450,10 @@ describe('the store', () => {
     // As it was, everything opens.
     const same = copy();
     await same.unlockWith(e.id, Buffer.from(kek), 14);
-    expect([await same.value('A'), await same.value('B'), (await same.guard()).verifyEachAllow]).toEqual(['x', 'y', true]);
+    expect([await same.value('A'), await same.value('B'), (await same.guard()).authenticators?.length]).toEqual(['x', 'y', 2]);
 
-    // A list joined the same way, a flag dropped.
-    await expect((await unlocked((r) => (r.A.machines = ['a', 'b']))).value('A')).rejects.toMatchObject(corrupt);
-    await expect((await unlocked((r) => delete r.B.injectOnly)).value('B')).rejects.toMatchObject(corrupt);
+    // Swapping ciphertexts between names fails.
+    await expect((await unlocked((r) => (r.A.value = r.B.value))).value('A')).rejects.toMatchObject(corrupt);
     // The guard, the check and the window as a value, and a value as the guard.
     for (const from of ['guard', 'check', 'passphraseAt'])
       await expect((await unlocked((r) => (r.A.value = r[from]))).value('A')).rejects.toMatchObject(corrupt);
@@ -779,9 +880,7 @@ describe('groups, presets and workspace links', () => {
       expect([
         label,
         'importVariables',
-        await codeOf(
-          t.importVariables([{ name: 'IMP', value: 'v', description: '', machines: [], injectOnly: false, created: '', overwrite: false }]),
-        ),
+        await codeOf(t.importVariables([{ name: 'IMP', value: 'v', description: '', created: '', overwrite: false }])),
       ]).toEqual([label, 'importVariables', 'corrupt']);
       expect([label, 'changePassphrase', await codeOf(t.changePassphrase('new strong passphrase', 'another strong pass', WINDOW))]).toEqual(
         [label, 'changePassphrase', 'corrupt'],
@@ -884,4 +983,34 @@ describe('the file changed on disk', () => {
     expect(await live.reloadIfLocked()).toBe(false);
     await expect(live.set('NEW_VAR', { value: 'x' })).rejects.toMatchObject({ code: 'vault_changed' });
   });
+
+  test.skipIf(process.platform === 'win32')(
+    'refuses symlinked vault files (including same-inode swaps) and tightens 0644 permissions on open',
+    async () => {
+      const dir = temp();
+      const path = join(dir, 'vault.json');
+      const store = Store.open(path, { kdf: FAST });
+      await store.setPassphrase('correct horse', WINDOW);
+      await store.set('SECRET', { value: 'val' });
+      await store.lock();
+
+      // Opening tightens loose permissions to 0600.
+      chmodSync(path, 0o644);
+      const reopened = Store.open(path, { kdf: FAST });
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+
+      // Move vault.json aside and replace with a symlink pointing to the exact same inode.
+      const moved = join(dir, 'moved-vault.json');
+      renameSync(path, moved);
+      symlinkSync(moved, path);
+
+      expect(() => Store.open(path, { kdf: FAST })).toThrow();
+      await expect(reopened.reloadIfLocked()).rejects.toThrow();
+
+      // Unlocked write must also refuse overwriting a symlink.
+      await store.unlock('correct horse', WINDOW);
+      await expect(store.set('ANOTHER', { value: 'v2' })).rejects.toThrow();
+      expect(readFileSync(moved, 'utf8')).not.toContain('ANOTHER');
+    },
+  );
 });

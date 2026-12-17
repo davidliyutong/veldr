@@ -1,13 +1,7 @@
 export const en = {
   // Common
-  'common.cancel': 'Cancel',
-  'common.save': 'Save',
   'common.create': 'Create',
   'common.delete': 'Delete',
-  'common.copy': 'Copy',
-  'common.loading': 'Loading…',
-  'common.retry': 'Retry',
-  'common.refresh': 'Refresh',
   'common.name': 'Name',
   'common.created': 'Created',
   'common.role': 'Role',
@@ -35,8 +29,6 @@ export const en = {
   'nav.users': 'Users',
   'nav.settings': 'System Settings',
   'nav.logout': 'Sign out',
-  'nav.language': 'Language',
-  'nav.theme': 'Theme',
   'nav.cloudPortal': 'Cloud Portal',
   'nav.group.account': 'Account',
   'nav.group.preferences': 'Preferences',
@@ -53,13 +45,7 @@ export const en = {
   'nav.deviceAuthorize.desc': 'Approve the code a Hub or command line shows',
   'nav.users.desc': 'Accounts, roles and two-factor authentication',
   'nav.settings.desc': 'Site name and single sign-on',
-  'nav.back': 'Back',
   'nav.accountMenu': '{name}: account menu',
-  'theme.system': 'System',
-  'theme.light': 'Light',
-  'theme.dark': 'Dark',
-  'language.auto': 'Auto (system: {language})',
-  'row.actions': 'Actions for {name}',
 
   // Roles & statuses
   'role.admin': 'Admin',
@@ -67,8 +53,6 @@ export const en = {
   'status.active': 'Active',
   'status.disabled': 'Disabled',
   'status.revoked': 'Revoked',
-  'status.online': 'Online',
-  'status.offline': 'Offline',
   'status.published': 'Published',
   'status.private': 'Private',
   'deviceClass.desktop': 'Desktop',
@@ -312,7 +296,6 @@ export const en = {
   'adminSettings.clientSecretNotSet': 'Optional for public PKCE clients; required for confidential clients.',
   'adminSettings.clearSecret': 'Clear saved secret',
   'adminSettings.clearSecretPending': 'Saved secret will be cleared when you save.',
-  'adminSettings.undoClearSecret': 'Undo',
   'adminSettings.scopes': 'Scopes',
   'adminSettings.buttonLabel': 'Sign-in button label',
   'adminSettings.adminGroup': 'Admin group',
@@ -334,5 +317,5 @@ export const en = {
   'notFound.goHome': 'Go to Account Settings',
 } as const;
 
-export type MessageKey = keyof typeof en;
-export type Messages = { [K in MessageKey]: string };
+export type PortalMessageKey = keyof typeof en;
+export type Messages = { [K in PortalMessageKey]: string };

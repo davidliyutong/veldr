@@ -9,7 +9,6 @@ import { DOWNLOAD_ENDPOINTS } from './downloads';
 import { FORWARD_ENDPOINTS } from './forwards';
 import { HUB_PAIR_ENDPOINTS } from './hubPairing';
 import { HUB_CORE_ENDPOINTS } from './hubs';
-import { INSPECTION_ENDPOINTS } from './inspection';
 import { NOTIFICATION_ENDPOINTS } from './notifications';
 import type * as z from 'zod/mini';
 import type { EndpointSpec, HostMode, HostPlatform, HostWindow } from './schema';
@@ -31,7 +30,6 @@ export const HOST_ENDPOINTS = {
   ...FORWARD_ENDPOINTS,
   ...DOWNLOAD_ENDPOINTS,
   ...DIAGNOSTIC_ENDPOINTS,
-  ...INSPECTION_ENDPOINTS,
 } as const satisfies Record<string, EndpointSpec<unknown, unknown>>;
 
 export type EndpointTable = typeof HOST_ENDPOINTS;
@@ -59,12 +57,36 @@ export function endpointPermits(ep: EndpointSpec<unknown, unknown>, window: Host
   return true;
 }
 
+export type EndpointSpecTable = Readonly<Record<string, EndpointSpec<unknown, unknown>>>;
+export type PluginEndpointRegistry = Readonly<Record<string, EndpointSpecTable>>;
+export type CallSpecKey<T extends EndpointSpecTable> = string extends keyof T
+  ? string
+  : { [K in keyof T & string]: T[K]['kind'] extends 'call' ? K : never }[keyof T & string];
+export type SendSpecKey<T extends EndpointSpecTable> = string extends keyof T
+  ? string
+  : { [K in keyof T & string]: T[K]['kind'] extends 'send' ? K : never }[keyof T & string];
+export type SpecParams<E extends EndpointSpec<unknown, unknown>> = z.output<E['params']>;
+export type SpecResult<E extends EndpointSpec<unknown, unknown>> = E extends { readonly result: z.ZodMiniType<infer R> }
+  ? R
+  : E extends { readonly result?: z.ZodMiniType<infer R> }
+    ? R | void
+    : void;
+
 // Do not send Zod errors (which can include untrusted input) across IPC.
 function decode<T>(schema: z.ZodMiniType, raw: unknown) {
   const result = schema.safeParse(raw);
   return result.success
     ? ({ ok: true, value: result.data as T } as const)
     : ({ ok: false, reason: result.error.issues[0]?.code ?? 'invalid' } as const);
+}
+
+export function decodeSpecParams<E extends EndpointSpec<unknown, unknown>>(ep: E, raw: unknown) {
+  return decode<SpecParams<E>>(ep.params, raw);
+}
+
+export function decodeSpecResult<E extends EndpointSpec<unknown, unknown>>(ep: E, raw: unknown) {
+  if (!ep.result) return { ok: true, value: undefined as SpecResult<E> } as const;
+  return decode<SpecResult<E>>(ep.result, raw);
 }
 
 export function decodeEndpointParams<K extends EndpointName>(name: K, raw: unknown) {

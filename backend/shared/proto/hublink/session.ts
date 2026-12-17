@@ -17,10 +17,11 @@ import {
   type Hello,
   type HelloAccept,
   type HelloReject,
+  type HelloReply,
   type SessionMode,
 } from './hello';
 import { Multiplexer, type MuxOptions, type MuxStream } from './mux';
-import { NoiseIKInitiator, NoiseIKResponder, derivePerLaneCiphers, wrapEncryptedTransport } from './noise';
+import { NoiseIKInitiator, NoiseIKResponder, derivePerLaneCiphers, wrapEncryptedTransport, type NoiseHandshakeResult } from './noise';
 import { firstControl, isSinglePipe, type Transport } from './transport';
 import { deriveSessionVerifyKey } from './verify';
 
@@ -39,9 +40,9 @@ export type SessionMuxOptions = Omit<MuxOptions, 'role' | 'singlePipe' | 'maxFra
 
 export interface ClientSessionOptions {
   readonly hello: Hello;
-  /** Required for every non-stdio transport. */
+  /** Client static X25519 keypair (required for Noise IK). */
   readonly staticKeyPair?: X25519KeyPair;
-  /** Server's pinned static X25519 public key (32 bytes); required for non-stdio. */
+  /** Server's pinned static X25519 public key (32 bytes; required for Noise IK). */
   readonly serverStaticPubKey?: Uint8Array;
   /** Deterministic ephemeral keypair override for test vectors only. */
   readonly ephemeralKeyPair?: X25519KeyPair;
@@ -52,9 +53,9 @@ export interface ClientSessionOptions {
 
 export interface ServerSessionOptions {
   readonly hello: Hello;
-  /** Server's static X25519 keypair; required for every non-stdio transport. */
+  /** Server's static X25519 keypair (required for Noise IK). */
   readonly staticKeyPair?: X25519KeyPair;
-  /** Static pubkey lookup against paired_devices; required for non-stdio. */
+  /** Static pubkey lookup against paired_devices (required for Noise IK). */
   readonly lookupDevice?: LookupDevice;
   /** Deterministic ephemeral keypair override for test vectors only. */
   readonly ephemeralKeyPair?: X25519KeyPair;
@@ -78,10 +79,9 @@ export interface HublinkSession {
   readonly peerStaticPubKey?: Uint8Array;
   /** Device ID returned by server's lookupDevice (normal authenticated Noise sessions). */
   readonly deviceId?: string;
-  /** 32-byte Noise IK handshake hash `h` (undefined on plaintext stdio). */
+  /** 32-byte Noise IK handshake hash `h`. */
   readonly handshakeHash?: Uint8Array;
-  /** 64-char hex vault verify key: derived from Noise handshake hash on remote
-   * sessions (PLAN.md §6.8), or from stdio hello in built-in mode. */
+  /** 64-char hex vault verify key derived from the Noise handshake hash (PLAN.md §6.8). */
   readonly verifyKey?: string;
   /** Underlying L1 Multiplexer for streams, ping, goaway, and session messages. */
   readonly mux: Multiplexer;
@@ -92,15 +92,36 @@ export interface HublinkSession {
 
 export type { MuxStream };
 
-function receiveOnce(transport: Transport, timeoutMs: number) {
+type PeerMetadata = { proto?: Hello['proto']; api?: Hello['api']; build?: string };
+
+function peerMetadata(hello: Hello): PeerMetadata {
+  return { proto: hello.proto, api: hello.api, build: hello.build };
+}
+
+function destroyHandshakeResult(result: NoiseHandshakeResult): void {
+  zeroize(result.kInitiatorToResponder);
+  zeroize(result.kResponderToInitiator);
+  result.cInitiatorToResponder.destroy();
+  result.cResponderToInitiator.destroy();
+}
+
+function abortHandshake<E>(transport: Transport, reason: string, err: E, cleanup?: () => void): E {
+  cleanup?.();
+  transport.close(reason);
+  return err;
+}
+
+function receiveOnce(transport: Transport, timeoutMs: number, onFail?: () => void) {
   return firstControl(transport, {
     timeoutMs,
     timeoutReason: 'handshake timeout',
-    error: (reason) =>
-      new HublinkHandshakeError(
+    error: (reason) => {
+      onFail?.();
+      return new HublinkHandshakeError(
         'handshake_failed',
         reason === undefined ? `handshake timed out after ${timeoutMs}ms` : `transport closed during handshake: ${reason}`,
-      ),
+      );
+    },
   });
 }
 
@@ -113,68 +134,96 @@ function scheduleRejectClose(transport: Transport, reason: string, delayMs: numb
   transport.onClose(() => clearTimeout(timer));
 }
 
-/** Opens a client (initiator) hublink session over an L0 Transport.
- * Uses Noise_IK_25519_ChaChaPoly_BLAKE2s for every non-stdio transport; skips
- * Noise on stdio. */
+function validateClientHelloReply(
+  reply: HelloReply,
+  hello: Hello,
+):
+  | { readonly ok: true; readonly accept: HelloAccept }
+  | { readonly ok: false; readonly closeReason: string; readonly error: HublinkHandshakeError } {
+  if (!reply.ok) {
+    return {
+      ok: false,
+      closeReason: reply.error,
+      error: new HublinkHandshakeError(reply.error, `handshake rejected: ${reply.error}`, {
+        proto: reply.proto,
+        api: reply.api,
+        build: reply.build,
+      }),
+    };
+  }
+  const peer: PeerMetadata = { proto: reply.peer?.proto, api: reply.peer?.api, build: reply.build };
+  if (reply.proto < hello.proto.min || reply.proto > hello.proto.max) {
+    return {
+      ok: false,
+      closeReason: 'proto_mismatch',
+      error: new HublinkHandshakeError('proto_mismatch', `server selected out-of-range proto ${reply.proto}`, peer),
+    };
+  }
+  if (reply.api < hello.api.min || reply.api > hello.api.max) {
+    return {
+      ok: false,
+      closeReason: 'api_mismatch',
+      error: new HublinkHandshakeError('api_mismatch', `server selected out-of-range api ${reply.api}`, peer),
+    };
+  }
+  return { ok: true, accept: reply };
+}
+
+function createHublinkSession(params: {
+  role: 'initiator' | 'responder';
+  transportKind: Transport['kind'];
+  mode: SessionMode;
+  proto: number;
+  api: number;
+  caps: readonly string[];
+  peerBuild: string;
+  peerStaticPubKey: Uint8Array;
+  deviceId?: string;
+  handshakeHash: Uint8Array;
+  mux: Multiplexer;
+}): HublinkSession {
+  const { mux, deviceId } = params;
+  return {
+    role: params.role,
+    transportKind: params.transportKind,
+    encrypted: true,
+    mode: params.mode,
+    proto: params.proto,
+    api: params.api,
+    caps: params.caps,
+    peerBuild: params.peerBuild,
+    peerStaticPubKey: params.peerStaticPubKey,
+    ...(deviceId !== undefined ? { deviceId } : {}),
+    handshakeHash: params.handshakeHash,
+    verifyKey: deriveSessionVerifyKey(params.handshakeHash),
+    mux,
+    openStream: (o) => mux.openStream(o),
+    ping: (p, t) => mux.ping(p, t),
+    close: (r) => mux.close(r),
+  };
+}
+
+/** Opens a client (initiator) Noise_IK_25519_ChaChaPoly_BLAKE2s hublink session
+ * over an L0 Transport. Built-in desktop stdio uses the L1 Multiplexer directly. */
 export async function openClientSession(transport: Transport, opts: ClientSessionOptions): Promise<HublinkSession> {
   const timeoutMs = opts.handshakeTimeoutMs ?? 15_000;
 
   if (transport.kind === 'stdio') {
-    const clientHelloBytes = encodeHello(opts.hello);
-    const replyPromise = receiveOnce(transport, timeoutMs);
-    transport.lanes.control.send(clientHelloBytes);
-    const received = await replyPromise;
-    let reply: ReturnType<typeof decodeHelloReply>;
-    try {
-      reply = decodeHelloReply(received.message);
-    } catch (err) {
-      transport.close('bad_hello');
-      throw err;
-    }
-    if (!reply.ok) {
-      transport.close(reply.error);
-      throw new HublinkHandshakeError(reply.error, `stdio hello rejected: ${reply.error}`, {
-        proto: reply.proto,
-        api: reply.api,
-        build: reply.build,
-      });
-    }
-    if (reply.proto < opts.hello.proto.min || reply.proto > opts.hello.proto.max) {
-      transport.close('proto_mismatch');
-      throw new HublinkHandshakeError('proto_mismatch', `server chose unsupported proto ${reply.proto}`);
-    }
-    if (reply.api < opts.hello.api.min || reply.api > opts.hello.api.max) {
-      transport.close('api_mismatch');
-      throw new HublinkHandshakeError('api_mismatch', `server chose unsupported api ${reply.api}`);
-    }
-    const mux = new Multiplexer(received.transport, {
-      ...opts.mux,
-      role: 'initiator',
-      singlePipe: isSinglePipe(transport),
-      maxFrameBytes: Math.min(MAX_WIRE_FRAME, transport.maxMessage),
-    });
-    received.resume();
-    return {
-      role: 'initiator',
-      transportKind: transport.kind,
-      encrypted: false,
-      mode: reply.mode ?? 'normal',
-      proto: reply.proto,
-      api: reply.api,
-      caps: reply.caps,
-      peerBuild: reply.build,
-      verifyKey: opts.hello.verifyKey,
-      mux,
-      openStream: (o) => mux.openStream(o),
-      ping: (p, t) => mux.ping(p, t),
-      close: (r) => mux.close(r),
-    };
+    throw abortHandshake(
+      transport,
+      'stdio unsupported',
+      new HublinkHandshakeError(
+        'handshake_failed',
+        'hublink L2 session requires a Noise IK transport; stdio uses the L1 multiplexer directly',
+      ),
+    );
   }
-
-  // Non-stdio: Noise IK is mandatory.
   if (!opts.staticKeyPair || !opts.serverStaticPubKey) {
-    transport.close('missing noise keys');
-    throw new HublinkHandshakeError('handshake_failed', 'Noise IK requires staticKeyPair and serverStaticPubKey on non-stdio transports');
+    throw abortHandshake(
+      transport,
+      'missing noise keys',
+      new HublinkHandshakeError('handshake_failed', 'Noise IK requires staticKeyPair and serverStaticPubKey'),
+    );
   }
   // Never carry a plaintext verifyKey inside a Noise hello; remote mode derives it from handshake hash.
   const helloWithoutKey: Hello = {
@@ -193,73 +242,44 @@ export async function openClientSession(transport: Transport, opts: ClientSessio
   });
 
   const msg1 = noise.writeMessage1(clientHelloBytes);
-  const msg2Promise = receiveOnce(transport, timeoutMs);
+  const msg2Promise = receiveOnce(transport, timeoutMs, () => noise.destroy());
   transport.lanes.control.send(msg1);
 
   const received = await msg2Promise;
   let decryptedPayload: Uint8Array;
-  let result: ReturnType<NoiseIKInitiator['readMessage2']>['result'];
+  let result: NoiseHandshakeResult;
   try {
     const r = noise.readMessage2(received.message);
     decryptedPayload = r.payload;
     result = r.result;
   } catch (err) {
-    noise.destroy();
-    transport.close('noise handshake failed');
-    throw new HublinkHandshakeError('handshake_failed', err instanceof Error ? err.message : String(err));
+    throw abortHandshake(
+      transport,
+      'noise handshake failed',
+      new HublinkHandshakeError('handshake_failed', err instanceof Error ? err.message : String(err)),
+      () => noise.destroy(),
+    );
   }
 
-  const cleanupRawResult = () => {
-    zeroize(result.kInitiatorToResponder);
-    zeroize(result.kResponderToInitiator);
-    result.cInitiatorToResponder.destroy();
-    result.cResponderToInitiator.destroy();
-  };
+  const failAfterSplit = <E>(reason: string, err: E): E => abortHandshake(transport, reason, err, () => destroyHandshakeResult(result));
 
-  let reply: ReturnType<typeof decodeHelloReply>;
+  let reply: HelloReply;
   try {
     reply = decodeHelloReply(decryptedPayload);
   } catch (err) {
-    cleanupRawResult();
-    transport.close('bad_hello');
-    throw err;
+    throw failAfterSplit('bad_hello', err);
   }
 
-  if (!reply.ok) {
-    cleanupRawResult();
-    transport.close(reply.error);
-    throw new HublinkHandshakeError(reply.error, `handshake rejected: ${reply.error}`, {
-      proto: reply.proto,
-      api: reply.api,
-      build: reply.build,
-    });
-  }
-
-  if (reply.proto < opts.hello.proto.min || reply.proto > opts.hello.proto.max) {
-    cleanupRawResult();
-    transport.close('proto_mismatch');
-    throw new HublinkHandshakeError('proto_mismatch', `server selected out-of-range proto ${reply.proto}`, {
-      proto: reply.peer?.proto,
-      api: reply.peer?.api,
-      build: reply.build,
-    });
-  }
-  if (reply.api < opts.hello.api.min || reply.api > opts.hello.api.max) {
-    cleanupRawResult();
-    transport.close('api_mismatch');
-    throw new HublinkHandshakeError('api_mismatch', `server selected out-of-range api ${reply.api}`, {
-      proto: reply.peer?.proto,
-      api: reply.peer?.api,
-      build: reply.build,
-    });
+  const verdict = validateClientHelloReply(reply, opts.hello);
+  if (!verdict.ok) {
+    throw failAfterSplit(verdict.closeReason, verdict.error);
   }
 
   const laneCiphers = derivePerLaneCiphers(result.kInitiatorToResponder, result.kResponderToInitiator, 'initiator');
   const handshakeHash = result.handshakeHash.slice();
   const peerStaticPubKey = result.remoteStaticPubKey.slice();
-  cleanupRawResult();
+  destroyHandshakeResult(result);
 
-  const verifyKey = deriveSessionVerifyKey(handshakeHash);
   const enc = wrapEncryptedTransport(received.transport, laneCiphers);
   const mux = new Multiplexer(enc, {
     ...opts.mux,
@@ -269,98 +289,42 @@ export async function openClientSession(transport: Transport, opts: ClientSessio
   });
   received.resume();
 
-  return {
+  return createHublinkSession({
     role: 'initiator',
     transportKind: transport.kind,
-    encrypted: true,
-    mode: reply.mode ?? 'normal',
-    proto: reply.proto,
-    api: reply.api,
-    caps: reply.caps,
-    peerBuild: reply.build,
+    mode: verdict.accept.mode ?? 'normal',
+    proto: verdict.accept.proto,
+    api: verdict.accept.api,
+    caps: verdict.accept.caps,
+    peerBuild: verdict.accept.build,
     peerStaticPubKey,
     handshakeHash,
-    verifyKey,
     mux,
-    openStream: (o) => mux.openStream(o),
-    ping: (p, t) => mux.ping(p, t),
-    close: (r) => mux.close(r),
-  };
+  });
 }
 
-/** Accepts a server (responder) hublink session over an L0 Transport.
- * Uses Noise_IK_25519_ChaChaPoly_BLAKE2s for every non-stdio transport; skips
- * Noise on stdio. */
+/** Accepts a server (responder) Noise_IK_25519_ChaChaPoly_BLAKE2s hublink session
+ * over an L0 Transport. Built-in desktop stdio uses the L1 Multiplexer directly. */
 export async function acceptServerSession(transport: Transport, opts: ServerSessionOptions): Promise<HublinkSession> {
   const timeoutMs = opts.handshakeTimeoutMs ?? 15_000;
   const rejectCloseDelayMs = opts.rejectCloseDelayMs ?? 1000;
 
   if (transport.kind === 'stdio') {
-    const received = await receiveOnce(transport, timeoutMs);
-    let clientHello: Hello;
-    try {
-      clientHello = decodeHello(received.message);
-    } catch (err) {
-      const rej: HelloReject = { ok: false, error: 'bad_hello', build: opts.hello.build };
-      transport.lanes.control.send(encodeHelloReply(rej));
-      scheduleRejectClose(transport, 'bad_hello', rejectCloseDelayMs);
-      throw err;
-    }
-    const neg = negotiateHello(clientHello, opts.hello);
-    if (!neg.ok) {
-      const rej: HelloReject = {
-        ok: false,
-        error: neg.error,
-        proto: opts.hello.proto,
-        api: opts.hello.api,
-        build: opts.hello.build,
-      };
-      transport.lanes.control.send(encodeHelloReply(rej));
-      scheduleRejectClose(transport, neg.error, rejectCloseDelayMs);
-      throw new HublinkHandshakeError(neg.error, `stdio negotiation failed: ${neg.error}`, {
-        proto: clientHello.proto,
-        api: clientHello.api,
-        build: clientHello.build,
-      });
-    }
-    const accept: HelloAccept = {
-      ok: true,
-      proto: neg.negotiated.proto,
-      api: neg.negotiated.api,
-      caps: neg.negotiated.caps,
-      build: opts.hello.build,
-      mode: 'normal',
-      peer: { proto: opts.hello.proto, api: opts.hello.api },
-    };
-    const mux = new Multiplexer(received.transport, {
-      ...opts.mux,
-      role: 'responder',
-      singlePipe: isSinglePipe(transport),
-      maxFrameBytes: Math.min(MAX_WIRE_FRAME, transport.maxMessage),
-    });
-    transport.lanes.control.send(encodeHelloReply(accept));
-    received.resume();
-    return {
-      role: 'responder',
-      transportKind: transport.kind,
-      encrypted: false,
-      mode: 'normal',
-      proto: neg.negotiated.proto,
-      api: neg.negotiated.api,
-      caps: neg.negotiated.caps,
-      peerBuild: clientHello.build,
-      verifyKey: clientHello.verifyKey,
-      mux,
-      openStream: (o) => mux.openStream(o),
-      ping: (p, t) => mux.ping(p, t),
-      close: (r) => mux.close(r),
-    };
+    throw abortHandshake(
+      transport,
+      'stdio unsupported',
+      new HublinkHandshakeError(
+        'handshake_failed',
+        'hublink L2 session requires a Noise IK transport; stdio uses the L1 multiplexer directly',
+      ),
+    );
   }
-
-  // Non-stdio: Noise IK is mandatory.
   if (!opts.staticKeyPair || !opts.lookupDevice) {
-    transport.close('missing server noise config');
-    throw new HublinkHandshakeError('handshake_failed', 'Noise IK server requires staticKeyPair and lookupDevice on non-stdio transports');
+    throw abortHandshake(
+      transport,
+      'missing server noise config',
+      new HublinkHandshakeError('handshake_failed', 'Noise IK server requires staticKeyPair and lookupDevice'),
+    );
   }
 
   const noise = new NoiseIKResponder({
@@ -369,7 +333,17 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
     ephemeralKeyPair: opts.ephemeralKeyPair,
   });
 
-  const received = await receiveOnce(transport, timeoutMs);
+  const abort = <E>(reason: string, err: E): E => abortHandshake(transport, reason, err, () => noise.destroy());
+
+  const rejectWith = (rej: HelloReject, detail: string, peer?: PeerMetadata): HublinkHandshakeError => {
+    const { message: msg2, result } = noise.writeMessage2(encodeHelloReply(rej));
+    destroyHandshakeResult(result);
+    transport.lanes.control.send(msg2);
+    scheduleRejectClose(transport, rej.error, rejectCloseDelayMs);
+    return new HublinkHandshakeError(rej.error, detail, peer);
+  };
+
+  const received = await receiveOnce(transport, timeoutMs, () => noise.destroy());
   let clientPayload: Uint8Array;
   let remoteStaticPubKey: Uint8Array;
   try {
@@ -378,25 +352,8 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
     remoteStaticPubKey = r.remoteStaticPubKey;
   } catch (err) {
     // Cannot authenticate client or decrypt hello: fail silently without replying.
-    noise.destroy();
-    transport.close('noise handshake failed');
-    throw new HublinkHandshakeError('handshake_failed', err instanceof Error ? err.message : String(err));
+    throw abort('noise handshake failed', new HublinkHandshakeError('handshake_failed', err instanceof Error ? err.message : String(err)));
   }
-
-  const rejectWith = (
-    rej: HelloReject,
-    detail: string,
-    peer?: { proto?: Hello['proto']; api?: Hello['api']; build?: string },
-  ): HublinkHandshakeError => {
-    const { message: msg2, result } = noise.writeMessage2(encodeHelloReply(rej));
-    zeroize(result.kInitiatorToResponder);
-    zeroize(result.kResponderToInitiator);
-    result.cInitiatorToResponder.destroy();
-    result.cResponderToInitiator.destroy();
-    transport.lanes.control.send(msg2);
-    scheduleRejectClose(transport, rej.error, rejectCloseDelayMs);
-    return new HublinkHandshakeError(rej.error, detail, peer);
-  };
 
   let clientHello: Hello;
   try {
@@ -409,32 +366,18 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
   try {
     lookup = await opts.lookupDevice(remoteStaticPubKey, clientHello);
   } catch (err) {
-    noise.destroy();
-    transport.close('device lookup failed');
-    throw err;
+    throw abort('device lookup failed', err);
   }
+
+  const clientPeer = peerMetadata(clientHello);
   if (lookup.status === 'drop') {
-    noise.destroy();
-    transport.close(lookup.reason);
-    throw new HublinkHandshakeError('handshake_failed', `connection dropped: ${lookup.reason}`, {
-      proto: clientHello.proto,
-      api: clientHello.api,
-      build: clientHello.build,
-    });
+    throw abort(lookup.reason, new HublinkHandshakeError('handshake_failed', `connection dropped: ${lookup.reason}`, clientPeer));
   }
   if (lookup.status === 'revoked') {
-    throw rejectWith({ ok: false, error: 'device_revoked', build: opts.hello.build }, 'device is revoked', {
-      proto: clientHello.proto,
-      api: clientHello.api,
-      build: clientHello.build,
-    });
+    throw rejectWith({ ok: false, error: 'device_revoked', build: opts.hello.build }, 'device is revoked', clientPeer);
   }
   if (lookup.status === 'unknown' && !lookup.allowPairing) {
-    throw rejectWith({ ok: false, error: 'device_unknown', build: opts.hello.build }, 'device is unknown', {
-      proto: clientHello.proto,
-      api: clientHello.api,
-      build: clientHello.build,
-    });
+    throw rejectWith({ ok: false, error: 'device_unknown', build: opts.hello.build }, 'device is unknown', clientPeer);
   }
 
   const mode: SessionMode = lookup.status === 'unknown' ? 'pairing' : 'normal';
@@ -449,11 +392,7 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
         build: opts.hello.build,
       },
       `negotiation failed: ${neg.error}`,
-      {
-        proto: clientHello.proto,
-        api: clientHello.api,
-        build: clientHello.build,
-      },
+      clientPeer,
     );
   }
 
@@ -469,10 +408,7 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
   const { message: msg2, result } = noise.writeMessage2(encodeHelloReply(accept));
   const laneCiphers = derivePerLaneCiphers(result.kInitiatorToResponder, result.kResponderToInitiator, 'responder');
   const handshakeHash = result.handshakeHash.slice();
-  zeroize(result.kInitiatorToResponder);
-  zeroize(result.kResponderToInitiator);
-  result.cInitiatorToResponder.destroy();
-  result.cResponderToInitiator.destroy();
+  destroyHandshakeResult(result);
 
   // Install encrypted transport + L1 mux BEFORE sending msg2 so immediate
   // pipelined client frames arriving right after msg2 are never missed.
@@ -488,23 +424,17 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
   transport.lanes.control.send(msg2);
   received.resume();
 
-  const verifyKey = deriveSessionVerifyKey(handshakeHash);
-  return {
+  return createHublinkSession({
     role: 'responder',
     transportKind: transport.kind,
-    encrypted: true,
     mode,
     proto: neg.negotiated.proto,
     api: neg.negotiated.api,
     caps: neg.negotiated.caps,
-    peerBuild: clientHello!.build,
+    peerBuild: clientHello.build,
     peerStaticPubKey: remoteStaticPubKey,
     ...(lookup.status === 'ok' ? { deviceId: lookup.deviceId } : {}),
     handshakeHash,
-    verifyKey,
     mux,
-    openStream: (o) => mux.openStream(o),
-    ping: (p, t) => mux.ping(p, t),
-    close: (r) => mux.close(r),
-  };
+  });
 }

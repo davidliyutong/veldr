@@ -36,6 +36,7 @@ import { DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, SQLITE_ROWID_COL } from '../shared/co
 import {
   Engine,
   formatCellValue,
+  isBsonScalarTag,
   isBytesValue,
   isObjectIdValue,
   isTruncatedCell,
@@ -73,6 +74,7 @@ export function formatCellCopy(v: unknown): string {
   if (v === null || v === undefined) return t('databases.rows.null');
   if (isTruncatedCell(v)) return v.preview;
   if (isObjectIdValue(v)) return v.$oid;
+  if (isBsonScalarTag(v)) return v.value;
   if (isBytesValue(v)) return v.base64;
   if (typeof v === 'object') return JSON.stringify(v);
   return String(v);
@@ -116,6 +118,7 @@ function plainValue(v: unknown): string {
   if (v === null || v === undefined) return '';
   if (isTruncatedCell(v)) return v.preview;
   if (isObjectIdValue(v)) return v.$oid;
+  if (isBsonScalarTag(v)) return v.value;
   if (isBytesValue(v)) return v.base64;
   if (typeof v === 'object') return JSON.stringify(v);
   return String(v);
@@ -138,6 +141,16 @@ export function formatRowsTsv(rows: readonly Record<string, unknown>[], columns:
 
 const hexOf = (base64: string): string => Array.from(atob(base64), (c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
 
+const INT64_MIN = -9223372036854775808n;
+const INT64_MAX = 9223372036854775807n;
+const CANONICAL_INT64_RE = /^(?:0|-?[1-9]\d{0,18})$/;
+
+function isSignedInt64Literal(s: string): boolean {
+  if (!CANONICAL_INT64_RE.test(s)) return false;
+  const n = BigInt(s);
+  return n >= INT64_MIN && n <= INT64_MAX;
+}
+
 /** Formats rows as INSERT statements of the table in the engine's SQL;
  * undefined for MongoDB, which has none. */
 export function formatRowsInsert(
@@ -154,6 +167,7 @@ export function formatRowsInsert(
     if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';
     if (typeof v === 'boolean') return engine === Engine.Postgres ? String(v).toUpperCase() : v ? '1' : '0';
     if (isBytesValue(v)) return engine === Engine.Postgres ? `'\\x${hexOf(v.base64)}'` : `X'${hexOf(v.base64)}'`;
+    if (isBsonScalarTag(v) && v.$type === 'long' && isSignedInt64Literal(v.value)) return v.value;
     const s = isTruncatedCell(v) ? v.preview : typeof v === 'object' ? JSON.stringify(v) : String(v);
     // MySQL reads a backslash in a string as an escape.
     return `'${(mysql ? s.replace(/\\/g, '\\\\') : s).replace(/'/g, "''")}'`;
@@ -170,6 +184,7 @@ export function rowsMenu(opts: {
   columns: readonly DbColumn[];
   target: { table: string; schema?: string; engine: DbEngine };
   canMutate: boolean;
+  canDeleteMany?: boolean;
   mutating: boolean;
   rowsKeyTruncated?: boolean;
   onDelete(rows: Record<string, unknown>[]): void;
@@ -200,7 +215,7 @@ export function rowsMenu(opts: {
       label: t('databases.rows.deleteN', { n }),
       icon: <Trash2 />,
       danger: true,
-      disabled: opts.mutating || opts.rowsKeyTruncated,
+      disabled: opts.mutating || opts.rowsKeyTruncated || opts.canDeleteMany === false,
       run: () => opts.onDelete([...opts.rows]),
     });
   return items;
@@ -214,6 +229,7 @@ export function formatRowCsv(row: Record<string, unknown>, columns: readonly DbC
       if (v === null || v === undefined) return '';
       if (isTruncatedCell(v)) return escapeCsvCell(v.preview);
       if (isObjectIdValue(v)) return escapeCsvCell(v.$oid);
+      if (isBsonScalarTag(v)) return escapeCsvCell(v.value);
       if (isBytesValue(v)) return escapeCsvCell(v.base64);
       if (typeof v === 'object') return escapeCsvCell(JSON.stringify(v));
       return escapeCsvCell(String(v));
@@ -322,6 +338,10 @@ export function RowsGrid({
   filtered,
   sort,
   canMutate,
+  canUpdate = canMutate,
+  canDelete = canMutate,
+  canDeleteMany = canDelete,
+  deleteManyDisabledReason,
   mutating,
   onSort,
   onSortDir,
@@ -345,6 +365,10 @@ export function RowsGrid({
   filtered: boolean;
   sort: readonly RowSort[];
   canMutate: boolean;
+  canUpdate?: boolean;
+  canDelete?: boolean;
+  canDeleteMany?: boolean;
+  deleteManyDisabledReason?: string;
   mutating: boolean;
   onSort(column: string): void;
   /** Sorts by column in dir, or not by it (undefined). */
@@ -363,7 +387,7 @@ export function RowsGrid({
   const primaryKeys = result?.primaryKeys ?? [];
   const ids = useMemo(() => rows.map((_, i) => String(i)), [rows]);
   const rowsOf = (picked: readonly string[]) => picked.map((id) => rows[Number(id)]).filter((r): r is Record<string, unknown> => !!r);
-  const deleteRows = canMutate && onDeleteRows ? onDeleteRows : undefined;
+  const deleteRows = canDelete && onDeleteRows ? onDeleteRows : undefined;
   const sel = useSelection({
     ids,
     selectOnClick: true,
@@ -371,6 +395,7 @@ export function RowsGrid({
       deleteRows &&
       ((picked) => {
         const rs = rowsOf(picked);
+        if (rs.length > 1 && !canDeleteMany) return;
         if (rs.some((row) => hasTruncatedKey(row, primaryKeys))) return;
         deleteRows(rs);
       }),
@@ -432,6 +457,7 @@ export function RowsGrid({
         columns,
         target,
         canMutate: !!deleteRows,
+        canDeleteMany,
         mutating,
         rowsKeyTruncated: selectedRows.some((item) => hasTruncatedKey(item, primaryKeys)),
         onDelete: (rs) => deleteRows?.(rs),
@@ -481,7 +507,13 @@ export function RowsGrid({
       icon: Trash2,
       danger: true,
       priority: 20,
-      disabledReason: pickedKeyTruncated ? { text: t('databases.rows.truncatedKeyReadOnly') } : mutating ? 'running' : undefined,
+      disabledReason: !canDeleteMany
+        ? { text: deleteManyDisabledReason ?? t('databases.rows.batchTransactions') }
+        : pickedKeyTruncated
+          ? { text: t('databases.rows.truncatedKeyReadOnly') }
+          : mutating
+            ? 'running'
+            : undefined,
       onPress: () => deleteRows(pickedRows()),
     });
   }
@@ -573,7 +605,7 @@ export function RowsGrid({
                     data-sel-id={String(r)}
                     aria-selected={sel.isSelected(String(r))}
                     className={sel.isSelected(String(r)) ? 'picked' : undefined}
-                    onDoubleClick={canMutate && !keyTruncated ? () => onEdit(row) : undefined}
+                    onDoubleClick={canUpdate && !keyTruncated ? () => onEdit(row) : undefined}
                     // Shift on a row selects rows, not the text between.
                     onMouseDown={(e) => e.shiftKey && e.preventDefault()}
                     onClick={(e) => {
@@ -585,23 +617,27 @@ export function RowsGrid({
                   >
                     <td className="db-gutter" tabIndex={-1} onContextMenu={(e) => openMenu(e, menuOf(r))}>
                       <span>{n(first + r)}</span>
-                      {canMutate && (
+                      {(canUpdate || canDelete) && (
                         <span className="db-row-actions">
-                          <IconButton
-                            icon={Pencil}
-                            label={t('databases.rows.edit')}
-                            disabledReason={keyTruncated ? { text: t('databases.rows.truncatedKeyReadOnly') } : undefined}
-                            onPress={() => onEdit(row)}
-                          />
-                          <IconButton
-                            icon={Trash2}
-                            danger
-                            label={t('databases.rows.delete')}
-                            disabledReason={
-                              keyTruncated ? { text: t('databases.rows.truncatedKeyReadOnly') } : mutating ? 'running' : undefined
-                            }
-                            onPress={() => onDelete(row)}
-                          />
+                          {canUpdate && (
+                            <IconButton
+                              icon={Pencil}
+                              label={t('databases.rows.edit')}
+                              disabledReason={keyTruncated ? { text: t('databases.rows.truncatedKeyReadOnly') } : undefined}
+                              onPress={() => onEdit(row)}
+                            />
+                          )}
+                          {canDelete && (
+                            <IconButton
+                              icon={Trash2}
+                              danger
+                              label={t('databases.rows.delete')}
+                              disabledReason={
+                                keyTruncated ? { text: t('databases.rows.truncatedKeyReadOnly') } : mutating ? 'running' : undefined
+                              }
+                              onPress={() => onDelete(row)}
+                            />
+                          )}
                         </span>
                       )}
                     </td>

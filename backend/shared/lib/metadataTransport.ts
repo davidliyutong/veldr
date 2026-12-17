@@ -1,39 +1,16 @@
 // A public metadata GET dials only the literal IP approved by the resolver.
 // Host and TLS identity remain those of the original URL. A proxy likewise
-// receives a numeric CONNECT target, with exclusions matched before pinning.
+// receives a numeric CONNECT target, with exclusions matched before pinning
+// via the shared proxy engine (proxy.ts).
 import { Agent, request } from 'node:https';
 import { isIP } from 'node:net';
 import { Readable } from 'node:stream';
-import { isLoopbackIp, parseIpv6, unwrapIpLiteral } from './ip.ts';
-import { proxyEnv } from './proxy.ts';
+import { unwrapIpLiteral } from './ip.ts';
+import { resolveProxy } from './proxy.ts';
 
-export function metadataProxy(origin: URL, env: NodeJS.ProcessEnv) {
-  const p = proxyEnv(env);
-  const proxy = p.HTTPS_PROXY || p.HTTP_PROXY;
-  if (!proxy) return false;
-  const host = (unwrapIpLiteral(origin.hostname) ?? '').toLowerCase().replace(/\.$/, '');
-  if (isLoopbackIp(host)) return false;
-  const ipv6 = parseIpv6(host, { allowZone: false });
-  for (const rule of p.NO_PROXY.split(',')) {
-    // A bare IPv6 literal always names the whole address. Only brackets
-    // separate its last group from an optional port.
-    const match = /^(?:\[([^\]]+)\]|([^:]+))(?::(\d+))?$/.exec(rule);
-    const name = (match?.[1] ?? match?.[2] ?? rule).toLowerCase();
-    const port = match?.[3];
-    if (port && port !== (origin.port || '443')) continue;
-    if (name === '*') return false;
-    if (ipv6) {
-      const groups = parseIpv6(name, { allowZone: false });
-      if (groups && groups.every((part, i) => part === ipv6[i])) return false;
-      continue;
-    }
-    if (!match || match[1]) continue;
-    const suffix = name.replace(/^\*?\./, '').replace(/\.$/, '');
-    if (suffix && (host === suffix || (!isIP(host) && host.endsWith('.' + suffix)))) return false;
-  }
-  const url = new URL(proxy);
-  if (!['http:', 'https:'].includes(url.protocol)) throw new Error('unsupported proxy');
-  return proxy;
+export function metadataProxy(origin: URL, env: NodeJS.ProcessEnv): string | false {
+  const decision = resolveProxy(origin, env);
+  return decision.mode === 'proxy' ? decision.url : false;
 }
 
 interface Connection {
@@ -71,8 +48,8 @@ export async function metadataGet(target: string, address: string, o: Connection
     return (o.fetch ?? globalThis.fetch)(wire.href, options);
   }
   // The embedded Node runtime's fetch does not accept a TLS server name.
-  // Use a single-use HTTPS agent with the selected proxy.
-  const agent = new Agent({ keepAlive: false, proxyEnv: proxy ? { HTTPS_PROXY: proxy } : {} });
+  // Use a single-use HTTPS agent with the selected proxy (or explicit bypass).
+  const agent = new Agent({ keepAlive: false, proxyEnv: proxy ? { HTTPS_PROXY: proxy } : { NO_PROXY: '*' } });
   return new Promise((resolve, reject) => {
     const req = request(
       wire,

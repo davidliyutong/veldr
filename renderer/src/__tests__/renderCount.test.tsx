@@ -1,13 +1,12 @@
 // @vitest-environment jsdom
 //
-// P0 & P4 React Profiler render-count assertions:
+// P0 React Profiler render-count assertions:
 // (a) a single terminal event re-renders only its own pane (no sibling panes or tab bar);
 // (b) dragging the sidebar (and split dividers) triggers zero pane re-renders and zero
 //     store/localStorage writes during pointermove;
 // (c) streaming Markdown keeps its DOM tree mounted without unmounting code blocks;
-// (d) high-frequency updates (dictation rms, sub-row scroll) stay isolated;
-// (e) React Compiler pilot on SearchPanel skips untouched TreeRow re-renders;
-// (f) P0 perf.ts long-task & frame distribution collectors and Settings -> Performance tab.
+// (d) sub-row scroll stays isolated;
+// (e) P0 perf.ts long-task & frame distribution collectors.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, Profiler, type ComponentProps } from 'react';
@@ -37,77 +36,33 @@ vi.mock('../components/PaneHeader', async (orig) => {
   };
 });
 
-vi.mock('../components/tree/TreeRow', async (orig) => {
-  const mod = await orig<typeof import('../components/tree/TreeRow')>();
-  const Orig = mod.TreeRow;
-  return {
-    ...mod,
-    TreeRow: (props: ComponentProps<typeof Orig>) =>
-      createElement(Profiler, { id: `treerow:${props.title ?? props.label}`, onRender: (id) => bump(id) }, createElement(Orig, props)),
-  };
-});
-
 import { Workspace } from '../components/Workspace';
 import { Sidebar } from '../components/Sidebar';
 import { RightBar } from '../components/RightBar';
 import { Markdown } from '@workspace/session-views/markdown/Markdown';
-import { DictationHud } from '../../../plugins/ai/ui/DictationHud';
-import { useDictation } from '../../../plugins/ai/ui/dictation';
-import * as dictationTargets from '../../../plugins/ai/ui/targets';
-import { SearchPanel } from '../../../plugins/search/ui/SearchPanel';
-import * as searchState from '../../../plugins/search/ui/state';
-import { setSearch, useSearch } from '../../../plugins/search/ui/state';
-import { Performance } from '../../../plugins/performance/ui/Performance';
 import { useScrollView } from '@workspace/ui/windowed';
 import { recordFrameDuration, recordLongTask, renderMetrics, resetPerfMetrics } from '../platform/perf';
 import { useStore } from '../state/store';
 import { useSettings } from '../core/settings';
 import { definePlugins } from '../plugin-host/registry';
-import type { MachineState } from '../lib/machine';
 import * as L from '../core/layout';
 import * as actionsMod from '../actions';
-import { FakeHub, settle } from './fakeTerms';
+import { FakeHub, machineMap, readyMachine, settle } from './fakeTerms';
+import { layoutOf, splitTab, termTab, workspaceOf } from './layoutFixtures';
 
 function pointerEvent(type: string, init: MouseEventInit = {}): Event {
   const Ctor = typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
   return new Ctor(type, { bubbles: true, cancelable: true, button: 0, ...init });
 }
 
-const machine = (id: string, label = id): MachineState => ({
-  id,
-  label,
-  kind: 'local',
-  enabled: true,
-  status: 'ready',
-  updated_at: 0,
-  info: { version: '1', hostname: label, os: 'darwin', arch: 'arm64', home: '/home/u', user: 'u' },
-});
-
 function twoTabLayout(): L.Layout {
-  return {
-    version: 2,
-    workspaces: [
-      {
-        id: 'w1w1w1w1',
-        name: 'Workspace',
-        cwd: '/home/u',
-        tabs: [
-          {
-            name: 'Main',
-            root: { split: 'horizontal', ratio: 0.5, children: [{ terminal: 't1' }, { terminal: 't2' }] },
-            focused: 't1',
-          },
-          {
-            name: 'Other',
-            root: { terminal: 't3' },
-            focused: 't3',
-          },
-        ],
-        selected: 0,
-      },
-    ],
-    selected: 0,
-  };
+  return layoutOf(
+    workspaceOf([splitTab({ terminal: 't1' }, { terminal: 't2' }, { focused: 't1', name: 'Main' }), termTab('t3', { name: 'Other' })], {
+      id: 'w1w1w1w1',
+      name: 'Workspace',
+      cwd: '/home/u',
+    }),
+  );
 }
 
 const ui = withTestRoot();
@@ -116,26 +71,11 @@ let hub: FakeHub;
 beforeEach(() => {
   counters.clear();
   resetPerfMetrics();
-  useSearch.setState({
-    query: '',
-    regex: false,
-    caseSensitive: false,
-    wholeWord: false,
-    include: '',
-    exclude: '',
-    details: false,
-    scope: undefined,
-    result: undefined,
-    busy: false,
-    error: undefined,
-    collapsed: {},
-    cursor: undefined,
-  });
   definePlugins([]);
   useSettings.setState({ loaded: true, values: {} });
   useStore.setState({
     machineId: 'm',
-    machines: { m: machine('m', 'local') },
+    machines: machineMap(readyMachine('m', { kind: 'local', label: 'local', os: 'darwin', arch: 'arm64' })),
     order: ['m'],
     sidebarOpen: true,
     sidebarWidth: 260,
@@ -335,31 +275,6 @@ describe('P1 stability & high-frequency isolation', () => {
     expect(ui.host.querySelector('.md-code')).toBe(codeBoxBefore);
   });
 
-  it('isolates dictation rms updates to DictationMeter using CSS transform without re-rendering DictationHud', async () => {
-    useDictation.setState({ phase: 'listening', rms: 0.1, error: undefined });
-    const hudBodySpy = vi.spyOn(dictationTargets, 'dictationTargetSpot');
-    await act(async () => {
-      ui.draw(createElement(DictationHud));
-    });
-    const watchSpy = vi.spyOn(dictationTargets, 'dictationTargetWatch');
-    hudBodySpy.mockClear();
-    watchSpy.mockClear();
-
-    for (let i = 1; i <= 10; i++) {
-      await act(async () => {
-        useDictation.setState({ rms: i * 0.08 });
-      });
-    }
-    // DictationHud itself did not re-render; only DictationMeter updated the bar's scaleX transform.
-    expect(watchSpy).not.toHaveBeenCalled();
-    const bar = document.body.querySelector<HTMLElement>('.ai-dictation-meter-fill');
-    expect(bar).not.toBeNull();
-    expect(bar?.style.transform).toMatch(/^scaleX\(/);
-    await act(async () => {
-      useDictation.setState({ phase: 'idle', rms: 0 });
-    });
-  });
-
   it('useScrollView skips state updates when sub-row scrolling keeps the same visible range', async () => {
     function ListProbe() {
       const view = useScrollView(200, 24, 4);
@@ -386,73 +301,8 @@ describe('P1 stability & high-frequency isolation', () => {
   });
 });
 
-describe('P4 React Compiler pilot (SearchPanel)', () => {
-  it('compiles SearchPanel with react/compiler-runtime and skips untouched TreeRow re-renders', async () => {
-    // Prevent mount/option effects from issuing an unmocked live search fetch that clears seeded results under load.
-    const runSpy = vi.spyOn(searchState, 'runSearch').mockResolvedValue(undefined);
-    try {
-      // Confirm Babel React Compiler transformed SearchPanel in this build/test pipeline.
-      expect(SearchPanel.toString()).toMatch(/memo_cache_sentinel|_c\(/);
-
-      const files = ['src/alpha.ts', 'src/beta.ts', 'src/gamma.ts'].map((path) => ({
-        path,
-        matches: [1, 2, 3].map((line) => ({
-          line,
-          col: 1,
-          preview: `match ${path}:${line}`,
-          ranges: [[0, 5]] as Array<[number, number]>,
-        })),
-      }));
-      setSearch({
-        query: 'match',
-        cursor: 'f:src/alpha.ts',
-        result: {
-          m: 'm',
-          key: 'match:/home/u',
-          data: { dir: '/home/u', engine: 'rg', matchCount: 9, truncated: false, files },
-        },
-      });
-
-      await act(async () => {
-        ui.draw(createElement(SearchPanel));
-      });
-      expect(ui.host.querySelectorAll('.search-row')).toHaveLength(12);
-
-      // Toggling unrelated toolbar/filter states skips ALL 12 TreeRow re-renders.
-      counters.clear();
-      await act(async () => {
-        setSearch({ details: true });
-        setSearch({ caseSensitive: true });
-        setSearch({ wholeWord: true });
-        setSearch({ regex: true });
-      });
-      const optionRenders = Array.from(counters.entries())
-        .filter(([k]) => k.startsWith('treerow:'))
-        .reduce((sum, [, n]) => sum + n, 0);
-      expect(optionRenders).toBe(0);
-
-      // Moving cursor from file 0 to file 1 re-renders ONLY the 2 changed rows;
-      // the other 10 untouched rows have 0 TreeRow renders.
-      counters.clear();
-      await act(async () => {
-        setSearch({ cursor: 'f:src/beta.ts' });
-      });
-      // (A file's row is counted by its label: its path is its tooltip's.)
-      expect(countOf('treerow:alpha.ts')).toBe(1);
-      expect(countOf('treerow:beta.ts')).toBe(1);
-      expect(countOf('treerow:gamma.ts')).toBe(0);
-      const totalCursorRenders = Array.from(counters.entries())
-        .filter(([k]) => k.startsWith('treerow:'))
-        .reduce((sum, [, n]) => sum + n, 0);
-      expect(totalCursorRenders).toBe(2);
-    } finally {
-      runSpy.mockRestore();
-    }
-  });
-});
-
-describe('P0 perf.ts metrics and Settings -> Performance tab', () => {
-  it('computes long-task totals, frame timing percentiles/buckets, and renders them in Settings', async () => {
+describe('P0 perf.ts metrics', () => {
+  it('computes long-task totals, frame timing percentiles/buckets, and resets cleanly', () => {
     recordLongTask(60, 100);
     recordLongTask(120, 300);
     for (const dt of [8, 12, 16, 16.5, 22, 35, 60]) recordFrameDuration(dt);
@@ -466,12 +316,6 @@ describe('P0 perf.ts metrics and Settings -> Performance tab', () => {
     expect(m.frames.maxMs).toBe(60);
     expect(m.frames.p50Ms).toBe(16.5);
     expect(m.frames.buckets).toEqual({ fast: 4, ok: 1, slow: 1, jank: 1 });
-
-    await act(async () => {
-      ui.draw(createElement(Performance));
-    });
-    expect(ui.host.textContent).toContain('180');
-    expect(ui.host.textContent).toContain('60');
 
     resetPerfMetrics();
     const after = renderMetrics();

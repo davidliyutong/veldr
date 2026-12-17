@@ -7,7 +7,7 @@
 import { runMenuCommand, disabledCommands } from '../../../../renderer/src/shell/desktop';
 import { resetClosed } from '../../../../renderer/src/workbench/closedPanes';
 import { noteFocus, resetHistory } from '@host/paneHistory';
-import { bridgeDownload, closeWindowPane, leaveWindowPane } from '../bridgeHandlers';
+import { bridgeDownload } from '../bridgeHandlers';
 import { vscodeManifest } from '../manifest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -43,7 +43,7 @@ import {
   type ShownView,
 } from '../frames';
 import { noteFocusedTerminal, sendTarget } from '../bridge';
-import { withDownloadLinks, withTransfers } from '@test/transfers';
+import { withTransfers } from '@test/transfers';
 import { openCode, openDiff, openGitGraph, reloadCode, stopCode } from '../actions';
 import { PluginOverlays, adaptLegacyLeaf } from '../../../../renderer/src/plugin-host/registry';
 import { PluginPane } from '@host/pluginPane';
@@ -131,7 +131,7 @@ afterEach(() => {
 describe('desktop commands on native panes', () => {
   const folder = '/home/u/w1/src';
   const view = { id: 'c1', folder };
-  const close = () => closeWindowPane('a', 'w1', [folder]);
+  const close = () => vscodePlugin.hubEvents!['bridge.close']!({ m: 'a', window: 'w1', folders: [folder] });
   const hasPane = () => L.findLeaf(layout(), 'code:c1') !== null;
   function nativeFrame() {
     useFrames.setState({ frames: { 'a|c1': { m: 'a', ...view, load: 0 } } });
@@ -196,20 +196,20 @@ describe('desktop commands on native panes', () => {
     document.body.append(header);
     try {
       // From a window whose pane does not have the keyboard: nothing.
-      leaveWindowPane('a', 'w1', ['/home/u/w1/src']);
+      vscodePlugin.hubEvents!['bridge.leave']!({ m: 'a', window: 'w1', folders: ['/home/u/w1/src'] });
       expect(document.activeElement).not.toBe(header);
       setNativeFocused(`a|${id}`);
       // The palette takes precedence even before the native view loses focus.
       useStore.getState().setPalette('commands');
       try {
         expect(disabledCommands()).toContain('code.open');
-        leaveWindowPane('a', 'w1', ['/home/u/w1/src']);
+        vscodePlugin.hubEvents!['bridge.leave']!({ m: 'a', window: 'w1', folders: ['/home/u/w1/src'] });
       } finally {
         useStore.getState().setPalette(undefined);
       }
       expect(document.activeElement).not.toBe(header);
       const before = JSON.stringify(layout());
-      leaveWindowPane('a', 'w1', ['/home/u/w1/src']);
+      vscodePlugin.hubEvents!['bridge.leave']!({ m: 'a', window: 'w1', folders: ['/home/u/w1/src'] });
       expect(document.activeElement).toBe(header);
       // The pane had the focus already: the layout is as it was.
       await settle();
@@ -655,18 +655,17 @@ describe('the windows of VS Code panes', () => {
 });
 
 describe('VS Code explorer downloads', () => {
-  withTransfers();
-  const { clicked, expectFollowed } = withDownloadLinks();
+  const transfers = withTransfers();
 
   it('starts a tracked download only on the focused page', () => {
     const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
     try {
       const paths = ['/srv/a', '/srv/b'];
       bridgeDownload('a', paths);
-      expect(clicked).toEqual([]);
+      expect(transfers.downloads).toEqual([]);
       focus.mockReturnValue(true);
       bridgeDownload('a', paths);
-      expectFollowed('a', ...paths);
+      expect(transfers.downloads).toEqual([{ m: 'a', paths }]);
     } finally {
       focus.mockRestore();
     }

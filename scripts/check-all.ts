@@ -7,21 +7,23 @@
 //   bun scripts/check-all.ts
 //   bun scripts/check-all.ts --concurrency 4 --json dist/check-report.json
 //   bun scripts/check-all.ts --only web,backend
-import { mkdirSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import { dirname, resolve } from 'node:path';
-import { parseArgs } from 'node:util';
+import { resolve } from 'node:path';
 import {
   REPO_ROOT,
-  emitGitHubAnnotation,
+  emitFailureDigest,
   formatDuration,
+  formatMarkdownDetails,
+  maybeWriteMarkdownSummary,
   mdCell,
+  parseCliOptions,
+  parseCsvList,
+  parseIntFlag,
   readBrandSlug,
   readOutput,
   renderTable,
   stripAnsi,
-  truncateLines,
-  writeMarkdownSummary,
+  writeJsonFile,
 } from './lib/runner-utils.ts';
 
 export interface CheckStep {
@@ -83,6 +85,12 @@ function defaultSteps(root: string): CheckStep[] {
     pkgStep('packages/session-i18n', 'typecheck', 'session-i18n:typecheck'),
     pkgStep('packages/session-views', 'typecheck', 'session-views:typecheck'),
     pkgStep('packages/ui', 'typecheck', 'ui:typecheck'),
+    {
+      id: 'packages-tests:typecheck',
+      label: 'packages tests typecheck',
+      cmd: [pnpm, '-C', 'renderer', 'exec', 'tsc', '--noEmit', '-p', 'tsconfig.packages-tests.json'],
+      cwd: root,
+    },
     pkgStep('renderer', 'typecheck', 'web:typecheck'),
     pkgStep('renderer', 'format:check', 'web:format:check'),
     pkgStep('renderer', 'cycles', 'web:cycles'),
@@ -159,7 +167,7 @@ function extractCheckShFailures(output: string): string {
     // Skip clearly passing summary lines from sub-tools
     const body = lines.slice(1).join('\n');
     if (
-      /^\s*(?:layers|plugin-boundaries|reference|ownership|hub-api|tokens|css-tokens|registry|codex-schema|fetch-deps|native|notices|test-hygiene|allowlists?):.*\b0 (?:violation|problem|error)/i.test(
+      /^\s*(?:layers|plugin-boundaries|reference|ownership|hub-api|tokens|css-tokens|registry|codex-schema|fetch-deps|native|notices|test-hygiene|external-sources|allowlists?):.*\b0 (?:violation|problem|error)/i.test(
         body,
       )
     ) {
@@ -197,13 +205,13 @@ function buildMarkdownReport(report: CheckReport): string {
     for (const s of failed) {
       const excerpt = s.id === 'repo-checks' ? extractCheckShFailures(s.output) : s.output;
       lines.push('');
-      lines.push(`<details><summary><code>${mdCell(s.id)}</code> (exit ${s.exitCode}, ${formatDuration(s.durationMs)})</summary>`);
-      lines.push('');
-      lines.push('```text');
-      lines.push(truncateLines(excerpt || '(no output)', 60, 6000));
-      lines.push('```');
-      lines.push('');
-      lines.push('</details>');
+      lines.push(
+        ...formatMarkdownDetails(
+          `<code>${mdCell(s.id)}</code> (exit ${s.exitCode}, ${formatDuration(s.durationMs)})`,
+          excerpt || '(no output)',
+          { maxLines: 60, maxChars: 6000 },
+        ),
+      );
     }
   }
   lines.push('');
@@ -262,23 +270,16 @@ async function runAllChecks(opts: { root: string; only?: string[]; concurrency: 
 }
 
 if (import.meta.main) {
-  const { values } = parseArgs({
-    args: Bun.argv.slice(2),
-    options: {
+  const values = parseCliOptions(
+    {
       only: { type: 'string' },
       concurrency: { type: 'string' },
       json: { type: 'string' },
       'summary-md': { type: 'string' },
       'no-github-summary': { type: 'boolean', default: false },
       quiet: { type: 'boolean', default: false },
-      help: { type: 'boolean', short: 'h', default: false },
     },
-    strict: true,
-    allowPositionals: false,
-  });
-
-  if (values.help) {
-    console.log(`Usage: bun scripts/check-all.ts [options]
+    `Usage: bun scripts/check-all.ts [options]
 
 Options:
   --only <list>           Comma-separated check IDs/substrings to run
@@ -287,18 +288,13 @@ Options:
   --summary-md <path>     Write Markdown summary to path
   --no-github-summary     Do not append to $GITHUB_STEP_SUMMARY
   --quiet                 Suppress per-step progress output
-  -h, --help              Show help`);
-    process.exit(0);
-  }
+  -h, --help              Show help`,
+  );
 
   const defaultConc = Math.max(1, Math.min(4, availableParallelism()));
-  const concurrency = values.concurrency ? Math.max(1, Number.parseInt(values.concurrency, 10) || 1) : defaultConc;
-  const only = values.only
-    ? values.only
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : undefined;
+  const concurrency = parseIntFlag(values.concurrency, { defaultValue: defaultConc, min: 1 });
+  const onlyList = parseCsvList(values.only);
+  const only = onlyList.length > 0 ? onlyList : undefined;
 
   const report = await runAllChecks({
     root: REPO_ROOT,
@@ -315,31 +311,30 @@ Options:
   console.log(renderTable(['check', 'status', 'duration'], rows, [false, false, true]));
 
   const failedSteps = report.steps.filter((s) => s.status === 'fail');
-  if (failedSteps.length > 0) {
-    console.error(`\nFailure Digest (${failedSteps.length} failed check${failedSteps.length === 1 ? '' : 's'}):`);
-    for (const s of failedSteps) {
+  emitFailureDigest(
+    failedSteps.map((s) => {
       const excerpt = s.id === 'repo-checks' ? extractCheckShFailures(s.output) : s.output;
-      const truncated = truncateLines(excerpt || '(no output)', 35, 3000);
-      console.error(`\n--- ${s.id} (exit ${s.exitCode}) ---`);
-      console.error(truncated);
-      const firstLine = truncated.split(/\r?\n/).find((l) => l.trim().length > 0) ?? `exit ${s.exitCode}`;
-      emitGitHubAnnotation('error', {
-        title: `Check failed: ${s.id}`,
-        message: firstLine,
-      });
-    }
-  }
+      return {
+        header: `${s.id} (exit ${s.exitCode})`,
+        body: excerpt || '(no output)',
+        annotationTitle: `Check failed: ${s.id}`,
+      };
+    }),
+    {
+      heading: `Failure Digest (${failedSteps.length} failed check${failedSteps.length === 1 ? '' : 's'}):`,
+      maxLines: 35,
+      maxChars: 3000,
+    },
+  );
 
   if (values.json) {
-    const outPath = resolve(values.json);
-    mkdirSync(dirname(outPath), { recursive: true });
-    writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+    writeJsonFile(resolve(values.json), report);
   }
 
-  if (values['summary-md'] || (!values['no-github-summary'] && process.env.GITHUB_STEP_SUMMARY)) {
-    const md = buildMarkdownReport(report);
-    writeMarkdownSummary(md, values['summary-md'] ? resolve(values['summary-md']) : undefined, !values['no-github-summary']);
-  }
+  maybeWriteMarkdownSummary(buildMarkdownReport(report), {
+    summaryPath: values['summary-md'],
+    noGitHubSummary: values['no-github-summary'],
+  });
 
   process.exit(report.ok ? 0 : 1);
 }

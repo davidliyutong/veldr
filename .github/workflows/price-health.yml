@@ -21,4 +21,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PRICE_BRANCH: ${{ github.event.repository.default_branch }}
-        run: bun backend/scripts/price-health.ts
+          PRICE_HEALTH_HEARTBEAT_URL: ${{ secrets.PRICE_HEALTH_HEARTBEAT_URL }}
+          PRICE_HEALTH_FAIL_URL: ${{ secrets.PRICE_HEALTH_FAIL_URL }}
+        run: bun plugins/pricing/scripts/price-health.ts

@@ -15,8 +15,6 @@ export const DepsKey = {
   Channel: 'deps.channel',
   ManifestUrl: 'deps.manifestUrl',
   AutoCheck: 'deps.autoCheck',
-  PricesUrl: 'deps.pricesUrl',
-  AutoPrices: 'deps.autoPrices',
 } as const;
 
 function checkManifestUrl(v: string): string | undefined {
@@ -43,16 +41,6 @@ const defs: Record<string, Setting> = {
     advanced: true,
     check: checkManifestUrl,
   }),
-  [DepsKey.PricesUrl]: text({
-    owner: 'backend',
-    default: '',
-    section,
-    group: 'depsChannel',
-    order: 13,
-    advanced: true,
-    check: checkManifestUrl,
-  }),
-  [DepsKey.AutoPrices]: bool({ owner: 'backend', default: false, section, group: 'depsChannel', order: 14 }),
   [DepsKey.AutoCheck]: bool({
     owner: 'backend',
     default: false,

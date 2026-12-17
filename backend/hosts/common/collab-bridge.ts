@@ -6,7 +6,16 @@ import { OWNER_USER } from '#kernel/access/types.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { ChatFeature } from '../../../plugins/chat/hub/index.ts';
 import type { TerminalsFeature } from '../../../plugins/terminals/hub/index.ts';
-import { sanitizeBrowserCdpResult, sanitizeBrowserReadResult, sanitizeBrowserUrl } from '../../../plugins/collab/hub/browser.ts';
+import {
+  browserCdpFailure,
+  browserListFailure,
+  browserReadFailure,
+  browserTakeoverFailure,
+  isPlainWebUi,
+  sanitizeBrowserCdpResult,
+  sanitizeBrowserReadResult,
+  sanitizeBrowserUrl,
+} from '../../../plugins/collab/hub/browser.ts';
 import {
   BrowserDeciderKind,
   DESKTOP_PRINCIPAL,
@@ -319,6 +328,28 @@ export function buildCollabDesktopBrowserBridge(
 
   if (initialChannel) attachTransport(initialChannel);
 
+  const abortResponse = (id: string, reason: unknown): DesktopRpcResponse => {
+    const isTakeover = reason instanceof Fail && reason.code === 'user_takeover';
+    return {
+      id,
+      ok: false,
+      error: {
+        code: isTakeover ? 'user_takeover' : 'unavailable',
+        message: isTakeover ? 'user took control of browser view' : 'request aborted',
+      },
+    };
+  };
+
+  const cancelRpc = (ch: DesktopControlChannel, id: string) => {
+    try {
+      if (ch.connected) {
+        ch.sendRpc({ id: `cancel_${id}`, method: 'browser.cancel', params: { requestId: id } });
+      }
+    } catch {
+      // ignore cancel failure
+    }
+  };
+
   const sendRpc = (
     origin: CollabPrincipal | undefined,
     ownerUser: string | undefined,
@@ -337,16 +368,7 @@ export function buildCollabDesktopBrowserBridge(
     const id = `drpc_${randomBytes(10).toString('hex')}`;
     return new Promise<DesktopRpcResponse>((resolve) => {
       if (signal?.aborted) {
-        const reason = signal.reason;
-        const isTakeover = reason instanceof Fail && reason.code === 'user_takeover';
-        resolve({
-          id,
-          ok: false,
-          error: {
-            code: isTakeover ? 'user_takeover' : 'unavailable',
-            message: isTakeover ? 'user took control of browser view' : 'request aborted',
-          },
-        });
+        resolve(abortResponse(id, signal.reason));
         return;
       }
 
@@ -355,13 +377,7 @@ export function buildCollabDesktopBrowserBridge(
         if (!entry) return;
         pending.delete(id);
         entry.cleanupSignal?.();
-        try {
-          if (ch.connected) {
-            ch.sendRpc({ id: `cancel_${id}`, method: 'browser.cancel', params: { requestId: id } });
-          }
-        } catch {
-          // ignore cancel failure
-        }
+        cancelRpc(ch, id);
         resolve({ id, ok: false, error: { code: 'timeout', message: `desktop RPC '${method}' timed out` } });
       }, rpcTimeoutMs);
       timer.unref?.();
@@ -373,23 +389,8 @@ export function buildCollabDesktopBrowserBridge(
           if (!entry) return;
           pending.delete(id);
           clearTimeout(entry.timer);
-          try {
-            if (ch.connected) {
-              ch.sendRpc({ id: `cancel_${id}`, method: 'browser.cancel', params: { requestId: id } });
-            }
-          } catch {
-            // ignore
-          }
-          const reason = signal.reason;
-          const isTakeover = reason instanceof Fail && reason.code === 'user_takeover';
-          resolve({
-            id,
-            ok: false,
-            error: {
-              code: isTakeover ? 'user_takeover' : 'unavailable',
-              message: isTakeover ? 'user took control of browser view' : 'request aborted',
-            },
-          });
+          cancelRpc(ch, id);
+          resolve(abortResponse(id, signal.reason));
         };
         signal.addEventListener('abort', onAbort, { once: true });
         cleanupSignal = () => signal.removeEventListener('abort', onAbort);
@@ -414,7 +415,18 @@ export function buildCollabDesktopBrowserBridge(
     });
   };
 
-  const isPlainWebUi = (ctx: BrowserCaller): boolean => ctx.client === 'remote' && !ctx.viaNode;
+  const callTakeoverRpc = async (
+    method: 'browser.takeover' | 'browser.reauthorize' | 'browser.takeoverStatus',
+    viewId: string,
+    params: Record<string, unknown>,
+    ctx: BrowserCaller & { signal?: AbortSignal },
+  ): Promise<BrowserTakeoverStatus> => {
+    if (isPlainWebUi(ctx)) return browserTakeoverFailure(viewId, 'unsupported');
+    if (!active(ctx.origin, ctx.ownerUser)) return browserTakeoverFailure(viewId, 'unavailable');
+    const res = await sendRpc(ctx.origin, ctx.ownerUser, method, params, ctx.signal);
+    if (!res.ok || !isObject(res.result)) return browserTakeoverFailure(viewId, 'unavailable');
+    return res.result as unknown as BrowserTakeoverStatus;
+  };
 
   return {
     attachTransport: (channel, owner) => attachTransport(channel, owner),
@@ -425,16 +437,10 @@ export function buildCollabDesktopBrowserBridge(
     decider,
 
     async listViews(ctx) {
-      if (isPlainWebUi(ctx)) {
-        return { status: 'unsupported', code: 'unsupported', views: [] };
-      }
-      if (!active(ctx.origin, ctx.ownerUser)) {
-        return { status: 'unavailable', code: 'unavailable', views: [] };
-      }
+      if (isPlainWebUi(ctx)) return browserListFailure('unsupported');
+      if (!active(ctx.origin, ctx.ownerUser)) return browserListFailure('unavailable');
       const res = await sendRpc(ctx.origin, ctx.ownerUser, 'browser.list', {}, ctx.signal);
-      if (!res.ok || !isObject(res.result)) {
-        return { status: 'unavailable', code: 'unavailable', views: [] };
-      }
+      if (!res.ok || !isObject(res.result)) return browserListFailure('unavailable');
       const rawViews = Array.isArray(res.result.views) ? res.result.views : [];
       const views: BrowserViewInfo[] = [];
       for (const v of rawViews) {
@@ -456,53 +462,24 @@ export function buildCollabDesktopBrowserBridge(
     },
 
     async readView(viewId, ctx): Promise<BrowserReadResult> {
-      if (isPlainWebUi(ctx)) {
-        return {
-          status: 'unsupported',
-          code: 'unsupported',
-          message: 'cross-origin iframe reading is unsupported in WebUI',
-        };
-      }
-      if (!active(ctx.origin, ctx.ownerUser)) {
-        return {
-          status: 'unavailable',
-          code: 'unavailable',
-          message: 'desktop browser extractor is offline',
-        };
-      }
+      if (isPlainWebUi(ctx)) return browserReadFailure('unsupported');
+      if (!active(ctx.origin, ctx.ownerUser)) return browserReadFailure('unavailable');
       const res = await sendRpc(ctx.origin, ctx.ownerUser, 'browser.read', { viewId }, ctx.signal);
       if (!res.ok) {
-        return {
-          status: 'unavailable',
+        return browserReadFailure('unavailable', {
           code: res.error?.code === 'timeout' ? 'timeout' : 'unavailable',
           message: res.error?.message ?? 'desktop browser extractor is unavailable',
-        };
+        });
       }
       if (!isObject(res.result)) {
-        return { status: 'unavailable', code: 'extract_failed', message: 'malformed desktop extractor reply' };
+        return browserReadFailure('unavailable', { code: 'extract_failed', message: 'malformed desktop extractor reply' });
       }
       return sanitizeBrowserReadResult(res.result as unknown as BrowserReadResult);
     },
 
     async act(req, ctx): Promise<BrowserCdpActionResult> {
-      if (isPlainWebUi(ctx)) {
-        return {
-          status: 'unsupported',
-          code: 'unsupported',
-          message: 'CDP browser automation is unsupported in WebUI',
-          viewId: req.viewId,
-          action: req.action,
-        };
-      }
-      if (!active(ctx.origin, ctx.ownerUser)) {
-        return {
-          status: 'unavailable',
-          code: 'unavailable',
-          message: 'desktop browser automation controller is offline',
-          viewId: req.viewId,
-          action: req.action,
-        };
-      }
+      if (isPlainWebUi(ctx)) return browserCdpFailure(req.viewId, req.action, 'unsupported');
+      if (!active(ctx.origin, ctx.ownerUser)) return browserCdpFailure(req.viewId, req.action, 'unavailable');
       const res = await sendRpc(
         ctx.origin,
         ctx.ownerUser,
@@ -513,74 +490,34 @@ export function buildCollabDesktopBrowserBridge(
       if (!res.ok) {
         const code = res.error?.code;
         if (code === 'user_takeover') {
-          return {
-            status: 'user_takeover',
-            code: 'user_takeover',
-            message: res.error?.message ?? 'user took control of browser view',
-            viewId: req.viewId,
-            action: req.action,
-          };
+          return browserCdpFailure(req.viewId, req.action, 'user_takeover', {
+            message: res.error?.message,
+          });
         }
-        return {
-          status: code === 'unavailable' ? 'unavailable' : 'error',
+        return browserCdpFailure(req.viewId, req.action, code === 'unavailable' ? 'unavailable' : 'error', {
           code: (code as BrowserCdpActionResult['code']) ?? 'unavailable',
           message: res.error?.message ?? 'desktop browser automation call failed',
-          viewId: req.viewId,
-          action: req.action,
-        };
+        });
       }
       if (!isObject(res.result)) {
-        return {
-          status: 'error',
+        return browserCdpFailure(req.viewId, req.action, 'error', {
           code: 'action_failed',
           message: 'malformed desktop CDP reply',
-          viewId: req.viewId,
-          action: req.action,
-        };
+        });
       }
       return sanitizeBrowserCdpResult(res.result as unknown as BrowserCdpActionResult);
     },
 
-    async takeOver(viewId, ctx): Promise<BrowserTakeoverStatus> {
-      if (isPlainWebUi(ctx)) {
-        return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
-      }
-      if (!active(ctx.origin, ctx.ownerUser)) {
-        return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
-      }
-      const res = await sendRpc(ctx.origin, ctx.ownerUser, 'browser.takeover', { viewId, reason: ctx.reason ?? 'explicit' }, ctx.signal);
-      if (!res.ok || !isObject(res.result)) {
-        return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
-      }
-      return res.result as unknown as BrowserTakeoverStatus;
+    takeOver(viewId, ctx) {
+      return callTakeoverRpc('browser.takeover', viewId, { viewId, reason: ctx.reason ?? 'explicit' }, ctx);
     },
 
-    async reauthorize(viewId, ctx): Promise<BrowserTakeoverStatus> {
-      if (isPlainWebUi(ctx)) {
-        return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
-      }
-      if (!active(ctx.origin, ctx.ownerUser)) {
-        return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
-      }
-      const res = await sendRpc(ctx.origin, ctx.ownerUser, 'browser.reauthorize', { viewId }, ctx.signal);
-      if (!res.ok || !isObject(res.result)) {
-        return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
-      }
-      return res.result as unknown as BrowserTakeoverStatus;
+    reauthorize(viewId, ctx) {
+      return callTakeoverRpc('browser.reauthorize', viewId, { viewId }, ctx);
     },
 
-    async takeoverStatus(viewId, ctx): Promise<BrowserTakeoverStatus> {
-      if (isPlainWebUi(ctx)) {
-        return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
-      }
-      if (!active(ctx.origin, ctx.ownerUser)) {
-        return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
-      }
-      const res = await sendRpc(ctx.origin, ctx.ownerUser, 'browser.takeoverStatus', { viewId }, ctx.signal);
-      if (!res.ok || !isObject(res.result)) {
-        return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
-      }
-      return res.result as unknown as BrowserTakeoverStatus;
+    takeoverStatus(viewId, ctx) {
+      return callTakeoverRpc('browser.takeoverStatus', viewId, { viewId }, ctx);
     },
 
     onTakeoverEvent(listener) {

@@ -10,9 +10,7 @@ Only private desktop stdio or an authenticated [hublink session](46-remote-mode.
 
 ## Local layout delegation
 
-A [local launcher](../reference.md#local-layout-inspection) needs explicit launch options and native consent to inspect a workspace. A pane can move while the shell waits. Discard results outside the approved window, connection and layout revision. Reconnecting ends the delegation, including for a paired target.
-
-Activity, plugin details, timings, a screenshot and one-time changes each require separate consent. A screenshot can expose other workspaces. Bind a change to its target and effect before approval.
+A [local launcher](../reference.md#local-layout-inspection) needs `--layout-stdio` or `--layout-mcp` on its launch pipes and one native confirmation to inspect the active workspace on the built-in or a paired hub. Once approved, all layout inspection operations (layout, activity, plugins, timing, masked screenshots and layout preferences) remain available until the user stops sharing, the pipe closes, the window or workspace changes, or the paired session disconnects or is revoked. A pane can move while the shell waits; discard results outside the approved window, connection and layout revision.
 
 ## Test window inspection
 

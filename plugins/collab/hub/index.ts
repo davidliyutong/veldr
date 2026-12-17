@@ -21,6 +21,7 @@ import type { Client, Ctx } from '../../../backend/kernel/http/env.ts';
 import type { Page } from '../../../backend/kernel/pages.ts';
 import { closeStream, type AgentStream } from '../../../backend/kernel/machines/transport/session.ts';
 import { Op, readLine, writeLine } from '../../../backend/shared/proto/agentproto/index.ts';
+import { PeriodicTask, type PeriodicTaskTimers } from '../../../backend/shared/lib/periodic-task.ts';
 import { hubDBBeside } from '../../../backend/shared/store/index.ts';
 import { compileHarnessPreview } from '../../chat/protocol.ts';
 import { watchConfigFolders, type ConfigWatch } from './configWatch.ts';
@@ -60,7 +61,6 @@ import {
 
 const MAX_JSON_BODY = 5 * 1024 * 1024;
 const MAX_SMALL_BODY = 64 * 1024;
-const MAX_TIMEOUT_MS = 2_147_483_647;
 
 async function parseJson<S extends z.ZodType>(c: Ctx, schema: S, limit = MAX_SMALL_BODY): Promise<z.output<S>> {
   const bytes = await readBody(c.req.raw, limit);
@@ -262,6 +262,8 @@ export interface CollabOptions {
   hubId?: string;
   /** Clock in ms (tests). */
   now?: () => number;
+  /** Injectable timers for the retention PeriodicTask (tests). */
+  pruneTimers?: PeriodicTaskTimers<unknown>;
   /** Wait poll interval in ms (tests). */
   pollIntervalMs?: number;
   /** How long an agent that runs has to ask for its collaboration
@@ -386,62 +388,53 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       const configRepo = configDir ? new ManagedConfigRepo(configDir, opts.now) : undefined;
 
       // On-demand retention pruning: arm one single-shot timer ONLY while at
-      // least one unexpired message exists, scheduled for its expiry.
-      let pruneTimer: ReturnType<typeof setTimeout> | undefined;
-      let retentionActive = false;
+      // least one unexpired message or closed session exists, scheduled for the
+      // earliest expiry across both.
       let earliestExpiry: number | undefined;
-      let sawMessages = false;
-      hasPruneTimerRef = () => pruneTimer !== undefined;
-
-      const clearPruneTimer = () => {
-        if (pruneTimer !== undefined) {
-          clearTimeout(pruneTimer);
-          pruneTimer = undefined;
-        }
-      };
+      let hasRetainedRecords = false;
 
       const findEarliestExpiry = (): number | undefined => {
-        if (!sawMessages && (!dbPath || !existsSync(dbPath))) return undefined;
+        if (!hasRetainedRecords && (!dbPath || !existsSync(dbPath))) return undefined;
         store.pruneExpiredMessages();
-        const oldest = store.oldestMessageAt();
+        store.pruneClosedSessions();
+        const oldestMessage = store.oldestMessageAt();
+        const oldestClosed = store.oldestClosedSessionAt();
+        const oldest =
+          oldestMessage !== undefined && oldestClosed !== undefined
+            ? Math.min(oldestMessage, oldestClosed)
+            : (oldestMessage ?? oldestClosed);
         if (oldest === undefined) {
-          sawMessages = false;
+          hasRetainedRecords = false;
           return undefined;
         }
-        sawMessages = true;
+        hasRetainedRecords = true;
         return oldest + MESSAGE_RETENTION_MS;
       };
 
-      const schedulePrune = () => {
-        clearPruneTimer();
-        if (!retentionActive || earliestExpiry === undefined) return;
-        const dueAt = earliestExpiry;
-        // store.pruneExpiredMessages deletes created_at < now - MESSAGE_RETENTION_MS (strict <).
-        const delay = Math.min(MAX_TIMEOUT_MS, Math.max(1, dueAt - now() + 1));
-        pruneTimer = setTimeout(() => {
-          pruneTimer = undefined;
-          if (!retentionActive) return;
-          if (now() <= dueAt) {
-            schedulePrune();
-            return;
-          }
-          try {
-            earliestExpiry = findEarliestExpiry();
-          } catch (e) {
-            ctx.logger(`collab retention: ${(e as Error).message}`);
-            earliestExpiry = undefined;
-          }
-          schedulePrune();
-        }, delay);
-        pruneTimer.unref?.();
-      };
+      const pruner = new PeriodicTask<unknown>({
+        nextDelay: () => {
+          if (earliestExpiry === undefined) return undefined;
+          // Retention queries delete rows with timestamp < now - MESSAGE_RETENTION_MS (strict <).
+          return Math.max(1, earliestExpiry - now() + 1);
+        },
+        run: () => {
+          if (earliestExpiry === undefined || now() <= earliestExpiry) return;
+          earliestExpiry = findEarliestExpiry();
+        },
+        onError: (e) => {
+          ctx.logger(`collab retention: ${(e as Error).message}`);
+          earliestExpiry = undefined;
+        },
+        ...(opts.pruneTimers ? { timers: opts.pruneTimers } : {}),
+      });
+      hasPruneTimerRef = () => pruner.armed;
 
-      const noteMessage = (createdAt: number) => {
-        sawMessages = true;
-        const expiresAt = createdAt + MESSAGE_RETENTION_MS;
+      const noteRetention = (timestamp: number) => {
+        hasRetainedRecords = true;
+        const expiresAt = timestamp + MESSAGE_RETENTION_MS;
         if (earliestExpiry === undefined || expiresAt < earliestExpiry) {
           earliestExpiry = expiresAt;
-          schedulePrune();
+          pruner.reschedule();
         }
       };
 
@@ -523,7 +516,9 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         broadcast: (data, machine = '', ownerUser) => {
           if (data.kind === 'message') {
             const msg = data.message as { createdAt?: unknown } | undefined;
-            noteMessage(typeof msg?.createdAt === 'number' ? msg.createdAt : now());
+            noteRetention(typeof msg?.createdAt === 'number' ? msg.createdAt : now());
+          } else if (data.kind === 'session_ended' || data.kind === 'session_superseded') {
+            noteRetention(now());
           }
           const kind = typeof data.kind === 'string' ? data.kind : '';
           const isPrivate = USER_PRIVATE_COLLAB_EVENTS.has(kind);
@@ -1069,21 +1064,19 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       }
 
       // Background retention pruning (on-demand single-shot timer only while
-      // unexpired messages exist) & graceful shutdown.
+      // unexpired messages or closed sessions exist) & graceful shutdown.
       ctx.service('retention', async (signal) => {
-        retentionActive = true;
         try {
           const diskEarliest = findEarliestExpiry();
           if (diskEarliest !== undefined && (earliestExpiry === undefined || diskEarliest < earliestExpiry)) {
             earliestExpiry = diskEarliest;
           }
-          schedulePrune();
         } catch (e) {
           ctx.logger(`collab retention: ${(e as Error).message}`);
         }
+        pruner.start();
         await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
-        retentionActive = false;
-        clearPruneTimer();
+        pruner.dispose();
         offSwitch();
         unsubSettings();
         service.disableAll();

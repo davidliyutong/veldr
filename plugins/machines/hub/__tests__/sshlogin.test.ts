@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Registry } from '../../../../backend/kernel/machines/registry.ts';
-import { LOCAL_ID, type Spec } from '../../../../backend/kernel/machines/spec.ts';
+import { LOCAL_ID, transitionMachineConnection, type Spec } from '../../../../backend/kernel/machines/spec.ts';
 import {
   Askpass,
   TRUST_HOST_KEY,
@@ -166,7 +166,6 @@ interface F {
   ssh: MockSSH;
   realSSH?: FakeSSH;
   vaultPath: string;
-  token: string;
   call(method: string, path: string, body?: unknown): Promise<{ status: number; json: any; text: string }>;
   /** What the hosts' dial asks when ssh could not authenticate. */
   auto(): Promise<boolean>;
@@ -214,13 +213,11 @@ async function fixture(o: { controlDir?: string; passphrase?: boolean; real?: bo
     ssh,
     realSSH,
     vaultPath,
-    token: '',
     hub,
     machines,
     async call(method, path, body) {
       const res = await hub.request(method, path, {
         body: body === undefined ? undefined : JSON.stringify(body),
-        headers: { 'X-Vault-Session': f.token },
       });
       const text = await res.text();
       let json: unknown;
@@ -238,7 +235,6 @@ async function fixture(o: { controlDir?: string; passphrase?: boolean; real?: bo
   if (o.passphrase !== false) {
     const r = await f.call('POST', '/api/p/vault/passphrase', { passphrase: PASS });
     expect(r.status).toBe(200);
-    f.token = r.json.session;
   }
   return f;
 }
@@ -521,12 +517,12 @@ describe.skipIf(process.platform === 'win32')('saved ssh sign-in secrets', () =>
     let woken = 0;
     const origState = m.state.bind(m);
     const origWake = m.wake.bind(m);
-    m.state = () => ({ ...origState(), status: 'auth_required' });
+    m.state = () => transitionMachineConnection(origState(), { status: 'auth_required' });
     m.wake = () => {
       woken++;
       origWake();
     };
-    const res = await f.call('POST', '/api/p/vault/session', { passphrase: PASS });
+    const res = await f.call('POST', '/api/p/vault/unlock', { passphrase: PASS });
     expect(res.status).toBe(200);
     await new Promise<void>((r) => queueMicrotask(r));
     expect(woken).toBe(1);

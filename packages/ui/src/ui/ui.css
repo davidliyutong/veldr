@@ -124,6 +124,32 @@ button.danger:not(.primary):not(:disabled),
 .ui-dot.tone-danger {
   background: var(--error);
 }
+.ui-status-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+/* ---- QR code: dark modules on a light ground in either theme (QrCode.tsx) ---- */
+.ui-qr {
+  --qr-light: var(--fg);
+  --qr-dark: var(--bg);
+  display: block;
+  flex: none;
+  border-radius: var(--radius);
+}
+:root[data-theme='light'] .ui-qr {
+  --qr-light: var(--bg);
+  --qr-dark: var(--fg);
+  box-shadow: 0 0 0 1px var(--line-2);
+}
+.ui-qr-light {
+  fill: var(--qr-light);
+}
+.ui-qr-dark {
+  fill: var(--qr-dark);
+}
 
 /* ---- layout ---- */
 .ui-section {

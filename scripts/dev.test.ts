@@ -20,7 +20,7 @@ test('shows integration obligations even without affected unit tests', () => {
 
 test('shared HTTP and usage changes select the plugin scenario once per input', () => {
   const scenario = 'plugins/usage/tests/usage.spec.ts';
-  const paths = ['backend/shared/lib/http.ts', 'plugins/usage/machine/price-cache.ts', 'plugins/usage/ui/UsagePanel.tsx', scenario];
+  const paths = ['backend/shared/lib/http.ts', 'plugins/usage/machine/scan.ts', 'plugins/usage/ui/UsagePanel.tsx', scenario];
   const checks = guidance(paths);
   expect(
     checks
@@ -33,20 +33,20 @@ test('shared HTTP and usage changes select the plugin scenario once per input', 
 
 test('changes to the layout transports select both native and isolated exercises', () => {
   for (const f of [
-    'desktop/src/inspection.ts',
-    'desktop/src/pairedInspection.ts',
+    'plugins/inspection/desktop/delegation.ts',
+    'desktop/src/pluginHost.ts',
     'backend/kernel/access/routes.ts',
     'backend/kernel/hublink/server/types.ts',
     'scripts/layout-client.ts',
     'packages/desktop-contract/src/contract/inspectionRpc.ts',
-    'renderer/src/components/LayoutNotice.tsx',
+    'plugins/inspection/ui/LayoutNotice.tsx',
     'renderer/src/state/terms.ts',
   ]) {
     expect(guidance([f])).toContainEqual(
       expect.objectContaining({
         path: f,
         status: 'not-run',
-        command: "make e2e E2E_ARGS='tests/layout-pipe.spec.ts tests/inspection.spec.ts'",
+        command: "make e2e E2E_ARGS='plugins/inspection/tests/layout-pipe.spec.ts plugins/inspection/tests/inspection.spec.ts'",
       }),
     );
   }
@@ -63,32 +63,29 @@ test('inventory traces owners and consumers without invoking a live operation', 
   };
   expect(state('hub-partitions').directImporters).toContain('desktop/src/hubs/connections.ts');
   expect(state('whiteboards').directImporters).toContain('plugins/whiteboard/ui/manifest.ts');
-  expect(result.commands.find((c) => c.id === 'agent.handTo')).toMatchObject({ owner: 'basket', externalExecution: false });
+  expect(result.commands.find((c) => c.id === 'agent.handTo')).toMatchObject({
+    owner: 'basket',
+    externalExecution: false,
+  });
   expect(result.commands.find((c) => c.id === 'view.panel.next')?.owner).toBe('core');
   expect(result.commands.find((c) => c.id === 'app.fullDiskAccess')?.owner).toBe('terminals');
   expect(result.commands.find((c) => c.id === 'app.addMachine')?.owner).toBe('machines');
   expect(result.collaborationTools).toContain('whoami');
   expect(result.desktopEndpoints.find((row) => row.name === 'windows.openTab')?.windows).toContain('main');
-  expect(result.layoutInspection.operations.map((t) => [t.op, t.name, t.permission])).toEqual([
-    ['window.list', 'list_windows', 'layout'],
-    ['layout.read', 'read_layout', 'layout'],
-    ['performance.sample', 'sample_frame_timing', 'timing'],
+  expect(result.layoutInspection.operations.map((t) => [t.op, t.name, t.effect])).toEqual([
+    ['window.list', 'list_windows', 'read'],
+    ['layout.read', 'read_layout', 'read'],
+    ['performance.sample', 'sample_frame_timing', 'sample'],
     ['window.capture', 'capture_window', 'capture'],
-    ['window.capabilities', 'window_capabilities', 'layout'],
-    ['sidebar.show', 'show_sidebar', 'sidebar'],
-    ['panes.activity', 'read_pane_activity', 'activity'],
-    ['plugins.list', 'list_plugins', 'plugins'],
-    ['plugins.apply', 'apply_plugin_switch', 'pluginSwitch'],
+    ['window.capabilities', 'window_capabilities', 'read'],
+    ['sidebar.show', 'show_sidebar', 'preference'],
+    ['panes.activity', 'read_pane_activity', 'read'],
+    ['plugins.list', 'list_plugins', 'read'],
+    ['plugins.apply', 'apply_plugin_switch', 'preference'],
   ]);
-  expect(
-    result.desktopEndpoints
-      .filter((ep) => ep.name.startsWith('inspection.') && ep.name !== 'inspection.claimAction')
-      .map((ep) => [ep.modes, ep.windows]),
-  ).toEqual(Array(4).fill([['local', 'remote'], ['main']]));
-  expect(result.desktopEndpoints.find((ep) => ep.name === 'inspection.claimAction')).toMatchObject({
-    modes: ['local'],
-    windows: ['main'],
-  });
+  expect(result.desktopEndpoints.filter((ep) => ep.name.startsWith('inspection.')).map((ep) => [ep.modes, ep.windows])).toEqual(
+    Array(4).fill([['local', 'remote'], ['main']]),
+  );
   expect(result.playgroundInspection.operations.map((t) => [t.op, t.permission])).toEqual([
     ['window.list', 'read'],
     ['sample.read', 'read'],
@@ -120,11 +117,9 @@ test('inventory traces owners and consumers without invoking a live operation', 
   expect(editor.routes.find((r) => r.path.endsWith('/code/start'))?.enabledBy).toBe('plugins.vscode.enabled');
   expect(result.hubRoutes.find((r) => r.path === '/api/m/:id/download')?.mountedBy).toBe('transfers');
   expect(result.layoutInspection.operations.find((o) => o.op === 'sidebar.show')).toMatchObject({
-    once: true,
-    localOnly: true,
-    flag: '--layout-show-sidebar',
+    effect: 'preference',
     sdk: 'showSidebar',
-    audit: { consumed: 'sidebar.show.consumed' },
+    audit: { success: 'sidebar.show.ok', denied: 'sidebar.show.denied' },
   });
   const events = (method: string, path: string) =>
     result.hubRoutes.find((row) => row.method === method && row.path === path)?.defaultAuditEvents;
@@ -178,7 +173,12 @@ test('inventory traces owners and consumers without invoking a live operation', 
   expect(transfer.sites.map((s) => s.symbol)).toEqual(
     expect.arrayContaining(['model.guardProgram', 'capturePane', 'captureWrite', 'writeClaims']),
   );
-  expect(state('write-context').viaHost).toContainEqual(expect.objectContaining({ path: transfer.owner, entry: '@host/writeContext' }));
+  expect(state('write-context').viaHost).toContainEqual(
+    expect.objectContaining({
+      path: transfer.owner,
+      entry: '@host/writeContext',
+    }),
+  );
   const using = (signal: string) => result.state.filter((s) => s.sites.some((site) => site.signal === signal)).map((s) => s.id);
   expect(using('read-owner')).toEqual(
     expect.arrayContaining([
@@ -205,8 +205,8 @@ test('inventory traces owners and consumers without invoking a live operation', 
   expect(state('layout-sharing').sites.map((s) => s.symbol)).toEqual(
     expect.arrayContaining(['useAccess.subscribe', 'useStore.subscribe', 'useTerms.subscribe']),
   );
-  expect(state('price-publications').tests).toContain('plugins/deps/hub/__tests__/pricing.test.ts');
-  expect(state('price-sessions').tests).toContain('plugins/usage/machine/__tests__/scan.test.ts');
+  expect(state('price-publications').tests).toContain('plugins/pricing/hub/__tests__/pricing.test.ts');
+  expect(state('price-sessions').tests).toContain('plugins/pricing/shared/__tests__/pricing.test.ts');
   expect(state('models').directImporters).toContain('plugins/providers/ui/ModelPicker.tsx');
   expect(result.discovery.unclassified.length).toBeGreaterThan(0);
 });
@@ -215,7 +215,7 @@ test('pricing can be inspected without a Git change or network request', async (
   const dataset = await datasetDetails('pricing');
   expect(dataset.version).toMatch(/^[a-f0-9]{64}$/);
   expect(dataset.consumers).toContain('plugins/ai/hub/routes/run.ts');
-  expect(dataset.consumers).toContain('plugins/usage/machine/pricing.ts');
+  expect(dataset.consumers).toContain('plugins/pricing/hub/index.ts');
   expect(datasetStatus(false, 1)).toBe('failed');
   expect(datasetStatus(true, 1)).toBe('review-required');
   expect(datasetStatus(true, 2)).toBe('collection-failed');
@@ -234,7 +234,12 @@ test('the inventory separates private model lists from compiled CLI compatibilit
   const { describeDatasets } = await import('./dev-datasets.ts');
   const rows = await describeDatasets();
   const local = rows.find((row) => row.id === 'provider-models')!;
-  expect(local).toMatchObject({ owner: 'plugins/providers/hub/registry.ts', scope: 'private', version: null, baseline: null });
+  expect(local).toMatchObject({
+    owner: 'plugins/providers/hub/registry.ts',
+    scope: 'private',
+    version: null,
+    baseline: null,
+  });
   expect(local.consumers).toContain('plugins/providers/hub/index.ts');
   expect(local.consumers).not.toContain('plugins/providers/hub/routes.ts');
   expect(rows.find((row) => row.id === 'subscription-gates')?.sha256).toMatch(/^[0-9a-f]{64}$/);
@@ -289,11 +294,18 @@ test('new snapshots require an owner, failure policy, real sample and a single p
       ['renderer/src/example.ts', "export { default } from '../../spec/datasets/sample.json'"],
       ['packages/sample/src/helper.mts', "import('../../../spec/datasets/../datasets/sample.json?raw')"],
       ['renderer/vite.config.ts', "require('/spec/datasets/sample.json')"],
+      ['backend/shared/direct.ts', "import { readFileSync } from 'node:fs'; readFileSync('spec/datasets/sample.json', 'utf8');"],
+      ['backend/shared/joined.ts', "import { join } from 'node:path'; join(dir, 'spec', 'datasets', 'sample.json');"],
     ] as const) {
       write(file, bypass);
       expect(() => scanDatasets(dir)).toThrow(/must import backend/);
       write(file, '');
     }
+    mkdirSync(join(dir, 'scripts'), { recursive: true });
+    write('scripts/leak.sh', 'cat spec/datasets/sample.json\n');
+    expect(() => scanDatasets(dir)).toThrow(/must use backend\/shared\/sample\.ts/);
+    rmSync(join(dir, 'scripts/leak.sh'));
+    expect(scanDatasets(dir)[0]?.id).toBe('sample');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -339,7 +351,12 @@ test('Playground evidence identifies linked sources and the same command used by
     const renderer = join(root, 'renderer');
     for (const path of ['renderer/src', 'renderer/scripts', 'scripts/lib', 'packages/ui/src/__tests__'])
       mkdirSync(join(root, path), { recursive: true });
-    writeFileSync(join(renderer, 'package.json'), JSON.stringify({ dependencies: { '@workspace/ui': 'link:../packages/ui' } }));
+    writeFileSync(
+      join(renderer, 'package.json'),
+      JSON.stringify({
+        dependencies: { '@workspace/ui': 'link:../packages/ui' },
+      }),
+    );
     for (const file of [
       'playground.html',
       'pnpm-lock.yaml',
@@ -398,7 +415,10 @@ test('diagnostics replay requires causal continuity and never echoes or executes
   ]) {
     expect(plan(steps).some((s) => s.available)).toBe(false);
   }
-  const subscription = [start, invalidated, late].map((step) => ({ ...step, scenario: 'plugin-subscription' }));
+  const subscription = [start, invalidated, late].map((step) => ({
+    ...step,
+    scenario: 'plugin-subscription',
+  }));
   expect(
     plan(subscription)
       .filter((s) => s.available)
@@ -534,7 +554,11 @@ extended(
       write(
         'renderer/tsconfig.json',
         JSON.stringify({
-          compilerOptions: { types: [], noLib: true, paths: { '@host/listReader': ['./src/shared.ts'] } },
+          compilerOptions: {
+            types: [],
+            noLib: true,
+            paths: { '@host/listReader': ['./src/shared.ts'] },
+          },
           include: ['src', '../plugins/*/ui/**/*.ts'],
         }),
       );
@@ -554,8 +578,18 @@ extended(
       const report = await readerInventory(root);
       expect(report.calls).toHaveLength(2);
       expect(report.calls).toContainEqual(expect.objectContaining({ factory: 'listReader', states: ['sample'] }));
-      expect(report.missing).toEqual([expect.objectContaining({ path: 'plugins/sample/ui/view.ts', factory: 'readOwner' })]);
-      expect(report.indirect).toContainEqual(expect.objectContaining({ path: 'renderer/src/indirect.ts', factory: 'latestLoad' }));
+      expect(report.missing).toEqual([
+        expect.objectContaining({
+          path: 'plugins/sample/ui/view.ts',
+          factory: 'readOwner',
+        }),
+      ]);
+      expect(report.indirect).toContainEqual(
+        expect.objectContaining({
+          path: 'renderer/src/indirect.ts',
+          factory: 'latestLoad',
+        }),
+      );
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -588,8 +622,14 @@ test('state guidance separates lazy consumers, type references, test candidates 
     const analysis = stateInventory(root);
     const changed = stateImpact(['plugins/f/hub/load.ts', 'renderer/src/timer.ts'], analysis);
     expect(analysis.candidates.map(({ path }) => path)).toEqual(['renderer/src/timer.ts']);
-    expect(analysis.byDirectory['backend/shared']).toMatchObject({ declared: ['example'], unclassified: 0 });
-    expect(analysis.byDirectory['renderer/src']).toMatchObject({ projects: ['renderer'], unclassified: 1 });
+    expect(analysis.byDirectory['backend/shared']).toMatchObject({
+      declared: ['example'],
+      unclassified: 0,
+    });
+    expect(analysis.byDirectory['renderer/src']).toMatchObject({
+      projects: ['renderer'],
+      unclassified: 1,
+    });
     expect(changed.owners[0]?.directImporters).toEqual(['plugins/f/hub/load.ts']);
     expect(stateImpact(['backend/shared/events.ts'], analysis).owners.map((o) => o.id)).toEqual(['example']);
     expect(changed.owners[0]?.sites).toEqual([{ line: 3, signal: 'subscription', symbol: 'events.subscribe' }]);
@@ -598,7 +638,11 @@ test('state guidance separates lazy consumers, type references, test candidates 
     expect(changed.owners[0]?.references.map((r) => r.kind)).toEqual(['dynamic', 'type']);
     expect(changed.owners[0]?.tests).toEqual(['plugins/f/hub/load.test.ts']);
     expect(changed.unclassified).toEqual([
-      { path: 'renderer/src/timer.ts', signals: ['timer'], sites: [{ line: 2, signal: 'timer', symbol: 'setTimeout' }] },
+      {
+        path: 'renderer/src/timer.ts',
+        signals: ['timer'],
+        sites: [{ line: 2, signal: 'timer', symbol: 'setTimeout' }],
+      },
     ]);
     write(
       'renderer/src/form.ts',
@@ -618,6 +662,73 @@ test('state guidance separates lazy consumers, type references, test candidates 
     expect(() => stateInventory(root)).toThrow('Invalid state declaration');
     write('renderer/src/bad.ts', declaration);
     expect(() => stateInventory(root)).toThrow('Invalid state declaration');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('state inventory filters local callbacks and callback property invocations without dropping real subscriptions', async () => {
+  const { stateInventory } = await import('./dev-inventory.ts');
+  const root = mkdtempSync(join(tmpdir(), 'state-scope-'));
+  try {
+    const write = (file: string, source: string) => {
+      const path = join(root, file);
+      mkdirSync(join(path, '..'), { recursive: true });
+      writeFileSync(path, source);
+    };
+    write(
+      'renderer/src/propCallbacks.tsx',
+      `export function Picker({ value, onChange }: { value: string; onChange(v: string): void }) {
+  const onReconnect = (id: string) => id;
+  const watch = () => {};
+  const readFile = (p: string) => p;
+  function own(subscribe: () => () => void) { return subscribe(); }
+  onChange(value);
+  onReconnect(value);
+  watch();
+  readFile(value);
+  own(() => () => {});
+  return null;
+}
+export function Forwarder(props: { onChange(v: string): void; value: string }) {
+  props.onChange(props.value);
+  return null;
+}
+export class Emitter {
+  constructor(private readonly o: { onChange?: (rev: number, stopped?: string[]) => void }) {}
+  emit(rev: number) {
+    this.o.onChange?.(rev);
+    this.onChange(rev, true);
+  }
+  private onChange(_rev: number, _urgent: boolean) {}
+}`,
+    );
+    write(
+      'plugins/sample/hub/sub.ts',
+      `import { watch as readTokens } from './read.ts';
+export function mount(
+  settings: { onChange(fn: () => void): () => void },
+  o: { deps?: { onChange(fn: () => void): () => void } },
+  onItem: (v: string) => void,
+) {
+  const changed = () => {};
+  settings.onChange(changed);
+  settings.onChange(() => onItem('x'));
+  const wire = (fn: () => void) => o.deps!.onChange(fn);
+  const tag = Usage.etag(readTokens('r'));
+  return { wire, tag };
+}`,
+    );
+    write('plugins/sample/hub/read.ts', 'export function watch(x: string) { return x; }');
+    const analysis = stateInventory(root);
+    expect(analysis.candidates.find((c) => c.path === 'renderer/src/propCallbacks.tsx')).toBeUndefined();
+    const sub = analysis.candidates.find((c) => c.path === 'plugins/sample/hub/sub.ts');
+    expect(sub?.sites).toEqual([
+      { line: 8, signal: 'subscription', symbol: 'settings.onChange' },
+      { line: 9, signal: 'subscription', symbol: 'settings.onChange' },
+      { line: 10, signal: 'subscription', symbol: 'deps.onChange' },
+      { line: 11, signal: 'validator', symbol: 'Usage.etag' },
+    ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -828,7 +939,11 @@ test('layout SDK checks each reply against the requested target and terminates o
     const status = {
       ok: true,
       target,
-      capabilities: { 'layout.read': true, 'performance.sample': false, 'window.capture': true },
+      capabilities: {
+        'layout.read': true,
+        'performance.sample': false,
+        'window.capture': true,
+      },
     } satisfies InspectionOutput;
     stdout.write(frame(status));
     expect(await query).toEqual(status);
@@ -849,25 +964,50 @@ test('layout SDK checks each reply against the requested target and terminates o
         },
       ],
       keyboardFocus: { panel: 'files' },
-      panels: [{ id: 'files', command: 'view.panel.files', selected: 'right', rect: { x: 560, y: 30, width: 400, height: 500 } }],
+      panels: [
+        {
+          id: 'files',
+          command: 'view.panel.files',
+          selected: 'right',
+          rect: { x: 560, y: 30, width: 400, height: 500 },
+        },
+      ],
     } satisfies Extract<InspectionOutput, { layout: unknown }>['layout'];
     stdout.write(frame({ ok: true, target, layout }));
     const read = await layoutRead;
     expect(read).toEqual({ ok: true, target, layout });
     if (!read.ok) throw Error(read.error);
     const command = 'view.panel.files';
-    expect(locatePanel(read, { command })).toEqual({ status: 'found', target, ...layout.panels[0] });
+    expect(locatePanel(read, { command })).toEqual({
+      status: 'found',
+      target,
+      ...layout.panels[0],
+    });
     read.layout.panels.push({ id: 'other', command, selected: null });
     expect(locatePanel(read, { command })).toEqual({ status: 'ambiguous' });
-    expect(locatePanel(read, { id: 'other' })).toMatchObject({ status: 'unmeasured', target });
+    expect(locatePanel(read, { id: 'other' })).toMatchObject({
+      status: 'unmeasured',
+      target,
+    });
     const selector = { plugin: 'files', kind: 'editor' };
-    expect(locateView(read, selector)).toEqual({ status: 'found', target, index: 0, rect: layout.panes[0]!.rect });
-    expect(locateView(read, { ...selector, kind: 'compare' })).toEqual({ status: 'missing' });
+    expect(locateView(read, selector)).toEqual({
+      status: 'found',
+      target,
+      index: 0,
+      rect: layout.panes[0]!.rect,
+    });
+    expect(locateView(read, { ...selector, kind: 'compare' })).toEqual({
+      status: 'missing',
+    });
     read.layout.panes.push({ ...read.layout.panes[0]!, index: 1 });
     expect(locateView(read, selector)).toEqual({ status: 'ambiguous' });
     const activity = client.readPaneActivity(target);
     sent({ op: 'panes.activity', ...target });
-    const statusReply = { ok: true, target, activity: [{ index: 0, kind: 'editor', dirty: true }] } satisfies InspectionOutput;
+    const statusReply = {
+      ok: true,
+      target,
+      activity: [{ index: 0, kind: 'editor', dirty: true }],
+    } satisfies InspectionOutput;
     stdout.write(frame(statusReply));
     expect(await activity).toEqual(statusReply);
     const listing = client.listPlugins(target);
@@ -881,9 +1021,23 @@ test('layout SDK checks each reply against the requested target and terminates o
     expect(await listing).toEqual(catalog);
     const showing = client.showSidebar(target);
     sent({ op: 'sidebar.show', ...target });
-    const shown = { ok: true, target, sidebar: { open: true, changed: true } } satisfies InspectionOutput;
+    const shown = {
+      ok: true,
+      target,
+      sidebar: { open: true, changed: true },
+    } satisfies InspectionOutput;
     stdout.write(frame(shown));
     expect(await showing).toEqual(shown);
+    const choice = { id: 'files', enabled: false } as const;
+    const applying = client.applyPluginSwitch(target, choice);
+    sent({ op: 'plugins.apply', ...target, plugin: choice });
+    const applied = {
+      ok: true,
+      target,
+      pluginSwitch: choice,
+    } satisfies InspectionOutput;
+    stdout.write(frame(applied));
+    expect(await applying).toEqual(applied);
     const second = client.read(target);
     sent({
       op: 'layout.read',
@@ -893,10 +1047,10 @@ test('layout SDK checks each reply against the requested target and terminates o
     expect(await second).toEqual({ ok: false, error: 'stale_target' });
     const shot = client.capture(target);
     sent({ op: 'window.capture', ...target });
-    const image = { mimeType: 'image/png', data: 'iVBORw0KGgoA' + 'ABCD'.repeat(20000) } satisfies Extract<
-      InspectionOutput,
-      { image: unknown }
-    >['image'];
+    const image = {
+      mimeType: 'image/png',
+      data: 'iVBORw0KGgoA' + 'ABCD'.repeat(20000),
+    } satisfies Extract<InspectionOutput, { image: unknown }>['image'];
     const packet = frame({ ok: true, target, image });
     stdout.write(packet.slice(0, 42000));
     stdout.write(packet.slice(42000));
@@ -920,7 +1074,10 @@ test('layout SDK checks each reply against the requested target and terminates o
         else replies.write(firstReply);
         expect(await read).toEqual({ ok: false, error: 'unavailable' });
         replies.write(frame({ ok: true, target, layout }, 1));
-        expect(await waiting.list()).toEqual({ ok: false, error: 'unavailable' });
+        expect(await waiting.list()).toEqual({
+          ok: false,
+          error: 'unavailable',
+        });
         expect(waiting.closeReason()).toBe(reason);
       } finally {
         waiting.close();

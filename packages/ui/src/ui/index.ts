@@ -3,12 +3,12 @@
 // global (ui.css), so a component never renders unstyled for want of a
 // chunk.
 export { ActionBar, actionMenuItem, fitActions, PINNED, type ActionBarItem, type ActionBarProps, type Fit, type Widths } from './ActionBar';
-export { Badge, StatusBadge, StatusDot } from './Badge';
+export { Badge, StatusBadge, StatusDot, StatusText } from './Badge';
 export { Card } from './Card';
 export { ColorField, hexColor, type ColorFieldProps } from './ColorField';
 export { ContentHints, type ContentHintsProps } from './ContentHints';
 export { CopyButton } from './CopyButton';
-export { Dialog } from './Dialog';
+export { ConfirmDialog, Dialog, type ConfirmDialogProps } from './Dialog';
 export { disabledReasonText, disabledTriggerProps, type DisabledReason, type DisabledTriggerProps } from './disabled';
 export {
   DropOverlay,
@@ -172,6 +172,7 @@ export {
   type PopoverTriggerOptions,
 } from './Popover';
 export { exitDuration, Presence, PresenceContext, usePresence, type PresenceState } from './presence';
+export { QUIET_ZONE, QrCode, qrPath, type QrCodeProps, type QrMatrix } from './QrCode';
 export { QuickInput, quickInput, type QuickInputOptions, type QuickInputProps, type QuickInputSuggestions } from './QuickInput';
 export { RefreshButton } from './RefreshButton';
 export { RequestCard, type RequestAnswer, type RequestCardProps, type RequestTone } from './RequestCard';
@@ -230,7 +231,7 @@ export {
   type TaskState,
   type TaskSummaryInfo,
 } from './tasks';
-export { ago, since } from './time';
+export { ago, formatRelative, since } from './time';
 export {
   configureTooltips,
   ControlledTooltip,

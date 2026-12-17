@@ -1,8 +1,22 @@
 // Terminal MCP tools: list_terminal, read_terminal, send_text, send_keys, wait_for, run_in_pane, close_terminal.
 import { Fail } from '../../../../backend/kernel/fail.ts';
-import { type CollabSession, type TerminalInfo, type TrackedObject, validCollabId, workspaceKey } from '../../shared/types.ts';
-import { assertSameUserPool } from './approvals.ts';
-import { clampWaitMs, encodeTerminalKeys, sleepAbortable, validCleanPosixPath, type ServiceContext } from './types.ts';
+import {
+  type CollabSession,
+  type TerminalBridge,
+  type TerminalInfo,
+  type TrackedObject,
+  validCollabId,
+  workspaceKey,
+} from '../../shared/types.ts';
+import { assertSameUserPool, enforceTargetPolicy } from './approvals.ts';
+import {
+  clampWaitMs,
+  encodeTerminalKeys,
+  resolveTargetWorkspace,
+  sleepAbortable,
+  validCleanPosixPath,
+  type ServiceContext,
+} from './types.ts';
 
 async function resolveTargetTerminal(
   ctx: ServiceContext,
@@ -72,19 +86,49 @@ async function resolveTargetTerminal(
   return { nodeId, terminalId, workspaceId, tracked: targetObject };
 }
 
-export async function toolListTerminal(ctx: ServiceContext, session: CollabSession, args: Record<string, unknown>, signal: AbortSignal) {
-  const nodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId;
-  const workspaceId = typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId;
-  await ctx.enforcePolicy({
+async function enforceTerminalAction(
+  ctx: ServiceContext,
+  session: CollabSession,
+  args: Record<string, unknown>,
+  opts: {
+    action: string;
+    approvalId?: string;
+    closingTerminal?: boolean;
+    detail?: (tracked: TrackedObject | undefined) => Record<string, unknown>;
+    signal: AbortSignal;
+  },
+): Promise<{ nodeId: string; terminalId: string; workspaceId: string; tracked?: TrackedObject; terminals: TerminalBridge }> {
+  const resolved = await resolveTargetTerminal(ctx, session, args, opts.signal);
+  await enforceTargetPolicy(
+    ctx,
     session,
-    targetNodeId: nodeId,
-    targetWorkspaceId: workspaceId,
-    objectId: `node:${nodeId}/ws:${workspaceId}`,
-    objectKind: 'terminal',
-    action: 'list_terminal',
+    {
+      nodeId: resolved.nodeId,
+      workspaceId: resolved.workspaceId,
+      objectId: resolved.terminalId,
+      objectKind: 'terminal',
+      targetObject: resolved.tracked,
+    },
+    {
+      action: opts.action,
+      ...(opts.closingTerminal ? { closingTerminal: true } : {}),
+      approvalId: opts.approvalId,
+      detail: { terminalId: resolved.terminalId, ...(opts.detail ? opts.detail(resolved.tracked) : {}) },
+      signal: opts.signal,
+    },
+  );
+  if (!ctx.terminals) throw new Fail('terminals_unavailable', 503, 'terminal bridge unavailable');
+  return { ...resolved, terminals: ctx.terminals };
+}
 
-    signal,
-  });
+export async function toolListTerminal(ctx: ServiceContext, session: CollabSession, args: Record<string, unknown>, signal: AbortSignal) {
+  const { nodeId, workspaceId } = resolveTargetWorkspace(session, args);
+  await enforceTargetPolicy(
+    ctx,
+    session,
+    { nodeId, workspaceId, objectId: `node:${nodeId}/ws:${workspaceId}`, objectKind: 'terminal' },
+    { action: 'list_terminal', signal },
+  );
   const raw: TerminalInfo[] = ctx.terminals ? await ctx.terminals.list(nodeId, signal) : [];
   const trackedById = new Map(ctx.store.listObjects({ nodeId, objectKind: 'terminal' }).map((o) => [o.objectId, o]));
   const terminals = raw
@@ -108,24 +152,14 @@ export async function toolReadTerminal(
   approvalId: string | undefined,
   signal: AbortSignal,
 ) {
-  const { nodeId, terminalId, workspaceId, tracked } = await resolveTargetTerminal(ctx, session, args, signal);
-  await ctx.enforcePolicy({
-    session,
-    targetNodeId: nodeId,
-    targetWorkspaceId: workspaceId,
-    objectId: terminalId,
-    objectKind: 'terminal',
+  const { nodeId, terminalId, terminals } = await enforceTerminalAction(ctx, session, args, {
     action: 'read_terminal',
-
-    targetObject: tracked,
     approvalId,
-    detail: { terminalId },
     signal,
   });
-  if (!ctx.terminals) throw new Fail('terminals_unavailable', 503, 'terminal bridge unavailable');
   // ALWAYS pass lines: 0 per AGENTS.md and PLAN.md §9.3 so background reads
   // never scroll alternate-screen programs.
-  const res = await ctx.terminals.readScreen(nodeId, terminalId, { lines: 0, signal });
+  const res = await terminals.readScreen(nodeId, terminalId, { lines: 0, signal });
   return { nodeId, terminalId, lines: 0, text: res.text };
 }
 
@@ -138,24 +172,16 @@ export async function toolSendText(
 ) {
   const text = typeof args.text === 'string' ? args.text : '';
   if (!text) throw new Fail('invalid_params', 400, 'send_text requires non-empty text');
-  if (Buffer.byteLength(text, 'utf8') > 64 * 1024) throw new Fail('text_too_large', 413, 'text exceeds 64 KiB');
-  const { nodeId, terminalId, workspaceId, tracked } = await resolveTargetTerminal(ctx, session, args, signal);
-  await ctx.enforcePolicy({
-    session,
-    targetNodeId: nodeId,
-    targetWorkspaceId: workspaceId,
-    objectId: terminalId,
-    objectKind: 'terminal',
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (bytes > 64 * 1024) throw new Fail('text_too_large', 413, 'text exceeds 64 KiB');
+  const { nodeId, terminalId, terminals } = await enforceTerminalAction(ctx, session, args, {
     action: 'send_text',
-
-    targetObject: tracked,
     approvalId,
-    detail: { terminalId, bytes: Buffer.byteLength(text, 'utf8') },
+    detail: () => ({ bytes }),
     signal,
   });
-  if (!ctx.terminals) throw new Fail('terminals_unavailable', 503, 'terminal bridge unavailable');
-  await ctx.terminals.sendText(nodeId, terminalId, text, signal);
-  return { ok: true, nodeId, terminalId, bytes: Buffer.byteLength(text, 'utf8') };
+  await terminals.sendText(nodeId, terminalId, text, signal);
+  return { ok: true, nodeId, terminalId, bytes };
 }
 
 export async function toolSendKeys(
@@ -170,22 +196,13 @@ export async function toolSendKeys(
     throw new Fail('invalid_params', 400, 'send_keys requires 1-64 key strings');
   }
   const encoded = encodeTerminalKeys(keys as string[]);
-  const { nodeId, terminalId, workspaceId, tracked } = await resolveTargetTerminal(ctx, session, args, signal);
-  await ctx.enforcePolicy({
-    session,
-    targetNodeId: nodeId,
-    targetWorkspaceId: workspaceId,
-    objectId: terminalId,
-    objectKind: 'terminal',
+  const { nodeId, terminalId, terminals } = await enforceTerminalAction(ctx, session, args, {
     action: 'send_keys',
-
-    targetObject: tracked,
     approvalId,
-    detail: { terminalId, keys },
+    detail: () => ({ keys }),
     signal,
   });
-  if (!ctx.terminals) throw new Fail('terminals_unavailable', 503, 'terminal bridge unavailable');
-  await ctx.terminals.sendKeys(nodeId, terminalId, encoded, signal);
+  await terminals.sendKeys(nodeId, terminalId, encoded, signal);
   return { ok: true, nodeId, terminalId, sentKeys: keys.length };
 }
 
@@ -208,21 +225,12 @@ export async function toolWaitFor(
     }
   }
   const timeoutMs = clampWaitMs(typeof args.timeoutSec === 'number' ? args.timeoutSec : undefined, ctx.defaultWaitSeconds());
-  const { nodeId, terminalId, workspaceId, tracked } = await resolveTargetTerminal(ctx, session, args, signal);
-  await ctx.enforcePolicy({
-    session,
-    targetNodeId: nodeId,
-    targetWorkspaceId: workspaceId,
-    objectId: terminalId,
-    objectKind: 'terminal',
+  const { nodeId, terminalId, terminals } = await enforceTerminalAction(ctx, session, args, {
     action: 'wait_for',
-
-    targetObject: tracked,
     approvalId,
-    detail: { terminalId, timeoutMs },
+    detail: () => ({ timeoutMs }),
     signal,
   });
-  if (!ctx.terminals) throw new Fail('terminals_unavailable', 503, 'terminal bridge unavailable');
 
   const started = ctx.now();
   const deadline = started + timeoutMs;
@@ -232,7 +240,7 @@ export async function toolWaitFor(
       throw new Fail('collab_mcp_disabled', 403, 'wait_for cancelled');
     }
     // Always lines: 0!
-    const res = await ctx.terminals.readScreen(nodeId, terminalId, { lines: 0, signal });
+    const res = await terminals.readScreen(nodeId, terminalId, { lines: 0, signal });
     lastText = res.text;
     const matched = re ? re.test(lastText) : lastText.includes(pattern);
     if (matched) {
@@ -253,27 +261,19 @@ export async function toolRunInPane(
   approvalId: string | undefined,
   signal: AbortSignal,
 ) {
-  const nodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId;
-  const workspaceId = typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId;
+  const { nodeId, workspaceId } = resolveTargetWorkspace(session, args);
   const command = typeof args.command === 'string' ? args.command : undefined;
   const cwd = typeof args.cwd === 'string' ? args.cwd : session.cwd;
   const focus = args.focus === true;
   if (cwd && !validCleanPosixPath(cwd)) throw new Fail('invalid_path', 400, 'cwd must be a clean absolute POSIX path');
   const objectId = `pane:${nodeId}/${workspaceId}`;
 
-  await ctx.enforcePolicy({
+  await enforceTargetPolicy(
+    ctx,
     session,
-    targetNodeId: nodeId,
-    targetWorkspaceId: workspaceId,
-    objectId,
-    objectKind: 'terminal',
-    action: 'run_in_pane',
-
-    changesFocus: focus,
-    approvalId,
-    detail: { nodeId, workspaceId, command, focus },
-    signal,
-  });
+    { nodeId, workspaceId, objectId, objectKind: 'terminal' },
+    { action: 'run_in_pane', changesFocus: focus, approvalId, detail: { nodeId, workspaceId, command, focus }, signal },
+  );
   if (!ctx.terminals) throw new Fail('terminals_unavailable', 503, 'terminal bridge unavailable');
   const created = await ctx.terminals.spawn(nodeId, {
     command,
@@ -312,23 +312,14 @@ export async function toolCloseTerminal(
   approvalId: string | undefined,
   signal: AbortSignal,
 ) {
-  const { nodeId, terminalId, workspaceId, tracked } = await resolveTargetTerminal(ctx, session, args, signal);
-  await ctx.enforcePolicy({
-    session,
-    targetNodeId: nodeId,
-    targetWorkspaceId: workspaceId,
-    objectId: terminalId,
-    objectKind: 'terminal',
+  const { nodeId, terminalId, terminals } = await enforceTerminalAction(ctx, session, args, {
     action: 'close_terminal',
-
-    targetObject: tracked,
     closingTerminal: true,
     approvalId,
-    detail: { terminalId, owner: tracked?.owner ?? 'user' },
+    detail: (tracked) => ({ owner: tracked?.owner ?? 'user' }),
     signal,
   });
-  if (!ctx.terminals) throw new Fail('terminals_unavailable', 503, 'terminal bridge unavailable');
-  await ctx.terminals.close(nodeId, terminalId, signal);
+  await terminals.close(nodeId, terminalId, signal);
   const existing = ctx.store.getObject(terminalId);
   if (existing && existing.nodeId === nodeId) ctx.store.removeObject(terminalId);
   return { ok: true, nodeId, terminalId };

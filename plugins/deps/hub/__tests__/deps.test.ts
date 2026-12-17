@@ -59,7 +59,7 @@ import { providersFeature } from '../../../providers/hub/index.ts';
 import { MemoryModelCache } from '../../../providers/hub/modelcache.ts';
 import { Artifacts, DEFAULT_VERSION as CODE_SERVER_DEFAULT_VERSION, PINNED as CODE_SERVER_PINNED } from '../../../vscode/hub/artifacts.ts';
 import { COMPILED_SUBSCRIPTION_GATES, buildDependencyDoctor, summarizeSubscriptionGates } from '../doctor.ts';
-import { fetchSignedManifestPair, manifestUrlRefusal } from '../fetch.ts';
+import { fetchSignedManifestPair, manifestUrlRefusal, resolveClaudeSdkFromRegistry } from '../fetch.ts';
 import { depsFeature, type DepsOptions } from '../index.ts';
 import { DepsKey } from '../settings.ts';
 
@@ -1351,188 +1351,16 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
   });
 });
 
-test('import while offline stages a verified revision and never transmits it or activates a replacement implicitly', async () => {
-  const { price, keys, start } = await import('../../../../backend/shared/testdata/pricing.ts');
-  const make = () => {
-    const { deps, testHub: hub } = makeDepsHub({
-      deps: {
-        pubkeys: keys,
-        now: () => start,
-        offline: true,
-        fetch: async () => {
-          throw new Error('no network');
-        },
+test('resolveClaudeSdkFromRegistry enforces offline mode directly before any network fetch', async () => {
+  let fetches = 0;
+  await expect(
+    resolveClaudeSdkFromRegistry('0.3.322', {
+      offline: true,
+      fetch: async () => {
+        fetches++;
+        return new Response('should not run', { status: 200 });
       },
-    });
-    const post = (name: string, body: unknown) =>
-      hub.request('POST', '/api/p/deps/pricing/' + name, { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } });
-    return { hub, post, deps };
-  };
-  const input = price(1);
-  const { hub, post, deps } = make();
-  expect((await post('import', { ...input, signature: 'bad' })).status).toBe(400);
-  const response = await post('import', input);
-  expect(response.status).toBe(200);
-  const { revision, version } = (await response.json()) as { revision: string; version: string };
-  expect(deps.pricing()).toBeUndefined();
-  expect((await post('apply', { revision })).status).toBe(200);
-  expect(deps.pricing()?.snapshot.aiCost('openai', 'gpt-5.99', 100, 100)).toMatchObject({ priceVersion: version, costUsdMicros: 1800 });
-  const stat = await hub.request('GET', '/api/p/deps/pricing');
-  expect(await stat.json()).toMatchObject({ active: { revision }, version });
-  expect(JSON.stringify(hub.audit.records())).not.toContain('gpt-5.99');
-  expect((await post('apply', { revision: 'bundled' })).status).toBe(200);
-  expect(deps.pricing()).toBeUndefined();
-});
-
-test('the pricing check route uses only the configured URL and does not grant activation or alter dependency pins', async () => {
-  const { price, keys, start } = await import('../../../../backend/shared/testdata/pricing.ts');
-  const input = price(5);
-  const feed = 'https://prices.example.org/prices.json';
-  const calls: string[] = [];
-  const { deps, testHub: hub } = makeDepsHub({
-    settings: { [DepsKey.PricesUrl]: feed },
-    deps: {
-      pubkeys: keys,
-      now: () => start,
-      fetch: async (url) => {
-        calls.push(url);
-        return new Response(url.endsWith('.sig') ? input.signature : input.raw);
-      },
-    },
-  });
-  const res = await hub.request('POST', '/api/p/deps/pricing/check');
-  expect(res.status).toBe(200);
-  expect(calls).toEqual([feed, feed + '.sig']);
-  expect(deps.pricing()).toBeUndefined();
-  expect(deps.status().manifestSeq).toBe(0);
-  expect(await (await hub.request('GET', '/api/p/deps/pricing')).json()).toMatchObject({
-    automatic: false,
-    configured: true,
-    available: { sequence: 5 },
-  });
-});
-
-test('new settings alone activate a price subscription, an offline hub never starts its timer', async () => {
-  const { price, keys, start } = await import('../../../../backend/shared/testdata/pricing.ts');
-  const input = price(1);
-  const calls: string[] = [];
-  const options = {
-    pubkeys: keys,
-    now: () => start,
-    fetch: async (url: string) => {
-      calls.push(url);
-      return new Response(url.endsWith('.sig') ? input.signature : input.raw);
-    },
-  };
-  const feed = 'https://prices.example.org/prices.json';
-  jest.useFakeTimers();
-  try {
-    makeDepsHub({ settings: { [DepsKey.PricesUrl]: feed, [DepsKey.AutoPrices]: true }, deps: { ...options, offline: true } });
-    const { deps, settingsStore } = makeDepsHub({ settings: { [DepsKey.PricesUrl]: feed }, deps: options });
-    jest.advanceTimersByTime(1);
-    expect(calls).toHaveLength(0);
-    const activated = Promise.withResolvers<void>();
-    const off = deps.onPricingChanged(() => activated.resolve());
-    settingsStore.set(DepsKey.AutoPrices, '', true);
-    jest.advanceTimersByTime(1);
-    await activated.promise;
-    off();
-    expect(calls).toEqual([feed, feed + '.sig']);
-    expect(deps.pricing()?.info.sequence).toBe(1);
-    expect(deps.effectiveCodeServer().source).toBe('compiled');
-    settingsStore.set(DepsKey.AutoPrices, '', false);
-    jest.advanceTimersByTime(86400001);
-    expect(calls).toHaveLength(2);
-  } finally {
-    jest.useRealTimers();
-  }
-});
-
-test('one build reprices subscribed, pinned and offline hubs only after their own activation', async () => {
-  const { price, keys, start } = await import('../../../../backend/shared/testdata/pricing.ts');
-  const { hubDBBeside, openShared } = await import('../../../../backend/shared/store/index.ts');
-  const day = 86400000;
-  let now = start;
-  const issue = (seq: number, input: number) =>
-    price(seq, input, { verifiedAt: new Date(now).toISOString(), expiresAt: new Date(now + 2 * day).toISOString() });
-  let feed = issue(1, 9);
-  const requests: string[] = [];
-  const make = (mode: 'automatic' | 'pinned' | 'offline') =>
-    makeDepsHub({
-      persistSettings: true,
-      settings: { [DepsKey.PricesUrl]: 'https://prices.example.org/prices.json', [DepsKey.AutoPrices]: mode !== 'pinned' },
-      deps: {
-        pubkeys: keys,
-        now: () => now,
-        autoCheckIntervalMs: 100,
-        offline: mode === 'offline',
-        fetch: async (url: string) => {
-          requests.push(mode);
-          return new Response(url.endsWith('.sig') ? feed.signature : feed.raw);
-        },
-      },
-    });
-  type Hub = ReturnType<typeof make>;
-  const post = async (h: Hub, op: string, body: unknown) => {
-    const r = await h.testHub.request('POST', '/api/p/deps/pricing/' + op, {
-      body: JSON.stringify(body),
-      headers: { 'content-type': 'application/json' },
-    });
-    expect(r.status).toBe(200);
-    return (await r.json()) as { revision: string };
-  };
-  const check = async (h: Hub) =>
-    (await (await h.testHub.request('GET', '/api/p/deps/pricing')).json()) as { version: string; bundled: string };
-  const cost = (h: Hub) => h.deps.pricing()?.snapshot.aiCost('openai', 'gpt-5.99', 100, 100);
-  const tick = async (h: Hub, advance: number) => {
-    const activation = Promise.withResolvers<void>();
-    const off = h.deps.onPricingChanged(() => activation.resolve());
-    try {
-      jest.advanceTimersByTime(advance);
-      await activation.promise;
-      await check(h);
-    } finally {
-      off();
-    }
-  };
-  jest.useFakeTimers();
-  try {
-    const subscribed = make('automatic'),
-      pinned = make('pinned'),
-      offline = make('offline');
-    await tick(subscribed, 1);
-    const original = await post(pinned, 'check', {});
-    expect(cost(pinned)).toBeUndefined();
-    await post(pinned, 'apply', { revision: original.revision });
-    await post(offline, 'import', feed);
-    await post(offline, 'apply', { revision: original.revision });
-    for (const h of [subscribed, pinned, offline])
-      expect(cost(h)).toMatchObject({ costUsdMicros: 1800, priceVersion: (await check(h)).version });
-    now += day;
-    feed = issue(2, 12);
-    await tick(subscribed, 101);
-    const next = await post(pinned, 'check', {});
-    await post(offline, 'import', feed);
-    expect(cost(subscribed)?.costUsdMicros).toBe(2100);
-    for (const h of [pinned, offline]) {
-      expect(cost(h)?.costUsdMicros).toBe(1800);
-      await post(h, 'apply', { revision: next.revision });
-      expect(cost(h)).toMatchObject({ costUsdMicros: 2100, priceVersion: (await check(subscribed)).version });
-    }
-    expect(requests).toEqual(['automatic', 'automatic', 'pinned', 'pinned', 'automatic', 'automatic', 'pinned', 'pinned']);
-    const db = openShared(hubDBBeside(offline.settingsStore.path, 'settings'));
-    try {
-      db.run("UPDATE deps_pricing SET signature='broken' WHERE slot='active'");
-      const status = await check(offline);
-      expect(status).toMatchObject({ version: status.bundled, unavailable: { active: true, available: false } });
-      expect(cost(offline)).toBeUndefined();
-      expect(cost(subscribed)?.costUsdMicros).toBe(2100);
-      await post(offline, 'apply', { revision: next.revision });
-      expect(cost(offline)?.costUsdMicros).toBe(2100);
-    } finally {
-      db.close();
-    }
-  } finally {
-    jest.useRealTimers();
-  }
+    }),
+  ).rejects.toMatchObject({ code: 'offline' });
+  expect(fetches).toBe(0);
 });

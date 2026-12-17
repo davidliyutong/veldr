@@ -46,7 +46,8 @@ function waitForReply(waiters: Set<Reply>, signal?: AbortSignal, timeout?: numbe
  * write is still being acknowledged. Only a disconnect retires that write. */
 export class LayoutSession {
   readonly kind = 'live';
-  readonly id = Symbol();
+  private token = Symbol();
+  private readonly terminalEpochs = new Map<string, number>();
   /** Old addresses awaiting replacement on this core alone. */
   readonly restoring = new Map<string, Pending>();
   /** Only the program started by this session can lose a placement race. */
@@ -64,6 +65,18 @@ export class LayoutSession {
 
   constructor(prior?: Retained) {
     this.doc = { kind: 'waiting', prior };
+  }
+
+  get id(): symbol {
+    return this.token;
+  }
+
+  terminalEpoch(address: string): number {
+    return this.terminalEpochs.get(address) ?? 0;
+  }
+
+  bumpTerminal(address: string) {
+    this.terminalEpochs.set(address, this.terminalEpoch(address) + 1);
   }
 
   get visible(): Layout | undefined {
@@ -159,6 +172,13 @@ export class LayoutSession {
       delete request.afterRead;
       use?.(this.doc.layout);
     }
+  }
+
+  /** A subsequent snapshot on the same connection follows missed events:
+   * rotate the session token so pending confirmations do not carry across. */
+  snapshot() {
+    if (!this.awaitingSnapshot) this.token = Symbol();
+    this.refresh();
   }
 
   refresh() {
@@ -257,6 +277,7 @@ export class LayoutSession {
     this.cancelRead();
     const writing = this.writing;
     this.doc = { kind: 'retired' };
+    this.terminalEpochs.clear();
     this.restoring.clear();
     this.replacements.clear();
     this.resuming.clear();

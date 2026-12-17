@@ -3,10 +3,8 @@
 // failure reporting, the strict stylesheets of the Mobile PWA and the Cloud
 // Portal, and live verification against the repository's renderer/src,
 // mobile/src and cloud/web/src.
-import { afterAll, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { expect, test } from 'bun:test';
+import { join } from 'node:path';
 import {
   extractDefs,
   extractLiterals,
@@ -19,20 +17,9 @@ import {
   scanCssTokens,
   stripCommentsAndStrings,
 } from './css-tokens.ts';
+import { makeTestRepo } from './test-repo.ts';
 
-const dirs: string[] = [];
-afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
-
-function makeFixture(files: Record<string, string>): string {
-  const dir = mkdtempSync(join(tmpdir(), 'css-tokens-'));
-  dirs.push(dir);
-  for (const [rel, content] of Object.entries(files)) {
-    const full = join(dir, rel);
-    mkdirSync(dirname(full), { recursive: true });
-    writeFileSync(full, content);
-  }
-  return dir;
-}
+const makeFixture = (files: Record<string, string>): string => makeTestRepo('css-tokens-', files);
 
 test('stripCommentsAndStrings preserves line numbers and ignores comments/strings', () => {
   const css = [

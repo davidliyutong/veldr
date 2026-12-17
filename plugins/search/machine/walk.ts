@@ -21,58 +21,111 @@ export const CHUNK_SIZE = READ_CHUNK;
  * counted in skippedLongLines. */
 export const MAX_WALK_LINE = 256 << 10;
 
-/** A query's expressions: re for a line; any, when it can tell, for a
+/** A line's matcher: plain RE2 or boundary-aware whole-word RE2 (start-of-line
+ * or preceded by a non-word character, followed by end-of-line or a non-word
+ * character). */
+export type LineMatcher = { whole: false; re: RE2JS } | { whole: true; start: RE2JS; after: RE2JS };
+
+/** A query's expressions: matcher for a line; any, when it can tell, for a
  * whole file at once (MULTILINE, over its lines joined by "\n"), null when
  * the expression names the text's own start or end or turns flags off. */
 export interface Compiled {
-  re: RE2JS;
+  matcher: LineMatcher;
   any: RE2JS | null;
 }
+
+/** Non-word character class for RE2JS whole-word boundaries, aligned with
+ * ripgrep's Unicode `\w` (letters, combining marks, decimal digits, letter
+ * numbers, connector punctuation, and ZWNJ/ZWJ join controls). Scoped with
+ * `(?-i:...)` so case-insensitive queries never alter boundary classes. */
+const NON_WORD = String.raw`(?-i:[^\p{L}\p{M}\p{Nd}\p{Nl}\p{Pc}\x{200c}\x{200d}])`;
 
 /** The regular expression of a query: its text quoted unless it is a
  * regular expression, case-insensitive unless asked otherwise. Expressions
  * are RE2's (re2js), of the family of ripgrep's: matching takes time linear
  * in the text whatever the expression, so no query can hold the node's
  * thread; backreferences and lookaround are refused (bad_regex). */
-export function compile(q: Pick<Query, 'query' | 'regex' | 'caseSensitive'>): Compiled {
+export function compile(q: Pick<Query, 'query' | 'regex' | 'caseSensitive' | 'wholeWord'>): Compiled {
   const expr = q.regex ? q.query : RE2JS.quote(q.query);
   const flags = q.caseSensitive ? 0 : RE2JS.CASE_INSENSITIVE;
   try {
+    // Validate the standalone expression first so unbalanced syntax cannot be
+    // masked by the whole-word boundary wrapper.
     const re = RE2JS.compile(expr, flags);
     // \A and \z anchor at the whole text, and a flag group that turns flags
     // off ("(?-m)") could turn MULTILINE off: a look at the whole file could
     // then miss a line's match.
     const whole = !q.regex || !/\\[Az]|\(\?[a-zA-Z]*-/.test(expr);
-    return { re, any: whole ? RE2JS.compile(expr, flags | RE2JS.MULTILINE) : null };
+    const any = whole ? RE2JS.compile(expr, flags | RE2JS.MULTILINE) : null;
+    if (q.wholeWord) {
+      const start = RE2JS.compile(`(?:^|${NON_WORD})(${expr})(?:$|${NON_WORD})`, flags);
+      const after = RE2JS.compile(`${NON_WORD}(${expr})(?:$|${NON_WORD})`, flags);
+      return { matcher: { whole: true, start, after }, any };
+    }
+    return { matcher: { whole: false, re }, any };
   } catch (e) {
     // The engine's words say what is wrong with the expression.
     throw new Fail('bad_regex', 400, (e as Error).message, { detail: (e as Error).message });
   }
 }
 
-const WORD = /[\p{L}\p{Nd}_]/u;
-
-/** Whether the match [s, e) of text stands as a whole word: no word
- * character right before or after it. */
-function wordAt(text: string, s: number, e: number): boolean {
-  if (s > 0) {
-    const lo = s >= 2 && /[\udc00-\udfff]/.test(text[s - 1]) && /[\ud800-\udbff]/.test(text[s - 2]) ? s - 2 : s - 1;
-    if (WORD.test(String.fromCodePoint(text.codePointAt(lo)!))) return false;
+/** UTF-16 start index of the code point immediately before `index`. */
+function prevCodePointStart(text: string, index: number): number {
+  if (index <= 0) return 0;
+  if (index >= 2) {
+    const lo = text.charCodeAt(index - 1);
+    const hi = text.charCodeAt(index - 2);
+    if (lo >= 0xdc00 && lo <= 0xdfff && hi >= 0xd800 && hi <= 0xdbff) return index - 2;
   }
-  if (e < text.length && WORD.test(String.fromCodePoint(text.codePointAt(e)!))) return false;
-  return true;
+  return index - 1;
+}
+
+/** UTF-16 end index of the code point starting at `index`. */
+function nextCodePointEnd(text: string, index: number): number {
+  if (index >= text.length) return text.length;
+  return index + ((text.codePointAt(index) ?? 0) > 0xffff ? 2 : 1);
 }
 
 /** The matches in a line of text (UTF-16 indices), at most max of them;
  * empty matches find nothing to show. */
-export function lineMatches(re: RE2JS, text: string, whole: boolean, max = Infinity): Span[] {
+export function lineMatches(compiled: Compiled, text: string, max = Infinity): Span[] {
   const out: Span[] = [];
-  const m = re.matcher(text);
-  while (out.length < max && m.find()) {
-    const s = m.start();
-    const e = m.end();
-    if (e === s || (whole && !wordAt(text, s, e))) continue;
+  if (!compiled.matcher.whole) {
+    const m = compiled.matcher.re.matcher(text);
+    while (out.length < max && m.find()) {
+      const s = m.start();
+      const e = m.end();
+      if (e === s) continue;
+      out.push([s, e]);
+    }
+    return out;
+  }
+  const mStart = compiled.matcher.start.matcher(text);
+  const mAfter = compiled.matcher.after.matcher(text);
+  let cursor = 0;
+  let first = true;
+  while (out.length < max && cursor <= text.length) {
+    let m: ReturnType<RE2JS['matcher']>;
+    let ok: boolean;
+    if (first) {
+      first = false;
+      m = mStart;
+      ok = m.find(0);
+    } else {
+      if (cursor === 0) break;
+      m = mAfter;
+      ok = m.find(prevCodePointStart(text, cursor));
+    }
+    if (!ok) break;
+    const s = m.start(1);
+    const e = m.end(1);
+    if (e === s) {
+      if (s >= text.length) break;
+      cursor = nextCodePointEnd(text, s);
+      continue;
+    }
     out.push([s, e]);
+    cursor = e;
   }
   return out;
 }
@@ -92,19 +145,19 @@ function byteSpans(text: string, spans: Span[]): Span[] {
 
 /** Searches a single line (raw bytes without trailing '\n'), stripping a
  * trailing '\r' if present; false once c is full. */
-function searchLine(c: Collector, q: Compiled, whole: boolean, rel: string, lineNo: number, raw: Buffer): boolean {
+function searchLine(c: Collector, q: Compiled, rel: string, lineNo: number, raw: Buffer): boolean {
   const line = raw.length > 0 && raw[raw.length - 1] === 0x0d ? raw.subarray(0, -1) : raw;
   const left = c.limit - c.res.matchCount;
   if (left <= 0) return false;
   if (isUtf8(line)) {
     const text = line.toString('utf8');
-    const found = lineMatches(q.re, text, whole, left);
+    const found = lineMatches(q, text, left);
     if (!found.length) return true;
     return c.add(rel, lineNo, line, byteSpans(text, found));
   }
   // Not UTF-8: each byte that is not UTF-8 decodes as one replacement character.
   const { text, byteAt } = decodeMapped(line);
-  const found = lineMatches(q.re, text, whole, left);
+  const found = lineMatches(q, text, left);
   if (!found.length) return true;
   return c.add(
     rel,
@@ -138,14 +191,12 @@ export class LineScanner {
   private over = false;
   private readonly c: Collector;
   private readonly q: Compiled;
-  private readonly whole: boolean;
   private readonly rel: string;
   private readonly maxLine: number;
 
-  constructor(c: Collector, q: Compiled, whole: boolean, rel: string, maxLine = MAX_WALK_LINE) {
+  constructor(c: Collector, q: Compiled, rel: string, maxLine = MAX_WALK_LINE) {
     this.c = c;
     this.q = q;
-    this.whole = whole;
     this.rel = rel;
     this.maxLine = maxLine;
   }
@@ -220,7 +271,7 @@ export class LineScanner {
         this.parts = [];
         this.size = 0;
       }
-      if (!searchLine(this.c, this.q, this.whole, this.rel, no, line)) return false;
+      if (!searchLine(this.c, this.q, this.rel, no, line)) return false;
     }
     return !this.c.full;
   }
@@ -239,13 +290,13 @@ export class LineScanner {
     const line = this.parts.length === 1 ? this.parts[0]! : Buffer.concat(this.parts, this.size);
     this.parts = [];
     this.size = 0;
-    return searchLine(this.c, this.q, this.whole, this.rel, this.lineNo++, line);
+    return searchLine(this.c, this.q, this.rel, this.lineNo++, line);
   }
 }
 
 /** Adds the matches of each line of data to c; false once c is full. */
-export function searchText(c: Collector, q: Compiled, whole: boolean, rel: string, data: Buffer): boolean {
-  const scanner = new LineScanner(c, q, whole, rel);
+export function searchText(c: Collector, q: Compiled, rel: string, data: Buffer): boolean {
+  const scanner = new LineScanner(c, q, rel);
   if (!scanner.push(data)) return false;
   return scanner.end();
 }
@@ -271,7 +322,7 @@ export async function walk(q: Query, stop: Stop, pending = new Pending()): Promi
     accept: ({ rel, directory }) => !exclude.self(rel) && (directory || include.empty || include.any(rel)),
     async visit({ abs, rel, directory }) {
       if (directory) return true;
-      const scanner = new LineScanner(c, re, !!q.wholeWord, rel);
+      const scanner = new LineScanner(c, re, rel);
       const outcome = await readProjectFile(abs, calls, buf, MAX_FILE_SIZE, budget, (chunk) => scanner.push(chunk));
       const cont = outcome === 'text' ? scanner.end() : outcome !== 'stop';
       skippedLongLines += scanner.skippedLongLines;

@@ -12,7 +12,7 @@ import { extractImports, parseSource, propertyName } from './import-graph.ts';
 export const TEST_HYGIENE_ALLOWLIST = 'test-hygiene';
 
 /** Package roots scanned for unit tests (`*.test.ts`, `*.test.tsx`). */
-export const TEST_PACKAGE_ROOTS: readonly string[] = ['backend', 'plugins', 'renderer', 'desktop', 'mobile', 'site', 'cloud'];
+export const TEST_PACKAGE_ROOTS: readonly string[] = ['backend', 'plugins', 'packages', 'renderer', 'desktop', 'mobile', 'site', 'cloud'];
 
 export type HygieneRule =
   | 'no-bun-which'

@@ -12,16 +12,13 @@ import { t } from '../i18n';
 import { useStore } from '../state/store';
 import { surfaceMenu } from '../commands/menus';
 import { Dialogs } from '../components/Dialogs';
-import { createDesktopHost, setHostForTest } from '../host';
 import { readyMachine, settle } from './fakeTerms';
 import { pathMenuPlugin, withPlugins } from './fixtures';
 import { withTestRoot } from './teardown';
-import { withDownloadLinks, withTransfers } from './transferFixture';
+import { withTransfers } from './transferFixture';
 
-withTransfers();
-const { clicked, expectFollowed } = withDownloadLinks();
+const transfers = withTransfers();
 const flush = () => act(settle);
-const fetches: Array<{ url: string; method: string }> = [];
 const dirs: Record<string, { name: string; size: number; is_dir: boolean }[]> = {
   '/home/u/proj': [
     { name: 'src', size: 0, is_dir: true },
@@ -33,13 +30,11 @@ const dirs: Record<string, { name: string; size: number; is_dir: boolean }[]> = 
 };
 
 beforeEach(() => {
-  fetches.length = 0;
   useStore.setState({
     toasts: [],
     machines: { local: readyMachine('local', { kind: 'local', label: 'Mac' }), gpu: readyMachine('gpu') },
   });
-  vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
-    fetches.push({ url, method: init?.method ?? 'GET' });
+  vi.stubGlobal('fetch', (url: string) => {
     const u = new URL(url, 'http://hub');
     if (u.pathname.endsWith('/list')) {
       const path = u.searchParams.get('path')!;
@@ -48,13 +43,10 @@ beforeEach(() => {
         return Promise.resolve(new Response(JSON.stringify({ error: 'not_found', message: 'no such directory' }), { status: 404 }));
       return Promise.resolve(new Response(JSON.stringify({ dir: { name: '', path, is_dir: true }, entries })));
     }
-    const missing = u.searchParams.getAll('path').some((p) => p.includes('missing'));
-    // A failed download answers its message as text, its code in a header.
-    return Promise.resolve(new Response(null, missing ? { status: 404, headers: { 'X-Error-Code': 'not_found' } } : { status: 200 }));
+    return Promise.resolve(new Response(null, { status: 200 }));
   });
 });
 afterEach(() => {
-  setHostForTest(undefined);
   vi.unstubAllGlobals();
   useDialog.setState({ current: undefined });
 });
@@ -79,27 +71,16 @@ describe('pane menu', () => {
     ]);
     item(entries, 'Download a.txt').run!();
     await flush();
-    // Checked first, then downloaded with a same-origin link.
-    expect(fetches).toEqual([{ url: '/api/m/gpu/download?path=%2Fhome%2Fu%2Fproj%2Fa.txt', method: 'HEAD' }]);
-    expectFollowed('gpu', '/home/u/proj/a.txt');
+    expect(transfers.downloadPaths).toEqual([{ m: 'gpu', path: '/home/u/proj/a.txt' }]);
   });
 
-  it('makes a path that names nothing a note', async () => {
-    const entries = surfaceMenu({ ctx: { m: 'gpu', cwd: '/home/u' }, link: { kind: 'path', text: 'missing.txt' } });
-    item(entries, 'Download missing.txt').run!();
-    await flush();
-    expect(clicked).toEqual([]);
-    expect(useStore.getState().toasts.map((x) => x.msg)).toEqual(['Could not download missing.txt: It was not found.']);
-  });
-
-  it('has no downloads for the desktop app’s own local machine, and enables them in remote mode', () => {
-    setHostForTest(createDesktopHost({ mode: 'local' }));
+  it('offers downloads only where the transfer service allows them', () => {
+    transfers.downloadable = (m) => m !== 'local';
     const local = surfaceMenu({ ctx: { m: 'local', cwd: '/Users/u' }, link: { kind: 'path', text: 'a.txt' } });
     expect(labels(local).filter((l) => l.startsWith('Download'))).toEqual([]);
     const remote = surfaceMenu({ ctx: { m: 'gpu', cwd: '/home/u' } });
     expect(labels(remote)).toEqual(['Copy', '-', 'Copy Directory', '-', 'Download files…']);
-    // In remote Hub mode, the remote Hub's `local` machine is remote to this desktop.
-    setHostForTest(createDesktopHost({ mode: 'remote' }));
+    transfers.downloadable = () => true;
     expect(labels(surfaceMenu({ ctx: { m: 'local', cwd: '/Users/u' } }))).toContain('Download files…');
   });
 });
@@ -141,7 +122,7 @@ describe('download chooser', () => {
     check(host, 'a.txt');
     expect(count(host)).toBe('2 selected');
     act(() => button(host, 'Download').click());
-    expectFollowed('gpu', '/home/u/proj/src', '/home/u/proj/a.txt');
+    expect(transfers.downloads).toEqual([{ m: 'gpu', paths: ['/home/u/proj/src', '/home/u/proj/a.txt'] }]);
     await flush();
     expect(closed()).toBe(true);
   });
@@ -169,7 +150,7 @@ describe('download chooser', () => {
     expect(crumbs().at(-1)).toBe('/home/u');
     act(() => host.querySelector<HTMLInputElement>('.download-list [data-select-all]')!.click());
     act(() => button(host, 'Download').click());
-    expectFollowed('gpu', '/home/u/proj');
+    expect(transfers.downloads).toEqual([{ m: 'gpu', paths: ['/home/u/proj'] }]);
   });
 
   it('checks a range with Shift and filters the entries by name, keeping what the filter hides checked', async () => {
@@ -193,7 +174,7 @@ describe('download chooser', () => {
     expect(rows(host)).toHaveLength(3);
     expect(closed()).toBe(false);
     act(() => button(host, 'Download').click());
-    expectFollowed('gpu', '/home/u/proj/src', '/home/u/proj/b.png');
+    expect(transfers.downloads).toEqual([{ m: 'gpu', paths: ['/home/u/proj/src', '/home/u/proj/b.png'] }]);
   });
 
   it('shows why a directory cannot be listed and closes on Escape', async () => {
@@ -204,6 +185,6 @@ describe('download chooser', () => {
     });
     await flush();
     expect(closed()).toBe(true);
-    expect(clicked).toEqual([]);
+    expect(transfers.downloads).toEqual([]);
   });
 });

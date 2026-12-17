@@ -20,14 +20,40 @@ import {
 
 import type { DbColumn } from './shared/contract.ts';
 
+const columnWriteModeSchema = z.enum(['read_only', 'insert_only']);
+
 const columnSchema = z.object({
   generated: z.boolean().optional(),
+  writeMode: columnWriteModeSchema.optional(),
   name: z.string(),
   type: z.string(),
   nullable: z.boolean(),
   primaryKey: z.boolean(),
   defaultValue: z.string().nullable().optional(),
 } satisfies { [K in keyof DbColumn]-?: z.ZodType<DbColumn[K]> });
+
+const writeDenyReasonSchema = z.enum([
+  'read_only',
+  'view',
+  'transactions',
+  'no_primary_key',
+  'virtual_table',
+  'unsupported_collection',
+  'outdated_node',
+]);
+
+const writeCapabilitySchema = z.discriminatedUnion('allowed', [
+  z.object({ allowed: z.literal(true) }),
+  z.object({ allowed: z.literal(false), reason: writeDenyReasonSchema }),
+]);
+
+const tableWriteCapabilitiesSchema = z.object({
+  insert: writeCapabilitySchema,
+  update: writeCapabilitySchema,
+  delete: writeCapabilitySchema,
+  deleteMany: writeCapabilitySchema,
+  warnings: z.array(z.enum(['triggers'])).optional(),
+});
 
 const objectSchema = z.object({
   schema: z.string().optional(),
@@ -55,6 +81,7 @@ const rowsResult = z.object({
   hasMore: z.boolean(),
   primaryKeys: z.array(z.string()),
   readOnly: z.boolean(),
+  capabilities: tableWriteCapabilitiesSchema.optional(),
 });
 
 // Nest the path: older nodes must reject the request before writing instead

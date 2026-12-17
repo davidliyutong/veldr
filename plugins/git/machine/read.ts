@@ -6,13 +6,14 @@
 // member is left out when empty, which the page reads as empty, and a list
 // the page always reads is a list, also an empty one.
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, type BigIntStats } from 'node:fs';
 import { lstat, open, readlink, realpath, stat } from 'node:fs/promises';
 import { isUtf8 } from 'node:buffer';
 import { posix } from 'node:path';
 import type { Writable } from 'node:stream';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { DirNames, folders } from '../../../backend/machine/sys/dirnames.ts';
+import { fileStamp } from '../../../backend/machine/sys/file-stamp.ts';
 import { MAX_IGNORED, MAX_STATUS, badParams, cleanPath, literal, remoteURLs } from './check.ts';
 import { MAX_OUTPUT } from './run.ts';
 import type { RawResult } from '../protocol.ts';
@@ -461,10 +462,11 @@ async function stamp(root: string, files: Obj[]): Promise<void> {
       const st = await lstat(posix.join(root, (f.path as string).replace(/\/$/, '')));
       f.mtime = millis(st.mtimeMs);
       f.size = st.isDirectory() ? 0 : st.size;
+      if (!st.isDirectory()) f.stamp = fileStamp(st);
     } catch {
       return;
     }
-    omitEmpty(f, ['mtime', 'size']);
+    omitEmpty(f, ['mtime', 'size', 'stamp']);
   };
   const pending: Promise<void>[] = [];
   for (const f of files) {
@@ -787,7 +789,7 @@ interface BlobParams {
 }
 
 const blob = (v: Obj): Obj =>
-  omitEmpty<Obj>({ exists: false, text: '', size: 0, ...v }, ['binary', 'tooLarge', 'mtime', 'digest', 'submodule', 'commit']);
+  omitEmpty<Obj>({ exists: false, text: '', size: 0, ...v }, ['binary', 'tooLarge', 'mtime', 'stamp', 'digest', 'submodule', 'commit']);
 
 /** Synthetic text representation for a submodule gitlink (mode 160000), matching
  * `git diff`'s `Subproject commit <sha>` format so DiffPane displays pointer updates. */
@@ -994,8 +996,9 @@ async function worktreeBlob(r: Repo, rel: string, limit = MAX_BLOB): Promise<Obj
     try {
       const target = await readlink(full);
       const len = Buffer.byteLength(target);
-      if (len > limit) return blob({ exists: true, tooLarge: true, size: len, mtime: millis(st.mtimeMs) });
-      return blobOf(Buffer.from(target), len, millis(st.mtimeMs));
+      const stamp = fileStamp(st);
+      if (len > limit) return blob({ exists: true, tooLarge: true, size: len, mtime: millis(st.mtimeMs), stamp });
+      return blobOf(Buffer.from(target), len, millis(st.mtimeMs), stamp);
     } catch {
       return blob({});
     }
@@ -1013,7 +1016,8 @@ async function worktreeBlob(r: Repo, rel: string, limit = MAX_BLOB): Promise<Obj
     const fst = await fh.stat();
     if (!fst.isFile()) return blob({});
     const mtime = millis(fst.mtimeMs);
-    if (fst.size > limit) return blob({ exists: true, tooLarge: true, size: fst.size, mtime });
+    const stamp = fileStamp(fst);
+    if (fst.size > limit) return blob({ exists: true, tooLarge: true, size: fst.size, mtime, stamp });
     // Up to limit and one byte more: the file may grow while it is read.
     const parts: Buffer[] = [];
     let n = 0;
@@ -1027,8 +1031,8 @@ async function worktreeBlob(r: Repo, rel: string, limit = MAX_BLOB): Promise<Obj
     } catch (e) {
       throw new Fail('denied', 403, (e as Error).message);
     }
-    if (n > limit) return blob({ exists: true, tooLarge: true, size: n, mtime });
-    return blobOf(Buffer.concat(parts, n), n, mtime);
+    if (n > limit) return blob({ exists: true, tooLarge: true, size: n, mtime, stamp });
+    return blobOf(Buffer.concat(parts, n), n, mtime, stamp);
   } finally {
     await fh.close();
   }
@@ -1036,10 +1040,10 @@ async function worktreeBlob(r: Repo, rel: string, limit = MAX_BLOB): Promise<Obj
 
 /** A blob of b: text unless it has a NUL in its first 8000 bytes or is not
  * UTF-8; a binary one with its digest. */
-function blobOf(b: Buffer, size: number, mtime: number): Obj {
+function blobOf(b: Buffer, size: number, mtime: number, stamp?: string): Obj {
   if (b.subarray(0, 8000).includes(0) || !isUtf8(b))
-    return blob({ exists: true, binary: true, size, mtime, digest: createHash('sha256').update(b).digest('hex') });
-  return blob({ exists: true, text: text(b), size, mtime });
+    return blob({ exists: true, binary: true, size, mtime, stamp, digest: createHash('sha256').update(b).digest('hex') });
+  return blob({ exists: true, text: text(b), size, mtime, stamp });
 }
 
 // ---- raw ----
@@ -1205,10 +1209,10 @@ export async function watch(root: string, maxWatched = MAX_WATCHED): Promise<Obj
   const { gitDir, common } = await gitDirs(root);
   if (gitDir === '') throw new Fail('not_a_repo', 400, `${root} has no git directory`);
   type Hash = ReturnType<typeof createHash>;
+  const stampOf = (st: BigIntStats) => `${st.dev} ${st.ino} ${st.mode} ${st.ctimeNs} ${st.mtimeNs} ${st.size}`;
   const add = async (h: Hash, p: string) => {
     try {
-      const st = await stat(p, { bigint: true });
-      h.update(`${p} ${st.mtimeNs} ${st.size}\n`);
+      h.update(`${p} ${stampOf(await stat(p, { bigint: true }))}\n`);
     } catch {
       h.update(`${p} -\n`);
     }
@@ -1261,7 +1265,7 @@ export async function watch(root: string, maxWatched = MAX_WATCHED): Promise<Obj
         continue;
       }
       if (st.isSymbolicLink()) await add(refsHash, cur.path);
-      else refsHash.update(`${cur.path} ${st.mtimeNs} ${st.size}\n`);
+      else refsHash.update(`${cur.path} ${stampOf(st)}\n`);
       if (!st.isDirectory()) continue;
       // No more names than the entries left to look at (Bun's readdir
       // holds a whole folder: #machine/sys/dirnames.ts).

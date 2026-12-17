@@ -4,8 +4,6 @@
 // own settings, then a list of the providers saying whether each is on; a
 // provider's row opens its settings, whose heading leads back; the search,
 // the tab opens at the requested row.
-// The prices are the kit's Table: a row per model under the columns'
-// headings, its fields edited in place, rows removed from their menus.
 
 import { fillInput } from '@workspace/ui/testing/input';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -18,9 +16,7 @@ import { useStore } from '../../../../renderer/src/state/store';
 import { t } from '@host/i18n';
 import { usagePlugin } from '..';
 import { providerPages } from '../SettingsPage';
-import { parsePrices, serializePrices } from '../PricesEditor';
 import { useUsage } from '../state';
-import { isItem, useMenu } from '@workspace/ui/contextMenu';
 import { fakeSettingsApi } from '@test/settings';
 import { withPlugins } from '@test/plugins';
 
@@ -44,7 +40,6 @@ const defs: SettingDef[] = [
     default: 'auto',
     enum: ['auto', 'claude', 'codex', 'grok', 'antigravity', 'kimi'],
   }),
-  usage('usage.prices', 'list', 'usageSpend', 24, { item: 'string' }),
   usage('usage.providers.claude', 'bool', 'usageClaude', 30),
   usage('usage.claudeKeychain', 'bool', 'usageClaude', 31),
   usage('usage.providers.codex', 'bool', 'usageCodex', 34),
@@ -110,22 +105,13 @@ describe('the AI usage settings page', () => {
     values['usage.providers.codex'] = { value: false, source: 'global' };
     values['usage.claudeKeychain'] = { value: false, source: 'global' };
     await open({ page: 'usage' }, values);
-    expect(
-      shown('usage.refresh') &&
-        shown('usage.statusBar') &&
-        shown('usage.statusBarWindow') &&
-        shown('usage.statusBarProvider') &&
-        shown('usage.prices'),
-    ).toBe(true);
+    expect(shown('usage.refresh') && shown('usage.statusBar') && shown('usage.statusBarWindow') && shown('usage.statusBarProvider')).toBe(
+      true,
+    );
     // The providers' own settings are on their pages.
     expect(shown('usage.providers.claude') || shown('usage.claudeKeychain') || shown('usage.codexHomes')).toBe(false);
     const groups = [...ui.host.querySelectorAll('.settings-group')].map((h) => h.textContent);
-    expect(groups).toEqual([
-      t('settings.group.usageRefresh'),
-      t('settings.group.usageAlerts'),
-      t('settings.group.usageSpend'),
-      t('settings.group.usageProviders'),
-    ]);
+    expect(groups).toEqual([t('settings.group.usageRefresh'), t('settings.group.usageAlerts'), t('settings.group.usageProviders')]);
     const rows = [...ui.host.querySelectorAll<HTMLElement>('.provider-row')];
     expect(rows.map((r) => r.dataset.provider)).toEqual(['claude', 'codex', 'opencode']);
     expect(says('claude')).toEqual([t('usage.provider.claude')]);
@@ -173,10 +159,10 @@ describe('the AI usage settings page', () => {
     await open({ page: 'usage', row: 'usage.codexHomes' });
     expect(q('[data-usage-provider-page]')?.getAttribute('data-usage-provider-page')).toBe('codex');
     expect(q('[data-key="usage.codexHomes"]')?.classList.contains('asked')).toBe(true);
-    // A setting of no provider (the spend's link to the prices): the list.
-    await act(async () => useStore.getState().openSettings({ page: 'usage', row: 'usage.prices' }));
+    // A setting of no provider: returns to the list.
+    await act(async () => useStore.getState().openSettings({ page: 'usage', row: 'usage.refresh' }));
     expect(q('[data-usage-provider-page]')).toBeNull();
-    expect(q('[data-key="usage.prices"]')?.classList.contains('asked')).toBe(true);
+    expect(q('[data-key="usage.refresh"]')?.classList.contains('asked')).toBe(true);
   });
 
   it('finds a provider’s settings by search, rows as on any page', async () => {
@@ -187,132 +173,6 @@ describe('the AI usage settings page', () => {
     expect(q('.provider-row')).toBeNull();
     // Under "AI Usage › Claude": its page and its provider's group.
     expect(q('.settings-section [data-crumb]')?.textContent).toBe(` › ${t('settings.group.usageClaude')}`);
-  });
-
-  /** The prices' row, its table's headings and a cell's field (r: as shown). */
-  const pricesRow = () => q('[data-key="usage.prices"]')!;
-  const priceHeads = () => [...pricesRow().querySelectorAll('[role="columnheader"] .ellipsis')].map((e) => e.textContent);
-  const cell = (r: number, c: string) => pricesRow().querySelectorAll<HTMLInputElement>(`input[data-column="${c}"]`)[r]!;
-  const enter = async (el: HTMLInputElement) =>
-    act(async () => el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
-  const savedPrices = () => useSettings.getState().values['usage.prices']?.value;
-  /** The items of a menu opened on el (a right click). */
-  const menuOn = async (el: Element) => {
-    await act(
-      async () => void el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })),
-    );
-    return (useMenu.getState().menu?.entries ?? []).filter(isItem);
-  };
-
-  it('edits the prices in a table of rows under the columns’ headings', async () => {
-    const values = state();
-    values['usage.prices'] = { value: ['grok-5 3 0.75 9'], source: 'global' };
-    useUsage.setState({ cost: { machines: { m: { files: 1, unpriced: ['kimi-k9', 'grok-5'] } } } as never });
-    await open({ page: 'usage' }, values);
-    expect(pricesRow().querySelector('[role="grid"]')?.getAttribute('aria-label')).toBe(t('usage.prices.table'));
-    expect(priceHeads()).toEqual(['Model', 'Input', 'Output', 'Cache read', 'Cache write']);
-    // The stored "model input cached output" in its columns.
-    expect(['model', 'input', 'output', 'cached', 'cacheWrite'].map((c) => cell(0, c).value)).toEqual(['grok-5', '3', '9', '0.75', '']);
-    expect(cell(0, 'cacheWrite').placeholder).toBe(t('usage.prices.cacheWrite.placeholder'));
-
-    // Edited in place.
-    await fillInput(cell(0, 'output'), '12');
-    await enter(cell(0, 'output'));
-    expect(savedPrices()).toEqual(['grok-5 3 0.75 12']);
-
-    // A model the spend found without a price is offered; the one with a
-    // row is not.
-    const offers = [...pricesRow().querySelectorAll('.prices-suggest')].map((e) => e.textContent);
-    expect(offers).toEqual(['kimi-k9']);
-    await act(async () => pricesRow().querySelector<HTMLButtonElement>('.prices-suggest')!.click());
-    expect(cell(1, 'model').value).toBe('kimi-k9');
-    expect(document.activeElement).toBe(cell(1, 'input'));
-    // Incomplete: marked and said under the table, not saved.
-    await fillInput(cell(1, 'input'), '2');
-    await enter(cell(1, 'input'));
-    expect(pricesRow().querySelector('[data-price-problem] [data-problem]')?.textContent).toBe(t('usage.prices.error.required'));
-    expect(pricesRow().querySelector('.prices-problem-row')?.textContent).toBe('kimi-k9: ');
-    expect(cell(1, 'model').getAttribute('aria-invalid')).toBe('true');
-    expect(savedPrices()).toEqual(['grok-5 3 0.75 12']);
-    await fillInput(cell(1, 'output'), '8');
-    await enter(cell(1, 'output'));
-    // Cache read left empty: the input price.
-    expect(savedPrices()).toEqual(['grok-5 3 0.75 12', 'kimi-k9 2 2 8']);
-    expect(pricesRow().querySelector('[data-price-problem] [data-problem]')).toBeNull();
-
-    // Removed at once from the row's menu.
-    const items = await menuOn(cell(0, 'model').closest('[role="row"]')!);
-    expect(items.map((i) => i.label)).toEqual([t('usage.prices.remove', { model: 'grok-5' })]);
-    await act(async () => items[0]!.run!());
-    expect(savedPrices()).toEqual(['kimi-k9 2 2 8']);
-  });
-
-  it('sorts the prices by a column without moving a row while it is edited, and adds one from the empty space', async () => {
-    const values = state();
-    values['usage.prices'] = { value: ['b-model 5 5 5', 'a-model 1 1 9', 'c-model 3 3 3'], source: 'global' };
-    await open({ page: 'usage' }, values);
-    const models = () => [...pricesRow().querySelectorAll<HTMLInputElement>('input[data-column="model"]')].map((i) => i.value);
-    expect(models()).toEqual(['b-model', 'a-model', 'c-model']);
-    const sortBy = async (column: string) =>
-      act(async () => pricesRow().querySelector<HTMLButtonElement>(`[data-sort-column="${column}"]`)!.click());
-    await sortBy('model');
-    expect(models()).toEqual(['a-model', 'b-model', 'c-model']);
-    expect(pricesRow().querySelector('[role="columnheader"][aria-sort="ascending"]')?.textContent).toBe('Model');
-    await sortBy('output');
-    expect(models()).toEqual(['c-model', 'b-model', 'a-model']);
-    await sortBy('output');
-    expect(models()).toEqual(['a-model', 'b-model', 'c-model']);
-    // Renamed while sorted: it stays where it is until a header is pressed.
-    await fillInput(cell(0, 'model'), 'z-model');
-    expect(models()).toEqual(['z-model', 'b-model', 'c-model']);
-    // Sorting changes nothing saved.
-    expect(savedPrices()).toEqual(['b-model 5 5 5', 'a-model 1 1 9', 'c-model 3 3 3']);
-
-    // The table's empty space adds a row, last, its model's field focused.
-    const body = pricesRow().querySelector('[data-collection-rows]')!;
-    const blank = await menuOn(body);
-    expect(blank[0]?.label).toBe(t('usage.prices.add'));
-    await act(async () => blank[0]!.run!());
-    expect(models()).toEqual(['z-model', 'b-model', 'c-model', '']);
-    expect(document.activeElement).toBe(cell(3, 'model'));
-  });
-
-  it('removes a price with Delete on its row, with Undo', async () => {
-    const values = state();
-    values['usage.prices'] = { value: ['a-model 1 1 1', 'b-model 2 2 2'], source: 'global' };
-    await open({ page: 'usage' }, values);
-    const row = cell(1, 'model').closest<HTMLElement>('[role="row"]')!;
-    await act(async () => {
-      row.focus();
-      row.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }));
-    });
-    expect(savedPrices()).toEqual(['a-model 1 1 1']);
-  });
-
-  it('reads and writes the prices’ lines', () => {
-    expect(parsePrices(['a 1 0.1 2', ' b  1 0.1 2 1.25 ', ''])).toEqual([
-      { model: 'a', input: '1', output: '2', cached: '0.1', cacheWrite: '' },
-      { model: 'b', input: '1', output: '2', cached: '0.1', cacheWrite: '1.25' },
-    ]);
-    const row = (model: string, input: string, output: string, cached = '', cacheWrite = '') => ({
-      model,
-      input,
-      output,
-      cached,
-      cacheWrite,
-    });
-    expect(serializePrices([row('a', '1', '2', '0.1'), row('', '', ''), row('b', '1', '2', '', '1.25')])).toEqual([
-      'a 1 0.1 2',
-      'b 1 1 2 1.25',
-    ]);
-    expect(serializePrices([row('a', '1', '')])).toBeUndefined();
-    expect(serializePrices([row('a', '1', '2'), row('a', '1', '2')])).toBeUndefined();
-    expect(serializePrices([row('a b', '1', '2')])).toBeUndefined();
-    expect(serializePrices([row('a', '-1', '2')])).toBeUndefined();
-    expect(serializePrices(parsePrices(['a 1e3\u0085.125 2']))).toEqual(['a 1e3 .125 2']);
-    expect(serializePrices([row('a', '0x12', '2')])).toBeUndefined();
-    expect(serializePrices([row('a', '10001', '2')])).toBeUndefined();
-    expect(serializePrices(Array.from({ length: 51 }, (_, i) => row(`m${i}`, '1', '2')))).toBeUndefined();
   });
 
   it('toggles a provider directly from the first-level list without opening its sub-page', async () => {

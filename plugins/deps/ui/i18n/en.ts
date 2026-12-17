@@ -1,31 +1,5 @@
 export const en = {
   // Settings section, groups, and individual settings (plugins/deps/hub/settings.ts).
-  'settings.deps.pricesUrl': 'Signed price table URL',
-  'settings.deps.pricesUrl.desc': 'Optional public HTTPS URL of a release-signed price table. The hub also reads its .sig file.',
-  'settings.deps.autoPrices': 'Automatically apply verified prices',
-  'settings.deps.autoPrices.desc':
-    'Check this source daily and activate valid signed prices. This subscription is independent of dependency updates.',
-  'deps.price.attempt': 'Last check attempt',
-  'deps.price.success': 'Last successful check',
-  'deps.price.scheduled': 'Automatic updates are on. A scheduled check can replace a manual selection.',
-  'deps.price.check': 'Check signed prices',
-  'deps.price.title': 'Model prices',
-  'deps.price.active': 'In use',
-  'deps.price.bundled': 'Bundled prices',
-  'deps.price.available': 'Verified import',
-  'deps.price.verified': 'Source verified',
-  'deps.price.expires': 'Valid until',
-  'deps.price.files':
-    'Select a signed price table (.json, up to 512 KiB) and its signature (.sig, up to 1 KiB). Verification does not activate it.',
-  'deps.price.verify': 'Verify files',
-  'deps.price.apply': 'Use these prices',
-  'deps.price.reset': 'Restore bundled prices',
-  'deps.price.confirm': 'Change model prices?',
-  'deps.price.message':
-    'Use {name} for new estimates and recalculate usage from available logs. Historical AI request costs will stay unchanged.',
-  'deps.price.lostSelection': 'The selected price table could not be verified. Estimates use the bundled prices.',
-  'deps.price.lostCandidate': 'The saved candidate is unavailable. Check the source or import the same signed revision or a newer one.',
-  'deps.price.stale': 'The active price table has expired. Estimates still use its last verified rates.',
   'settings.section.deps': 'Dependencies',
   'settings.group.depsChannel': 'Update Channel',
   'settings.deps.channel': 'Update channel',

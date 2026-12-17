@@ -42,6 +42,7 @@ import {
   downloadArtifactResumable,
   pruneArtifactCache,
 } from '#shared/artifacts/downloader.ts';
+import { createOutboundFetch, type OutboundFetch } from '#shared/lib/outbound.ts';
 import { discardResponse, receiveResponse, readResponseBody } from '#shared/lib/response-body.ts';
 import { shownURL, redactURLs } from '#shared/lib/urls.ts';
 import { waitForResult } from '#shared/lib/wait.ts';
@@ -209,7 +210,7 @@ async function gunzipDigest(gz: Buffer): Promise<string> {
 
 // A manifest must be complete. Once headers arrive we have reached
 // the host, so a body failure cannot authorize retry through a machine.
-async function releaseManifest(url: string, send: typeof fetch): Promise<string> {
+async function releaseManifest(url: string, send: OutboundFetch): Promise<string> {
   const signal = AbortSignal.timeout(SUMS_TIMEOUT_MS);
   const response = await receiveResponse(() => send(url, { signal, redirect: 'follow', credentials: 'omit' }), signal);
   if (response.status !== 200 || !response.body) {
@@ -290,8 +291,10 @@ export class Release {
   private readonly loads = new Map<string, Promise<BuildPayload>>();
   private ownChecked = false;
   private readonly o: ReleaseOptions;
+  private readonly send: OutboundFetch;
   constructor(o: ReleaseOptions) {
     this.o = o;
+    this.send = o.fetch ?? createOutboundFetch({ policy: { kind: 'artifact', offline: o.offline } });
   }
 
   private log(line: string) {
@@ -394,7 +397,7 @@ export class Release {
     // unreachable.
     if (this.now() - this.unreachableAt >= FETCH_RETRY_MS) {
       try {
-        const text = await releaseManifest(url, this.o.fetch ?? fetch);
+        const text = await releaseManifest(url, this.send);
         const m = await this.parse(text, url, `the release's ${SUMS}`, reasons);
         if (m) await this.keep(cached, text);
         return m;
@@ -567,7 +570,7 @@ export class Release {
         maxBytes: MAX_ARCHIVE,
         expectedSha256: d.archive,
         timeoutMs: ARCHIVE_TIMEOUT_MS,
-        fetch: this.o.fetch,
+        fetch: this.send,
         signal,
         keepPartOnError: true,
         fileMode: 0o600,

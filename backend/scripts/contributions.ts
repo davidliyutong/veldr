@@ -12,11 +12,12 @@ import {
   rendererCatalogs,
   rendererEntries,
 } from '../../scripts/lib/workspace.mts';
-import { extractImports, parseSource, resolveTsSpecifier } from './import-graph.ts';
+import { extractImports, literal, parseSource, propertyName, resolveTsSpecifier, type SourceNode } from './import-graph.ts';
 import { translationDictionary } from './translation-dictionary.ts';
 import { traverseFast } from '@babel/types';
 import { format } from 'prettier';
 import { z } from 'zod';
+import { HOST_ENDPOINT_LIST } from '../../packages/desktop-contract/src/contract/endpoints.ts';
 import {
   assembleCommands,
   assembleSections,
@@ -43,6 +44,7 @@ const descriptor = z.strictObject({
   stateWorker: z.literal(true).optional(),
   publicContract: z.literal(true).optional(),
   ui: z.enum(['startup', 'lazy', 'core', 'settings', 'resident']).optional(),
+  desktop: z.literal(true).optional(),
   messageNamespaces: z
     .array(
       z
@@ -139,7 +141,7 @@ export function ordered(inputs: unknown[], side?: 'hub' | 'machine'): Builtin[] 
     if ((e.ui === 'settings' || e.ui === 'resident') && e.operation) throw Error('renderer-only UI cannot declare a Hub operation: ' + id);
     if (e.providerOrder !== undefined && (!e.ui || isResident(e))) throw Error('provider panels require a desktop plugin: ' + id);
     if (e.ui && (e.panel || e.commands.length || e.editorExtensions)) throw Error('mixed UI declarations: ' + id);
-    if ((!e.ui && !e.panel && !e.operation && !e.commands.length) || (e.machine && !e.operation))
+    if ((!e.ui && !e.panel && !e.operation && !e.commands.length && !e.desktop) || (e.machine && !e.operation))
       throw new Error('missing contribution or operation: ' + id);
     if (new Set(e.commands).size !== e.commands.length) throw Error('duplicate command contribution: ' + id);
     if (e.editorExtensions?.length && !e.panel) throw Error('editor extensions require a panel: ' + id);
@@ -152,7 +154,7 @@ export function ordered(inputs: unknown[], side?: 'hub' | 'machine'): Builtin[] 
   // Walk the current host's roots first, then validate the other packages.
   // Dependencies of participating packages still impose transitive order.
   for (const e of entries) {
-    if (side === 'hub' ? e.operation : side === 'machine' ? e.machine : e.ui || e.panel || e.commands.length) visit(e.id);
+    if (side === 'hub' ? e.operation : side === 'machine' ? e.machine : e.ui || e.panel || e.commands.length || e.desktop) visit(e.id);
   }
   for (const e of entries) visit(e.id);
   return result;
@@ -254,14 +256,110 @@ function validateContract(root: string, path: string) {
   });
 }
 
+const coreDesktopChannels = new Set<string>(HOST_ENDPOINT_LIST.map((ep) => ep.channel));
+const coreDesktopNames = new Set<string>(HOST_ENDPOINT_LIST.map((ep) => ep.name));
+
+function unwrapTs(node: SourceNode | null | undefined): SourceNode | undefined {
+  let cur = node ?? undefined;
+  while (
+    cur &&
+    (cur.type === 'TSAsExpression' ||
+      cur.type === 'TSSatisfiesExpression' ||
+      cur.type === 'TSTypeAssertion' ||
+      cur.type === 'ParenthesizedExpression')
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+// Desktop plugin contracts are loaded by the main process, sandboxed preload,
+// and renderer. Restrict them to sandbox-safe @workspace/desktop-contract
+// imports and verify channel/name ownership statically.
+function validateDesktopContract(root: string, id: string, path: string, seenChannels: Set<string>, seenNames: Set<string>) {
+  const file = parseSource(read(root, path), path);
+  if (file.errors?.length) throw file.errors[0];
+  traverseFast(file, (node) => {
+    if (
+      node.type === 'ImportExpression' ||
+      node.type === 'TSImportType' ||
+      node.type === 'TSExternalModuleReference' ||
+      ((node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') && node.source) ||
+      (node.type === 'Identifier' && node.name === 'require')
+    )
+      throw Error('desktop plugin contract forbids dynamic imports or re-exports: ' + path);
+    if (node.type === 'ImportDeclaration') {
+      const spec = node.source.value;
+      if (
+        !node.specifiers.length ||
+        (spec !== '@workspace/desktop-contract' && !spec.startsWith('@workspace/desktop-contract/')) ||
+        spec.split('/').includes('..')
+      )
+        throw Error('invalid desktop plugin contract import: ' + path + ' -> ' + spec);
+    }
+  });
+  let tableExpr: SourceNode | undefined;
+  for (const stmt of file.program.body) {
+    if (stmt.type !== 'ExportNamedDeclaration' || stmt.declaration?.type !== 'VariableDeclaration') continue;
+    for (const decl of stmt.declaration.declarations) {
+      if (decl.id.type === 'Identifier' && decl.id.name === 'desktopEndpoints') tableExpr = unwrapTs(decl.init);
+    }
+  }
+  if (!tableExpr || tableExpr.type !== 'ObjectExpression')
+    throw Error('invalid desktop plugin contract: expected exported desktopEndpoints object in ' + path);
+  const keys = new Set<string>();
+  const prefix = `desktop:plugin:${id}:`;
+  for (const prop of tableExpr.properties) {
+    if (prop.type !== 'ObjectProperty' || prop.computed)
+      throw Error('invalid desktop plugin contract entry (no spread or computed keys): ' + path);
+    const key = propertyName(prop.key);
+    if (!key || !/^[a-z][A-Za-z0-9_-]*$/.test(key) || Object.hasOwn(Object.prototype, key))
+      throw Error('invalid desktop plugin endpoint key: ' + String(key) + ' in ' + path);
+    if (keys.has(key)) throw Error('duplicate desktop plugin endpoint key: ' + key + ' in ' + path);
+    keys.add(key);
+    const spec = unwrapTs(prop.value);
+    if (!spec || spec.type !== 'ObjectExpression') throw Error('invalid desktop plugin endpoint spec: ' + key + ' in ' + path);
+    const fields = new Map<string, SourceNode>();
+    for (const item of spec.properties) {
+      if (item.type === 'ObjectProperty' && !item.computed) {
+        const field = propertyName(item.key);
+        if (field) fields.set(field, item.value);
+      }
+    }
+    const name = literal(fields.get('name'));
+    const channel = literal(fields.get('channel'));
+    const kind = literal(fields.get('kind'));
+    if (!name || !channel || !kind) throw Error('desktop plugin endpoint requires literal name, channel and kind: ' + key + ' in ' + path);
+    if (coreDesktopNames.has(name)) throw Error('desktop plugin endpoint name collides with core: ' + name);
+    if (name !== `${id}.${key}`) throw Error(`desktop plugin endpoint name must be '${id}.${key}' (got '${name}') in ${path}`);
+    if (seenNames.has(name)) throw Error('duplicate desktop plugin endpoint name: ' + name);
+    seenNames.add(name);
+    if (coreDesktopChannels.has(channel)) throw Error('desktop plugin channel collides with core: ' + channel);
+    if (!channel.startsWith(prefix) || !/^[a-z][A-Za-z0-9_-]*$/.test(channel.slice(prefix.length)))
+      throw Error(`desktop plugin channel outside namespace '${prefix}*': ${channel}`);
+    if (seenChannels.has(channel)) throw Error('duplicate desktop plugin channel: ' + channel);
+    seenChannels.add(channel);
+    if (kind !== 'call' && kind !== 'send' && kind !== 'event')
+      throw Error('invalid desktop plugin endpoint kind: ' + kind + ' in ' + path);
+    if (kind === 'call' && !fields.has('result')) throw Error('desktop plugin call endpoint requires result schema: ' + name);
+  }
+}
+
 // Apply the same ownership boundary to helpers below a package entry.
-function validateUiImports(root: string, id: string, dir: string, dependencies: ReadonlySet<string>, host: ReadonlyMap<string, string>) {
+function validateUiImports(
+  root: string,
+  id: string,
+  dir: string,
+  dependencies: ReadonlySet<string>,
+  host: ReadonlyMap<string, string>,
+  hasDesktop: boolean,
+) {
   for (const file of readdirSync(join(root, dir), { withFileTypes: true })) {
     const entry = dir + '/' + file.name;
     if (file.isSymbolicLink()) throw Error('linked input: ' + entry);
     if (file.isDirectory()) {
       if (file.name === '__tests__') continue;
-      validateUiImports(root, id, entry, dependencies, host);
+      validateUiImports(root, id, entry, dependencies, host, hasDesktop);
       continue;
     }
     if (!/\.tsx?$/.test(entry)) continue;
@@ -285,8 +383,45 @@ function validateUiImports(root: string, id: string, dir: string, dependencies: 
           validateContract(root, path);
           continue;
         }
+        if (target === 'desktopContract' && hasDesktop) {
+          read(root, path.endsWith('.ts') ? path : path + '.ts');
+          continue;
+        }
       }
       throw Error('invalid plugin import: ' + entry + ' -> ' + specifier);
+    }
+  }
+}
+
+// Apply the same ownership boundary to helpers below a desktop plugin entry.
+function validateDesktopImports(root: string, id: string, dir: string, dependencies: ReadonlySet<string>) {
+  for (const file of readdirSync(join(root, dir), { withFileTypes: true })) {
+    const entry = dir + '/' + file.name;
+    if (file.isSymbolicLink()) throw Error('linked input: ' + entry);
+    if (file.isDirectory()) {
+      if (file.name === '__tests__') continue;
+      validateDesktopImports(root, id, entry, dependencies);
+      continue;
+    }
+    if (!/\.tsx?$/.test(entry)) continue;
+    for (const { specifier } of extractImports(parseSource(read(root, entry), entry))) {
+      if (specifier === 'electron' || specifier.startsWith('node:')) continue;
+      const pkg = specifier
+        .split('/')
+        .slice(0, specifier.startsWith('@') ? 2 : 1)
+        .join('/');
+      if (dependencies.has(pkg) && !specifier.split('/').includes('..')) continue;
+      const path = posix.join(dir, specifier);
+      if (specifier.startsWith('.') && !specifier.includes('\\')) {
+        if (path.startsWith('plugins/' + id + '/desktop/')) continue;
+        if (path === 'desktop/src/pluginHost' || path === 'desktop/src/pluginHost.ts') continue;
+        if (path.startsWith('backend/shared/')) continue;
+        if (path === 'plugins/' + id + '/shared/contract.ts') {
+          validateContract(root, path);
+          continue;
+        }
+      }
+      throw Error('invalid desktop plugin import: ' + entry + ' -> ' + specifier);
     }
   }
 }
@@ -325,10 +460,15 @@ export function discover(root: string) {
       ? Object.keys(JSON.parse(read(root, 'renderer/package.json')).dependencies ?? {})
       : [],
   );
+  const desktopPkg = lstatSync(join(root, 'desktop/package.json'), { throwIfNoEntry: false })
+    ? JSON.parse(read(root, 'desktop/package.json'))
+    : undefined;
+  const desktopDependencies = new Set<string>(desktopPkg ? Object.keys({ ...desktopPkg.dependencies, ...desktopPkg.devDependencies }) : []);
   const host = hostExports(root);
   const legacy = new Set<string>();
   const hubIds = new Set<string>();
   const machineIds = new Set<string>();
+  const desktopIds = new Set<string>();
   for (const entry of ['renderer/src/app/plugins.ts', 'backend/hosts/common/compose.ts', 'backend/hosts/machine/features.ts']) {
     for (const ref of extractImports(parseSource(read(root, entry), entry))) {
       if (ref.typeOnly) continue;
@@ -337,14 +477,51 @@ export function discover(root: string) {
       if (pkg) (pkg[2] === 'ui' ? legacy : pkg[2] === 'hub' ? hubIds : machineIds).add(pkg[1]);
     }
   }
+  for (const entry of ['desktop/src/main.ts', 'desktop/src/main/ipc.ts']) {
+    if (!lstatSync(join(root, entry), { throwIfNoEntry: false })) continue;
+    for (const ref of extractImports(parseSource(read(root, entry), entry))) {
+      if (ref.typeOnly) continue;
+      const path = posix.join(posix.dirname(entry), ref.specifier);
+      const pkg = /^plugins\/([a-z][a-z0-9]*)\/desktop(?:\/index(?:\.ts)?)?$/.exec(path);
+      if (pkg) desktopIds.add(pkg[1]);
+    }
+  }
   let shellLabels: Set<string> | undefined;
   const owners = new Map<string, string>();
+  const seenDesktopChannels = new Set<string>();
+  const seenDesktopNames = new Set<string>();
   for (const contribution of entries) {
-    const { id, ui, panel, operation, hub, machine, commands, providerOrder, shortcuts, shortcutSection } = contribution;
-    if (legacy.has(id) || (operation && hub !== 'provided' && hubIds.has(id)) || (machine && machineIds.has(id)))
+    const {
+      id,
+      ui,
+      desktop: hasDesktop,
+      panel,
+      operation,
+      hub,
+      machine,
+      commands,
+      providerOrder,
+      shortcuts,
+      shortcutSection,
+    } = contribution;
+    if (
+      legacy.has(id) ||
+      (operation && hub !== 'provided' && hubIds.has(id)) ||
+      (machine && machineIds.has(id)) ||
+      (hasDesktop && desktopIds.has(id))
+    )
       throw new Error('already registered: ' + id);
+    const desktopDir = 'plugins/' + id + '/desktop/';
+    if (hasDesktop) {
+      read(root, desktopDir + 'index.ts');
+      validateDesktopImports(root, id, desktopDir.slice(0, -1), desktopDependencies);
+      const desktopContract = desktopDir + 'contract.ts';
+      if (lstatSync(join(root, desktopContract), { throwIfNoEntry: false })) {
+        validateDesktopContract(root, id, desktopContract, seenDesktopChannels, seenDesktopNames);
+      }
+    } else if (lstatSync(join(root, desktopDir), { throwIfNoEntry: false })) throw Error('undeclared desktop contribution: ' + id);
     const base = 'plugins/' + id + '/ui/';
-    if (ui || panel || commands.length) validateUiImports(root, id, base.slice(0, -1), dependencies, host);
+    if (ui || panel || commands.length) validateUiImports(root, id, base.slice(0, -1), dependencies, host, !!hasDesktop);
     else if (lstatSync(join(root, base), { throwIfNoEntry: false })) throw Error('undeclared UI contribution: ' + id);
     const build = 'plugins/' + id + '/build.ts';
     if (contribution.build) {
@@ -514,6 +691,25 @@ export async function generate(root: string, check: boolean) {
     "throw new Error('unknown plugin state worker');",
     '}',
   ].join('\n');
+  const shellPlugins = entries.filter((e) => e.desktop);
+  if (shellPlugins.length || lstatSync(join(root, 'desktop/src'), { throwIfNoEntry: false })?.isDirectory()) {
+    const contractPlugins = shellPlugins.filter((e) =>
+      lstatSync(join(root, 'plugins', e.id, 'desktop/contract.ts'), { throwIfNoEntry: false })?.isFile(),
+    );
+    outputs['desktop/src/pluginEndpoints.ts'] = [
+      "import type { PluginEndpointRegistry } from '@workspace/desktop-contract';",
+      ...contractPlugins.map(({ id }) => `import { desktopEndpoints as endpoints_${id} } from '../../plugins/${id}/desktop/contract';`),
+      'export const builtinDesktopPluginEndpoints: PluginEndpointRegistry = {' +
+        contractPlugins.map(({ id }) => `${id}: endpoints_${id}`).join(',') +
+        '};',
+    ].join('\n');
+    outputs['desktop/src/plugins.ts'] = [
+      "import type { DesktopPlugin } from './pluginHost';",
+      ...shellPlugins.map(({ id }) => `import { desktopPlugin as desktop_${id} } from '../../plugins/${id}/desktop/index';`),
+      "export { builtinDesktopPluginEndpoints } from './pluginEndpoints';",
+      'export const builtinDesktopPlugins: readonly DesktopPlugin[] = [' + shellPlugins.map(({ id }) => 'desktop_' + id).join(',') + '];',
+    ].join('\n');
+  }
   const shortcuts = commandContributions(desktop);
   // Core packages are always on. Import just their declared handlers so
   // key dispatch never loads the desktop catalog or a settings page.

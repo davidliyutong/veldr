@@ -58,12 +58,12 @@ describe('rows selected together', () => {
     expect(done.getAttribute('role')).toBe('option');
     expect(done.getAttribute('aria-selected')).toBe('true');
     expect(row(app.container, 'term:m1:t1')!.getAttribute('aria-selected')).toBe('false');
-    expect(barTitle()).toBe(t('select.count', { count: 1 }));
+    expect(barTitle()).toBe(t('ui.selection.count', { n: 1 }));
     // A tap checks a row and opens nothing.
     await tap(row(app.container, 'term:m1:t1')!);
     expect(row(app.container, 'term:m1:t1')!.getAttribute('aria-selected')).toBe('true');
     expect(useMobileStore.getState().nav).toEqual([{ page: 'home' }]);
-    expect(barTitle()).toBe(t('select.count', { count: 2 }));
+    expect(barTitle()).toBe(t('ui.selection.count', { n: 2 }));
     // What needs the user is not among them, and answers nothing meanwhile.
     const waiting = row(app.container, `attention:chat:m1:${WAITING}`)!;
     expect(waiting.textContent).toContain('rm -rf build');
@@ -71,7 +71,7 @@ describe('rows selected together', () => {
     expect(waiting.querySelector('.ui-row-main')).toBeNull();
     // Select all: every row of the workspaces; again: none.
     await act(async () => (app.container.querySelector('[data-select="all"]') as HTMLButtonElement).click());
-    expect(barTitle()).toBe(t('select.count', { count: 3 }));
+    expect(barTitle()).toBe(t('ui.selection.count', { n: 3 }));
     expect(foot()!.textContent).toContain(t('select.markSeen', { count: 1 }));
     expect(foot()!.textContent).toContain(t('select.stopAgents', { count: 2 }));
     expect(foot()!.textContent).toContain(t('select.endTerminals', { count: 1 }));
@@ -90,12 +90,12 @@ describe('rows selected together', () => {
   it('drop a row that leaves the list, and end when the list is left', async () => {
     await mount();
     act(() => useSelectMode.setState({ list: 'home', selection: { selection: [`chat:m1:${DONE}`, 'term:m1:t1'] } }));
-    await until(() => barTitle() === t('select.count', { count: 2 }));
+    await until(() => barTitle() === t('ui.selection.count', { n: 2 }));
     // The terminal ends elsewhere: it leaves the list and the selection.
     act(() =>
       useMobileStore.setState((s) => ({ terminalRecords: { m1: { ...s.terminalRecords.m1, t1: { address: 't1', state: 'finished' } } } })),
     );
-    await until(() => barTitle() === t('select.count', { count: 1 }));
+    await until(() => barTitle() === t('ui.selection.count', { n: 1 }));
     expect(useSelectMode.getState().selection.selection).toEqual([`chat:m1:${DONE}`]);
     // A page opened over the home list ends it.
     act(() => navigate({ page: 'chat', machineId: 'm1', chatId: DONE }));
@@ -241,7 +241,7 @@ describe('rows selected together', () => {
     await until(() => layer().querySelector('[data-notice="undo"]') !== null);
     const notice = layer().querySelector('[data-notice="undo"]')!;
     expect(notice.textContent).toContain(t('select.archived', { count: 2 }));
-    await act(async () => button(notice, t('uncertain.undo'))!.click());
+    await act(async () => button(notice, t('ui.undo'))!.click());
     await until(() => fake.sent.filter((s) => s.op === 'chat.unarchive').length === 2);
     expect(fake.sent.filter((s) => s.op === 'chat.unarchive').map((s) => s.params.chatId)).toEqual([CLOSED, ASLEEP]);
   });
@@ -272,7 +272,7 @@ describe('rows selected together', () => {
     expect(useSelectMode.getState().list).toBeNull();
     const notice = layer().querySelector('[data-notice="put-aside"]')!;
     expect(notice.textContent).toContain(t('uncertain.putAsideAll', { count: 2 }));
-    await act(async () => button(notice, t('uncertain.undo'))!.click());
+    await act(async () => button(notice, t('ui.undo'))!.click());
     expect(
       ops
         .getUncertainActions()

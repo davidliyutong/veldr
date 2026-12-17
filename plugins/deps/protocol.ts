@@ -2,7 +2,6 @@
 
 export const ERROR_CODES = [
   'bad_request',
-  'busy',
   'manifest_redirect_refused',
   'cancelled',
   'channel_pinned',

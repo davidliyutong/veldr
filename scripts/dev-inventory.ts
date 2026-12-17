@@ -16,13 +16,32 @@ import { builtinCommands } from '../backend/kernel/config/keybindings/builtins.t
 import { inspectionPolicy, inspectionEvents } from '../packages/desktop-contract/src/contract/inspection.ts';
 import { desktopLayoutOperations } from '../packages/desktop-contract/src/contract/inspectionRpc.ts';
 import { playgroundOperations } from '../e2e/harness/playgroundProtocol.ts';
-import { inspectionOperations } from '../e2e/harness/inspectionMcp.ts';
+import { inspectionOperations } from '../plugins/inspection/tests/harness/inspectionMcp.ts';
 import { BROWSER_RPC_METHODS } from '../desktop/src/browserRpcMethods.ts';
 import { endpointInventory } from '../packages/desktop-contract/src/contract/inventory.ts';
-import { HOST_ENDPOINT_LIST } from '../packages/desktop-contract/src/contract/endpoints.ts';
+import { HOST_ENDPOINT_LIST, type PluginEndpointRegistry } from '../packages/desktop-contract/src/contract/endpoints.ts';
 import snapshot from '../spec/hub-api/snapshot.json';
 import { COMMANDS } from '../backend/kernel/config/keybindings/commands.ts';
 import { REPO_ROOT } from './lib/runner-utils.ts';
+
+// Resolve @workspace/desktop-contract imports inside desktop plugin contracts
+// when scripts run under Bun from the repository root (no root node_modules).
+const workspaceMap = workspaceExports(REPO_ROOT);
+Bun.plugin({
+  name: 'dev-inventory-desktop-contract',
+  setup(build) {
+    build.onLoad({ filter: /(?:^|[\\/])plugins[\\/][^\\/]+[\\/]desktop[\\/]contract\.ts$/ }, ({ path }) => {
+      const src = readFileSync(path, 'utf8').replaceAll(/(['"])(@workspace\/desktop-contract(?:\/[^'"]*)?)\1/g, (raw, _q, spec: string) => {
+        const target = workspaceMap.get(spec);
+        return target ? JSON.stringify(join(REPO_ROOT, target)) : raw;
+      });
+      return { contents: src, loader: 'ts' };
+    });
+  },
+});
+const { builtinDesktopPluginEndpoints } = (await import('../desktop/src/pluginEndpoints.ts')) as {
+  builtinDesktopPluginEndpoints: PluginEndpointRegistry;
+};
 
 const probes = new Map([
   ['CoalesceCache', 'collection'],
@@ -82,27 +101,163 @@ interface StateSite {
   symbol: string;
 }
 
-// A collection type or an onChange prop does not allocate or subscribe.
+type ScopeBinding =
+  { kind: 'import'; imported: string; source: string; callable: boolean } | { kind: 'module' | 'param' | 'local'; callable: boolean };
+
+const FS_WATCH_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises']);
+const SKIP_CHILD_KEYS = new Set([
+  'loc',
+  'start',
+  'end',
+  'extra',
+  'leadingComments',
+  'trailingComments',
+  'innerComments',
+  'typeAnnotation',
+  'returnType',
+  'typeParameters',
+  'superTypeParameters',
+  'typeArguments',
+]);
+
+function unwrapExpression(node: SourceNode | null | undefined): SourceNode | undefined {
+  let current = node ?? undefined;
+  while (
+    current &&
+    (current.type === 'ParenthesizedExpression' ||
+      current.type === 'TSNonNullExpression' ||
+      current.type === 'TSAsExpression' ||
+      current.type === 'TSSatisfiesExpression' ||
+      current.type === 'TSTypeAssertion')
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function isFunctionType(node: SourceNode | null | undefined): boolean {
+  if (!node) return false;
+  if (node.type === 'TSTypeAnnotation') return isFunctionType(node.typeAnnotation);
+  if (node.type === 'TSParenthesizedType') return isFunctionType(node.typeAnnotation);
+  if (node.type === 'TSFunctionType') return true;
+  if (node.type === 'TSUnionType') return node.types.some((member) => isFunctionType(member));
+  return false;
+}
+
+function isCallableExpr(node: SourceNode | null | undefined): boolean {
+  const expr = unwrapExpression(node);
+  if (!expr) return false;
+  if (expr.type === 'ArrowFunctionExpression' || expr.type === 'FunctionExpression') return true;
+  if (expr.type === 'CallExpression') {
+    if (expr.callee.type === 'Identifier' && expr.callee.name === 'useCallback') return true;
+    if (
+      (expr.callee.type === 'MemberExpression' || expr.callee.type === 'OptionalMemberExpression') &&
+      !expr.callee.computed &&
+      expr.callee.property.type === 'Identifier' &&
+      expr.callee.property.name === 'bind'
+    )
+      return true;
+  }
+  return false;
+}
+
+function bindPattern(
+  pattern: SourceNode | null | undefined,
+  kind: 'module' | 'param' | 'local',
+  scope: Map<string, ScopeBinding>,
+  callable = false,
+) {
+  if (!pattern) return;
+  switch (pattern.type) {
+    case 'Identifier':
+      scope.set(pattern.name, {
+        kind,
+        callable: callable || isFunctionType(pattern.typeAnnotation),
+      });
+      break;
+    case 'AssignmentPattern':
+      bindPattern(pattern.left, kind, scope, callable || isCallableExpr(pattern.right));
+      break;
+    case 'RestElement':
+      bindPattern(pattern.argument, kind, scope);
+      break;
+    case 'ObjectPattern':
+      for (const prop of pattern.properties) bindPattern(prop.type === 'RestElement' ? prop.argument : prop.value, kind, scope);
+      break;
+    case 'ArrayPattern':
+      for (const elem of pattern.elements) bindPattern(elem, kind, scope);
+      break;
+    case 'TSParameterProperty':
+      bindPattern(pattern.parameter, kind, scope, callable);
+      break;
+  }
+}
+
+function bindDeclaration(
+  stmt: SourceNode,
+  kind: 'module' | 'local',
+  lexicalScope: Map<string, ScopeBinding>,
+  varScope: Map<string, ScopeBinding>,
+) {
+  const decl = stmt.type === 'ExportNamedDeclaration' || stmt.type === 'ExportDefaultDeclaration' ? (stmt.declaration ?? undefined) : stmt;
+  if (!decl) return;
+  if (decl.type === 'FunctionDeclaration' && decl.id) {
+    lexicalScope.set(decl.id.name, { kind, callable: true });
+  } else if (decl.type === 'ClassDeclaration' && decl.id) {
+    lexicalScope.set(decl.id.name, { kind, callable: false });
+  } else if (decl.type === 'VariableDeclaration') {
+    const target = decl.kind === 'var' ? varScope : lexicalScope;
+    for (const item of decl.declarations) bindPattern(item.id, kind, target, isCallableExpr(item.init));
+  }
+}
+
+function isListenerArgument(arg: SourceNode | undefined, lookup: (name: string) => ScopeBinding | undefined): boolean {
+  const expr = unwrapExpression(arg);
+  if (!expr) return false;
+  if (isCallableExpr(expr)) return true;
+  if (expr.type === 'Identifier') return lookup(expr.name)?.callable === true;
+  return false;
+}
+
+// A collection type or a locally bound callback does not allocate or subscribe.
 // These are review leads. A receiver name alone cannot prove ownership.
-function stateSite(node: SourceNode, imports: ReadonlyMap<string, string>): StateSite | undefined {
+function stateSite(
+  node: SourceNode,
+  parent: SourceNode | undefined,
+  lookup: (name: string) => ScopeBinding | undefined,
+): StateSite | undefined {
   const call = node.type === 'CallExpression' || node.type === 'OptionalCallExpression' || node.type === 'NewExpression';
-  const target = call ? node.callee : node;
+  if (
+    !call &&
+    parent &&
+    (parent.type === 'CallExpression' || parent.type === 'OptionalCallExpression' || parent.type === 'NewExpression') &&
+    parent.callee === node
+  )
+    return;
+  const target = call ? (unwrapExpression(node.callee) ?? node.callee) : node;
   const member = target.type === 'MemberExpression' || target.type === 'OptionalMemberExpression';
   if (!call && !member) return;
   const key = member ? target.property : target;
   const name =
     key.type === 'Identifier' && (!member || !target.computed) ? key.name : member && key.type === 'StringLiteral' ? key.value : undefined;
   if (!name) return;
-  const object = member ? target.object : undefined;
+  const binding = member ? undefined : lookup(name);
+  // Ignore bare calls to parameters or function-local helpers/callbacks.
+  if (!member && (binding?.kind === 'param' || binding?.kind === 'local')) return;
+  const object = member ? unwrapExpression(target.object) : undefined;
   const receiver =
-    object?.type === 'Identifier'
-      ? object.name
-      : (object?.type === 'MemberExpression' || object?.type === 'OptionalMemberExpression') &&
-          !object.computed &&
-          object.property.type === 'Identifier'
-        ? object.property.name
-        : undefined;
-  const symbol = member ? name : (imports.get(name) ?? name);
+    object?.type === 'ThisExpression'
+      ? 'this'
+      : object?.type === 'Identifier'
+        ? object.name
+        : (object?.type === 'MemberExpression' || object?.type === 'OptionalMemberExpression') &&
+            !object.computed &&
+            object.property.type === 'Identifier'
+          ? object.property.name
+          : undefined;
+  const symbol = member ? name : binding?.kind === 'import' ? binding.imported : name;
+  // Only fs.watch imports count for bare imported `watch` calls (e.g. `import { watch as fsWatch } from 'node:fs'`).
+  if (!member && binding?.kind === 'import' && symbol === 'watch' && !FS_WATCH_MODULES.has(binding.source)) return;
   let signal = probes.get(symbol);
   if (!call && signal !== 'validator' && signal !== 'storage') return;
   if (call && receiver === 'userfile' && (name === 'read' || name === 'write')) signal = 'file';
@@ -119,12 +274,144 @@ function stateSite(node: SourceNode, imports: ReadonlyMap<string, string>): Stat
       else if (/^(pointer(move|down|up|cancel)|wheel|scroll|composition(start|end|update)|input|blur|focus|keydown|keyup)$/.test(arg.value))
         signal = 'interaction';
     }
-    // Bare onChange(value) may be a prop callback. Keep ambiguous sites visible.
-    if (symbol === 'onChange' && !member && arg?.type !== 'ArrowFunctionExpression' && arg?.type !== 'FunctionExpression')
-      signal = 'change-callback';
+    if (symbol === 'onChange') {
+      const listener = node.arguments.length === 1 && isListenerArgument(arg, lookup);
+      // Member onChange(...) is only a subscription when passed a listener callback;
+      // otherwise it is invoking a callback property (e.g. props.onChange(value)).
+      if (member) {
+        if (!listener) return;
+      } else if (!listener) {
+        // Unresolved bare onChange(value) remains visible as an ambiguous callback lead.
+        signal = 'change-callback';
+      }
+    }
   }
   if (!signal) return;
-  return { line: key.loc?.start.line ?? 1, signal, symbol: receiver ? receiver + '.' + name : name };
+  return {
+    line: key.loc?.start.line ?? 1,
+    signal,
+    symbol: receiver ? receiver + '.' + name : name,
+  };
+}
+
+function collectStateSites(parsed: ReturnType<typeof parseSource>): StateSite[] {
+  const calls: StateSite[] = [];
+  const moduleScope = new Map<string, ScopeBinding>();
+  for (const statement of parsed.program.body) {
+    if (statement.type === 'ImportDeclaration' && statement.importKind !== 'type') {
+      const source = statement.source.value;
+      for (const item of statement.specifiers) {
+        if (item.type === 'ImportSpecifier' && item.importKind === 'type') continue;
+        const imported =
+          item.type === 'ImportSpecifier'
+            ? item.imported.type === 'Identifier'
+              ? item.imported.name
+              : item.imported.value
+            : item.type === 'ImportDefaultSpecifier'
+              ? 'default'
+              : '*';
+        moduleScope.set(item.local.name, {
+          kind: 'import',
+          imported,
+          source,
+          callable: false,
+        });
+      }
+      continue;
+    }
+    bindDeclaration(statement, 'module', moduleScope, moduleScope);
+  }
+  const scopes: Map<string, ScopeBinding>[] = [moduleScope];
+  const varScopes: Map<string, ScopeBinding>[] = [moduleScope];
+  const lookup = (name: string): ScopeBinding | undefined => {
+    for (let i = scopes.length - 1; i >= 0; i--) {
+      const found = scopes[i]!.get(name);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  const visit = (node: SourceNode, parent: SourceNode | undefined) => {
+    if (
+      node.type === 'TSInterfaceDeclaration' ||
+      node.type === 'TSTypeAliasDeclaration' ||
+      node.type === 'TSImportType' ||
+      node.type === 'ImportDeclaration'
+    )
+      return;
+    const site = stateSite(node, parent, lookup);
+    if (site) calls.push(site);
+    let pushedScope = false;
+    let pushedVarScope = false;
+    if (
+      node.type === 'FunctionDeclaration' ||
+      node.type === 'FunctionExpression' ||
+      node.type === 'ArrowFunctionExpression' ||
+      node.type === 'ObjectMethod' ||
+      node.type === 'ClassMethod' ||
+      node.type === 'ClassPrivateMethod'
+    ) {
+      const fnScope = new Map<string, ScopeBinding>();
+      if (node.type === 'FunctionExpression' && node.id) fnScope.set(node.id.name, { kind: 'local', callable: true });
+      for (const param of node.params) bindPattern(param, 'param', fnScope);
+      if (node.body.type === 'BlockStatement') {
+        for (const stmt of node.body.body) bindDeclaration(stmt, 'local', fnScope, fnScope);
+      }
+      scopes.push(fnScope);
+      varScopes.push(fnScope);
+      pushedScope = true;
+      pushedVarScope = true;
+    } else if (node.type === 'ClassExpression' && node.id) {
+      const clsScope = new Map<string, ScopeBinding>([[node.id.name, { kind: 'local', callable: false }]]);
+      scopes.push(clsScope);
+      pushedScope = true;
+    } else if (node.type === 'BlockStatement') {
+      const blockScope = new Map<string, ScopeBinding>();
+      const currentVar = varScopes[varScopes.length - 1]!;
+      for (const stmt of node.body) bindDeclaration(stmt, 'local', blockScope, currentVar);
+      if (blockScope.size) {
+        scopes.push(blockScope);
+        pushedScope = true;
+      }
+    } else if (node.type === 'SwitchStatement') {
+      const switchScope = new Map<string, ScopeBinding>();
+      const currentVar = varScopes[varScopes.length - 1]!;
+      for (const item of node.cases) {
+        for (const stmt of item.consequent) bindDeclaration(stmt, 'local', switchScope, currentVar);
+      }
+      if (switchScope.size) {
+        scopes.push(switchScope);
+        pushedScope = true;
+      }
+    } else if (node.type === 'CatchClause' && node.param) {
+      const catchScope = new Map<string, ScopeBinding>();
+      bindPattern(node.param, 'param', catchScope);
+      scopes.push(catchScope);
+      pushedScope = true;
+    } else if (node.type === 'ForStatement' || node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
+      const init = node.type === 'ForStatement' ? node.init : node.left;
+      if (init?.type === 'VariableDeclaration') {
+        const forScope = new Map<string, ScopeBinding>();
+        const target = init.kind === 'var' ? varScopes[varScopes.length - 1]! : forScope;
+        for (const item of init.declarations) bindPattern(item.id, 'local', target, isCallableExpr(item.init));
+        if (forScope.size) {
+          scopes.push(forScope);
+          pushedScope = true;
+        }
+      }
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (SKIP_CHILD_KEYS.has(key) || !value || typeof value !== 'object') continue;
+      if (Array.isArray(value)) {
+        for (const child of value) if (child && typeof child === 'object' && 'type' in child) visit(child as SourceNode, node);
+      } else if ('type' in value) {
+        visit(value as SourceNode, node);
+      }
+    }
+    if (pushedScope) scopes.pop();
+    if (pushedVarScope) varScopes.pop();
+  };
+  visit(parsed.program, undefined);
+  return calls;
 }
 
 interface StateLink {
@@ -187,26 +474,8 @@ export function stateInventory(root: string) {
     const source = readFileSync(join(root, file), 'utf8');
     const parsed = parseSource(source, file);
     const test = inventoryTest(file);
-    const calls: StateSite[] = [];
-    // Index named imports before walking calls, even for imports below first use.
-    const imports = new Map<string, string>();
-    for (const statement of parsed.program.body) {
-      if (statement.type !== 'ImportDeclaration' || statement.importKind === 'type') continue;
-      for (const item of statement.specifiers) {
-        if (item.type !== 'ImportSpecifier' || item.importKind === 'type') continue;
-        imports.set(item.local.name, item.imported.type === 'Identifier' ? item.imported.name : item.imported.value);
-      }
-    }
-    const refs = extractImports(
-      parsed,
-      test
-        ? undefined
-        : (node) => {
-            const site = stateSite(node, imports);
-            if (site) calls.push(site);
-          },
-      test ? undefined : (line) => computedImports.push({ path: file, line }),
-    );
+    const refs = extractImports(parsed, undefined, test ? undefined : (line) => computedImports.push({ path: file, line }));
+    const calls = test ? [] : collectStateSites(parsed);
     for (const ref of refs) {
       const target =
         workspace.get(ref.specifier) ??
@@ -256,7 +525,12 @@ export function stateInventory(root: string) {
       annotated = id;
     }
     if (annotated) sites.set(file, calls);
-    else if (calls.length) candidates.push({ path: file, signals: [...new Set(calls.map((c) => c.signal))].sort(), sites: calls });
+    else if (calls.length)
+      candidates.push({
+        path: file,
+        signals: [...new Set(calls.map((c) => c.signal))].sort(),
+        sites: calls,
+      });
   }
   for (const [consumer, sources] of upstream)
     for (const source of sources) {
@@ -299,12 +573,25 @@ export function stateInventory(root: string) {
   });
   // The project and directory are derivable. A declaration is evidence
   // for its named state only, never a blanket review of a file or folder.
-  const directories = new Map<string, { projects: string[]; declared: string[]; unclassified: number; computedImports: number }>();
+  const directories = new Map<
+    string,
+    {
+      projects: string[];
+      declared: string[];
+      unclassified: number;
+      computedImports: number;
+    }
+  >();
   function directory(path: string) {
     const key = posix.dirname(path);
     let entry = directories.get(key);
     if (!entry) {
-      entry = { projects: sourceProjects(path), declared: [], unclassified: 0, computedImports: 0 };
+      entry = {
+        projects: sourceProjects(path),
+        declared: [],
+        unclassified: 0,
+        computedImports: 0,
+      };
       directories.set(key, entry);
     }
     return entry;
@@ -320,7 +607,15 @@ export function stateInventory(root: string) {
         signals.some((s) => ['subscription', 'watch', 'reconnect'].includes(s)),
     )
     .map(({ path }) => path);
-  return { owners, candidates, intersections, files, scanned: files.length, computedImports, byDirectory };
+  return {
+    owners,
+    candidates,
+    intersections,
+    files,
+    scanned: files.length,
+    computedImports,
+    byDirectory,
+  };
 }
 
 // The ordinary inventory needs no compiler project. Only enforce ownership
@@ -432,36 +727,29 @@ export function operationsInventory() {
       'Static declarations and candidate references. Inputs are static imports. Sites identify syntax, not runtime ownership. Runtime subscriptions, computed imports and handler-level checks require review.',
     externalDebug: 'No delegation granted by this inventory.',
     layoutInspection: {
-      executor: 'renderer/src/components/LayoutNotice.tsx',
-      scope: 'One workspace in the built-in or explicitly selected paired main window on the launch pipes',
-      requires: 'Explicit launch mode, native confirmation, active workspace and original desktop session.',
+      executor: 'plugins/inspection/ui/LayoutNotice.tsx',
+      scope: 'One workspace in the built-in or paired main window on the launch pipes',
+      requires:
+        'Explicit launch mode (--layout-stdio or --layout-mcp), one native confirmation, active workspace and original desktop session.',
       effect:
-        'Layout structure, viewport, visible bounds, focus, plugin view and panel command identifiers. Local pane status requires --layout-activity and separate approval. Plugin status requires --layout-plugins and separate approval. Frame timing and one main-window screenshot require separate native consent. Capture additionally requires --layout-capture. One plugin switch needs --layout-plugin-switch=<id>:on or :off, or <id>:machine:on, :off or :inherit for the selected machine, and separate approval. One local sidebar expansion changes the saved visibility preference and requires --layout-show-sidebar with independent native consent.',
+        'Full layout inspection for the shared workspace: layout structure, viewport, visible bounds, focus, pane activity, plugins, plugin switches, frame timing, masked screenshots and sidebar visibility.',
       retention: 'Operation outcomes in the bounded shell diagnostic ring. The parent controls any copy it saves.',
-      cancellation: 'Stop sharing, expiry, session or workspace change, lock, navigation and loss of the host close the grant.',
+      cancellation: 'Stop sharing, pipe exit, session or workspace change, lock, navigation and loss of the host close sharing.',
       retry: 'No automatic retries. List the window again after a stale revision.',
       operations: desktopLayoutOperations.map((tool) => {
         const policy = inspectionPolicy[tool.op];
         return {
           ...tool,
           ...policy,
-          scope: policy.localOnly ? 'Built-in main window only' : 'Bound main window on the built-in or approved paired hub',
+          scope: 'Bound main window on the built-in or paired hub',
           requires:
-            'Explicit launch, active workspace and native consent.' +
-            (policy.flag ? ' Requires ' + policy.flag + ' and separate native approval.' : '') +
-            (policy.localOnly
-              ? policy.effect === 'preference'
-                ? ' Foreground window required.'
-                : ''
-              : ' Paired windows require the original encrypted session.'),
+            'Explicit launch mode, active workspace and one native confirmation. Paired windows require the original encrypted session.',
           target: tool.op === 'window.list' ? 'bound window' : 'window and revision',
-          executor: policy.executor === 'shell' ? 'desktop/src/inspection.ts' : 'renderer/src/workbench/inspection.ts',
+          executor: policy.executor === 'shell' ? 'plugins/inspection/desktop/delegation.ts' : 'plugins/inspection/ui/inspection.ts',
           audit: inspectionEvents(tool.op),
           automaticallyRetry: false,
-          retry: policy.once ? 'never automatically retry; reconcile using a new listing and status' : 'list again on stale_target',
-          cancellation: policy.once
-            ? 'revocation prevents new work but cannot undo a committed action'
-            : 'pending delivery discarded on revocation',
+          retry: 'list again on stale_target',
+          cancellation: 'pending delivery discarded on stop',
         };
       }),
     },
@@ -488,7 +776,9 @@ export function operationsInventory() {
       executor: 'plugins/collab/hub/mcp.ts',
       policy: 'plugins/collab/hub/policy.ts',
     })),
-    desktopEndpoints: HOST_ENDPOINT_LIST.map(endpointInventory),
+    desktopEndpoints: [...HOST_ENDPOINT_LIST, ...Object.values(builtinDesktopPluginEndpoints).flatMap((table) => Object.values(table))].map(
+      endpointInventory,
+    ),
     desktopBrowserRpc: Object.values(BROWSER_RPC_METHODS),
     playgroundInspection: {
       executor: 'e2e/harness/playgroundInspection.ts',
@@ -500,7 +790,7 @@ export function operationsInventory() {
       operations: playgroundOperations,
     },
     fixtureInspection: {
-      executor: 'renderer/src/workbench/fixtureInspection.ts',
+      executor: 'plugins/inspection/ui/fixtureInspection.ts',
       scope: 'One synthetic local desktop and its selected workspace. No production registration.',
       requires: 'Current desktop and selected workspace',
       effect: 'Read-only window identifiers, revision, layout geometry and panel commands',
@@ -548,7 +838,10 @@ export function pluginInventory(result: ReturnType<typeof operationsInventory>, 
     commands: result.commands.filter((command) => command.owner === id),
     routes: result.hubRoutes.filter((route) => route.mountedBy === id),
     collaborationInputs: result.collaborationInputs.filter((tool) => tool.executor.startsWith('plugins/' + id + '/')),
-    checks: { integration: impact?.integration ?? null, scenarios: impact?.scenarios ?? [] },
+    checks: {
+      integration: impact?.integration ?? null,
+      scenarios: impact?.scenarios ?? [],
+    },
     scope: result.scope,
     externalDebug: result.externalDebug,
   };

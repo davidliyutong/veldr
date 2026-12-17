@@ -1,6 +1,6 @@
-// The vault's gate in memory: the pages' sessions, the nonces proofs
-// answer, the wait after wrong passphrases, and the clock its limits count
-// by. Nothing here is written anywhere: a restart ends every session.
+// The vault's in-memory gate: the short-lived nonces for biometric unlock and
+// authenticator enrollment, the brute-force backoff after wrong passphrases,
+// and the dual clock its limits count by. Nothing here is written to disk.
 import { randomBytes } from 'node:crypto';
 
 /** A moment by two clocks: the wall clock, which goes on while the
@@ -14,12 +14,8 @@ export const since = (s: Stamp, now: Stamp) => Math.max(now.wall - s.wall, now.m
 
 export interface Purpose {
   for: string;
-  /** For an answer: the request; for a reveal or a change: the variable. */
-  request?: string;
-  answer?: string;
 }
-export const samePurpose = (a: Purpose, b: Purpose) =>
-  a.for === b.for && (a.request ?? '') === (b.request ?? '') && (a.answer ?? '') === (b.answer ?? '');
+export const samePurpose = (a: Purpose, b: Purpose) => a.for === b.for;
 
 export interface Nonce {
   purpose: Purpose;
@@ -37,25 +33,13 @@ export interface Nonce {
   register?: Buffer;
 }
 
-interface Session {
-  started: Stamp;
-  used: Stamp;
-  /** An authenticator opened it, not the passphrase. */
-  proof: boolean;
-}
-
 export const PROOF_TTL = 120_000;
 const MAX_PROOFS = 32;
-const MAX_SESSIONS = 32;
 const FAIL_FREE = 3;
 const MAX_BACKOFF = 300_000;
 
 export class Gate {
   readonly at: () => Stamp;
-  #sessions = new Map<string, Session>();
-  /** Bumped when every session ends (a lock, a new passphrase): a check
-   * that crossed it opens none. */
-  #epoch = 0;
   #proofs = new Map<string, Nonce>();
   #seq = 0;
   #fails = 0;
@@ -66,50 +50,9 @@ export class Gate {
     this.at = at;
   }
 
-  get epoch(): number {
-    return this.#epoch;
-  }
-
-  /** Whether token is an open session, and whether a proof opened it; use
-   * marks it used. */
-  session(token: string, limits: { idle: number; most: number }, use: boolean): { open: boolean; byProof: boolean } {
-    const s = token ? this.#sessions.get(token) : undefined;
-    const now = this.at();
-    if (!s || since(s.used, now) > limits.idle || since(s.started, now) > limits.most) {
-      if (s) this.#sessions.delete(token);
-      return { open: false, byProof: false };
-    }
-    if (use) s.used = now;
-    return { open: true, byProof: s.proof };
-  }
-
-  /** A new session's token, unless the sessions ended since epoch (""); the
-   * oldest goes past the bound. */
-  open(epoch: number, limits: { idle: number; most: number }, byProof: boolean): string {
-    if (epoch !== this.#epoch) return '';
-    const now = this.at();
-    for (const [k, s] of this.#sessions)
-      if (since(s.used, now) > limits.idle || since(s.started, now) > limits.most) this.#sessions.delete(k);
-    if (this.#sessions.size >= MAX_SESSIONS) {
-      let oldest = '';
-      for (const [k, s] of this.#sessions)
-        if (!oldest || since(s.started, now) > since(this.#sessions.get(oldest)!.started, now)) oldest = k;
-      this.#sessions.delete(oldest);
-    }
-    const token = randomBytes(32).toString('hex');
-    this.#sessions.set(token, { started: now, used: now, proof: byProof });
-    return token;
-  }
-
-  end(token: string): void {
-    this.#sessions.delete(token);
-  }
-
-  /** Ends every session and nonce; returns the new epoch. */
-  endAll(): number {
-    this.#sessions.clear();
+  /** Ends every pending nonce (a lock or passphrase change). */
+  clearNonces(): void {
     this.#proofs.clear();
-    return ++this.#epoch;
   }
 
   /** A nonce for purpose, issued while the vault is locked or not; the

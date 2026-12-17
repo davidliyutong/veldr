@@ -1,6 +1,7 @@
 export {
   CONTRACT_LIMITS,
   SPEECH_WS_PATH,
+  desktopPlugin,
   host,
   hostCaps,
   hostMode,
@@ -8,10 +9,12 @@ export {
   type BrowserFoundInPageEvent,
   type BrowserPopupOpen,
   type BrowserViewError,
+  type DesktopPluginBridge,
   type DownloadSaved,
   type FullDiskAccessPort,
   type ProcessUsage,
   type RemoteForwardsChangedEvent,
   type ShellDiagnosticEntry,
+  type TypedPluginBridge,
   type VaultVerifyUser,
 } from '../host';

@@ -928,53 +928,6 @@
   color: var(--fg);
 }
 
-/* ---- Settings › AI usage › Your prices (PricesEditor.tsx) ---- */
-.prices-editor {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-/* A cell's field fills its column of the kit's Table. */
-.prices-editor .prices-input {
-  width: 100%;
-  min-width: 0;
-}
-.prices-editor .prices-input[aria-invalid] {
-  border-color: var(--error);
-}
-.prices-problems {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.prices-problem-row {
-  font-weight: 600;
-}
-.prices-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.prices-actions > button svg,
-.prices-suggest svg {
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-}
-/* The models without a price: chips that flow onto more lines. */
-.prices-unpriced {
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-}
-.prices-suggest {
-  cursor: pointer;
-  color: var(--fg);
-}
-.prices-hint {
-  line-height: 1.4;
-}
 /* What a window has cost so far at API prices. */
 .usage-window-spend {
   font-size: var(--fs-sm);

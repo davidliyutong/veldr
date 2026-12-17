@@ -227,3 +227,102 @@ test('manual host replacement keeps the same journal and resumes delivery once',
   expect(history.match(/Echo #1: before replacement/g)).toHaveLength(1);
   expect(history.match(/Echo #2: after replacement/g)).toHaveLength(1);
 });
+
+test('busy host refuses restart across reloads and re-busy, then replaces cleanly once idle without duplicate or missing replies', async ({
+  app,
+  instance,
+}) => {
+  const localHostPid = async () => {
+    const { hosts } = await instance.api<{ hosts: Array<{ machine: string; status: string; pid?: number }> }>(
+      'GET',
+      '/api/p/chat/hosts?refresh=1',
+    );
+    const local = hosts.find((h) => h.machine === 'local');
+    expect(local?.status).toBe('running');
+    return Number(local?.pid ?? 0);
+  };
+
+  const pane = await newChat(app);
+  await send(pane, 'before upgrade');
+  await expect(log(pane)).toContainText('Echo #1: before upgrade');
+  await expect(pane.locator('.chat-state')).toHaveText('Ready');
+
+  const original = await onlyChat(instance);
+  expect(typeof original.sessionId).toBe('string');
+  expect(original.sessionId).toBeTruthy();
+  const initialPid = await localHostPid();
+  expect(initialPid).toBeGreaterThan(0);
+
+  // Busy turn (waiting for permission): host restart must be refused and PID unchanged.
+  await send(pane, 'permission upgrade-check.txt');
+  const ask = log(pane)
+    .getByRole('group')
+    .filter({ hasText: `${AGENT} wants to change files` });
+  await expect(ask.getByRole('button', { name: 'Approve once' })).toBeVisible();
+  await expect(pane.locator('.chat-state')).toHaveText('Waiting for you');
+  const refused1 = await instance.fetch('POST', '/api/m/local/p/chat/host/restart');
+  expect(refused1.status).toBe(409);
+  expect(await refused1.json()).toMatchObject({ error: 'busy' });
+  expect(await localHostPid()).toBe(initialPid);
+
+  // Reload while active: pending prompt restores, host stays alive, and reload after approval catches up once.
+  await app.reload();
+  await expect(ask.getByRole('button', { name: 'Approve once' })).toBeVisible({ timeout: 15_000 });
+  await expect(pane.locator('.chat-state')).toHaveText('Waiting for you');
+  expect(await localHostPid()).toBe(initialPid);
+
+  await ask.getByRole('button', { name: 'Approve once' }).click();
+  await waitFor(() => existsSync(join(instance.home, 'upgrade-check.txt')), {
+    what: 'upgrade-check.txt written after approval',
+  });
+  await app.reload();
+  await expect(log(pane)).toContainText('Permission granted, wrote upgrade-check.txt.', { timeout: 15_000 });
+  await expect(pane.locator('.chat-state')).toHaveText('Ready');
+  expect(readFileSync(join(instance.home, 'upgrade-check.txt'), 'utf8')).toBe('written by the fake agent\n');
+  const afterCatchUp = await onlyChat(instance);
+  expect(afterCatchUp.id).toBe(original.id);
+  expect(afterCatchUp.sessionId).toBe(original.sessionId);
+
+  // Re-busy: immediately start another busy turn -> restart is refused again and PID stays unchanged.
+  await send(pane, 'permission upgrade-rebusy.txt');
+  const secondAsk = log(pane)
+    .getByRole('group')
+    .filter({ hasText: `${AGENT} wants to change files` })
+    .last();
+  await expect(secondAsk.getByRole('button', { name: 'Reject' })).toBeVisible();
+  await expect(pane.locator('.chat-state')).toHaveText('Waiting for you');
+  const refused2 = await instance.fetch('POST', '/api/m/local/p/chat/host/restart');
+  expect(refused2.status).toBe(409);
+  expect(await refused2.json()).toMatchObject({ error: 'busy' });
+  expect(await localHostPid()).toBe(initialPid);
+
+  await secondAsk.getByRole('button', { name: 'Reject' }).click();
+  await expect(log(pane)).toContainText('Permission rejected.');
+  expect(existsSync(join(instance.home, 'upgrade-rebusy.txt'))).toBe(false);
+  await expect(pane.locator('.chat-state')).toHaveText('Ready');
+
+  // Once idle, host replacement succeeds with a new PID while preserving chat.id, sessionId, and exact-once history.
+  const hello = await instance.api<{ version: string; modes: string[] }>('POST', '/api/m/local/p/chat/host/restart');
+  expect(hello.version).toBeTruthy();
+  expect(hello.modes.length).toBeGreaterThan(0);
+  const replacedPid = await localHostPid();
+  expect(replacedPid).toBeGreaterThan(0);
+  expect(replacedPid).not.toBe(initialPid);
+  await expect(pane.getByRole('textbox', { name: `Message to ${AGENT}` })).toBeEnabled({ timeout: 15_000 });
+
+  await send(pane, 'after upgrade');
+  await expect(log(pane)).toContainText('Echo #4: after upgrade', { timeout: 20_000 });
+  await expect(pane.locator('.chat-state')).toHaveText('Ready');
+  const finalChat = await onlyChat(instance);
+  expect(finalChat.id).toBe(original.id);
+  expect(finalChat.sessionId).toBe(original.sessionId);
+
+  await app.reload();
+  await expect(log(pane)).toContainText('Echo #4: after upgrade', { timeout: 15_000 });
+  const history = await log(pane).innerText();
+  expect(history.match(/Echo #1: before upgrade/g)).toHaveLength(1);
+  expect(history.match(/Permission granted, wrote upgrade-check\.txt\./g)).toHaveLength(1);
+  expect(history.match(/Permission rejected\./g)).toHaveLength(1);
+  expect(history.match(/Echo #4: after upgrade/g)).toHaveLength(1);
+  expect(await chats(instance)).toHaveLength(1);
+});

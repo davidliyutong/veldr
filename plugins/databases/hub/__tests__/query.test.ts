@@ -115,6 +115,29 @@ describe('SQL parameterized query builder', () => {
     );
   });
 
+  test('emits only changed columns in SET while keeping untouched columns in WHERE across postgres, mysql, and sqlite', () => {
+    const spec = {
+      ...users,
+      primaryKeys: ['id'],
+      key: { id: 7 },
+      original: { id: 7, name: 'Alice', age: 30, bio: 'unchanged' },
+      changes: { name: 'Alicia' },
+    };
+    const pg = buildUpdateQuery('postgres', { schema: 'public', ...spec });
+    expect(pg.sql).toBe('UPDATE "public"."users" SET "name" = $1 WHERE "id" = $2 AND "name" = $3 AND "age" = $4 AND "bio" = $5');
+    expect(pg.params).toEqual(['Alicia', 7, 'Alice', 30, 'unchanged']);
+
+    const my = buildUpdateQuery('mysql', { schema: 'app', ...spec });
+    expect(my.sql).toBe('UPDATE `app`.`users` SET `name` = ? WHERE `id` = ? AND `name` = ? AND `age` = ? AND `bio` = ?');
+    expect(my.params).toEqual(['Alicia', 7, 'Alice', 30, 'unchanged']);
+
+    const sq = buildUpdateQuery('sqlite', spec);
+    expect(sq.sql).toBe(
+      'UPDATE "users" SET "name" = ? WHERE "id" = ? AND "name" COLLATE BINARY = ? AND "age" = ? AND "bio" COLLATE BINARY = ?',
+    );
+    expect(sq.params).toEqual(['Alicia', 7, 'Alice', 30, 'unchanged']);
+  });
+
   test('a row key names exactly the primary key columns, none of them NULL', () => {
     // NULL would match every row holding NULL there.
     expect(() => buildDeleteQuery('sqlite', { ...identity, key: { id: null } })).toThrow(/must not be null/);

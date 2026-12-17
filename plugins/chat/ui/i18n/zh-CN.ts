@@ -248,6 +248,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'chat.usage.limit': '{window} 限额 {pct}%',
   'chat.usage.label': '{agent}：{usage}',
   'chat.usage.cost': '目前花费',
+  'chat.usage.costUnknown': '未知',
   'chat.usage.contextWindow': '上下文',
   'chat.usage.contextOf': '{used} / {size} 个 token · {pct}%',
   'command.chat.new': '新建对话',

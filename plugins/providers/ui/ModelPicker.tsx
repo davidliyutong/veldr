@@ -29,7 +29,7 @@ import {
 } from '../shared/contract.ts';
 import { providerCommands, sameProvider } from './commands';
 import { useModelLists } from './discovery';
-import { modelKey, useProviders, providerErrorText } from '@host/owned/providers';
+import { discoveredModels, isModelsUnavailable, modelKey, providerErrorText, useProviders } from '@host/owned/providers';
 import { logoOf } from './labels';
 import { nameOf } from '@host/aiLabels';
 
@@ -79,7 +79,7 @@ export function ModelPicker(p: ModelPickerProps) {
         out.push({ value: purposeValue(e.id, ''), label: t('providers.picker.default'), group, icon, description: note });
       if (p.purpose.allowLast && e.type === 'agent')
         out.push({ value: purposeValue(e.id, LAST), label: t('providers.picker.last'), group, icon, description: note });
-      const list: ModelInfo[] = projectModels(e, models[modelKey(e.id, e.type === 'agent' ? machine : undefined)]?.models ?? []);
+      const list: ModelInfo[] = projectModels(e, discoveredModels(models[modelKey(e.id, e.type === 'agent' ? machine : undefined)]) ?? []);
       for (const m of list) {
         if (!shows(e, m.id)) continue;
         if (m.caps && !m.caps.includes(p.purpose.needs)) continue;
@@ -97,7 +97,7 @@ export function ModelPicker(p: ModelPickerProps) {
     if (p.value && !out.some((i) => i.value === p.value)) {
       const v = parsePurpose(p.value);
       const e = v && providers.find((x) => x.id === v.provider);
-      const listKey = e && modelKey(e.id, e.type === 'agent' ? machine : undefined);
+      const listState = e ? models[modelKey(e.id, e.type === 'agent' ? machine : undefined)] : undefined;
       // Why the value is not among the offered ones.
       const why = !e
         ? t('providers.ready.removed')
@@ -105,9 +105,9 @@ export function ModelPicker(p: ModelPickerProps) {
           ? t('providers.ready.providerOff', { provider: nameOf(e) })
           : !e.caps.includes(p.purpose.needs)
             ? t('providers.picker.cannot')
-            : (e.type === 'agent' && !ready) || (listKey && (models[listKey]?.unavailable || models[listKey]?.error))
+            : (e.type === 'agent' && !ready) || listState?.status === 'error' || isModelsUnavailable(listState)
               ? t('providers.ready.unavailable')
-              : listKey && !models[listKey]?.models
+              : !discoveredModels(listState)
                 ? t('providers.picker.loading')
                 : t('providers.picker.unavailable');
       out.splice(1, 0, {

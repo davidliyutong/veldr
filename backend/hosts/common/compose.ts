@@ -59,7 +59,7 @@ import { DOWNLOAD, TRANSPORT } from '../../../plugins/machines/hub/settings.ts';
 import { machinesFeature } from '../../../plugins/machines/hub/index.ts';
 import { terminalsFeature, type TerminalsFeature } from '../../../plugins/terminals/hub/index.ts';
 import { guiFeature } from '../../../plugins/gui/hub/index.ts';
-import { bundledPricing } from '#shared/pricing/index.ts';
+import { pricingFeature } from '../../../plugins/pricing/hub/index.ts';
 import { builtins } from './builtins.ts';
 import { gitFeature } from '../../../plugins/git/hub/index.ts';
 import { usageFeature } from '../../../plugins/usage/hub/index.ts';
@@ -127,6 +127,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     npmRegistry: o.chatSdk?.registry,
     registry: providers.registry,
   });
+  const pricing = pricingFeature({ offline });
   let collab!: ReturnType<typeof collabFeature>;
   const chat = chatFeature({
     sdk: { ...o.chatSdk, offline },
@@ -164,6 +165,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     {
       providers,
       deps,
+      pricing,
       machines: machinesFeature({
         home: () => userHomeDir(),
         controlDir: o.controlDir,
@@ -178,13 +180,13 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
       transfers: fileTransfersFeature(mutations),
       files: filesFeature(mutations),
       git,
-      usage: usageFeature({ offline, pricing: deps.pricing, onPricingChanged: deps.onPricingChanged }),
+      usage: usageFeature({ offline, pricing }),
       vault,
       chat,
       ai: aiFeature({
         ...o.ai,
         offline,
-        pricing: () => deps.pricing()?.snapshot ?? bundledPricing,
+        pricing,
         registry: providers.registry,
         deps,
       }),
@@ -339,6 +341,8 @@ export function phoneNotifications(o: {
   now?: () => number;
   /** The hub's key of the notifications' event ids (eventIdKeyOf of its identity). */
   eventIdKey?: Uint8Array;
+  /** Offline mode (--offline): suppresses outbound Cloud push relay requests. */
+  offline?: boolean;
 }): () => void {
   const terms = o.terminals;
   if (o.presence) {
@@ -374,6 +378,7 @@ export function phoneNotifications(o: {
     logger: o.logger,
     ...(o.fetchImpl ? { fetchImpl: o.fetchImpl } : {}),
     ...(o.now ? { now: o.now } : {}),
+    ...(o.offline ? { offline: o.offline } : {}),
   });
   // The chat feature tells a chat's state before its notification.
   const stopChats = o.chat?.onStates((m, states) => notifier.chatStates(m, states)) ?? (() => {});
@@ -512,223 +517,252 @@ export function composeHub(o: ComposeOptions): Composed {
     logger(`settings are not saved: ${(e as Error).message}`);
   }
   const lock = settingsFile ? lockHub(settingsFile) : undefined;
-  if (settingsFile) reportAdoption(settingsFile, logger);
-  const settings = new Settings(settingsFile, { modules, flags: o.flags ?? {}, logger });
-  const keybindings = new Keybindings(settingsFile && besideSettings(settingsFile, 'keybindings'));
-  const webApps = new WebApps(settingsFile && besideSettings(settingsFile, 'web-apps'));
+  let stopSettingsPush: (() => void) | undefined;
+  let stopNotifications: (() => void) | undefined;
   try {
-    keybindings.load();
-  } catch (e) {
-    logger(`ignoring keybindings: ${(e as Error).message}`);
-  }
-  try {
-    webApps.load();
-  } catch (e) {
-    logger(`ignoring web-apps: ${(e as Error).message}`);
-  }
-  try {
-    settings.load();
-  } catch (e) {
-    logger(`ignoring settings: ${(e as Error).message}`);
-  }
-  const machinesFile = settingsFile && besideSettings(settingsFile, 'machines');
+    if (settingsFile) reportAdoption(settingsFile, logger);
+    const settings = new Settings(settingsFile, { modules, flags: o.flags ?? {}, logger });
+    const keybindings = new Keybindings(settingsFile && besideSettings(settingsFile, 'keybindings'));
+    const webApps = new WebApps(settingsFile && besideSettings(settingsFile, 'web-apps'));
+    try {
+      keybindings.load();
+    } catch (e) {
+      logger(`ignoring keybindings: ${(e as Error).message}`);
+    }
+    try {
+      webApps.load();
+    } catch (e) {
+      logger(`ignoring web-apps: ${(e as Error).message}`);
+    }
+    try {
+      settings.load();
+    } catch (e) {
+      logger(`ignoring settings: ${(e as Error).message}`);
+    }
+    const machinesFile = settingsFile && besideSettings(settingsFile, 'machines');
 
-  let registry: Registry;
-  try {
-    registry = machinesFile ? Registry.open(machinesFile) : Registry.memory();
-  } catch (e) {
-    logger(`machines are not stored: ${(e as Error).message}`);
-    registry = Registry.memory();
-  }
-  if (registry.kept() > 0)
-    logger(`${machinesFile}: ${registry.kept()} entries are not machines this version can use; they are kept in the file as they are`);
-  for (const s of registry.specs())
-    if (s.kind === 'ssh' && !validTarget(s.target ?? ''))
-      logger(`machine ${s.id}: its ssh target is refused (invalid_target); it is shown in error and never connected`);
-  const ssh = o.ssh ?? [];
-  const extra = ssh.map((t) => ({ id: t, label: t, target: t, enabled: true }));
-  const specs = selectSpecs(loadSpecs(registry.specs(), extra, defaultHubName() || hostname()), o.localMachineOnly, ssh, o.only ?? []);
+    let registry: Registry;
+    try {
+      registry = machinesFile ? Registry.open(machinesFile) : Registry.memory();
+    } catch (e) {
+      logger(`machines are not stored: ${(e as Error).message}`);
+      registry = Registry.memory();
+    }
+    if (registry.kept() > 0)
+      logger(`${machinesFile}: ${registry.kept()} entries are not machines this version can use; they are kept in the file as they are`);
+    for (const s of registry.specs())
+      if (s.kind === 'ssh' && !validTarget(s.target ?? ''))
+        logger(`machine ${s.id}: its ssh target is refused (invalid_target); it is shown in error and never connected`);
+    const ssh = o.ssh ?? [];
+    const extra = ssh.map((t) => ({ id: t, label: t, target: t, enabled: true }));
+    const specs = selectSpecs(loadSpecs(registry.specs(), extra, defaultHubName() || hostname()), o.localMachineOnly, ssh, o.only ?? []);
 
-  // The known hosts of the machines there are now come from the user's
-  // files once; ssh reads the hub's own from then on.
-  o.hubSSH?.start(() => specs.flatMap((s) => (s.kind === 'ssh' && s.target ? [s.target] : [])));
+    // The known hosts of the machines there are now come from the user's
+    // files once; ssh reads the hub's own from then on.
+    o.hubSSH?.start(() => specs.flatMap((s) => (s.kind === 'ssh' && s.target ? [s.target] : [])));
 
-  const builds = payloads.machine.bind(payloads);
-  const downloadFailures = new DownloadFailures();
-  const installs: Installs = new Map();
-  const machines: Machines = new Machines({
-    specs,
-    registry,
-    logger,
-    diagnostics,
-    dial: async (spec, signal, progress) => {
-      if (spec.kind === 'local') {
-        const session = await dialNode({ instance: nodeInstance, builds, sshConnection: process.env.SSH_CONNECTION, logger, signal });
-        return { session, platform: `${process.platform}/${process.arch === 'x64' ? 'amd64' : process.arch}` };
-      }
-      // No ssh on the hub's host: said by its code, which the UI explains.
-      requireSSH();
-      await o.hubSSH?.ready();
-      const ssh = () => {
-        const cfg = o.hubSSH?.spawnConfig();
-        return dialSSH(
-          {
-            target: spec.target ?? '',
-            controlDir,
-            config: cfg?.args,
-            configCwd: cfg?.cwd,
-            builds,
-            logger,
-            instance: nodeInstance,
-            machineDownload: settings.bool(DOWNLOAD, spec.id),
-            downloadFailures,
-            installs,
-            progress,
-          },
-          signal,
-        );
-      };
-      // When ssh could not authenticate without the user: one attempt with
-      // the secret they saved for the machine, if any (the machines feature's
-      // storedLogin), then the dial again; else the machine asks as before.
-      const login = machines.storedLogin;
-      const { session, platform, upgraded } = await dialWithLogin(ssh, login && (() => login(spec, signal)), signal);
-      return { session, platform: `${platform.os}/${platform.arch}`, ...(upgraded ? { upgraded } : {}) };
-    },
-    upgradeTransport: async (spec, session, sshConn, signal) => {
-      const mode = settings.string(TRANSPORT, spec.id);
-      if (mode === 'yamux') return null;
-      const quicBin = resolveHubQuicBinary({ quicBin: o.quicBin });
-      if (!quicBin) return null;
-      const host = resolveQuicHost(spec, sshConn);
-      if (!host) return null;
-      return tryUpgradeToQuic(session, { host, quicBin, logger, signal });
-    },
-  });
+    const builds = payloads.machine.bind(payloads);
+    const downloadFailures = new DownloadFailures();
+    const installs: Installs = new Map();
+    const machines: Machines = new Machines({
+      specs,
+      registry,
+      logger,
+      diagnostics,
+      dial: async (spec, signal, progress) => {
+        if (spec.kind === 'local') {
+          const session = await dialNode({ instance: nodeInstance, builds, sshConnection: process.env.SSH_CONNECTION, logger, signal });
+          return { session, platform: `${process.platform}/${process.arch === 'x64' ? 'amd64' : process.arch}` };
+        }
+        // No ssh on the hub's host: said by its code, which the UI explains.
+        requireSSH();
+        await o.hubSSH?.ready();
+        const ssh = () => {
+          const cfg = o.hubSSH?.spawnConfig();
+          return dialSSH(
+            {
+              target: spec.target ?? '',
+              controlDir,
+              config: cfg?.args,
+              configCwd: cfg?.cwd,
+              builds,
+              logger,
+              instance: nodeInstance,
+              machineDownload: settings.bool(DOWNLOAD, spec.id),
+              downloadFailures,
+              installs,
+              progress,
+            },
+            signal,
+          );
+        };
+        // When ssh could not authenticate without the user: one attempt with
+        // the secret they saved for the machine, if any (the machines feature's
+        // storedLogin), then the dial again; else the machine asks as before.
+        const login = machines.storedLogin;
+        const { session, platform, upgraded } = await dialWithLogin(ssh, login && (() => login(spec, signal)), signal);
+        return { session, platform: `${platform.os}/${platform.arch}`, ...(upgraded ? { upgraded } : {}) };
+      },
+      upgradeTransport: async (spec, session, sshConn, signal) => {
+        const mode = settings.string(TRANSPORT, spec.id);
+        if (mode === 'yamux') return null;
+        const quicBin = resolveHubQuicBinary({ quicBin: o.quicBin });
+        if (!quicBin) return null;
+        const host = resolveQuicHost(spec, sshConn);
+        if (!host) return null;
+        return tryUpgradeToQuic(session, { host, quicBin, logger, signal });
+      },
+    });
 
-  const identityFile = settingsFile && besideSettings(settingsFile, 'hub-identity');
-  const identity = identityFile ? loadOrCreateHubIdentity(identityFile) : ephemeralHubIdentity();
-  const access = accessOf(settingsFile, logger, o.audit);
-  const { devices } = access;
-  const hub = createHub({
-    hubId: identity.hubId,
-    guard: o.guard,
-    audit: o.audit,
-    logger: o.logger,
-    diagnostics,
-    machines,
-    settings,
-    features: o.features,
-  });
-  const hublink = new HublinkServer({ hub, identity, access, audit: o.audit, logger });
-  const publisher = new HubPublisher({
-    hublink,
-    settings,
-    access,
-    audit: o.audit,
-    logger,
-    identity,
-    host: {
-      nodeInstance,
-      // The self-signed certificate and Cloud credentials are the namespace's,
-      // beside its identity; without a data directory, ephemeral in memory.
-      selfSignedFile: settingsFile && besideSettings(settingsFile, 'hub-wss'),
-      cloudFile: settingsFile && besideSettings(settingsFile, 'hub-cloud'),
-      rtcBin: o.rtcBin,
-      headless: o.publish?.headless ?? false,
-      strictFlags: o.publish?.strictFlags ?? false,
-    },
-  });
-  const stopSettingsPush = hostRoutes(hub, {
-    settings,
-    keybindings,
-    webApps,
-    identity,
-    remote: publisher,
-    online: () => hublink.onlineDeviceIds(),
-    sshLogin: controlDir !== '',
-    access,
-    hubName: () => publisher.hubName() ?? '',
-  });
-  const stopNotifications = phoneNotifications({
-    hubId: identity.hubId,
-    eventIdKey: eventIdKeyOf(identity.staticKeyPair.privateKey),
-    hubName: () => publisher.hubName() ?? '',
-    access,
-    relay: () => publisher.cloud.pushRelay(),
-    inUse: () => hublink.foregroundDeviceIds(),
-    online: () => hublink.onlineDeviceIds(),
-    onPresence: (fn) => hublink.onPresence(fn),
-    presence: hub.presence,
-    machines,
-    chat: o.features.find((f): f is ChatFeature => f.id === 'chat' && 'onStates' in f),
-    terminals: o.features.find((f): f is TerminalsFeature => f.id === 'terminals' && 'readDoc' in f),
-    logger,
-  });
+    const identityFile = settingsFile && besideSettings(settingsFile, 'hub-identity');
+    const identity = identityFile ? loadOrCreateHubIdentity(identityFile) : ephemeralHubIdentity();
+    const access = accessOf(settingsFile, logger, o.audit);
+    const { devices } = access;
+    const hub = createHub({
+      hubId: identity.hubId,
+      guard: o.guard,
+      audit: o.audit,
+      logger: o.logger,
+      diagnostics,
+      machines,
+      settings,
+      features: o.features,
+    });
+    const hublink = new HublinkServer({ hub, identity, access, audit: o.audit, logger });
+    const publisher = new HubPublisher({
+      hublink,
+      settings,
+      access,
+      audit: o.audit,
+      logger,
+      identity,
+      host: {
+        nodeInstance,
+        // The self-signed certificate and Cloud credentials are the namespace's,
+        // beside its identity; without a data directory, ephemeral in memory.
+        selfSignedFile: settingsFile && besideSettings(settingsFile, 'hub-wss'),
+        cloudFile: settingsFile && besideSettings(settingsFile, 'hub-cloud'),
+        rtcBin: o.rtcBin,
+        headless: o.publish?.headless ?? false,
+        strictFlags: o.publish?.strictFlags ?? false,
+        offline: payloads.offline,
+      },
+    });
+    stopSettingsPush = hostRoutes(hub, {
+      settings,
+      keybindings,
+      webApps,
+      identity,
+      remote: publisher,
+      online: () => hublink.onlineDeviceIds(),
+      sshLogin: controlDir !== '',
+      access,
+      hubName: () => publisher.hubName() ?? '',
+    });
+    stopNotifications = phoneNotifications({
+      hubId: identity.hubId,
+      eventIdKey: eventIdKeyOf(identity.staticKeyPair.privateKey),
+      hubName: () => publisher.hubName() ?? '',
+      access,
+      relay: () => publisher.cloud.pushRelay(),
+      inUse: () => hublink.foregroundDeviceIds(),
+      online: () => hublink.onlineDeviceIds(),
+      onPresence: (fn) => hublink.onPresence(fn),
+      presence: hub.presence,
+      machines,
+      chat: o.features.find((f): f is ChatFeature => f.id === 'chat' && 'onStates' in f),
+      terminals: o.features.find((f): f is TerminalsFeature => f.id === 'terminals' && 'readDoc' in f),
+      logger,
+      offline: payloads.offline,
+    });
 
-  return {
-    hub,
-    settings,
-    specs,
-    identity,
-    devices,
-    hublink,
-    publisher,
-    async run(signal) {
-      // Defer one-off database maintenance so spawning a worker thread and
-      // scanning SQLite files does not compete with initial UI hydration.
-      const delayMs = o.maintenanceDelayMs ?? 5_000;
-      const tidying = settingsFile
-        ? (async () => {
-            if (delayMs > 0) {
-              const aborted = await new Promise<boolean>((resolve) => {
-                if (signal.aborted) return resolve(true);
-                const onAbort = () => {
-                  clearTimeout(t);
-                  resolve(true);
-                };
-                const t = setTimeout(() => {
-                  signal.removeEventListener('abort', onAbort);
-                  resolve(false);
-                }, delayMs);
-                t.unref?.();
-                signal.addEventListener('abort', onAbort, { once: true });
-              });
-              if (aborted) return;
-            }
-            const cleanup = new StateWorker<typeof maintenance>(() => hubWorker({ kind: 'maintenance' }), logger);
+    return {
+      hub,
+      settings,
+      specs,
+      identity,
+      devices,
+      hublink,
+      publisher,
+      async run(signal) {
+        try {
+          // Defer one-off database maintenance so spawning a worker thread and
+          // scanning SQLite files does not compete with initial UI hydration.
+          const delayMs = o.maintenanceDelayMs ?? 5_000;
+          const tidying = settingsFile
+            ? (async () => {
+                if (delayMs > 0) {
+                  const aborted = await new Promise<boolean>((resolve) => {
+                    if (signal.aborted) return resolve(true);
+                    const onAbort = () => {
+                      clearTimeout(t);
+                      resolve(true);
+                    };
+                    const t = setTimeout(() => {
+                      signal.removeEventListener('abort', onAbort);
+                      resolve(false);
+                    }, delayMs);
+                    t.unref?.();
+                    signal.addEventListener('abort', onAbort, { once: true });
+                  });
+                  if (aborted) return;
+                }
+                const cleanup = new StateWorker<typeof maintenance>(() => hubWorker({ kind: 'maintenance' }), logger);
+                try {
+                  await cleanup.request('tidy', signal, settingsFile);
+                } catch (e) {
+                  if (!signal.aborted) logger(`databases of earlier releases or other hosts: ${(e as Error).message}`);
+                } finally {
+                  await cleanup.close();
+                }
+              })()
+            : undefined;
+          // Hand edits of the settings, keybindings and web apps apply without a restart.
+          const watching = Promise.all([settings.watch(signal), keybindings.watch(signal), webApps.watch(signal)]).catch(() => {});
+          const running = hub.run(signal);
+          await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
+          // Nothing new comes in while the machines disconnect.
+          const unpublished = publisher.close();
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const late = await Promise.race([
+            running.then(() => false),
+            new Promise<boolean>((r) => {
+              timer = setTimeout(() => r(true), 15_000);
+            }),
+          ]);
+          clearTimeout(timer);
+          if (late) logger('machines did not disconnect within 15s');
+          await tidying;
+          await watching;
+          await unpublished;
+          await hublink.close();
+        } finally {
+          try {
+            stopNotifications?.();
+          } finally {
             try {
-              await cleanup.request('tidy', signal, settingsFile);
-            } catch (e) {
-              if (!signal.aborted) logger(`databases of earlier releases or other hosts: ${(e as Error).message}`);
+              hub.presence.close();
             } finally {
-              await cleanup.close();
+              try {
+                stopSettingsPush?.();
+              } finally {
+                lock?.release();
+              }
             }
-          })()
-        : undefined;
-      // Hand edits of the settings, keybindings and web apps apply without a restart.
-      const watching = Promise.all([settings.watch(signal), keybindings.watch(signal), webApps.watch(signal)]).catch(() => {});
-      const running = hub.run(signal);
-      await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
-      // Nothing new comes in while the machines disconnect.
-      const unpublished = publisher.close();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const late = await Promise.race([
-        running.then(() => false),
-        new Promise<boolean>((r) => {
-          timer = setTimeout(() => r(true), 15_000);
-        }),
-      ]);
-      clearTimeout(timer);
-      if (late) logger('machines did not disconnect within 15s');
-      await tidying;
-      await watching;
-      await unpublished;
-      await hublink.close();
-      stopNotifications();
-      hub.presence.close();
-      stopSettingsPush();
-      lock?.release();
-    },
-  };
+          }
+        }
+      },
+    };
+  } catch (e) {
+    try {
+      stopNotifications?.();
+    } finally {
+      try {
+        stopSettingsPush?.();
+      } finally {
+        lock?.release();
+      }
+    }
+    throw e;
+  }
 }

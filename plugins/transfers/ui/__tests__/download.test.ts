@@ -13,7 +13,8 @@ import { storage } from '@workspace/client-core/brand';
 import { closeMenu, isItem, useMenu } from '@workspace/ui/contextMenu';
 import { answerConfirm } from '@test/dialog';
 import { readyMachine, settle } from '@test/hub';
-import { withDownloadLinks } from '@test/transfers';
+import { withDownloadLinks } from './downloadLinks';
+import { createDesktopHost, setHostForTest } from '../../../../renderer/src/host';
 import { definePlugins, pluginHubEvent } from '../../../../renderer/src/plugin-host/registry';
 import { transfersPlugin } from '..';
 import * as download from '../download';
@@ -21,7 +22,7 @@ import { downloadDetail, revealLabel } from '../Downloads';
 import { showTransfers } from '../rows';
 import { withTransferPanel } from './panel';
 
-const { clicked, sent } = withDownloadLinks();
+const { clicked, sent, expectFollowed } = withDownloadLinks();
 const { mount, item, popover, tasks } = withTransferPanel();
 const active = () => download.useDownloads.getState().active;
 const history = () => download.useDownloads.getState().history;
@@ -35,6 +36,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setHostForTest(undefined);
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
@@ -372,5 +374,54 @@ describe('downloads in the status bar’s transfers', () => {
     expect(resumed.mock.calls).toEqual([[dl], [dl2]]);
     expect(clicked.length).toBe(clickedBefore + 2);
     expect(id(clicked.at(-1)!)).not.toBe(dl2);
+
+    // If the target machine is replaced with a different host while interrupted, resumeDownload fails closed.
+    act(() => {
+      download.startDownload('gpu', ['/srv/replaced.iso']);
+    });
+    const dl3 = id(clicked.at(-1)!);
+    act(() => download.downloadEvent({ id: dl3, state: 'interrupted', sent: 1000, total: 5000, name: 'replaced.iso' }));
+    useStore.getState().setMachines([readyMachine('gpu', { target: 'different-host' })]);
+    const clickedBeforeReplace = clicked.length;
+    await act(async () => {
+      await download.resumeDownload(active().find((x) => x.id === dl3)!);
+    });
+    expect(resumed.mock.calls).toEqual([[dl], [dl2]]);
+    expect(clicked.length).toBe(clickedBeforeReplace);
+    expect(history()[0]).toMatchObject({ id: dl3, status: 'failed', error: 'unavailable' });
+  });
+
+  it('checks a path with HEAD before starting a download, and toasts when it is missing', async () => {
+    const fetches: Array<{ url: string; method: string }> = [];
+    vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+      fetches.push({ url, method: init?.method ?? 'GET' });
+      const u = new URL(url, 'http://hub');
+      const missing = u.searchParams.getAll('path').some((p) => p.includes('missing'));
+      return Promise.resolve(new Response(null, missing ? { status: 404, headers: { 'X-Error-Code': 'not_found' } } : { status: 200 }));
+    });
+    try {
+      await download.downloadPath('gpu', '/home/u/proj/a.txt');
+      expect(fetches).toEqual([{ url: '/api/m/gpu/download?path=%2Fhome%2Fu%2Fproj%2Fa.txt', method: 'HEAD' }]);
+      expectFollowed('gpu', '/home/u/proj/a.txt');
+
+      clicked.length = 0;
+      const beforeToasts = useStore.getState().toasts.length;
+      await download.downloadPath('gpu', '/home/u/missing.txt');
+      expect(clicked).toEqual([]);
+      expect(useStore.getState().toasts).toHaveLength(beforeToasts + 1);
+      expect(useStore.getState().toasts.at(-1)?.msg).toBe('Could not download missing.txt: It was not found.');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    { mode: 'local' as const, m: 'local', expected: false },
+    { mode: 'local' as const, m: 'gpu', expected: true },
+    { mode: 'remote' as const, m: 'local', expected: true },
+  ])('canDownload($m) is $expected in desktop $mode mode', ({ mode, m, expected }) => {
+    useStore.getState().setMachines([readyMachine('local', { kind: 'local', label: 'Mac' }), readyMachine('gpu')]);
+    setHostForTest(createDesktopHost({ mode }));
+    expect(download.canDownload(m)).toBe(expected);
   });
 });

@@ -30,6 +30,23 @@ import { parseCompact, parseSide } from './mentions';
 import type { DisabledReason } from '@workspace/ui/disabled';
 import { showToast, undoToast } from '@workspace/ui/toast';
 
+/** Whether `@name` appears in `text` as a standalone mention token: at start or
+ * after whitespace (`mentionAt`), followed by end-of-string or whitespace (`placeMention`). */
+function hasMentionToken(text: string, name: string): boolean {
+  if (!name || /\s/.test(name)) return false;
+  const needle = `@${name}`;
+  let from = 0;
+  while (true) {
+    const idx = text.indexOf(needle, from);
+    if (idx < 0) return false;
+    const beforeOk = idx === 0 || /\s/.test(text[idx - 1]!);
+    const afterIdx = idx + needle.length;
+    const afterOk = afterIdx === text.length || /\s/.test(text[afterIdx]!);
+    if (beforeOk && afterOk) return true;
+    from = idx + 1;
+  }
+}
+
 export function useComposerSend({
   source,
   agent,
@@ -90,7 +107,7 @@ export function useComposerSend({
   const [sending, setPending] = useState(false);
   const [compactPending, setCompactPending] = useState(false);
   const [steeringId, setSteeringId] = useState<string | undefined>(undefined);
-  const { text, attachments, attachedFiles, mentions } = draft;
+  const { text, attachments, attachedFiles } = draft;
   const receipt = deliveryOf(draft);
   const attempt = useSyncExternalStore(receipt.subscribe, receipt.snapshot);
   const submission = attempt?.machine === source.m ? attempt : undefined;
@@ -164,28 +181,57 @@ export function useComposerSend({
   const canSteerNow = showSteerAction && !pending && !starting && hasBody;
 
   const send = (delivery?: Delivery) => {
-    const allowed = delivery === 'steer' || delivery === 'interrupt' ? canSteerNow : canSend;
-    if (!allowed) return;
-    if (attachments.length > MAX_ATTACHMENTS) return fail(t('conversation.attach.tooMany', { n: MAX_ATTACHMENTS }));
-    if (attachedFiles.length > MAX_FILE_ATTACHMENTS) return fail(t('conversation.attach.tooManyFiles', { n: MAX_FILE_ATTACHMENTS }));
+    // Snapshot text, attachments, file chips, mentions, and delivery receipt atomically
+    // from one draft version so late edits or uncommitted renders cannot mix revisions.
     const sent = draftRef.current;
+    const sentBody = sent.text.replace(/\s+$/, '');
+    const sentHasBody = sentBody.trim() !== '' || sent.attachments.length > 0 || sent.attachedFiles.length > 0;
+    const sentCompact = caps.compact && !sent.attachments.length && !sent.attachedFiles.length ? parseCompact(sentBody) : undefined;
+    const sentSide = openSide && sideReason !== undefined ? parseSide(sentBody) : undefined;
+    const sentReceipt = deliveryOf(sent);
+    const sentSub = sentReceipt.snapshot();
+    const sentPending =
+      sending || (!!sentSub && sentSub.machine === source.m && (sentSub.status === 'pending' || sentSub.status === 'accepted'));
+    const sentCanSend =
+      !viewOnly &&
+      !sentPending &&
+      !starting &&
+      sentHasBody &&
+      (sentSide !== undefined ? true : sentCompact !== undefined ? !working : !working || caps.queue);
+    const sentCanSteer =
+      working &&
+      !viewOnly &&
+      sentCompact === undefined &&
+      sentSide === undefined &&
+      (!!caps.steer || caps.queue) &&
+      !sentPending &&
+      !starting &&
+      sentHasBody;
+    const allowed = delivery === 'steer' || delivery === 'interrupt' ? sentCanSteer : sentCanSend;
+    if (!allowed) return;
+    if (sent.attachments.length > MAX_ATTACHMENTS) return fail(t('conversation.attach.tooMany', { n: MAX_ATTACHMENTS }));
+    if (sent.attachedFiles.length > MAX_FILE_ATTACHMENTS) return fail(t('conversation.attach.tooManyFiles', { n: MAX_FILE_ATTACHMENTS }));
     const acknowledge = () => {
-      if (!clear(sent)) showToast(t('conversation.send.changed'), 'warning');
+      const cleared = clear(sent);
+      if (!cleared) showToast(t('conversation.send.changed'), 'warning');
+      return cleared;
     };
-    if (sideCommand) {
+    if (sentSide !== undefined) {
       // Text only; the draft stays until the side chat has the question.
       setFailed(undefined);
       if (sideReason) return fail(sideReason);
-      if (attachments.length > 0 || attachedFiles.length > 0) return fail(t('conversation.side.textOnly'));
-      if (parsedSide.question !== '') recordHistory(body, history);
+      if (sent.attachments.length > 0 || sent.attachedFiles.length > 0) return fail(t('conversation.side.textOnly'));
+      const attempt = sentReceipt.begin(source.m);
+      if (!attempt) return;
+      if (sentSide.question !== '') recordHistory(sentBody, history);
       setPending(true);
-      openSide!(parsedSide.question).then(
+      openSide!(sentSide.question).then(
         () => {
-          if (!live.current) return;
-          acknowledge();
-          setPending(false);
+          if (sentReceipt.accept(attempt)) acknowledge();
+          if (live.current) setPending(false);
         },
         (e: unknown) => {
+          sentReceipt.reject(attempt, false);
           if (!live.current) return;
           setPending(false);
           setFailed({ text: errorText(e, agent, 'conversation.side.failed') });
@@ -195,20 +241,24 @@ export function useComposerSend({
     }
     onSend?.();
     setFailed(undefined);
-    recordHistory(body, history);
-    if (compact) {
+    recordHistory(sentBody, history);
+    if (sentCompact !== undefined) {
+      const attempt = sentReceipt.begin(source.m);
+      if (!attempt) return;
       setPending(true);
-      void runCompact(parsedCompact.instructions).then((ok) => {
-        if (!live.current) return;
-        if (ok) acknowledge();
-        setPending(false);
+      void runCompact(sentCompact.instructions).then((ok) => {
+        if (ok) {
+          if (sentReceipt.accept(attempt)) acknowledge();
+        } else {
+          sentReceipt.reject(attempt, false);
+        }
+        if (live.current) setPending(false);
       });
       return;
     }
-    const content = promptContent(body, attachments, mentions, attachedFiles);
+    const content = promptContent(sentBody, sent.attachments, sent.mentions, sent.attachedFiles);
     if (!fits(content)) return fail(t('conversation.attach.promptTooLarge', { max: formatBytes(MAX_PROMPT) }));
-    if (deliveryOf(sent) !== receipt) return;
-    const attempt = receipt.begin(source.m);
+    const attempt = sentReceipt.begin(source.m);
     if (!attempt) return;
     const { clientId } = attempt;
     setPending(true);
@@ -217,10 +267,9 @@ export function useComposerSend({
       pendingNotice.current = accept ? { clientId, accept } : undefined;
     }
     const done = () => {
-      if (receipt.accept(attempt)) {
-        const same = live.current && draftRef.current.text === sent.text;
-        acknowledge();
-        if (same) accepted(clientId, sent.text);
+      if (sentReceipt.accept(attempt)) {
+        const same = live.current && deliveryOf(draftRef.current) === sentReceipt;
+        if (acknowledge() && same) accepted(clientId, sent.text);
       }
       if (live.current) setPending(false);
     };
@@ -230,7 +279,7 @@ export function useComposerSend({
       .then(done, (e: unknown) => {
         if (deliveredRef.current?.(clientId)) return done();
         const unsure = unsureOf(e);
-        receipt.reject(attempt, unsure);
+        sentReceipt.reject(attempt, unsure);
         if (!live.current) return;
         setPending(false);
         if (!unsure) setFailed(sendFailure(e, agent));
@@ -244,8 +293,7 @@ export function useComposerSend({
       clear('alreadyAccepted');
     } else if (submission.status === 'unsure' && delivered?.(submission.clientId) && receipt.accept(submission)) {
       const sent = draftRef.current;
-      clear(sent);
-      accepted(submission.clientId, sent.text);
+      if (clear(sent)) accepted(submission.clientId, sent.text);
     }
   }, [submission, receipt, delivered, clear, draftRef]);
 
@@ -255,14 +303,22 @@ export function useComposerSend({
   const editQueued = (q: QueuedMessage) => {
     void run(async () => {
       const qText = blocksText(q.content);
+      const linkNameCounts = new Map<string, number>();
+      for (const b of q.content) {
+        if (b.type === 'resource_link') linkNameCounts.set(b.name, (linkNameCounts.get(b.name) ?? 0) + 1);
+      }
       const qImages: Attachment[] = [];
       const qLinks: FileSuggestion[] = [];
+      const qMentions: FileSuggestion[] = [];
       for (const b of q.content) {
         if (b.type === 'image' && typeof b.mimeType === 'string' && typeof b.data === 'string') {
           qImages.push(attachmentFromImage(b, qImages.length));
         } else if (b.type === 'resource_link') {
           const path = pathFromFileUri(b.uri);
-          if (path && !qText.includes(`@${b.name}`)) qLinks.push({ path, label: b.name });
+          if (path) {
+            if (linkNameCounts.get(b.name) === 1 && hasMentionToken(qText, b.name)) qMentions.push({ path, label: b.name });
+            else qLinks.push({ path, label: b.name });
+          }
         }
       }
       const merge = (cur: ComposerDraft): ComposerDraft => ({
@@ -270,6 +326,7 @@ export function useComposerSend({
         text: qText ? (cur.text.trim() ? `${qText}\n\n${cur.text}` : qText) : cur.text,
         attachments: [...qImages, ...cur.attachments],
         attachedFiles: [...new Map([...cur.attachedFiles, ...qLinks].map((f) => [f.path, f])).values()],
+        mentions: [...new Map([...cur.mentions, ...qMentions].map((f) => [f.path, f])).values()],
       });
       const combined = merge(draftRef.current);
       if (combined.attachments.length > MAX_ATTACHMENTS) return fail(t('conversation.attach.tooMany', { n: MAX_ATTACHMENTS }));
@@ -288,7 +345,11 @@ export function useComposerSend({
       const caretPos = qText ? qText.length : latest.text.length;
       nextSelection.current = { start: caretPos, end: caretPos };
       setPreview(false);
-      change(latest.text, caretPos, { attachments: latest.attachments, attachedFiles: latest.attachedFiles });
+      change(latest.text, caretPos, {
+        attachments: latest.attachments,
+        attachedFiles: latest.attachedFiles,
+        mentions: latest.mentions,
+      });
       if (latest.attachments.length > MAX_ATTACHMENTS) fail(t('conversation.attach.tooMany', { n: MAX_ATTACHMENTS }));
       else if (latest.attachedFiles.length > MAX_FILE_ATTACHMENTS) fail(t('conversation.attach.tooManyFiles', { n: MAX_FILE_ATTACHMENTS }));
       inputRef.current?.focus();

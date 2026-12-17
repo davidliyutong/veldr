@@ -661,17 +661,23 @@ export class RemoteHubManager implements RemoteSessionProvider {
     try {
       if (session) await bestEffortSelfRevoke(this.deviceKeys, session, rec.deviceId).catch(() => {});
       if (!removal.current() || rt.connection !== removing) return false;
-      return await removal.commit({
-        detach: async () => {
-          if (rt.connection !== removing) return;
-          this.runtimes.delete(hubId);
-          this.transition(rt, { state: 'disconnected' }, 'removed');
-          await this.opts.onRemoved?.(hubId);
+      return await removal.commit(
+        {
+          detach: async () => {
+            if (this.disposed || rt.connection !== removing) return false;
+            this.runtimes.delete(hubId);
+            this.transition(rt, { state: 'disconnected' }, 'removed');
+            await this.opts.onRemoved?.(hubId);
+            return !this.disposed;
+          },
+          clear: async () => {
+            if (this.disposed) return false;
+            await this.opts.clearHubSession?.(remoteHubPartition(hubId));
+            return !this.disposed;
+          },
         },
-        clear: async () => {
-          await this.opts.clearHubSession?.(remoteHubPartition(hubId));
-        },
-      });
+        () => !this.disposed && rt.connection === removing,
+      );
     } finally {
       if (rt.connection === removing) this.transition(rt, { state: 'disconnected' }, 'removed');
     }

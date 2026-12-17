@@ -44,16 +44,17 @@ import {
   DatabaseError,
   databasesApi,
   dbErrorText,
+  effectiveTableCapabilities,
   Engine,
   FilterOp,
   FILTER_OPS,
   needsValue,
-  isTruncatedCell,
   ObjectKind,
   parseCellInput,
   SortDir,
   toOriginalRef,
-  valueToInput,
+  WriteDenyReason,
+  WriteWarning,
   type DbColumn,
   type DbConnectionSummary,
   type DbEngine,
@@ -61,25 +62,33 @@ import {
   type QueryRowsResult,
   type RowFilter,
   type RowSort,
+  type WriteOp,
 } from './api';
 import { ConflictNotice } from './ConflictNotice';
 import { ConnectionDialog } from './ConnectionDialog';
 import { FilterBar } from './FilterBar';
 import {
+  completeFieldLoad,
   createBody,
+  diffEditorChanges,
   EditorMode,
   emptyForm,
   extractKey,
+  failFieldLoad,
   formFromSummary,
   hasTruncatedKey,
+  isReadOnlyColumn,
+  openEditEditorState,
+  openInsertEditorState,
   qualifiedName,
   sameObject,
+  startFieldLoad,
   type ConflictState,
   type ConnFormState,
   type ObjectRef,
   type RowEditorState,
-  type RowField,
   updateBody,
+  updateEditorField,
 } from './model';
 import { Navigator } from './Navigator';
 import { ErrorNote, KindIcon } from './parts';
@@ -165,6 +174,26 @@ function restoreGrid(pane: string, source: string, schema: DbSchemaResult): Grid
   }
 }
 
+/** Localized user-facing reason why a write capability is unavailable. */
+function writeDenyText(reason: WriteDenyReason, op?: WriteOp): string {
+  switch (reason) {
+    case WriteDenyReason.View:
+      return t('databases.writeDeny.view');
+    case WriteDenyReason.VirtualTable:
+      return t('databases.writeDeny.virtualTable');
+    case WriteDenyReason.Transactions:
+      return t(op === 'deleteMany' ? 'databases.rows.batchTransactions' : 'databases.rows.transactions');
+    case WriteDenyReason.NoPrimaryKey:
+      return t('databases.rows.noPrimaryKey');
+    case WriteDenyReason.UnsupportedCollection:
+      return t(op === 'insert' ? 'databases.writeDeny.unsupportedCollection' : 'databases.writeDeny.cappedCollection');
+    case WriteDenyReason.OutdatedNode:
+      return t('databases.writeDeny.outdatedNode');
+    case WriteDenyReason.ReadOnly:
+      return t('databases.writeDeny.readOnly');
+  }
+}
+
 /** How many rows a question about deleting several names by their keys. */
 const NAMED_KEYS = 5;
 
@@ -244,28 +273,55 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
   const [mutatingRow, setMutatingRow] = useState(false);
   const [conflict, setConflict] = useState<ConflictState | null>(null);
   const editor = useRef(rowEditor);
+  const nextEditorId = useRef(0);
+  const editorAbortRef = useRef<AbortController | null>(null);
+  const resetEditorAbort = useCallback(() => {
+    editorAbortRef.current?.abort();
+    editorAbortRef.current = null;
+  }, []);
+  const closeRowEditor = useCallback(() => {
+    resetEditorAbort();
+    setRowEditor(null);
+    setConflict(null);
+  }, [resetEditorAbort]);
   useLayoutEffect(() => {
     editor.current = rowEditor;
     return () => {
       editor.current = null;
     };
   }, [rowEditor]);
+  useEffect(() => () => resetEditorAbort(), [resetEditorAbort]);
   useLayoutEffect(() => {
     setEditableFile(undefined);
   }, [access, fileId]);
   useLayoutEffect(() => {
+    resetEditorAbort();
     setRowEditor(null);
     setConflict(null);
-  }, [m, sqlitePath, selectedConnId, selectedObj?.schema, selectedObj?.name]);
+  }, [m, sqlitePath, selectedConnId, selectedObj?.schema, selectedObj?.name, resetEditorAbort]);
   const [reloadTick, setReloadTick] = useState(0);
 
   const selectedConn = useMemo(() => connections.find((c) => c.id === selectedConnId) ?? null, [connections, selectedConnId]);
 
   const activeEngine: DbEngine = isSqlite ? Engine.SQLite : (schema?.engine ?? selectedConn?.engine ?? Engine.Postgres);
   const selectedKind = schema?.objects.find((o) => selectedObj && sameObject(selectedObj, o))?.kind;
-  const isReadOnly =
-    selectedKind === ObjectKind.View ||
-    (isSqlite ? !sqliteAllowWrite : Boolean(selectedConn?.readOnly || schema?.readOnly || rowsResult?.readOnly));
+  const writeCaps = useMemo(
+    () =>
+      effectiveTableCapabilities(rowsResult, {
+        isSqlite,
+        sqliteAllowWrite,
+        sqliteOutdated: isSqlite && Boolean(schema && !schema.fileId),
+        connectionReadOnly: !isSqlite && Boolean(selectedConn?.readOnly || schema?.readOnly),
+        isView: selectedKind === ObjectKind.View,
+      }),
+    [rowsResult, isSqlite, sqliteAllowWrite, schema, selectedConn?.readOnly, selectedKind],
+  );
+  const canInsert = writeCaps.insert.allowed;
+  const canUpdate = writeCaps.update.allowed;
+  const canDelete = writeCaps.delete.allowed;
+  const canDeleteMany = writeCaps.deleteMany.allowed;
+  const hasTriggersWarning = Boolean(writeCaps.warnings?.includes(WriteWarning.Triggers));
+  const isReadOnly = !canInsert && !canUpdate && !canDelete;
   const hasSource = isSqlite || selectedConnId !== '';
 
   const reload = useCallback(() => {
@@ -294,18 +350,16 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
         setSchema(null);
         setRowsResult(null);
       }
-      setConflict(null);
-      setRowEditor(null);
+      closeRowEditor();
       terms.mutate(m, (l) => L.setViewFields(l, pane, { connId }));
     },
-    [m, pane, selectedConnId],
+    [closeRowEditor, m, pane, selectedConnId],
   );
 
   const selectObject = (o: ObjectRef) => {
     if (!sameObject(selectedObj, o)) setRowsResult(null);
     setGrid(firstPage(o));
-    setConflict(null);
-    setRowEditor(null);
+    closeRowEditor();
   };
 
   const loadConnections = useCallback(async () => {
@@ -465,8 +519,7 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
     return schema.objects.find((o) => sameObject(selectedObj, o))?.columns ?? [];
   }, [rowsResult, selectedObj, schema]);
 
-  const hasKey = (rowsResult?.primaryKeys.length ?? 0) > 0;
-  const canMutateTable = !isReadOnly && hasKey;
+  const canMutateTable = canUpdate || canDelete;
 
   // A confirmation may outlive the page that asked for it. Returning to
   // the same table or regaining permission cannot revive that question.
@@ -569,98 +622,72 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
   // ---- Single-row insert / edit / delete with optimistic conflict detection ----
 
   const openInsertEditor = () => {
-    const fields: Record<string, RowField> = {};
-    for (const c of activeColumns) {
-      if (c.generated) continue;
-      fields[c.name] = { text: '', isNull: c.nullable };
-    }
+    if (!canInsert) return;
+    resetEditorAbort();
     setConflict(null);
-    setRowEditor({ mode: EditorMode.Insert, fields });
+    setRowEditor(openInsertEditorState(++nextEditorId.current, activeColumns));
   };
 
   const openEditEditor = (row: Record<string, unknown>) => {
-    if (!rowsResult) return;
+    if (!rowsResult || !canUpdate) return;
     if (hasTruncatedKey(row, rowsResult.primaryKeys)) {
       toast(t('databases.rows.truncatedKeyReadOnly'), undefined, undefined, 'error');
       return;
     }
-    const fields: Record<string, RowField> = {};
-    for (const c of activeColumns) {
-      if (c.generated) continue;
-      const v = row[c.name];
-      if (isTruncatedCell(v)) {
-        fields[c.name] = {
-          text: v.preview,
-          isNull: false,
-          truncated: { byteLength: v.byteLength, sha256: v.sha256, preview: v.preview },
-        };
-      } else {
-        fields[c.name] = { text: valueToInput(v), isNull: v === null || v === undefined };
-      }
-    }
+    resetEditorAbort();
     setConflict(null);
-    setRowEditor({
-      mode: EditorMode.Edit,
-      original: toOriginalRef(row),
-      key: extractKey(row, rowsResult.primaryKeys),
-      fields,
-    });
+    setRowEditor(openEditEditorState(++nextEditorId.current, activeColumns, row, rowsResult.primaryKeys));
   };
 
   const handleLoadFullCell = async (column: string) => {
-    if (!rowEditor || rowEditor.mode !== EditorMode.Edit || !selectedObj || !rowEditor.key) return;
+    if (!rowEditor || rowEditor.mode !== EditorMode.Edit || !selectedObj) return;
     const curField = rowEditor.fields[column];
-    if (!curField?.truncated || curField.loadingFull) return;
-    setRowEditor((prev) =>
-      prev && prev.fields[column] ? { ...prev, fields: { ...prev.fields, [column]: { ...prev.fields[column], loadingFull: true } } } : prev,
-    );
+    if (!curField || curField.kind !== 'truncated' || curField.loadingFull) return;
+    const openId = rowEditor.id;
+    const expectedDigest = curField.truncated;
+    if (!editorAbortRef.current || editorAbortRef.current.signal.aborted) {
+      editorAbortRef.current = new AbortController();
+    }
+    const signal = editorAbortRef.current.signal;
+    setRowEditor((prev) => startFieldLoad(prev, openId, column));
     try {
       const res = isSqlite
-        ? await databasesApi.sqliteFetchCell(m, { path: sqlitePath, table: selectedObj.name, key: rowEditor.key, column })
-        : await databasesApi.fetchCell(selectedConnId, {
-            ...(selectedObj.schema ? { schema: selectedObj.schema } : {}),
-            table: selectedObj.name,
-            key: rowEditor.key,
-            column,
-          });
-      if (editor.current?.key !== rowEditor.key) return;
-      if (res.sha256 !== curField.truncated.sha256) throw new Error(t('databases.error.conflict'));
-      setRowEditor((prev) => {
-        if (!prev || prev.key !== rowEditor.key || !prev.fields[column]) return prev;
-        return {
-          ...prev,
-          fields: {
-            ...prev.fields,
-            [column]: {
-              text: valueToInput(res.value),
-              isNull: res.value === null || res.value === undefined,
-              loaded: true,
-              loadedValue: res.value,
+        ? await databasesApi.sqliteFetchCell(m, { path: sqlitePath, table: selectedObj.name, key: rowEditor.key, column }, signal)
+        : await databasesApi.fetchCell(
+            selectedConnId,
+            {
+              ...(selectedObj.schema ? { schema: selectedObj.schema } : {}),
+              table: selectedObj.name,
+              key: rowEditor.key,
+              column,
             },
-          },
-        };
-      });
+            signal,
+          );
+      if (signal.aborted || editor.current?.id !== openId) return;
+      if (res.sha256 !== expectedDigest.sha256) {
+        throw new DatabaseError(CONFLICT, 'conflict', 409);
+      }
+      setRowEditor((prev) => completeFieldLoad(prev, openId, column, res.value));
     } catch (e) {
-      if (editor.current?.key !== rowEditor.key) return;
-      setRowEditor((prev) =>
-        prev && prev.key === rowEditor.key && prev.fields[column]
-          ? { ...prev, fields: { ...prev.fields, [column]: { ...prev.fields[column], loadingFull: false } } }
-          : prev,
-      );
+      if (signal.aborted || editor.current?.id !== openId) return;
+      setRowEditor((prev) => failFieldLoad(prev, openId, column));
       failed(e);
     }
   };
 
   const submitRowEditor = async (ev: React.FormEvent) => {
     ev.preventDefault();
-    if (!rowEditor || !selectedObj || mutatingRow || isReadOnly || editor.current !== rowEditor) return;
+    if (!rowEditor || !selectedObj || mutatingRow || editor.current?.id !== rowEditor.id) return;
+    if (rowEditor.mode === EditorMode.Insert ? !canInsert : !canUpdate) return;
+    const openId = rowEditor.id;
+    resetEditorAbort();
     setMutatingRow(true);
     setConflict(null);
     try {
       if (rowEditor.mode === EditorMode.Insert) {
         const values: Record<string, unknown> = {};
         for (const c of activeColumns) {
-          if (c.generated) continue;
+          if (isReadOnlyColumn(c)) continue;
           const f = rowEditor.fields[c.name];
           if (!f) continue;
           if (f.isNull && c.primaryKey && !f.text) continue;
@@ -677,22 +704,10 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
           });
         }
       } else {
-        const original = rowEditor.original ?? {};
-        const key = rowEditor.key ?? {};
-        const changes: Record<string, unknown> = {};
-        for (const c of activeColumns) {
-          if (c.generated) continue;
-          const f = rowEditor.fields[c.name];
-          if (!f || f.truncated) continue;
-          const origVal = f.loaded ? (f.loadedValue ?? null) : (original[c.name] ?? null);
-          if (f.isNull === (origVal === null) && (f.isNull || f.text === valueToInput(origVal))) continue;
-          const nextVal = parseCellInput(f.text, c.type, f.isNull, activeEngine, origVal);
-          if (JSON.stringify(nextVal) !== JSON.stringify(origVal)) {
-            changes[c.name] = nextVal;
-          }
-        }
+        const { key, original } = rowEditor;
+        const changes = diffEditorChanges(rowEditor, activeColumns, activeEngine);
         if (Object.keys(changes).length === 0) {
-          setRowEditor(null);
+          setRowEditor((prev) => (prev?.id === openId ? null : prev));
           return;
         }
         if (isSqlite) {
@@ -707,10 +722,10 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
           });
         }
       }
-      setRowEditor((prev) => (prev === rowEditor ? null : prev));
+      setRowEditor((prev) => (prev?.id === openId ? null : prev));
       reload();
     } catch (e) {
-      if (editor.current === rowEditor) changeFailed(e);
+      if (editor.current?.id === openId) changeFailed(e);
       else failed(e);
     } finally {
       setMutatingRow(false);
@@ -764,6 +779,10 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
   const handleDeleteRows = async (rows: Record<string, unknown>[]) => {
     if (!selectedObj || !rowsResult || !rows.length) return;
     if (rows.length === 1) return handleDeleteRow(rows[0]!);
+    if (!canDeleteMany) {
+      if (!writeCaps.deleteMany.allowed) toast(writeDenyText(writeCaps.deleteMany.reason, 'deleteMany'), undefined, undefined, 'error');
+      return;
+    }
     if (rows.some((row) => hasTruncatedKey(row, rowsResult.primaryKeys))) {
       toast(t('databases.rows.truncatedKeyReadOnly'), undefined, undefined, 'error');
       return;
@@ -809,7 +828,7 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
     reload();
     if (rowEditor?.mode === EditorMode.Edit) {
       if (latest) openEditEditor(latest);
-      else setRowEditor(null);
+      else closeRowEditor();
     }
   };
 
@@ -819,6 +838,9 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
 
   // Beside the pane's title: the table shown, and whether it can be changed.
   const shown = hasSource && selectedObj;
+  const insertDeny = !writeCaps.insert.allowed ? writeCaps.insert.reason : undefined;
+  const rowDeny = !writeCaps.update.allowed ? writeCaps.update.reason : undefined;
+  const showStructuralReadOnly = insertDeny !== undefined && (insertDeny !== WriteDenyReason.ReadOnly || !isSqlite);
   const status = shown && (
     <>
       <Tooltip content={qualifiedName(selectedObj)}>
@@ -830,15 +852,15 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
           </span>
         </span>
       </Tooltip>
-      {isReadOnly && !isSqlite && (
-        <Badge className="db-badge" title={rowsResult?.readOnlyReason === 'transactions' ? t('databases.rows.transactions') : undefined}>
+      {showStructuralReadOnly && (
+        <Badge className="db-badge" title={writeDenyText(insertDeny, 'insert')}>
           <Lock />
-          {t('databases.badge.readOnly')}
+          {insertDeny === WriteDenyReason.VirtualTable ? t('databases.badge.virtualTable') : t('databases.badge.readOnly')}
         </Badge>
       )}
-      {!isReadOnly && rowsResult && !hasKey && (
-        <Badge className="db-badge" title={t('databases.rows.noPrimaryKey')}>
-          {t('databases.badge.noKey')}
+      {canInsert && rowsResult && rowDeny && (
+        <Badge className="db-badge" title={writeDenyText(rowDeny, 'update')}>
+          {rowDeny === WriteDenyReason.NoPrimaryKey ? t('databases.badge.noKey') : t('databases.badge.insertOnly')}
         </Badge>
       )}
     </>
@@ -863,11 +885,10 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
       priority: PRIORITY.editing,
       onPress: () => {
         setEditableFile(sqliteAllowWrite ? undefined : fileId);
-        setConflict(null);
-        setRowEditor(null);
+        closeRowEditor();
       },
     });
-  if (shown && rowsResult && !isReadOnly)
+  if (shown && rowsResult && canInsert)
     actions.push({
       id: 'databases.addRow',
       kind: 'text',
@@ -967,6 +988,12 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
                 onClear={() => changeGrid(() => ({ filters: [] }))}
               />
               {rowsError && rowsResult && <ErrorNote className="db-note" text={rowsError} />}
+              {!isReadOnly && hasTriggersWarning && (
+                <NoticeBar
+                  tone="warning"
+                  text={t(activeEngine === Engine.MySQL ? 'databases.rows.triggersMysqlWarning' : 'databases.rows.triggersWarning')}
+                />
+              )}
               {canMutateTable && rowsResult?.rows.some((r) => hasTruncatedKey(r, rowsResult.primaryKeys)) && (
                 <NoticeBar tone="warning" text={t('databases.rows.truncatedKeyReadOnly')} />
               )}
@@ -979,6 +1006,12 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
                 filtered={grid.filters.length > 0}
                 sort={grid.sort}
                 canMutate={canMutateTable}
+                canUpdate={canUpdate}
+                canDelete={canDelete}
+                canDeleteMany={canDeleteMany}
+                deleteManyDisabledReason={
+                  !writeCaps.deleteMany.allowed ? writeDenyText(writeCaps.deleteMany.reason, 'deleteMany') : undefined
+                }
                 mutating={mutatingRow}
                 onSort={toggleSort}
                 onSortDir={(column, dir) => changeGrid(() => ({ sort: dir ? [{ column, dir }] : [] }))}
@@ -1025,20 +1058,18 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
       )}
       {rowEditor && (
         <RowEditorDialog
+          key={rowEditor.id}
           editor={rowEditor}
-          columns={activeColumns.filter((c) => !c.generated)}
+          columns={activeColumns.filter((c) => !isReadOnlyColumn(c))}
           engine={activeEngine}
-          saving={mutatingRow || isReadOnly}
+          saving={mutatingRow || (rowEditor.mode === EditorMode.Insert ? !canInsert : !canUpdate)}
           notice={
             isSqlite && !sqliteAllowWrite ? <ErrorNote className="db-note" text={t('databases.error.session_closed')} /> : conflictNotice
           }
-          onField={(column, field) => setRowEditor((prev) => (prev ? { ...prev, fields: { ...prev.fields, [column]: field } } : null))}
+          onField={(column, patch) => setRowEditor((prev) => updateEditorField(prev, rowEditor.id, column, patch))}
           onLoadFull={isSqlite && !sqliteAllowWrite ? undefined : (column) => void handleLoadFullCell(column)}
           onSubmit={(e) => void submitRowEditor(e)}
-          onClose={() => {
-            setRowEditor(null);
-            setConflict(null);
-          }}
+          onClose={closeRowEditor}
         />
       )}
     </div>

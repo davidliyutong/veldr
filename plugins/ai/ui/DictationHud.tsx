@@ -26,15 +26,13 @@ import { selectScope } from '@workspace/session-views/selectionScope';
 import { useTerminalAiHooks } from '@host/terminalHooks';
 import { useAnchoredFloat } from '@host/float';
 import { useOverlay } from '@workspace/ui/overlay';
-import { useDictation, type DictationPhase } from './dictation';
+import { isDictationBusy, isDictationLive, isDictationVisible, lifecycleOf, useDictation, type DictationLifecycle } from './dictation';
 import { PUSH_TO_TALK, usePushToTalk } from './pushToTalk';
 import { useAi } from './state';
 import { targetRegistration, dictationTargetSpot, dictationTargetWatch, focusDictationTarget, type DictationTargetKind } from './targets';
 
 const KIND_ICON = { chat: MessageSquare, terminal: SquareTerminal, editor: FileCode } as const;
 const KIND_LABEL = { chat: 'ai.speech.target.chat', terminal: 'ai.speech.target.terminal', editor: 'ai.speech.target.editor' } as const;
-
-const live = (p: DictationPhase) => p === 'connecting' || p === 'listening';
 
 /** How push-to-talk's key pauses: let go of the key held, tap the modifier
  * tapped twice once more, or press the key again. */
@@ -88,34 +86,42 @@ function FootButton({
   );
 }
 
-function StateLabel({ phase, flushing, autoPaused }: { phase: DictationPhase; flushing: boolean; autoPaused: boolean }) {
-  if (phase === 'listening')
-    return (
-      <span className="ai-dictation-state" data-recording="">
-        <span className="ai-dictation-dot" aria-hidden />
-        {t('ai.speech.listening')}
-      </span>
-    );
-  if (phase === 'error')
-    return (
-      <span className="ai-dictation-state is-error">
-        <CircleAlert aria-hidden />
-        {t('ai.speech.hudTitle')}
-      </span>
-    );
-  if (phase === 'connecting' || flushing)
-    return (
-      <span className="ai-dictation-state">
-        <Spinner />
-        {t(phase === 'connecting' ? 'ai.speech.connecting' : 'ai.speech.flushing')}
-      </span>
-    );
-  return (
-    <span className="ai-dictation-state">
-      <Mic aria-hidden />
-      {t(autoPaused ? 'ai.speech.autoPaused' : 'ai.speech.paused')}
-    </span>
-  );
+function StateLabel({ lifecycle }: { lifecycle: DictationLifecycle }) {
+  switch (lifecycle.phase) {
+    case 'listening':
+      return (
+        <span className="ai-dictation-state" data-recording="">
+          <span className="ai-dictation-dot" aria-hidden />
+          {t('ai.speech.listening')}
+        </span>
+      );
+    case 'error':
+      return (
+        <span className="ai-dictation-state is-error">
+          <CircleAlert aria-hidden />
+          {t('ai.speech.hudTitle')}
+        </span>
+      );
+    case 'connecting':
+    case 'flushing':
+    case 'switching':
+    case 'ending':
+      return (
+        <span className="ai-dictation-state">
+          <Spinner />
+          {t(lifecycle.phase === 'connecting' ? 'ai.speech.connecting' : 'ai.speech.flushing')}
+        </span>
+      );
+    case 'paused':
+      return (
+        <span className="ai-dictation-state">
+          <Mic aria-hidden />
+          {t(lifecycle.auto ? 'ai.speech.autoPaused' : 'ai.speech.paused')}
+        </span>
+      );
+    case 'idle':
+      return null;
+  }
 }
 
 /** Isolated audio-level bar so high-frequency rms updates never re-render
@@ -131,14 +137,13 @@ const DictationMeter = memo(function DictationMeter() {
 });
 
 export function DictationHud() {
-  const phase = useDictation((s) => s.phase);
+  const lifecycle = useDictation(lifecycleOf);
+  const { phase } = lifecycle;
   const target = useDictation((s) => s.target);
   const recent = useDictation((s) => s.recent);
   const buffer = useDictation((s) => s.buffer);
   const working = useDictation((s) => s.working);
-  const flushing = useDictation((s) => s.flushing);
   const polishing = useDictation((s) => s.polishing);
-  const autoPaused = useDictation((s) => s.autoPaused);
   const canUndo = useDictation((s) => s.canUndo);
   const error = useDictation((s) => s.error);
   const { pause, resume, finish, cancel, setBuffer, insertBuffer, undo, polish } = useDictation.getState();
@@ -148,7 +153,7 @@ export function DictationHud() {
   const pttKey = useKeys(() => keyHint(PUSH_TO_TALK));
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
-  const visible = phase !== 'idle';
+  const visible = isDictationVisible(phase);
   const terminal = target?.kind === 'terminal';
   const hasBuffer = Boolean(buffer.trim());
   const showBuffer = terminal || hasBuffer;
@@ -160,8 +165,8 @@ export function DictationHud() {
 
   // Pending buffer text is checked in the HUD once listening pauses.
   useEffect(() => {
-    if (showBuffer && phase === 'paused' && !flushing && hasBuffer) inputRef.current?.focus();
-  }, [showBuffer, phase, flushing, hasBuffer]);
+    if (showBuffer && phase === 'paused' && hasBuffer) inputRef.current?.focus();
+  }, [showBuffer, phase, hasBuffer]);
 
   // Escape (and the head's ×) ends the session started any way (button,
   // push-to-talk, the palette), or closes an error; Escape only when it is
@@ -214,7 +219,7 @@ export function DictationHud() {
   // Enter while listening pauses (and sends nothing to the place the
   // keyboard is in); while paused it is the target's again (a chat sends).
   useEffect(() => {
-    if (!live(phase)) return;
+    if (!isDictationLive(phase)) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || (e.target instanceof Element && e.target.closest('.picker'))) return;
       if (e.key !== 'Enter' || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -228,7 +233,8 @@ export function DictationHud() {
 
   if (!visible || typeof document === 'undefined') return null;
 
-  const isLive = live(phase);
+  const isLive = isDictationLive(phase);
+  const isBusy = isDictationBusy(phase);
   const pttHint = isLive ? pushToTalkHint(ptt.mode, ptt.key) : undefined;
   const body =
     phase === 'error' ? (
@@ -248,7 +254,7 @@ export function DictationHud() {
           aria-label={t('ai.speech.transcript')}
           onChange={(e) => setBuffer(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !isLive) {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !isLive && !isBusy) {
               e.preventDefault();
               insertBuffer();
             }
@@ -287,7 +293,7 @@ export function DictationHud() {
     >
       <div className={`ai-dictation-panel${isLive ? ' is-live' : ''}`} role="dialog" aria-label={t('ai.speech.hudTitle')}>
         <div className="ai-dictation-head">
-          <StateLabel phase={phase} flushing={flushing} autoPaused={autoPaused} />
+          <StateLabel lifecycle={lifecycle} />
           {phase === 'listening' && <DictationMeter />}
           {(working > 0 || polishing) && (
             <span className="ai-dictation-state small muted">
@@ -318,7 +324,7 @@ export function DictationHud() {
                   <Pause /> {t('ai.speech.pause')} <kbd>↵</kbd>
                 </button>
               ) : (
-                <FootButton className="ghost sm" reason={flushing ? 'running' : undefined} onPress={() => void resume()}>
+                <FootButton className="ghost sm" reason={isBusy ? 'running' : undefined} onPress={() => void resume()}>
                   <Play /> {t('ai.speech.resume')}
                 </FootButton>
               )}

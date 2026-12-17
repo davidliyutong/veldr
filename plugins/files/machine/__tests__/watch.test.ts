@@ -6,12 +6,13 @@
 // for inotify/FSEvents; the test with the system's own watch is extended
 // (it waits on the kernel's events).
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
 import { fakeWatch, tempHome, until } from '../../../../backend/machine/testing.ts';
 import { DirWatchError, DirWatches } from '../../../../backend/machine/dirwatch.ts';
 import { WatchError, type Entry, type WatchEvent } from '../../protocol.ts';
+import { entryOf } from '../stat.ts';
 import { WatchSession } from '../watch.ts';
 
 const sessions: WatchSession[] = [];
@@ -213,6 +214,111 @@ describe('watch session', () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(sent.length).toBe(1);
     s.close();
+  });
+
+  test('events arriving mid-stat coalesce into one follow-up stat, and close discards an in-flight stat', async () => {
+    const d = home();
+    const p = join(d, 'live.txt');
+    writeFileSync(p, 'v1');
+    let activeStats = 0;
+    let maxConcurrent = 0;
+    let statCalls = 0;
+    let release!: () => void;
+    let gate: Promise<void> | undefined;
+    let onStatFinished: (() => void) | undefined;
+
+    const { s, sent, fake } = session({
+      stat: async (x) => {
+        const version = ++statCalls;
+        activeStats++;
+        maxConcurrent = Math.max(maxConcurrent, activeStats);
+        try {
+          if (gate) await gate;
+          return { path: x, exists: true, size: version, mtime: version };
+        } finally {
+          activeStats--;
+          onStatFinished?.();
+        }
+      },
+    });
+    await s.add(p);
+    expect(sent).toHaveLength(1);
+
+    // Hold the second stat open while firing multiple events mid-stat.
+    gate = new Promise<void>((r) => (release = r));
+    fake.fire(d, 'live.txt');
+    await until(() => statCalls === 2, 'second stat started');
+    fake.fire(d, 'live.txt');
+    fake.fire(d, 'live.txt');
+    expect(statCalls).toBe(2);
+
+    gate = undefined;
+    release();
+    await until(() => sent.length === 3, 'follow-up stat emitted');
+    expect(statCalls).toBe(3);
+    expect(maxConcurrent).toBe(1);
+    expect(sent[2]).toEqual({ path: p, exists: true, size: 3, mtime: 3 });
+
+    // Closing while a stat is in flight discards the stale result and releases watchers.
+    gate = new Promise<void>((r) => (release = r));
+    const fourthFinished = new Promise<void>((r) => (onStatFinished = r));
+    fake.fire(d, 'live.txt');
+    await until(() => statCalls === 4, 'fourth stat started');
+    s.close();
+    release();
+    await fourthFinished;
+    await Promise.resolve();
+    expect(sent).toHaveLength(3);
+    expect(fake.watching(d)).toBe(0);
+  });
+
+  test('detects executable-bit-only mode changes with identical timestamps and in-place same-length rewrites via stamp', async () => {
+    const d = home();
+    const p = join(d, 'script.sh');
+    writeFileSync(p, 'AAAA');
+    const fixed = new Date(1_700_000_000_000);
+    utimesSync(p, fixed, fixed);
+
+    // Part 1: mode-only change (0644 -> 0755) with identical dev, ino, ctimeMs, mtimeMs, size
+    // (simulating a coarse ctime tick on Linux/tmpfs/HFS+).
+    const base = statSync(p);
+    let mode = 0o100644;
+    const synthStat = (): Stats =>
+      Object.assign(Object.create(Object.getPrototypeOf(base)), base, {
+        mode,
+        dev: base.dev,
+        ino: base.ino,
+        ctimeMs: base.ctimeMs,
+        mtimeMs: base.mtimeMs,
+        size: base.size,
+      });
+    const modeSession = session({ stat: async (x) => entryOf(x, synthStat()) });
+    await modeSession.s.add(p);
+    expect(modeSession.sent).toHaveLength(1);
+    const stamp644 = modeSession.sent[0]!.stamp;
+    expect(stamp644).toMatch(/^[0-9a-f]{32}$/);
+
+    mode = 0o100755;
+    modeSession.fake.fire(d, 'script.sh');
+    await until(() => modeSession.sent.length === 2, 'mode-only change emitted');
+    expect(modeSession.sent[1]).toMatchObject({ path: p, exists: true, size: 4, mtime: fixed.getTime() });
+    expect(modeSession.sent[1]!.stamp).not.toBe(stamp644);
+    modeSession.s.close();
+
+    // Part 2: in-place same-length rewrite with restored mtime on disk (same inode, size, mtime).
+    const diskSession = session({ stat: async (x) => entryOf(x, statSync(x)) });
+    await diskSession.s.add(p);
+    expect(diskSession.sent).toHaveLength(1);
+    const before = diskSession.sent[0]!;
+    const inoBefore = statSync(p, { bigint: true }).ino;
+    writeFileSync(p, 'BBBB');
+    utimesSync(p, fixed, fixed);
+    expect(statSync(p, { bigint: true }).ino).toBe(inoBefore);
+    diskSession.fake.fire(d, 'script.sh');
+    await until(() => diskSession.sent.length === 2, 'in-place same-length rewrite emitted');
+    expect(diskSession.sent[1]).toMatchObject({ path: p, exists: true, size: before.size, mtime: before.mtime });
+    expect(diskSession.sent[1]!.stamp).not.toBe(before.stamp);
+    diskSession.s.close();
   });
 });
 

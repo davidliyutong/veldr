@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile, mkdir, mkdtemp, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, readFile, mkdir, mkdtemp, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createConnection, createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -812,6 +812,341 @@ test('explicit hub partition removal preserves other hubs and refuses symlinks',
     await assert.rejects(() => stat(join(partDir, `${HUB_DIR_PREFIX}stale-hub`)));
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('unreadable hub catalog (permission error, symlink, invalid UTF-8, or mid-cleanup corruption) preserves partitions', async () => {
+  const work = { id: 'work', name: 'Work', pubkey: 'aa'.repeat(32), address: { kind: 'ssh' as const, target: 'work' } };
+  const modes: Array<'symlink' | 'dir' | 'invalid-utf8' | 'eacces'> = ['symlink', 'dir', 'invalid-utf8'];
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) modes.push('eacces');
+
+  for (const mode of modes) {
+    const dir = await mkdtemp(join(tmpdir(), `hubs-unreadable-${mode}-`));
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: 'test',
+    });
+    try {
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      await writeFile(join(part, 'sentinel'), 'kept');
+
+      if (mode === 'symlink') {
+        const target = join(dir, 'real-hubs.json');
+        await writeFile(target, JSON.stringify({ version: 1, hubs: [work] }));
+        await symlink(target, mgr.store.file);
+      } else if (mode === 'dir') {
+        await mkdir(mgr.store.file);
+      } else if (mode === 'invalid-utf8') {
+        await writeFile(mgr.store.file, Buffer.from([0xff, 0xfe, 0xfd]));
+      } else {
+        await writeFile(mgr.store.file, JSON.stringify({ version: 1, hubs: [work] }));
+        await chmod(mgr.store.file, 0o000);
+      }
+
+      await mgr.start();
+      assert.equal(mgr.store.status, 'unreadable', mode);
+      assert.equal(mgr.store.writable, false, mode);
+      assert.equal((await mgr.listSnapshot('local')).catalogError, true, mode);
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept', mode);
+      await assert.rejects(mgr.store.upsert(work));
+    } finally {
+      if (mode === 'eacces') await chmod(mgr.store.file, 0o600).catch(() => {});
+      mgr.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Catalog becoming unreadable between session clear and directory removal must retain the partition.
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-unreadable-clear-'));
+  try {
+    const observations: Array<{ catalog: string; outcome: string }> = [];
+    const store = new HubsStore(dir, (d) => observations.push({ catalog: d.catalog, outcome: d.outcome }));
+    await store.upsert(work);
+    const part = join(dir, 'Partitions', 'hub-work');
+    await mkdir(part, { recursive: true });
+    await writeFile(join(part, 'sentinel'), 'kept');
+    let cleared = 0;
+    await store.remove('work', {
+      detach: async () => {},
+      clear: async () => {
+        cleared++;
+        await writeFile(store.file, Buffer.from([0xff, 0xfe, 0xfd]));
+      },
+    });
+    assert.equal(cleared, 1);
+    assert.equal(store.status, 'unreadable');
+    assert.equal(store.writable, false);
+    assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept');
+    assert.ok(observations.some((o) => o.outcome === 'catalog_changed' && o.catalog === 'unreadable'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('stale HubsStore writer and identical-bytes external replacement cannot overwrite newer hubs or reclaim partitions', async () => {
+  const work = { id: 'work', name: 'Work', pubkey: 'aa'.repeat(32), address: { kind: 'ssh' as const, target: 'work' } };
+  const lab = { id: 'lab', name: 'Lab', pubkey: 'bb'.repeat(32), address: { kind: 'ssh' as const, target: 'lab' } };
+  const other = { id: 'other', name: 'Other', pubkey: 'cc'.repeat(32), address: { kind: 'ssh' as const, target: 'other' } };
+
+  // 1. Two-writer stale snapshot: storeB cannot overwrite storeA's newer active hub or reclaim partitions.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-stale-writer-'));
+    try {
+      const storeA = new HubsStore(dir);
+      const storeB = new HubsStore(dir);
+      await storeA.upsert(work);
+      await storeB.load();
+
+      await storeA.upsert(lab);
+      await mkdir(join(dir, 'Partitions', 'hub-work'), { recursive: true });
+      await mkdir(join(dir, 'Partitions', 'hub-lab'), { recursive: true });
+      await writeFile(join(dir, 'Partitions', 'hub-work', 'sentinel'), 'work-kept');
+      await writeFile(join(dir, 'Partitions', 'hub-lab', 'sentinel'), 'lab-kept');
+
+      await assert.rejects(storeB.upsert(other), /hub catalog unavailable or changed/);
+      assert.equal(storeB.writable, false);
+      await assert.rejects(storeB.patchMetadata('work', { name: 'Stale' }));
+      assert.equal(await storeB.remove('work', { detach: async () => {}, clear: async () => {} }), false);
+
+      const verify = new HubsStore(dir);
+      const records = await verify.load();
+      assert.deepEqual(
+        records.map((r) => r.id),
+        ['work', 'lab'],
+      );
+      assert.equal(await readFile(join(dir, 'Partitions', 'hub-work', 'sentinel'), 'utf8'), 'work-kept');
+      assert.equal(await readFile(join(dir, 'Partitions', 'hub-lab', 'sentinel'), 'utf8'), 'lab-kept');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. External atomic replacement with IDENTICAL JSON bytes (new inode) during detach or clear revokes cleanup.
+  for (const phase of ['detach', 'clear'] as const) {
+    const dir = await mkdtemp(join(tmpdir(), `hubs-same-bytes-${phase}-`));
+    try {
+      const observations: string[] = [];
+      const store = new HubsStore(dir, (d) => observations.push(d.outcome));
+      await store.upsert(work);
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      await writeFile(join(part, 'sentinel'), 'kept');
+
+      const replaceWithIdenticalBytes = async () => {
+        const bytes = await readFile(store.file, 'utf8');
+        const tmp = `${store.file}.external`;
+        await writeFile(tmp, bytes, { mode: 0o600 });
+        await rename(tmp, store.file);
+      };
+
+      let cleared = 0;
+      await store.remove('work', {
+        detach: async () => {
+          if (phase === 'detach') await replaceWithIdenticalBytes();
+        },
+        clear: async () => {
+          cleared++;
+          if (phase === 'clear') await replaceWithIdenticalBytes();
+        },
+      });
+      assert.equal(cleared, phase === 'clear' ? 1 : 0, phase);
+      assert.equal(store.writable, false, phase);
+      assert.ok(observations.includes('catalog_changed'), phase);
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept', phase);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. Superseded in-flight pairSsh racing with removeHub cannot write a stale record back.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-stale-pair-'));
+    const { promise: pairHold, resolve: releasePair } = Promise.withResolvers<void>();
+    const { promise: pairEntered, resolve: markPairEntered } = Promise.withResolvers<void>();
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: 'test',
+      runSshPair: async () => {
+        markPairEntered();
+        await pairHold;
+        return { code: 0, stdout: JSON.stringify({ hubId: 'work', pubkey: work.pubkey }), stderr: '' };
+      },
+    });
+    try {
+      await mgr.start();
+      await mgr.store.upsert(work);
+      const stalePair = mgr.pairSsh({ target: 'dev@work', name: 'Stale' });
+      await pairEntered;
+      assert.equal(await mgr.removeHub('work'), true);
+      releasePair();
+      const pairRes = await stalePair;
+      assert.equal(pairRes.ok, false);
+      assert.equal(mgr.store.get('work'), undefined);
+    } finally {
+      mgr.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('disposing RemoteHubManager or failing detach during removeHub retains partition, and re-pairing during onRemoved blocks cleanup', async () => {
+  const work = { id: 'work', name: 'Work', pubkey: 'aa'.repeat(32), address: { kind: 'ssh' as const, target: 'work' } };
+  const other = { id: 'other', name: 'Other', pubkey: 'bb'.repeat(32), address: { kind: 'ssh' as const, target: 'other' } };
+
+  // 1. Disposing while removeHub commit is queued behind another store edit aborts before writing hubs.json or touching partition.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-dispose-queued-'));
+    let onRemovedCalls = 0;
+    let clearCalls = 0;
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: 'test',
+      onRemoved: () => {
+        onRemovedCalls++;
+      },
+      clearHubSession: () => {
+        clearCalls++;
+      },
+    });
+    try {
+      await mgr.start();
+      await mgr.store.upsert(work);
+      await mgr.store.upsert(other);
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      await writeFile(join(part, 'sentinel'), 'kept');
+
+      const pendingEdit = mgr.store.patchMetadata('other', { name: 'Other Updated' });
+      const removing = mgr.removeHub('work');
+      mgr.dispose();
+      await pendingEdit;
+
+      assert.equal(await removing, false);
+      assert.equal(onRemovedCalls, 0);
+      assert.equal(clearCalls, 0);
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept');
+      const reloaded = await new HubsStore(dir).load();
+      assert.ok(
+        reloaded.some((r) => r.id === 'work'),
+        'hubs.json still contains work',
+      );
+    } finally {
+      mgr.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Disposing during onRemoved skips clearHubSession and retains partition.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-dispose-detach-'));
+    let clearCalls = 0;
+    const observations: string[] = [];
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: 'test',
+      onPartitionDecision: (d) => observations.push(d.outcome),
+      onRemoved: async () => {
+        mgr.dispose();
+      },
+      clearHubSession: () => {
+        clearCalls++;
+      },
+    });
+    try {
+      await mgr.start();
+      await mgr.store.upsert(work);
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      await writeFile(join(part, 'sentinel'), 'kept');
+
+      await mgr.removeHub('work');
+      assert.equal(clearCalls, 0);
+      assert.ok(observations.includes('cleanup_failed'));
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept');
+    } finally {
+      mgr.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. Throwing in onRemoved aborts before clearHubSession and retains partition.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-detach-throw-'));
+    let clearCalls = 0;
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: 'test',
+      onRemoved: async () => {
+        throw new Error('window close failed');
+      },
+      clearHubSession: () => {
+        clearCalls++;
+      },
+    });
+    try {
+      await mgr.start();
+      await mgr.store.upsert(work);
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      await writeFile(join(part, 'sentinel'), 'kept');
+
+      await assert.rejects(mgr.removeHub('work'), /window close failed/);
+      assert.equal(clearCalls, 0);
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept');
+    } finally {
+      mgr.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 4. Re-pairing the same hub via RemoteHubManager.pairSsh during onRemoved revokes partition cleanup.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-repair-onremoved-'));
+    const remote = createMockRemoteHub('work');
+    let clearCalls = 0;
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: 'test',
+      runSshPair: async () => ({
+        code: 0,
+        stdout: JSON.stringify({ hubId: remote.hubId, pubkey: remote.pubkeyHex }),
+        stderr: '',
+      }),
+      dialTransport: async () => {
+        const { client, server } = createMemoryTransportPair();
+        void remote.acceptTransport(server, { authorize: () => 'normal' }).catch(() => {});
+        return client;
+      },
+      onRemoved: async () => {
+        const rePaired = await mgr.pairSsh({ target: 'dev@work', name: 'Work Re-paired' });
+        assert.equal(rePaired.ok, true);
+      },
+      clearHubSession: () => {
+        clearCalls++;
+      },
+    });
+    try {
+      await mgr.start();
+      await mgr.store.upsert({ ...work, pubkey: remote.pubkeyHex });
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      await writeFile(join(part, 'sentinel'), 'kept');
+
+      await mgr.removeHub('work');
+      assert.equal(clearCalls, 0);
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept');
+      assert.equal(mgr.store.get('work')?.pubkey, remote.pubkeyHex);
+    } finally {
+      mgr.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 });
 

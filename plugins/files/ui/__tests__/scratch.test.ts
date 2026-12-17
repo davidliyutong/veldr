@@ -22,20 +22,15 @@ import {
   scratchText,
 } from '../scratch';
 import { FakeHub, readyMachine, settle } from '@test/hub';
+import { layoutOf, viewTab, workspaceOf } from '@test/layout';
 
-const layout = (...views: string[]) => ({
-  version: 2,
-  selected: 0,
-  workspaces: [
-    {
-      id: 'wwwwwwww',
-      name: 'w',
-      cwd: '/srv/app',
-      selected: 0,
-      tabs: views.map((id) => ({ root: { view: { id, plugin: 'files', kind: 'scratch' } }, focused: `view:${id}` })),
-    },
-  ],
-});
+const layout = (...views: string[]) =>
+  layoutOf(
+    workspaceOf(
+      views.map((id) => viewTab({ id, plugin: 'files', kind: 'scratch' })),
+      { cwd: '/srv/app' },
+    ),
+  );
 
 function recordWrites(answer?: (query: URLSearchParams) => Response | void) {
   const writes: { m: string; path: string; mode: string; text: string }[] = [];

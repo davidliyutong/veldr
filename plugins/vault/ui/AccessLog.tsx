@@ -13,20 +13,19 @@ import { terms, useTerms } from '@host/terminals';
 import { isLive } from '@workspace/terminal/protocol';
 import { hasMessage, t } from '@host/i18n';
 import { copyWithFeedback } from '@workspace/ui/toast';
-import { processText, useVault, type VaultAccess } from './api';
+import { isVaultUnlocked, processText, useVault, type VaultAccess } from './api';
 import { showVariable } from './focus';
 import { Badge, Dropdown, EmptyState, Tooltip, usePanelHeader, usePersistentState, type Tone } from '@workspace/ui';
 
-type Outcome = 'ok' | 'asked' | 'refused' | 'info';
+type Outcome = 'ok' | 'refused' | 'info';
 
 function outcomeOf(result: string): Outcome {
   if (result === Result.Listed) return 'info';
-  if (result === Result.Approved || result === Result.ApprovedAlways) return 'asked';
   return released(result) ? 'ok' : 'refused';
 }
 
 /** The tone an outcome's badge is drawn in. */
-const OUTCOME_TONE: Record<Outcome, Tone> = { ok: 'success', asked: 'accent', refused: 'danger', info: 'neutral' };
+const OUTCOME_TONE: Record<Outcome, Tone> = { ok: 'success', refused: 'danger', info: 'neutral' };
 
 function resultText(result: string): string {
   const key = `vault.result.${result}`;
@@ -106,7 +105,7 @@ const MAX_SHOWN = 300;
  * machine (or pages) and outcome. */
 export function AccessLog() {
   const log = useVault((s) => s.log);
-  const session = useVault((s) => s.session);
+  const unlocked = useVault((s) => isVaultUnlocked(s.status));
   const machines = useStore((s) => s.machines);
   // Its filters are kept for the next visit.
   const [kept, setMachine] = usePersistentState('vault.log.machine', '');
@@ -164,7 +163,7 @@ export function AccessLog() {
           keepOrder
           items={[
             { value: '', label: t('vault.log.allOutcomes') },
-            ...(['ok', 'asked', 'refused', 'info'] as const).map((o) => ({ value: o, label: t(`vault.outcome.${o}`) })),
+            ...(['ok', 'refused', 'info'] as const).map((o) => ({ value: o, label: t(`vault.outcome.${o}`) })),
           ]}
           value={outcome}
           onChange={setOutcome}
@@ -176,7 +175,7 @@ export function AccessLog() {
     <>
       {!shown.length ? (
         <EmptyState icon={<History />}>
-          {log.length ? t('vault.noMatch') : session ? t('vault.log.empty') : t('vault.log.needsSession')}
+          {log.length ? t('vault.noMatch') : unlocked ? t('vault.log.empty') : t('vault.log.needsSession')}
         </EmptyState>
       ) : (
         <div className="vault-log">

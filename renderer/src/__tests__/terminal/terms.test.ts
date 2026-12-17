@@ -6,24 +6,18 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
-import { FakeHub, settle } from '../fakeTerms';
+import { FakeHub, readyMachine, seedMachines, settle } from '../fakeTerms';
+import { layoutOf, splitTab, termTab, workspaceOf } from '../layoutFixtures';
 import { TermConnection, type Socket } from '@workspace/terminal/connection';
 import { subscribeBeforeLaunch, TermModel, useTerms } from '../../state/terms';
-import { useStore } from '../../state/store';
 import { actions, attentionList } from '../../actions';
 import { capturePlacement } from '../../actions/context';
 import { dismissAttentionItem, isAttentionDismissed, resetDismissed } from '../../state/dismissedAttention';
 import { terminalOnScreen } from '../../attention/seen';
-import type { MachineState } from '../../lib/machine';
 import * as L from '../../core/layout';
 
-const tab = (...terminals: string[]): L.Tab => ({
-  root:
-    terminals.length === 1
-      ? { terminal: terminals[0] }
-      : { split: 'horizontal', ratio: 0.5, children: [{ terminal: terminals[0] }, { terminal: terminals[1] }] },
-  focused: terminals[0],
-});
+const tab = (...terminals: string[]): L.Tab =>
+  terminals.length === 1 ? termTab(terminals[0]) : splitTab({ terminal: terminals[0] }, { terminal: terminals[1] });
 
 describe('TermModel', () => {
   it('retires layout waits on cancellation, removal and session replacement', async () => {
@@ -72,8 +66,8 @@ describe('TermModel', () => {
 
   it('forgets a removed machine entirely, its terminals and backend too', async () => {
     const hub = new FakeHub();
-    hub.machine('m', [FakeHub.term('t1')], { version: 2, workspaces: [], selected: 0 });
-    hub.machine('gone', [FakeHub.term('t1')], { version: 2, workspaces: [], selected: 0 });
+    hub.machine('m', [FakeHub.term('t1')], layoutOf([]));
+    hub.machine('gone', [FakeHub.term('t1')], layoutOf([]));
     const model = hub.install();
     model.subscribe('m');
     model.subscribe('gone');
@@ -94,12 +88,12 @@ describe('TermModel', () => {
     const hub = new FakeHub();
     hub.machine('m', [FakeHub.term('t1')]);
     // Every workspace of this one was closed: it stays without one.
-    hub.machine('e', [], { version: 2, workspaces: [], selected: 0 });
-    hub.machine('n', [FakeHub.term('a'), FakeHub.term('b')], {
-      version: 2,
-      workspaces: [{ id: 'xxxxxxxx', name: 'x', cwd: '', tabs: [tab('a', 'gone'), tab('b')], selected: 1 }],
-      selected: 0,
-    });
+    hub.machine('e', [], layoutOf([]));
+    hub.machine(
+      'n',
+      [FakeHub.term('a'), FakeHub.term('b')],
+      layoutOf(workspaceOf([tab('a', 'gone'), tab('b')], { id: 'xxxxxxxx', name: 'x', selected: 1 })),
+    );
     const model = hub.install();
     model.subscribe('m');
     model.subscribe('n');
@@ -148,11 +142,7 @@ describe('TermModel', () => {
 
   it('writes one change at a time, and takes another client’s newer layout', async () => {
     const hub = new FakeHub();
-    hub.machine('m', [FakeHub.term('a'), FakeHub.term('b')], {
-      version: 2,
-      workspaces: [{ id: 'xxxxxxxx', name: 'x', cwd: '', tabs: [tab('a'), tab('b')], selected: 0 }],
-      selected: 0,
-    });
+    hub.machine('m', [FakeHub.term('a'), FakeHub.term('b')], layoutOf(workspaceOf([tab('a'), tab('b')], { id: 'xxxxxxxx', name: 'x' })));
     const model = hub.install();
     model.subscribe('m');
     await settle();
@@ -205,11 +195,7 @@ describe('TermModel', () => {
 
   it('closes the pane of a program that ended and removes its terminal', async () => {
     const hub = new FakeHub();
-    hub.machine('m', [FakeHub.term('a'), FakeHub.term('b')], {
-      version: 2,
-      workspaces: [{ id: 'xxxxxxxx', name: 'x', cwd: '', tabs: [tab('a', 'b')], selected: 0 }],
-      selected: 0,
-    });
+    hub.machine('m', [FakeHub.term('a'), FakeHub.term('b')], layoutOf(workspaceOf([tab('a', 'b')], { id: 'xxxxxxxx', name: 'x' })));
     const model = hub.install();
     model.subscribe('m');
     await settle();
@@ -221,10 +207,9 @@ describe('TermModel', () => {
 
   it('runs a terminal asked for before the machine was ready, once it is', async () => {
     const hub = new FakeHub();
-    hub.machine('m', [], { version: 2, workspaces: [{ id: 'xxxxxxxx', name: 'x', cwd: '/srv', tabs: [], selected: 0 }], selected: 0 });
+    hub.machine('m', [], layoutOf(workspaceOf([], { id: 'xxxxxxxx', name: 'x', cwd: '/srv' })));
     const model = hub.install();
-    useStore.getState().setMachines([{ id: 'm', label: 'm', kind: 'local', status: 'ready' } as unknown as MachineState]);
-    useStore.getState().selectMachine('m');
+    seedMachines([readyMachine('m', { kind: 'local' })], 'm');
     const opened = actions.newTab('m');
     await settle();
     await opened;
@@ -249,15 +234,13 @@ describe('TermModel', () => {
 
   it('opens a tab of a workspace in the home directory where the focused terminal is', async () => {
     const hub = new FakeHub();
-    hub.machine('m', [FakeHub.term('a', { foreground: { name: 'zsh', cwd: '/home/u/proj' } })], {
-      version: 2,
-      workspaces: [{ id: 'xxxxxxxx', name: '', cwd: '/home/u/', tabs: [tab('a')], selected: 0 }],
-      selected: 0,
-    });
+    hub.machine(
+      'm',
+      [FakeHub.term('a', { foreground: { name: 'zsh', cwd: '/home/u/proj' } })],
+      layoutOf(workspaceOf([tab('a')], { id: 'xxxxxxxx', name: '', cwd: '/home/u/' })),
+    );
     const model = hub.install();
-    useStore
-      .getState()
-      .setMachines([{ id: 'm', label: 'm', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
+    seedMachines([readyMachine('m', { home: '/home/u' })]);
     model.subscribe('m');
     await settle();
     await actions.newTab('m', 'xxxxxxxx');
@@ -277,7 +260,6 @@ describe('TermModel', () => {
 
   it('lists agents by how much they need the user', async () => {
     const hub = new FakeHub();
-    const tab = (t: string) => ({ root: { terminal: t }, focused: t });
     hub.machine(
       'm',
       [
@@ -287,14 +269,10 @@ describe('TermModel', () => {
         FakeHub.term('s'),
         FakeHub.term('r', { status: { state: 'working' } }),
       ],
-      {
-        version: 2,
-        selected: 0,
-        workspaces: [{ id: 'wwwwwwww', name: 'w', cwd: '', selected: 0, tabs: ['w', 'd', 'b', 's', 'r'].map(tab) }],
-      },
+      layoutOf(workspaceOf(['w', 'd', 'b', 's', 'r'].map((a) => termTab(a)))),
     );
     const model = hub.install();
-    useStore.getState().setMachines([{ id: 'm', label: 'm', kind: 'local', status: 'ready' } as unknown as MachineState]);
+    seedMachines([readyMachine('m', { kind: 'local' })]);
     model.subscribe('m');
     await settle();
     expect(attentionList().map((i) => [i.terminal, i.status])).toEqual([
@@ -378,7 +356,7 @@ describe('TermModel', () => {
         result: {
           name: 'layout',
           version: 1,
-          value: { version: 2, workspaces: [{ id: 'w2', name: 'x', cwd: '', tabs: [tab('a')], selected: 0 }], selected: 0 },
+          value: layoutOf(workspaceOf([tab('a')], { id: 'w2', name: 'x' })),
         },
       });
       // Late reject for forgotten m3 must NOT schedule retries.
@@ -399,11 +377,7 @@ describe('TermModel', () => {
 
 it('ignores a stale layout reply within one session', async () => {
   const hub = new FakeHub();
-  const doc = (name: string) => ({
-    version: 2,
-    selected: 0,
-    workspaces: [{ id: 'w1w1w1w1', name, cwd: '', tabs: [tab('p1')], selected: 0 }],
-  });
+  const doc = (name: string) => layoutOf(workspaceOf([tab('p1')], { id: 'w1w1w1w1', name }));
   hub.machine('m', [FakeHub.term('p1')], doc('base'));
   const model = hub.install();
   model.subscribe('m');

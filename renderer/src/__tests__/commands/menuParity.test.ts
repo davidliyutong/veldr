@@ -9,8 +9,8 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn(), stop: vi.fn() } }));
 
 import { useStore } from '../../state/store';
-import type { MachineState } from '../../lib/machine';
-import { FakeHub, settle } from '../fakeTerms';
+import { FakeHub, machineState, readyMachine, seedMachines, settle } from '../fakeTerms';
+import { layoutOf, splitTab, termTab, workspaceOf } from '../layoutFixtures';
 import { isItem, type MenuEntry, type MenuItem } from '@workspace/ui/contextMenu';
 import { machineMenu, machinesMenu } from '../../plugin-host/machineSidebar';
 import { newTabMenu, paneMenu, sidebarMenu, surfaceMenu, tabMenu, tabsMenu, workspaceMenu, workspacesMenu } from '../../commands/menus';
@@ -30,29 +30,19 @@ const W1 = 'w1w1w1w1';
 const W2 = 'w2w2w2w2';
 const CODE = L.codeKey('c1');
 
-const layout = () => ({
-  version: 2,
-  workspaces: [
-    {
-      id: W1,
-      name: 'one',
-      cwd: '/src',
-      tabs: [
-        { root: { terminal: 'p1' }, focused: 'p1', name: 'a' },
-        { root: { terminal: 'p2' }, focused: 'p2', name: 'b' },
-        {
-          root: { split: 'horizontal', ratio: 0.5, children: [{ terminal: 'p3' }, { preview: { id: 'pv1', path: '/src/a.md' } }] },
-          focused: 'p3',
-          name: 'd',
-        },
+const layout = () =>
+  layoutOf([
+    workspaceOf(
+      [
+        termTab('p1', { name: 'a' }),
+        termTab('p2', { name: 'b' }),
+        splitTab({ terminal: 'p3' }, { preview: { id: 'pv1', path: '/src/a.md' } }, { focused: 'p3', name: 'd' }),
         { root: { code: { id: 'c1', folder: '/src' } }, focused: CODE },
       ],
-      selected: 0,
-    },
-    { id: W2, name: 'two', cwd: '', tabs: [{ root: { terminal: 'p4' }, focused: 'p4' }], selected: 0 },
-  ],
-  selected: 0,
-});
+      { id: W1, name: 'one', cwd: '/src' },
+    ),
+    workspaceOf([termTab('p4')], { id: W2, name: 'two' }),
+  ]);
 
 let hub: FakeHub;
 
@@ -63,13 +53,8 @@ beforeEach(async () => {
   const term = (a: string, cwd: string) => FakeHub.term(a, { cwd });
   hub.machine('m', [term('p1', '/src'), term('p2', '/src'), term('p3', '/src'), term('p4', '/tmp')], layout());
   hub.install();
-  const s = useStore.getState();
-  s.setZoomed(undefined);
-  s.setMachines([
-    { id: 'm', label: 'm', kind: 'local', status: 'ready' } as unknown as MachineState,
-    { id: 'gpu', label: 'gpu', kind: 'ssh', status: 'disabled', target: 'u@gpu' } as unknown as MachineState,
-  ]);
-  s.selectMachine('m');
+  useStore.getState().setZoomed(undefined);
+  seedMachines([readyMachine('m', { kind: 'local' }), machineState('gpu', { status: 'disabled', target: 'u@gpu', info: null })], 'm');
   hub.model.subscribe('m');
   await settle();
 });
@@ -137,12 +122,7 @@ describe('kernel menus say why an item is disabled', () => {
     useStore.getState().setZoomed({ m: 'm', pane: 'p1' });
     hub.model.mutate('m', (l) => L.muteWorkspace(L.muteTab(L.pinTab(l, W1, 1, true), W1, 0, true), W2, true));
     await settle();
-    useStore
-      .getState()
-      .setMachines([
-        { id: 'm', label: 'm', kind: 'local', status: 'connecting' } as unknown as MachineState,
-        { id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready' } as unknown as MachineState,
-      ]);
+    seedMachines([machineState('m', { kind: 'local', status: 'connecting', info: null }), readyMachine('gpu')]);
     check('changed');
     const labels = (entries: MenuEntry[]) => items(entries).map((e) => e.label);
     expect(labels(paneMenu('m', 'p1'))).toContain('Restore Pane');

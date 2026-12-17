@@ -80,8 +80,139 @@ export interface DbConnectionSummary {
   updatedAt: string;
 }
 
+/** Why an object or write operation cannot guarantee safe, consistent writes. */
+export const WriteDenyReason = {
+  /** Connection is read-only, or SQLite editing has not been enabled. */
+  ReadOnly: 'read_only',
+  /** Target is a view, not a base table or writable collection. */
+  View: 'view',
+  /** Engine or server topology lacks transaction guarantees for this write. */
+  Transactions: 'transactions',
+  /** Table has no unique, non-null row identity for single-row writes. */
+  NoPrimaryKey: 'no_primary_key',
+  /** SQLite virtual table cannot guarantee safe row-level mutations. */
+  VirtualTable: 'virtual_table',
+  /** MongoDB time-series or capped collection restricts mutations. */
+  UnsupportedCollection: 'unsupported_collection',
+  /** Machine node is too old to verify SQLite file identity. */
+  OutdatedNode: 'outdated_node',
+} as const;
+export type WriteDenyReason = (typeof WriteDenyReason)[keyof typeof WriteDenyReason];
+
+/** Whether a single write operation is allowed, or why it is refused. */
+export type WriteCapability = { readonly allowed: true } | { readonly allowed: false; readonly reason: WriteDenyReason };
+
+/** Non-blocking caveats about side effects outside the edited row. */
+export const WriteWarning = {
+  /** Table defines triggers that may modify other tables (and on MySQL, non-transactional tables rollback cannot undo). */
+  Triggers: 'triggers',
+} as const;
+export type WriteWarning = (typeof WriteWarning)[keyof typeof WriteWarning];
+
+/** Per-table write capabilities declared by each driver and enforced across hub and UI. */
+export interface TableWriteCapabilities {
+  readonly insert: WriteCapability;
+  readonly update: WriteCapability;
+  readonly delete: WriteCapability;
+  readonly deleteMany: WriteCapability;
+  readonly warnings?: WriteWarning[];
+}
+
+export type WriteOp = 'insert' | 'update' | 'delete' | 'deleteMany';
+
+/** Why a column cannot be freely written in every editor mode (omitted when writable). */
+export const ColumnWriteMode = {
+  /** Assigned by the database (generated or ALWAYS identity column): never written. */
+  ReadOnly: 'read_only',
+  /** May be supplied on insert, never modified on update (e.g. MongoDB _id). */
+  InsertOnly: 'insert_only',
+} as const;
+export type ColumnWriteMode = (typeof ColumnWriteMode)[keyof typeof ColumnWriteMode];
+
+export const ALLOW_WRITE: WriteCapability = { allowed: true };
+export const denyWrite = (reason: WriteDenyReason): WriteCapability => ({ allowed: false, reason });
+
+/** Builds a table's declared write capabilities from its structural & engine guarantees. */
+export function buildTableCapabilities(spec: {
+  readOnly?: boolean;
+  denyAll?: WriteDenyReason;
+  hasPrimaryKey: boolean;
+  denyRowMutations?: WriteDenyReason;
+  denyBatchDelete?: WriteDenyReason;
+  warnings?: readonly WriteWarning[];
+}): TableWriteCapabilities {
+  const warnings = spec.warnings?.length ? [...spec.warnings] : undefined;
+  const base = warnings ? { warnings } : {};
+  if (spec.denyAll) {
+    const d = denyWrite(spec.denyAll);
+    return { insert: d, update: d, delete: d, deleteMany: d, ...base };
+  }
+  if (spec.readOnly) {
+    const d = denyWrite(WriteDenyReason.ReadOnly);
+    return { insert: d, update: d, delete: d, deleteMany: d, ...base };
+  }
+  const rowDeny = spec.denyRowMutations ?? (!spec.hasPrimaryKey ? WriteDenyReason.NoPrimaryKey : undefined);
+  const rowCap = rowDeny ? denyWrite(rowDeny) : ALLOW_WRITE;
+  const batchCap = rowDeny ? rowCap : spec.denyBatchDelete ? denyWrite(spec.denyBatchDelete) : ALLOW_WRITE;
+  return {
+    insert: ALLOW_WRITE,
+    update: rowCap,
+    delete: rowCap,
+    deleteMany: batchCap,
+    ...base,
+  };
+}
+
+/** Derives effective UI write capabilities for a loaded table page, combining
+ * driver-declared capabilities with pane-local SQLite write enablement,
+ * connection read-only status, and legacy-node fallbacks. */
+export function effectiveTableCapabilities(
+  rowsResult: QueryRowsResult | null,
+  opts: {
+    isSqlite: boolean;
+    sqliteAllowWrite: boolean;
+    sqliteOutdated?: boolean;
+    connectionReadOnly?: boolean;
+    isView?: boolean;
+  },
+): TableWriteCapabilities {
+  const declared = rowsResult?.capabilities;
+  const base: TableWriteCapabilities =
+    declared ??
+    buildTableCapabilities({
+      denyAll: opts.isView
+        ? WriteDenyReason.View
+        : rowsResult?.readOnlyReason === 'transactions'
+          ? WriteDenyReason.Transactions
+          : undefined,
+      readOnly: !opts.isSqlite && (opts.connectionReadOnly || rowsResult?.readOnly),
+      hasPrimaryKey: (rowsResult?.primaryKeys.length ?? 0) > 0,
+    });
+
+  const override = (cap: WriteCapability): WriteCapability => {
+    if (!cap.allowed) return cap;
+    if (opts.isView) return denyWrite(WriteDenyReason.View);
+    if (opts.isSqlite) {
+      if (opts.sqliteOutdated) return denyWrite(WriteDenyReason.OutdatedNode);
+      if (!opts.sqliteAllowWrite) return denyWrite(WriteDenyReason.ReadOnly);
+    } else if (opts.connectionReadOnly || rowsResult?.readOnly) {
+      return denyWrite(WriteDenyReason.ReadOnly);
+    }
+    return cap;
+  };
+
+  return {
+    insert: override(base.insert),
+    update: override(base.update),
+    delete: override(base.delete),
+    deleteMany: override(base.deleteMany),
+    ...(base.warnings?.length ? { warnings: base.warnings } : {}),
+  };
+}
+
 export interface DbColumn {
   generated?: boolean;
+  writeMode?: ColumnWriteMode;
   name: string;
   type: string;
   nullable: boolean;
@@ -147,4 +278,5 @@ export interface QueryRowsResult {
   primaryKeys: string[];
   readOnly: boolean;
   readOnlyReason?: 'transactions';
+  capabilities?: TableWriteCapabilities;
 }

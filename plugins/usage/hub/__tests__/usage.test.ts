@@ -7,9 +7,22 @@ import { waitFor } from '../../../../backend/kernel/testing.ts';
 import { COST_FRESH } from '../cost.ts';
 import { pace, windowIDs } from '../history.ts';
 import type { Account, CostParams } from '../../protocol.ts';
-import { parsePrices, PROVIDERS } from '../settings.ts';
+import { PROVIDERS } from '../settings.ts';
 import { hubDBFile } from '../store.ts';
-import { acc, DAY, find, HOUR, MIN, removeTempDirs, report, T0, tempDir, testUsage, win } from '../../tests/fixtures/testing.ts';
+import {
+  acc,
+  DAY,
+  fakePricing,
+  find,
+  HOUR,
+  MIN,
+  removeTempDirs,
+  report,
+  T0,
+  tempDir,
+  testUsage,
+  win,
+} from '../../tests/fixtures/testing.ts';
 import { DEFAULT_CADENCE, interval, MIN_REFRESH_GAP, POLL_CONCURRENCY, STALE_AFTER, Usage } from '../usage.ts';
 
 afterAll(removeTempDirs);
@@ -285,7 +298,8 @@ test('the spend of the machines', async () => {
 // The user's prices reach the machines' scans, and a change of them is not
 // served from the spend's cache.
 test('the spend at the user’s prices', async () => {
-  const t = testUsage({ now: Date.UTC(2026, 10, 16, 3) });
+  const pricing = fakePricing();
+  const t = testUsage({ pricing, now: Date.UTC(2026, 10, 16, 3) });
   const got: CostParams['prices'][] = [];
   t.f.cost = (_, o) => {
     got.push(o.prices);
@@ -293,8 +307,8 @@ test('the spend at the user’s prices', async () => {
   };
   const original = (await t.report(7, 0)).rep;
   expect(original.priceRevision).toBe(t.u.snapshot().priceRevision);
-  expect(() => t.st.set('usage.prices', '', ['grok-5 x 1 2'])).toThrow();
-  t.st.set('usage.prices', '', ['grok-5 3 0.75 9']);
+  expect(() => pricing.setLines(['grok-5 x 1 2'])).toThrow();
+  pricing.setLines(['grok-5 3 0.75 9']);
   const changed = (await t.report(7, 0)).rep;
   expect(changed.priceVersion).toBe(original.priceVersion);
   expect(changed.priceRevision).not.toBe(original.priceRevision);
@@ -304,7 +318,8 @@ test('the spend at the user’s prices', async () => {
 });
 
 test('offline fallback under changed prices preserves token counts without reusing the previous amounts', async () => {
-  const t = testUsage({ ready: ['box'], known: ['box'], now: Date.UTC(2026, 10, 16, 12) });
+  const pricing = fakePricing();
+  const t = testUsage({ pricing, ready: ['box'], known: ['box'], now: Date.UTC(2026, 10, 16, 12) });
   t.f.cost = () =>
     report({
       files: 1,
@@ -314,12 +329,40 @@ test('offline fallback under changed prices preserves token counts without reusi
   const first = (await t.report(7, 0)).rep;
   expect(first.rows[0]?.cost).toBe(17);
   t.env.ready = [];
-  t.st.set('usage.prices', '', ['grok-5 3 0.75 9']);
+  pricing.setLines(['grok-5 3 0.75 9']);
   const rep = (await t.report(7, 0)).rep;
   expect(rep.rows[0]).toMatchObject({ input: 1000, cost: 0, priced: false });
   expect(rep.recent[0]).toMatchObject({ tokens: 1000, cost: 0, priced: false });
   expect(rep.machines.box?.unpriced).toEqual(['grok/grok-5']);
   expect(first.rows[0]?.cost).toBe(17);
+});
+
+test('disabled pricing omits price metadata and preserves offline token counts with unpriced zero cost', async () => {
+  const pricing = fakePricing();
+  const t = testUsage({ pricing, ready: ['box'], known: ['box'], now: Date.UTC(2026, 10, 16, 12) });
+  const paramsSeen: CostParams[] = [];
+  t.f.cost = (_, o) => {
+    paramsSeen.push(o);
+    return report({
+      files: 1,
+      rows: [{ day: '2026-11-16', provider: 'grok', model: 'grok-5', requests: 2, input: 1000, output: 200, cost: 17, priced: true }],
+      recent: [{ at: Date.UTC(2026, 10, 16) / 1000, provider: 'grok', tokens: 1200, requests: 2, cost: 17, priced: true }],
+    });
+  };
+  await t.report(7, 0);
+  pricing.state.enabled = false;
+  expect(t.u.snapshot().priceVersion).toBeUndefined();
+  expect(t.u.snapshot().priceRevision).toBeUndefined();
+  const live = (await t.report(7, 0)).rep;
+  expect(live.priceVersion).toBeUndefined();
+  expect(live.priceRevision).toBeUndefined();
+  expect(paramsSeen.at(-1)?.pricingDisabled).toBe(true);
+  expect(paramsSeen.at(-1)?.prices).toBeUndefined();
+  expect(live.rows[0]).toMatchObject({ input: 1000, output: 200, requests: 2, cost: 0, priced: false });
+  expect(live.recent[0]).toMatchObject({ tokens: 1200, requests: 2, cost: 0, priced: false });
+  t.env.ready = [];
+  const offlineRep = (await t.report(7, 0)).rep;
+  expect(offlineRep.rows[0]).toMatchObject({ input: 1000, output: 200, requests: 2, cost: 0, priced: false });
 });
 
 test('settings', () => {
@@ -353,24 +396,6 @@ test('settings', () => {
   // Every provider off: none is read.
   for (const p of PROVIDERS) t.st.set(`usage.providers.${p}`, '', false);
   expect(t.u.options().providers).toEqual(['none']);
-});
-
-test('the user’s prices', () => {
-  expect(parsePrices(['gpt-6 1.25 0.125 10', '', 'claude-x 3 .3 15 3.75'])).toEqual({
-    'gpt-6': { inputMax: null, input: 1.25, cached: 0.125, output: 10 },
-    'claude-x': { inputMax: null, input: 3, cached: 0.3, output: 15, cacheWrite: 3.75 },
-  });
-  for (const bad of [
-    ['m 1 2'],
-    ['m 1 2 3 4 5'],
-    ['-m 1 2 3'],
-    ['m 1 2 x'],
-    ['m 1 2 10001'],
-    ['m 1 2 -1'],
-    ['m 1 2 3', 'm 4 5 6'],
-    Array(51).fill(''),
-  ])
-    expect(() => parsePrices(bad)).toThrow();
 });
 
 test('a refresh waits for the least gap between polls', async () => {

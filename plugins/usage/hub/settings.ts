@@ -1,11 +1,8 @@
 // The AI usage feature's settings (its page in Settings › Plugins, laid out
 // by plugins/usage/ui/SettingsPage.tsx): how often to read, the status
-// bar and alerts, the spend's prices, then one group per provider with its
-// switch and its own options. The user's prices are parsed here too: the
-// spend's scans and a session's read send them to the machines.
+// bar and alerts, then one group per provider with its switch and its own
+// options.
 import { bool, defineModule, enumOf, int, stringList, type Setting } from '../../../backend/kernel/config/settings/index.ts';
-import type { UserPrice } from '../protocol.ts';
-import { MAX_PRICES, MAX_RATE, PRICE_MODEL, validRate, priceFields } from '../shared/contract.ts';
 import { LIMITS_PROVIDERS, PROVIDERS } from '../shared/providers.ts';
 
 /** The providers, in the order the UIs list them (providers.ts). */
@@ -24,35 +21,6 @@ export const STATUS_BAR_WINDOWS = ['auto', '5h', '7d', 'both'] as const;
 export const STATUS_BAR_PROVIDERS: readonly [string, ...string[]] = ['auto', ...LIMITS_PROVIDERS];
 
 const section = 'usage';
-
-/** Reads usage.prices: one model per line, "<model> <input> <cached>
- * <output> [<cache write>]", the model a prefix of the names it prices.
- * Throws with why a list is refused. */
-export function parsePrices(lines: readonly string[]): Record<string, UserPrice> {
-  if (lines.length > MAX_PRICES) throw new Error(`at most ${MAX_PRICES} prices`);
-  const out: Record<string, UserPrice> = {};
-  for (const l of lines) {
-    const f = priceFields(l);
-    if (f.length === 0) continue;
-    if (f.length < 4 || f.length > 5 || !PRICE_MODEL.test(f[0]!))
-      throw new Error(`${JSON.stringify(l)}: a price is: model input cached output [cache write], in USD per million tokens`);
-    const rates = f.slice(1);
-    if (!rates.every(validRate)) throw new Error(`${JSON.stringify(l)}: prices are numbers from 0 to ${MAX_RATE}`);
-    const n = rates.map(Number);
-    if (Object.hasOwn(out, f[0]!)) throw new Error(`a model has two prices: ${f[0]}`);
-    out[f[0]!] = { inputMax: null, input: n[0]!, cached: n[1]!, output: n[2]!, ...(n.length === 4 ? { cacheWrite: n[3]! } : {}) };
-  }
-  return out;
-}
-
-function validPrices(lines: string[]): string | undefined {
-  try {
-    parsePrices(lines);
-    return undefined;
-  } catch (e) {
-    return (e as Error).message;
-  }
-}
 
 function validThresholds(list: string[]): string | undefined {
   if (list.length > 8) return 'at most 8 thresholds';
@@ -134,9 +102,6 @@ export const settings = defineModule({
       order: 22,
       check: validThresholds,
     }),
-    /** The user's prices, for models the price table does not know yet or
-     * prices it has wrong (parsePrices). */
-    'usage.prices': stringList({ owner: 'backend', default: [], section, group: 'usageSpend', order: 24, check: validPrices }),
     // One group per provider: its switch, then its own options.
     ...Object.fromEntries(
       PROVIDERS.flatMap((p, i): [string, Setting][] => {

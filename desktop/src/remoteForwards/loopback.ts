@@ -1,7 +1,7 @@
 // Loopback TCP listener binding, forward entry state, and bidirectional socket/MuxStream piping.
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { inUse, other } from '../../../backend/shared/host/loopback';
-import { CancelCode, type MuxStream } from '../../../backend/shared/proto/hublink/index';
+import { CancelCode, DuplexEndTracker, type MuxStream } from '../../../backend/shared/proto/hublink/index';
 import type { RemoteForward, RemoteForwardMode } from '@workspace/desktop-contract';
 
 export const MAX_REMOTE_FORWARD_LABEL_LEN = 64;
@@ -26,7 +26,7 @@ export interface ListenLoopbackOptions {
 
 function listenOn(host: string, port: number): Promise<Server> {
   return new Promise((resolve, reject) => {
-    const s = createServer({ pauseOnConnect: false });
+    const s = createServer({ pauseOnConnect: false, allowHalfOpen: true });
     s.once('error', reject);
     s.listen({ host, port, ipv6Only: host.includes(':'), exclusive: true }, () => {
       s.off('error', reject);
@@ -205,10 +205,6 @@ export function pipeSocketAndStream(
     readonly onAutoUsed: () => void;
   },
 ): void {
-  let finished = false;
-  let sockEnded = false;
-  let streamEnded = false;
-
   const noteUse = () => {
     const t = opts.now();
     if (t - entry.used >= opts.useEveryMs) {
@@ -217,79 +213,73 @@ export function pipeSocketAndStream(
     }
   };
 
-  const cleanup = (cancelStream: boolean, reason = '') => {
-    if (finished) return;
-    finished = true;
+  const tracker = new DuplexEndTracker((outcome) => {
     entry.streams.delete(stream);
+    if (outcome.kind !== 'cancelled') return;
     if (!sock.destroyed) sock.destroy();
-    if (cancelStream && !stream.closed) {
+    if (outcome.cancelStream && !stream.closed) {
       try {
-        stream.cancel(CancelCode.CANCELLED, reason);
+        stream.cancel(outcome.code, outcome.reason);
       } catch {
         // ignore
       }
     }
-  };
-
-  const maybeFinish = () => {
-    if (sockEnded && streamEnded) cleanup(false);
-  };
+  });
 
   // Hublink forward stream -> local loopback socket
   stream.onMessage((chunk) => {
-    if (finished || chunk.byteLength === 0) return;
+    if (tracker.finished || chunk.byteLength === 0) return;
     noteUse();
     if (sock.destroyed) {
-      cleanup(true, 'socket closed');
+      tracker.cancel({ cancelStream: true, reason: 'socket closed' });
       return;
     }
     const ok = sock.write(chunk);
     if (!ok) {
       stream.pause();
       sock.once('drain', () => {
-        if (!finished) stream.resume();
+        if (!tracker.finished) stream.resume();
       });
     }
   });
 
   stream.onEnd(() => {
-    streamEnded = true;
-    try {
-      sock.end();
-    } catch {
-      // ignore
-    }
-    maybeFinish();
+    tracker.endRemote(() => {
+      try {
+        sock.end();
+      } catch {
+        // ignore
+      }
+    });
   });
 
-  stream.onCancel(() => cleanup(false));
+  stream.onCancel(() => tracker.cancel({ cancelStream: false, reason: 'stream cancelled' }));
 
   // Local loopback socket -> hublink forward stream (bulk lane, chunked with flow control)
   const pumpInbound = async () => {
     try {
-      for await (const raw of sock) {
-        if (finished) break;
+      const iterable = typeof sock.iterator === 'function' ? sock.iterator({ destroyOnReturn: false }) : sock;
+      for await (const raw of iterable) {
+        if (tracker.finished) break;
         noteUse();
         const buf = raw instanceof Uint8Array ? raw : Buffer.from(String(raw));
         for (let off = 0; off < buf.byteLength; off += MAX_CHUNK_BYTES) {
-          if (finished) break;
+          if (tracker.finished) break;
           const slice = buf.subarray(off, Math.min(off + MAX_CHUNK_BYTES, buf.byteLength));
           await stream.send(slice);
         }
       }
-      if (!finished) {
-        sockEnded = true;
-        stream.end();
-        maybeFinish();
-      }
+      tracker.endLocal(() => stream.end());
     } catch {
-      if (!finished) cleanup(true, 'socket read error');
+      tracker.cancel({ cancelStream: true, reason: 'socket read error' });
     }
   };
 
-  sock.once('error', () => cleanup(true, 'socket error'));
-  sock.once('close', () => {
-    if (!sockEnded && !finished) cleanup(true, 'socket closed');
+  sock.once('error', () => tracker.cancel({ cancelStream: true, reason: 'socket error' }));
+  sock.once('close', (hadError) => {
+    if (hadError || (!sock.readableEnded && !tracker.localEnded)) {
+      tracker.cancel({ cancelStream: true, reason: 'socket closed' });
+    }
   });
 
   void pumpInbound();

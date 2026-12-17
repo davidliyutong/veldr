@@ -1,7 +1,5 @@
-import { afterEach, describe, expect, it } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { describe, expect, it } from 'bun:test';
+import { dirname, resolve } from 'node:path';
 import {
   checkCoreImports,
   checkCorePluginIds,
@@ -10,6 +8,7 @@ import {
   checkPluginI18nBoundaries,
   extractImports,
 } from './plugin-boundaries.ts';
+import { makeTestRepo } from './test-repo.ts';
 
 const REPO_ROOT = resolve(dirname(import.meta.path), '../..');
 
@@ -51,22 +50,7 @@ describe('extractImports', () => {
 });
 
 describe('checkPluginBoundaries', () => {
-  const dirs: string[] = [];
-
-  const makeRepo = (files: Record<string, string>): string => {
-    const root = mkdtempSync(join(tmpdir(), 'veldr-plugin-boundaries-'));
-    dirs.push(root);
-    for (const [rel, content] of Object.entries(files)) {
-      const abs = join(root, rel);
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, content, 'utf8');
-    }
-    return root;
-  };
-
-  afterEach(() => {
-    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-  });
+  const makeRepo = (files: Record<string, string>) => makeTestRepo('veldr-plugin-boundaries-', files);
 
   it('allows intra-plugin, platform, public host entries, and external imports', () => {
     const root = makeRepo({
@@ -136,20 +120,7 @@ describe('checkPluginBoundaries', () => {
 });
 
 describe('checkCoreImports', () => {
-  const dirs: string[] = [];
-  const makeRepo = (files: Record<string, string>): string => {
-    const root = mkdtempSync(join(tmpdir(), 'veldr-core-imports-'));
-    dirs.push(root);
-    for (const [rel, content] of Object.entries(files)) {
-      const abs = join(root, rel);
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, content, 'utf8');
-    }
-    return root;
-  };
-  afterEach(() => {
-    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-  });
+  const makeRepo = (files: Record<string, string>) => makeTestRepo('veldr-core-imports-', files);
 
   const repo = () =>
     makeRepo({
@@ -227,20 +198,7 @@ describe('checkCoreImports', () => {
 });
 
 describe('string-level plugin boundaries (P3 #9)', () => {
-  const dirs: string[] = [];
-  const makeRepo = (files: Record<string, string>): string => {
-    const root = mkdtempSync(join(tmpdir(), 'veldr-plugin-strings-'));
-    dirs.push(root);
-    for (const [rel, content] of Object.entries(files)) {
-      const abs = join(root, rel);
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, content, 'utf8');
-    }
-    return root;
-  };
-  afterEach(() => {
-    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-  });
+  const makeRepo = (files: Record<string, string>) => makeTestRepo('veldr-plugin-strings-', files);
 
   it('enforces plugin i18n key prefix ownership and exempts only the owner and catalogs', () => {
     const root = makeRepo({

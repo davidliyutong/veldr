@@ -33,7 +33,14 @@ import { agentTitle, nameOf, purposeTitle } from '@host/aiLabels';
 import { ProviderPanels } from './ProviderPanels';
 import { providerCommands, sameProvider } from './commands';
 import { captureWrite } from '@host/writeContext';
-import { modelKey, providerErrorText, invalidateProviderModels, useProviders } from '@host/owned/providers';
+import {
+  discoveredModels,
+  invalidateProviderModels,
+  isModelsUnavailable,
+  modelKey,
+  providerErrorText,
+  useProviders,
+} from '@host/owned/providers';
 import { useModelLists } from './discovery';
 import {
   projectModels,
@@ -706,19 +713,16 @@ function Models({ provider: p }: { provider: ProviderView }) {
   const perMachine = useActivePlugins().some((p) => p.machineModels);
   const m = p.type === 'agent' && perMachine ? machine : undefined;
   const discovery = useModelLists([p], m);
-  const state = discovery.models[modelKey(p.id, m)];
-  const models = useMemo(() => projectModels(p, state?.models ?? []), [p, state]);
+  const catalog = discovery.models[modelKey(p.id, m)];
+  const models = useMemo(() => projectModels(p, discoveredModels(catalog) ?? []), [p, catalog]);
   const patch = (body: Parameters<typeof providerCommands.update>[1]) => providerCommands.update(p, body).catch(reportFailure);
   return (
     <div data-provider-models="">
       <ModelChecklist
         models={models}
+        catalog={catalog}
         visible={p.visibleModels}
         manual={p.manualModels}
-        loading={state?.loading}
-        refreshing={state?.refreshing}
-        fetchedAt={state?.fetchedAt}
-        error={state?.error}
         onChange={(visibleModels) => void patch({ visibleModels })}
         onAddManual={(id) =>
           void patch({
@@ -778,9 +782,11 @@ export function purposeReadiness(
   if (!e.status.available) return { status: 'attention', label: reasonLabel(e.status.reason) || t('providers.ready.unavailable') };
   if (v.model && v.model !== LAST) {
     const state = models[modelKey(e.id, e.type === 'agent' ? machine : undefined)];
-    const listed: ModelInfo[] | undefined = state?.models && projectModels(e, state.models);
+    const discovered = discoveredModels(state);
+    const listed: ModelInfo[] | undefined = discovered && projectModels(e, discovered);
     const m = listed?.find((x) => x.id === v.model);
-    if (!m && (state?.error || state?.unavailable)) return { status: 'attention', label: t('providers.ready.unavailable') };
+    if (!m && (state?.status === 'error' || isModelsUnavailable(state)))
+      return { status: 'attention', label: t('providers.ready.unavailable') };
     if (e.type === 'local' && m?.installed === false) return { status: 'attention', label: t('providers.picker.notInstalled') };
     if (listed && !m && !e.manualModels.includes(v.model)) return { status: 'attention', label: t('providers.picker.unavailable') };
     if (m && !shows(e, m.id)) return { status: 'attention', label: t('providers.ready.hidden') };

@@ -16,8 +16,8 @@
 // ones are left out (undefined) when empty, so that what the hub passes on
 // carries no empty members.
 import { z } from '../../backend/shared/vendor/zod.ts';
-import { PRICE_MODEL, MAX_PRICES, MAX_RATE } from './shared/contract.ts';
-import { publication } from '../../backend/shared/pricing/signed.ts';
+import { userPricesSchema, type UserPrice } from '../pricing/shared/index.ts';
+import { publication } from '../pricing/shared/signed.ts';
 import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
 
 /** How long the hub waits for each action. */
@@ -88,19 +88,8 @@ export const account = z.object({
 });
 export type Account = z.output<typeof account>;
 
-const rate = z.number().min(0).max(MAX_RATE);
-const tier = z.strictObject({
-  inputMax: z.null(),
-  input: rate,
-  cached: rate,
-  output: rate,
-  cacheWrite: rate.optional(),
-});
-export type UserPrice = z.output<typeof tier>;
-const prices = z
-  .record(z.string().regex(PRICE_MODEL), tier)
-  .refine((entries) => Object.keys(entries).length <= MAX_PRICES)
-  .optional();
+export type { UserPrice };
+const prices = userPricesSchema.optional();
 const list = z.array(z.string()).optional();
 
 /** What limits reads (the node shares an answer between its hubs whose
@@ -120,6 +109,7 @@ export type LimitsParams = z.input<typeof limitsParams>;
 
 const revision = z.string().regex(/^[0-9a-f]{64}$/);
 export const costParams = z.object({
+  pricingDisabled: z.boolean().optional(),
   pricingRevision: revision.optional(),
   since: z.number(),
   tzOffset: z.number().optional(),
@@ -208,6 +198,7 @@ export const usageProtocol = defineProtocol('usage', {
   deepseekKeyStatus: { params: z.object({}), result: z.object({ saved: z.boolean() }) },
   session: {
     params: z.object({
+      pricingDisabled: z.boolean().optional(),
       pricingRevision: revision.optional(),
       kind: z.string(),
       session: z.string(),

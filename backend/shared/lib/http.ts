@@ -2,6 +2,7 @@
 // endpoints and authenticated streams. They never inherit request headers.
 import { lookup } from 'node:dns/promises';
 import { Fail } from './fail.ts';
+import { createOutboundFetch } from './outbound.ts';
 import { discardResponse, readResponseBody, receiveResponse } from './response-body.ts';
 import { waitForResult } from './wait.ts';
 import {
@@ -215,7 +216,7 @@ export async function publicMetadata(
       () =>
         address
           ? metadataGet(target, address, { signal, accept, fetch: opts.fetch })
-          : (opts.fetch ?? globalThis.fetch)(target, {
+          : (opts.fetch ?? createOutboundFetch({ policy: { kind: 'metadata', offline: opts.offline } }))(target, {
               method: 'GET',
               credentials: 'omit',
               redirect: 'manual',

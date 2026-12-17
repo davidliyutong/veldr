@@ -3,10 +3,8 @@
 // Detached standalone tab windows: URL parsing, BroadcastChannel sync,
 // unsaved-changes protection across detach/dock/close, detached command and
 // Palette scoping, initialPane dedup, tab-bar keyboard/drag/switchTab/focusPane
-// indexing, keptPanes/CodeLayer/BrowserLayer exclusion, secondary-window
-// notify/seen guards, and WorkspaceDialog late-loading vault presets.
+// indexing, keptPanes exclusion, and secondary-window notify/seen guards.
 
-import { dispatchInput } from '@workspace/ui/testing/input';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -80,30 +78,22 @@ import { Workspace } from '../../components/Workspace';
 import { DetachedTabApp } from '../../app/DetachedTabApp';
 import { undoToast } from '@workspace/ui/toast';
 import { Palette } from '../../components/Palette';
-import { CodeLayer } from '../../../../plugins/vscode/ui/CodeLayer';
-import { BrowserLayer } from '../../../../plugins/browser/ui/BrowserLayer';
-import { Dialogs } from '../../components/Dialogs';
 import { actions, current, focusPaneInLayout } from '../../actions';
 import { commandEnabled } from '../../commands/keymap';
 import { useKeys } from '../../commands/keybindings';
 import { useSettings } from '../../core/settings';
 import { useStore } from '../../state/store';
 import { setTermModel, terms, useTerms } from '../../state/terms';
-import { FakeHub } from '../fakeTerms';
+import { FakeHub, machineMap, readyMachine } from '../fakeTerms';
+import { layoutOf, splitTab, termTab, workspaceOf } from '../layoutFixtures';
 import { setUnsaved } from '../../state/panes';
 import { registerPane, withPane } from '@workspace/terminal/panes';
 import { workingCopies, fileCopyUri } from '../../editor/workingCopy';
-import { useFrames as useCodeFrames } from '../../../../plugins/vscode/ui/frames';
-import { useFrames as useBrowserFrames } from '../../../../plugins/browser/ui/frames';
-import { editWorkspaceDialog, useDialog } from '@workspace/ui/dialogState';
-import { vaultPlugin } from '../../../../plugins/vault/ui';
-import { resetVaultState, useVault } from '../../../../plugins/vault/ui/api';
+import { useDialog } from '@workspace/ui/dialogState';
 import { updateBadge } from '../../attention/notify';
 import { noteViewSeen } from '../../attention/seen';
 import { t } from '../../i18n';
 import { definePlugins, isDetachedCommandAllowed } from '../../plugin-host/registry';
-import { vscodePlugin } from '../../../../plugins/vscode/ui';
-import { parseGuiPath } from '../../../../plugins/gui/ui/route';
 import { registerStandaloneRoute } from '../../platform/windowMode';
 import { flushMicrotasks, stubPlugin } from '../fixtures';
 import { APP_NAME } from '@workspace/client-core/brand';
@@ -154,11 +144,8 @@ class FakeBroadcastChannel {
 }
 
 function tabLayout(count = 2): L.Layout {
-  const tabs = Array.from({ length: count }, (_, i) => {
-    const terminal = 't' + (i + 1);
-    return { root: { terminal }, focused: terminal };
-  });
-  return { version: 2, selected: 0, workspaces: [{ id: 'ws1', name: 'demo', cwd: '/tmp', selected: 0, tabs }] };
+  const tabs = Array.from({ length: count }, (_, i) => termTab('t' + (i + 1)));
+  return layoutOf(workspaceOf(tabs, { id: 'ws1', name: 'demo', cwd: '/tmp' }));
 }
 
 function setLiveLayout(initial: L.Layout) {
@@ -242,31 +229,26 @@ describe('detached tab windows', () => {
     vi.spyOn(window, 'focus').mockImplementation(() => {});
     FakeBroadcastChannel.channels.clear();
     setLiveLayout(tabLayout());
-    resetVaultState();
     useSettings.setState({
       client: 'desktop',
-      values: { 'plugins.vscode.enabled': { value: true, source: 'global' } },
+      values: {},
     });
     useDetachedTabs.setState({ records: {} });
     useDialog.setState({ current: undefined });
-    useCodeFrames.setState({ frames: {}, shown: {}, stopped: {}, windows: {} });
-    useBrowserFrames.setState({ frames: {}, shown: {}, pages: {}, nav: {}, retries: {} });
     useStore.setState({
       machineId: 'local',
       workspaceId: 'ws1',
       order: ['local'],
-      machines: {
-        local: {
-          id: 'local',
+      machines: machineMap(
+        readyMachine('local', {
           label: 'Local',
           kind: 'local',
-          status: 'ready',
           platform: 'darwin/arm64',
-          enabled: true,
-          updated_at: 0,
-          info: { home: '/home/u', hostname: 'mac', version: '1', os: 'darwin', arch: 'arm64', user: 'u' },
-        },
-      },
+          os: 'darwin',
+          arch: 'arm64',
+          info: { hostname: 'mac', version: '1' },
+        }),
+      ),
       toasts: [],
       palette: undefined,
       renaming: undefined,
@@ -473,23 +455,15 @@ describe('detached tab windows', () => {
     shellRef.current = { windows: { openTab, dock: vi.fn(async () => true), isOverMain: vi.fn(async () => false) } };
 
     // Split tab 0 so it holds [t1, t3] with t3 focused, while the detached window was opened with initialPane 't1'.
-    const splitLayout: L.Layout = {
-      version: 2,
-      selected: 0,
-      workspaces: [
-        {
-          id: 'ws1',
-          name: 'demo',
-          cwd: '/tmp',
-          selected: 1,
-          tabs: [
-            { root: { split: 'horizontal', ratio: 0.5, children: [{ terminal: 't1' }, { terminal: 't3' }] }, focused: 't3' },
-            { root: { terminal: 't2' }, focused: 't2' },
-          ],
-        },
-      ],
-    };
-    setLiveLayout(splitLayout);
+    const split = layoutOf(
+      workspaceOf([splitTab({ terminal: 't1' }, { terminal: 't3' }, { focused: 't3' }), termTab('t2')], {
+        id: 'ws1',
+        name: 'demo',
+        cwd: '/tmp',
+        selected: 1,
+      }),
+    );
+    setLiveLayout(split);
 
     const onDock = vi.fn();
     const stopMain = initMainWindowSync({ onDock });
@@ -541,29 +515,18 @@ describe('detached tab windows', () => {
     };
 
     // Main layout selects workspace 2 (ws2), while detached window owns tab 0 of ws1 (pane t1 split with t3).
-    const multiWsLayout: L.Layout = {
-      version: 2,
-      selected: 1,
-      workspaces: [
-        {
+    const multiWsLayout = layoutOf(
+      [
+        workspaceOf([splitTab({ terminal: 't1' }, { terminal: 't3' }, { focused: 't1' }), termTab('t2')], {
           id: 'ws1',
           name: 'one',
           cwd: '/tmp/one',
           selected: 1,
-          tabs: [
-            { root: { split: 'horizontal', ratio: 0.5, children: [{ terminal: 't1' }, { terminal: 't3' }] }, focused: 't1' },
-            { root: { terminal: 't2' }, focused: 't2' },
-          ],
-        },
-        {
-          id: 'ws2',
-          name: 'two',
-          cwd: '/tmp/two',
-          selected: 0,
-          tabs: [{ root: { terminal: 't2' }, focused: 't2' }],
-        },
+        }),
+        workspaceOf([termTab('t2')], { id: 'ws2', name: 'two', cwd: '/tmp/two' }),
       ],
-    };
+      1,
+    );
     const getLayout = setLiveLayout(multiWsLayout);
     useKeys.setState({
       commands: [
@@ -610,11 +573,12 @@ describe('detached tab windows', () => {
     expect(focused.workspaces[0].selected).toBe(1);
     expect(focused.workspaces[0].tabs[0].focused).toBe('t3');
 
-    // 4. Unhandled hub events route to plugin hubEvents (VS Code wires bridge.close / bridge.leave).
+    // 4. Unhandled hub events route to plugin hubEvents.
+    const onHubEvent = vi.fn();
+    act(() => definePlugins([stubPlugin('hubtest', { hubEvents: { 'demo.event': onHubEvent } })]));
     expect(typeof connHandlers.current?.onUnhandledEvent).toBe('function');
-    expect(connHandlers.current?.onUnhandledEvent?.toString()).toContain('pluginHubEvent');
-    expect(vscodePlugin.hubEvents?.['bridge.close']?.toString()).toContain('closeWindowPane');
-    expect(vscodePlugin.hubEvents?.['bridge.leave']?.toString()).toContain('leaveWindowPane');
+    connHandlers.current?.onUnhandledEvent?.('demo.event', { payload: 1 });
+    expect(onHubEvent).toHaveBeenCalledWith({ payload: 1 });
 
     // 5. Palette in detached mode shows Return to Main + detached-safe commands only (no workspaces/settings/tab.new).
     await act(async () => {
@@ -804,8 +768,7 @@ describe('detached tab windows', () => {
     expect(commandEnabled('tab.close')).toBe(false);
   });
 
-  it('evicts detached panes from main-window keptPanes, CodeLayer, and BrowserLayer immediately', async () => {
-    // 1. keptPanes: switch from tab 0 to tab 1 so t1 becomes kept, then detach t1 -> immediately unmounted.
+  it('evicts detached panes from main-window keptPanes immediately', () => {
     const getLayout = setLiveLayout(tabLayout());
     act(() => root.render(createElement(Workspace)));
     expect(host.querySelectorAll('.pane.kept')).toHaveLength(0);
@@ -818,69 +781,14 @@ describe('detached tab windows', () => {
       useDetachedTabs.setState({ records: { w1: { winId: 'w1', m: 'local', initialPane: 't1', panes: ['t1'] } } });
     });
     expect(host.querySelectorAll('.pane.kept')).toHaveLength(0);
-
-    // 2. CodeLayer drops hidden VS Code frame once its pane moves to a detached window.
-    act(() => root.unmount());
-    root = createRoot(host);
-    const codeLayout: L.Layout = {
-      version: 2,
-      selected: 0,
-      workspaces: [
-        {
-          id: 'ws1',
-          name: 'demo',
-          cwd: '/tmp',
-          selected: 0,
-          tabs: [{ root: { code: { id: 'c1', folder: '/tmp' } }, focused: 'code:c1' }],
-        },
-      ],
-    };
-    await act(async () => {
-      setLiveLayout(codeLayout);
-      definePlugins([stubPlugin('vscode')]);
-      useDetachedTabs.setState({ records: {} });
-      useCodeFrames.setState({ frames: { 'local|c1': { m: 'local', id: 'c1', folder: '/tmp', hidden: Date.now(), load: 0 } }, shown: {} });
-      root.render(createElement(CodeLayer));
-    });
-    expect(useCodeFrames.getState().frames['local|c1']).toBeDefined();
-    await act(async () => {
-      useDetachedTabs.setState({ records: { wc: { winId: 'wc', m: 'local', initialPane: 'code:c1', panes: ['code:c1'] } } });
-    });
-    expect(useCodeFrames.getState().frames['local|c1']).toBeUndefined();
-
-    // 3. BrowserLayer drops hidden browser frame once its pane moves to a detached window.
-    const browserLayout: L.Layout = {
-      version: 2,
-      selected: 0,
-      workspaces: [
-        {
-          id: 'ws1',
-          name: 'demo',
-          cwd: '/tmp',
-          selected: 0,
-          tabs: [{ root: { view: { id: 'b1', plugin: 'browser', kind: 'page' } }, focused: 'view:b1' }],
-        },
-      ],
-    };
-    await act(async () => {
-      setLiveLayout(browserLayout);
-      useDetachedTabs.setState({ records: {} });
-      useBrowserFrames.setState({ frames: { 'local|b1': { m: 'local', id: 'b1', hidden: Date.now(), load: 0 } }, shown: {} });
-      root.render(createElement(BrowserLayer));
-    });
-    expect(useBrowserFrames.getState().frames['local|b1']).toBeDefined();
-    await act(async () => {
-      useDetachedTabs.setState({ records: { wb: { winId: 'wb', m: 'local', initialPane: 'view:b1', panes: ['view:b1'] } } });
-    });
-    expect(useBrowserFrames.getState().frames['local|b1']).toBeUndefined();
   });
 
-  it('guards notify.ts updateBadge and seen.ts noteViewSeen in detached and GUI windows', () => {
-    const offGuiRoute = registerStandaloneRoute({
-      id: 'gui',
+  it('guards notify.ts updateBadge and seen.ts noteViewSeen in detached and standalone windows', () => {
+    const offRoute = registerStandaloneRoute({
+      id: 'standalone-test',
       match: (p) => {
-        const hit = parseGuiPath(p);
-        return hit ? { m: hit.m, id: String(hit.id) } : undefined;
+        const hit = /^\/standalone\/(\d+)$/.exec(p);
+        return hit ? { id: hit[1] } : undefined;
       },
       load: async () => () => null,
     });
@@ -890,10 +798,10 @@ describe('detached tab windows', () => {
       updateBadge(true);
       expect(document.title).toBe('Custom Detached Title');
 
-      document.title = 'Program Window';
-      window.history.replaceState({}, '', '/m/local/gui/42');
+      document.title = 'Standalone Window';
+      window.history.replaceState({}, '', '/standalone/42');
       updateBadge(true);
-      expect(document.title).toBe('Program Window');
+      expect(document.title).toBe('Standalone Window');
       // noteViewSeen safely no-ops on secondary pages.
       expect(() => noteViewSeen()).not.toThrow();
 
@@ -901,91 +809,8 @@ describe('detached tab windows', () => {
       updateBadge(true);
       expect(document.title).toBe(APP_NAME);
     } finally {
-      offGuiRoute();
+      offRoute();
     }
-  });
-
-  it('preserves late-loading vault preset links on Edit Workspace Save and submits passphrase on Enter', async () => {
-    // Vault presets not yet loaded when Edit Workspace opens.
-    definePlugins([vaultPlugin]);
-    resetVaultState();
-    act(() => root.render(createElement(Dialogs)));
-
-    let resultPromise!: ReturnType<typeof editWorkspaceDialog>;
-    await act(async () => {
-      resultPromise = editWorkspaceDialog('local', '/tmp', 'demo', 'ws1');
-    });
-    await flush();
-
-    // Vault finishes lazy-loading asynchronously with an existing linked preset 'p1'.
-    act(() => {
-      useVault.setState({
-        status: { mode: 'passphrase', locked: false },
-        variables: [{ name: 'API_KEY', description: '', machines: [], injectOnly: false, created: '1', updated: '1' }],
-        presets: [
-          { id: 'p1', name: 'Prod', variables: ['API_KEY'], groups: [], created: '1', updated: '1' },
-          { id: 'p2', name: 'Staging', variables: ['API_KEY'], groups: [], created: '1', updated: '1' },
-        ],
-        workspaceLinks: [{ machine: 'local', workspace: 'ws1', presets: ['p1'], updated: '1' }],
-        session: true,
-        guard: { desktop: false, webauthn: false, authenticators: [], full: true, verifyEachAllow: true, exempt: [] },
-        loaded: true,
-      });
-    });
-    await flush();
-
-    // Clicking Save without editing presets does NOT emit commitExtensions (existing links preserved).
-    const saveBtn = document.body.querySelector<HTMLButtonElement>('.dialog-actions button.primary')!;
-    await act(async () => saveBtn.click());
-    const saved = await resultPromise;
-    expect(saved).toEqual({ cwd: '/tmp', label: 'demo' });
-    expect(saved?.commitExtensions).toBeUndefined();
-
-    // Opening again and explicitly adding preset 'p2' requires passphrase; pressing Enter submits it.
-    let resultPromise2!: ReturnType<typeof editWorkspaceDialog>;
-    await act(async () => {
-      resultPromise2 = editWorkspaceDialog('local', '/tmp', 'demo', 'ws1');
-    });
-    await flush();
-    const pickerBtn = document.body.querySelector<HTMLButtonElement>('.vault-workspace-presets .picker-button')!;
-    await act(async () => pickerBtn.click());
-    const rows = document.body.querySelectorAll<HTMLElement>('.picker .picker-row');
-    // Second row is 'Staging' (p2).
-    await act(async () => rows[1].click());
-    const passInput = document.body.querySelector<HTMLInputElement>('input[data-field="workspace-preset-passphrase"]')!;
-    expect(passInput).not.toBeNull();
-    act(() => {
-      dispatchInput(passInput, 'secret-pass');
-    });
-    await act(async () => {
-      passInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-    });
-    const saved2 = await resultPromise2;
-    expect(saved2).toMatchObject({ cwd: '/tmp', label: 'demo' });
-    expect(typeof saved2?.commitExtensions).toBe('function');
-
-    const putBodies: unknown[] = [];
-    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-      if (url === '/api/p/vault/workspaces/local/ws1' && init?.method === 'PUT') {
-        putBodies.push(JSON.parse(String(init.body)));
-        return new Response(JSON.stringify({ link: { machine: 'local', workspace: 'ws1', presets: ['p1', 'p2'], updated: '2' } }), {
-          status: 200,
-        });
-      }
-      return new Response(
-        JSON.stringify({
-          status: { mode: 'passphrase', locked: false },
-          session: true,
-          variables: [],
-          groups: [],
-          presets: [],
-          workspaceLinks: [{ machine: 'local', workspace: 'ws1', presets: ['p1', 'p2'], updated: '2' }],
-        }),
-        { status: 200 },
-      );
-    });
-    await act(async () => saved2!.commitExtensions!('local', 'ws1'));
-    expect(putBodies).toEqual([{ presets: ['p1', 'p2'], passphrase: 'secret-pass' }]);
   });
 
   it('shows Return-to-main drag ghost in desktop detached windows only when cursor is over main window', async () => {

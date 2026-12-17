@@ -1,8 +1,10 @@
-export { enablePlugin } from './switch';
+export { enablePlugin, preparePluginSwitch } from './switch';
 export {
   PANEL_VIEW,
   TerminalOverlays,
   activePanels,
+  activePlugins,
+  allPlugins,
   capturePanel,
   ensurePluginLoaded,
   isPluginOn,
@@ -16,6 +18,7 @@ export {
   pluginOn,
   pluginSelectionMenu,
   pluginSwitch,
+  pluginSwitchesOn,
   registerCoreMessages,
   registerResidentOverlay,
   updatePanelCommand,
@@ -27,4 +30,5 @@ export {
   usePluginOn,
   useViewStatusOf,
   useViewsOf,
+  viewStatus,
 } from './registry';

@@ -680,7 +680,6 @@ export class CollabService {
     const prev = this.store.getSession(sessionId);
     const ok = this.store.deleteSession(sessionId);
     if (ok) {
-      this.store.pruneClosedSessions();
       this.toldStates.delete(sessionId);
       this.mcp.forget(sessionId);
       this.openings.forgetSession(sessionId);

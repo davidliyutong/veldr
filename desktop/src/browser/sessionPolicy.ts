@@ -55,7 +55,14 @@ export class BrowserSessionPolicy {
   configureSession(partition: string): BrowserSessionLike {
     const ses = this.deps.getSession(partition);
     this.sessionsByPartition.set(partition, ses);
-    if (this.configuredSessions.has(ses)) return ses;
+    const mode = this.partitionMode(partition);
+    if (this.configuredSessions.has(ses)) {
+      if (this.userAgents && this.sessionModes.get(ses) !== mode) {
+        this.sessionModes.set(ses, mode);
+        ses.setUserAgent(this.userAgents[mode]);
+      }
+      return ses;
+    }
     this.configuredSessions.add(ses);
 
     ses.setPermissionRequestHandler((_contents, permission, callback) => {
@@ -66,7 +73,6 @@ export class BrowserSessionPolicy {
     // One user agent for the session: every view created in it takes it (Electron
     // copies the session's to each new WebContents), so its pages, frames,
     // redirects and requests all say the same; nothing is switched per address.
-    const mode = this.partitionMode(partition);
     this.userAgents ??= this.deps.userAgents ?? browserUserAgents(ses.getUserAgent(), this.deps.appName, this.deps.appSlug);
     this.sessionModes.set(ses, mode);
     ses.setUserAgent(this.userAgents[mode]);
@@ -108,11 +114,31 @@ export class BrowserSessionPolicy {
     }
   }
 
-  async clearProfileSession(profileId: string): Promise<void> {
-    const part = `persist:profile-${profileId}`;
-    const ses = this.sessionsByPartition.get(part);
-    this.sessionsByPartition.delete(part);
-    // A removed partition is deleted from disk even if its session has gone.
-    if (ses) await clearSiteData(ses);
+  /** Clears storage & cache for an active browser partition, tracking the
+   * session so a subsequent profile deletion clears it too. */
+  async clearPartitionSession(partition: string): Promise<boolean> {
+    const ses = this.sessionsByPartition.get(partition) ?? this.deps.getSession(partition);
+    this.sessionsByPartition.set(partition, ses);
+    return clearSiteData(ses);
+  }
+
+  /** Clears every tracked session for `profileId` (case-insensitively, matching
+   * Electron's lowercased partition path) without instantiating an unloaded
+   * session. Returns false if clearing any tracked session failed. */
+  async clearProfileSession(profileId: string): Promise<boolean> {
+    const targetLower = `${PROFILE_PARTITION_PREFIX}${profileId}`.toLowerCase();
+    const matches: Array<[string, BrowserSessionLike]> = [];
+    for (const [part, ses] of this.sessionsByPartition) {
+      if (part.toLowerCase() === targetLower) matches.push([part, ses]);
+    }
+    let cleared = true;
+    for (const [part, ses] of matches) {
+      if (await clearSiteData(ses)) {
+        if (this.sessionsByPartition.get(part) === ses) this.sessionsByPartition.delete(part);
+      } else {
+        cleared = false;
+      }
+    }
+    return cleared;
   }
 }

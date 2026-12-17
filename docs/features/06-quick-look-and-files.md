@@ -30,11 +30,11 @@ Wrap table cells to a minimum width before scrolling horizontally. Render Mermai
 
 ### Downloads and uploads
 
-HTTP ranges let readers seek and downloads resume without buffering the whole file. A changed `If-Range` validator requires a fresh body. Stream ZIP archives directly from the node because machines may lack archive tools and a temporary archive would need disk space and cleanup. Require an explicit end marker because yamux can otherwise make a broken connection look complete. An interrupted archive cannot resume.
+HTTP ranges let readers seek and downloads resume without buffering the whole file. A changed `If-Range` validator requires a fresh body; an older node that omits both stamp and inode gets a weak validator so ranged resumes fail closed to a full body. Only `If-Range` resumes require the opened file to match the pre-open validator; other responses derive headers from the opened file so actively growing files can still be downloaded and previewed. Stream ZIP archives directly from the node because machines may lack archive tools and a temporary archive would need disk space and cleanup. Require an explicit end marker because yamux can otherwise make a broken connection look complete. An interrupted archive cannot resume.
 
-Keep incomplete uploads private under a [bounded lease](../deployment.md#remote-resources) across disconnects and idle node exits. Explicit cancellation discards them. Only stop consuming a failed upload early if the sender understands early replies. Otherwise a blocked writer can prevent the reply from reaching it.
+Keep incomplete uploads private under a [bounded lease](../deployment.md#remote-resources) across disconnects and idle node exits. Resuming a lease must match the original target path, conflict mode and source fingerprint; omitting a recorded fingerprint fails closed. Explicit cancellation discards them. Only stop consuming a failed upload early if the sender understands early replies. Otherwise a blocked writer can prevent the reply from reaching it.
 
-[Cross-machine copies](28-file-explorer.md#another-machines-files-are-copied-directly-on-the-hub) must verify the staged prefix against the source before resuming. A file can change while retaining its size and modification time. Use the same open descriptors after hashing. Restart from zero when the proof fails. Release the source if opening the destination fails.
+[Cross-machine copies](28-file-explorer.md#another-machines-files-are-copied-directly-on-the-hub) must verify the staged prefix against the source before resuming. A file can change while retaining its size and modification time. Use the same open descriptors after hashing. Restart from zero when the proof fails or when falling back to page-relayed streaming against an older hub. Release the source if opening the destination fails.
 
 A terminal drop copies into its working directory without overwriting files. Clipboard images need unique server-generated names and bounded retention. Leave folder copying to Explorer. A chat refuses attachments on other machines because copying into an agent's project requires a separate decision.
 
@@ -44,7 +44,7 @@ Keep one transfer list accessible after completion. A failure can outlast its to
 
 The window owns live transfer handles. Persist only history. An unreadable or incomplete list cannot prove that another window removed an upload. Preserve unsaved edits until they can be reconciled with a complete list. Clear only the entries the user saw. Undo can restore their history, but eviction has already released their sources and leases.
 
-Preserve earlier permanent failures on a folder retry because already visited files can be skipped. Bind folder preparation and enqueueing to the same service and connection.
+Preserve earlier permanent failures on a folder retry because already visited files can be skipped. Bind folder preparation, enqueueing and resumable retries to the original machine identities so a replacement host that reuses a machine ID cannot receive a resumed upload or download.
 
 ### Where downloads went
 

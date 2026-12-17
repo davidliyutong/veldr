@@ -450,7 +450,7 @@ describe('result overlay and dictation HUD', () => {
     });
     await esc();
     expect(useDictation.getState().phase).toBe('idle');
-    expect(useAi.getState().overlay?.open).toBe(true);
+    expect(useAi.getState().overlay?.status).toBe('running');
     await esc();
     expect(useAi.getState().overlay).toBeUndefined();
 
@@ -532,7 +532,7 @@ describe('result overlay and dictation HUD', () => {
       storage.set('ai.pinned', '{');
       await act(async () => action('pin').click());
       expect(openView).not.toHaveBeenCalled();
-      expect(useAi.getState().overlay?.result).toBe('second answer');
+      expect(useAi.getState().overlay).toMatchObject({ status: 'ready', result: 'second answer' });
       expect(storage.get('ai.pinned')).toBe('{');
       expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('ai.error.io'));
       storage.remove('ai.pinned');
@@ -615,7 +615,7 @@ describe('result overlay and dictation HUD', () => {
       search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
     expect(document.querySelector('.picker')).toBeNull();
-    expect(useAi.getState().overlay?.open).toBe(true);
+    expect(useAi.getState().overlay?.status).toBe('running');
   });
 });
 

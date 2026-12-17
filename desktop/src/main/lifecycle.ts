@@ -98,7 +98,7 @@ import {
 import type { WindowController } from './windows';
 
 function disposeRuntimeServices(state: MainState): void {
-  state.layoutScope?.close();
+  state.plugins?.dispose();
   state.stopDevWatch();
   state.stopFollowing();
   state.presence?.dispose();
@@ -250,11 +250,11 @@ export async function bootApp(
     state.systemShutdown = true;
   });
   powerMonitor.on('lock-screen', () => {
-    state.layoutScope?.session.stop();
+    state.plugins?.emitPowerEvent('lock-screen');
     if (!state.quitting) state.presence?.onLockScreen();
   });
   powerMonitor.on('suspend', () => {
-    state.layoutScope?.session.stop();
+    state.plugins?.emitPowerEvent('suspend');
     if (!state.quitting) state.presence?.onSuspend();
   });
   powerMonitor.on('unlock-screen', () => {
@@ -413,19 +413,19 @@ export async function bootApp(
       state.remoteBrowserLinks?.connect(hubId, sess);
     },
     onDisconnected: (hubId) => {
-      if (state.mainHubId === hubId && state.layoutScope?.paired) state.layoutScope.session.stop();
+      state.plugins?.emitRemoteHubEnd(hubId);
       state.remoteVault?.invalidate(hubId);
       state.remoteForwards?.onHubDisconnected(hubId);
       state.remoteBrowserLinks?.disconnect(hubId);
     },
     onRevoked: (hubId) => {
-      if (state.mainHubId === hubId && state.layoutScope?.paired) state.layoutScope.session.stop();
+      state.plugins?.emitRemoteHubEnd(hubId);
       state.remoteVault?.invalidate(hubId);
       state.remoteForwards?.onHubRevoked(hubId);
       state.remoteBrowserLinks?.disconnect(hubId);
     },
     onRemoved: async (hubId) => {
-      if (state.mainHubId === hubId && state.layoutScope?.paired) state.layoutScope.session.stop();
+      state.plugins?.emitRemoteHubEnd(hubId);
       state.remoteVault?.invalidate(hubId);
       state.downloads?.forgetHub(hubId);
       state.remoteForwards?.onHubRemoved(hubId);
@@ -496,6 +496,13 @@ export async function bootApp(
       state.browserHost?.applyUserAgentModes();
       state.webAppIcons?.sync(apps);
     },
+    onReclaimDecision: ({ outcome, count }) =>
+      state.diagnostics.record({
+        channel: 'shell:browser',
+        level: outcome === 'removed' || outcome === 'directory_missing' ? 'info' : 'warn',
+        code: 'profile_partition_' + outcome,
+        message: `Profile partition ${outcome}, count ${count}`,
+      }),
   });
   state.profileWhitelist = profiles;
 

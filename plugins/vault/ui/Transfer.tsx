@@ -2,19 +2,18 @@
 // under a passphrase of its own, and importing one. The hub opens the
 // vault's values and seals them into the file, and opens a file and saves
 // its values, so no value reaches the page; the page holds the file
-// (ciphertext) and the passphrases typed, in memory only. Exporting is a
-// bulk release: it asks for the vault's passphrase again. Whether the
-// chosen or all are exported is a segmented control (two choices that stay
-// two); the file is chosen with the kit's FileField.
-import { ALL_MACHINES, MAX_EXPORT_FILE, MIN_EXPORT_PASSPHRASE, validName } from '../shared/contract.ts';
+// (ciphertext) and the passphrases typed, in memory only.
+import { MAX_EXPORT_FILE, MIN_EXPORT_PASSPHRASE, validName } from '../shared/contract.ts';
 import { useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
 import { Download, FileUp } from 'lucide-react';
 import { useStore } from '@host/windowState';
 import { t } from '@host/i18n';
 import {
   errorText,
+  isVaultUnlocked,
   loadVault,
-  openSession,
+  reloadVault,
+  unlockVault,
   useVault,
   vaultApi,
   VaultError,
@@ -24,7 +23,7 @@ import {
 } from './api';
 import { StrengthBar, chars, noManager } from './fields';
 import { closeVaultDialog, exportFileName, saveFile, useVaultDialog } from './dialogs';
-import { Badge, Dialog, FileField, Segmented, Select, StatusBadge } from '@workspace/ui';
+import { Dialog, FileField, Segmented, Select, StatusBadge } from '@workspace/ui';
 import './vault.css';
 
 /** A failure's message, with the variable it is about. */
@@ -33,8 +32,14 @@ function namedError(e: unknown): string {
   return e instanceof VaultError && e.variable ? `${e.variable}: ${text}` : text;
 }
 
-/** The open dialog, drawn over the page (a status item of the plugin). */
+/** The open dialog, drawn over the page (overlay of the plugin). Also reloads
+ * vault state on hub reconnect so lock state and workspace-linked presets stay
+ * current before the Vault panel is opened. */
 export function VaultDialogs() {
+  const connected = useStore((s) => s.connected);
+  useEffect(() => {
+    if (connected) reloadVault();
+  }, [connected]);
   const dialog = useVaultDialog((s) => s.dialog);
   if (!dialog) return null;
   return dialog.kind === 'export' ? <ExportDialog names={dialog.names} /> : <ImportDialog />;
@@ -49,8 +54,7 @@ function Modal({ title, wide, children, onSubmit }: { title: string; wide?: bool
   );
 }
 
-/** The vault's passphrase, asked again (an export) or to open the page's
- * session first (an import from a page without one). */
+/** The vault's passphrase, asked only when the vault is locked. */
 function VaultPassphrase({ value, onChange, label }: { value: string; onChange(v: string): void; label: string }) {
   return (
     <label className="vault-field">
@@ -63,6 +67,7 @@ function VaultPassphrase({ value, onChange, label }: { value: string; onChange(v
 /** Exporting the variables named (or all) into an encrypted file. */
 function ExportDialog({ names }: { names?: string[] }) {
   const variables = useVault((s) => s.variables);
+  const unlocked = useVault((s) => isVaultUnlocked(s.status));
 
   useEffect(() => {
     if (!useVault.getState().status) void loadVault();
@@ -80,9 +85,8 @@ function ExportDialog({ names }: { names?: string[] }) {
     if (filePass !== repeat) return setErr(t('vault.error.mismatch'));
     setBusy(true);
     try {
-      // A page without a session opens one with the same passphrase.
-      if (!useVault.getState().session) await openSession(pass);
-      const body = { passphrase: pass, filePassphrase: filePass };
+      if (!isVaultUnlocked(useVault.getState().status)) await unlockVault(pass);
+      const body = { filePassphrase: filePass };
       const text = await vaultApi.exportFile(scope === 'all' ? { ...body, all: true } : { ...body, names: chosen });
       saveFile(text, exportFileName());
       closeVaultDialog();
@@ -93,7 +97,7 @@ function ExportDialog({ names }: { names?: string[] }) {
       setBusy(false);
     }
   };
-  const ready = chosen.length > 0 && !!pass && chars(filePass) >= MIN_EXPORT_PASSPHRASE && !!repeat;
+  const ready = chosen.length > 0 && (unlocked || !!pass) && chars(filePass) >= MIN_EXPORT_PASSPHRASE && !!repeat;
   return (
     <Modal title={t('vault.export.title')} onSubmit={() => void submit()}>
       <div className="dialog-body vault-fields">
@@ -116,7 +120,7 @@ function ExportDialog({ names }: { names?: string[] }) {
           ))}
           {chosen.length > 40 && <span className="muted">{t('vault.export.more', { n: chosen.length - 40 })}</span>}
         </div>
-        <VaultPassphrase label={t('vault.export.passphrase')} value={pass} onChange={setPass} />
+        {!unlocked && <VaultPassphrase label={t('vault.export.passphrase')} value={pass} onChange={setPass} />}
         <label className="vault-field">
           <span>{t('vault.export.filePassphrase')}</span>
           <input className="input" type="password" {...noManager} value={filePass} onChange={(e) => setFilePass(e.target.value)} />
@@ -170,9 +174,7 @@ type ImportStep =
 /** Importing an export file: the file and its passphrase, a preview of
  * what it holds (without values), a choice per variable, then one write. */
 function ImportDialog() {
-  const machines = useStore((s) => s.machines);
-
-  const session = useVault((s) => s.session);
+  const unlocked = useVault((s) => isVaultUnlocked(s.status));
   const variables = useVault((s) => s.variables);
   useEffect(() => {
     if (!useVault.getState().status) void loadVault();
@@ -196,7 +198,7 @@ function ImportDialog() {
     try {
       const text = await file.text();
       signal.throwIfAborted();
-      if (!useVault.getState().session) await openSession(pass);
+      if (!isVaultUnlocked(useVault.getState().status)) await unlockVault(pass);
       signal.throwIfAborted();
       const preview = await vaultApi.importPreview(text, filePass, signal);
       const rows = preview.variables.map((v) => ({ action: defaultAction(v), as: v.name }));
@@ -230,7 +232,7 @@ function ImportDialog() {
               }}
             />
           </label>
-          {!session && <VaultPassphrase label={t('vault.import.passphrase')} value={pass} onChange={setPass} />}
+          {!unlocked && <VaultPassphrase label={t('vault.import.passphrase')} value={pass} onChange={setPass} />}
 
           {err && <div className="callout error">{err}</div>}
         </div>
@@ -239,7 +241,7 @@ function ImportDialog() {
           <button type="button" onClick={closeVaultDialog}>
             {t('dialog.cancel')}
           </button>
-          <button className="primary" type="submit" disabled={step.kind === 'reading' || !file || !filePass || (!session && !pass)}>
+          <button className="primary" type="submit" disabled={step.kind === 'reading' || !file || !filePass || (!unlocked && !pass)}>
             {t('vault.import.read')}
           </button>
         </div>
@@ -274,13 +276,6 @@ function ImportDialog() {
       setStep({ ...step, error: namedError(e) });
     }
   };
-  const label = (id: string) => machines[id]?.label ?? preview.machines.find((m) => m.id === id)?.label ?? id;
-  const access = (v: ImportVariable) =>
-    v.machines.includes(ALL_MACHINES)
-      ? t('vault.machines.all')
-      : v.machines.length
-        ? v.machines.map(label).join(', ')
-        : t('vault.machines.none');
   const setRow = (i: number, r: Partial<Row>) => setRows((rs) => rs.map((x, j) => (j === i ? { ...x, ...r } : x)));
   const anyExists = preview.variables.some((v) => v.exists && !v.invalid);
 
@@ -309,7 +304,6 @@ function ImportDialog() {
               <li key={i} className={`vault-import-row ${r.action}`} data-name={v.name}>
                 <div className="vault-import-head">
                   <code className="vault-name ellipsis">{v.name}</code>
-                  {v.injectOnly && <Badge>{t('vault.injectOnly.badge')}</Badge>}
                   {v.exists && <StatusBadge status="attention">{t('vault.import.exists')}</StatusBadge>}
                   {v.invalid && <StatusBadge status="error">{t(`vault.error.${v.invalid}` as 'vault.error.invalid')}</StatusBadge>}
                   <span className="spacer" />
@@ -331,15 +325,6 @@ function ImportDialog() {
                 )}
                 {bad && <small className="error">{bad}</small>}
                 {v.description && <div className="vault-desc">{v.description}</div>}
-                <div className="vault-import-access muted">
-                  {access(v)}
-                  {(v.unknown ?? []).length > 0 && (
-                    <span className="vault-import-unknown" data-unknown>
-                      {' · '}
-                      {t('vault.import.unknown', { machines: (v.unknown ?? []).map(label).join(', ') })}
-                    </span>
-                  )}
-                </div>
               </li>
             );
           })}

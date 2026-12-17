@@ -4,7 +4,8 @@
 // shown, for the sidebar's panel); pinned, on the one chosen, each panel
 // instance its own (workbench/panelScope.ts).
 import { useMemo } from 'react';
-import { t, type MessageKey } from '../i18n';
+import { t } from '../i18n';
+import { machineStatusLabel } from '../lib/machine';
 import type { PanelScope } from '../workbench/panelScope';
 import { useStore } from '../state/store';
 import { ScopeSelector, type DropdownItem } from '@workspace/ui';
@@ -16,7 +17,7 @@ export function MachineScope({ scope }: { scope: PanelScope }) {
     () =>
       order.flatMap((id) => {
         const x = machines[id];
-        return x ? [{ value: x.id, label: x.label, description: t(`machine.${x.status}` as MessageKey), keywords: x.id }] : [];
+        return x ? [{ value: x.id, label: x.label, description: machineStatusLabel(x), keywords: x.id }] : [];
       }),
     [order, machines],
   );

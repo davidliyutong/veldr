@@ -46,3 +46,13 @@ export function StatusDot({ status, title }: { status: Status; title?: string })
     </Tooltip>
   );
 }
+
+/** A state as a dot paired with visible words, never a color alone. */
+export function StatusText({ status, className, children, ...data }: { status: Status; className?: string; children: ReactNode } & Data) {
+  return (
+    <span className={className ? `ui-status-text ${className}` : 'ui-status-text'} data-status={status} {...data}>
+      <StatusDot status={status} />
+      <span>{children}</span>
+    </span>
+  );
+}

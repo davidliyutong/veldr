@@ -42,7 +42,177 @@ import {
 
 export { resolveActiveDictationTarget, type DictationTargetInfo, type DictationTargetKind } from './targets';
 
-export type DictationPhase = 'idle' | 'connecting' | 'listening' | 'paused' | 'error';
+export interface DictationIdle {
+  readonly phase: 'idle';
+}
+
+export interface DictationError {
+  readonly phase: 'error';
+}
+
+export interface DictationConnecting {
+  readonly phase: 'connecting';
+}
+
+export interface DictationListening {
+  readonly phase: 'listening';
+}
+
+export interface DictationFlushing {
+  readonly phase: 'flushing';
+}
+
+export interface DictationSwitching {
+  readonly phase: 'switching';
+}
+
+export interface DictationEnding {
+  readonly phase: 'ending';
+}
+
+export interface DictationPaused {
+  readonly phase: 'paused';
+  /** Listening paused itself after silence rather than by user action. */
+  readonly auto: boolean;
+}
+
+export type DictationLifecycle =
+  | DictationIdle
+  | DictationError
+  | DictationConnecting
+  | DictationListening
+  | DictationFlushing
+  | DictationSwitching
+  | DictationEnding
+  | DictationPaused;
+
+export type DictationPhase = DictationLifecycle['phase'];
+
+export type DictationTransition<TNext extends DictationLifecycle> =
+  { readonly transitioned: true; readonly state: TNext } | { readonly transitioned: false; readonly state: DictationLifecycle };
+
+const DICTATION_IDLE: DictationIdle = Object.freeze({ phase: 'idle' });
+const DICTATION_ERROR: DictationError = Object.freeze({ phase: 'error' });
+const DICTATION_CONNECTING: DictationConnecting = Object.freeze({ phase: 'connecting' });
+const DICTATION_LISTENING: DictationListening = Object.freeze({ phase: 'listening' });
+const DICTATION_FLUSHING: DictationFlushing = Object.freeze({ phase: 'flushing' });
+const DICTATION_SWITCHING: DictationSwitching = Object.freeze({ phase: 'switching' });
+const DICTATION_ENDING: DictationEnding = Object.freeze({ phase: 'ending' });
+const DICTATION_PAUSED_MANUAL: DictationPaused = Object.freeze({ phase: 'paused', auto: false });
+const DICTATION_PAUSED_AUTO: DictationPaused = Object.freeze({ phase: 'paused', auto: true });
+
+/** Projects any dictation state down to its pure lifecycle fields. */
+export function lifecycleOf(state: DictationLifecycle): DictationLifecycle {
+  switch (state.phase) {
+    case 'idle':
+      return DICTATION_IDLE;
+    case 'error':
+      return DICTATION_ERROR;
+    case 'connecting':
+      return DICTATION_CONNECTING;
+    case 'listening':
+      return DICTATION_LISTENING;
+    case 'flushing':
+      return DICTATION_FLUSHING;
+    case 'switching':
+      return DICTATION_SWITCHING;
+    case 'ending':
+      return DICTATION_ENDING;
+    case 'paused':
+      return state.auto ? DICTATION_PAUSED_AUTO : DICTATION_PAUSED_MANUAL;
+  }
+}
+
+/** Whether the dictation session is currently connecting or actively listening. */
+export function isDictationLive(phase: DictationPhase): boolean {
+  return phase === 'connecting' || phase === 'listening';
+}
+
+/** Whether dictation is flushing, switching targets, or ending a session. */
+export function isDictationBusy(phase: DictationPhase): boolean {
+  return phase === 'flushing' || phase === 'switching' || phase === 'ending';
+}
+
+/** Whether dictation holds an active target session (not idle or no-target error). */
+export function hasDictationSession(phase: DictationPhase): boolean {
+  return phase !== 'idle' && phase !== 'error';
+}
+
+/** Whether the dictation HUD should be shown. */
+export function isDictationVisible(phase: DictationPhase): boolean {
+  return phase !== 'idle';
+}
+
+/** Initial phase: no active dictation session. */
+export function createDictationLifecycle(): DictationLifecycle {
+  return DICTATION_IDLE;
+}
+
+/** Enters the no-target error phase when no session is open. */
+export function failDictationTarget(state: DictationLifecycle): DictationTransition<DictationError> {
+  if (hasDictationSession(state.phase)) return { transitioned: false, state };
+  return { transitioned: true, state: DICTATION_ERROR };
+}
+
+/** Reopens a paused session from idle (e.g. restoring discarded terminal text). */
+export function restoreDictationPaused(state: DictationLifecycle): DictationTransition<DictationPaused> {
+  if (state.phase !== 'idle') return { transitioned: false, state };
+  return { transitioned: true, state: DICTATION_PAUSED_MANUAL };
+}
+
+/** Starts or resumes opening a speech recording from any non-live, non-switching, non-ending phase. */
+export function beginDictationConnect(state: DictationLifecycle): DictationTransition<DictationConnecting> {
+  if (isDictationLive(state.phase) || state.phase === 'switching' || state.phase === 'ending') {
+    return { transitioned: false, state };
+  }
+  return { transitioned: true, state: DICTATION_CONNECTING };
+}
+
+/** Marks a connecting recording as actively listening. */
+export function markDictationListening(state: DictationLifecycle): DictationTransition<DictationListening> {
+  if (state.phase !== 'connecting') return { transitioned: false, state };
+  return { transitioned: true, state: DICTATION_LISTENING };
+}
+
+/** Stops an active recording and waits for its trailing transcript while staying in the session. */
+export function beginDictationFlush(state: DictationLifecycle): DictationTransition<DictationFlushing> {
+  if (!isDictationLive(state.phase)) return { transitioned: false, state };
+  return { transitioned: true, state: DICTATION_FLUSHING };
+}
+
+/** Enters exclusive target-switch handoff from any non-ending active session phase. */
+export function beginDictationSwitch(state: DictationLifecycle): DictationTransition<DictationSwitching> {
+  if (!hasDictationSession(state.phase) || state.phase === 'ending' || state.phase === 'switching') {
+    return { transitioned: false, state };
+  }
+  return { transitioned: true, state: DICTATION_SWITCHING };
+}
+
+/** Enters exclusive session teardown while waiting for stopping recordings and pending writes. */
+export function beginDictationEnd(state: DictationLifecycle): DictationTransition<DictationEnding> {
+  if (!hasDictationSession(state.phase) || state.phase === 'ending') return { transitioned: false, state };
+  return { transitioned: true, state: DICTATION_ENDING };
+}
+
+/** Transitions any non-ending active session phase into a manual pause. */
+export function pauseDictation(state: DictationLifecycle): DictationTransition<DictationPaused> {
+  if (!hasDictationSession(state.phase) || state.phase === 'ending' || (state.phase === 'paused' && !state.auto)) {
+    return { transitioned: false, state };
+  }
+  return { transitioned: true, state: DICTATION_PAUSED_MANUAL };
+}
+
+/** Marks a manually paused session as paused by silence timeout. */
+export function markDictationAutoPaused(state: DictationLifecycle): DictationTransition<DictationPaused> {
+  if (state.phase !== 'paused' || state.auto) return { transitioned: false, state };
+  return { transitioned: true, state: DICTATION_PAUSED_AUTO };
+}
+
+/** Ends any open session or error back to idle. */
+export function endDictation(state: DictationLifecycle): DictationTransition<DictationIdle> {
+  if (state.phase === 'idle') return { transitioned: false, state };
+  return { transitioned: true, state: DICTATION_IDLE };
+}
 
 /** Listening pauses after this long without speech (the HUD stays). */
 export const SILENCE_PAUSE_MS = 60_000;
@@ -79,6 +249,12 @@ interface Session {
   identity: symbol;
   registration: symbol;
   chain: Promise<void>;
+  /** Recordings stopped (or errored with queued utterances) whose trailing text is still draining. */
+  stopping: Set<Promise<void>>;
+  /** Token for the latest in-flight target switch; overwritten when a newer switch supersedes it. */
+  switching?: symbol;
+  /** Exclusive teardown promise once finish() has started for this session. */
+  ending?: Promise<void>;
   off: () => void;
   target: DictationTargetInfo;
   /** A composer's draft, an editor's text, when the session began (a
@@ -95,27 +271,32 @@ interface Session {
   inserted?: { count: number; singleLine: boolean };
 }
 
-interface DictationState {
-  phase: DictationPhase;
+interface DictationSessionFields {
   target?: DictationTargetInfo;
   registration?: symbol;
-  backend?: string;
   rms: number;
   error?: string;
   /** The last texts the session added (the HUD shows them). */
   recent: string[];
   /** Utterances heard that are being polished or added. */
   working: number;
-  /** A recording ends and its last words come. */
-  flushing: boolean;
   /** A polish of what the session added runs. */
   polishing: boolean;
-  /** Listening paused itself (no speech for a while). */
-  autoPaused: boolean;
   /** A terminal's: the text waiting for Insert. */
   buffer: string;
   canUndo: boolean;
+}
 
+interface Recording {
+  /** Aborts in-flight startup and uniquely identifies this recording attempt. */
+  readonly abort: AbortController;
+  /** Live speech session once startSpeechSession resolves. */
+  session?: SpeechSession;
+  /** Per-recording utterance queue ordered behind recordings already stopping when this one started. */
+  queue: Promise<void>;
+}
+
+interface DictationActions {
   start(target?: DictationTargetInfo, deps?: SpeechClientDeps): Promise<void>;
   pause(): Promise<void>;
   resume(): Promise<void>;
@@ -134,10 +315,11 @@ interface DictationState {
   clearTerminalUndo(id: string): void;
 }
 
+type DictationState = DictationLifecycle & DictationSessionFields & DictationActions;
+
 let session: Session | undefined;
-let speech: SpeechSession | undefined;
-/** The recording the level and error callbacks belong to. */
-let speechSeq = 0;
+/** Active or starting recording for the current session. */
+let recording: Recording | undefined;
 let polishAbort: AbortController | undefined;
 let silenceTimer: ReturnType<typeof setTimeout> | undefined;
 let rotateTimer: ReturnType<typeof setTimeout> | undefined;
@@ -393,12 +575,18 @@ async function addUtterance(sess: Session, raw: string): Promise<void> {
   update(sess);
 }
 
-/** An utterance the recognizer ended: added after those before it. */
-function heard(sess: Session, text: string): void {
+/** Queues an utterance on rec so earlier overlapping recordings enter sess.chain first. */
+function queueUtterance(sess: Session, rec: Recording, text: string): void {
   const raw = text.trim();
   if (!raw || session !== sess) return;
   resetSilenceTimer();
   useDictation.setState((s) => ({ working: s.working + 1 }));
+  rec.queue = rec.queue.then(() => heard(sess, raw));
+}
+
+/** An utterance the recognizer ended: added after those before it. */
+function heard(sess: Session, raw: string): void {
+  if (session !== sess) return;
   sess.chain = sess.chain
     .then(() => addUtterance(sess, raw))
     .catch(() => {})
@@ -414,18 +602,73 @@ function stopTimers(): void {
   rotateTimer = undefined;
 }
 
+function withLifecycle(state: DictationState, next: DictationLifecycle, patch?: Partial<DictationSessionFields>): DictationState {
+  const base: DictationSessionFields & DictationActions = {
+    target: state.target,
+    registration: state.registration,
+    rms: state.rms,
+    error: state.error,
+    recent: state.recent,
+    working: state.working,
+    polishing: state.polishing,
+    buffer: state.buffer,
+    canUndo: state.canUndo,
+    start: state.start,
+    pause: state.pause,
+    resume: state.resume,
+    toggle: state.toggle,
+    finish: state.finish,
+    cancel: state.cancel,
+    restore: state.restore,
+    setBuffer: state.setBuffer,
+    insertBuffer: state.insertBuffer,
+    undo: state.undo,
+    polish: state.polish,
+    clearTerminalUndo: state.clearTerminalUndo,
+  };
+  return { ...base, ...patch, ...lifecycleOf(next) };
+}
+
+function setDictation(next: DictationLifecycle, patch?: Partial<DictationSessionFields>): void {
+  useDictation.setState((s) => withLifecycle(s, next, patch), true);
+}
+
+/** Tracks a stopping recording on sess so finish(), target switches, and later
+ * recordings wait for its stop and queued utterances; resolves once this recording's
+ * own stop() settles so pause() is not blocked by an earlier stopping recording. */
+function stopRecording(sess: Session, rec: Recording, s: SpeechSession): Promise<string> {
+  const stopDone = s.stop().catch(() => '');
+  const drained = stopDone
+    .then(async () => {
+      let q: Promise<void> | undefined;
+      while (q !== rec.queue) {
+        q = rec.queue;
+        await q;
+      }
+    })
+    .finally(() => {
+      sess.stopping.delete(drained);
+    });
+  sess.stopping.add(drained);
+  return stopDone;
+}
+
 function resetSilenceTimer(): void {
-  if (!speech) return;
+  if (!recording?.session) return;
   if (silenceTimer !== undefined) clearTimeout(silenceTimer);
+  const rec = recording;
   silenceTimer = setTimeout(() => {
     silenceTimer = undefined;
-    if (!speech || useDictation.getState().phase !== 'listening') return;
+    if (recording !== rec || useDictation.getState().phase !== 'listening') return;
     const owner = session;
     void useDictation
       .getState()
       .pause()
       .then(() => {
-        if (session === owner && useDictation.getState().phase === 'paused') useDictation.setState({ autoPaused: true });
+        if (session === owner) {
+          const next = markDictationAutoPaused(lifecycleOf(useDictation.getState()));
+          if (next.transitioned) setDictation(next.state);
+        }
       });
   }, SILENCE_PAUSE_MS);
 }
@@ -434,77 +677,108 @@ function startTimers(): void {
   stopTimers();
   resetSilenceTimer();
   rotateTimer = setTimeout(() => {
-    const s = speech;
-    if (!s || !session) return;
+    const sess = session;
+    const rec = recording;
+    if (!sess || sess.ending || sess.switching || !rec?.session) return;
     // The last words of this one come while the next listens.
-    speech = undefined;
-    void s.stop();
+    recording = undefined;
+    void stopRecording(sess, rec, rec.session);
     void listen(true);
   }, RECORDING_ROTATE_MS);
 }
 
 /** Opens a recording for the session (again: the HUD stays as it is). */
-async function listen(again = false): Promise<void> {
+async function listen(again = false, patch?: Partial<DictationSessionFields>): Promise<void> {
   const sess = session;
-  if (!sess) return;
-  const seq = ++speechSeq;
-  if (!again) useDictation.setState({ phase: 'connecting', flushing: false, autoPaused: false, error: undefined, rms: 0 });
+  if (!sess || sess.ending || sess.switching) return;
+  if (!again) {
+    const next = beginDictationConnect(lifecycleOf(useDictation.getState()));
+    if (!next.transitioned) return;
+    setDictation(next.state, { error: undefined, rms: 0, ...patch });
+  }
+  const rec: Recording = {
+    abort: new AbortController(),
+    queue:
+      sess.stopping.size > 0
+        ? Promise.all([...sess.stopping]).then(
+            () => {},
+            () => {},
+          )
+        : Promise.resolve(),
+  };
+  recording = rec;
   try {
     const s = await startSpeechSession(
       {
-        onReady: (backend) => {
-          if (seq === speechSeq && session === sess && useDictation.getState().phase === 'connecting')
-            useDictation.setState({ phase: 'listening', backend });
-        },
         // Words of an earlier recording of the session count too (the last
         // ones come after it stopped).
-        onSegment: (text) => heard(sess, text),
-        onFinal: (text) => heard(sess, text),
+        onSegment: (text) => queueUtterance(sess, rec, text),
+        onFinal: (text) => queueUtterance(sess, rec, text),
         onLevel: (rms) => {
-          if (seq !== speechSeq) return;
+          if (recording !== rec) return;
           if (rms > SPEECH_RMS) resetSilenceTimer();
           if (useDictation.getState().phase === 'listening') useDictation.setState({ rms });
         },
         onError: (msg) => {
-          if (seq !== speechSeq || session !== sess) return;
-          speech = undefined;
-          stopTimers();
-          useDictation.setState({ phase: 'paused', error: msg, rms: 0, flushing: false });
+          if (session !== sess) return;
+          if (recording === rec) {
+            recording = undefined;
+            stopTimers();
+            const pending = rec.queue.finally(() => {
+              sess.stopping.delete(pending);
+            });
+            sess.stopping.add(pending);
+            const next = pauseDictation(lifecycleOf(useDictation.getState()));
+            if (next.transitioned) setDictation(next.state, { error: msg, rms: 0 });
+            return;
+          }
+          useDictation.setState({ error: msg });
         },
       },
       speechDeps,
+      rec.abort.signal,
     );
-    if (seq !== speechSeq || session !== sess) {
+    if (recording !== rec || session !== sess || sess.ending || sess.switching) {
       s.cancel();
       return;
     }
-    speech = s;
-    if (useDictation.getState().phase === 'connecting') useDictation.setState({ phase: 'listening' });
+    rec.session = s;
+    const next = markDictationListening(lifecycleOf(useDictation.getState()));
+    if (next.transitioned) setDictation(next.state);
     startTimers();
   } catch (e) {
-    if (seq !== speechSeq || session !== sess) return;
-    useDictation.setState({ phase: 'paused', error: aiErrorText(e), rms: 0 });
+    if (recording !== rec || session !== sess || rec.abort.signal.aborted) return;
+    recording = undefined;
+    const next = pauseDictation(lifecycleOf(useDictation.getState()));
+    if (next.transitioned) setDictation(next.state, { error: aiErrorText(e), rms: 0 });
   }
 }
 
-const IDLE: Partial<DictationState> = {
-  phase: 'idle',
+const IDLE_FIELDS: DictationSessionFields = {
   target: undefined,
   registration: undefined,
   rms: 0,
   error: undefined,
   recent: [],
   working: 0,
-  flushing: false,
   polishing: false,
-  autoPaused: false,
   buffer: '',
   canUndo: false,
 };
 
+/** Aborts any starting recording and cancels any live one. */
+function cancelRecording(): void {
+  const rec = recording;
+  recording = undefined;
+  if (!rec) return;
+  rec.abort.abort();
+  rec.session?.cancel();
+}
+
 /** Ends sess: what it kept is learned from (a chat's when sent). */
 function end(sess: Session): void {
   if (session !== sess) return;
+  sess.switching = undefined;
   sess.off();
   const t = sess.target;
   if (sess.raws.length > 0 && targetRegistration(t) === sess.registration) {
@@ -516,14 +790,11 @@ function end(sess: Session): void {
     }
   }
   session = undefined;
-  speechSeq++;
   stopTimers();
   polishAbort?.abort();
   polishAbort = undefined;
-  const s = speech;
-  speech = undefined;
-  s?.cancel();
-  useDictation.setState(IDLE);
+  cancelRecording();
+  setDictation(endDictation(lifecycleOf(useDictation.getState())).state, IDLE_FIELDS);
 }
 
 function chatOwner(id: string) {
@@ -573,6 +844,7 @@ function begin(target: DictationTargetInfo, registration: symbol, raws: string[]
     steps,
     before: beginning(target),
     chain: Promise.resolve(),
+    stopping: new Set(),
     off: () => offTarget(),
   };
   const offTarget = watchTarget(target, () => {
@@ -583,13 +855,11 @@ function begin(target: DictationTargetInfo, registration: symbol, raws: string[]
 }
 
 export const useDictation = create<DictationState>((set, get) => ({
-  phase: 'idle',
+  ...createDictationLifecycle(),
   rms: 0,
   recent: [],
   working: 0,
-  flushing: false,
   polishing: false,
-  autoPaused: false,
   buffer: '',
   canUndo: false,
 
@@ -599,45 +869,55 @@ export const useDictation = create<DictationState>((set, get) => ({
     const destination = explicit ?? cur?.target ?? resolveActiveDictationTarget();
     const registration = destination && targetRegistration(destination);
     if (!destination || !registration) {
-      if (!cur) set({ ...IDLE, phase: 'error', error: aiErrorText(new AiError('no_target', 'no_target')) });
+      if (!cur) {
+        const next = failDictationTarget(lifecycleOf(get()));
+        setDictation(next.state, { ...IDLE_FIELDS, error: aiErrorText(new AiError('no_target', 'no_target')) });
+      }
       return;
     }
     if (cur) {
+      if (cur.ending) return;
       const same = !explicit || (explicit.kind === cur.target.kind && explicit.id === cur.target.id);
       if (same) return get().resume();
+      const token = Symbol();
+      cur.switching = token;
+      const switching = beginDictationSwitch(lifecycleOf(get()));
+      if (switching.transitioned) setDictation(switching.state, { rms: 0 });
       // Stop active capture cleanly without auto-inserting into the old target.
-      const s = speech;
-      speech = undefined;
+      const rec = recording;
+      recording = undefined;
       stopTimers();
-      if (s) {
-        set({ flushing: true, rms: 0 });
-        await s.stop();
-      } else if (get().phase === 'connecting' || get().phase === 'listening') {
-        speechSeq++;
+      if (rec?.session) {
+        void stopRecording(cur, rec, rec.session);
+      } else if (rec) {
+        rec.abort.abort();
+      }
+      while (cur.stopping.size > 0) {
+        await Promise.all([...cur.stopping]);
+        if (session !== cur || cur.switching !== token || cur.ending) return;
       }
       await cur.chain;
-      if (session !== cur) return;
+      if (session !== cur || cur.switching !== token || cur.ending) return;
+      cur.switching = undefined;
       if (targetRegistration(destination) !== registration) {
-        set({ phase: 'paused', flushing: false, rms: 0 });
+        const paused = pauseDictation(lifecycleOf(get()));
+        if (paused.transitioned) setDictation(paused.state, { rms: 0 });
         return;
       }
       const pendingBuffer = get().buffer;
       if (pendingBuffer.trim()) {
         const target = destination;
         const keptSteps = cur.steps.filter((st) => st.at.kind === 'terminal');
+        cancelRecording();
         const nextSess = begin(target, registration, [...cur.raws], keptSteps);
-        speechSeq++;
         polishAbort?.abort();
         polishAbort = undefined;
-        set({
-          phase: 'paused',
+        setDictation(pauseDictation(lifecycleOf(get())).state, {
           target,
           registration,
           rms: 0,
           error: undefined,
-          flushing: false,
           polishing: false,
-          autoPaused: false,
           buffer: pendingBuffer,
           canUndo: keptSteps.length > 0,
         });
@@ -648,37 +928,40 @@ export const useDictation = create<DictationState>((set, get) => ({
     }
     if (session || targetRegistration(destination) !== registration) return;
     begin(destination, registration);
-    set({ ...IDLE, phase: 'connecting', target: destination, registration });
-    await listen();
+    await listen(false, { ...IDLE_FIELDS, target: destination, registration });
   },
 
   async pause() {
-    if (!session) return;
-    const s = speech;
-    speech = undefined;
+    const sess = session;
+    if (!sess || sess.ending || sess.switching) return;
+    const rec = recording;
+    recording = undefined;
     stopTimers();
-    if (!s) {
-      // Still connecting: the recording is dropped when it opens.
-      if (get().phase === 'connecting' || get().phase === 'listening') {
-        speechSeq++;
-        set({ phase: 'paused', rms: 0 });
-      }
+    if (!rec) return;
+    if (!rec.session) {
+      // Still connecting: abort startup immediately.
+      rec.abort.abort();
+      const paused = pauseDictation(lifecycleOf(get()));
+      if (paused.transitioned) setDictation(paused.state, { rms: 0 });
       return;
     }
-    const seq = speechSeq;
-    set({ phase: 'paused', rms: 0, flushing: true });
-    await s.stop();
-    if (seq === speechSeq) set({ flushing: false });
+    const flushing = beginDictationFlush(lifecycleOf(get()));
+    if (flushing.transitioned) setDictation(flushing.state, { rms: 0 });
+    await stopRecording(sess, rec, rec.session);
+    if (session === sess && !recording && !sess.ending && !sess.switching) {
+      const paused = pauseDictation(lifecycleOf(get()));
+      if (paused.transitioned) setDictation(paused.state, { rms: 0 });
+    }
   },
 
   async resume() {
-    if (!session || speech || get().phase === 'connecting' || get().phase === 'listening') return;
+    const sess = session;
+    if (!sess || sess.ending || recording || isDictationLive(get().phase)) return;
     await listen();
   },
 
   async toggle() {
-    const p = get().phase;
-    if (p === 'listening' || p === 'connecting') await get().pause();
+    if (isDictationLive(get().phase)) await get().pause();
     else if (session) await get().resume();
     else await get().start();
   },
@@ -686,33 +969,55 @@ export const useDictation = create<DictationState>((set, get) => ({
   async finish() {
     const sess = session;
     if (!sess) {
-      set(IDLE);
+      setDictation(endDictation(lifecycleOf(get())).state, IDLE_FIELDS);
       return;
     }
-    const s = speech;
-    speech = undefined;
+    if (sess.ending) return sess.ending;
+    let resolveEnding!: () => void;
+    const ending = new Promise<void>((r) => {
+      resolveEnding = r;
+    });
+    sess.ending = ending;
+    sess.switching = undefined;
+    const next = beginDictationEnd(lifecycleOf(get()));
+    if (next.transitioned) setDictation(next.state, { rms: 0 });
+    const rec = recording;
+    recording = undefined;
     stopTimers();
-    if (s) {
-      set({ flushing: true, rms: 0 });
-      await s.stop();
+    if (rec?.session) {
+      void stopRecording(sess, rec, rec.session);
+    } else if (rec) {
+      rec.abort.abort();
     }
-    await sess.chain;
-    if (session !== sess) return;
-    if (sess.target.kind === 'terminal') get().insertBuffer();
-    end(sess);
+    void (async () => {
+      try {
+        while (sess.stopping.size > 0) {
+          await Promise.all([...sess.stopping]);
+        }
+        await sess.chain;
+        if (session !== sess) return;
+        if (sess.target.kind === 'terminal') get().insertBuffer();
+        end(sess);
+      } finally {
+        resolveEnding();
+      }
+    })();
+    return ending;
   },
 
   cancel() {
     if (session) end(session);
-    else set(IDLE);
+    else setDictation(endDictation(lifecycleOf(get())).state, IDLE_FIELDS);
   },
 
   restore(target, text) {
-    if (get().phase !== 'idle' || !text.trim()) return;
+    if (!text.trim()) return;
+    const next = restoreDictationPaused(lifecycleOf(get()));
+    if (!next.transitioned) return;
     const registration = targetRegistration(target);
     if (!registration) return;
     begin(target, registration);
-    set({ ...IDLE, phase: 'paused', target, registration, buffer: text });
+    setDictation(next.state, { ...IDLE_FIELDS, target, registration, buffer: text });
   },
 
   setBuffer(text) {

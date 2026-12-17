@@ -1,49 +1,66 @@
 // The hub's machines as /ws and GET /api/machines report them, the agent
 // states of their terminals, and helpers shared by the views that show them.
 
+import {
+  LOCAL_ID,
+  MAX_TARGET_LEN,
+  Unusable,
+  createMachineState,
+  isMachineAttempting,
+  isMachineRetrying,
+  isMachineStopped,
+  sameMachineConnection,
+  transitionMachineConnection,
+  validTarget,
+  type AgentInfo,
+  type CoreKind,
+  type MachineConnectionState,
+  type MachineDeploy,
+  type MachineErrorRecovery,
+  type MachineHC,
+  type MachineKind,
+  type MachineSpec,
+  type MachineState,
+  type MachineStateBase,
+  type MachineStatus,
+  type MachineTransport,
+  type UnusableCode,
+} from '@workspace/hub-contract/machine';
 import { hasMessage, t, type MessageKey } from '@workspace/session-i18n';
 import { displayName, type TerminalRecord } from '@workspace/terminal/protocol';
 import { statusRank, type AgentStatus } from '@workspace/terminal/agent';
 export * from '@workspace/terminal/agent';
 import { codeText } from './api';
 
-export interface AgentInfo {
-  version: string;
-  os: string;
-  arch: string;
-  hostname: string;
-  home: string;
-  user: string;
-  /** The agent's data directory (~/.<slug>[-<instance>]). */
-  data_dir?: string;
-}
-
-export type MachineStatus = 'connecting' | 'ready' | 'auth_required' | 'error' | 'disabled';
-
-/** The hub's connection to a machine's terminal core (docs/features/22). */
-export interface MachineHC {
-  state: 'starting' | 'ready' | 'error';
-  code?: string;
-  /** Structured failure details (code + redacted external detail) when state is 'error'. */
-  error?: { code: string; detail?: string };
-  version?: string;
-  /** The core that answers: the node's own (built-in) or herdr-core, the
-   * fallback; absent until one answers. */
-  kind?: 'internal' | 'herdr-core';
-}
+export {
+  LOCAL_ID,
+  MAX_TARGET_LEN,
+  Unusable,
+  createMachineState,
+  isMachineAttempting,
+  isMachineRetrying,
+  isMachineStopped,
+  sameMachineConnection,
+  transitionMachineConnection,
+  validTarget,
+  type AgentInfo,
+  type CoreKind,
+  type MachineConnectionState,
+  type MachineDeploy,
+  type MachineErrorRecovery,
+  type MachineHC,
+  type MachineKind,
+  type MachineSpec,
+  type MachineState,
+  type MachineStateBase,
+  type MachineStatus,
+  type MachineTransport,
+  type UnusableCode,
+};
 
 /** The version a core reports, without the built-in core's prefix
  * (internal-<build>). */
 export const coreVersion = (version: string | undefined): string => (version ?? '').replace(/^internal-/, '');
-
-/** What a connecting machine's dial is doing (the hub's State.deploy):
- * probing it, the machine downloading its build, the hub uploading it
- * (sent of total bytes), the machine installing it, starting its node. */
-export interface MachineDeploy {
-  step: 'probe' | 'download' | 'upload' | 'install' | 'start';
-  sent?: number;
-  total?: number;
-}
 
 /** What a deploy step says (an upload's bytes are its task's,
  * plugins/machines/ui/DeployProgress.tsx); an unknown step (a newer hub) says
@@ -51,53 +68,6 @@ export interface MachineDeploy {
 export function deployText(d: MachineDeploy): string {
   const key = `machine.deploy.${d.step}`;
   return hasMessage(key) ? t(key as MessageKey) : '';
-}
-
-export interface MachineState {
-  id: string;
-  label: string;
-  kind: 'local' | 'ssh';
-  target?: string;
-  enabled: boolean;
-  status: MachineStatus;
-  /** Why a machine in error is never connected: invalid_target for a
-   * stored ssh target the hub refuses (machines.ValidTarget),
-   * local_unsupported for the local machine where no agent runs
-   * (Windows). */
-  code?: string;
-  error?: string;
-  /** Why the machine build could not be deployed (platform_unsupported,
-   * cpu_unsupported, libs_missing, build_unavailable); the hub tries
-   * again. */
-  failure?: string;
-  /** What its dial is doing, while connecting. */
-  deploy?: MachineDeploy;
-  /** True while waiting to retry automatically after an error. */
-  retrying?: boolean;
-  /** True when the user interrupted connecting or automatic retries. */
-  stopped?: boolean;
-  platform?: string;
-  info?: AgentInfo;
-  hc?: MachineHC;
-  updated_at: number;
-}
-
-/** Printable ASCII a target may hold besides letters and digits. */
-const targetPunct = new Set('#%+,-./:=@[]^_~');
-
-/** Whether an ssh target is one the hub takes (machines.ValidTarget; the
- * vectors of spec/vectors/machines/targets.json): at most 255 bytes of
- * UTF-8, not starting with "-", of ASCII letters, digits and
- * # % + , - . / : = @ [ ] ^ _ ~ and Unicode letters, marks and numbers. */
-export function validTarget(t: string): boolean {
-  if (!t || t.startsWith('-') || new TextEncoder().encode(t).length > 255) return false;
-  for (const ch of t) {
-    const c = ch.codePointAt(0)!;
-    if (c < 0x80) {
-      if (!/[A-Za-z0-9]/.test(ch) && !targetPunct.has(ch)) return false;
-    } else if (!/^[\p{L}\p{M}\p{N}]$/u.test(ch)) return false;
-  }
-  return true;
 }
 
 /** An agent's status change in a terminal of a machine's terminal core,
@@ -145,8 +115,8 @@ export const machineCodeText = (code: string): string => codeText(code, 'machine
 export const backendText = (code: string): string => codeText(code, 'backend');
 
 /** Human-readable label for a machine's connection status. */
-export function machineStatusLabel(m: Pick<MachineState, 'status' | 'stopped'>): string {
-  return m.status === 'error' && m.stopped ? t('machine.stopped') : t(`machine.${m.status}` as MessageKey);
+export function machineStatusLabel(m: Pick<MachineState, 'status' | 'recovery'>): string {
+  return isMachineStopped(m) ? t('machine.stopped') : t(`machine.${m.status}` as MessageKey);
 }
 
 /** What to do about a deployment failure (MachineState.failure). */

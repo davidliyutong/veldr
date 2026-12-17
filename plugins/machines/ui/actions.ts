@@ -39,8 +39,7 @@ function watchConnection(previous: LoginWatch, machine: MachineState | undefined
   if (!machine) return previous.kind === 'awaitingMachine' ? previous : { kind: 'finished' };
   if (machine.kind !== 'ssh' || machine.code || ('target' in previous && machine.target !== previous.target)) return { kind: 'finished' };
   if (machine.status === 'auth_required') return { kind: 'prompt' };
-  if (isAttempting(machine) && !machine.stopped)
-    return { kind: machine.status === 'connecting' ? 'connecting' : 'retrying', target: machine.target };
+  if (isAttempting(machine)) return { kind: machine.status === 'connecting' ? 'connecting' : 'retrying', target: machine.target };
   return { kind: 'finished' };
 }
 

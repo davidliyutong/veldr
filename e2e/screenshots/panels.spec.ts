@@ -49,7 +49,7 @@ test.describe('on the demo clock', () => {
   await panel.locator('input[type=password]').nth(0).fill(PASSPHRASE);
   await panel.locator('input[type=password]').nth(1).fill(PASSPHRASE);
   await panel.locator('.vault-gate button.primary').click();
-  await expect(panel.locator('[data-vault-gate="session"]')).toBeVisible();
+  await expect(panel.locator('[data-vault-gate="unlocked"]')).toBeVisible();
   for (const [name, value, description] of [
     ['HF_TOKEN', 'demo-only-not-a-token', 'Model registry on gpu-server'],
     ['DATABASE_URL', 'postgres://demo.invalid/nanogpt', 'Training metrics database'],
@@ -73,21 +73,21 @@ test.describe('on the demo clock', () => {
     async () => {
       const shown = app.locator('.pane .vault');
       const gate = shown.locator('[data-vault-gate="locked"]');
-      const session = shown.locator('[data-vault-gate="session"]');
+      const unlocked = shown.locator('[data-vault-gate="unlocked"]');
       // After the language's reload the pane draws its vault's state some
       // moments later: locked (the gate's bar) or unlocked, never neither.
-      await expect(gate.or(session).first()).toBeVisible();
+      await expect(gate.or(unlocked).first()).toBeVisible();
       if (await gate.isVisible()) {
         await gate.locator('input[type=password]').fill(PASSPHRASE);
         await gate.locator('button.primary').click();
       }
-      await expect(session).toBeVisible();
+      await expect(unlocked).toBeVisible();
       await expect(gate).toHaveCount(0);
       await expect(shown.locator('.vault-list')).toContainText('DATABASE_URL');
       await expect(shown.locator('.vault-list')).not.toContainText('demo-only-not-a-token');
     },
     true,
-    '.pane .vault [data-vault-gate="session"]',
+    '.pane .vault [data-vault-gate="unlocked"]',
   );
 });
 

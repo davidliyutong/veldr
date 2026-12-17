@@ -8,7 +8,14 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
-import { UploadDisconnected } from '@host/files';
+import {
+  fingerprintUploadBody,
+  remoteFile,
+  remoteFingerprint,
+  syncUploadFingerprint,
+  UploadCancelled,
+  UploadDisconnected,
+} from '@host/files';
 import { FakeUpload } from '@test/upload';
 import { answerConfirm } from '@test/dialog';
 import { readyMachine } from '@test/hub';
@@ -124,7 +131,7 @@ describe('an upload', () => {
     expect(FakeUpload.requests.map((r) => new URL(r.url, 'http://x').searchParams.get('name'))).toEqual(['a.png', 'c.png']);
   });
 
-  it('goes to the upload directory when the directory refuses it; a lost connection fails it', async () => {
+  it.each(['succeeds', 'fails'] as const)('goes to the upload directory when the directory refuses it, and %s there', async (outcome) => {
     const done = uploadFiles('ws2', [file('a.png', 1)], '/readonly');
     const lease = FakeUpload.requests[0].headers.get('X-Upload-Id');
     FakeUpload.requests[0].respond(403, { error: 'denied', message: 'agent fs.write: open /readonly/.tmp: permission denied' });
@@ -133,14 +140,21 @@ describe('an upload', () => {
     expect(FakeUpload.abortedLeases).toContain(lease);
     expect(FakeUpload.requests[1].headers.get('X-Upload-Id')).not.toBe(lease);
     expect(active()[0].dir).toBeUndefined();
-    FakeUpload.requests[1].fail();
-    expect(await done).toEqual([undefined]);
-    expect(FakeUpload.requests).toHaveLength(2);
-    expect(history()).toMatchObject([{ status: 'failed', error: 'The connection to the Hub was lost.' }]);
-    expect(toasts()).toEqual([
-      'Could not save into /readonly: Permission denied. Uploading to the upload folder instead.',
-      'Upload failed: The connection to the Hub was lost.',
-    ]);
+    const fallbackToast = 'Could not save into /readonly: Permission denied. Uploading to the upload folder instead.';
+    if (outcome === 'succeeds') {
+      FakeUpload.requests[1].respond(...ok('/home/u/uploads/a.png'));
+      expect(await done).toEqual(['/home/u/uploads/a.png']);
+      expect(FakeUpload.requests).toHaveLength(2);
+      expect(history()[0]).toMatchObject({ status: 'done', path: '/home/u/uploads/a.png' });
+      expect(toasts()).toEqual([fallbackToast]);
+    } else {
+      FakeUpload.requests[1].fail();
+      expect(await done).toEqual([undefined]);
+      expect(FakeUpload.requests).toHaveLength(2);
+      expect(history()).toMatchObject([{ status: 'failed', error: 'The connection to the Hub was lost.' }]);
+      expect(toasts()).toEqual([fallbackToast, 'Upload failed: The connection to the Hub was lost.']);
+      expect(useStore.getState().toasts.map((x) => x.kind)).toEqual(['error', 'error']);
+    }
   });
 
   it('says a failure by its code in the user’s language, the hub’s English only for a code without a text', async () => {
@@ -317,6 +331,68 @@ describe('the upload history', () => {
       status: 'failed',
       error: t('transfers.someFailed', { n: 1, total: 4, name: 'missing', error: 'missing source' }),
     });
+    expect(canResumeUpload(id)).toBe(false);
+  });
+
+  it('retries a partially failed folder across multiple interruptions without resending completed files, and restarts a same-length modified file', async () => {
+    let bBytes = new Uint8Array(20).fill(0x41);
+    const aFile = file('a.bin', 10);
+    const bFile = new File([bBytes], 'b.bin', { lastModified: 1_700_000_000_000 });
+    bFile.slice = (start, end) => new Blob([bBytes.subarray(start, end)]);
+    const cFile = file('c.bin', 15);
+    const calls: Array<{ index: number; offset?: number; uploadId?: string }> = [];
+    let bFail = true;
+    let cFail = true;
+
+    const first = await uploadPlaced('ws2', [
+      {
+        name: 'bundle',
+        dir: '/dest',
+        path: '/dest/bundle',
+        files: [aFile, bFile, cFile],
+        async send(index, o) {
+          calls.push({ index, offset: o.offset, uploadId: o.uploadId });
+          if (index === 0) return '/dest/bundle/a.bin';
+          if (index === 1 && bFail) {
+            o.onProgress?.(8);
+            FakeUpload.leases.set(o.uploadId!, { offset: 8, totalBytes: 20, leaseExpiresAt: Date.now() + 60_000 });
+            throw new UploadDisconnected();
+          }
+          if (index === 2 && cFail) {
+            o.onProgress?.(5);
+            FakeUpload.leases.set(o.uploadId!, { offset: 5, totalBytes: 15, leaseExpiresAt: Date.now() + 60_000 });
+            throw new UploadDisconnected();
+          }
+          return `/dest/bundle/${index}`;
+        },
+      },
+    ]);
+    expect(first).toEqual([undefined]);
+    const id = history()[0]!.id;
+    const oldBLease = calls[1]!.uploadId!;
+    expect(canResumeUpload(id)).toBe(true);
+
+    // Modify b.bin with the exact same length and lastModified before Retry 1.
+    bBytes = new Uint8Array(20).fill(0x42);
+    bFail = false;
+    expect(await resumeUpload(id)).toBeUndefined();
+    expect(canResumeUpload(id)).toBe(true);
+    expect(FakeUpload.abortedLeases).toContain(oldBLease);
+    expect(calls[2]).toMatchObject({ index: 1, offset: 0 });
+    expect(calls[2]!.uploadId).not.toBe(oldBLease);
+    expect(calls[3]).toMatchObject({ index: 2, offset: 0 });
+
+    // Retry 2 resumes c.bin from offset 5 without resending a.bin or b.bin.
+    cFail = false;
+    expect(await resumeUpload(id)).toBe('/dest/bundle');
+    expect(calls.map((c) => [c.index, c.offset])).toEqual([
+      [0, 0],
+      [1, 0],
+      [1, 0],
+      [2, 0],
+      [2, 5],
+    ]);
+    expect(history()[0]).toMatchObject({ id, status: 'done', path: '/dest/bundle', sent: 45, size: 45 });
     expect(canResumeUpload(id)).toBe(false);
   });
 
@@ -564,5 +640,324 @@ describe('the status bar’s transfers', () => {
     expect(history().map((x) => x.status)).toEqual(['cancelled', 'cancelled', 'cancelled']);
     await act(async () => FakeUpload.requests[1].respond(...ok('/up/later')));
     expect(await late).toEqual(['/up/later']);
+  });
+});
+
+describe('a folder as one upload', () => {
+  it('finishes a folder with its directory path and a single file with its send result', async () => {
+    const files = [file('a', 10), file('b', 20), file('c', 30)];
+    const folder = await uploadPlaced('ws2', [
+      {
+        name: 'dir',
+        dir: '/r',
+        files,
+        path: '/r/dir',
+        send: async (k) => `/r/dir/${files[k].name}`,
+      },
+    ]);
+    expect(folder).toEqual(['/r/dir']);
+    expect(history()[0]).toMatchObject({ name: 'dir', status: 'done', size: 60, path: '/r/dir' });
+
+    const single = await uploadPlaced('ws2', [
+      {
+        name: 'solo.txt',
+        dir: '/r',
+        files: [file('solo.txt', 5)],
+        send: async () => '/r/solo-1.txt',
+      },
+    ]);
+    expect(single).toEqual(['/r/solo-1.txt']);
+    expect(history()[0]).toMatchObject({ name: 'solo.txt', status: 'done', size: 5, path: '/r/solo-1.txt' });
+  });
+
+  it('adds up its files, fails once its files went, and stops when cancelled', async () => {
+    FakeUpload.reply = undefined;
+    const files = [file('a', 10), file('b', 20), file('c', 30)];
+    const sent: number[] = [];
+    let fail = 1;
+    const done = uploadPlaced('ws2', [
+      {
+        name: 'dir',
+        dir: '/r',
+        files,
+        path: '/r/dir',
+        send: async (k, o) => {
+          sent.push(k);
+          o.onProgress?.(files[k].size / 2);
+          if (k === fail) throw new Error('nope');
+          return `/r/dir/${files[k].name}`;
+        },
+      },
+    ]);
+    await done;
+    expect(sent).toEqual([0, 1, 2]);
+    const x = useTransfers.getState().history[0];
+    expect(x).toMatchObject({ name: 'dir', status: 'failed', size: 60, sent: 40 });
+    expect(x.error).toBe(t('transfers.someFailed', { n: 1, total: 3, name: 'b', error: 'nope' }));
+
+    // Cancelled: the files after it are not sent.
+    sent.length = 0;
+    fail = -1;
+    let id = '';
+    const second = uploadPlaced('ws2', [
+      {
+        name: 'dir2',
+        dir: '/r',
+        files,
+        send: (k, o) =>
+          new Promise((resolve, reject) => {
+            sent.push(k);
+            id = useTransfers.getState().active[0].id;
+            o.signal?.addEventListener('abort', () => reject(new UploadCancelled()));
+            if (k === 0) resolve('/r/dir2/a');
+          }),
+      },
+    ]);
+    for (let i = 0; i < 50 && sent.length < 2; i++) await new Promise((r) => setTimeout(r));
+    cancelUpload(id);
+    await second;
+    expect(sent).toEqual([0, 1]);
+    expect(useTransfers.getState().history[0]).toMatchObject({ name: 'dir2', status: 'cancelled' });
+  });
+});
+
+describe('another machine’s files', () => {
+  it('copies it on the hub with its upload id and source fingerprint', async () => {
+    const copies: Array<Record<string, unknown>> = [];
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (!url.endsWith('/copy-from')) throw new Error(`unexpected fetch ${url}`);
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      copies.push(body);
+      const stat = { name: body.name, size: 5, path: `${body.dir}/${body.name}` };
+      return new Response(`${JSON.stringify({ t: 'done', stat })}\n`, { headers: { 'Content-Type': 'application/x-ndjson' } });
+    });
+    try {
+      expect(await uploadFiles('ws2', [remoteFile('gpu', '/data/notes.md', 5, 'notes.md', 1700000000000)], '/home/u/proj')).toEqual([
+        '/home/u/proj/notes.md',
+      ]);
+      expect(copies).toEqual([
+        expect.objectContaining({
+          from: 'gpu',
+          path: '/data/notes.md',
+          dir: '/home/u/proj',
+          uploadId: expect.any(String),
+          sourceFingerprint: 'remote:gpu:/data/notes.md:5:1700000000000',
+        }),
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('gives each file of a placed upload its upload id and source fingerprint', async () => {
+    const seen: Array<{ uploadId?: string; sourceFingerprint?: string }> = [];
+    const files = [remoteFile('gpu', '/data/run/a.csv', 2), remoteFile('gpu', '/data/run/b.png', 3)];
+    expect(
+      await uploadPlaced('ws2', [
+        {
+          name: 'run',
+          dir: '/r',
+          path: '/r/run',
+          files,
+          send: async (k, o) => {
+            seen.push({ uploadId: o.uploadId, sourceFingerprint: o.sourceFingerprint });
+            return `/r/run/${files[k].name}`;
+          },
+        },
+      ]),
+    ).toEqual(['/r/run']);
+    expect(seen).toEqual([
+      { uploadId: expect.any(String), sourceFingerprint: 'remote:gpu:/data/run/a.csv:2' },
+      { uploadId: expect.any(String), sourceFingerprint: 'remote:gpu:/data/run/b.png:3' },
+    ]);
+  });
+
+  it('unifies remote file fingerprinting even when path is omitted', async () => {
+    const nameless = {
+      name: 'clip.png',
+      size: 12,
+      type: 'image/png',
+      machine: 'gpu',
+      mtime: 1700000000000,
+      open: async () => new Blob([new Uint8Array(12)]),
+    };
+    expect(remoteFingerprint(nameless)).toBe('remote:gpu:clip.png:12:1700000000000');
+    expect(syncUploadFingerprint(nameless)).toBe(remoteFingerprint(nameless));
+    expect(await fingerprintUploadBody(nameless)).toBe(remoteFingerprint(nameless));
+  });
+
+  it('restarts from byte 0 instead of splicing when page-relayed remote resume lacks direct copy-from', async () => {
+    let opened = 0;
+    const remote = {
+      name: 'legacy.bin',
+      size: 10,
+      type: '',
+      machine: 'gpu',
+      path: '/data/legacy.bin',
+      open: async () => {
+        opened++;
+        return new Blob([new Uint8Array(10).fill(0x41)]);
+      },
+    };
+    const requests: Array<{ url: string; offset: string | null; uploadId: string | null }> = [];
+    let attempt = 0;
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/copy-from')) return new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/plain' } });
+      if (init?.method === 'GET' && url.includes('/uploads/')) {
+        const id = decodeURIComponent(url.split('/uploads/')[1]!);
+        return Response.json({ uploadId: id, offset: 5, totalBytes: 10, leaseExpiresAt: Date.now() + 60_000 });
+      }
+      if (init?.method === 'DELETE' && url.includes('/uploads/')) return Response.json({ removed: true });
+      const headers = new Headers(init?.headers);
+      requests.push({ url, offset: headers.get('X-Upload-Offset'), uploadId: headers.get('X-Upload-Id') });
+      attempt++;
+      if (attempt === 1) throw new TypeError('network lost');
+      return Response.json({ name: 'legacy.bin', size: 10, path: '/dest/legacy.bin' });
+    });
+    try {
+      expect(await uploadFiles('ws2', [remote], '/dest')).toEqual([undefined]);
+      const id = history()[0]!.id;
+      expect(canResumeUpload(id)).toBe(true);
+      expect(opened).toBe(1);
+      // Resume queries offset=5 -> /copy-from 404 -> streamBody fails closed with upload_mismatch -> restarts from byte 0.
+      expect(await resumeUpload(id)).toBe('/dest/legacy.bin');
+      expect(opened).toBe(2);
+      expect(requests).toHaveLength(2);
+      expect(requests[1]!.offset).toBeNull();
+      expect(requests[1]!.uploadId).not.toBe(requests[0]!.uploadId);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('allows resume after reconnect to the same machine, but drops resume when destination or source machine is replaced', async () => {
+    const gpu = readyMachine('gpu', { label: 'gpu', target: 'host-gpu-1' });
+    const dst = readyMachine('ws2', { label: 'gpu box', target: 'host-dst-1' });
+    useStore.getState().setMachines([dst, gpu]);
+
+    // 1. Same destination disconnects and reconnects -> resume still allowed.
+    const first = uploadFiles('ws2', [file('a.bin', 8)], '/dest');
+    const firstReq = FakeUpload.requests[0]!;
+    firstReq.fail();
+    await first;
+    const id1 = history()[0]!.id;
+    expect(canResumeUpload(id1)).toBe(true);
+    useStore.getState().setMachines([{ ...dst, status: 'connecting' }, gpu]);
+    useStore.getState().setMachines([dst, gpu]);
+    expect(canResumeUpload(id1)).toBe(true);
+
+    // 2. Destination replaced with a different host reusing ID 'ws2' -> resume invalidated without DELETE to new host.
+    FakeUpload.abortedLeases.length = 0;
+    const replacedDst = readyMachine('ws2', { label: 'gpu box', target: 'host-dst-2' });
+    useStore.getState().setMachines([replacedDst, gpu]);
+    expect(canResumeUpload(id1)).toBe(false);
+    expect(await resumeUpload(id1)).toBeUndefined();
+    expect(FakeUpload.abortedLeases).toEqual([]);
+    expect(FakeUpload.requests).toHaveLength(1);
+
+    // 3. Cross-machine copy whose source machine 'gpu' is replaced -> resume invalidated.
+    const remote = remoteFile('gpu', '/data/model.bin', 10);
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).endsWith('/copy-from')) throw new TypeError('disconnected');
+      return new Response('{}');
+    });
+    try {
+      expect(await uploadFiles('ws2', [remote], '/dest')).toEqual([undefined]);
+      const id2 = history()[0]!.id;
+      expect(canResumeUpload(id2)).toBe(true);
+      useStore.getState().setMachines([replacedDst, readyMachine('gpu', { label: 'gpu', target: 'host-gpu-2' })]);
+      expect(canResumeUpload(id2)).toBe(false);
+      expect(await resumeUpload(id2)).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('cancels queued uploads when the destination or source machine is replaced before they start', async () => {
+    const dst = readyMachine('ws2', { label: 'gpu box', target: 'host-dst-1' });
+    const gpu = readyMachine('gpu', { label: 'gpu', target: 'host-gpu-1' });
+    useStore.getState().setMachines([dst, gpu]);
+
+    const done = uploadFiles('ws2', [file('a.bin', 4), file('b.bin', 4)], '/dest');
+    expect(FakeUpload.requests).toHaveLength(1);
+    expect(active().map((x) => [x.name, x.status])).toEqual([
+      ['a.bin', 'uploading'],
+      ['b.bin', 'queued'],
+    ]);
+
+    // Replace destination machine 'ws2' while a.bin is still in flight.
+    const replacedDst = readyMachine('ws2', { label: 'gpu box', target: 'host-dst-2' });
+    useStore.getState().setMachines([replacedDst, gpu]);
+    FakeUpload.reply = (url) => ok('/dest/' + new URL(url, 'http://x').searchParams.get('name'));
+    try {
+      FakeUpload.requests[0]!.respond(...ok('/dest/a.bin'));
+      expect(await done).toEqual(['/dest/a.bin', undefined]);
+    } finally {
+      FakeUpload.reply = undefined;
+    }
+    expect(FakeUpload.requests).toHaveLength(1);
+    expect(active()).toEqual([]);
+    expect(
+      history()
+        .slice(0, 2)
+        .map((x) => [x.name, x.status]),
+    ).toEqual([
+      ['b.bin', 'cancelled'],
+      ['a.bin', 'done'],
+    ]);
+
+    // Placed uploads queued behind an in-flight item bind source & destination at enqueue time.
+    const sent: string[] = [];
+    let releaseFirst!: () => void;
+    const firstDone = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const placed = uploadPlaced('ws2', [
+      {
+        name: 'first',
+        dir: '/dest',
+        files: [file('first.txt', 2)],
+        async send() {
+          sent.push('first');
+          await firstDone;
+          return '/dest/first.txt';
+        },
+      },
+      {
+        name: 'second',
+        dir: '/dest',
+        files: [remoteFile('gpu', '/data/second.txt', 3)],
+        async send() {
+          sent.push('second');
+          return '/dest/second.txt';
+        },
+      },
+    ]);
+    // Replace source machine 'gpu' while 'first' is in flight.
+    useStore.getState().setMachines([replacedDst, readyMachine('gpu', { label: 'gpu', target: 'host-gpu-2' })]);
+    releaseFirst();
+
+    expect(await placed).toEqual(['/dest/first.txt', undefined]);
+    expect(sent).toEqual(['first']);
+    expect(
+      history()
+        .slice(0, 2)
+        .map((x) => [x.name, x.status]),
+    ).toEqual([
+      ['second', 'cancelled'],
+      ['first', 'done'],
+    ]);
+
+    // Cancelling an in-flight upload after machine replacement does not send DELETE to the new host.
+    FakeUpload.abortedLeases.length = 0;
+    const inflight = uploadFiles('ws2', [file('c.bin', 4)], '/dest');
+    const cId = active()[0]!.id;
+    useStore.getState().setMachines([readyMachine('ws2', { label: 'gpu box', target: 'host-dst-3' })]);
+    cancelUpload(cId);
+    expect(await inflight).toEqual([undefined]);
+    expect(FakeUpload.abortedLeases).toEqual([]);
+    expect(history()[0]).toMatchObject({ name: 'c.bin', status: 'cancelled' });
   });
 });

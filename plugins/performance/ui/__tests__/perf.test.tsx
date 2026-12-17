@@ -12,7 +12,7 @@ vi.mock('@workspace/terminal/vt/pane', () => ({
   ],
 }));
 
-import { pageUsage } from '@host/metrics';
+import { pageUsage, recordFrameDuration, recordLongTask, resetPerfMetrics } from '@host/metrics';
 import { cpuShare, megabytes, percent, sample } from '../sample';
 import { Performance } from '../Performance';
 
@@ -73,5 +73,24 @@ describe('performance', () => {
     expect([...host.querySelectorAll('.perf-facts dd')].slice(0, 2).map((d) => d.textContent)).toEqual(['1', '2']);
     await act(async () => root.unmount());
     host.remove();
+  });
+
+  it('renders recorded long-task totals and frame timings', async () => {
+    resetPerfMetrics();
+    recordLongTask(60, 100);
+    recordLongTask(120, 300);
+    for (const dt of [8, 12, 16, 16.5, 22, 35, 60]) recordFrameDuration(dt);
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root: Root = createRoot(host);
+    try {
+      await act(async () => root.render(createElement(Performance)));
+      expect(host.textContent).toContain('180');
+      expect(host.textContent).toContain('60');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      resetPerfMetrics();
+    }
   });
 });

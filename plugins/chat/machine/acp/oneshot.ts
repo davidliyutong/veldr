@@ -11,6 +11,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { FileTooLarge, NotRegular, readRegularSync } from '../../../../backend/shared/host/regular.ts';
 import type { Logger } from '../../../../backend/shared/lib/log.ts';
+import { ExitController, type ExitReason } from '../../../../backend/shared/lib/process-lifecycle.ts';
 import type { ChatSpec } from '../../../../backend/shared/agents/kinds.ts';
 import { Fail } from '../../../../backend/kernel/fail.ts';
 import { AgentProcesses, type AgentProcess, type StopTiming } from '../agentproc.ts';
@@ -332,7 +333,7 @@ export function prepareAcpSandbox(o: {
       }
     }
 
-    let cleaned = false;
+    const cleanupLifecycle = new ExitController();
     return {
       mode: profile.mode,
       root,
@@ -341,9 +342,9 @@ export function prepareAcpSandbox(o: {
       env,
       fingerprint: verified.fingerprint,
       cleanup() {
-        if (cleaned) return;
-        cleaned = true;
-        rmSync(root, { recursive: true, force: true });
+        cleanupLifecycle.stopSync('stopped', () => {
+          rmSync(root, { recursive: true, force: true });
+        });
       },
     };
   } catch (e) {
@@ -438,34 +439,57 @@ interface WarmAcpWorker {
   readonly sandbox: AcpSandbox;
   readonly init: Obj;
   readonly supportsClose: boolean;
+  readonly lifecycle: ExitController;
   onNotification?: (method: string, params: unknown) => void;
-  idleTimer?: ReturnType<typeof setTimeout>;
-  watchingExit?: boolean;
-  broken: boolean;
-  teardown?: Promise<void>;
+}
+
+interface IdleAcpEntry {
+  readonly worker: WarmAcpWorker;
+  readonly cancelIdle: () => void;
 }
 
 function workerPoolKey(argv: readonly string[], fingerprint: string): string {
   return `${JSON.stringify(argv)}\0${fingerprint}`;
 }
 
-async function destroyWorker(w: WarmAcpWorker): Promise<void> {
-  if (w.teardown) return w.teardown;
-  w.broken = true;
+function destroyWorker(w: WarmAcpWorker, reason: ExitReason = 'stopped'): Promise<void> {
   w.onNotification = undefined;
-  if (w.idleTimer) {
-    clearTimeout(w.idleTimer);
-    w.idleTimer = undefined;
-  }
-  w.teardown = (async () => {
+  return w.lifecycle.stop(reason, async () => {
     try {
       w.conn.close();
       await w.proc.stop(ACP_ONESHOT_TIMING).catch(() => {});
     } finally {
       w.sandbox.cleanup();
     }
-  })();
-  return w.teardown;
+  });
+}
+
+function classifyAcpError(
+  e: unknown,
+  opts: {
+    agent: string;
+    proc?: AgentProcess;
+    callerSignal: AbortSignal;
+    signal?: AbortSignal;
+    timeoutMessage?: string;
+  },
+): unknown {
+  if (opts.callerSignal.aborted) return e;
+  if (opts.timeoutMessage && ((opts.signal && opts.signal.aborted) || e instanceof TimeoutError)) {
+    return new Fail('timeout', 504, opts.timeoutMessage);
+  }
+  if (e instanceof Fail) return e;
+  // The agent's error answer: the protocol's code says a sign-in is
+  // needed (as the chat adapter reads it: acp/session.ts callError);
+  // ACP has none for a usage limit, whose text the agent's message is.
+  if (e instanceof RequestError) {
+    return oneshotFail(e.code === RpcCode.AuthRequired ? OneshotCode.AuthRequired : OneshotCode.ProviderError, opts.agent, acpSaid(e));
+  }
+  // The agent ended: its last words on its standard error.
+  if (e instanceof ClosedError && opts.proc) {
+    return oneshotFail(OneshotCode.ProviderError, opts.agent, stderrSaid(opts.proc.stderr()), e.message);
+  }
+  return oneshotFail(OneshotCode.ProviderError, opts.agent, (e as Error).message);
 }
 
 async function spawnInitializedWorker(o: {
@@ -532,21 +556,14 @@ async function spawnInitializedWorker(o: {
       sandbox,
       init: isObj(init) ? init : {},
       supportsClose,
-      broken: false,
+      lifecycle: new ExitController(),
     };
     return holder;
   } catch (e) {
     conn?.close();
     if (proc) await proc.stop(ACP_ONESHOT_TIMING).catch(() => {});
     sandbox.cleanup();
-    if (o.signal.aborted) throw e;
-    if (e instanceof Fail) throw e;
-    const agent = `acp(${o.kind})`;
-    if (e instanceof RequestError) {
-      throw oneshotFail(e.code === RpcCode.AuthRequired ? OneshotCode.AuthRequired : OneshotCode.ProviderError, agent, acpSaid(e));
-    }
-    if (e instanceof ClosedError && proc) throw oneshotFail(OneshotCode.ProviderError, agent, stderrSaid(proc.stderr()), e.message);
-    throw oneshotFail(OneshotCode.ProviderError, agent, (e as Error).message);
+    throw classifyAcpError(e, { agent: `acp(${o.kind})`, proc, callerSignal: o.signal });
   }
 }
 
@@ -562,13 +579,18 @@ export interface AcpWarmPoolOptions {
  *  - Tears down every pooled process and cleans up every 0700 ephemeral home on `close()`. */
 export class AcpWarmPool {
   readonly idleTimeoutMs: number;
-  private readonly idle = new Map<string, WarmAcpWorker>();
+  private readonly idle = new Map<string, IdleAcpEntry>();
   private readonly active = new Set<WarmAcpWorker>();
+  private readonly starting = new Set<Promise<unknown>>();
   private readonly pendingTeardowns = new Set<Promise<void>>();
-  private closed = false;
+  private readonly lifecycle = new ExitController();
 
   constructor(o: AcpWarmPoolOptions = {}) {
     this.idleTimeoutMs = o.idleTimeoutMs ?? DEFAULT_WARM_IDLE_MS;
+  }
+
+  private closedError(): Fail {
+    return new Fail('cancelled', 499, 'ACP warm pool is closed');
   }
 
   /** Number of currently parked idle warm processes (at most 1 per kind). */
@@ -581,12 +603,20 @@ export class AcpWarmPool {
     return this.idle.has(kind);
   }
 
-  private trackTeardown(w: WarmAcpWorker): Promise<void> {
-    const p = destroyWorker(w).finally(() => {
+  private trackTeardown(w: WarmAcpWorker, reason: ExitReason): Promise<void> {
+    const p = destroyWorker(w, reason).finally(() => {
       this.pendingTeardowns.delete(p);
     });
     this.pendingTeardowns.add(p);
     return p;
+  }
+
+  private evictIdleWorker(w: WarmAcpWorker, reason: ExitReason): void {
+    const entry = this.idle.get(w.kind);
+    if (!entry || entry.worker !== w) return;
+    this.idle.delete(w.kind);
+    entry.cancelIdle();
+    void this.trackTeardown(w, reason);
   }
 
   /** Acquires an initialized worker for `kind` (reusing the parked warm worker if
@@ -603,6 +633,7 @@ export class AcpWarmPool {
     signal: AbortSignal;
   }): Promise<WarmAcpWorker> {
     o.signal.throwIfAborted();
+    if (!this.lifecycle.running) throw this.closedError();
     // Always re-verify credentials first so logout / symlink tampering / token refresh
     // immediately invalidates any parked worker without reusing stale auth.
     let verified: VerifiedCredentials;
@@ -617,81 +648,104 @@ export class AcpWarmPool {
     const parked = this.idle.get(o.kind);
     if (parked) {
       this.idle.delete(o.kind);
-      if (parked.idleTimer) {
-        clearTimeout(parked.idleTimer);
-        parked.idleTimer = undefined;
+      parked.cancelIdle();
+      const { worker } = parked;
+      if (this.lifecycle.running && worker.lifecycle.running && !worker.conn.ended && !worker.proc.gone && worker.poolKey === wantKey) {
+        this.active.add(worker);
+        return worker;
       }
-      if (!this.closed && !parked.broken && !parked.conn.ended && !parked.proc.gone && parked.poolKey === wantKey) {
-        this.active.add(parked);
-        return parked;
-      }
-      await this.trackTeardown(parked);
+      await this.trackTeardown(worker, 'stopped');
+      if (!this.lifecycle.running) throw this.closedError();
     }
 
-    const fresh = await spawnInitializedWorker({ ...o, verified });
-    if (this.closed) {
-      await this.trackTeardown(fresh);
-      throw new Fail('cancelled', 499, 'ACP warm pool is closed');
+    const ac = new AbortController();
+    const cancelOnClose = this.lifecycle.addDisposer(() => ac.abort());
+    const spawn = spawnInitializedWorker({ ...o, verified, signal: AbortSignal.any([o.signal, ac.signal]) });
+    this.starting.add(spawn);
+    let fresh: WarmAcpWorker;
+    try {
+      fresh = await spawn;
+    } catch (e) {
+      if (ac.signal.aborted && !o.signal.aborted) {
+        throw this.closedError();
+      }
+      throw e;
+    } finally {
+      this.starting.delete(spawn);
+      cancelOnClose();
     }
+    if (!this.lifecycle.running) {
+      await this.trackTeardown(fresh, 'stopped');
+      throw this.closedError();
+    }
+    // Watch unexpected exit once per pooled worker so a parked process that dies
+    // on its own is evicted and its sandbox cleaned up immediately.
+    const onUnexpectedExit = () => this.evictIdleWorker(fresh, 'exited');
+    void fresh.conn.closed.then(onUnexpectedExit, onUnexpectedExit);
+    void fresh.proc.exited.then(onUnexpectedExit, onUnexpectedExit);
     this.active.add(fresh);
     return fresh;
   }
 
   /** Releases a checked-out worker: parks it (at most 1 idle per kind) if healthy
    * and pooling is active; otherwise tears it down immediately. */
-  async release(w: WarmAcpWorker, healthy: boolean): Promise<void> {
+  async release(w: WarmAcpWorker, healthy: boolean, reason: ExitReason = 'stopped'): Promise<void> {
     this.active.delete(w);
     w.onNotification = undefined;
     const canPark =
-      healthy && !this.closed && this.idleTimeoutMs > 0 && !w.broken && !w.conn.ended && !w.proc.gone && !this.idle.has(w.kind);
+      healthy &&
+      this.lifecycle.running &&
+      this.idleTimeoutMs > 0 &&
+      w.lifecycle.running &&
+      !w.conn.ended &&
+      !w.proc.gone &&
+      !this.idle.has(w.kind);
 
     if (!canPark) {
-      await this.trackTeardown(w);
+      await this.trackTeardown(w, reason);
       return;
     }
 
-    this.idle.set(w.kind, w);
-    const evictIfSame = () => {
-      if (this.idle.get(w.kind) !== w) return;
-      this.idle.delete(w.kind);
-      void this.trackTeardown(w);
-    };
-
-    const timer = setTimeout(evictIfSame, this.idleTimeoutMs);
-    timer.unref?.();
-    w.idleTimer = timer;
-
-    // Immediately drop & clean up if the parked process dies on its own (attached once per worker).
-    if (!w.watchingExit) {
-      w.watchingExit = true;
-      void w.conn.closed.then(evictIfSame, evictIfSame);
-      void w.proc.exited.then(evictIfSame, evictIfSame);
-    }
+    const cancelIdle = w.lifecycle.setTimeout(() => this.evictIdleWorker(w, 'timeout'), this.idleTimeoutMs, { unref: true });
+    this.idle.set(w.kind, { worker: w, cancelIdle });
   }
 
   /** Evicts and tears down the parked idle worker for `kind` (or all kinds if omitted). */
   async evict(kind?: string): Promise<void> {
     const victims: WarmAcpWorker[] = [];
     if (kind !== undefined) {
-      const w = this.idle.get(kind);
-      if (w) {
+      const entry = this.idle.get(kind);
+      if (entry) {
         this.idle.delete(kind);
-        victims.push(w);
+        entry.cancelIdle();
+        victims.push(entry.worker);
       }
     } else {
-      for (const w of this.idle.values()) victims.push(w);
+      for (const entry of this.idle.values()) {
+        entry.cancelIdle();
+        victims.push(entry.worker);
+      }
       this.idle.clear();
     }
-    await Promise.allSettled(victims.map((w) => this.trackTeardown(w)));
+    await Promise.allSettled(victims.map((w) => this.trackTeardown(w, 'stopped')));
   }
 
-  /** Tears down all idle and active pooled processes and removes all ephemeral homes. */
+  /** Tears down all idle, active, and starting pooled processes and removes all ephemeral homes. */
   async close(): Promise<void> {
-    this.closed = true;
-    const victims: WarmAcpWorker[] = [...this.idle.values(), ...this.active.values()];
-    this.idle.clear();
-    this.active.clear();
-    await Promise.allSettled([...victims.map((w) => this.trackTeardown(w)), ...this.pendingTeardowns]);
+    await this.lifecycle.stop('stopped', async () => {
+      const victims: WarmAcpWorker[] = [];
+      for (const entry of this.idle.values()) {
+        entry.cancelIdle();
+        victims.push(entry.worker);
+      }
+      this.idle.clear();
+      for (const w of this.active) victims.push(w);
+      this.active.clear();
+      await Promise.allSettled([...victims.map((w) => this.trackTeardown(w, 'stopped')), ...this.starting, ...this.pendingTeardowns]);
+    });
+    if (this.pendingTeardowns.size > 0) {
+      await Promise.allSettled([...this.pendingTeardowns]);
+    }
   }
 }
 
@@ -710,11 +764,75 @@ async function acquireWorker(
   return { worker, pooled: false };
 }
 
-async function releaseWorker(pool: AcpWarmPool | undefined, worker: WarmAcpWorker, pooled: boolean, healthy: boolean): Promise<void> {
+async function releaseWorker(
+  pool: AcpWarmPool | undefined,
+  worker: WarmAcpWorker,
+  pooled: boolean,
+  healthy: boolean,
+  reason: ExitReason,
+): Promise<void> {
   if (pooled && pool) {
-    await pool.release(worker, healthy);
+    await pool.release(worker, healthy, reason);
   } else {
-    await destroyWorker(worker);
+    await destroyWorker(worker, reason);
+  }
+}
+
+async function withAcpSession<T>(
+  req: Pick<AcpOneshotRequest, 'kind' | 'argv' | 'spec' | 'userEnv' | 'procs' | 'client' | 'scratchRoot' | 'pool' | 'logger'>,
+  opts: {
+    agent: string;
+    cwdPrefix: string;
+    callerSignal: AbortSignal;
+    signal: AbortSignal;
+    timeoutMessage?: string;
+  },
+  run: (ctx: { worker: WarmAcpWorker; sessionCwd: string; setSessionId: (id: string) => void }) => Promise<T>,
+): Promise<T> {
+  opts.callerSignal.throwIfAborted();
+  let worker: WarmAcpWorker | undefined;
+  let pooled = false;
+  let sessionCwd: string | undefined;
+  let sessionId = '';
+  let healthy = false;
+
+  try {
+    const acquired = await acquireWorker(req, opts.signal);
+    worker = acquired.worker;
+    pooled = acquired.pooled;
+    sessionCwd = makeScratchDir(opts.cwdPrefix, req.scratchRoot);
+    const result = await run({
+      worker,
+      sessionCwd,
+      setSessionId(id: string) {
+        sessionId = id;
+      },
+    });
+    healthy = true;
+    return result;
+  } catch (e) {
+    healthy = false;
+    throw classifyAcpError(e, {
+      agent: opts.agent,
+      proc: worker?.proc,
+      callerSignal: opts.callerSignal,
+      signal: opts.signal,
+      timeoutMessage: opts.timeoutMessage,
+    });
+  } finally {
+    if (worker) {
+      worker.onNotification = undefined;
+      if (sessionId && worker.supportsClose && !worker.conn.ended && !opts.signal.aborted) {
+        try {
+          await worker.conn.call('session/close', { sessionId }, { ms: 2_000 });
+        } catch {
+          healthy = false;
+        }
+      }
+      const exitReason: ExitReason = opts.callerSignal.aborted ? 'aborted' : opts.signal.aborted ? 'timeout' : 'stopped';
+      await releaseWorker(req.pool, worker, pooled, healthy && !opts.signal.aborted, exitReason);
+    }
+    if (sessionCwd) rmSync(sessionCwd, { recursive: true, force: true });
   }
 }
 
@@ -735,181 +853,117 @@ async function selectPlanMode(conn: Conn, sessionId: string, created: Obj, signa
 }
 
 export async function runAcpOneshot(req: AcpOneshotRequest): Promise<AcpOneshotResult> {
-  req.signal.throwIfAborted();
   const agent = `acp(${req.kind})`;
-  let worker: WarmAcpWorker | undefined;
-  let pooled = false;
-  let sessionCwd: string | undefined;
-  const chunks: string[] = [];
-  let sessionId = '';
-  let healthy = false;
+  return withAcpSession(
+    req,
+    { agent, cwdPrefix: 'ai-acp-sess-', callerSignal: req.signal, signal: req.signal },
+    async ({ worker, sessionCwd, setSessionId }) => {
+      const chunks: string[] = [];
+      let sessionId = '';
+      let activeModel = '';
+      worker.onNotification = (method, params) => {
+        if (method !== 'session/update') return;
+        const piece = extractUpdateText(params, sessionId || undefined);
+        if (piece) chunks.push(piece);
+        if (isObj(params) && (!sessionId || params.sessionId === sessionId) && isObj(params.update)) {
+          if (params.update.sessionUpdate === 'config_option_update') {
+            const cfg = configOptions(params.update.configOptions);
+            const m = cfg ? optionOf(cfg, 'model') : undefined;
+            if (m?.currentValue) activeModel = m.currentValue;
+          }
+        }
+      };
 
-  try {
-    const acquired = await acquireWorker(req, req.signal);
-    worker = acquired.worker;
-    pooled = acquired.pooled;
-    sessionCwd = makeScratchDir('ai-acp-sess-', req.scratchRoot);
+      const created = (await worker.conn.call(
+        'session/new',
+        {
+          cwd: sessionCwd,
+          mcpServers: [],
+          ...(req.spec.newSessionMeta ? { _meta: req.spec.newSessionMeta } : {}),
+        },
+        { signal: req.signal },
+      )) as Obj;
 
-    let activeModel = '';
-    worker.onNotification = (method, params) => {
-      if (method !== 'session/update') return;
-      const piece = extractUpdateText(params, sessionId || undefined);
-      if (piece) chunks.push(piece);
-      if (isObj(params) && (!sessionId || params.sessionId === sessionId) && isObj(params.update)) {
-        if (params.update.sessionUpdate === 'config_option_update') {
-          const cfg = configOptions(params.update.configOptions);
-          const m = cfg ? optionOf(cfg, 'model') : undefined;
-          if (m?.currentValue) activeModel = m.currentValue;
+      sessionId = str(created.sessionId) ?? '';
+      setSessionId(sessionId);
+      if (!sessionId) throw oneshotFail(OneshotCode.ProviderError, agent, '', 'empty sessionId');
+
+      const { modelId: defaultModel, configId: modelConfigId } = currentModelOf(created);
+      if (defaultModel && !activeModel) activeModel = defaultModel;
+
+      await selectPlanMode(worker.conn, sessionId, created, req.signal);
+
+      if (req.model && req.model !== activeModel) {
+        const setRes = await worker.conn
+          .call('session/set_config_option', { sessionId, configId: modelConfigId, value: req.model }, { signal: req.signal })
+          .catch(() => undefined);
+        if (setRes !== undefined) {
+          const updated = isObj(setRes) ? configOptions(setRes.configOptions) : null;
+          const updatedModel = updated ? optionOf(updated, 'model')?.currentValue : undefined;
+          activeModel = updatedModel || req.model;
         }
       }
-    };
 
-    const created = (await worker.conn.call(
-      'session/new',
-      {
-        cwd: sessionCwd,
-        mcpServers: [],
-        ...(req.spec.newSessionMeta ? { _meta: req.spec.newSessionMeta } : {}),
-      },
-      { signal: req.signal },
-    )) as Obj;
+      const promptRes = await worker.conn.call(
+        'session/prompt',
+        {
+          sessionId,
+          prompt: [{ type: 'text', text: buildOneshotPrompt(req) }],
+        },
+        { signal: req.signal },
+      );
 
-    sessionId = str(created.sessionId) ?? '';
-    if (!sessionId) throw oneshotFail(OneshotCode.ProviderError, agent, '', 'empty sessionId');
+      const rawText = chunks.join('').trim();
+      if (!rawText) throw oneshotFail(OneshotCode.ProviderError, agent, '', 'empty response');
 
-    const { modelId: defaultModel, configId: modelConfigId } = currentModelOf(created);
-    if (defaultModel && !activeModel) activeModel = defaultModel;
-
-    await selectPlanMode(worker.conn, sessionId, created, req.signal);
-
-    if (req.model && req.model !== activeModel) {
-      const setRes = await worker.conn
-        .call('session/set_config_option', { sessionId, configId: modelConfigId, value: req.model }, { signal: req.signal })
-        .catch(() => undefined);
-      if (setRes !== undefined) {
-        const updated = isObj(setRes) ? configOptions(setRes.configOptions) : null;
-        const updatedModel = updated ? optionOf(updated, 'model')?.currentValue : undefined;
-        activeModel = updatedModel || req.model;
-      }
-    }
-
-    const promptRes = await worker.conn.call(
-      'session/prompt',
-      {
-        sessionId,
-        prompt: [{ type: 'text', text: buildOneshotPrompt(req) }],
-      },
-      { signal: req.signal },
-    );
-
-    const rawText = chunks.join('').trim();
-    if (!rawText) throw oneshotFail(OneshotCode.ProviderError, agent, '', 'empty response');
-
-    let text = rawText;
-    if (req.jsonSchema) {
-      const extracted = extractAndValidateJson(rawText, req.jsonSchema);
-      if (!extracted) {
-        throw oneshotFail(OneshotCode.ProviderError, agent, '', 'response did not match required JSON schema');
-      }
-      text = extracted;
-    }
-
-    const usage = extractPromptUsage(promptRes);
-    const reportedModel = usage.modelId || activeModel || req.model || req.kind;
-    healthy = true;
-    return {
-      text,
-      model: reportedModel,
-      ...(usage.inputTokens !== undefined ? { inputTokens: usage.inputTokens } : {}),
-      ...(usage.outputTokens !== undefined ? { outputTokens: usage.outputTokens } : {}),
-    };
-  } catch (e) {
-    healthy = false;
-    if (req.signal.aborted) throw e;
-    if (e instanceof Fail) throw e;
-    // The agent's error answer: the protocol's code says a sign-in is
-    // needed (as the chat adapter reads it: acp/session.ts callError);
-    // ACP has none for a usage limit, whose text the agent's message is.
-    if (e instanceof RequestError) {
-      throw oneshotFail(e.code === RpcCode.AuthRequired ? OneshotCode.AuthRequired : OneshotCode.ProviderError, agent, acpSaid(e));
-    }
-    // The agent ended: its last words on its standard error.
-    if (e instanceof ClosedError && worker) {
-      throw oneshotFail(OneshotCode.ProviderError, agent, stderrSaid(worker.proc.stderr()), e.message);
-    }
-    throw oneshotFail(OneshotCode.ProviderError, agent, (e as Error).message);
-  } finally {
-    if (worker) {
-      worker.onNotification = undefined;
-      if (sessionId && worker.supportsClose && !worker.conn.ended && !req.signal.aborted) {
-        try {
-          await worker.conn.call('session/close', { sessionId }, { ms: 2_000 });
-        } catch {
-          healthy = false;
+      let text = rawText;
+      if (req.jsonSchema) {
+        const extracted = extractAndValidateJson(rawText, req.jsonSchema);
+        if (!extracted) {
+          throw oneshotFail(OneshotCode.ProviderError, agent, '', 'response did not match required JSON schema');
         }
+        text = extracted;
       }
-      await releaseWorker(req.pool, worker, pooled, healthy && !req.signal.aborted);
-    }
-    if (sessionCwd) rmSync(sessionCwd, { recursive: true, force: true });
-  }
+
+      const usage = extractPromptUsage(promptRes);
+      const reportedModel = usage.modelId || activeModel || req.model || req.kind;
+      return {
+        text,
+        model: reportedModel,
+        ...(usage.inputTokens !== undefined ? { inputTokens: usage.inputTokens } : {}),
+        ...(usage.outputTokens !== undefined ? { outputTokens: usage.outputTokens } : {}),
+      };
+    },
+  );
 }
 
 /** Queries available models from an ACP agent's `session/new` / `initialize`
  * metadata under the exact same isolation sandbox, without sending any prompt. */
 export async function listAcpModels(req: AcpModelsRequest): Promise<AcpModelInfo[]> {
   req.signal.throwIfAborted();
-  const agent = `acp(${req.kind}): models`;
   const signal = AbortSignal.any([req.signal, AbortSignal.timeout(MODELS_TIMEOUT_MS)]);
-  let worker: WarmAcpWorker | undefined;
-  let pooled = false;
-  let sessionCwd: string | undefined;
-  let sessionId = '';
-  let healthy = false;
+  return withAcpSession(
+    req,
+    {
+      agent: `acp(${req.kind}): models`,
+      cwdPrefix: 'ai-acp-models-',
+      callerSignal: req.signal,
+      signal,
+      timeoutMessage: `${req.kind}: no model list in time`,
+    },
+    async ({ worker, sessionCwd, setSessionId }) => {
+      const created = (await worker.conn.call(
+        'session/new',
+        {
+          cwd: sessionCwd,
+          mcpServers: [],
+          ...(req.spec.newSessionMeta ? { _meta: req.spec.newSessionMeta } : {}),
+        },
+        { signal },
+      )) as Obj;
 
-  try {
-    const acquired = await acquireWorker(req, signal);
-    worker = acquired.worker;
-    pooled = acquired.pooled;
-    sessionCwd = makeScratchDir('ai-acp-models-', req.scratchRoot);
-
-    const created = (await worker.conn.call(
-      'session/new',
-      {
-        cwd: sessionCwd,
-        mcpServers: [],
-        ...(req.spec.newSessionMeta ? { _meta: req.spec.newSessionMeta } : {}),
-      },
-      { signal },
-    )) as Obj;
-
-    sessionId = str(created.sessionId) ?? '';
-    const models = extractModelsFromMetadata(isObj(created) ? created : {}, worker.init);
-    healthy = true;
-    return models;
-  } catch (e) {
-    healthy = false;
-    if (req.signal.aborted) throw e;
-    if (signal.aborted || e instanceof TimeoutError) throw new Fail('timeout', 504, `${req.kind}: no model list in time`);
-    if (e instanceof Fail) throw e;
-    if (e instanceof RequestError) {
-      throw oneshotFail(e.code === RpcCode.AuthRequired ? OneshotCode.AuthRequired : OneshotCode.ProviderError, agent, acpSaid(e));
-    }
-    if (e instanceof ClosedError && worker) {
-      throw oneshotFail(OneshotCode.ProviderError, agent, stderrSaid(worker.proc.stderr()), e.message);
-    }
-    throw oneshotFail(OneshotCode.ProviderError, agent, (e as Error).message);
-  } finally {
-    if (worker) {
-      worker.onNotification = undefined;
-      if (sessionId && worker.supportsClose && !worker.conn.ended && !signal.aborted) {
-        try {
-          await worker.conn.call('session/close', { sessionId }, { ms: 2_000 });
-        } catch {
-          healthy = false;
-        }
-      }
-      await releaseWorker(req.pool, worker, pooled, healthy && !signal.aborted);
-    }
-    if (sessionCwd) rmSync(sessionCwd, { recursive: true, force: true });
-  }
+      setSessionId(str(created.sessionId) ?? '');
+      return extractModelsFromMetadata(isObj(created) ? created : {}, worker.init);
+    },
+  );
 }

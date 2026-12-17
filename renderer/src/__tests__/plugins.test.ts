@@ -79,7 +79,7 @@ import { followStandalonePage, isStandalonePage, matchStandaloneRoute, registerS
 import { activeNativeFocus, registerNativeFocusProvider } from '../platform/nativeFocus';
 import { dispatchUiEvent, onUiEvent, startUiChannel } from '../lib/uiChannel';
 import * as transport from '../host/transport';
-import { watchInspectionPanels, watchInspectionPlugins } from '../workbench/inspectionState';
+import { watchInspectionPanels, watchInspectionPlugins } from '../../../plugins/inspection/ui/inspectionState';
 import { initDebugHandle, registerDebugHandle } from '../platform/debugHandle';
 import { APP_SLUG } from '@workspace/client-core/brand';
 import * as L from '../core/layout';

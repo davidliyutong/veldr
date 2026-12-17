@@ -25,11 +25,13 @@ import {
   newUploadId,
   queryUploadLease,
   shellQuote,
+  syncUploadFingerprint,
   UploadCancelled,
   UploadDisconnected,
   uploadFile,
   uploadName,
 } from '@host/files';
+import { fileGeneration, onFileScopeChange } from '@host/mediaCache';
 import { useStore } from '@host/windowState';
 import { Speed, transferList } from './transferList';
 
@@ -61,7 +63,43 @@ export interface Transfer {
 
 // A same-id history row must never redirect the source retained by this window.
 const resumable = new Map<string, { entry: Transfer; resume: ResumableRecord }>();
+let unwatchScope: (() => void) | undefined;
 const AUTO_RESUME_DELAYS_MS = [1000, 2000, 4000] as const;
+
+interface MachineBinding {
+  readonly id: string;
+  readonly generation: number;
+  readonly listed: boolean;
+}
+
+function bindTransferTarget(m: string, sources: readonly UploadSource[]): MachineBinding[] {
+  const machines = useStore.getState().machines;
+  const ids = new Set<string>([m]);
+  for (const s of sources) {
+    if (isRemoteFile(s) && s.machine) ids.add(s.machine);
+  }
+  return [...ids].map((id) => ({ id, generation: fileGeneration(id), listed: !!machines[id] }));
+}
+
+function targetMatches(bindings: readonly MachineBinding[]): boolean {
+  const machines = useStore.getState().machines;
+  return bindings.every((b) => fileGeneration(b.id) === b.generation && (!b.listed || !!machines[b.id]));
+}
+
+function syncScopeWatch() {
+  if (!resumable.size) {
+    unwatchScope?.();
+    unwatchScope = undefined;
+    return;
+  }
+  unwatchScope ??= onFileScopeChange(() => {
+    for (const [id, owner] of [...resumable]) {
+      // Do not send DELETE to a replacement machine that reused the same ID.
+      if (!targetMatches(owner.resume.target)) resumable.delete(id);
+    }
+    syncScopeWatch();
+  });
+}
 
 const list = transferList<Transfer>(
   'uploads',
@@ -99,6 +137,7 @@ export const useTransfers = list.store;
 /** What a running or waiting upload needs besides its entry. */
 interface Live {
   ctl: AbortController;
+  target: readonly MachineBinding[];
   speed?: Speed;
   lease?: Lease;
   attempt?: symbol;
@@ -125,8 +164,16 @@ interface Lease {
   serverFingerprint?: string;
   hash?: Promise<string>;
 }
-type FileResume = { kind: 'file'; lease: Lease; source: UploadSource; dir?: string };
-type PlacedResume = { kind: 'placed'; lease: Lease; placed: PlacedUpload; index: number; done: number; failures?: FolderFailures };
+type FileResume = { kind: 'file'; lease: Lease; source: UploadSource; dir?: string; target: readonly MachineBinding[] };
+type PlacedResume = {
+  kind: 'placed';
+  lease: Lease;
+  placed: PlacedUpload;
+  index: number;
+  done: number;
+  failures?: FolderFailures;
+  target: readonly MachineBinding[];
+};
 type ResumableRecord = FileResume | PlacedResume;
 
 const find = list.find;
@@ -197,7 +244,10 @@ function end(id: string, outcome: Outcome) {
   live.delete(id);
   if (!x) return;
   const entry = finish(x, outcome, Date.now());
-  if (outcome.status === 'failed' && outcome.resume) resumable.set(id, { entry, resume: outcome.resume });
+  if (outcome.status === 'failed' && outcome.resume && targetMatches(outcome.resume.target)) {
+    resumable.set(id, { entry, resume: outcome.resume });
+    syncScopeWatch();
+  }
   list.archive(entry);
   if (outcome.status === 'failed')
     useStore.getState().toast(t('transfers.uploadFailed', { error: outcome.error }), showUploads(), undefined, 'error');
@@ -207,6 +257,7 @@ async function queue<T>(
   m: string,
   items: readonly T[],
   describe: (item: T) => Pick<Transfer, 'name' | 'size' | 'dir'>,
+  sources: (item: T) => readonly UploadSource[],
   send: (id: string, item: T) => Promise<string | undefined>,
 ) {
   const machine = useStore.getState().machines[m]?.label ?? m;
@@ -219,39 +270,39 @@ async function queue<T>(
     sent: 0,
     speed: 0,
   }));
-  for (const x of entries) live.set(x.id, { ctl: new AbortController() });
+  for (let k = 0; k < entries.length; k++) {
+    live.set(entries[k].id, { ctl: new AbortController(), target: bindTransferTarget(m, sources(items[k])) });
+  }
   list.add(entries);
   const out: Array<string | undefined> = [];
   for (let k = 0; k < items.length; k++) out.push(await send(entries[k].id, items[k]));
   return out;
 }
 
-function syncFingerprintOf(file: UploadSource): string {
-  if (!isRemoteFile(file)) return `v1:${file.size}:${typeof file.lastModified === 'number' ? file.lastModified : 0}`;
-  const mtimePart = typeof file.mtime === 'number' && Number.isFinite(file.mtime) ? `:${file.mtime}` : '';
-  return `remote:${file.machine ?? ''}:${file.path ?? ''}:${file.size}${mtimePart}`;
-}
-
 // Keep the original promise even if the request fails before hashing finishes.
 function startLease(base: string, source?: UploadSource): Lease {
   return source
-    ? { base, id: newUploadId(), serverFingerprint: syncFingerprintOf(source), hash: fingerprintUploadBody(source) }
+    ? { base, id: newUploadId(), serverFingerprint: syncUploadFingerprint(source), hash: fingerprintUploadBody(source) }
     : { base, id: newUploadId() };
 }
 
-function restart(lease: Lease) {
-  void abortUploadLease(lease.base, lease.id);
+function restartLease(lease: Lease, target: readonly MachineBinding[], source?: UploadSource) {
+  if (targetMatches(target)) void abortUploadLease(lease.base, lease.id);
   lease.id = newUploadId();
+  if (source) {
+    lease.serverFingerprint = syncUploadFingerprint(source);
+    lease.hash = fingerprintUploadBody(source);
+  }
 }
 
-async function resumeOffset(lease: Lease, source: UploadSource, signal: AbortSignal): Promise<number> {
+async function resumeOffset(lease: Lease, source: UploadSource, signal: AbortSignal, target: readonly MachineBinding[]): Promise<number> {
   if (!lease.hash) return 0;
   const previous = await lease.hash;
   const fresh = await fingerprintUploadBody(source);
   lease.hash = Promise.resolve(fresh);
+  if (!targetMatches(target)) throw new UploadCancelled();
   if (previous && previous !== fresh) {
-    restart(lease);
-    lease.serverFingerprint = syncFingerprintOf(source);
+    restartLease(lease, target, source);
     return 0;
   }
   const current = await queryUploadLease(lease.base, lease.id, signal);
@@ -262,11 +313,17 @@ async function runUpload(id: string, file: UploadSource, resume?: FileResume): P
   const x = find(id);
   const l = live.get(id);
   if (!x || !l) return undefined; // cancelled while waiting
+  const target = resume?.target ?? l.target;
+  if (!targetMatches(target)) {
+    end(id, { status: 'cancelled' });
+    return undefined;
+  }
   const lease = resume?.lease ?? startLease(`/api/m/${encodeURIComponent(x.m)}`, file);
   let activeDir = resume ? resume.dir : x.dir;
   let lastProgress = x.sent;
 
   const attempt = async (dir: string | undefined, offset: number) => {
+    if (!targetMatches(target)) throw new UploadCancelled();
     const current = beginAttempt(id, l);
     l.speed = new Speed(offset);
     l.lease = lease;
@@ -298,6 +355,7 @@ async function runUpload(id: string, file: UploadSource, resume?: FileResume): P
         if (
           e instanceof UploadCancelled ||
           e instanceof UploadDisconnected ||
+          !targetMatches(target) ||
           isRetryableUploadError(e) ||
           (e instanceof ApiError && e.code === 'no_space')
         ) {
@@ -306,7 +364,7 @@ async function runUpload(id: string, file: UploadSource, resume?: FileResume): P
         if (offset > 0) throw e;
         // Directory refused the file (e.g. denied / not_found): clear any partial
         // lease under activeDir and mint a fresh uploadId before falling back to uploadDir.
-        restart(lease);
+        restartLease(lease, target, file);
         activeDir = undefined;
         useStore.getState().toast(t('transfers.uploadDirFailed', { dir: x.dir!, error: errorText(e) }), showUploads(), undefined, 'error');
       }
@@ -320,17 +378,22 @@ async function runUpload(id: string, file: UploadSource, resume?: FileResume): P
   let offset = 0;
   let autoAttempt = 0;
   let mismatchRetried = false;
+  let offsetReconciled = false;
   for (;;) {
     try {
+      if (!targetMatches(target)) {
+        end(id, { status: 'cancelled' });
+        return undefined;
+      }
       if (needResolveOffset) {
-        offset = await resumeOffset(lease, file, l.ctl.signal);
+        offset = await resumeOffset(lease, file, l.ctl.signal, target);
         needResolveOffset = false;
       }
       const path = await runWithFallback(offset);
       end(id, { status: 'done', path });
       return path;
     } catch (e) {
-      if (e instanceof UploadCancelled || l.ctl.signal.aborted) {
+      if (e instanceof UploadCancelled || l.ctl.signal.aborted || !targetMatches(target)) {
         end(id, { status: 'cancelled' });
         return undefined;
       }
@@ -338,9 +401,15 @@ async function runUpload(id: string, file: UploadSource, resume?: FileResume): P
         // Server detected the source version changed (e.g. remote file edited
         // in place with the same size): discard stale partial lease and restart cleanly from 0.
         mismatchRetried = true;
-        restart(lease);
+        restartLease(lease, target, file);
         offset = 0;
         lastProgress = 0;
+        continue;
+      }
+      if (offset > 0 && !offsetReconciled && e instanceof ApiError && e.code === 'offset_mismatch') {
+        // Lease offset drifted (e.g. evicted or truncated between query and POST): reconcile once.
+        offsetReconciled = true;
+        needResolveOffset = true;
         continue;
       }
       const retryable = isRetryableUploadError(e);
@@ -362,7 +431,7 @@ async function runUpload(id: string, file: UploadSource, resume?: FileResume): P
         status: 'failed',
         error: errorText(e),
         sent: lastProgress,
-        resume: retryable ? { kind: 'file', lease, dir: activeDir, source: file } : undefined,
+        resume: retryable ? { kind: 'file', lease, dir: activeDir, source: file, target } : undefined,
       });
       return undefined;
     }
@@ -370,17 +439,34 @@ async function runUpload(id: string, file: UploadSource, resume?: FileResume): P
 }
 
 export function uploadFiles(m: string, files: readonly UploadSource[], dir?: string) {
-  return queue(m, files, (f) => ({ name: uploadName(f), size: f.size, dir }), runUpload);
+  return queue(
+    m,
+    files,
+    (f) => ({ name: uploadName(f), size: f.size, dir }),
+    (f) => [f],
+    runUpload,
+  );
 }
 
 export function uploadPlaced(m: string, items: PlacedUpload[]) {
-  return queue(m, items, (it) => ({ name: it.name, size: it.files.reduce((n, f) => n + f.size, 0), dir: it.dir }), runPlaced);
+  return queue(
+    m,
+    items,
+    (it) => ({ name: it.name, size: it.files.reduce((n, f) => n + f.size, 0), dir: it.dir }),
+    (it) => it.files.filter((f): f is UploadSource => f instanceof Blob || isRemoteFile(f as UploadSource)),
+    runPlaced,
+  );
 }
 
 async function runPlaced(id: string, it: PlacedUpload, resumeFrom?: PlacedResume): Promise<string | undefined> {
   const x = find(id);
   const l = live.get(id);
   if (!x || !l) return undefined; // cancelled while waiting
+  const target = resumeFrom?.target ?? l.target;
+  if (!targetMatches(target)) {
+    end(id, { status: 'cancelled' });
+    return undefined;
+  }
   const leaseBase = `/api/m/${encodeURIComponent(x.m)}/p/files`;
   const startIndex = resumeFrom?.index ?? 0;
   let done = resumeFrom?.done ?? 0;
@@ -393,17 +479,23 @@ async function runPlaced(id: string, it: PlacedUpload, resumeFrom?: PlacedResume
   let interrupted: { resume: PlacedResume; sent: number } | undefined;
 
   for (let k = startIndex; k < it.files.length; k++) {
+    if (!targetMatches(target)) {
+      end(id, { status: 'cancelled' });
+      return undefined;
+    }
     const f = it.files[k];
     const base = done;
     const resumed = k === startIndex ? resumeFrom : undefined;
     const source = f as UploadSource;
-    const lease = resumed?.lease ?? startLease(leaseBase, source instanceof Blob || isRemoteFile(source) ? source : undefined);
+    const hasBody = source instanceof Blob || isRemoteFile(source);
+    const lease = resumed?.lease ?? startLease(leaseBase, hasBody ? source : undefined);
     l.lease = lease;
     let fileSent = resumed ? Math.max(0, x.sent - base) : 0;
     try {
-      const offset = resumed && lease.hash ? await resumeOffset(lease, source, l.ctl.signal) : 0;
+      let offset = resumed && lease.hash ? await resumeOffset(lease, source, l.ctl.signal, target) : 0;
       if (resumed && lease.hash) fileSent = offset;
       const sendCurrent = (off: number) => {
+        if (!targetMatches(target)) throw new UploadCancelled();
         const current = beginAttempt(id, l);
         return it.send(k, {
           signal: l.ctl.signal,
@@ -426,16 +518,23 @@ async function runPlaced(id: string, it: PlacedUpload, resumeFrom?: PlacedResume
       try {
         last = await sendCurrent(offset);
       } catch (sendErr) {
+        if (!targetMatches(target)) throw new UploadCancelled();
         if (offset > 0 && sendErr instanceof ApiError && sendErr.code === 'upload_mismatch') {
-          restart(lease);
+          restartLease(lease, target, hasBody ? source : undefined);
+          offset = 0;
           fileSent = 0;
           last = await sendCurrent(0);
+        } else if (offset > 0 && lease.hash && sendErr instanceof ApiError && sendErr.code === 'offset_mismatch') {
+          offset = await resumeOffset(lease, source, l.ctl.signal, target);
+          fileSent = offset;
+          last = await sendCurrent(offset);
         } else {
           throw sendErr;
         }
       }
+      done += f.size;
     } catch (e) {
-      if (e instanceof UploadCancelled || l.ctl.signal.aborted) {
+      if (e instanceof UploadCancelled || l.ctl.signal.aborted || !targetMatches(target)) {
         end(id, { status: 'cancelled' });
         return undefined;
       }
@@ -443,20 +542,19 @@ async function runPlaced(id: string, it: PlacedUpload, resumeFrom?: PlacedResume
       failed = prior ? { ...prior, count: prior.count + 1 } : { count: 1, firstName: f.name, firstError: errorText(e) };
       if (isRetryableUploadError(e)) {
         interrupted = {
-          resume: { kind: 'placed', lease, placed: it, index: k, done: base, failures: prior },
+          resume: { kind: 'placed', lease, placed: it, index: k, done: base, failures: prior, target },
           sent: base + fileSent,
         };
         break;
       }
     }
-    done += f.size;
   }
   if (failed) {
     const error =
       it.files.length > 1
         ? t('transfers.someFailed', { n: failed.count, total: it.files.length, name: failed.firstName, error: failed.firstError })
         : failed.firstError;
-    end(id, { status: 'failed', error, sent: interrupted?.sent ?? x.sent, resume: interrupted?.resume });
+    end(id, { status: 'failed', error, sent: interrupted?.sent ?? done, resume: interrupted?.resume });
     return undefined;
   }
   const path = it.path ?? last;
@@ -464,18 +562,29 @@ async function runPlaced(id: string, it: PlacedUpload, resumeFrom?: PlacedResume
   return path;
 }
 
-/** Whether a failed upload still has an in-memory source handle and can be resumed. */
+/** Whether a failed upload still has an in-memory source handle for the same
+ * machine target(s) and can be resumed. */
 export function canResumeUpload(id: string): boolean {
-  return resumable.has(id);
+  const owner = resumable.get(id);
+  if (!owner) return false;
+  if (!targetMatches(owner.resume.target)) {
+    resumable.delete(id);
+    syncScopeWatch();
+    return false;
+  }
+  return true;
 }
 
 /** Resumes a failed upload from its server-persisted byte offset without
- * re-picking the file. Re-validates the local source fingerprint before slicing. */
+ * re-picking the file. Re-validates the local source fingerprint and target
+ * machine identity before slicing. */
 export async function resumeUpload(id: string): Promise<string | undefined> {
   const owner = resumable.get(id);
   if (!owner) return undefined;
-  const { entry: existing, resume: rec } = owner;
   resumable.delete(id);
+  syncScopeWatch();
+  if (!targetMatches(owner.resume.target)) return undefined;
+  const { entry: existing, resume: rec } = owner;
   list.forget(id);
   const restored: Transfer = {
     ...existing,
@@ -484,7 +593,7 @@ export async function resumeUpload(id: string): Promise<string | undefined> {
     ended: undefined,
     speed: 0,
   };
-  live.set(id, { ctl: new AbortController() });
+  live.set(id, { ctl: new AbortController(), target: rec.target });
   list.add([restored]);
   return rec.kind === 'file' ? runUpload(id, rec.source, rec) : runPlaced(id, rec.placed, rec);
 }
@@ -507,8 +616,9 @@ export function cancelUpload(id: string) {
   if (!x || !cancellable(x)) return;
   const l = live.get(id);
   l?.ctl.abort();
-  if (l?.lease) void abortUploadLease(l.lease.base, l.lease.id);
+  if (l?.lease && targetMatches(l.target)) void abortUploadLease(l.lease.base, l.lease.id);
   resumable.delete(id);
+  syncScopeWatch();
   // A running upload ends when its request does (runUpload).
   if (x.status === 'queued') end(id, { status: 'cancelled' });
 }
@@ -527,7 +637,8 @@ function releaseResume(id: string) {
   const rec = resumable.get(id)?.resume;
   if (rec) {
     resumable.delete(id);
-    void abortUploadLease(rec.lease.base, rec.lease.id);
+    syncScopeWatch();
+    if (targetMatches(rec.target)) void abortUploadLease(rec.lease.base, rec.lease.id);
   }
 }
 

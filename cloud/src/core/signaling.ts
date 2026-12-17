@@ -9,10 +9,10 @@ import {
 } from '../types';
 import { hmacBase64, randomId, randomToken, sha256Hex, timingSafeEqualString } from './crypto';
 import { getDeviceById } from './devices';
-import { getHubById } from './directory';
+import { getHubById, requireOwnedHub } from './directory';
 import { assertCloudSessionAuthorized, issueSessionLease, MAX_LEASE_TTL_MS } from './leases';
 import { assertRateLimit, resolveRateLimits } from './rateLimit';
-import { getUserById } from './users';
+import { requireActiveUserById } from './users';
 
 export const DEFAULT_TICKET_TTL_MS = 60_000;
 export const MAX_TICKET_TTL_MS = 120_000;
@@ -378,14 +378,8 @@ export async function issueSignalingTicket(
       requirePairing: input.requirePairing,
     });
   } else {
-    const user = await getUserById(ctx.db, input.accountId);
-    if (!user || user.status !== 'active') {
-      throw new CloudError(403, 'account_disabled', 'Account is disabled');
-    }
-    const hub = await getHubById(ctx.db, input.hubId);
-    if (!hub || hub.accountId !== input.accountId) {
-      throw new CloudError(404, 'hub_not_found', 'Hub not found');
-    }
+    await requireActiveUserById(ctx.db, input.accountId);
+    const hub = await requireOwnedHub(ctx.db, input.accountId, input.hubId);
     if (!hub.published) {
       throw new CloudError(403, 'hub_unpublished', 'Hub must be published before connecting to cloud signaling');
     }
@@ -438,10 +432,7 @@ export async function issueTurnCredentialsForAccount(
       deviceId: input.deviceId,
     });
   } else {
-    const hub = await getHubById(ctx.db, input.hubId);
-    if (!hub || hub.accountId !== input.accountId) {
-      throw new CloudError(404, 'hub_not_found', 'Hub not found');
-    }
+    const hub = await requireOwnedHub(ctx.db, input.accountId, input.hubId);
     if (!hub.published) {
       throw new CloudError(403, 'hub_unpublished', 'Hub is not published');
     }

@@ -72,7 +72,7 @@ function SiteSection({ settings, onSaved }: { settings: AdminSettings; onSaved(n
         </FormGrid>
         <FormActions>
           <ActionButton submit primary busy={busy} disabledReason={name.trim() ? undefined : { text: t('adminSettings.siteNameEmpty') }}>
-            {t('common.save')}
+            {t('ui.save')}
           </ActionButton>
         </FormActions>
       </form>
@@ -193,7 +193,7 @@ function OidcSection({ settings, onSaved }: { settings: AdminSettings; onSaved(n
             <code className="mono" data-redirect-uri="">
               {o.redirect_uri}
             </code>
-            <CopyButton text={o.redirect_uri} label={t('common.copy')} />
+            <CopyButton text={o.redirect_uri} label={t('ui.copy')} />
           </div>
           <span className="ui-field-description">{t('adminSettings.redirectUriHint')}</span>
         </div>
@@ -239,7 +239,7 @@ function OidcSection({ settings, onSaved }: { settings: AdminSettings; onSaved(n
                     setClientSecret('');
                   }}
                 >
-                  {clearSecret ? t('adminSettings.undoClearSecret') : t('adminSettings.clearSecret')}
+                  {clearSecret ? t('ui.undo') : t('adminSettings.clearSecret')}
                 </button>
               )
             }
@@ -317,7 +317,7 @@ function OidcSection({ settings, onSaved }: { settings: AdminSettings; onSaved(n
             {t('adminSettings.testDiscovery')}
           </ActionButton>
           <ActionButton submit primary busy={busy}>
-            {t('common.save')}
+            {t('ui.save')}
           </ActionButton>
         </FormActions>
       </form>

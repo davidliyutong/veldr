@@ -26,6 +26,9 @@ export interface UsageLineProps {
   /** Show focus-instructions input and confirmation before compacting
    * (chat.compactOptions; off by default so clicking compacts immediately). */
   compactOptions?: boolean;
+  /** Whether the Model Pricing plugin is enabled (defaults to true). When
+   * false, session cost is shown as Unknown instead of a currency amount. */
+  pricingEnabled?: boolean;
   /** Runs manual compaction, optionally with user focus instructions. */
   onCompact?(instructions?: string): Promise<void> | void;
 }
@@ -40,13 +43,15 @@ export function UsageLine({
   compactDisabledReason,
   compacting,
   compactOptions = false,
+  pricingEnabled = true,
   onCompact,
 }: UsageLineProps) {
   const pct = contextPercent(usage);
   const level = (p: number) => (p >= 90 ? 'high' : p >= 75 ? 'mid' : undefined);
   const interactive = !!(canCompact && onCompact);
   const stale = usage.stale === true;
-  const hasAny = pct !== undefined || usage.used > 0 || !!usage.cost || stale || (interactive && !!compacting);
+  const hasUsage = pct !== undefined || usage.used > 0;
+  const hasAny = hasUsage || !!usage.cost || stale || (interactive && !!compacting);
   if (!hasAny) return null;
 
   const n = stale ? 0 : pct !== undefined ? Math.round(pct) : undefined;
@@ -78,6 +83,8 @@ export function UsageLine({
             compactReady={!!compactReady}
             compactDisabledReason={compactDisabledReason}
             compactOptions={compactOptions}
+            pricingEnabled={pricingEnabled}
+            hasUsage={hasUsage}
             onCompact={onCompact}
           />
         )}
@@ -128,6 +135,8 @@ function UsageCard({
   compactReady,
   compactDisabledReason,
   compactOptions,
+  pricingEnabled,
+  hasUsage,
   onCompact,
 }: {
   card: HoverCardState;
@@ -140,11 +149,15 @@ function UsageCard({
   compactReady: boolean;
   compactDisabledReason?: string;
   compactOptions: boolean;
+  pricingEnabled: boolean;
+  hasUsage: boolean;
   onCompact?(instructions?: string): Promise<void> | void;
 }) {
   const [instructions, setInstructions] = useState('');
   // Asked for the options (the link pressed in a card the pointer opened).
   const [asking, setAsking] = useState(false);
+  const knownCost = pricingEnabled && usage.cost ? formatCost(usage.cost, locale) : undefined;
+  const showUnknownCost = !knownCost && (hasUsage || (!pricingEnabled && !!usage.cost));
   const runCompact = () => {
     const note = compactOptions ? instructions.trim() || undefined : undefined;
     card.close();
@@ -176,12 +189,16 @@ function UsageCard({
             <span>{t('conversation.context', { used: formatTokens(0), size: formatTokens(usage.size) })}</span>
           </div>
         )}
-        {usage.cost && (
+        {(knownCost || showUnknownCost) && (
           <div className="conv-ctx-row">
             <span>{t('conversation.usage.costLabel')}</span>
-            <Tooltip content={t('conversation.usage.costTitle')}>
-              <span className="conv-usage-cost">{formatCost(usage.cost, locale)}</span>
-            </Tooltip>
+            {knownCost ? (
+              <Tooltip content={t('conversation.usage.costTitle')}>
+                <span className="conv-usage-cost">{knownCost}</span>
+              </Tooltip>
+            ) : (
+              <span className="conv-usage-cost">{t('conversation.usage.costUnknown')}</span>
+            )}
           </div>
         )}
       </div>

@@ -9,7 +9,7 @@ import { SessionFrom } from '#shared/proto/agentproto/index.ts';
 import { resolvedRoot } from './claude.ts';
 import { LIMITS, Search, TIMING, clean, sameDir, uniq, type Found, type Info, type Proc, type ResolutionResult } from './common.ts';
 import { safeDbTarget, tableColumns, type SQLValue } from './sqlworker.ts';
-import { byStartTime } from './evidence.ts';
+import { byStartTime, firstArgvSession, hasArgvFlag } from './evidence.ts';
 import type { Resolver } from './sessions.ts';
 
 const MAX_RECENT_SESSIONS = 64;
@@ -24,25 +24,12 @@ const normMs = (v: number): number => (v > 0 && v < 1e12 ? v * 1000 : v);
 
 /** The session id named on OpenCode's command line (--session, -s); "" for none. */
 export function openCodeArgv(argv: readonly string[]): string {
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]!;
-    if (a === '--') break;
-    const next = argv[i + 1] ?? '';
-    let cand = '';
-    if (a === '--session' || a === '-s') cand = next;
-    else if (a.startsWith('--session=')) cand = a.slice('--session='.length);
-    if (validSessionIdFor('opencode', cand)) return cand;
-  }
-  return '';
+  return firstArgvSession(argv, { long: ['--session'], short: ['-s'] }, (c) => (validSessionIdFor('opencode', c) ? c : ''));
 }
 
 /** Whether OpenCode's command line continues a previous session without naming its id. */
 export function openCodeResumedArgv(argv: readonly string[]): boolean {
-  for (const a of argv) {
-    if (a === '--') break;
-    if (a === '--continue' || a === '-c') return true;
-  }
-  return false;
+  return hasArgvFlag(argv, ['--continue', '-c']);
 }
 
 /** Candidate OpenCode SQLite database paths for a process (process env if trusted,
@@ -164,8 +151,7 @@ export async function resolveOpenCodeStatus(r: Resolver, kind: string, p: Proc, 
 export async function openCodeStamp(r: Resolver, p: Proc, last: Found, out: string[]): Promise<void> {
   if (last.source === SessionFrom.Argv) return;
   for (const dbPath of await openCodeDbPaths(r, p.pid, p.cwd)) {
-    await r.stampFile(out, dbPath);
-    await r.stampFile(out, dbPath + '-wal');
+    await r.stampSqlite(out, dbPath);
   }
 }
 

@@ -345,12 +345,22 @@ export class TermModel {
       return;
     }
     if (!this.subscribed.has(m) || (msg.t !== 'backend' && this.store.backends.get(m)?.phase !== 'ready')) return;
-    // A restart may report the same pid and start time on an older core.
-    if (msg.t === 'event' && typeof msg.terminal === 'string' && ['restarted', 'removed', 'finished', 'lost'].includes(String(msg.type))) {
-      this.unwatch(m + '\n' + msg.terminal);
+    // A restart or replacement may report the same pid and start time on an older core.
+    const termEvent = msg.t === 'event' && typeof msg.terminal === 'string' ? String(msg.type) : undefined;
+    if (
+      termEvent &&
+      (termEvent === 'restarted' ||
+        termEvent === 'removed' ||
+        termEvent === 'finished' ||
+        termEvent === 'lost' ||
+        (termEvent === 'created' && this.store.terminal(m, msg.terminal as string) !== undefined))
+    ) {
+      const address = msg.terminal as string;
+      this.unwatch(m + '\n' + address);
       const session = this.session(m);
-      session?.resuming.delete(msg.terminal);
-      session?.replacements.delete(msg.terminal);
+      session?.bumpTerminal(address);
+      session?.resuming.delete(address);
+      session?.replacements.delete(address);
     }
     this.store.apply(msg);
     if (msg.t === 'backend') {
@@ -360,7 +370,7 @@ export class TermModel {
     this.trackPlaces(m, msg.t === 'event' && typeof msg.terminal === 'string' ? msg.terminal : undefined);
     if (msg.t === 'snapshot') {
       const session = this.beginSession(m);
-      session.refresh();
+      session.snapshot();
       this.clearClosings(m);
       this.clearAgentGone(m);
       for (const fn of [...(this.arrivals.get(m) ?? [])]) fn();
@@ -714,12 +724,16 @@ export class TermModel {
   }
 
   private guardRecord(m: string, address: string, started?: TerminalRecord) {
+    const session = this.session(m);
+    const epoch = session?.terminalEpoch(address) ?? 0;
     const original = this.terminal(m, address);
     const program = runningProgram(started) ?? runningProgram(original);
-    // Older records can omit the pid. Even a record replacement then
-    // requires a new decision.
-    return () =>
-      program ? this.sameProgram(m, address, program) : !!original && isLive(original) && this.terminal(m, address) === original;
+    // Older records can omit the pid, and restarts can reuse both pid and
+    // created_ms. Bind to the session's terminal epoch alongside the record.
+    return () => {
+      if (session && (this.session(m) !== session || session.terminalEpoch(address) !== epoch)) return false;
+      return program ? this.sameProgram(m, address, program) : !!original && isLive(original) && this.terminal(m, address) === original;
+    };
   }
 
   /** What a live terminal runs: its program's pid and, when the core says,

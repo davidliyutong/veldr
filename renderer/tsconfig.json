@@ -121,6 +121,7 @@
       "@host/windowMode": ["./src/platform/windowMode.ts"],
       "@host/windowState": ["./src/plugin-host/windowState.ts"],
       "@host/workspace": ["./src/plugin-host/workspace.ts"],
+      "@host/workspaceBanners": ["./src/workbench/workspaceBanners.ts"],
       "@host/writeContext": ["./src/plugin-host/writeContext.ts"],
       "@host/zoom": ["./src/core/zoom.ts"],
       "@test/console": ["./src/__tests__/consoleGuard.ts"],
@@ -129,11 +130,13 @@
       "@test/extended": ["./src/__tests__/extended.ts"],
       "@test/hover": ["./src/__tests__/hoverText.ts"],
       "@test/hub": ["./src/__tests__/fakeTerms.ts"],
+      "@test/layout": ["./src/__tests__/layoutFixtures.ts"],
       "@test/panel": ["./src/__tests__/inPanel.ts"],
       "@test/plugins": ["./src/__tests__/fixtures.ts"],
       "@test/preview": ["./src/__tests__/terminal/previewPane.ts"],
       "@test/providers": ["./src/__tests__/fakeProviders.ts"],
       "@test/settings": ["./src/__tests__/fakeSettings.ts"],
+      "@test/storage": ["./src/__tests__/editor/memoryStorage.ts"],
       "@test/teardown": ["./src/__tests__/teardown.ts"],
       "@test/transfers": ["./src/__tests__/transferFixture.ts"],
       "@test/upload": ["./src/__tests__/fakeUpload.ts"],
@@ -180,5 +183,5 @@
     "resolveJsonModule": true,
     "types": ["vite/client"]
   },
-  "include": ["src", "builtins.build.ts", "../plugins/*/ui/**/*.ts", "../plugins/*/ui/**/*.tsx"]
+  "include": ["src", "builtins.build.ts", "../plugins/*/ui/**/*.ts", "../plugins/*/ui/**/*.tsx", "../plugins/*/desktop/contract.ts"]
 }

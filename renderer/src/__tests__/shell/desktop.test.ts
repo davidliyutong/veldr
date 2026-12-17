@@ -10,7 +10,7 @@ import '../../commands/commands';
 import { useDialog } from '@workspace/ui/dialogState';
 import { useStore } from '../../state/store';
 import * as L from '../../core/layout';
-import { splitLayout as layout } from '../splitLayout';
+import { splitLayout as layout } from '../layoutFixtures';
 import { FakeHub, readyMachine, settle } from '../fakeTerms';
 import { resetClosed } from '../../workbench/closedPanes';
 import { act, createElement } from 'react';

@@ -83,7 +83,7 @@ describe('saved ssh secrets', () => {
     await reopened.unlock(PASS, WINDOW);
     expect((await reopened.sshSecrets('gpu', 'u@gpu')).map((e) => e.kind)).toEqual(['password']);
     expect(await reopened.sshSecrets('gpu', 'u@other')).toEqual([]);
-    await reopened.set('SAMPLE', { value: 'value', machines: [] });
+    await reopened.set('SAMPLE', { value: 'value' });
     expect(JSON.stringify(JSON.parse(readFileSync(path, 'utf8')).ssh) === original).toBe(true);
     await reopened.forgetMachine('gpu');
     expect(JSON.parse(readFileSync(path, 'utf8')).ssh).toBeUndefined();

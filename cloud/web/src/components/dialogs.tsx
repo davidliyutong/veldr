@@ -2,7 +2,7 @@
 // sheet at the screen's foot in the narrow one: styles/portal.css), played
 // in and out by the kit's Presence.
 import { useState, type FormEvent, type ReactNode } from 'react';
-import { Dialog } from '@workspace/ui/Dialog';
+import { ConfirmDialog as KitConfirmDialog, Dialog } from '@workspace/ui/Dialog';
 import { Presence } from '@workspace/ui/presence';
 import { ErrorState } from '@workspace/ui/States';
 import { useI18n } from '../i18n/index.tsx';
@@ -25,7 +25,7 @@ export function ConfirmDialog({ request, onClose }: { request: ConfirmRequest | 
 }
 
 function ConfirmFrame({ request, onClose }: { request: ConfirmRequest; onClose(): void }) {
-  const { t, errMsg } = useI18n();
+  const { errMsg } = useI18n();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const answer = async () => {
@@ -40,20 +40,17 @@ function ConfirmFrame({ request, onClose }: { request: ConfirmRequest; onClose()
     }
   };
   return (
-    <Dialog title={request.title} onCancel={() => !busy && onClose()} data-confirm="">
-      <div className="dialog-body">
-        {request.message}
-        {error != null && <ErrorState>{errMsg(error)}</ErrorState>}
-      </div>
-      <div className="dialog-actions">
-        <button type="button" onClick={onClose}>
-          {t('common.cancel')}
-        </button>
-        <ActionButton primary danger={request.danger ?? true} busy={busy} onPress={() => void answer()} data-answer="confirm">
-          {request.confirm}
-        </ActionButton>
-      </div>
-    </Dialog>
+    <KitConfirmDialog
+      title={request.title}
+      body={request.message}
+      confirm={request.confirm}
+      danger={request.danger ?? true}
+      busy={busy}
+      error={error != null ? <ErrorState>{errMsg(error)}</ErrorState> : undefined}
+      onConfirm={() => void answer()}
+      onCancel={onClose}
+      data-confirm=""
+    />
   );
 }
 
@@ -104,7 +101,7 @@ export function FormDialog({
           </div>
           <div className="dialog-actions">
             <button type="button" onClick={onClose}>
-              {t('common.cancel')}
+              {t('dialog.cancel')}
             </button>
             <ActionButton submit primary danger={danger} busy={busy} data-answer="submit">
               {submitLabel}

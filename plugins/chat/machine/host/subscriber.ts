@@ -7,6 +7,17 @@
 // while the queue fills), then what came since.
 import type { Socket } from 'node:net';
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
+import {
+  abortStream,
+  beginDrain,
+  canFlush,
+  canReceive,
+  completeDrain,
+  createStreamLifecycle,
+  isClosed,
+  isDraining,
+  type StreamLifecycle,
+} from '../../shared/stream-lifecycle.ts';
 import type { Journal } from './journal.ts';
 
 /** How far a connection may fall behind before it is closed, and how a
@@ -44,10 +55,7 @@ export class Subscriber {
   private queue: string[] = [];
   private queueHead = 0;
   private queued = 0;
-  /** Nothing more comes: run ends once all is written. */
-  private closing = false;
-  /** The connection was given up. */
-  private dead = false;
+  private lifecycle: StreamLifecycle = createStreamLifecycle();
   private wake: (() => void) | null = null;
   /** Something came since take began: run looks again before it waits. */
   private signaled = false;
@@ -67,7 +75,7 @@ export class Subscriber {
 
   /** Whether the connection was given up. */
   get gone(): boolean {
-    return this.dead;
+    return isClosed(this.lifecycle);
   }
 
   /** Queues a line (with its newline). False when that put the connection
@@ -75,7 +83,7 @@ export class Subscriber {
    * size is taken by a connection that waits for nothing else: one event may
    * be larger than the queue. */
   push(line: string, control = false): boolean {
-    if (this.dead || this.closing) return true;
+    if (!canReceive(this.lifecycle)) return true;
     if (this.paused && !control) return true;
     const n = Buffer.byteLength(line);
     const count = this.queue.length - this.queueHead;
@@ -96,20 +104,23 @@ export class Subscriber {
 
   /** Closes the connection once everything queued is written. */
   finish(): void {
-    this.closing = true;
+    const next = beginDrain(this.lifecycle);
+    if (!next.transitioned) return;
+    this.lifecycle = next.state;
     this.signal();
   }
 
   /** Closes the connection at once. */
   drop(): void {
-    this.dead = true;
+    const next = abortStream(this.lifecycle);
+    this.lifecycle = next.state;
     this.head = [];
     this.replay = null;
     this.queue = [];
     this.queueHead = 0;
     this.queued = 0;
     this.sock.destroy();
-    this.signal();
+    if (next.transitioned) this.signal();
   }
 
   private signal(): void {
@@ -126,7 +137,11 @@ export class Subscriber {
     try {
       for (;;) {
         const batch = await this.take();
-        if (batch === null) return;
+        if (batch === null) {
+          const drained = completeDrain(this.lifecycle);
+          if (drained.transitioned) this.lifecycle = drained.state;
+          return;
+        }
         if (batch === '') {
           if (!this.signaled) await new Promise<void>((r) => (this.wake = r));
           continue;
@@ -134,19 +149,22 @@ export class Subscriber {
         if (!(await this.write(batch))) return;
       }
     } finally {
-      if (!this.dead && this.closing) {
+      const closed = abortStream(this.lifecycle).state;
+      this.lifecycle = closed;
+      if (closed.reason === 'drained') {
         // What was written reaches the client before the end.
         this.sock.end();
         setTimeout(() => this.sock.destroy(), this.limits.writeMs).unref?.();
-      } else this.sock.destroy();
-      this.dead = true;
+      } else {
+        this.sock.destroy();
+      }
       this.resolveDone();
     }
   }
 
   private write(b: string): Promise<boolean> {
     return new Promise((resolve) => {
-      if (this.dead || this.sock.destroyed) return resolve(false);
+      if (!canFlush(this.lifecycle) || this.sock.destroyed) return resolve(false);
       const done = (ok: boolean) => {
         clearTimeout(timer);
         this.sock.off('drain', drained);
@@ -170,7 +188,7 @@ export class Subscriber {
    * to write, ever. */
   private async take(): Promise<string | null> {
     this.signaled = false;
-    if (this.dead) return null;
+    if (!canFlush(this.lifecycle)) return null;
     let buf = '';
     let n = 0;
     while (this.head.length > 0) {
@@ -191,7 +209,7 @@ export class Subscriber {
       } catch {
         page = null;
       }
-      if (this.dead) return null;
+      if (!canFlush(this.lifecycle)) return null;
       if (!page || page.lines.length === 0) this.replay = null;
       else {
         r.after = page.last;
@@ -215,6 +233,6 @@ export class Subscriber {
       this.queueHead = 0;
     }
     if (n > 0) return buf;
-    return this.closing ? null : '';
+    return isDraining(this.lifecycle) ? null : '';
   }
 }

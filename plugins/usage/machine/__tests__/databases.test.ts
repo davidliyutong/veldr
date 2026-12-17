@@ -38,8 +38,7 @@ import {
   readOpenCode,
 } from '../databases.ts';
 import { NO_ANSWER, SQLiteWorker } from '../sqlworker.ts';
-import { tierCost } from '../pricing.ts';
-import { lookupModelPriceEntry as modelPricing, selectPriceTier as tierOf } from '../../../../backend/shared/pricing/index.ts';
+import { lookupModelPriceEntry as modelPricing, selectPriceTier as tierOf, tierCost } from '../../../pricing/shared/index.ts';
 import { CostScanner, type CostOptions } from '../scan.ts';
 
 import { near, rowsBy } from '../../tests/fixtures/testdata/costs.ts';
@@ -222,9 +221,43 @@ describe('OpenCode', () => {
       const rows = rowsBy(await cost());
       expect(rows['opencode|kimi-k2.5|proj-c']!.cost).toBe(0.002);
       expect(rows['opencode|deepseek-v4-flash|proj-a']!.output).toBe(2 * 25 + 3 + 505);
+
+      // WAL checkpoint(RESTART) + same-size WAL rewrite with identical mtime restored must still invalidate cache!
+      w.exec('PRAGMA wal_checkpoint(RESTART)');
+      w.exec(`UPDATE message SET data = json_set(data, '$.tokens.output', 600) WHERE id = 'msg_a13'`);
+      const walSize = statSync(`${p}-wal`).size;
+      utimesSync(p, t, t);
+      utimesSync(`${p}-wal`, t, t);
+      utimesSync(`${p}-shm`, t, t);
+      const afterRestart = rowsBy(await cost());
+      expect(afterRestart['opencode|deepseek-v4-flash|proj-a']!.output).toBe(2 * 25 + 3 + 605);
+
+      // Second WAL commit after RESTART keeps -wal size & mtime identical; SHM + WAL active frame checksum must catch it.
+      w.exec(`UPDATE message SET data = json_set(data, '$.tokens.output', 700) WHERE id = 'msg_a13'`);
+      expect(statSync(`${p}-wal`).size).toBe(walSize);
+      utimesSync(p, t, t);
+      utimesSync(`${p}-wal`, t, t);
+      utimesSync(`${p}-shm`, t, t);
+      const afterSameWal = rowsBy(await cost());
+      expect(afterSameWal['opencode|deepseek-v4-flash|proj-a']!.output).toBe(2 * 25 + 3 + 705);
     } finally {
       w.close();
     }
+
+    // Same-size in-place main-DB UPDATE without WAL and with identical mtime restored must invalidate via SQLite change counter!
+    utimesSync(p, t, t);
+    const beforeInPlace = await cost();
+    const beforeSize = statSync(p).size;
+    expect(rowsBy(beforeInPlace)['opencode|deepseek-v4-flash|proj-a']!.output).toBe(2 * 25 + 3 + 705);
+    const w2 = new DatabaseSync(p);
+    try {
+      w2.exec(`UPDATE message SET data = json_set(data, '$.tokens.output', 800) WHERE id = 'msg_a13'`);
+    } finally {
+      w2.close();
+    }
+    expect(statSync(p).size).toBe(beforeSize);
+    utimesSync(p, t, t);
+    expect(rowsBy(await cost())['opencode|deepseek-v4-flash|proj-a']!.output).toBe(2 * 25 + 3 + 805);
   });
 
   test('without a log, read immutable: no lock, no file made', async () => {

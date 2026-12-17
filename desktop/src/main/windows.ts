@@ -84,7 +84,7 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     const win = previous?.win;
     if (targetHubId === state.mainHubId && win && !win.isDestroyed()) return true;
 
-    if (state.layoutScope?.session.bound) state.layoutScope.session.stop();
+    state.plugins?.emitMainHubSwitch(targetHubId);
     for (const entry of liveWindows(state)) if (entry.kind === 'detached') entry.win.destroy();
     const bounds = win && !win.isDestroyed() ? win.getBounds() : undefined;
     const maximized = win && !win.isDestroyed() && win.isMaximized();

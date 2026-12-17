@@ -27,6 +27,7 @@ import { posix } from 'node:path';
 import { entryMode, refusal, unpackTarGzSafe } from '#shared/artifacts/downloader.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
+import { subprocessProxyEnv } from '#shared/lib/proxy.ts';
 import { downloadURLRefusal, redactURLs, shownURL } from '#shared/lib/urls.ts';
 import { lastN, lookPath, run, runError } from './programs.ts';
 
@@ -146,12 +147,32 @@ export async function download(
     );
   }, 1000);
   try {
-    // curl -q first: no .curlrc; wget: an empty WGETRC, and GNU wget's
-    // --no-config where it has it (BusyBox's has neither file nor flag).
+    // curl -q first: no .curlrc; pin protocol & redirect protocol so an https://
+    // download can never downgrade to cleartext http:// on redirect.
+    // wget: an empty WGETRC, and GNU wget's --no-config / --max-redirect where supported.
+    const proto = u.protocol === 'https:' ? '=https' : '=http,https';
+    const gnuWget = wget ? await wgetNoConfig(wget, o.env) : false;
     const args = curl
-      ? ['-q', '-fsSL', '--retry', '2', '--proto', '=http,https', '--proto-redir', '=http,https', '-o', file, u.href]
-      : [...((await wgetNoConfig(wget!, o.env)) ? ['--no-config'] : []), '-q', '-O', file, u.href];
-    const env = curl ? o.env : { ...o.env, WGETRC: rc };
+      ? [
+          '-q',
+          '-fsSL',
+          '--retry',
+          '2',
+          '--max-redirs',
+          '5',
+          '--connect-timeout',
+          '10',
+          '--proto',
+          proto,
+          '--proto-redir',
+          proto,
+          '-o',
+          file,
+          u.href,
+        ]
+      : [...(gnuWget ? ['--no-config', '--max-redirect=5', '-t', '3'] : []), '-q', '-T', '10', '-O', file, u.href];
+    const baseEnv = subprocessProxyEnv(o.env);
+    const env = curl ? baseEnv : { ...baseEnv, WGETRC: rc };
     const r = await run(curl ?? wget!, args, { env, timeoutMs: o.timeoutMs, signal: ac.signal });
     // What is said of it names the URL by its origin and path only.
     const shown = shownURL(u.href);

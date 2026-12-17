@@ -19,6 +19,7 @@ import { createGunzip } from 'node:zlib';
 import { extract, type ReadEntry } from 'tar';
 import { artifactBusy, sameArtifact, withArtifactPaths } from './paths.ts';
 import { Fail } from '#shared/lib/fail.ts';
+import { createOutboundFetch } from '#shared/lib/outbound.ts';
 import { discardResponse, receiveResponse } from '#shared/lib/response-body.ts';
 import { waitForResult } from '#shared/lib/wait.ts';
 import { shownURL } from '#shared/lib/urls.ts';
@@ -364,7 +365,7 @@ async function transfer(
   const selfHeal = opts.selfHealOnMismatch ?? true;
   const wantSha256 = (opts.computeSha256 ?? true) || Boolean(opts.expectedSha256);
   const wantSha512 = (opts.computeSha512Sri ?? false) || Boolean(opts.expectedSha512Sri);
-  const fetcher = opts.fetch ?? globalThis.fetch;
+  const fetcher = opts.fetch ?? createOutboundFetch({ policy: { kind: 'artifact' } });
 
   const redirect = opts.redirect ?? 'follow';
   signal.throwIfAborted();

@@ -1,13 +1,13 @@
 // @state machine-connection-actions | Window and machine | Dial or target changes | Read the current connection options | Release observers when the view leaves | Machine status
 // @state-input write-context | Retire callbacks captured for a previous connection
-import type { MachineState } from '@host/machine';
+import { isMachineAttempting, sameMachineConnection, type MachineState } from '@host/machine';
 import { useStore } from '@host/windowState';
 import { useAccess } from '@host/access';
 import { captureMachine, captureWrite } from '@host/writeContext';
 
 // A failed dial with a pending retry offers both Stop and Retry now.
 export function isAttempting(m: MachineState) {
-  return !m.code && (m.status === 'connecting' || (m.status === 'error' && !!m.retrying));
+  return isMachineAttempting(m);
 }
 
 export function connectionOptions(m: MachineState, sshLogin: boolean) {
@@ -27,16 +27,7 @@ export function captureConnection(m: MachineState) {
   const current = captureWrite(m.id, 'configured');
   return () => {
     const now = useStore.getState().machines[m.id];
-    return (
-      current() &&
-      now &&
-      now.kind === m.kind &&
-      now.target === m.target &&
-      now.status === m.status &&
-      now.code === m.code &&
-      now.retrying === m.retrying &&
-      now.stopped === m.stopped
-    );
+    return current() && now && now.kind === m.kind && now.target === m.target && sameMachineConnection(now, m);
   };
 }
 

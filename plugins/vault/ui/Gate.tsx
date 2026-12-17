@@ -1,21 +1,21 @@
-// The vault panel's gate, one thin bar under its header: unlocked on this
-// page (with Lock), locked (the passphrase, Unlock, and biometrics where
-// they unlock). A vault without a passphrase yet asks for one
-// in a card instead, and changing it opens one below the bar. Changing the
-// passphrase, requiring it next time and the vault's settings are in the
-// panel's "⋯" (gateMenu). A lock forgets the vault's key: biometrics unlock
-// a locked vault only by an unlock entry of theirs, and only within
-// vault.passphraseDays of the passphrase (docs/features/30-variable-vault.md).
+// The vault panel's gate, one thin bar under its header: unlocked (with Lock),
+// or locked (the passphrase, Unlock, and biometrics where they unlock). A
+// vault without a passphrase yet asks for one in a card instead, and changing
+// it opens one below the bar. Changing the passphrase, requiring it next time
+// and the vault's settings are in the panel's "⋯" (useGateMenu). A lock
+// forgets the vault's key: biometrics unlock a locked vault only by an unlock
+// entry of theirs, and only within vault.passphraseDays of the passphrase
+// (docs/features/30-variable-vault.md).
 import { useEffect, useRef, useState } from 'react';
 import { Fingerprint, KeyRound, Lock, LockOpen, Settings, ShieldCheck } from 'lucide-react';
 import { useStore } from '@host/windowState';
 import { t } from '@host/i18n';
 import { settingValue } from '@host/settings';
 import { IconButton, NoticeBar, showToast, Tooltip, type MenuEntry } from '@workspace/ui';
-import { errorText, loadVault, lockVault, openSession, openSessionWithProof, setPassphrase, useVault, VaultError } from './api';
+import { errorText, isVaultUnlocked, loadVault, lockVault, setPassphrase, unlockVault, useVault, VaultError } from './api';
 import { StrengthBar, noManager } from './fields';
-import { prove, unlockWays, unlockWithDesktop, unlockWithPrf, ways } from './proof';
-import { unlockWayName, useCanUnlock, useWayName } from './useWay';
+import { unlockWays, unlockWithDesktop, unlockWithPrf } from './proof';
+import { unlockWayName, useCanUnlock } from './useWay';
 
 /** When the passphrase was set, so that one the user did not choose shows
  * (on hover). */
@@ -38,7 +38,7 @@ function GateIcon({ icon: Icon, since }: { icon: typeof Lock; since?: string }) 
 /** Loads the vault again a moment after the auto-lock's time, should the
  * hub's word that it locked not reach this page. */
 function useLockReload() {
-  const lockAt = useVault((s) => (s.session ? s.autoLock?.lockAt : undefined));
+  const lockAt = useVault((s) => (isVaultUnlocked(s.status) ? s.autoLock?.lockAt : undefined));
   useEffect(() => {
     const at = lockAt ? Date.parse(lockAt) : NaN;
     if (Number.isNaN(at)) return;
@@ -61,12 +61,12 @@ function useUnlockEntry() {
  * offers biometrics, Gate's onUnlockEntry), the vault's settings. */
 export function useGateMenu(changing: boolean, setChanging: (on: boolean) => void, byUnlock: boolean): () => MenuEntry[] {
   const status = useVault((s) => s.status);
-  const session = useVault((s) => s.session);
+  const unlocked = isVaultUnlocked(status);
 
   return () => {
     const out: MenuEntry[] = [];
     if (status && !status.setup) {
-      if (session) {
+      if (unlocked) {
         out.push(
           {
             label: t('vault.changePassphrase'),
@@ -88,8 +88,7 @@ export function useGateMenu(changing: boolean, setChanging: (on: boolean) => voi
   };
 }
 
-/** The vault's gate: a passphrase to create, the bar that unlocks this
- * page's session, the session's bar. */
+/** The vault's gate: a passphrase to create, the locked bar, or the unlocked bar. */
 export function Gate({
   changing,
   onChanging,
@@ -101,21 +100,21 @@ export function Gate({
   onUnlockEntry(on: boolean): void;
 }) {
   const status = useVault((s) => s.status)!;
-  const session = useVault((s) => s.session);
+  const unlocked = isVaultUnlocked(status);
 
   const since = useSince();
   useLockReload();
 
   if (status.setup) return <PassphraseCard kind="create" />;
-  if (!session) return <UnlockBar onUnlockEntry={onUnlockEntry} />;
+  if (!unlocked) return <UnlockBar onUnlockEntry={onUnlockEntry} />;
   return (
     <>
       <NoticeBar
         tone="success"
         icon={<GateIcon icon={LockOpen} since={since} />}
-        text={t('vault.session.open')}
+        text={t('vault.unlocked')}
         actions={[{ label: t('vault.lock'), onPress: () => void lockVault(), 'data-action': 'lock' }]}
-        data-vault-gate="session"
+        data-vault-gate="unlocked"
       />
       {changing && <PassphraseCard kind="change" onDone={() => onChanging(false)} />}
     </>
@@ -130,8 +129,8 @@ function PassphraseCard({ kind, onDone }: { kind: 'create' | 'change'; onDone?()
   const [repeat, setRepeat] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
-  // A new passphrase removes what was added with the old one.
-  const resets = kind === 'change' && !!guard && (guard.authenticators.length > 0 || (guard.exempt?.length ?? 0) > 0);
+  // A new passphrase removes biometrics added with the old one.
+  const resets = kind === 'change' && !!guard && guard.authenticators.length > 0;
   const submit = async () => {
     setErr('');
     if (pass !== repeat) return setErr(t('vault.error.mismatch'));
@@ -218,21 +217,14 @@ function passphraseDays(): number {
   return typeof v === 'number' && v > 0 ? v : 14;
 }
 
-/** Unlocking this page's session, in one line: the passphrase and Unlock,
- * then biometrics where they serve: a vault unlocked (another page's
- * session) by an authenticator's proof; a locked one by an unlock entry
- * this page can use (the desktop app's key, a credential's PRF), while the
- * passphrase is not due. What went wrong shows under the line. */
+/** Unlocking a locked vault, in one line: the passphrase and Unlock, then
+ * biometrics where this page has an unlock entry (the desktop app's key or a
+ * WebAuthn credential's PRF) while the passphrase is not due. */
 function UnlockBar({ onUnlockEntry }: { onUnlockEntry(on: boolean): void }) {
-  const locked = useVault((s) => !!s.status?.locked);
-  const guard = useVault((s) => s.guard);
   const unlock = useVault((s) => s.unlock);
   const since = useSince();
-  const w = ways(locked ? null : guard);
-  const wayName = useWayName(w);
   const u = useUnlockEntry();
   const byUnlock = !!u.desktop || u.prf;
-  const byProof = !locked && (w.desktop || w.webauthn);
   useEffect(() => {
     onUnlockEntry(byUnlock);
     return () => onUnlockEntry(false);
@@ -245,22 +237,8 @@ function UnlockBar({ onUnlockEntry }: { onUnlockEntry(on: boolean): void }) {
     setErr('');
     setBusy(true);
     try {
-      await openSession(pass);
+      await unlockVault(pass);
       setPass('');
-    } catch (e) {
-      setErr(errorText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  // An authenticator's proof opens a session of the unlocked vault.
-  const withProof = async () => {
-    setErr('');
-    setBusy(true);
-    try {
-      const proof = await prove({ for: 'session' });
-      if (proof) await openSessionWithProof(proof);
-      else setErr(t('vault.proof.cancelled'));
     } catch (e) {
       setErr(errorText(e));
     } finally {
@@ -314,15 +292,6 @@ function UnlockBar({ onUnlockEntry }: { onUnlockEntry(on: boolean): void }) {
         <button className="primary sm" type="submit" disabled={busy || !pass}>
           {t('vault.unlock')}
         </button>
-        {byProof && (
-          <IconButton
-            icon={Fingerprint}
-            label={t('vault.gate.withProof', { way: wayName })}
-            data-action="proof-session"
-            disabledReason={running}
-            onPress={() => void withProof()}
-          />
-        )}
         {byUnlock && (
           <IconButton
             icon={Fingerprint}

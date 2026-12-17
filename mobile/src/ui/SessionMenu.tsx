@@ -25,7 +25,7 @@ import {
   ExternalLink,
   X,
 } from 'lucide-react';
-import { Dialog } from '@workspace/ui/Dialog';
+import { ConfirmDialog } from '@workspace/ui/Dialog';
 import { MenuSheet, type SheetItem } from '@workspace/ui/MenuSheet';
 import { capturePane, paneHandle } from '@workspace/terminal/panes';
 import { Segmented } from '@workspace/ui/Segmented';
@@ -166,25 +166,17 @@ function useEndAction(commands: Commands, target: TerminalTarget | ChatTarget | 
     });
   };
   const dialog = question === owner && commands.connected && (
-    <Dialog
+    <ConfirmDialog
       title={t(term ? 'row.endTerminalTitle' : 'row.stopAgentTitle', { title })}
+      body={
+        term ? [t('row.endTerminalBody'), target.atWork ? t('row.endTerminalAgent') : ''].filter(Boolean).join(' ') : t('row.stopAgentBody')
+      }
+      confirm={label}
+      danger
       onCancel={cancel}
+      onConfirm={confirm}
       data-dialog={term ? 'end-terminal' : 'stop-agent'}
-    >
-      <div className="dialog-body">
-        {term
-          ? [t('row.endTerminalBody'), target.atWork ? t('row.endTerminalAgent') : ''].filter(Boolean).join(' ')
-          : t('row.stopAgentBody')}
-      </div>
-      <div className="dialog-actions">
-        <button type="button" autoFocus onClick={cancel}>
-          {t('dialog.cancel')}
-        </button>
-        <button type="button" className="primary danger" onClick={confirm}>
-          {label}
-        </button>
-      </div>
-    </Dialog>
+    />
   );
   return { action, dialog };
 }
@@ -272,8 +264,7 @@ export function TerminalSessionMenu({
  * closes a moment after a copy, stays after a refusal. */
 function useCopyAction() {
   const [copied, setCopied] = useState<{ readonly id: string; readonly ok: boolean } | null>(null);
-  const meta = (id: string): string | undefined =>
-    copied?.id === id ? (copied.ok ? t('session.copied') : t('session.copyFailed')) : undefined;
+  const meta = (id: string): string | undefined => (copied?.id === id ? (copied.ok ? t('ui.copied') : t('ui.copyFailed')) : undefined);
   const copy = async (id: string, text: string): Promise<boolean> => {
     try {
       await navigator.clipboard.writeText(text);
@@ -361,7 +352,7 @@ export function RowSessionMenu({
     actions.push({
       id: 'select',
       icon: <CircleCheck />,
-      label: t('select.start'),
+      label: t('ui.selection.select'),
       // The sheet leaves first so selection gets its own history entry over the list.
       run: () => {
         navigateBack();

@@ -2,8 +2,8 @@
 // Playground. Neither mode can attach to an existing window.
 import { parseArgs } from 'node:util';
 import { launchPlayground } from './harness/playgroundInspection.ts';
-import { launchInspection } from './harness/inspection.ts';
-import { inspectionMcp } from './harness/inspectionMcp.ts';
+import { launchInspection } from '../plugins/inspection/tests/harness/inspection.ts';
+import { inspectionMcp } from '../plugins/inspection/tests/harness/inspectionMcp.ts';
 
 function options() {
   const { values } = parseArgs({

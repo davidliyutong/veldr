@@ -2,15 +2,12 @@
 // its accent on the dark and the light background, chosen like a radio; a
 // row of swatches that takes the setting row's width (SettingRow), as the
 // themes grow. One that cannot change says why on each card.
-import { colorThemes } from '@workspace/ui/themes';
-import { hasMessage, t } from '../../i18n';
+import { colorThemeLabel, colorThemes } from '@workspace/ui/themes';
+import { t } from '../../i18n';
 import { disabledTriggerProps, Tooltip, type DisabledReason } from '@workspace/ui';
 import tokens from '../../../../spec/tokens.json';
 
-export function themeLabel(id: string): string {
-  const k = `settings.appearance.colorTheme.${id}`;
-  return hasMessage(k) ? t(k) : id;
-}
+export const themeLabel = colorThemeLabel;
 
 export function ThemePicker({
   value,

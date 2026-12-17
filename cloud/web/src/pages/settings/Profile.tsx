@@ -144,7 +144,7 @@ function PasswordSection() {
         </FormGrid>
         <FormActions>
           <ActionButton submit primary busy={busy}>
-            {t('common.save')}
+            {t('ui.save')}
           </ActionButton>
         </FormActions>
       </form>

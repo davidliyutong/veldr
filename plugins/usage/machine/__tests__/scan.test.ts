@@ -5,7 +5,18 @@
 // scan is cut short, retention, another agent's save, a newer version,
 // per host, the entries' JSON) and the ETag.
 import { afterAll, describe, expect, test } from 'bun:test';
-import { readFileSync, renameSync, appendFileSync, existsSync, rmSync, statSync, utimesSync } from 'node:fs';
+import {
+  readFileSync,
+  renameSync,
+  appendFileSync,
+  closeSync,
+  existsSync,
+  openSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeSync,
+} from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { join } from 'node:path';
 import { MACHINE_DB, hostFile, openShared } from '../../../../backend/shared/store/index.ts';
@@ -13,8 +24,7 @@ import { removeHomes, tempHome, testEnv, testNowSec, write } from '../../tests/f
 import { CACHE_VERSION, cacheDB, entryJSON, loadCache, saveCache } from '../cache.ts';
 import type { UsageEnv } from '../env.ts';
 import { hashKey, kimiModelName, rec, type Entry } from '../parsers.ts';
-import { pricingWith, tierCost } from '../pricing.ts';
-import { lookupModelPriceEntry as modelPricing, selectPriceTier as tierOf } from '../../../../backend/shared/pricing/index.ts';
+import { lookupModelPriceEntry as modelPricing, pricingWith, selectPriceTier as tierOf, tierCost } from '../../../pricing/shared/index.ts';
 import { CostScanner, dedupe, type CostOptions } from '../scan.ts';
 
 import { near, rowsBy } from '../../tests/fixtures/testdata/costs.ts';
@@ -416,6 +426,109 @@ describe('the cache', () => {
     expect(rowsBy(await cost({ providers: ['claude'] }))['claude|claude-opus-4-6|alpha']?.output).toBe(900);
   });
 
+  test('in-place mid-file edit before old.off - 4096 + append invalidates cached records (full and sampled modes)', async () => {
+    const { home, e, cost } = setup({ fixtures: false });
+    const path = join(home, '.claude/projects/-home-u-alpha/mid.jsonl');
+    const line1 =
+      '{"timestamp":"2026-11-15T09:00:01Z","requestId":"req-mid-1","cwd":"/home/u/alpha","message":{"role":"assistant","model":"claude-opus-4-6-20260101","id":"msg-mid-1","usage":{"input_tokens":1000,"output_tokens":100}}}\n';
+    // >5 KiB filler so line1 sits well before the last 4096-byte tail window.
+    const filler = `{"type":"user","timestamp":"2026-11-15T09:00:02Z","message":{"role":"user","content":"${'x'.repeat(5500)}"}}\n`;
+    write(path, line1 + filler);
+    expect(rowsBy(await cost({ providers: ['claude'] }))['claude|claude-opus-4-6|alpha']?.output).toBe(100);
+
+    // Edit line1 in-place (same length: 100 -> 700, keeping the trailing 4 KiB before old.off identical!) AND append a new line.
+    const fd = openSync(path, 'r+');
+    try {
+      const idx = line1.indexOf('"output_tokens":100') + '"output_tokens":'.length;
+      writeSync(fd, Buffer.from('700', 'utf8'), 0, 3, idx);
+    } finally {
+      closeSync(fd);
+    }
+    appendTo(
+      path,
+      '{"timestamp":"2026-11-15T09:05:00Z","requestId":"req-mid-2","cwd":"/home/u/alpha","message":{"role":"assistant","model":"claude-opus-4-6-20260101","id":"msg-mid-2","usage":{"input_tokens":10,"output_tokens":50}}}\n',
+    );
+    const updated = rowsBy(await cost({ providers: ['claude'] }))['claude|claude-opus-4-6|alpha'];
+    expect(updated).toMatchObject({ requests: 2, output: 750 });
+
+    // Truncate + regrow on the same inode to a larger size (even keeping trailing 4 KiB identical) forces full re-read.
+    const grown = line1.replace('"output_tokens":100', '"output_tokens":333') + filler + filler;
+    write(path, grown);
+    appendTo(path, '');
+    expect(rowsBy(await cost({ providers: ['claude'] }))['claude|claude-opus-4-6|alpha']).toMatchObject({ requests: 1, output: 333 });
+
+    // Sampled prefix mode (small maxFullPrefixBytes) resumes pure appends and catches head rewrites.
+    const sampledScanner = new CostScanner(e.base + '-sampled', undefined, undefined, 1024);
+    const sPath = join(home, '.claude/projects/-home-u-alpha/sampled.jsonl');
+    const sLine1 = line1.replace('req-mid-1', 'req-s-1').replace('msg-mid-1', 'msg-s-1');
+    write(sPath, sLine1 + filler + filler);
+    const s1 = await sampledScanner.scan(e, { since, providers: ['claude'] });
+    expect(rowsBy(s1)['claude|claude-opus-4-6|alpha']?.output).toBe(333 + 100);
+    // Edit head of sampled file + append.
+    const sfd = openSync(sPath, 'r+');
+    try {
+      const idx = sLine1.indexOf('"output_tokens":100') + '"output_tokens":'.length;
+      writeSync(sfd, Buffer.from('400', 'utf8'), 0, 3, idx);
+    } finally {
+      closeSync(sfd);
+    }
+    appendTo(
+      sPath,
+      '{"timestamp":"2026-11-15T09:06:00Z","requestId":"req-s-2","cwd":"/home/u/alpha","message":{"role":"assistant","model":"claude-opus-4-6-20260101","id":"msg-s-2","usage":{"input_tokens":10,"output_tokens":20}}}\n',
+    );
+    const s2 = await sampledScanner.scan(e, { since, providers: ['claude'] });
+    expect(rowsBy(s2)['claude|claude-opus-4-6|alpha']?.output).toBe(333 + 400 + 20);
+  });
+
+  test('Kimi state.json in-place edits (even with same size and mtime) invalidate cached wire.jsonl project', async () => {
+    const { home, cost } = setup({ fixtures: false });
+    const sDir = join(home, '.kimi-code/sessions/wd_alpha_a1b2c3d4e5f6/session_1');
+    const stateFile = join(sDir, 'state.json');
+    const wireFile = join(sDir, 'agents/main/wire.jsonl');
+    write(stateFile, '{"cwd":"/work/alpha"}');
+    write(
+      wireFile,
+      '{"type":"usage.record","agentId":"main","model":"kimi-code/k3.1-pro","usage":{"inputOther":1000,"output":200,"inputCacheRead":0,"inputCacheCreation":0},"usageScope":"turn","time":1794736800000}\n',
+    );
+    const fixed = new Date(1_794_736_800_000);
+    utimesSync(stateFile, fixed, fixed);
+    utimesSync(wireFile, fixed, fixed);
+
+    expect(rowsBy(await cost({ providers: ['kimi'] }))['kimi|kimi-k3.1-pro|alpha']?.output).toBe(200);
+
+    // Same-length in-place rewrite of state.json with identical mtime restored!
+    const fd = openSync(stateFile, 'r+');
+    try {
+      writeSync(fd, Buffer.from('bravo', 'utf8'), 0, 5, '{"cwd":"/work/'.length);
+    } finally {
+      closeSync(fd);
+    }
+    utimesSync(stateFile, fixed, fixed);
+    const after = rowsBy(await cost({ providers: ['kimi'] }));
+    expect(after['kimi|kimi-k3.1-pro|alpha']).toBeUndefined();
+    expect(after['kimi|kimi-k3.1-pro|bravo']?.output).toBe(200);
+  });
+
+  test('legacy cached entries lacking a prefix proof fail closed and re-read from offset 0 on growth', async () => {
+    const { home, e, cost } = setup({ fixtures: false });
+    const path = join(home, '.claude/projects/-home-u-alpha/legacy.jsonl');
+    write(path, claudeLog1);
+    await cost({ providers: ['claude'] });
+    const { files } = await loadCache(e.base);
+    const ent = files.get(path)!;
+    // Poison cached record and strip prefix proof (simulating pre-prefix cache entry).
+    ent.records[0]!.o = 9999;
+    delete ent.prefix;
+    saveCache(e.base, files, [path], [], Date.now());
+
+    appendTo(
+      path,
+      '{"timestamp":"2026-11-15T09:10:00Z","requestId":"req-leg-2","cwd":"/home/u/alpha","message":{"role":"assistant","model":"claude-opus-4-6-20260101","id":"msg-leg-2","usage":{"input_tokens":10,"output_tokens":25}}}\n',
+    );
+    // Must re-read from 0 (500 + 25), NOT preserve the poisoned 9999!
+    expect(rowsBy(await cost({ providers: ['claude'] }))['claude|claude-opus-4-6|alpha']?.output).toBe(500 + 25);
+  });
+
   test('written seldom: not for one line while its last save is recent; the next scan reads on from the same offsets', async () => {
     const { home, e, cost } = setup();
     await cost();
@@ -521,8 +634,8 @@ describe('the cache', () => {
 
 test('signed prices remain scoped to a hub session and reprice the same log without reusing an older ETag', async () => {
   const { keys, start, price } = await import('../../../../backend/shared/testdata/pricing.ts');
-  const { verifyPricing } = await import('../../../../backend/shared/pricing/signed.ts');
-  const { PriceCache } = await import('../price-cache.ts');
+  const { verifyPricing } = await import('../../../pricing/shared/signed.ts');
+  const { PriceCache } = await import('../../../pricing/shared/cache.ts');
   const { home, cost } = setup({ fixtures: false });
   write(join(home, '.codex/sessions/2026/11/15/rollout-new.jsonl'), codexNew.replaceAll('gpt-5.5', 'gpt-5.99'));
   const baseline = await cost();
@@ -563,4 +676,48 @@ test('unknown longer model names remain unpriced until the user supplies a match
   expect(priced.rows?.[0]).toMatchObject({ priced: true, priceBasis: ['user'] });
   expect(priced.rows?.[0]?.cost).toBeGreaterThan(0);
   expect((await cost()).rows?.[0]?.priceBasis).toEqual(['prefix-conflict']);
+});
+
+test('pricingDisabled preserves all token counts, omits priceVersion, and marks every row and slot unpriced with zero cost', async () => {
+  const { home, cost } = setup({ fixtures: false });
+  write(join(home, '.claude/projects/-home-u-alpha/a.jsonl'), claudeLog1);
+  write(join(home, '.codex/sessions/2026/11/15/rollout-new.jsonl'), codexNew);
+  const recentSince = testNowSec - 8 * 86400;
+  const enabled = await cost({ recentSince });
+  expect(enabled.priceVersion).toMatch(/^[0-9a-f]{64}$/);
+  expect(enabled.rows?.every((r) => r.priced && (r.cost ?? 0) > 0)).toBe(true);
+
+  const disabled = await cost({ recentSince, pricingDisabled: true, ifNoneMatch: enabled.etag ?? undefined });
+  expect(disabled.notModified).toBeUndefined();
+  expect(disabled.priceVersion).toBeUndefined();
+  expect(disabled.etag).not.toBe(enabled.etag);
+  expect(disabled.rows).toHaveLength(2);
+  const byProv = Object.fromEntries(disabled.rows!.map((r) => [r.provider, r]));
+  expect(byProv.claude).toMatchObject({
+    input: 1000,
+    cached: 2000,
+    cacheWrite: 300,
+    output: 500,
+    requests: 1,
+    cost: 0,
+    priced: false,
+  });
+  expect(byProv.codex).toMatchObject({
+    input: 200000,
+    cached: 100000,
+    output: 1000,
+    reasoning: 200,
+    requests: 1,
+    cost: 0,
+    priced: false,
+  });
+  expect(disabled.recent?.length).toBeGreaterThan(0);
+  for (const slot of disabled.recent ?? []) {
+    expect(slot.tokens).toBeGreaterThan(0);
+    expect(slot.cost).toBe(0);
+    expect(slot.priced).toBe(false);
+  }
+  const notMod = await cost({ recentSince, pricingDisabled: true, ifNoneMatch: disabled.etag ?? undefined });
+  expect(notMod).toMatchObject({ notModified: true, etag: disabled.etag });
+  expect(notMod.priceVersion).toBeUndefined();
 });

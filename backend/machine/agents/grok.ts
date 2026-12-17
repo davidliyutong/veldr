@@ -20,7 +20,7 @@ import {
   type Proc,
   type ResolutionResult,
 } from './common.ts';
-import { byStartTime, heldLog, sessionHomes, stampHeldLog } from './evidence.ts';
+import { byStartTime, firstArgvSession, hasArgvFlag, heldLog, sessionHomes, stampHeldLog } from './evidence.ts';
 import type { Resolver } from './sessions.ts';
 
 const MAX_GROK_PROJECTS = 256;
@@ -28,26 +28,12 @@ const MAX_FIRST_LINE = 64 << 10;
 
 /** The session id named on Grok's command line (--resume, -r, --session); "" for none. */
 export function grokArgv(argv: readonly string[]): string {
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]!;
-    if (a === '--') break;
-    const next = argv[i + 1] ?? '';
-    let cand = '';
-    if (a === '--resume' || a === '-r' || a === '--session') cand = next;
-    else if (a.startsWith('--resume=')) cand = a.slice('--resume='.length);
-    else if (a.startsWith('--session=')) cand = a.slice('--session='.length);
-    if (validSessionId(cand)) return cand;
-  }
-  return '';
+  return firstArgvSession(argv, { long: ['--resume', '--session'], short: ['-r'] });
 }
 
 /** Whether Grok's command line resumes a session without naming its UUID directly. */
 export function grokResumedArgv(argv: readonly string[]): boolean {
-  for (const a of argv) {
-    if (a === '--') break;
-    if (a === '--continue' || a === '-c' || a === '--resume' || a === '-r') return true;
-  }
-  return false;
+  return hasArgvFlag(argv, ['--continue', '-c', '--resume', '-r']);
 }
 
 /** Extracts the session UUID from an open updates.jsonl path inside one of

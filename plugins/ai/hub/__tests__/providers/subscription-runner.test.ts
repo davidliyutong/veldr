@@ -502,12 +502,36 @@ describe('subscription-runner', () => {
     st = (await runner.probe(new AbortController().signal)).find((s) => s.kind === 'claude')!;
     expect(st).toMatchObject({ available: false, reason: 'version_unsupported', detail: 'detected=unknown required>=2.1.0' });
 
-    // 4. Aborted signal does not cache undefined
+    // 4. Aborted signal (pre-aborted and live-abort during probe) does not cache undefined
     mode = 'ok';
     const ac = new AbortController();
     ac.abort();
     st = (await runner.probe(ac.signal)).find((s) => s.kind === 'claude')!;
     expect(st).toMatchObject({ available: false, reason: 'version_unsupported', detail: 'detected=unknown required>=2.1.0' });
+
+    let liveProc: ReturnType<typeof makeFakeProcess> | undefined;
+    const liveAc = new AbortController();
+    const liveFake = makeFakeRuntime({
+      bins: { claude: '/fake/bin/claude' },
+      onSpawn() {
+        liveProc = makeFakeProcess({ hang: true });
+        queueMicrotask(() => liveAc.abort());
+        return liveProc.proc;
+      },
+    });
+    const liveRunner = createSubscriptionRunner({
+      scratchRoot,
+      runtime: liveFake.runtime,
+      versionProbeTimeoutMs: 5_000,
+    });
+    try {
+      const liveSt = (await liveRunner.probe(liveAc.signal)).find((s) => s.kind === 'claude')!;
+      expect(liveSt).toMatchObject({ available: false, reason: 'version_unsupported' });
+      expect(liveProc?.signals).toEqual(['SIGKILL']);
+      expect(liveProc?.stopped).toBe(true);
+    } finally {
+      await liveRunner.close();
+    }
 
     // 5. Healthy probe immediately succeeds
     st = (await runner.probe(new AbortController().signal)).find((s) => s.kind === 'claude')!;

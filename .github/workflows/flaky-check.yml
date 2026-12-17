@@ -148,11 +148,11 @@ jobs:
             if [[ -n "$INPUT_SUITES" ]]; then
               args+=(--suites "$INPUT_SUITES")
             elif [[ "$RUNNER_OS" == "Windows" ]]; then
-              args+=(--suites "backend:hub,web,desktop")
+              args+=(--suites "backend:hub,packages,web,desktop")
             elif [[ "$RUNNER_OS" == "macOS" ]]; then
-              args+=(--suites "backend,web,desktop")
+              args+=(--suites "backend,packages,web,desktop")
             else
-              args+=(--suites "backend,web,desktop,mobile,cloud,cloud-web")
+              args+=(--suites "backend,packages,web,desktop,mobile,cloud,cloud-web")
             fi
           else
             # Curated set of historically timing-sensitive tests, resolved dynamically
@@ -218,6 +218,12 @@ jobs:
             if [[ -n "$web_files" ]]; then
               suites+=("web")
               args+=(--files "web:${web_files}")
+            fi
+
+            pkg_files=$(find_existing packages '*/__tests__/conversationView.test.ts*')
+            if [[ -n "$pkg_files" ]]; then
+              suites+=("packages")
+              args+=(--files "packages:${pkg_files}")
             fi
 
             desk_files=$(find_existing desktop/src \

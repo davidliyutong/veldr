@@ -78,6 +78,51 @@ export async function getUserById(db: SqlDatabase, userId: string): Promise<User
   return db.first<UserRow>('SELECT * FROM users WHERE id = ?', [userId]);
 }
 
+export async function requireUserById(db: SqlDatabase, userId: string): Promise<UserRow> {
+  const user = await getUserById(db, userId);
+  if (!user) {
+    throw new CloudError(404, 'user_not_found', 'User not found');
+  }
+  return user;
+}
+
+export async function requireActiveUserById(db: SqlDatabase, userId: string): Promise<UserRow> {
+  const user = await getUserById(db, userId);
+  if (!user || user.status !== 'active') {
+    throw new CloudError(403, 'account_disabled', 'Account is disabled');
+  }
+  return user;
+}
+
+export async function isUsernameTaken(db: SqlDatabase, username: string): Promise<boolean> {
+  const row = await db.first<{ x: number }>('SELECT 1 AS x FROM users WHERE username = ? COLLATE NOCASE', [username]);
+  return row !== null;
+}
+
+export async function isEmailTaken(db: SqlDatabase, email: string, excludeUserId?: string): Promise<boolean> {
+  const row = excludeUserId
+    ? await db.first<{ x: number }>('SELECT 1 AS x FROM users WHERE email = ? COLLATE NOCASE AND id != ?', [email, excludeUserId])
+    : await db.first<{ x: number }>('SELECT 1 AS x FROM users WHERE email = ? COLLATE NOCASE', [email]);
+  return row !== null;
+}
+
+export async function assertUsernameAvailable(db: SqlDatabase, username: string): Promise<void> {
+  if (await isUsernameTaken(db, username)) {
+    throw new CloudError(409, 'name_taken', 'Username already exists');
+  }
+}
+
+export async function assertEmailAvailable(db: SqlDatabase, email: string, excludeUserId?: string): Promise<void> {
+  if (await isEmailTaken(db, email, excludeUserId)) {
+    throw new CloudError(409, 'email_taken', 'Email already exists');
+  }
+}
+
+export async function touchUserLastLogin(db: SqlDatabase, user: UserRow, now: number): Promise<UserRow> {
+  await db.run('UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?', [now, now, user.id]);
+  return (await getUserById(db, user.id)) ?? user;
+}
+
 export async function hasActiveAdmin(db: SqlDatabase): Promise<boolean> {
   const row = await db.first<{ x: number }>("SELECT 1 AS x FROM users WHERE role = 'admin' AND status = 'active' LIMIT 1");
   return row !== null;
@@ -100,8 +145,7 @@ export async function uniqueUsername(db: SqlDatabase, wanted: string): Promise<s
   }
   for (let i = 1; i < 50; i++) {
     const candidate = i === 1 ? base : `${base}-${i}`;
-    const taken = await db.first<{ x: number }>('SELECT 1 AS x FROM users WHERE username = ? COLLATE NOCASE', [candidate]);
-    if (!taken) return candidate;
+    if (!(await isUsernameTaken(db, candidate))) return candidate;
   }
   return `${base.slice(0, 24)}-${randomString(4).toLowerCase()}`;
 }

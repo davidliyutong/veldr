@@ -6,8 +6,10 @@ import { z } from 'zod';
 
 const text = z.string().trim().min(1);
 const input = z.string().regex(/^(?:backend\/shared|plugins\/[a-z][a-z0-9]*\/(?:hub|shared|machine))\/(?:[\w-]+\/)*[\w-]+\.ts$/);
-const test = z.string().regex(/^(?:backend|plugins\/[a-z][a-z0-9]*\/(?:hub|machine|shared)\/__tests__)\/(?:[\w-]+\/)*[\w.-]+\.test\.ts$/);
-const snapshot = z.string().regex(/^spec\/(?:pricing|datasets)\/(?:[\w-]+\/)*[\w.-]+\.json$/);
+const test = z
+  .string()
+  .regex(/^(?:backend|plugins\/[a-z][a-z0-9]*\/(?:hub|machine|shared|scripts)\/__tests__)\/(?:[\w-]+\/)*[\w.-]+\.test\.ts$/);
+const snapshot = z.string().regex(/^(?:spec\/(?:pricing|datasets)|plugins\/[a-z][a-z0-9]*\/data)\/(?:[\w-]+\/)*[\w.-]+\.json$/);
 const common = z.strictObject({
   id: z.string().regex(/^[a-z][a-z0-9-]*$/),
   maintainer: text,

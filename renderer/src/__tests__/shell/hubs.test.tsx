@@ -28,6 +28,7 @@ import { countdownText, looksLikePairingCode } from '../../components/hubs/HubSw
 import { applySettings, loadSettings, setSetting, useSettings } from '../../core/settings';
 import { isItem, useMenu } from '@workspace/ui/contextMenu';
 import { useDialog } from '@workspace/ui/dialogState';
+import { useStore } from '../../state/store';
 
 describe('hubs UI components & remote settings split', () => {
   let container: HTMLElement;
@@ -327,11 +328,21 @@ describe('hubs UI components & remote settings split', () => {
     await act(async () => items[2].run!());
     expect(calls).toEqual(['notify lab false']);
     await act(async () => useMenu.setState({ menu: undefined }));
-    // The same menu from its "⋯"; Remove asks first.
+    // The same menu from its "⋯"; Remove asks first (cancelling keeps the hub).
     items = await menuOf(() => row().querySelector<HTMLButtonElement>('[data-hub-menu]')!.click());
     expect(items.at(-1)?.label).toBe(t('hubs.remove'));
     await act(async () => items.at(-1)!.run!());
-    const ask = useDialog.getState().current;
+    let ask = useDialog.getState().current;
+    expect(ask).toMatchObject({ kind: 'confirm', danger: true, title: t('hubs.removeTitle', { hub: 'Lab Box' }) });
+    await act(async () => {
+      if (ask?.kind === 'confirm') {
+        useDialog.setState({ current: undefined });
+        ask.resolve(false);
+      }
+    });
+    expect(calls).toEqual(['notify lab false']);
+    await act(async () => items.at(-1)!.run!());
+    ask = useDialog.getState().current;
     expect(ask?.kind).toBe('confirm');
     await act(async () => {
       if (ask?.kind === 'confirm') {
@@ -340,6 +351,7 @@ describe('hubs UI components & remote settings split', () => {
       }
     });
     expect(calls).toEqual(['notify lab false', 'remove lab']);
+    expect(useStore.getState().toasts.some((toast) => toast.msg === t('hubs.failed.remove', { hub: 'Lab Box' }))).toBe(false);
     await act(async () => useMenu.setState({ menu: undefined }));
     // Escape closes it, the keyboard back on its trigger.
     if (!popover()) await act(async () => trigger.click());

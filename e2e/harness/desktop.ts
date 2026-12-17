@@ -203,12 +203,6 @@ export function desktopUnavailable(): string | undefined {
 export interface DesktopOptions {
   /** POSIX test only. Playwright otherwise replaces stdin with /dev/null. */
   layoutPipe?: 'stdio' | 'mcp';
-  layoutPaired?: boolean;
-  layoutCapture?: boolean;
-  layoutSidebar?: boolean;
-  layoutActivity?: boolean;
-  layoutPlugins?: boolean;
-  layoutPluginSwitch?: string;
   /** The instance's settings besides BASE_SETTINGS and English. */
   settings?: Record<string, unknown>;
   /** A directory with code-server-<version>-<os>-<arch>.tar.gz, which the
@@ -379,12 +373,6 @@ export class Desktop {
         executablePath = join(home.dir, 'launch-with-layout');
         writeFileSync(executablePath, '#!/bin/sh\nexec "$E2E_LAYOUT_BIN" "$@" < ./layout-input\n', { mode: 0o700, flag: 'wx' });
         args.push('--layout-' + o.layoutPipe);
-        if (o.layoutPaired) args.push('--layout-paired');
-        if (o.layoutCapture) args.push('--layout-capture');
-        if (o.layoutActivity) args.push('--layout-activity');
-        if (o.layoutPlugins) args.push('--layout-plugins');
-        if (o.layoutPluginSwitch) args.push('--layout-plugin-switch=' + o.layoutPluginSwitch);
-        if (o.layoutSidebar) args.push('--layout-show-sidebar');
       }
       app = await electron.launch({
         executablePath,

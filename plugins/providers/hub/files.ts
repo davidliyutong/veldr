@@ -85,10 +85,15 @@ export function parseEntries(text: string): { entries: Entry[]; problems: string
   return { entries, problems };
 }
 
+function encodeProviders(entries: readonly Entry[]): string {
+  return JSON.stringify({ version: 1, providers: entries }, null, 2) + '\n';
+}
+
 /** ai-providers.json. */
 export class ProvidersFile {
   readonly path: string;
   #entries: Entry[] = defaultEntries();
+  #lastText: string | null = null;
   #sig: Sig | undefined = missing;
   #rev = 0;
   #problems: string[] = [];
@@ -133,11 +138,14 @@ export class ProvidersFile {
     this.#sig = r.sig;
     if (r.data === null) {
       this.#entries = defaultEntries();
+      this.#lastText = null;
       this.#problems = [];
     } else {
       try {
-        const p = parseEntries(new TextDecoder('utf-8', { fatal: true }).decode(r.data));
+        const decoded = new TextDecoder('utf-8', { fatal: true }).decode(r.data);
+        const p = parseEntries(decoded);
         this.#entries = p.entries;
+        this.#lastText = decoded;
         this.#problems = p.problems;
         for (const why of p.problems) this.#log(`ai providers: ${why}`);
       } catch {
@@ -159,14 +167,31 @@ export class ProvidersFile {
     return this.#sig;
   }
 
-  /** Replaces the entries and writes them. */
-  save(entries: Entry[], beforeCommit?: () => void): void {
-    const text = JSON.stringify({ version: 1, providers: entries }, null, 2) + '\n';
-    if (this.path) this.#sig = write(this.path, text, { expected: this.assertWritable(), beforeCommit, changed: providerChanged });
-    else beforeCommit?.();
+  prepareSave(entries: Entry[]): { text: string; expected: Sig; rollbackData?: string } {
+    const expected = this.assertWritable();
+    const text = encodeProviders(entries);
+    return expected.exists ? { text, expected, rollbackData: this.#lastText ?? encodeProviders(this.#entries) } : { text, expected };
+  }
+
+  commitPrepared(entries: Entry[], text: string, sig: Sig): void {
+    this.#sig = sig;
     this.#entries = entries;
+    this.#lastText = text;
     this.#problems = [];
     this.#rev++;
+  }
+
+  adoptSig(sig: Sig): void {
+    this.#sig = sig;
+  }
+
+  /** Replaces the entries and writes them. */
+  save(entries: Entry[], beforeCommit?: () => void): void {
+    const { text, expected } = this.prepareSave(entries);
+    let sig: Sig = expected;
+    if (this.path) sig = write(this.path, text, { expected, beforeCommit, changed: providerChanged });
+    else beforeCommit?.();
+    this.commitPrepared(entries, text, sig);
   }
 }
 
@@ -196,6 +221,13 @@ const credential = z.object({
 export type CredentialResolution =
   { status: 'unreadable' } | { status: 'ok'; apiKey: string } | { status: 'missing' } | { status: 'mismatch' };
 
+function encodeCredentials(keys: ReadonlyMap<string, KeyRecord>): string {
+  const sorted = Object.fromEntries([...keys].sort(([a], [b]) => a.localeCompare(b)));
+  return JSON.stringify({ version: 1, keys: sorted }, null, 2) + '\n';
+}
+
+export type CredentialChange = { readonly kind: 'set'; readonly apiKey: string; readonly baseUrl: string } | { readonly kind: 'delete' };
+
 /** ai-credentials.json: the entries' endpoint-bound keys. */
 export class Credentials {
   readonly path: string;
@@ -209,17 +241,16 @@ export class Credentials {
     this.path = path;
     this.#log = log;
     this.#providers = providers;
-    this.reload();
   }
 
   /** Never persist a partial table. Valid sibling keys remain usable. */
   assertWritable(): Sig {
-    if (this.#source?.state !== 'ready' || changedOnDisk(this.path, this.#source.sig)) throw providerChanged();
+    if (this.#source?.state !== 'ready' || changedOnDisk(this.path, this.#source.sig, { private: true })) throw providerChanged();
     return this.#source.sig;
   }
 
   reload(): boolean {
-    if (!changedOnDisk(this.path, this.#source?.sig)) return false;
+    if (!changedOnDisk(this.path, this.#source?.sig, { private: true })) return false;
     const previous = this.#source;
     for (const dispose of this.#redactions.values()) dispose();
     this.#redactions.clear();
@@ -257,25 +288,64 @@ export class Credentials {
     return !!previous || !!observed;
   }
 
-  #save(id: string, record?: KeyRecord): boolean {
+  prepareChange(
+    id: string,
+    change: CredentialChange,
+  ): {
+    changed: boolean;
+    expected: Sig;
+    text: string;
+    rollbackData?: string;
+    next: Map<string, KeyRecord>;
+    record?: KeyRecord;
+  } {
+    let record: KeyRecord | undefined;
+    if (change.kind === 'set') {
+      const u = checkBaseUrl(change.baseUrl);
+      if (!u.ok) throw new Error(`baseUrl: ${u.why}`);
+      record = { apiKey: change.apiKey, cacheKey: randomBytes(32).toString('hex'), baseUrl: u.url, setAt: new Date().toISOString() };
+    }
     const expected = this.assertWritable();
     this.#providers.assertWritable();
     const next = new Map(this.#keys);
     if (record) next.set(id, record);
-    else if (!next.delete(id)) return false;
-    if (this.path) {
-      const keys = Object.fromEntries([...next].sort(([a], [b]) => a.localeCompare(b)));
-      const sig = write(this.path, JSON.stringify({ version: 1, keys }, null, 2) + '\n', {
-        expected,
-        beforeCommit: () => this.#providers.assertWritable(),
-        changed: providerChanged,
-      });
-      this.#source = { state: 'ready', sig };
-    }
+    else if (!next.delete(id)) return { changed: false, expected, text: '', next };
+    const text = encodeCredentials(next);
+    return {
+      changed: true,
+      expected,
+      text,
+      ...(expected.exists ? { rollbackData: encodeCredentials(this.#keys) } : {}),
+      next,
+      record,
+    };
+  }
+
+  commitPrepared(id: string, next: Map<string, KeyRecord>, record: KeyRecord | undefined, sig?: Sig): void {
+    if (sig) this.#source = { state: 'ready', sig };
     this.#keys = next;
     this.#redactions.get(id)?.();
     if (record) this.#redactions.set(id, defaultRedactor.register(record.apiKey, `provider:${id}`));
     else this.#redactions.delete(id);
+  }
+
+  adoptSig(sig: Sig): void {
+    if (this.#source) this.#source = { state: this.#source.state, sig };
+  }
+
+  #save(id: string, change: CredentialChange): boolean {
+    const prep = this.prepareChange(id, change);
+    if (!prep.changed) return false;
+    let sig: Sig | undefined;
+    if (this.path) {
+      sig = write(this.path, prep.text, {
+        expected: prep.expected,
+        private: true,
+        beforeCommit: () => this.#providers.assertWritable(),
+        changed: providerChanged,
+      });
+    }
+    this.commitPrepared(id, prep.next, prep.record, sig);
     return true;
   }
 
@@ -308,6 +378,11 @@ export class Credentials {
     return this.resolve(id, baseUrl, legacyAllowedUrl).status === 'ok';
   }
 
+  /** Whether any credential record exists for id, regardless of endpoint binding. */
+  hasRecord(id: string): boolean {
+    return this.#keys.has(id);
+  }
+
   /** Hub-private cache binding. Neither this value nor the key used for
    * it is the revision sent to a renderer. Legacy records get an ephemeral
    * binding until the next explicit credential save. */
@@ -330,12 +405,10 @@ export class Credentials {
   }
 
   set(id: string, apiKey: string, baseUrl: string): void {
-    const u = checkBaseUrl(baseUrl);
-    if (!u.ok) throw new Error(`baseUrl: ${u.why}`);
-    this.#save(id, { apiKey, cacheKey: randomBytes(32).toString('hex'), baseUrl: u.url, setAt: new Date().toISOString() });
+    this.#save(id, { kind: 'set', apiKey, baseUrl });
   }
 
   delete(id: string): boolean {
-    return this.#save(id);
+    return this.#save(id, { kind: 'delete' });
   }
 }

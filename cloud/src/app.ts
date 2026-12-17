@@ -16,6 +16,7 @@ import {
   deleteUserSession,
   disableUserTotp,
   enableUserTotp,
+  extractBearerToken,
   extractSessionToken,
   formatClearSessionCookie,
   formatSessionCookie,
@@ -38,7 +39,7 @@ import {
   verifyMfaStep,
 } from './core/auth';
 import { listDevices, registerDevice, revokeDevice } from './core/devices';
-import { getHubById, heartbeatHub, listOwnedHubs, listPublishedDirectoryHubs, registerHub, setHubPublished } from './core/directory';
+import { heartbeatHub, listOwnedHubs, listPublishedDirectoryHubs, registerHub, requireOwnedHub, setHubPublished } from './core/directory';
 import { issueSessionLease, renewSessionLease, revokeSessionLease, verifySessionLease } from './core/leases';
 import { completeOidcBrowserCallback, formatClearOidcStateCookie, formatOidcStateCookie, startOidcBrowserFlow } from './core/oidc';
 import { claimPairingSession, confirmPairingSession, createPairingSession, getPairingSession } from './core/pairing';
@@ -175,13 +176,12 @@ function asOptionalNumber(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
-function extractBearerToken(request: Request): string | null {
-  const auth = request.headers.get('authorization');
-  if (auth && /^Bearer\s+/i.test(auth)) {
-    const token = auth.replace(/^Bearer\s+/i, '').trim();
-    if (token) return token;
+function requireLeaseToken(body: Record<string, unknown>, request: Request): string {
+  const leaseToken = asOptionalString(body.leaseToken) ?? extractBearerToken(request);
+  if (!leaseToken) {
+    throw new CloudError(401, 'missing_lease_token', 'leaseToken is required');
   }
-  return null;
+  return leaseToken;
 }
 
 function normalizeOrigin(raw: string): string {
@@ -516,25 +516,13 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
     return c.json(info);
   });
 
-  app.post('/api/device-code/:code/approve', async (c) => {
+  const handleDeviceCodeResolve = async (c: AppCtx, userCode: string, approve: boolean) => {
     const auth = await requireAuth(c);
-    await resolveDeviceCodeLogin(c.env.ctx, {
-      userCode: c.req.param('code'),
-      userId: auth.user.id,
-      approve: true,
-    });
+    await resolveDeviceCodeLogin(c.env.ctx, { userCode, userId: auth.user.id, approve });
     return c.body(null, 204);
-  });
-
-  app.post('/api/device-code/:code/deny', async (c) => {
-    const auth = await requireAuth(c);
-    await resolveDeviceCodeLogin(c.env.ctx, {
-      userCode: c.req.param('code'),
-      userId: auth.user.id,
-      approve: false,
-    });
-    return c.body(null, 204);
-  });
+  };
+  app.post('/api/device-code/:code/approve', (c) => handleDeviceCodeResolve(c, c.req.param('code'), true));
+  app.post('/api/device-code/:code/deny', (c) => handleDeviceCodeResolve(c, c.req.param('code'), false));
 
   // ---- Admin Routes (/api/admin/*) ----
   app.get('/api/admin/users', async (c) => {
@@ -633,23 +621,13 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
     return c.json({ devices });
   });
 
-  app.post('/v1/devices/:id/revoke', async (c) => {
+  const handleRevokeDevice = async (c: AppCtx, deviceId: string) => {
     const auth = await requireAuth(c);
-    const result = await revokeDevice(c.env.ctx, {
-      accountId: auth.user.id,
-      deviceId: c.req.param('id'),
-    });
+    const result = await revokeDevice(c.env.ctx, { accountId: auth.user.id, deviceId });
     return c.json(result);
-  });
-
-  app.delete('/v1/devices/:id', async (c) => {
-    const auth = await requireAuth(c);
-    const result = await revokeDevice(c.env.ctx, {
-      accountId: auth.user.id,
-      deviceId: c.req.param('id'),
-    });
-    return c.json(result);
-  });
+  };
+  app.post('/v1/devices/:id/revoke', (c) => handleRevokeDevice(c, c.req.param('id')));
+  app.delete('/v1/devices/:id', (c) => handleRevokeDevice(c, c.req.param('id')));
 
   // ---- /v1/* Hub Directory ----
   app.post('/v1/hubs', async (c) => {
@@ -716,10 +694,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
   app.get('/v1/hubs/:hubId/status', async (c) => {
     const auth = await requireAuth(c);
     const ctx = c.env.ctx;
-    const hub = await getHubById(ctx.db, c.req.param('hubId'));
-    if (!hub || hub.accountId !== auth.user.id) {
-      throw new CloudError(404, 'hub_not_found', 'Hub not found');
-    }
+    const hub = await requireOwnedHub(ctx.db, auth.user.id, c.req.param('hubId'));
     const signaling = ctx.signalingNotifier?.getHubStatus
       ? await ctx.signalingNotifier.getHubStatus(hub.hubId)
       : { hubOnline: hub.online, clientCount: 0 };
@@ -801,10 +776,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
 
   app.post('/v1/leases/:id/renew', async (c) => {
     const body = await readJsonObject(c.req.raw);
-    const leaseToken = asOptionalString(body.leaseToken) ?? extractBearerToken(c.req.raw);
-    if (!leaseToken) {
-      throw new CloudError(401, 'missing_lease_token', 'leaseToken is required');
-    }
+    const leaseToken = requireLeaseToken(body, c.req.raw);
     const renewed = await renewSessionLease(c.env.ctx, {
       leaseId: c.req.param('id'),
       leaseToken,
@@ -815,10 +787,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
 
   app.post('/v1/leases/:id/verify', async (c) => {
     const body = await readJsonObject(c.req.raw);
-    const leaseToken = asOptionalString(body.leaseToken) ?? extractBearerToken(c.req.raw);
-    if (!leaseToken) {
-      throw new CloudError(401, 'missing_lease_token', 'leaseToken is required');
-    }
+    const leaseToken = requireLeaseToken(body, c.req.raw);
     const lease = await verifySessionLease(c.env.ctx, {
       leaseId: c.req.param('id'),
       leaseToken,
@@ -911,9 +880,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
 
   // ---- Uniform 404 & Error Handler ----
   app.notFound((c) => {
-    const headers = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
-    applySecurityAndCorsHeaders(c.req.raw, c.env.ctx, headers);
-    return new Response(JSON.stringify({ error: 'not_found', message: 'Route not found' }), { status: 404, headers });
+    return errorResponse(c.req.raw, c.env.ctx, new CloudError(404, 'not_found', 'Route not found'));
   });
 
   app.onError((err, c) => {

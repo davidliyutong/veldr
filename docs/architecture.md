@@ -35,7 +35,7 @@ Pairing, authentication and revocation use one device registry. The hub and sett
 
 Work on one resource can share a [serial queue](../backend/shared/lib/wait.ts). Cancelling a waiter must leave later work behind its predecessor. Once a task starts, it owns the resource until cleanup finishes.
 
-The hub's editable stores share [file version checks](../backend/shared/host/userfile.ts). Each store decides whether to reload, merge or refuse an edit. Read failures never establish that a file is absent. Rechecking the version before replacement catches changes during staging but cannot lock out an unrelated editor.
+The hub's editable stores share [file version checks](../backend/shared/host/userfile.ts). Each store decides whether to reload, merge or refuse an edit. Read failures never establish that a file is absent. `write` serializes check-then-rename under a short-lived advisory commit lock (`filelock.ts`) without blocking unrelated editors, and multi-file private bundles commit with a roll-forward recovery journal (`bundle.ts`). Incremental log readers and derived caches share per-source version validation (`backend/machine/agents/version.ts`).
 
 Shared packages expose named entry points. The hub and clients share [setting definitions](../packages/hub-contract/src/settings.ts), [terminal frames, addresses and file targets](../packages/hub-contract/src/terminal.ts) and the [chat protocol](../packages/hub-contract/src/chat.ts). The [page contract](../packages/hub-contract/src/chatPage.ts) selects the commands a client may send, so adding a host operation does not expose it to a page. The editor, chat and AI use [one line comparison](../packages/text/src/diff.ts) so summaries agree with the patches they describe. Each caller budgets its own input and work. The phone and Cloud Portal consume the [UI kit](features/52-ui-components.md) without desktop state or IPC. The phone also uses shared terminal and conversation views. [View history](../packages/client-core/src/viewHistory.ts) bounds retained positions across clients. Each view owns its storage format so updating a shared cache does not invalidate existing positions. Clients inject file picking, navigation and other host actions. Build checks follow resolved imports, including lazy imports, because source paths alone cannot catch aliases or generated edges.
 
@@ -47,13 +47,13 @@ A remote desktop window keeps its [UI preferences and shortcuts](features/13-set
 
 The host derives route ownership from declarations. Plugins share a single registration and activation lifecycle. A disabled plugin can still need a cleanup operation to [release resources](features/10-remote-resource-lifecycle.md).
 
-The hub manages [verified dependencies](features/09-air-gapped-installs.md). Plugins own their cache keys and cancellation. A shared read must match the host, identity and input revision. Only the last consumer may cancel shared underlying work.
+The hub manages [verified dependencies](features/09-air-gapped-installs.md). Outbound HTTP(S) and Cloud signaling WebSocket calls share `backend/shared/lib/outbound.ts` and `proxy.ts` for uniform proxy, `NO_PROXY` and offline enforcement. Plugins own their cache keys and cancellation. A shared read must match the host, identity and input revision. Only the last consumer may cancel shared underlying work.
 
 ## Desktop app
 
 The shell runs the hub executable as a child process (`veldr desktop`, instance `desktop`, which is the default namespace) and speaks to it over a multiplex on its stdio; nothing listens. Both the desktop stdio multiplex and remote hublink share one HTTP/channel stream bridge (`backend/shared/proto/hublink/bridge`) and one `bulk` stream classifier (`classifyHttpStreamKind`), and the shell drives HTTP requests directly on that stream port rather than bouncing them through an extra `MessageChannelMain` (kept only for WebSocket ports handed across IPC to a renderer). Its windows load `https://<slug>.localhost/`, which the app's session intercepts: a secure context, the same at every launch, whose UI files the shell answers itself and whose other requests and WebSockets it hands to the hub with the requesting frame's Origin, so the hub's guard refuses a page of another origin ([16](features/16-desktop-packaging.md)).
 
-The sandboxed renderer reaches the shell through the typed IPC contract in `packages/desktop-contract`. Runtime schemas determine the payload types. The main process independently checks the frame, channel, window, mode, platform and arguments. Only the shell's [pairing catalog](features/46-remote-mode.md#desktop-client) can authorize a remote partition. The shell checks view identity on open and acknowledges a detached window’s return only after transferring its browser and editor views together. The renderer reads capabilities through its desktop adapter. Local diagnostics remain available when the hub is unreachable.
+The sandboxed renderer reaches the shell through the typed IPC allowlist composed of core endpoints (`packages/desktop-contract`) and generated desktop plugin endpoint tables (`desktop/src/pluginEndpoints.ts`). Runtime schemas determine the payload types. The main process independently checks the frame, channel, window, mode, platform and arguments. Only the shell's [pairing catalog](features/46-remote-mode.md#desktop-client) can authorize a remote partition. The shell checks view identity on open and acknowledges a detached window’s return only after transferring its browser and editor views together. The renderer reads capabilities through its desktop adapter. Local diagnostics remain available when the hub is unreachable.
 
 ## Hublink
 
@@ -61,11 +61,11 @@ The protocol between clients and hubs, in three layers ([46](features/46-remote-
 
 - **L0, transports**: `client.sock`, which `veldr dial` relays over SSH, marking the connection so a relayed client never gets the socket owner's rights; the WSS endpoint; WebRTC DataChannels, run by the `veldr-rtc` helper ([native/rtc](../native/rtc/README.md)).
 - **L1, multiplexer**: bounded streams with flow credit on three lanes (`control`, `events`, `bulk`), so transfers do not hold up input and output. The Mobile PWA runs the multiplexer in a browser. [Layer checks](../backend/scripts/layers.ts) keep concrete transports and native helper framing below the `Transport` interface.
-- **L2, session**: Noise IK authenticates the device against the hub's paired devices and pins the hub's static key; the hello negotiates the protocol, the API version and capabilities.
+- **L2, session**: Noise IK authenticates the device against the hub's paired devices and pins the hub's static key; the hello negotiates the protocol, the API version and capabilities. L2 sessions always run over Noise IK (the built-in desktop's `stdio` uses L0+L1 directly without L2).
 
 The [pairing protocol](../backend/shared/proto/pairing/request.ts) runs over a request stream. An unknown key can only request pairing. Approval registers the key. Only a new handshake can open a workspace session, so pending requests never inherit workspace access.
 
-Paired sessions share the HTTP and WebSocket router used by the built-in desktop. Hub API 2 removes user and resource grants. The Noise handshake and wire framing remain at protocol version 1.
+Paired sessions share the HTTP and WebSocket router used by the built-in desktop. Hub API 3 moves model pricing routes under `/api/p/pricing` ([57](features/57-model-pricing.md)); Hub API 2 removed user and resource grants. The Noise handshake and wire framing remain at protocol version 1.
 
 ## Hub ↔ node protocol
 
@@ -93,7 +93,7 @@ A window owns the plugin registry. Each activation owns its subscriptions, pendi
 
 The desktop renderer, session views and shared controls read one [active language](features/13-settings-and-appearance.md#appearance) per window. Each client loads only the catalogs it needs.
 
-[Plugin settings](features/13-settings-and-appearance.md#the-settings-tab) and search use the current catalog without forcing lazy modules to load. Menus, shortcuts and inspection resolve operations against the same live scope. The [desktop inspector](reference.md#local-layout-inspection) binds reads to the visible workspace and requires separate consent for pane activity and changes.
+[Plugin settings](features/13-settings-and-appearance.md#the-settings-tab) and search use the current catalog without forcing lazy modules to load. Menus, shortcuts and inspection resolve operations against the same live scope. The [inspection plugin](reference.md#local-layout-inspection) grants all capabilities after one native confirmation and ends when the user stops sharing or the pipe exits.
 
 ## Terminals
 
@@ -115,7 +115,7 @@ The hub, node, shell and renderer have independent clocks. Only the initiating w
 
 ## Compatibility across releases
 
-The [terminal core](features/21-terminal-core.md#removing-herdr-core) must recognize and adopt a running herdr-core without disrupting its terminals. A valid live session takes precedence over starting a different implementation.
+The [terminal core](features/21-terminal-core.md#removing-herdr-core) must recognize and adopt a running herdr-core without disrupting its terminals. A valid live session takes precedence over starting a different implementation. Retiring the legacy startup chain follows the [transition release gate](../RELEASING.md#terminal-core-transition).
 
 Other components can require a coordinated upgrade. A mismatch must never weaken authentication or turn a conditional write into an unchecked one. If a peer cannot enforce a precondition, refuse the operation. The files plugin owns saves from both the text editor and Git working-tree views. When a save loses its acknowledgement, [the working copy](features/28-file-explorer.md#an-interrupted-save) owns reconciliation.
 

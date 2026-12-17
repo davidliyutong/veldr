@@ -7,9 +7,10 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { hubTestFiles } from './hubtests.ts';
+import { backendTestFiles, hubTestFiles } from './hubtests.ts';
 
 const ROOT = join(import.meta.dir, '..');
+const REPO = join(ROOT, '..');
 
 /** The lines of text asserting a POSIX mode without a Windows guard. */
 export function unguardedModeAsserts(text: string): number[] {
@@ -48,5 +49,15 @@ describe('the hub-side tests', () => {
     expect(
       unguardedModeAsserts(`test.skipIf(process.platform === 'win32')('y', () => {\n  expect(st.mode & 0o777).toBe(0o600);\n});`),
     ).toEqual([]);
+  });
+
+  test('every non-UI, non-desktop plugin test file is discovered by backendTestFiles', () => {
+    const discovered = new Set(backendTestFiles(ROOT).map((f) => f.replace(/^\.\.\//, '')));
+    const missing = [...new Bun.Glob('plugins/*/**/*.test.{ts,tsx}').scanSync({ cwd: REPO })]
+      .map((p) => p.replaceAll('\\', '/'))
+      .filter((p) => !/\/(?:ui|desktop|node_modules|dist)\//.test(p))
+      .filter((p) => !discovered.has(p))
+      .sort();
+    expect(missing).toEqual([]);
   });
 });

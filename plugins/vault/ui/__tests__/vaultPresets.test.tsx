@@ -27,11 +27,11 @@ import { definePlugins } from '../../../../renderer/src/plugin-host/registry';
 import { vaultPlugin } from '..';
 import { VaultPanel } from '../VaultPanel';
 import {
-  endSession,
+  isVaultUnlocked,
   loadVault,
-  openSession,
   resetVaultState,
   saveWorkspacePresets,
+  unlockVault,
   useVault,
   VaultError,
   type VaultGroup,
@@ -53,32 +53,24 @@ function seedVault(opts: {
   presets?: Array<{ id: string; name: string; description?: string; variables: string[]; groups: string[] }>;
   workspaceLinks?: Array<{ machine: string; workspace: string; presets: string[] }>;
   locked: boolean;
-  session: boolean;
-  verifyEachAllow: boolean;
 }) {
   useVault.setState({
     status: { mode: 'passphrase', locked: opts.locked },
     variables: (opts.variables ?? []).map((v) => ({
       name: v.name,
       description: '',
-      machines: [],
-      injectOnly: false,
       ...(v.group ? { group: v.group } : {}),
       created: '1',
       updated: '1',
     })),
     presets: (opts.presets ?? []).map((p) => ({ ...p, created: '1', updated: '1' })),
     workspaceLinks: (opts.workspaceLinks ?? []).map((l) => ({ ...l, updated: '1' })),
-    session: opts.session,
-    guard: opts.session
-      ? { desktop: false, webauthn: false, authenticators: [], full: true, verifyEachAllow: opts.verifyEachAllow, exempt: [] }
-      : { desktop: false, webauthn: false, authenticators: [] },
+    guard: opts.locked ? null : { desktop: false, webauthn: false, authenticators: [] },
     loaded: true,
   });
 }
 
 const PASS = 'right passphrase';
-const TOKEN = 'tok-presets';
 
 const flush = () => act(async () => new Promise((r) => setTimeout(r, 0)));
 
@@ -143,22 +135,19 @@ describe('vault groups, presets and workspace linking UI', () => {
   let presets: VaultPreset[];
   let workspaceLinks: VaultWorkspaceLink[];
   let locked: boolean;
-  let verifyEachAllow: boolean;
   let nextId = 1;
 
-  beforeEach(async () => {
+  beforeEach(() => {
     calls = [];
     nextId = 1;
     locked = false;
-    verifyEachAllow = false;
     variables = [
-      { name: 'OPENAI_API_KEY', description: 'OpenAI', machines: [], injectOnly: false, created: '1', updated: '1' },
-      { name: 'DB_URL', description: 'Postgres', machines: [], injectOnly: false, created: '1', updated: '1' },
+      { name: 'OPENAI_API_KEY', description: 'OpenAI', created: '1', updated: '1' },
+      { name: 'DB_URL', description: 'Postgres', created: '1', updated: '1' },
     ];
     groups = [];
     presets = [];
     workspaceLinks = [];
-    await endSession().catch(() => undefined);
     resetVaultState();
     useSettings.setState({ values: {} });
     useStore.setState({
@@ -179,8 +168,6 @@ describe('vault groups, presets and workspace linking UI', () => {
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
       calls.push({ method, url, body });
       const json = (v: unknown, code = 200) => new Response(JSON.stringify(v), { status: code });
-      const headers = (init?.headers ?? {}) as Record<string, string>;
-      const open = headers['X-Vault-Session'] === TOKEN;
 
       if (url.startsWith('/api/m/m1/list') && method === 'GET') {
         const reqPath = new URL(url, 'http://localhost').searchParams.get('path') ?? '/home/u';
@@ -192,26 +179,22 @@ describe('vault groups, presets and workspace linking UI', () => {
       if (url === '/api/p/vault' && method === 'GET') {
         return json({
           status: { mode: 'passphrase', locked },
-          session: open,
           variables,
           groups,
           presets,
           workspaceLinks,
-          guard: {
-            desktop: false,
-            webauthn: false,
-            authenticators: [],
-            ...(open ? { full: true, verifyEachAllow, exempt: [] } : {}),
-          },
+          guard: locked ? null : { desktop: false, webauthn: false, authenticators: [] },
         });
       }
-      if (url === '/api/p/vault/requests') return json({ requests: [] });
       if (url === '/api/p/vault/log') return json({ log: [] });
-      if (url === '/api/p/vault/session' && method === 'POST') {
+      if (url === '/api/p/vault/unlock' && method === 'POST') {
         locked = false;
-        return json({ session: TOKEN, status: { mode: 'passphrase', locked: false } });
+        return json({ status: { mode: 'passphrase', locked: false } });
       }
-      if (url === '/api/p/vault/session' && method === 'DELETE') return json({ ok: true });
+      if (url === '/api/p/vault/lock' && method === 'POST') {
+        locked = true;
+        return json({ mode: 'passphrase', locked: true });
+      }
       if (url === '/api/p/vault/groups' && method === 'POST') {
         const g: VaultGroup = {
           id: `g${nextId++}`,
@@ -243,14 +226,7 @@ describe('vault groups, presets and workspace linking UI', () => {
       if (url.startsWith('/api/p/vault/vars/') && method === 'PUT') {
         const name = decodeURIComponent(url.slice('/api/p/vault/vars/'.length));
         const cur = variables.find((v) => v.name === name);
-        const linkedIds = new Set(workspaceLinks.flatMap((l) => l.presets));
-        const groupWidens =
-          !!body.group && body.group !== cur?.group && presets.some((p) => linkedIds.has(p.id) && p.groups.includes(body.group));
         const targetName = (body.to as string | undefined) || name;
-        const varWidens = (!cur || targetName !== name) && presets.some((p) => linkedIds.has(p.id) && p.variables.includes(targetName));
-        if (verifyEachAllow && (groupWidens || varWidens) && body.passphrase !== PASS) {
-          return json({ error: 'vault_proof' }, 401);
-        }
         if (cur) {
           variables = variables.map((v) =>
             v.name === name
@@ -268,8 +244,6 @@ describe('vault groups, presets and workspace linking UI', () => {
           name,
           description: body.description ?? '',
           group: body.group || undefined,
-          machines: body.machines ?? [],
-          injectOnly: !!body.injectOnly,
           created: '1',
           updated: '1',
         };
@@ -335,8 +309,6 @@ describe('vault groups, presets and workspace linking UI', () => {
 
   it('creates, renames, filters, assigns variables to, and deletes groups with ungrouped fallback', async () => {
     await ui.renderAsync(inPanel(VaultPanel));
-    await flush();
-    await act(async () => openSession(PASS));
     await flush();
 
     // Create a group from the panel's menu: a form in place.
@@ -405,8 +377,8 @@ describe('vault groups, presets and workspace linking UI', () => {
   it('creates, edits (with missing-var cleanup), links workspaces, and deletes presets', async () => {
     groups = [{ id: 'g1', name: 'AI', created: '1', updated: '1' }];
     variables = [
-      { name: 'OPENAI_API_KEY', description: 'OpenAI', machines: [], injectOnly: false, group: 'g1', created: '1', updated: '1' },
-      { name: 'DB_URL', description: 'Postgres', machines: [], injectOnly: false, created: '1', updated: '1' },
+      { name: 'OPENAI_API_KEY', description: 'OpenAI', group: 'g1', created: '1', updated: '1' },
+      { name: 'DB_URL', description: 'Postgres', created: '1', updated: '1' },
     ];
     presets = [
       {
@@ -421,8 +393,6 @@ describe('vault groups, presets and workspace linking UI', () => {
     ];
 
     await ui.renderAsync(inPanel(VaultPanel));
-    await flush();
-    await act(async () => openSession(PASS));
     await flush();
 
     // Open Presets tab.
@@ -484,14 +454,12 @@ describe('vault groups, presets and workspace linking UI', () => {
     expect(workspacePresetIds('m1', 'ws-1')).toEqual([]);
   });
 
-  it('offers preset selection in workspace dialogs, new and edited (respecting unlock and verifyEachAllow)', async () => {
+  it('offers preset selection in workspace dialogs, new and edited (respecting lock state)', async () => {
     seedVault({
       variables: [{ name: 'API_KEY' }],
       presets: [{ id: 'p1', name: 'Prod API', variables: ['API_KEY'], groups: [] }],
       workspaceLinks: [],
       locked: false,
-      session: true,
-      verifyEachAllow: true,
     });
     await ui.renderAsync(createElement(Dialogs));
 
@@ -505,12 +473,7 @@ describe('vault groups, presets and workspace linking UI', () => {
     await act(async () => pickerBtn.click());
     await act(async () => document.querySelector<HTMLElement>('.picker-row')!.click());
     await act(async () => document.querySelector<HTMLButtonElement>('.picker-footer .primary')!.click());
-    // verifyEachAllow asks for passphrase when linking a preset.
-    const passInput = document.querySelector<HTMLInputElement>('[data-field="workspace-preset-passphrase"]')!;
-    expect(passInput).not.toBeNull();
     const submitBtn = rowSubmit();
-    expect(blocked(submitBtn)).toBe(true);
-    act(() => setInput(passInput, PASS));
     expect(blocked(submitBtn)).toBe(false);
     await act(async () => submitBtn.click());
     await flush();
@@ -518,35 +481,32 @@ describe('vault groups, presets and workspace linking UI', () => {
     expect(created).toMatchObject({ cwd: '/srv/app', label: '' });
     expect(typeof created?.commitExtensions).toBe('function');
 
-    // commitExtensions persists preset links + passphrase via PUT /api/p/vault/workspaces/...
+    // commitExtensions persists preset links via PUT /api/p/vault/workspaces/...
     calls.length = 0;
     await act(async () => created!.commitExtensions!('m1', 'ws-1'));
     expect(calls.find((c) => c.method === 'PUT' && c.url === '/api/p/vault/workspaces/m1/ws-1')?.body).toEqual({
       presets: ['p1'],
-      passphrase: PASS,
     });
 
     // If commitExtensions fails, Vault reports a localized vault.workspace.presetsSaveFailed warning toast.
     const prevFetch = globalThis.fetch;
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: 'vault_session' }), { status: 401 }));
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: 'vault_locked' }), { status: 409 }));
     useStore.setState({ toasts: [] });
     await act(async () => created!.commitExtensions!('m1', 'ws-1'));
     expect(
       useStore
         .getState()
-        .toasts.some((toast) => toast.msg === t('vault.workspace.presetsSaveFailed', { error: t('vault.error.vault_session') })),
+        .toasts.some((toast) => toast.msg === t('vault.workspace.presetsSaveFailed', { error: t('vault.error.vault_locked') })),
     ).toBe(true);
     vi.stubGlobal('fetch', prevFetch);
 
-    // When session is closed, picker is disabled in edit dialog and commitExtensions is omitted.
+    // When locked, picker is disabled in edit dialog and commitExtensions is omitted.
     act(() => {
       seedVault({
         variables: [{ name: 'API_KEY' }],
         presets: [{ id: 'p1', name: 'Prod API', variables: ['API_KEY'], groups: [] }],
         workspaceLinks: [{ machine: 'm1', workspace: 'ws-1', presets: ['p1'] }],
         locked: true,
-        session: false,
-        verifyEachAllow: false,
       });
     });
     let edit!: ReturnType<typeof editWorkspaceDialog>;
@@ -562,14 +522,82 @@ describe('vault groups, presets and workspace linking UI', () => {
     expect(edited?.commitExtensions).toBeUndefined();
   });
 
+  it('preserves late-loading vault preset links on Edit Workspace Save', async () => {
+    resetVaultState();
+    ui.render(createElement(Dialogs));
+
+    let resultPromise!: ReturnType<typeof editWorkspaceDialog>;
+    await act(async () => {
+      resultPromise = editWorkspaceDialog('m1', '/tmp', 'demo', 'ws1');
+    });
+    await flush();
+
+    // Vault finishes lazy-loading asynchronously with an existing linked preset 'p1'.
+    act(() => {
+      seedVault({
+        variables: [{ name: 'API_KEY' }],
+        presets: [
+          { id: 'p1', name: 'Prod', variables: ['API_KEY'], groups: [] },
+          { id: 'p2', name: 'Staging', variables: ['API_KEY'], groups: [] },
+        ],
+        workspaceLinks: [{ machine: 'm1', workspace: 'ws1', presets: ['p1'] }],
+        locked: false,
+      });
+    });
+    await flush();
+
+    // Clicking Save without editing presets does NOT emit commitExtensions (existing links preserved).
+    const saveBtn = document.body.querySelector<HTMLButtonElement>('.dialog-actions button.primary')!;
+    await act(async () => saveBtn.click());
+    const saved = await resultPromise;
+    expect(saved).toEqual({ cwd: '/tmp', label: 'demo' });
+    expect(saved?.commitExtensions).toBeUndefined();
+
+    // Opening again and explicitly adding preset 'p2' saves directly without an extra passphrase.
+    let resultPromise2!: ReturnType<typeof editWorkspaceDialog>;
+    await act(async () => {
+      resultPromise2 = editWorkspaceDialog('m1', '/tmp', 'demo', 'ws1');
+    });
+    await flush();
+    const pickerBtn = document.body.querySelector<HTMLButtonElement>('.vault-workspace-presets .picker-button')!;
+    await act(async () => pickerBtn.click());
+    const rows = document.body.querySelectorAll<HTMLElement>('.picker .picker-row');
+    await act(async () => rows[1].click());
+    await act(async () => document.body.querySelector<HTMLButtonElement>('.picker-footer .primary')!.click());
+    await act(async () => document.body.querySelector<HTMLButtonElement>('.dialog-actions button.primary')!.click());
+    const saved2 = await resultPromise2;
+    expect(saved2).toMatchObject({ cwd: '/tmp', label: 'demo' });
+    expect(typeof saved2?.commitExtensions).toBe('function');
+
+    const putBodies: unknown[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/p/vault/workspaces/m1/ws1' && init?.method === 'PUT') {
+        putBodies.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({ link: { machine: 'm1', workspace: 'ws1', presets: ['p1', 'p2'], updated: '2' } }), {
+          status: 200,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          status: { mode: 'passphrase', locked: false },
+          variables: [],
+          groups: [],
+          presets: [],
+          workspaceLinks: [{ machine: 'm1', workspace: 'ws1', presets: ['p1', 'p2'], updated: '2' }],
+        }),
+        { status: 200 },
+      );
+    });
+    await act(async () => saved2!.commitExtensions!('m1', 'ws1'));
+    expect(putBodies).toEqual([{ presets: ['p1', 'p2'] }]);
+  });
+
   it('hides WorkspaceDialog preset section and clears Sidebar .ws-indicator when plugins.vault.enabled is disabled', async () => {
     seedVault({
       variables: [{ name: 'API_KEY' }],
       presets: [{ id: 'p1', name: 'Prod API', variables: ['API_KEY'], groups: [] }],
       workspaceLinks: [{ machine: 'm1', workspace: 'ws-1', presets: ['p1'] }],
       locked: false,
-      session: true,
-      verifyEachAllow: false,
     });
     await ui.renderAsync(createElement('div', null, createElement(Sidebar), createElement(Dialogs)));
     await flush();
@@ -655,54 +683,6 @@ describe('vault groups, presets and workspace linking UI', () => {
     }
   });
 
-  it('prompts for passphrase directly (never POST /proof) when creating a new variable into a linked group or linked preset name under verifyEachAllow', async () => {
-    verifyEachAllow = true;
-    groups = [{ id: 'g1', name: 'AI', created: '1', updated: '1' }];
-    presets = [{ id: 'p1', name: 'Prod', groups: ['g1'], variables: ['MISSING_REF'], created: '1', updated: '1' }];
-    workspaceLinks = [{ machine: 'm1', workspace: 'ws-1', presets: ['p1'], updated: '1' }];
-
-    await ui.renderAsync(inPanel(VaultPanel));
-    await flush();
-    await act(async () => openSession(PASS));
-    await flush();
-
-    // 1. New variable created directly into a group belonging to a linked preset.
-    await act(async () => ui.host.querySelector<HTMLButtonElement>(`button[aria-label="${t('vault.add')}"]`)!.click());
-    expect(document.querySelector('[role="dialog"] select')).toBeNull();
-    const nameIn = document.querySelector<HTMLInputElement>('[role="dialog"] input[placeholder="API_KEY"]')!;
-    const valIn = document.querySelector<HTMLInputElement>('[role="dialog"] input[name="value"]')!;
-    act(() => {
-      setInput(nameIn, 'NEW_IN_GROUP');
-      setInput(valIn, 'secret-1');
-    });
-    await selectGroup('AI');
-    await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
-    await flush();
-    const passIn = document.querySelector<HTMLInputElement>('[data-fresh="change"] input')!;
-    expect(passIn).not.toBeNull();
-    expect(calls.some((c) => c.url.includes('/proof'))).toBe(false);
-    act(() => setInput(passIn, PASS));
-    await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
-    await flush();
-    expect(variables.find((v) => v.name === 'NEW_IN_GROUP')?.group).toBe('g1');
-
-    // 2. New variable created with a name already referenced by a linked preset.
-    await act(async () => ui.host.querySelector<HTMLButtonElement>(`button[aria-label="${t('vault.add')}"]`)!.click());
-    act(() => {
-      setInput(document.querySelector<HTMLInputElement>('[role="dialog"] input[placeholder="API_KEY"]')!, 'MISSING_REF');
-      setInput(document.querySelector<HTMLInputElement>('[role="dialog"] input[name="value"]')!, 'secret-2');
-    });
-    await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
-    await flush();
-    const passIn2 = document.querySelector<HTMLInputElement>('[data-fresh="change"] input')!;
-    expect(passIn2).not.toBeNull();
-    expect(calls.some((c) => c.url.includes('/proof'))).toBe(false);
-    act(() => setInput(passIn2, PASS));
-    await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
-    await flush();
-    expect(variables.some((v) => v.name === 'MISSING_REF')).toBe(true);
-  });
-
   it('uses a searchable group picker in variable editor and bulk move dialogs with filtering, Ungrouped, keyboard navigation, Escape, click-outside, and empty state', async () => {
     groups = [
       { id: 'g1', name: 'Production API', description: 'Live keys', created: '1', updated: '1' },
@@ -710,13 +690,11 @@ describe('vault groups, presets and workspace linking UI', () => {
       { id: 'g3', name: 'Staging DB', description: 'Test postgres', created: '1', updated: '1' },
     ];
     variables = [
-      { name: 'OPENAI_API_KEY', description: 'OpenAI', machines: [], injectOnly: false, created: '1', updated: '1' },
-      { name: 'DB_URL', description: 'Postgres', machines: [], injectOnly: false, group: 'g3', created: '1', updated: '1' },
+      { name: 'OPENAI_API_KEY', description: 'OpenAI', created: '1', updated: '1' },
+      { name: 'DB_URL', description: 'Postgres', group: 'g3', created: '1', updated: '1' },
     ];
 
     await ui.renderAsync(inPanel(VaultPanel));
-    await flush();
-    await act(async () => openSession(PASS));
     await flush();
 
     // Open Edit Variable dialog for an ungrouped variable: no native <select>.
@@ -847,23 +825,22 @@ describe('vault groups, presets and workspace linking UI', () => {
     expect(variables.find((v) => v.name === 'DB_URL')?.group).toBe('g3');
   });
 
-  it('commits fresh vault list when parallel log fetch returns 401 vault_session', async () => {
-    await act(async () => openSession(PASS));
-    expect(useVault.getState().session).toBe(true);
+  it('commits fresh vault list when parallel log fetch returns 409 vault_locked', async () => {
+    await act(async () => unlockVault(PASS));
+    expect(isVaultUnlocked(useVault.getState().status)).toBe(true);
     locked = true;
     const prevFetch = globalThis.fetch;
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-      if (url === '/api/p/vault/log') return new Response(JSON.stringify({ error: 'vault_session' }), { status: 401 });
+      if (url === '/api/p/vault/log') return new Response(JSON.stringify({ error: 'vault_locked' }), { status: 409 });
       if (url === '/api/p/vault' && (init?.method ?? 'GET') === 'GET') {
         return new Response(
           JSON.stringify({
             status: { mode: 'passphrase', locked: true },
-            session: false,
-            variables: [{ name: 'FRESH_VAR', description: '', machines: [], injectOnly: false, created: '1', updated: '1' }],
+            variables: [{ name: 'FRESH_VAR', description: '', created: '1', updated: '1' }],
             groups: [],
             presets: [],
             workspaceLinks: [],
-            guard: { desktop: false, webauthn: false, authenticators: [] },
+            guard: null,
           }),
           { status: 200 },
         );
@@ -872,7 +849,7 @@ describe('vault groups, presets and workspace linking UI', () => {
     });
     await act(async () => loadVault());
     expect(useVault.getState().status?.locked).toBe(true);
-    expect(useVault.getState().session).toBe(false);
+    expect(isVaultUnlocked(useVault.getState().status)).toBe(false);
     expect(useVault.getState().loaded).toBe(true);
     expect(useVault.getState().variables.map((v) => v.name)).toEqual(['FRESH_VAR']);
   });
@@ -880,14 +857,12 @@ describe('vault groups, presets and workspace linking UI', () => {
   it('normalizes externally deleted group IDs in variable, bulk-group, and preset editors', async () => {
     groups = [{ id: 'g1', name: 'AI', created: '1', updated: '1' }];
     variables = [
-      { name: 'OPENAI_API_KEY', description: 'OpenAI', machines: [], injectOnly: false, group: 'g1', created: '1', updated: '1' },
-      { name: 'DB_URL', description: 'Postgres', machines: [], injectOnly: false, created: '1', updated: '1' },
+      { name: 'OPENAI_API_KEY', description: 'OpenAI', group: 'g1', created: '1', updated: '1' },
+      { name: 'DB_URL', description: 'Postgres', created: '1', updated: '1' },
     ];
     presets = [{ id: 'p1', name: 'Prod', groups: ['g1'], variables: ['DB_URL'], created: '1', updated: '1' }];
 
     await ui.renderAsync(inPanel(VaultPanel));
-    await flush();
-    await act(async () => openSession(PASS));
     await flush();
 
     // 1. Variable editor: group g1 deleted externally while dialog is open -> submits group: ''.
@@ -921,8 +896,6 @@ describe('vault groups, presets and workspace linking UI', () => {
   it('guards IME composition Escape, uses localized placeholder and pane vocabulary, and dismisses picker before outer modal on backdrop click', async () => {
     groups = [{ id: 'g1', name: 'AI', created: '1', updated: '1' }];
     await ui.renderAsync(inPanel(VaultPanel));
-    await flush();
-    await act(async () => openSession(PASS));
     await flush();
 
     // i18n vocabulary checks (P1-36 & Docs P2-5).
@@ -1000,8 +973,6 @@ describe('vault groups, presets and workspace linking UI', () => {
 
     await ui.renderAsync(inPanel(VaultPanel));
     await flush();
-    await act(async () => openSession(PASS));
-    await flush();
     await act(async () => ui.host.querySelector<HTMLButtonElement>('[role="tab"][data-value="presets"]')!.click());
 
     const delBtn = () => ui.host.querySelector<HTMLButtonElement>('[role="row"][data-sel-id="p1"] [data-action="delete-preset"]')!;
@@ -1028,15 +999,13 @@ describe('vault groups, presets and workspace linking UI', () => {
       { id: 'g2', name: 'Beta', created: '1', updated: '1' },
     ];
     variables = [
-      { name: 'Z_VAR', description: '', machines: [], injectOnly: false, group: 'g1', created: '1', updated: '1' },
-      { name: 'A_VAR', description: '', machines: [], injectOnly: false, group: 'g2', created: '1', updated: '1' },
-      { name: 'B_VAR', description: '', machines: [], injectOnly: false, group: 'g2', created: '1', updated: '1' },
-      { name: 'M_VAR', description: '', machines: [], injectOnly: false, created: '1', updated: '1' },
+      { name: 'Z_VAR', description: '', group: 'g1', created: '1', updated: '1' },
+      { name: 'A_VAR', description: '', group: 'g2', created: '1', updated: '1' },
+      { name: 'B_VAR', description: '', group: 'g2', created: '1', updated: '1' },
+      { name: 'M_VAR', description: '', created: '1', updated: '1' },
     ];
 
     await ui.renderAsync(inPanel(VaultPanel));
-    await flush();
-    await act(async () => openSession(PASS));
     await flush();
     const chosen = () => [...document.querySelectorAll<HTMLElement>('[role="row"][aria-selected="true"]')].map((r) => r.dataset.selId);
     const click = (name: string, o: MouseEventInit = {}) =>
@@ -1080,8 +1049,6 @@ describe('vault groups, presets and workspace linking UI', () => {
 
     await ui.renderAsync(inPanel(VaultPanel));
     await flush();
-    await act(async () => openSession(PASS));
-    await flush();
     await act(async () => ui.host.querySelector<HTMLButtonElement>('[role="tab"][data-value="presets"]')!.click());
 
     // Open LinkWorkspacesDialog, then externally link ws-2 while open.
@@ -1120,7 +1087,7 @@ describe('vault groups, presets and workspace linking UI', () => {
     failWs3 = false;
 
     // Workspace preset saver wraps VaultError with localized error text (Nit #9).
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: 'vault_session' }), { status: 401 }));
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: 'vault_locked' }), { status: 409 }));
     let caught: unknown;
     await act(async () => {
       try {
@@ -1130,7 +1097,7 @@ describe('vault groups, presets and workspace linking UI', () => {
       }
     });
     expect(caught).toBeInstanceOf(VaultError);
-    expect((caught as VaultError).message).toBe(t('vault.error.vault_session'));
+    expect((caught as VaultError).message).toBe(t('vault.error.vault_locked'));
   });
 });
 
@@ -1166,8 +1133,6 @@ describe('panel env injection wiring (terminals and chat)', () => {
       presets: [{ id: 'p1', name: 'AI', variables: ['API_KEY'], groups: [] }],
       workspaceLinks: [{ machine: 'm1', workspace: 'ws-linked', presets: ['p1'] }],
       locked: true,
-      session: false,
-      verifyEachAllow: false,
     });
     await run();
     const runs = hub.calls.filter((c) => c.method === 'terminal.run');

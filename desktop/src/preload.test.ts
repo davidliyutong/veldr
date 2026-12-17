@@ -1,7 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './fakeWindow';
-import { CONTRACT_LIMITS, HOST_ENDPOINT_LIST, HOST_ENDPOINTS, type DesktopShell, type OpenedFolders } from '@workspace/desktop-contract';
+import {
+  CONTRACT_LIMITS,
+  HOST_ENDPOINT_LIST,
+  HOST_ENDPOINTS,
+  type DesktopShell,
+  type EndpointSpec,
+  type OpenedFolders,
+} from '@workspace/desktop-contract';
+import { LOCAL_ONLY, MAC_ONLY, MAIN_ONLY, booleanSchema, voidSchema } from '@workspace/desktop-contract/contract/schema';
 import { channels } from './bridge';
 import { answers, exposed, invoked, onDisk, receive, sent } from './fakeElectron';
 import { desktopShellFor } from './preload';
@@ -13,7 +21,6 @@ const common = [
   'diagnostics',
   'downloads',
   'hubs',
-  'inspection',
   'materials',
   'metrics',
   'mode',
@@ -22,6 +29,7 @@ const common = [
   'onCommand',
   'onOpenFolders',
   'pathForFile',
+  'plugin',
   'profiles',
   'setDisabledCommands',
   'setUnsaved',
@@ -37,7 +45,6 @@ const remoteCommon = [
   'downloads',
   'forwards',
   'hubs',
-  'inspection',
   'materials',
   'metrics',
   'mode',
@@ -45,6 +52,7 @@ const remoteCommon = [
   'onCloseRequest',
   'onCommand',
   'pathForFile',
+  'plugin',
   'profiles',
   'setDisabledCommands',
   'setUnsaved',
@@ -219,6 +227,7 @@ test('detached tab windows bridge exposes only per-window methods and validates 
     'onCloseRequest',
     'onCommand',
     'pathForFile',
+    'plugin',
     'profiles',
     'setDisabledCommands',
     'setUnsaved',
@@ -690,5 +699,63 @@ test('windows.onPresence queries current state and validates shell presence snap
       { idleMs: 0, focused: false, screenLocked: true },
     ]);
   }
+  sent.length = 0;
+});
+
+test('desktopShell exposes generic plugin(id) bridge without hardcoded inspection key and validates params/results', async () => {
+  assert.equal('inspection' in shell, false);
+  const insp = shell.plugin!('inspection');
+  assert.ok(insp);
+  assert.equal(shell.plugin!('inspection'), insp, 'plugin(id) returns a stable bridge reference');
+  assert.equal(shell.plugin!('unknown'), undefined);
+  assert.equal(shell.plugin!('constructor'), undefined);
+  // Inspection is main-window only: detached windows get undefined.
+  assert.equal(desktopShellFor('darwin', true).plugin!('inspection'), undefined);
+  assert.ok(desktopShellFor('darwin', false, '15.5.0', 'remote').plugin!('inspection'));
+
+  invoked.length = 0;
+  sent.length = 0;
+  answers.set('desktop:plugin:inspection:offer', true);
+  assert.equal(await insp.call('offer'), true);
+  answers.set('desktop:plugin:inspection:offer', { bogus: true });
+  assert.equal(await insp.call('offer'), false, 'malformed reply falls back to endpoint fallback');
+
+  // Invalid params drop before IPC and return endpoint fallback.
+  invoked.length = 0;
+  assert.equal(await insp.call('allow', { machine: 'bad/id', workspace: 'ws1' }), false);
+  assert.equal(await insp.call('undeclared'), undefined);
+  assert.equal(await insp.call('stop'), undefined, 'send endpoint cannot be invoked via call');
+  assert.deepEqual(invoked, []);
+
+  answers.set('desktop:plugin:inspection:allow', true);
+  assert.equal(await insp.call('allow', { machine: 'local', workspace: 'ws1' }), true);
+  assert.deepEqual(invoked, [{ channel: 'desktop:plugin:inspection:allow', args: [{ machine: 'local', workspace: 'ws1' }] }]);
+
+  insp.send('stop', 'unexpected');
+  insp.send('offer');
+  insp.send('undeclared');
+  assert.deepEqual(sent, []);
+  insp.send('stop');
+  assert.deepEqual(sent, [{ channel: 'desktop:plugin:inspection:stop', value: undefined }]);
+
+  // Empty plugin registry exposes no plugin bridges; mode/platform restrictions filter per window.
+  assert.equal(desktopShellFor('darwin', false, '15.5.0', 'local', {}).plugin!('inspection'), undefined);
+  const macLocal: Record<string, EndpointSpec<unknown, unknown>> = {
+    check: {
+      name: 'maconly.check',
+      channel: 'desktop:plugin:maconly:check',
+      kind: 'call',
+      windows: MAIN_ONLY,
+      modes: LOCAL_ONLY,
+      platforms: MAC_ONLY,
+      params: voidSchema,
+      result: booleanSchema,
+      fallback: false,
+    },
+  };
+  assert.ok(desktopShellFor('darwin', false, '15.5.0', 'local', { maconly: macLocal }).plugin!('maconly'));
+  assert.equal(desktopShellFor('darwin', false, '15.5.0', 'remote', { maconly: macLocal }).plugin!('maconly'), undefined);
+  assert.equal(desktopShellFor('linux', false, '6.8.0', 'local', { maconly: macLocal }).plugin!('maconly'), undefined);
+  invoked.length = 0;
   sent.length = 0;
 });

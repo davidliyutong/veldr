@@ -145,7 +145,16 @@ export function compileSlotRow(
     }
 
     const wide = row.wide[x];
-    if (wide === WIDE_TAIL || wide === WIDE_HEAD) continue;
+    if (wide === WIDE_TAIL) continue;
+    if (wide === WIDE_HEAD) {
+      if (cursorHere && cur.x === x && ov.focused && cur.style === 'block') {
+        bgPixels[o] = (cursorColor >> 16) & 0xff;
+        bgPixels[o + 1] = (cursorColor >> 8) & 0xff;
+        bgPixels[o + 2] = cursorColor & 0xff;
+        bgPixels[o + 3] = 255;
+      }
+      continue;
+    }
     const span = wide === WIDE_WIDE ? Math.min(2, cols - x) : 1;
     const onCursor = cursorHere && (cur.x === x || (cur.wideTail && cur.x === x + 1));
     let textColor = fg;
@@ -193,7 +202,6 @@ export function compileSlotRow(
   }
 
   if (cursorHere && cur.x < cols && !(ov.focused && cur.style === 'block')) {
-    const span = row.wide[cur.x] === WIDE_WIDE ? Math.min(2, cols - cur.x) : 1;
     const cStyle = !ov.focused
       ? CURSOR_HOLLOW
       : cur.style === 'bar'
@@ -203,7 +211,10 @@ export function compileSlotRow(
           : cur.style === 'hollow'
             ? CURSOR_HOLLOW
             : CURSOR_BLOCK;
+    const onTail = cur.wideTail && cur.x > 0 && row.wide[cur.x - 1] === WIDE_WIDE && cStyle !== CURSOR_BAR;
+    const col = onTail ? cur.x - 1 : cur.x;
+    const span = row.wide[col] === WIDE_WIDE ? Math.min(2, cols - col) : 1;
     const cid = atlas.getCursorId(part, cStyle, look.cursorWidth, span);
-    pushGlyphInstance(rb, atlas, cid, cur.x, y, cw, ch, cursorColor, 255);
+    pushGlyphInstance(rb, atlas, cid, col, y, cw, ch, cursorColor, 255);
   }
 }

@@ -21,6 +21,13 @@ import { coreKindOf, probe, type Hello } from '#shared/proto/hc/index.ts';
 import type { Carried } from './exefile.ts';
 import { HerdrCore } from './herdrcore.ts';
 import { inventoryOf } from './coreinventory.ts';
+import {
+  decideCoreStart,
+  probeCoreTakeover,
+  type CoreStartCapabilities,
+  type CoreStartDecision,
+  type CoreTakeoverState,
+} from './coretakeover.ts';
 import { dialHC } from './hidden.ts';
 import { InternalCore } from './termcore/backend.ts';
 import { TermcoreStore, termcoreDbPath } from './termcore/store.ts';
@@ -117,26 +124,54 @@ export class TerminalCore {
     return h ? kindOf(h) : null;
   }
 
+  /** Authoritative read-only takeover state of hc.sock without modifying or
+   * removing sockets. */
+  async takeoverState(signal?: AbortSignal): Promise<CoreTakeoverState> {
+    return probeCoreTakeover(this.socket, {
+      signal,
+      hostedHere: this.internal.running,
+      hasHolders: () => this.internal.hasHolders(),
+    });
+  }
+
+  /** Evaluates the takeover state and start/adopt/refuse decision under one
+   * centralized rule (decideCoreStart). */
+  async decide(pref: CoreChoice = 'auto', signal?: AbortSignal): Promise<{ state: CoreTakeoverState; decision: CoreStartDecision }> {
+    const state = await this.takeoverState(signal);
+    const capabilities: CoreStartCapabilities =
+      state.phase === 'absent' || state.phase === 'migrated'
+        ? {
+            internalEmbedded: (await this.internal.embedded()) !== null,
+            internalAvailable: await this.internal.available(),
+          }
+        : { internalEmbedded: false, internalAvailable: false };
+    return { state, decision: decideCoreStart(state, pref, capabilities) };
+  }
+
+  /** Fallback core kind when no core answers hello (does not authorize a start). */
+  private async preferredKind(pref: CoreChoice): Promise<CoreKind> {
+    const decision = decideCoreStart({ phase: 'absent', hasHolders: await this.internal.hasHolders() }, pref, {
+      internalEmbedded: (await this.internal.embedded()) !== null,
+      internalAvailable: await this.internal.available(),
+    });
+    return decision.action === 'start' ? decision.kind : 'internal';
+  }
+
   /** The core to use: the one that runs; the node's own when pty-holders of
    * the instance are alive or this build carries the holder; in development,
    * auto takes the node's own when it has a pty-holder, else
    * herdr-core, which the hub can upload when the build carries none. */
   async choose(pref: CoreChoice = 'auto', signal?: AbortSignal): Promise<CoreChoiceResult> {
-    const now = await this.running(signal);
-    if (now) return { kind: now, running: true };
-    if (await this.internal.hasHolders()) return { kind: 'internal', running: false };
-    // Release builds carry the holder. An old hub's stored preference must
-    // not resurrect an external core after an offline transition.
-    if (pref === 'internal' || (await this.internal.embedded())) return { kind: 'internal', running: false };
-    if (pref === 'herdr-core') return { kind: pref, running: false };
-    if (await this.internal.available()) return { kind: 'internal', running: false };
-    return { kind: 'herdr-core', running: false };
+    const { decision } = await this.decide(pref, signal);
+    if (decision.action === 'adopt') return { kind: decision.kind, running: true };
+    if (decision.action === 'start') return { kind: decision.kind, running: false };
+    return { kind: await this.preferredKind(pref), running: false };
   }
 
   /** Whether a core answers, which, and the executables of both. */
   async status(signal?: AbortSignal, pref: CoreChoice = 'auto', inventory = false): Promise<HCStatus> {
     const h = await this.hello(signal);
-    const kind = h ? kindOf(h) : (await this.choose(pref, signal)).kind;
+    const kind = h ? kindOf(h) : await this.preferredKind(pref);
     const herdr = await this.herdr.facts();
     return {
       atomic_ensure: true,
