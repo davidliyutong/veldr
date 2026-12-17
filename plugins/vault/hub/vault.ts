@@ -17,12 +17,12 @@ import type { AgentStream } from '../../../backend/kernel/machines/transport/ses
 import { defaultRedactor } from '../../../backend/shared/lib/redact.ts';
 import { formatRFC3339 } from '../../../backend/shared/lib/times.ts';
 import type { Header, VaultRun } from '../../../backend/shared/proto/agentproto/index.ts';
-import { hubDBBeside, type Access } from './accesslog.ts';
+import { hubDBBeside, Result, type Access } from './accesslog.ts';
 import { WorkerAccessLog } from './accesslog-worker.ts';
 import { isCode, Subject, VaultError } from './crypto.ts';
 import { desktopOf, type Desktop } from './desktop.ts';
 import { Gate, since, type Nonce, type Purpose, type Stamp } from './gate.ts';
-import { AccessRecorder, forgetMachine, workspaceEnv } from './ops/access.ts';
+import { AccessRecorder, commitRelease, forgetMachine, workspaceEnv, type ReleaseOutcome } from './ops/access.ts';
 import {
   addDesktop,
   auditRemoved,
@@ -80,6 +80,11 @@ export class Vault {
   readonly #access: AccessRecorder;
   #store: Store | undefined;
   #alog: WorkerAccessLog | undefined;
+  /** Unlock state and monotonic generation counter; changed only in unlocked() and lockStore(). */
+  #unlock: { readonly locked: true; readonly generation: number } | { readonly locked: false; readonly generation: number } = {
+    locked: true,
+    generation: 0,
+  };
   /** The auto-lock: the last use, the timer while unlocked, and the most
    * this unlock lasts without use (undefined: the setting's). */
   #lastUse: Stamp | null = null;
@@ -114,6 +119,7 @@ export class Vault {
       audit: (c, event, fields) => this.audit(c, event, fields),
       touch: () => this.touch(),
       refuseProof: (c, e, p) => this.refuseProof(c, e, p),
+      unlockGeneration: () => this.unlockGeneration(),
       record: (c, event, rec) => this.record(c, event, rec),
       registerSecret: (value, tag) => {
         if (this.#stopped) return;
@@ -153,11 +159,21 @@ export class Vault {
     return this.#store;
   }
 
+  /** The active unlock generation, or null while locked. */
+  unlockGeneration(): number | null {
+    return this.#unlock.locked ? null : this.#unlock.generation;
+  }
+
+  /** Standard 409 vault_locked failure for routes. */
+  lockedFail(): Fail {
+    return new Fail(Result.VaultLocked, 409, 'the vault is locked');
+  }
+
   /** Throws 409 no_passphrase or 409 vault_locked when the store is not unlocked. */
   requireUnlocked(s: Store): void {
     const st = s.status();
     if (st.mode !== MODE_PASSPHRASE) throw new Fail('no_passphrase', 409, 'the vault has no passphrase yet');
-    if (st.locked) throw new Fail('vault_locked', 409, 'the vault is locked');
+    if (st.locked || this.#unlock.locked) throw this.lockedFail();
   }
 
   accessLog(): WorkerAccessLog {
@@ -306,9 +322,11 @@ export class Vault {
   // ---- unlocking and automatic lock
 
   /** What follows an unlock of a locked vault, with the key's lock held:
-   * the auto-lock's cap (sealed: the time sealed with the window, 0 for the
-   * passphrase) and the end of the nonces issued while locked. */
+   * advances the unlock generation, sets the auto-lock's cap (sealed: the
+   * time sealed with the window, 0 for the passphrase) and ends the nonces
+   * issued while locked. */
   unlocked(sealedMs: number): void {
+    this.#unlock = { locked: false, generation: this.#unlock.generation + 1 };
     this.#lockCap = shorter(this.autoLockSetting(), sealedMs);
     this.gate.dropLockedNonces();
     if (this.ctx.enabled()) {
@@ -324,9 +342,11 @@ export class Vault {
     this.#secretDisposers.clear();
   }
 
-  /** Locks the vault, with the key's lock held: the key, every nonce, and
-   * the unlock's cap go. */
+  /** Locks the vault, with the key's lock held: advances the generation so
+   * in-flight releases stop immediately, then drops the key, every nonce,
+   * released secrets and the unlock's cap. */
   async lockStore(s: Store): Promise<void> {
+    this.#unlock = { locked: true, generation: this.#unlock.generation + 1 };
     await s.lock();
     this.gate.clearNonces();
     this.#clearReleasedSecrets();
@@ -427,7 +447,12 @@ export class Vault {
   // ---- the access log, audit and workspace env
 
   record(c: Ctx | null, event: string, rec: Omit<Access, 'id'>): Promise<boolean> {
-    return this.#access.record(c, event, rec);
+    const write = () => this.#access.record(c, event, rec);
+    return this.o.record ? this.o.record(c, event, rec, write) : write();
+  }
+
+  commitRelease(gen: number | null, c: Ctx | null, event: string, rec: Omit<Access, 'id'>): Promise<ReleaseOutcome> {
+    return commitRelease(this.#host, gen, c, event, rec);
   }
 
   pageAccess(c: Ctx, tool: string, names: string[], result: string): Omit<Access, 'id'> {

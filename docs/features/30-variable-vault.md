@@ -24,6 +24,8 @@ The vault has no per-page sessions or per-action verification tiering. While unl
 
 Measure idle auto-lock time by the greater of wall and monotonic time so sleep counts and clock rollback cannot extend an unlock. Slow repeated passphrase failures with exponential backoff.
 
+Track a monotonic unlock generation that advances only on unlock and lock transitions so locking cuts off in-flight releases across all five release paths (MCP `get`/`env`, reveal, export, workspace preset injection and saved SSH sign-in secrets), even when values were already decrypted or the vault is unlocked again before delivery. Check the generation before writing the access record (recording `vault_locked` on mismatch instead of releasing) and again after writing the record before delivering values (leaving the committed record unmodified if the lock happened during logging).
+
 ### Authenticators (unlock-only)
 
 Registered authenticators (Touch ID / Windows Hello in the desktop app, WebAuthn credentials with PRF in browsers) unlock a locked vault without re-entering the passphrase, using a short-lived nonce and a key that unwraps the master key. The passphrase seals the unlock window (`vault.passphraseDays`) and its idle auto-lock limit. A settings change can shorten an active window; a longer one takes effect on the next passphrase unlock.
@@ -58,7 +60,7 @@ A stable launcher selects the local platform's executable even on [shared homes]
 
 ## Security
 
-Commit a durable access record before every release, including reveals, exports, MCP reads, workspace injection and saved SSH sign-in secrets, failing closed (`log_failed`) if recording fails. Record names and outcomes without values, and bound refusals separately so they cannot evict release records.
+Commit a durable access record before every release, including reveals, exports, MCP reads, workspace injection and saved SSH sign-in secrets, failing closed (`log_failed`) if recording fails and withholding values whenever the unlock generation changed before or during recording. Record names and outcomes without values, and bound refusals separately so they cannot evict release records.
 
 While unlocked, variables are readable by paired devices and connected machines; lock the vault (or set `vault.autoLock`) when not in use. Linked presets expose values to children of new workspace sessions.
 

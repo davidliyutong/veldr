@@ -15,6 +15,7 @@ import {
 } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { released, Result, type Access } from '../accesslog.ts';
 import { MAX_NAME, type Store } from '../store.ts';
+import { commitRelease } from './access.ts';
 import { clip, clipProcess, MAX_NAMES, within, type VaultHost } from './types.ts';
 
 // Only these display hints may come from the requester. The authenticated
@@ -28,9 +29,10 @@ function caller(req: VaultRequest, process: VaultProcess[]) {
   };
 }
 
-type RequestHost = Pick<VaultHost, 'stopped' | 'open' | 'record' | 'touch' | 'runLimits'>;
+type RequestHost = Pick<VaultHost, 'stopped' | 'open' | 'record' | 'touch' | 'runLimits' | 'unlockGeneration'>;
 
 const cancelled = (): VaultResponse => ({ ok: false, code: 'cancelled', error: 'the request was cancelled' });
+const locked = (): VaultResponse => ({ ok: false, code: Result.VaultLocked, error: 'the vault is locked; unlock it in the UI' });
 
 /** Serves an MCP server's request an agent relayed (op vault): the machine is
  * the stream's, the process chain the header's. */
@@ -74,34 +76,50 @@ export async function handleAgentRequest(
     ...caller(req, process),
     result: '',
   };
-  const [resp, result] = await answer(host, req, rec, gone);
+  const [resp, result, gen] = await answer(host, req, rec, gone);
   if (host.stopped()) return cancelled();
-  rec.result = gone.aborted && released(result) ? Result.Cancelled : result;
-  if (!(await host.record(null, 'vault.access', rec)))
-    return { ok: false, code: Result.LogFailed, error: 'the access could not be recorded, so the values were not released' };
   if (released(result)) {
+    if (gone.aborted && gen !== null && host.unlockGeneration() === gen) {
+      rec.result = Result.Cancelled;
+      await host.record(null, 'vault.access', rec);
+      return cancelled();
+    }
+    rec.result = result;
+    const outcome = await commitRelease(host, gen, null, 'vault.access', rec);
+    if (outcome === 'vault_locked') return locked();
+    if (outcome === 'log_failed')
+      return { ok: false, code: Result.LogFailed, error: 'the access could not be recorded, so the values were not released' };
     if (gone.aborted || host.stopped()) return cancelled();
     host.touch();
     if (req.tool === VaultTool.Env) resp.run = host.runLimits();
+    return resp;
   }
+  rec.result = result;
+  if (!(await host.record(null, 'vault.access', rec)))
+    return { ok: false, code: Result.LogFailed, error: 'the access could not be recorded, so the values were not released' };
   return resp;
 }
 
-async function answer(host: RequestHost, req: VaultRequest, rec: Omit<Access, 'id'>, gone: AbortSignal): Promise<[VaultResponse, string]> {
-  const refuse = (code: string, error: string): [VaultResponse, string] => [{ ok: false, code, error }, code];
+async function answer(
+  host: RequestHost,
+  req: VaultRequest,
+  rec: Omit<Access, 'id'>,
+  gone: AbortSignal,
+): Promise<[VaultResponse, string, number | null]> {
+  const refuse = (code: string, error: string): [VaultResponse, string, number | null] => [{ ok: false, code, error }, code, null];
   let s: Store;
   try {
     s = host.open();
   } catch (e) {
     return refuse('unavailable', (e as Error).message);
   }
-  if (gone.aborted || host.stopped()) return [cancelled(), Result.Cancelled];
+  if (gone.aborted || host.stopped()) return [cancelled(), Result.Cancelled, null];
   if (req.tool === VaultTool.List) {
     const variables = s.list().map((i) => ({
       name: i.name,
       ...(i.description ? { description: i.description } : {}),
     }));
-    return [{ ok: true, ...(variables.length ? { variables } : {}) }, Result.Listed];
+    return [{ ok: true, ...(variables.length ? { variables } : {}) }, Result.Listed, null];
   }
   const given = Array.isArray(req.names) ? req.names.map(String) : [];
   if (req.tool === VaultTool.Get) {
@@ -114,15 +132,16 @@ async function answer(host: RequestHost, req: VaultRequest, rec: Omit<Access, 'i
   for (const n of names) {
     if (!s.get(n)) return refuse('not_found', `no variable ${n}`);
   }
-  if (s.status().locked) return refuse('vault_locked', 'the vault is locked; unlock it in the UI');
+  const gen = host.unlockGeneration();
+  if (s.status().locked || gen === null) return [locked(), Result.VaultLocked, null];
   const values: Record<string, string> = {};
   for (const n of names) {
-    if (gone.aborted || host.stopped()) return [cancelled(), Result.Cancelled];
+    if (gone.aborted || host.stopped()) return [cancelled(), Result.Cancelled, null];
     try {
       values[n] = await s.value(n);
     } catch (e) {
       return refuse(e instanceof Fail ? e.code : 'failed', (e as Error).message);
     }
   }
-  return [{ ok: true, values }, Result.Allowed];
+  return [{ ok: true, values }, Result.Allowed, gen];
 }

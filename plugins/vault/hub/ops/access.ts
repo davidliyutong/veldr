@@ -118,6 +118,31 @@ export class AccessRecorder {
   }
 }
 
+export type ReleaseOutcome = 'ok' | 'vault_locked' | 'log_failed';
+
+/** Checks the unlock generation captured when decrypting before and after
+ * durably writing a release record:
+ * - mismatch before writing: writes a vault_locked record and withholds values;
+ * - write fails: returns log_failed and withholds values;
+ * - mismatch after writing: leaves the written record untouched and withholds values;
+ * - otherwise returns ok so the caller may deliver the values. */
+export async function commitRelease(
+  host: Pick<VaultHost, 'unlockGeneration' | 'record'>,
+  gen: number | null,
+  c: Ctx | null,
+  event: string,
+  rec: Omit<Access, 'id'>,
+): Promise<ReleaseOutcome> {
+  if (gen === null || host.unlockGeneration() !== gen) {
+    await host.record(c, 'vault.access', { ...rec, result: Result.VaultLocked }).catch(() => false);
+    return 'vault_locked';
+  }
+  const ok = await host.record(c, event, rec).catch(() => false);
+  if (!ok) return 'log_failed';
+  if (host.unlockGeneration() !== gen) return 'vault_locked';
+  return 'ok';
+}
+
 /** Removes a forgotten machine's workspace links and saved ssh secrets. */
 export async function forgetMachine(host: VaultHost, id: string): Promise<void> {
   let s: Store;
@@ -151,6 +176,7 @@ export async function workspaceEnv(
   } catch {
     return empty;
   }
+  const gen = host.unlockGeneration();
   let res: Awaited<ReturnType<Store['resolveWorkspaceEnv']>>;
   try {
     res = await s.resolveWorkspaceEnv(machine, workspace);
@@ -172,6 +198,16 @@ export async function workspaceEnv(
     return empty;
   }
   if (!res.presets.length) return res;
+  const wipeEnv = () => {
+    for (const k of Object.keys(res.env)) res.env[k] = '';
+  };
+  const lockedResult = (): WorkspaceEnvResult => ({
+    presets: res.presets,
+    env: {},
+    names: [],
+    missing: [],
+    locked: true,
+  });
   if (res.locked) {
     await host
       .record(null, 'vault.access', {
@@ -179,7 +215,7 @@ export async function workspaceEnv(
         m: machine,
         tool: source,
         client: clip(workspace, 64),
-        result: 'vault_locked',
+        result: Result.VaultLocked,
       })
       .catch(() => {});
     return res;
@@ -193,13 +229,30 @@ export async function workspaceEnv(
       client: clip(workspace, 64),
       result: Result.Injected,
     };
-    // Values leave only once the release record is durably written.
-    if (!(await host.record(null, 'vault.injected', rec))) {
-      for (const k of Object.keys(res.env)) res.env[k] = '';
+    // Values leave only once the release record is durably written and the
+    // unlock generation still matches.
+    const outcome = await commitRelease(host, gen, null, 'vault.injected', rec);
+    if (outcome === 'vault_locked') {
+      wipeEnv();
+      return lockedResult();
+    }
+    if (outcome === 'log_failed') {
+      wipeEnv();
       return { presets: res.presets, env: {}, names: [], missing: res.missing, locked: false, logFailed: true };
     }
     host.touch();
     for (const val of Object.values(res.env)) host.registerSecret?.(val, 'vault:env');
+  } else if (gen === null || host.unlockGeneration() !== gen) {
+    await host
+      .record(null, 'vault.access', {
+        time: formatRFC3339(new Date()),
+        m: machine,
+        tool: source,
+        client: clip(workspace, 64),
+        result: Result.VaultLocked,
+      })
+      .catch(() => {});
+    return lockedResult();
   }
   return res;
 }

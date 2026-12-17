@@ -36,17 +36,26 @@ export function transferRoutes(ctx: FeatureContext, v: Vault, unlocked: Middlewa
     const names = [...new Set(b.all ? s.list().map((i) => i.name) : (b.names ?? []))];
     if (!names.length || names.length > MAX_ENTRIES) throw bad('names to export, or all');
     if (s.status().mode !== MODE_PASSPHRASE) throw new Fail('no_passphrase', 409, 'the vault has no passphrase yet');
+    const gen = v.unlockGeneration();
+    if (gen === null) throw v.lockedFail();
     const file = await v.fileWork(c, async () => {
       const vars = await s.exportVariables(names);
       try {
+        if (v.unlockGeneration() !== gen) return null;
         return await sealExport({ exported: formatRFC3339(new Date()), variables: vars }, b.filePassphrase, s.kdf);
       } finally {
         for (const x of vars) x.value = '';
       }
     });
     c.var.audit.count = names.length;
-    // The file leaves only once its record is written.
-    if (!(await v.record(c, 'vault.exported', v.pageAccess(c, 'export', names, Result.Exported)))) v.failLog();
+    // The file leaves only once its record is written and the unlock
+    // generation still matches.
+    const outcome = await v.commitRelease(gen, c, 'vault.exported', v.pageAccess(c, 'export', names, Result.Exported));
+    if (outcome !== 'ok' || !file) {
+      file?.fill(0);
+      if (outcome === 'log_failed') v.failLog();
+      throw v.lockedFail();
+    }
     const d = new Date();
     const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     return c.body(new Uint8Array(file), 200, {

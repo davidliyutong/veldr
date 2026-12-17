@@ -183,8 +183,12 @@ export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void
   api.post('/vars/:name/reveal', ctx.mutating('reveal'), unlocked, async (c) => {
     const s = open();
     const name = c.req.param('name');
+    const gen = v.unlockGeneration();
+    if (gen === null) throw v.lockedFail();
     const value = await s.value(name);
-    if (!(await v.record(c, 'vault.revealed', v.pageAccess(c, 'reveal', [name], Result.Revealed)))) v.failLog();
+    const outcome = await v.commitRelease(gen, c, 'vault.revealed', v.pageAccess(c, 'reveal', [name], Result.Revealed));
+    if (outcome === 'vault_locked') throw v.lockedFail();
+    if (outcome === 'log_failed') v.failLog();
     return c.json({ value });
   });
 }

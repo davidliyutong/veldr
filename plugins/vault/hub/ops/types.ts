@@ -40,6 +40,8 @@ export interface VaultOptions {
   /** Run inside the key's lock between an authenticator's write and its
    * unlock entry's. */
   addStep?: () => void | Promise<void>;
+  /** Tests: wraps access-log recording (next runs the real recorder). */
+  record?: (c: Ctx | null, event: string, rec: Omit<Access, 'id'>, next: () => Promise<boolean>) => Promise<boolean>;
 }
 
 /** A WebAuthn assertion (base64url) sent with registration or PRF unlock. */
@@ -106,6 +108,8 @@ export interface VaultHost {
   audit(c: Ctx | null, event: string, fields: Record<string, unknown>): void;
   touch(): void;
   refuseProof(c: Ctx, e: unknown, p: Purpose): never;
+  /** The active unlock generation, or null while locked. */
+  unlockGeneration(): number | null;
   record(c: Ctx | null, event: string, rec: Omit<Access, 'id'>): Promise<boolean>;
   /** Registers a released secret value with SecretRedactor until vault lock/stop. */
   registerSecret?(value: string, tag?: string): void;

@@ -9,6 +9,7 @@ import { formatRFC3339 } from '../../../../backend/shared/lib/times.ts';
 import { Result } from '../accesslog.ts';
 import { isCode } from '../crypto.ts';
 import type { SSHInfo, SSHSecret, SSHSecretKind, Store } from '../store.ts';
+import { commitRelease } from './access.ts';
 import type { VaultHost } from './types.ts';
 
 /** Whether the vault can keep and give a secret now: unlocked; locked;
@@ -56,7 +57,8 @@ const stateOf = (host: VaultHost): { state: SSHVaultState; store?: Store } => {
     return { state: 'unavailable' };
   }
   const st = s.status();
-  return { state: st.setup ? 'setup' : st.locked ? 'locked' : 'unlocked', store: s };
+  const locked = st.locked || host.unlockGeneration() === null;
+  return { state: st.setup ? 'setup' : locked ? 'locked' : 'unlocked', store: s };
 };
 
 export function sshSecrets(host: VaultHost): SSHSecrets {
@@ -83,7 +85,8 @@ export function sshSecrets(host: VaultHost): SSHSecrets {
     },
     use: async (machine, target) => {
       const { state, store } = stateOf(host);
-      if (state !== 'unlocked' || !store) return [];
+      const gen = host.unlockGeneration();
+      if (state !== 'unlocked' || !store || gen === null) return [];
       let vs: SSHSecret[];
       try {
         vs = await store.sshSecrets(machine, target);
@@ -95,8 +98,13 @@ export function sshSecrets(host: VaultHost): SSHSecrets {
         }
         return [];
       }
+      if (host.unlockGeneration() !== gen) {
+        for (const v of vs) v.secret = '';
+        return [];
+      }
       return vs.map((v) => {
         let secret: string | null = v.secret;
+        v.secret = '';
         return {
           kind: v.kind,
           prompt: v.prompt,
@@ -105,7 +113,7 @@ export function sshSecrets(host: VaultHost): SSHSecrets {
             secret = null;
             if (out === null) return null;
             const rec = { time: formatRFC3339(new Date()), m: machine, tool: SSH_TOOL, result: Result.Allowed };
-            if (!(await host.record(null, 'vault.access', rec).catch(() => false))) return null;
+            if ((await commitRelease(host, gen, null, 'vault.access', rec)) !== 'ok') return null;
             host.touch();
             host.registerSecret?.(out, 'vault:ssh');
             return out;

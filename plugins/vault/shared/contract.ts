@@ -121,6 +121,8 @@ export const Result = {
   Exported: 'exported',
   /** Values injected into a new panel from workspace-linked presets. */
   Injected: 'injected',
+  /** Not released: the vault was locked. */
+  VaultLocked: 'vault_locked',
   /** Not released: the record could not be written. */
   LogFailed: 'log_failed',
 } as const;

@@ -23,9 +23,9 @@ import { openShared } from '../../../../backend/shared/store/index.ts';
 import { readLine, type VaultResponse } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { REPO_ROOT } from '../../../../backend/shared/lib/repo.ts';
 import { deriveSessionVerifyKey } from '../../../../backend/shared/proto/hublink/verify.ts';
-import { hubDBBeside } from '../accesslog.ts';
+import { hubDBBeside, Result } from '../accesslog.ts';
 import { relayKey } from '../desktop.ts';
-import { vaultFeature } from '../index.ts';
+import { vaultFeature, type VaultFeature } from '../index.ts';
 import type { VaultOptions } from '../vault.ts';
 
 const PASS = 'correct horse';
@@ -56,6 +56,7 @@ afterEach(async () => {
 
 interface V {
   t: TestHub;
+  feat: VaultFeature;
   dir: string;
   /** The feature's options: a test changes autoLockMs as a user would the
    * setting it stands in for. */
@@ -79,8 +80,9 @@ async function vault(o: VaultOptions = {}, setup = true, specs: Spec[] = [sshSpe
     ...o,
     store: { kdf: FAST, ...o.store },
   };
+  const feat = vaultFeature(opts);
   const t = testHub({
-    features: [vaultFeature(opts)],
+    features: [feat],
     machines,
     settings: { 'plugins.vault.enabled': true },
     guard: { allowedOrigins: [ORIGIN] },
@@ -89,6 +91,7 @@ async function vault(o: VaultOptions = {}, setup = true, specs: Spec[] = [sshSpe
   await waitFor(specs[0].id, () => machines.get(specs[0].id)!.ready);
   const v: V = {
     t,
+    feat,
     dir,
     opts,
     async call(method, path, body, r = {}) {
@@ -1107,5 +1110,183 @@ describe('remote hublink session verify key (PLAN.md §6.8)', () => {
     expect(okUnlock.status).toBe(200);
     expect(okUnlock.json.status.locked).toBe(false);
     expect((await callAs('POST', '/vars/TOKEN/reveal', {}, sessA)).json).toEqual({ value: 's3cr3t' });
+  });
+});
+
+describe('lock truncates in-flight releases', () => {
+  test('MCP get and env withhold values when the vault locks (or locks and re-unlocks) during record', async () => {
+    let lockMode: 'off' | 'lock' | 'relock' = 'off';
+    let v!: V;
+    v = await vault({
+      record: async (_c, _event, _rec, next) => {
+        const ok = await next();
+        if (lockMode === 'lock') {
+          lockMode = 'off';
+          await v.call('POST', '/lock');
+        } else if (lockMode === 'relock') {
+          lockMode = 'off';
+          await v.call('POST', '/lock');
+          await v.call('POST', '/unlock', { passphrase: PASS });
+        }
+        return ok;
+      },
+    });
+    await v.call('PUT', '/vars/TOKEN', { value: 's3cret-mcp' });
+
+    lockMode = 'lock';
+    const got = await v.ask({ tool: 'get', names: ['TOKEN'] });
+    expect(got).toEqual({ ok: false, code: Result.VaultLocked, error: expect.any(String) });
+    expect(JSON.stringify(got)).not.toContain('s3cret-mcp');
+
+    await v.call('POST', '/unlock', { passphrase: PASS });
+    const logAfterGet = await v.log();
+    expect(logAfterGet).toHaveLength(1);
+    expect(logAfterGet[0]).toMatchObject({ m: 'm1', tool: 'get', names: ['TOKEN'], result: Result.Allowed });
+
+    // Locking and immediately re-unlocking inside record advances the unlock
+    // generation, so the earlier decrypted env request is still withheld.
+    lockMode = 'relock';
+    const env = await v.ask({ tool: 'env', names: ['TOKEN'] });
+    expect(env).toEqual({ ok: false, code: Result.VaultLocked, error: expect.any(String) });
+    expect(env.values).toBeUndefined();
+    expect(env.run).toBeUndefined();
+    expect(JSON.stringify(env)).not.toContain('s3cret-mcp');
+
+    const logAfterEnv = await v.log();
+    expect(logAfterEnv).toHaveLength(2);
+    expect(logAfterEnv[0]).toMatchObject({ m: 'm1', tool: 'env', names: ['TOKEN'], result: Result.Allowed });
+  });
+
+  test('UI reveal withholds the value when the vault locks during record', async () => {
+    let armed = false;
+    let v!: V;
+    v = await vault({
+      record: async (_c, _event, _rec, next) => {
+        const ok = await next();
+        if (armed) {
+          armed = false;
+          await v.call('POST', '/lock');
+        }
+        return ok;
+      },
+    });
+    await v.call('PUT', '/vars/TOKEN', { value: 's3cret-reveal' });
+
+    armed = true;
+    const rev = await v.call('POST', '/vars/TOKEN/reveal');
+    expect(rev).toMatchObject({ status: 409, json: { error: Result.VaultLocked } });
+    expect(rev.json.value).toBeUndefined();
+    expect(JSON.stringify(rev)).not.toContain('s3cret-reveal');
+
+    await v.call('POST', '/unlock', { passphrase: PASS });
+    const log = await v.log();
+    expect(log).toHaveLength(1);
+    expect(log[0]).toMatchObject({ m: '', tool: 'reveal', names: ['TOKEN'], result: Result.Revealed });
+  });
+
+  test('export withholds the file when the vault locks during record', async () => {
+    let armed = false;
+    let v!: V;
+    v = await vault({
+      record: async (_c, _event, _rec, next) => {
+        const ok = await next();
+        if (armed) {
+          armed = false;
+          await v.call('POST', '/lock');
+        }
+        return ok;
+      },
+    });
+    await v.call('PUT', '/vars/TOKEN', { value: 's3cret-export' });
+
+    armed = true;
+    const ex = await v.call('POST', '/export', { all: true, filePassphrase: 'export passphrase 12' });
+    expect(ex).toMatchObject({ status: 409, json: { error: Result.VaultLocked } });
+    expect(ex.json.ciphertext).toBeUndefined();
+    expect(ex.json.kdf).toBeUndefined();
+    expect(JSON.stringify(ex)).not.toContain('s3cret-export');
+
+    await v.call('POST', '/unlock', { passphrase: PASS });
+    const log = await v.log();
+    expect(log).toHaveLength(1);
+    expect(log[0]).toMatchObject({ m: '', tool: 'export', names: ['TOKEN'], result: Result.Exported });
+  });
+
+  test('workspace preset injection withholds env when the vault locks during record', async () => {
+    let armed = false;
+    let v!: V;
+    v = await vault({
+      record: async (_c, _event, _rec, next) => {
+        const ok = await next();
+        if (armed) {
+          armed = false;
+          await v.call('POST', '/lock');
+        }
+        return ok;
+      },
+    });
+    await v.call('PUT', '/vars/API_KEY', { value: 's3cret-ws' });
+    const pid = (await v.call('POST', '/presets', { name: 'Work', variables: ['API_KEY'] })).json.id as string;
+    await v.call('PUT', '/workspaces/m1/ws-1', { presets: [pid] });
+
+    armed = true;
+    const res = await v.feat.workspaceEnv('m1', 'ws-1', 'terminal');
+    expect(res).toEqual({ presets: [pid], env: {}, names: [], missing: [], locked: true });
+    expect(JSON.stringify(res)).not.toContain('s3cret-ws');
+
+    await v.call('POST', '/unlock', { passphrase: PASS });
+    const log = await v.log();
+    expect(log).toHaveLength(1);
+    expect(log[0]).toMatchObject({ m: 'm1', tool: 'terminal', names: ['API_KEY'], result: Result.Injected });
+  });
+
+  test('saved SSH login secret withholds the password when locked before or during record', async () => {
+    let armed = false;
+    let v!: V;
+    v = await vault({
+      record: async (_c, _event, _rec, next) => {
+        const ok = await next();
+        if (armed) {
+          armed = false;
+          await v.call('POST', '/lock');
+        }
+        return ok;
+      },
+    });
+    const ssh = v.feat.ssh()!;
+    await ssh.save('m1', 'u@box', { kind: 'password', prompt: 'u@box password: ', secret: 's3cret-ssh' });
+
+    // 1. Vault locks during record inside take(): value is withheld, written record stays intact.
+    const uses1 = await ssh.use('m1', 'u@box');
+    expect(uses1).toHaveLength(1);
+    armed = true;
+    expect(await uses1[0].take()).toBeNull();
+
+    await v.call('POST', '/unlock', { passphrase: PASS });
+    const log1 = await v.log();
+    expect(log1).toHaveLength(1);
+    expect(log1[0]).toMatchObject({ m: 'm1', tool: 'ssh', result: Result.Allowed });
+
+    // 2. Vault locks after use() decrypted the secret and before take() writes a record:
+    // value is withheld and vault_locked is recorded.
+    const uses2 = await ssh.use('m1', 'u@box');
+    expect(uses2).toHaveLength(1);
+    await v.call('POST', '/lock');
+    expect(await uses2[0].take()).toBeNull();
+
+    await v.call('POST', '/unlock', { passphrase: PASS });
+    const log2 = await v.log();
+    expect(log2).toHaveLength(2);
+    expect(log2[0]).toMatchObject({ m: 'm1', tool: 'ssh', result: Result.VaultLocked });
+
+    // 3. Vault locks and re-unlocks after use() decrypted: old generation still cannot deliver.
+    const uses3 = await ssh.use('m1', 'u@box');
+    expect(uses3).toHaveLength(1);
+    await v.call('POST', '/lock');
+    await v.call('POST', '/unlock', { passphrase: PASS });
+    expect(await uses3[0].take()).toBeNull();
+
+    const log3 = await v.log();
+    expect(log3[0]).toMatchObject({ m: 'm1', tool: 'ssh', result: Result.VaultLocked });
   });
 });
