@@ -45,8 +45,6 @@ export interface ReleaseOptions {
   detachedSave?: SaveAdapter;
   /** Whether to retain a dirty copy after the last holder unmounts (default true). */
   keepIfDirty?: boolean;
-  /** Optional background save triggered immediately when unmounting dirty (e.g. whiteboard). */
-  flushSave?: () => Promise<boolean>;
 }
 
 export class WorkingCopyRegistry {
@@ -159,9 +157,6 @@ export class WorkingCopyRegistry {
       copy.owners.set(k, owner);
       this.syncUnsaved(copy);
       this.followLayouts();
-      if (opts?.flushSave && copy.holderCount === 0) {
-        void opts.flushSave();
-      }
       return;
     }
     copy.dropOwner(m, pane);

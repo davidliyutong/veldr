@@ -76,8 +76,7 @@ const wsRef = (m: string, ws: string): ObjectRef[] => [{ kind: 'workspace', m, w
 
 /** The new-tab button's menu: the kinds of tab, Terminal first, then what
  * each plugin that is on offers (plugin order, a separator between
- * plugins, or groups of several plugins' items: newTabGroups). The tab
- * opens in workspace ws of machine m. */
+ * plugins: newTabGroups). The tab opens in workspace ws of machine m. */
 export function newTabMenu(m: string, ws: string): MenuEntry[] {
   const session = captureLayoutWrite(m);
   // Some tab kinds use the displayed workspace implicitly. A detached

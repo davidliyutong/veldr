@@ -298,28 +298,15 @@ export interface PluginSettingsDef {
   items?: readonly SettingsItem[];
 }
 
-/** The groups of the new-tab menu that gather several plugins' items
- * (NewTabItem.group). */
-export const NewTabGroup = {
-  /** The whiteboard and other note-taking tabs. */
-  Notes: 'notes',
-} as const;
-export type NewTabGroup = (typeof NewTabGroup)[keyof typeof NewTabGroup];
-
 /** A kind of tab a plugin offers in the tab bar's new-tab menu, after
- * Terminal; the plugin's items follow each other, a separator between
- * plugins, or between groups where items name one. */
+ * Terminal; each plugin's items follow each other, with a separator between
+ * plugins. */
 export interface NewTabItem {
   id: string;
   title: MessageKey;
   /** Shown in place of title's message when the item is the user's (a Web App's name). */
   label?: string;
   icon: IconComponent;
-  /** Shows the item together with the items of other plugins naming the
-   * same group (NewTabGroup.Notes: the whiteboard),
-   * where the first of them is in plugin order, instead of with its
-   * plugin's others. */
-  group?: NewTabGroup;
   /** Opens the tab on machine m, in the workspace with id `workspace`
    * (the one shown). */
   run(m: string, workspace: string): void | Promise<void>;

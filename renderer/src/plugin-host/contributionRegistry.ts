@@ -8,7 +8,6 @@ export {
   capturePanel,
   ensurePluginLoaded,
   isPluginOn,
-  onStartupFinished,
   onViewChange,
   onViewStatus,
   onWorkspaceIndicatorChange,

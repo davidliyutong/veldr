@@ -1,5 +1,4 @@
 export {
-  NewTabGroup,
   type AgentContextDef,
   type AgentContextKind,
   type AgentTargetsDef,

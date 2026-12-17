@@ -8,16 +8,11 @@ import { locate, viewKey } from '../core/layout';
 import { useStore } from './store';
 import { terms, useTerms } from './terms';
 
-function panePresence(m: string, pane: string) {
-  const { machinesLoaded, machines } = useStore.getState();
-  if (machinesLoaded && !Object.hasOwn(machines, m)) return 'removed';
-  const layout = terms.syncedVersion(m) === undefined ? undefined : terms.layout(m);
-  if (layout) return locate(layout, pane) ? 'present' : 'absent';
-}
-
 export function isPaneGone(m: string, pane: string) {
-  const state = panePresence(m, pane);
-  return state === 'removed' || state === 'absent';
+  const { machinesLoaded, machines } = useStore.getState();
+  if (machinesLoaded && !Object.hasOwn(machines, m)) return true;
+  const layout = terms.syncedVersion(m) === undefined ? undefined : terms.layout(m);
+  return !!layout && !locate(layout, pane);
 }
 
 export function followPaneRemoval(prune: () => void) {
@@ -38,7 +33,7 @@ export function followPaneRemoval(prune: () => void) {
 }
 
 type Records = Record<string, unknown>;
-const keyOf = (m: string, id: string) => m + '\n' + id;
+const recordKey = (m: string, id: string) => m + '\n' + id;
 
 /** The original storage format is a flat map keyed by machine and view id.
  * Keep unreadable data in place. Only recognized rows participate in cleanup. */
@@ -46,12 +41,10 @@ export function paneRecords<T>(
   name: string,
   valid: (value: unknown) => value is T,
   options: {
-    presence?: (m: string, id: string, kept: boolean) => void;
-    reconcile?: (value: T, present: boolean) => T | undefined;
     newest?: { count: number; at: (value: T) => number };
   } = {},
 ) {
-  const { presence, newest } = options;
+  const { newest } = options;
   const key = APP_SLUG + '.' + name;
   function read(): Records | undefined {
     try {
@@ -85,17 +78,13 @@ export function paneRecords<T>(
   }
 
   function get(m: string, id: string) {
-    const value = read()?.[keyOf(m, id)];
+    const value = read()?.[recordKey(m, id)];
     return valid(value) ? value : undefined;
-  }
-
-  function find(m: string, matches: (id: string, value: T) => boolean) {
-    for (const row of rows(read() ?? {})) if (row.m === m && matches(row.id, row.value)) return row.id;
   }
 
   function set(m: string, id: string, value: T | undefined) {
     const data = read();
-    const k = keyOf(m, id);
+    const k = recordKey(m, id);
     if (!data || (Object.hasOwn(data, k) && !valid(data[k]))) return false;
     if (value === undefined && !Object.hasOwn(data, k)) return true;
     if (value === undefined) delete data[k];
@@ -107,36 +96,21 @@ export function paneRecords<T>(
     return write(data);
   }
 
-  function prune(restore = false) {
+  function prune() {
     const data = read();
     if (!data) return;
-    const notices: [string, string, boolean][] = [];
     let changed = false;
-    for (const { k, m, id, value } of rows(data)) {
-      const state = panePresence(m, viewKey(id));
-      let next: T | undefined = value;
-      if (state === 'removed') next = undefined;
-      else if (state && options.reconcile) next = options.reconcile(value, state === 'present');
-      else if (state === 'absent') next = undefined;
-      if (next !== value) {
-        if (next === undefined) delete data[k];
-        else data[k] = next;
-        changed = true;
-      }
-      if (presence && (restore || next !== value)) notices.push([m, id, next !== undefined]);
+    for (const { k, m, id } of rows(data)) {
+      if (!isPaneGone(m, viewKey(id))) continue;
+      delete data[k];
+      changed = true;
     }
-    // Releasing a guard can synchronously save another pane in this map.
     if (changed) write(data);
-    for (const notice of notices) presence?.(...notice);
   }
 
-  function follow(pruneMemory?: () => void) {
-    const update = (initial = false) => {
-      prune(initial);
-      pruneMemory?.();
-    };
-    update(true);
-    return followPaneRemoval(update);
+  function follow() {
+    prune();
+    return followPaneRemoval(prune);
   }
-  return { get, find, set, follow, keyOf, panePresence };
+  return { get, set, follow };
 }

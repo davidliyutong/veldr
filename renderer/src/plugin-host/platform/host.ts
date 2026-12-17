@@ -299,7 +299,6 @@ export class PluginHost {
   readonly #entries = new Map<string, HostEntry>();
   #startupFinished = false;
   #resetting = false;
-  readonly #startupListeners = new Set<() => void>();
   readonly #stateListeners = new Set<() => void>();
   #isEnabled: (pluginId: string) => boolean;
 
@@ -613,30 +612,11 @@ export class PluginHost {
     return this.#startupFinished;
   }
 
-  onStartupFinished(fn: () => void): () => void {
-    if (this.#startupFinished) {
-      fn();
-      return () => {};
-    }
-    this.#startupListeners.add(fn);
-    return () => {
-      this.#startupListeners.delete(fn);
-    };
-  }
-
   /** Activates every enabled, non-suspended plugin declaring `event` in its
    * manifest's activationEvents. */
   async activateByEvent(event: ActivationEvent): Promise<void> {
     if (event === 'onStartupFinished') {
       this.#startupFinished = true;
-      for (const fn of [...this.#startupListeners]) {
-        if (!this.#startupListeners.delete(fn)) continue;
-        try {
-          fn();
-        } catch (err) {
-          console.warn('plugin startup listener threw', err);
-        }
-      }
     }
     const targets: { id: string; lifetime: symbol }[] = [];
     for (const entry of this.#entries.values()) {
@@ -715,7 +695,6 @@ export class PluginHost {
     this.#resetting = true;
     try {
       this.#startupFinished = false;
-      this.#startupListeners.clear();
       for (const id of [...this.#entries.keys()]) {
         this.#teardownEntry(id, { kind: 'deactivated' });
       }

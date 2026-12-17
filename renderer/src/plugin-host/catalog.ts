@@ -19,9 +19,6 @@ interface LazyLoader {
 }
 const pluginLoaders = new WeakMap<PluginDef, LazyLoader>();
 export const loaderFor = (owner: PluginDef) => pluginLoaders.get(owner);
-export function onStartupFinished(fn: () => void): () => void {
-  return pluginHost.onStartupFinished(fn);
-}
 
 // Preparing a new stub must leave a running registration's loader alone.
 export function registerPluginLoader(stub: PluginDef, loader: LazyLoader) {

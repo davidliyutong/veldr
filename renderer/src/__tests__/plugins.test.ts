@@ -70,9 +70,8 @@ import { shownInRows } from '../components/settings/helpers';
 import { searchPages } from '../components/settings/SettingsSearch';
 import '../commands/commands';
 import { commandEnabled, runCommand } from '../commands/keymap';
-import { newTabMenu } from '../commands/menus';
 import { fakeSettingsApi } from './fakeSettings';
-import { NewTabGroup, type NewTabItem, type PluginDef } from '../plugin-host/api';
+import { type PluginDef } from '../plugin-host/api';
 import { WHITEBOARD_PLUGIN } from '../../../plugins/whiteboard/ui/view';
 import { appPlugins } from '../app/plugins';
 import { followStandalonePage, isStandalonePage, matchStandaloneRoute, registerStandaloneRoute } from '../platform/windowMode';
@@ -475,60 +474,6 @@ describe('plugins', () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(useStore.getState().toasts).toHaveLength(0);
     expect(warn).toHaveBeenCalled();
-  });
-
-  it('puts new-tab items in a group per plugin, and the items naming a group of every plugin in one, where the first is', () => {
-    const item = (id: string, group?: NewTabGroup): NewTabItem => ({
-      id,
-      title: 'plugins.gui.title',
-      icon: Files,
-      ...(group ? { group } : {}),
-      run() {},
-    });
-    const plugin = (id: string, items: NewTabItem[], enableSetting?: string): PluginDef => ({
-      id,
-      title: 'plugins.gui.title',
-      icon: Files,
-      ...(enableSetting ? { enableSetting } : {}),
-      newTabItems: () => items,
-    });
-    // Not loaded yet: its stub's item names the group.
-    const later = lazyPlugin(
-      {
-        id: 'later',
-        title: 'plugins.gui.title',
-        icon: Files,
-        newTabItems: [{ id: 'later.note', title: 'plugins.gui.title', icon: Files, group: NewTabGroup.Notes }],
-      },
-      () => new Promise<PluginDef>(() => {}),
-    );
-    definePlugins([
-      plugin('a', [item('a1'), item('a2')]),
-      plugin('b', [item('b1', NewTabGroup.Notes)], 'b.enabled'),
-      plugin('c', [item('c1')]),
-      later,
-      plugin('d', [item('d1', NewTabGroup.Notes), item('d2')]),
-    ]);
-    const ids = () => newTabGroups('m').map((g) => g.map((i) => i.id));
-    expect(ids()).toEqual([['a1', 'a2'], ['b1', 'later.note', 'd1'], ['c1'], ['d2']]);
-    // The menu: Terminal, then a separator before each group.
-    expect(newTabMenu('m', 'ws').map((e) => (e === 'sep' ? '|' : 'item'))).toEqual([
-      'item',
-      '|',
-      'item',
-      'item',
-      '|',
-      'item',
-      'item',
-      'item',
-      '|',
-      'item',
-      '|',
-      'item',
-    ]);
-    // A plugin off: the group stands where the first that is on puts it.
-    setValue('b.enabled', false);
-    expect(ids()).toEqual([['a1', 'a2'], ['c1'], ['later.note', 'd1'], ['d2']]);
   });
 
   it('shows the whiteboard in the new-tab menu, before and after its plugin loads', async () => {

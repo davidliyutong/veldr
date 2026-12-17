@@ -16,7 +16,6 @@ import {
   type KeepMounted,
   type LegacyLeafKind,
   type MenuContext,
-  type NewTabGroup,
   type OverlayDef,
   type PanelDef,
   type PaneViewDef,
@@ -114,8 +113,6 @@ export interface LazyNewTabStub {
   id: string;
   title: MessageKey;
   icon: IconComponent;
-  /** NewTabItem.group, the same as the loaded plugin's item. */
-  group?: NewTabGroup;
 }
 
 export interface LazyPluginStub {
@@ -585,7 +582,6 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
           id: item.id,
           title: item.title,
           icon: item.icon,
-          ...(item.group !== undefined ? { group: item.group } : {}),
           run: (machine, ws) => {
             const owner = capturePluginAction(m, stub.id);
             const valid = () => owner?.() && (currentWorkspace?.() ?? true);

@@ -7,7 +7,6 @@ import { useTerms } from '@host/terminals';
 import { pluginViews } from '@host/layout';
 import { onReconnect } from '@host/reconnect';
 import { actions } from '@host/workspace';
-import { NewTabGroup } from '@host/contributions';
 import type { LazyPluginStub } from '@host/manifest';
 import { retainBoardSummaries, loadWhiteboards, applyWhiteboardMessage, boardTitleOf, useWhiteboards } from './state';
 import { boardIdOf, WHITEBOARD_OPEN_COMMAND, WHITEBOARD_PANEL, WHITEBOARD_PANEL_COMMAND, WHITEBOARD_PLUGIN, WHITEBOARD_VIEW } from './view';
@@ -62,6 +61,6 @@ export const whiteboardManifest = {
   commands: {
     [WHITEBOARD_OPEN_COMMAND]: { enabled: () => !!actions.focusedContext() },
   },
-  newTabItems: [{ id: WHITEBOARD_PLUGIN, title: 'whiteboard.newTab', icon: PenTool, group: NewTabGroup.Notes }],
+  newTabItems: [{ id: WHITEBOARD_PLUGIN, title: 'whiteboard.newTab', icon: PenTool }],
   onMessage: (_m, data) => applyWhiteboardMessage(data),
 } as const satisfies LazyPluginStub;

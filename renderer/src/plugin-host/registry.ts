@@ -69,7 +69,6 @@ export {
   PANEL_VIEW,
   allPlugins,
   usePluginList,
-  onStartupFinished,
   registerPluginLoader,
   ensurePluginLoaded,
   isPluginPending,
@@ -727,28 +726,23 @@ export const pluginPaletteItems = (): PaletteItem[] =>
   );
 
 /** The kinds of tab the plugins that are on add to the new-tab menu for
- * machine m, in plugin order: a group for each plugin that has any, but
- * the items naming a group (NewTabItem.group) of every plugin in one, where
- * the first of them is. */
+ * machine m, in plugin order: one group per plugin that has any. */
 export function newTabGroups(m: string, currentWorkspace?: () => boolean): NewTabItem[][] {
-  const groups = new Map<string, NewTabItem[]>();
+  const groups: NewTabItem[][] = [];
   for (const { p, current } of recipients((p) => p.newTabItems, m)) {
     if (!current()) continue;
     const items = safeInvoke(p.id, 'newTabItems', () => p.newTabItems!(m, currentWorkspace), []);
-    for (const original of items) {
-      const item: NewTabItem = {
+    if (!items.length) continue;
+    groups.push(
+      items.map((original) => ({
         ...original,
         run(machine, workspace) {
           if (machine === m && current()) return original.run(m, workspace);
         },
-      };
-      const key = item.group === undefined ? `plugin:${p.id}` : `group:${item.group}`;
-      const group = groups.get(key);
-      if (group) group.push(item);
-      else groups.set(key, [item]);
-    }
+      })),
+    );
   }
-  return [...groups.values()];
+  return groups;
 }
 
 /** Tells the plugins that are on of a workspace the user made
