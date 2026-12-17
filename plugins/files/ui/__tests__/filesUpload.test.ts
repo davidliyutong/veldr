@@ -8,7 +8,7 @@
 
 import { setClipboard, useFileClipboard } from '../clipboard';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { TransfersService, type PlacedUpload } from '../../../../renderer/src/plugin-host/platform/contracts';
+import { TransfersService } from '../../../../renderer/src/plugin-host/platform/contracts';
 import { serviceRegistry } from '../../../../renderer/src/plugin-host/platform/services';
 import { fileCopyUri, workingCopies } from '../../../../renderer/src/editor/workingCopy';
 import { withTransfers } from '@test/transfers';
@@ -291,59 +291,35 @@ describe('uploading into a folder', () => {
     }
   });
 
-  it('retries a transiently failed subdirectory in mkdirs when a partially failed folder upload is retried', async () => {
+  it('fails files under a subdirectory whose mkdirs returned exists without retrying mkdirs, while uploading other files', async () => {
+    there = { '/r/photos': true, '/r/photos/sub': false };
     let mkdirsCalls = 0;
-    acts.mkdirs = (body: { paths: string[] }) => {
+    acts.mkdirs = () => {
       mkdirsCalls++;
-      if (mkdirsCalls === 1) {
-        there['/r/photos/ok'] = true;
-        return { paths: ['/r/photos/ok'], failed: { '/r/photos/sub': 'offline' } };
-      }
-      for (const p of body.paths) there[p] = true;
-      return { paths: body.paths };
+      there['/r/photos/ok'] = true;
+      return { paths: ['/r/photos/ok'], failed: { '/r/photos/sub': 'exists' } };
     };
 
-    const captured: PlacedUpload[] = [];
-    const baseTransfers = serviceRegistry.peek(TransfersService)!;
-    let resumeFrom = -1;
-    serviceRegistry.provide(TransfersService, {
-      ...baseTransfers,
-      async uploadPlaced(_m, items) {
-        captured.push(...items);
-        const item = items[0]!;
-        for (let k = 0; k < item.files.length; k++) {
-          try {
-            await item.send(k, {});
-          } catch (e) {
-            if ((e as { code?: string }).code === 'offline') {
-              resumeFrom = k;
-              return [undefined];
-            }
-            throw e;
-          }
-        }
-        return [item.path];
-      },
-    });
-
-    await uploadInto('m', '/r', [{ rel: 'photos' }, pick('photos/ok/a.txt', 3), pick('photos/sub/b.txt', 4), pick('photos/sub/c.txt', 5)]);
-    expect(resumeFrom).toBe(1);
-    expect(uploads()).toEqual([['/r/photos/ok/a.txt', false]]);
-
-    // Retry from the failed index: recreates /r/photos/sub once and uploads b.txt and c.txt without resending a.txt.
-    const item = captured[0]!;
-    for (let k = resumeFrom; k < item.files.length; k++) {
-      await item.send(k, {});
-    }
-    expect(mkdirsCalls).toBe(2);
-    expect(posts.filter(([a]) => a === 'mkdirs')).toEqual([
-      ['mkdirs', { paths: ['/r/photos/ok', '/r/photos/sub'] }],
-      ['mkdirs', { paths: ['/r/photos/sub'] }],
+    const done = uploadInto('m', '/r', [
+      { rel: 'photos' },
+      pick('photos/ok/a.txt', 3),
+      pick('photos/sub/b.txt', 4),
+      pick('photos/sub/c.txt', 5),
+      pick('photos/d.txt', 2),
     ]);
+    await answer('replace');
+    await done;
+
+    expect(mkdirsCalls).toBe(1);
+    expect(posts.filter(([a]) => a === 'mkdirs')).toEqual([['mkdirs', { paths: ['/r/photos/ok', '/r/photos/sub'] }]]);
+    expect(transfers.errors).toHaveLength(2);
+    for (const err of transfers.errors) {
+      expect(err).toBeInstanceOf(FilesError);
+      expect((err as FilesError).code).toBe('exists');
+    }
     expect(uploads()).toEqual([
-      ['/r/photos/ok/a.txt', false],
-      ['/r/photos/sub/b.txt', false],
-      ['/r/photos/sub/c.txt', false],
+      ['/r/photos/ok/a.txt', true],
+      ['/r/photos/d.txt', true],
     ]);
   });
 });

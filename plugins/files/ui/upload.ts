@@ -419,12 +419,11 @@ export async function uploadInto(
     }
     const files = parts.filter((p) => p.file);
     const pathOf = (p: Picked) => join(root, p.rel.slice(n.length + 1));
-    const failedDirEntries = (dest: string): Array<readonly [string, string]> => {
-      const matched: Array<readonly [string, string]> = [];
-      for (const entry of failedDirs) {
-        if (within(dest, entry[0])) matched.push(entry);
+    const failedDirCode = (dest: string): string | undefined => {
+      for (const [failedDir, code] of failedDirs) {
+        if (within(dest, failedDir)) return code;
       }
-      return matched;
+      return undefined;
     };
     const coveredFailedDirs = new Set<string>();
     for (const p of files) {
@@ -436,7 +435,6 @@ export async function uploadInto(
     const uncoveredDirError = [...failedDirs.entries()].find(([d]) => !coveredFailedDirs.has(d));
     if (uncoveredDirError) toast(errorText(new FilesError(uncoveredDirError[1], uncoveredDirError[1])));
     if (!files.length && failedDirs.size) continue;
-    const attempted = new Set<number>();
     items.push({
       sourceRoot: parts[0].sourceRoot,
       incompletePrep: failedDirs.size > 0,
@@ -446,25 +444,8 @@ export async function uploadInto(
       path: root,
       send: async (k, o) => {
         const dest = pathOf(files[k]);
-        const blocked = failedDirEntries(dest);
-        if (blocked.length) {
-          if (!attempted.has(k)) {
-            attempted.add(k);
-            throw new FilesError(blocked[0][1], blocked[0][1]);
-          }
-          const dirsToRetry = blocked.map(([d]) => d);
-          const retried = await filesApi.mkdirs(m, dirsToRetry);
-          for (const d of dirsToRetry) {
-            const retryErr = retried.failed?.[d];
-            if (retryErr) failedDirs.set(d, retryErr);
-            else failedDirs.delete(d);
-          }
-          const stillBlocked = dirsToRetry.find((d) => failedDirs.has(d));
-          if (stillBlocked) {
-            const errCode = failedDirs.get(stillBlocked)!;
-            throw new FilesError(errCode, errCode);
-          }
-        }
+        const blocked = failedDirCode(dest);
+        if (blocked !== undefined) throw new FilesError(blocked, blocked);
         const landed = await filesApi.upload(m, dest, files[k].file!, { ...o, replace });
         invalidateUploaded(m, dest, landed);
         return landed;
