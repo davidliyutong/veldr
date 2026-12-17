@@ -23,6 +23,7 @@ import {
   interacting,
   isBoardElement,
   persistentAppState,
+  pointerDown,
   sameSettings,
   sceneSettings,
   type BoardElement,
@@ -171,6 +172,8 @@ interface View {
   /** A view-only canvas changed (an interaction under way when drawing
    * moved): it shows the board again once the interaction ends. */
   diverged: boolean;
+  /** The pointer is held down on this view's canvas. */
+  pointerDown: boolean;
 }
 
 function randomToken(): string {
@@ -344,8 +347,12 @@ class BoardConnection {
 
   /** The hub announced that it stored the board as version. */
   heard(version: number): void {
-    // Only a viewer has the strokes the version stores.
-    if (this.#listed) this.#version = Math.max(this.#version, version);
+    // Only a viewer already following the session has the strokes the version
+    // stores: never before joined arrives or while resuming an earlier scene.
+    const s = this.#state;
+    if (this.#listed && (s.kind === 'reading' || (s.kind === 'ready' && s.role.kind !== 'resuming'))) {
+      this.#version = Math.max(this.#version, version);
+    }
   }
 
   event(e: LiveEvent): void {
@@ -572,7 +579,12 @@ class BoardConnection {
     return s.role.kind === 'drawing' && this.#views.size > 0 && ![...this.#views].some((v) => v.focused);
   }
 
-  /** Lets go, once wanted, when no interaction is under way and the images
+  #anyPointerDown(): boolean {
+    for (const view of this.#views) if (view.pointerDown) return true;
+    return false;
+  }
+
+  /** Lets go, once wanted, when no pointer is held down and the images
    * drawn are on the hub, its text committed and what was drawn sent first.
    * Checked whenever one of these may change; one timer. */
   #maybeLetGo(): void {
@@ -586,7 +598,7 @@ class BoardConnection {
     this.#letGoTimer = setTimeout(() => {
       this.#letGoTimer = undefined;
       const s = this.#state;
-      if (s.kind !== 'ready' || !this.#letGoWanted() || this.#drawingShape || this.#awaitingUpload()) return;
+      if (s.kind !== 'ready' || !this.#letGoWanted() || this.#anyPointerDown() || this.#awaitingUpload()) return;
       this.#flush(true);
       this.#send({ t: LiveRequestType.Release });
       s.role = s.role.kind === 'releasing' ? { kind: 'releasing', sent: true } : { kind: 'free' };
@@ -655,6 +667,7 @@ class BoardConnection {
     const settings = sceneSettings(appState);
     const settingsChanged = !sameSettings(settings, this.#settings);
     const busy = interacting(appState);
+    view.pointerDown = pointerDown(appState);
     // The edits of a canvas the pane shows as editable count.
     const status = this.#status();
     if (s.kind !== 'ready' || status?.kind !== 'ready' || !status.editable || !canEditBoards(this.user)) {
@@ -693,7 +706,7 @@ class BoardConnection {
     }
     // The pointer lifted, the text committed: what was drawn goes at once.
     if (ended) this.#flush(true);
-    if (!busy) this.#maybeLetGo();
+    if (!this.#anyPointerDown()) this.#maybeLetGo();
   }
 
   #clearOutbox(): void {
@@ -850,7 +863,10 @@ class BoardConnection {
 
   attach(view: View, handle: CanvasHandle | undefined): void {
     view.canvas = handle ? { kind: 'mounting', handle } : { kind: 'none' };
-    if (!handle) view.rev = -1;
+    if (!handle) {
+      view.rev = -1;
+      view.pointerDown = false;
+    }
   }
 
   restored(view: View, elements: readonly unknown[]): void {
@@ -967,7 +983,7 @@ class BoardConnection {
 
   acquire(m: string, pane: string): View {
     const reopen = this.#views.size === 0 && this.#rev > 0;
-    const view: View = { m, pane, focused: false, canvas: { kind: 'none' }, rev: -1, seen: new Map(), diverged: false };
+    const view: View = { m, pane, focused: false, canvas: { kind: 'none' }, rev: -1, seen: new Map(), diverged: false, pointerDown: false };
     this.#views.add(view);
     this.#lastPane = { m, pane };
     if (reopen && this.#state.kind !== 'gone') this.#open(false);

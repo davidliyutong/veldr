@@ -29,6 +29,8 @@ interface FakeEditor {
   hover(): void;
   /** Holds the pointer down (a drag, a line being drawn) or lets it go. */
   press(down: boolean): void;
+  /** Places or updates a click-by-click multi-point line (leaves multiElement and newElement set). */
+  multiLine(id: string, points: Array<[number, number]>, down?: boolean): void;
   /** Opens the text editor on a new text element. */
   type(id: string, text: string): void;
   /** Replaces the scene, as opening or dropping a file does: no deleted copies of what it replaced. */
@@ -136,6 +138,16 @@ vi.mock('@excalidraw/excalidraw', async () => {
         },
         hover: () => this.setState((s) => ({ appState: { ...s.appState, cursorX: Number(s.appState.cursorX ?? 0) + 1 } })),
         press: (down) => this.setState((s) => ({ appState: { ...s.appState, cursorButton: down ? 'down' : 'up' } })),
+        multiLine: (id, points, down = false) => {
+          const existing = this.scene.find((el) => el.id === id);
+          const next = existing
+            ? { ...existing, points, version: Number(existing.version ?? 1) + 1, versionNonce: Number(existing.versionNonce ?? 1) + 7 }
+            : { id, type: 'line', points, version: 1, versionNonce: 1 };
+          this.scene = existing ? this.scene.map((el) => (el.id === id ? next : el)) : [...this.scene, next];
+          this.setState((s) => ({
+            appState: { ...s.appState, cursorButton: down ? 'down' : 'up', multiElement: next, newElement: next },
+          }));
+        },
         type: (id, text) => {
           this.scene = [...this.scene, { id, type: 'text', text, version: 1, versionNonce: 1 }];
           this.setState((s) => ({ appState: { ...s.appState, editingTextElement: { id } } }));
@@ -1337,5 +1349,185 @@ describe('a live board in a window', () => {
     });
     await settle();
     expect(sentTypes()).toEqual(['whiteboard.open', 'whiteboard.open']);
+  });
+
+  it('lets go on focus loss during an unfinished multi-point line, waiting only while the pointer is down', async () => {
+    windowFocused();
+    await show({ focused: true });
+    // Click-by-click multi-point line: pointer lifted between points while
+    // Excalidraw still holds multiElement and newElement in appState.
+    act(() => fake.editor!.multiLine('l1', [[0, 0]], true));
+    await advance(50);
+    act(() =>
+      fake.editor!.multiLine(
+        'l1',
+        [
+          [0, 0],
+          [20, 10],
+        ],
+        false,
+      ),
+    );
+    // Focus leaves before the line is finished and before DRAWING_INTERVAL_MS elapses.
+    await advance(5);
+    await show({ focused: false });
+    await advance(100);
+    expect(hub.sent.slice(-2)).toEqual([
+      {
+        t: 'whiteboard.stroke',
+        board: 'board-1',
+        n: expect.any(Number),
+        elements: [
+          expect.objectContaining({
+            id: 'l1',
+            points: [
+              [0, 0],
+              [20, 10],
+            ],
+            version: 2,
+          }),
+        ],
+      },
+      { t: 'whiteboard.release', board: 'board-1' },
+    ]);
+    expect(notice()).toBeUndefined();
+
+    // Pointer held down while focus leaves: waits until pointer lifts even if multiElement stays set.
+    event({ t: 'drawing', by: { kind: 'nobody' }, seq: 2 });
+    await show({ focused: true });
+    act(() =>
+      fake.editor!.multiLine(
+        'l1',
+        [
+          [0, 0],
+          [20, 10],
+          [40, 0],
+        ],
+        true,
+      ),
+    );
+    await advance(50);
+    const beforeBlur = hub.sent.length;
+    vi.mocked(document.hasFocus).mockReturnValue(false);
+    await act(async () => void window.dispatchEvent(new Event('blur')));
+    await advance(200);
+    expect(hub.sent.slice(beforeBlur).map((m) => m.t)).not.toContain('whiteboard.release');
+    // Pointer lifts (multiElement still active): flushes and releases without waiting further.
+    act(() =>
+      fake.editor!.multiLine(
+        'l1',
+        [
+          [0, 0],
+          [20, 10],
+          [40, 20],
+        ],
+        false,
+      ),
+    );
+    await advance(100);
+    expect(hub.sent.slice(-2).map((m) => m.t)).toEqual(['whiteboard.stroke', 'whiteboard.release']);
+    expect(strokes().at(-1)).toMatchObject({
+      elements: [
+        expect.objectContaining({
+          id: 'l1',
+          points: [
+            [0, 0],
+            [20, 10],
+            [40, 20],
+          ],
+          version: 4,
+        }),
+      ],
+    });
+  });
+
+  it('keeps waiting for a held pointer when a second pane of the same board mirrors its edit', async () => {
+    windowFocused();
+    await show({ i: 0, focused: true }, { i: 1, focused: false });
+    const [a] = fake.editors;
+    act(() => a.press(true));
+    act(() => a.nudge());
+    await advance(50);
+    const beforeBlur = hub.sent.length;
+    vi.mocked(document.hasFocus).mockReturnValue(false);
+    await act(async () => void window.dispatchEvent(new Event('blur')));
+    await advance(200);
+    expect(hub.sent.slice(beforeBlur).map((m) => m.t)).not.toContain('whiteboard.release');
+    act(() => a.press(false));
+    await advance(100);
+    expect(hub.sent.at(-1)).toEqual({ t: 'whiteboard.release', board: 'board-1' });
+  });
+
+  it('adopts a broadcast stored version only while reading or ready, never before joined arrives on reconnect', async () => {
+    await open();
+    // Local unsent edit to e1 before going offline (known version is 1).
+    act(() => fake.editor!.nudge());
+    act(() => useStore.setState({ connected: false }));
+
+    // Reconnect: hold the hub's joined answer so we stay in `joining`.
+    hub.grant = false;
+    vi.mocked(conn.sendNow).mockImplementationOnce((msg: unknown) => {
+      hub.sent.push(msg as Record<string, unknown>);
+    });
+    act(() => useStore.setState({ connected: true }));
+    expect(hub.sent.at(-1)?.t).toBe('whiteboard.open');
+
+    // Another window's save broadcast arrives before the hub processes our open.
+    act(() => applyWhiteboardMessage({ t: 'changed', kind: 'updated', boardId: 'board-1', version: 2, updatedAt: 2000 }));
+
+    // The earlier session ends and a fresh session starts at version 2.
+    hub.session = 's2';
+    hub.seq = 0;
+    hub.board = record({ version: 2, data: { elements: [{ id: 'e1', type: 'rectangle', x: 99, version: 2, versionNonce: 9 }] } });
+    event({ t: 'joined', at: { session: 's2', seq: 0 }, version: 2, by: { kind: 'nobody' } });
+    await settle();
+    // Claim must carry version 1 (not the unseen broadcast version 2), so the hub rejects stale resume.
+    expect(hub.sent.at(-1)).toEqual({ t: 'whiteboard.claim', board: 'board-1', at: { session: SESSION, seq: 0 }, version: 1 });
+
+    // A broadcast arriving while still resuming (waiting on claim) is ignored as well.
+    act(() => applyWhiteboardMessage({ t: 'changed', kind: 'updated', boardId: 'board-1', version: 3, updatedAt: 3000 }));
+    act(() => useStore.setState({ connected: false }));
+    hub.session = 's3';
+    act(() => useStore.setState({ connected: true }));
+    await settle();
+    expect(hub.sent.at(-1)).toEqual({ t: 'whiteboard.claim', board: 'board-1', at: { session: SESSION, seq: 0 }, version: 1 });
+
+    // Hub refuses the stale resume: window reloads version 2 instead of overwriting e1.
+    event({ t: 'claim', granted: false });
+    await settle();
+    expect(fake.editor!.elements()).toEqual([expect.objectContaining({ id: 'e1', x: 99, version: 2 })]);
+    expect(notice()).toContain(t('whiteboard.discarded'));
+
+    // While ready: a broadcast version IS adopted.
+    act(() => applyWhiteboardMessage({ t: 'changed', kind: 'updated', boardId: 'board-1', version: 4, updatedAt: 4000 }));
+    act(() => fake.editor!.draw({ id: 'after-ready' }));
+    act(() => useStore.setState({ connected: false }));
+    hub.session = 's4';
+    hub.board = record({ version: 4 });
+    act(() => useStore.setState({ connected: true }));
+    await settle();
+    expect(hub.sent.at(-1)).toEqual({ t: 'whiteboard.claim', board: 'board-1', at: { session: 's3', seq: 0 }, version: 4 });
+    event({ t: 'claim', granted: true, seq: 0 });
+    await settle();
+    event({ t: 'saved', n: strokes().at(-1)!.n, version: 5 });
+
+    // While reading (GET /boards/:id in flight after joined): a broadcast version IS adopted.
+    ui.unmount();
+    dropBoards();
+    hub.read = 'hold';
+    hub.session = 's5';
+    hub.seq = 0;
+    hub.board = record({ version: 5 });
+    await show({ focused: true });
+    act(() => applyWhiteboardMessage({ t: 'changed', kind: 'updated', boardId: 'board-1', version: 6, updatedAt: 6000 }));
+    await act(async () => hub.held.shift()!());
+    await settle();
+    act(() => fake.editor!.draw({ id: 'after-reading' }));
+    act(() => useStore.setState({ connected: false }));
+    hub.read = 'ok';
+    hub.session = 's6';
+    act(() => useStore.setState({ connected: true }));
+    await settle();
+    expect(hub.sent.at(-1)).toEqual({ t: 'whiteboard.claim', board: 'board-1', at: { session: 's5', seq: 0 }, version: 6 });
   });
 });

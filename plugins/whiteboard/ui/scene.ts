@@ -64,5 +64,11 @@ export function interacting(appState: Record<string, unknown>): boolean {
   );
 }
 
+/** Whether the pointer is held down on the canvas: releasing the lock waits
+ * for this, not for an unfinished click-by-click multi-point line. */
+export function pointerDown(appState: Record<string, unknown>): boolean {
+  return appState.cursorButton === 'down';
+}
+
 /** A deep copy of a scene's JSON: a canvas may change its elements in place. */
 export const cloneJson = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
