@@ -16,7 +16,6 @@ func TestFrameRoundtripAllTypes(t *testing.T) {
 		{Type: FrameData, Lane: LaneControl, SID: 7, Body: []byte{0, 1, 2, 3, 255}},
 		{Type: FrameData, Lane: LaneEvents, SID: 7, Body: nil},
 		{Type: FrameData, Lane: LaneBulk, SID: 7, Body: bytes.Repeat([]byte("A"), 65536)},
-		{Type: FrameData, Lane: LaneMedia, SID: 7, Body: []byte("video-keyframe")},
 		{Type: FramePause, Lane: LaneBulk, SID: 7, Body: EncodeBackpressureBody(1048576)},
 		{Type: FrameDrain, Lane: LaneBulk, SID: 7, Body: EncodeBackpressureBody(16384)},
 		{Type: FrameCredit, Lane: LaneBulk, SID: 7, Body: EncodeCreditBody(262144)},
@@ -89,7 +88,7 @@ func TestReadFrameRejectsMalformed(t *testing.T) {
 				b := make([]byte, 10)
 				binary.BigEndian.PutUint32(b[0:4], HeaderSize)
 				b[4] = byte(FrameData)
-				b[5] = 4 // only 0..3 are valid
+				b[5] = 3 // only 0..2 are valid
 				return b
 			}(),
 			wantErr: ErrInvalidLane,
@@ -100,7 +99,7 @@ func TestReadFrameRejectsMalformed(t *testing.T) {
 				b := make([]byte, 14)
 				binary.BigEndian.PutUint32(b[0:4], HeaderSize+CreditBodySize)
 				b[4] = byte(FrameCredit)
-				b[5] = 4 // only 0..3 are valid
+				b[5] = 3 // only 0..2 are valid
 				binary.BigEndian.PutUint32(b[10:14], 1024)
 				return b
 			}(),
@@ -137,7 +136,6 @@ func TestLaneHelpers(t *testing.T) {
 		{LaneControl, "control"},
 		{LaneEvents, "events"},
 		{LaneBulk, "bulk"},
-		{LaneMedia, "media"},
 	}
 	for _, w := range want {
 		name, ok := LaneName(w.id)
@@ -152,8 +150,11 @@ func TestLaneHelpers(t *testing.T) {
 			t.Fatalf("IsValidLane(%d) = false", w.id)
 		}
 	}
-	if _, ok := LaneName(4); ok {
-		t.Fatal("expected LaneName(4) to fail")
+	if _, ok := LaneName(3); ok {
+		t.Fatal("expected LaneName(3) to fail")
+	}
+	if IsValidLane(3) {
+		t.Fatal("expected IsValidLane(3) to be false")
 	}
 	if _, ok := ParseLane("unknown"); ok {
 		t.Fatal("expected ParseLane(unknown) to fail")
@@ -220,7 +221,7 @@ func TestFrameWriterConcurrentSafety(t *testing.T) {
 			defer wg.Done()
 			for j := range perG {
 				payload := []byte{byte(id), byte(j)}
-				if err := fw.WriteData(uint32(id+1), LaneID(j%4), payload); err != nil {
+				if err := fw.WriteData(uint32(id+1), LaneID(j%LaneCount), payload); err != nil {
 					t.Errorf("WriteData error: %v", err)
 				}
 			}

@@ -6,7 +6,7 @@
 //
 //	[0..3]  length : uint32be  (byte length of header + body; 6 <= length <= MaxFramePayload+6)
 //	[4]     type   : uint8     (FrameCmd | FrameEvent | FrameData | FramePause | FrameDrain | FrameCredit)
-//	[5]     lane   : uint8     (0=control, 1=events, 2=bulk, 3=media)
+//	[5]     lane   : uint8     (0=control, 1=events, 2=bulk)
 //	[6..9]  sid    : uint32be  (session id; 0 for process-level control frames)
 //	[10..]  body   : []byte    (UTF-8 JSON for Cmd/Event, raw bytes for Data, uint64be for Pause/Drain, uint32be for Credit)
 package proto
@@ -61,21 +61,17 @@ const (
 	FrameCredit FrameType = 0x06
 )
 
-// LaneID identifies one of the four WebRTC DataChannels.
+// LaneID identifies one of the three WebRTC DataChannels.
 type LaneID uint8
 
 const (
 	LaneControl LaneID = 0
 	LaneEvents  LaneID = 1
 	LaneBulk    LaneID = 2
-	LaneMedia   LaneID = 3
 )
 
-// CoreLaneCount is the number of ordered reliable hublink lanes (control, events, bulk).
-const CoreLaneCount = 3
-
-// TotalLaneCount includes the optional unordered unreliable media lane.
-const TotalLaneCount = 4
+// LaneCount is the number of ordered reliable hublink lanes (control, events, bulk).
+const LaneCount = 3
 
 // LaneName returns the canonical DataChannel label for a lane ID.
 func LaneName(id LaneID) (string, bool) {
@@ -86,8 +82,6 @@ func LaneName(id LaneID) (string, bool) {
 		return "events", true
 	case LaneBulk:
 		return "bulk", true
-	case LaneMedia:
-		return "media", true
 	default:
 		return "", false
 	}
@@ -102,16 +96,14 @@ func ParseLane(label string) (LaneID, bool) {
 		return LaneEvents, true
 	case "bulk":
 		return LaneBulk, true
-	case "media":
-		return LaneMedia, true
 	default:
 		return 0, false
 	}
 }
 
-// IsValidLane reports whether id is one of the 4 defined lanes.
+// IsValidLane reports whether id is one of the 3 defined lanes.
 func IsValidLane(id LaneID) bool {
-	return id <= LaneMedia
+	return id <= LaneBulk
 }
 
 var (
@@ -147,7 +139,6 @@ type Command struct {
 	InboundCredit    uint64      `json:"inboundCredit,omitempty"`
 	MaxMessageSize   uint32      `json:"maxMessageSize,omitempty"`
 	MaxMessageCap    uint32      `json:"maxMessageCap,omitempty"`
-	EnableMedia      *bool       `json:"enableMedia,omitempty"`
 	IncludeLoopback  bool        `json:"includeLoopback,omitempty"`
 	Type             string      `json:"type,omitempty"`
 	SDP              string      `json:"sdp,omitempty"`
@@ -177,8 +168,6 @@ type Event struct {
 	ICEGatheringState  string   `json:"iceGatheringState,omitempty"`
 	MaxMessage         uint32   `json:"maxMessage,omitempty"`
 	Lanes              []string `json:"lanes,omitempty"`
-	Lane               string   `json:"lane,omitempty"`
-	Media              bool     `json:"media,omitempty"`
 	Phase              string   `json:"phase,omitempty"`
 	Generation         uint32   `json:"generation,omitempty"`
 	Reason             string   `json:"reason,omitempty"`

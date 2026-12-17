@@ -13,18 +13,6 @@ export const LANE_ID: Readonly<Record<LaneClass, number>> = {
   bulk: 2,
 };
 
-/** Optional 4th lane ID for unordered, non-retransmitting GUI video frames over WebRTC. */
-export const MEDIA_LANE_ID = 3;
-
-export type AllLaneClass = LaneClass | 'media';
-
-export const ALL_LANE_ID: Readonly<Record<AllLaneClass, number>> = {
-  control: 0,
-  events: 1,
-  bulk: 2,
-  media: 3,
-};
-
 export function laneFromId(id: number): LaneClass | undefined {
   switch (id) {
     case 0:
@@ -36,11 +24,6 @@ export function laneFromId(id: number): LaneClass | undefined {
     default:
       return undefined;
   }
-}
-
-export function allLaneFromId(id: number): AllLaneClass | undefined {
-  if (id === MEDIA_LANE_ID) return 'media';
-  return laneFromId(id);
 }
 
 export interface Lane {
@@ -62,9 +45,6 @@ export interface Transport {
    * the same Lane instance. On multi-lane transports (memory, rtc), each key is
    * an independent ordered reliable Lane. */
   readonly lanes: Record<LaneClass, Lane>;
-  /** Optional unordered, non-retransmitting Lane (`ordered: false, maxRetransmits: 0`)
-   * carrying GUI window video frames on WebRTC transports. */
-  readonly media?: Lane;
   /** Maximum size of a single transport message in bytes; at least 65536 (64 KiB). */
   readonly maxMessage: number;
   readonly kind: TransportKind;
@@ -89,9 +69,9 @@ type Pending = { message: Uint8Array; next?: Pending };
 
 /** One ordered lane. An empty message still costs a queue entry. Replacing
  * the receiver during a callback affects the next message, including one
- * already queued. Only unreliable media may discard earlier messages. */
+ * already queued. */
 export class LaneReceiver {
-  private readonly overflow: (() => void) | 'drop-oldest';
+  private readonly overflow: () => void;
   private readonly limit: number;
   private receiver?: Receive | null; // waiting, attached, or closed (null)
   private delivering = false;
@@ -100,7 +80,7 @@ export class LaneReceiver {
   private bytes = 0;
   private count = 0;
 
-  constructor(overflow: (() => void) | 'drop-oldest', limit = DEFAULT_PENDING_BYTES) {
+  constructor(overflow: () => void, limit = DEFAULT_PENDING_BYTES) {
     this.overflow = overflow;
     this.limit = limit;
   }
@@ -120,11 +100,7 @@ export class LaneReceiver {
   readonly push = (message: Uint8Array): void => {
     if (this.receiver === null) return;
     if (this.receiver && !this.delivering) return this.deliver(message);
-    while (this.count >= MAX_PENDING_MESSAGES || this.bytes + message.byteLength > this.limit) {
-      if (this.overflow !== 'drop-oldest') return this.overflow();
-      if (!this.first) return;
-      this.take();
-    }
+    if (this.count >= MAX_PENDING_MESSAGES || this.bytes + message.byteLength > this.limit) return this.overflow();
     // A slice of a socket read can otherwise retain the entire batch.
     const next = { message: message.byteLength === message.buffer.byteLength ? message : new Uint8Array(message) };
     if (this.last) this.last.next = next;
@@ -194,7 +170,6 @@ export function firstControl<K extends TransportKind>(
       return source.maxMessage;
     },
     lanes: isSinglePipe(source) ? { control, bulk: control, events: control } : { ...source.lanes, control },
-    media: source.media,
     close: (reason?: string) => source.close(reason),
     onClose: (fn: (reason: string) => void) => source.onClose(fn),
   };

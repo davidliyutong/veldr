@@ -2,11 +2,10 @@
 // as a pure L0 hublink transport.
 //
 // Responsibilities (strictly L0 only; Noise IK stays end-to-end in TypeScript):
-//   - Four DataChannels:
+//   - Three DataChannels:
 //   - control (lane 0): ordered, reliable
 //   - events  (lane 1): ordered, reliable
 //   - bulk    (lane 2): ordered, reliable
-//   - media   (lane 3): unordered, non-retransmitting (ordered=false, maxRetransmits=0)
 //   - Negotiated SCTP MaxMessageSize reported on open (>= 64 KiB).
 //   - Per-lane backpressure via DataChannel BufferedAmount / BufferedAmountLowThreshold.
 //   - In-process ICE restart without closing DataChannels or resetting the L0 session.
@@ -59,10 +58,9 @@ type Config struct {
 	ICEServers      []webrtc.ICEServer
 	HighWaterMark   uint64
 	LowWaterMark    uint64
-	InboundCredit   uint64        // Optional per-lane inbound byte credit (0 = unlimited; reliable lanes only)
+	InboundCredit   uint64        // Optional per-lane inbound byte credit (0 = unlimited)
 	MaxMessageSize  uint32        // Optional SettingEngine.SetSCTPMaxMessageSize override (0 = Pion default)
 	MaxMessageCap   uint32        // Upper cap on reported maxMessage (default 262144)
-	EnableMedia     bool          // Offerer creates the 4th unordered non-retransmitting "media" DataChannel
 	IncludeLoopback bool          // Allow loopback ICE candidates (for local/test environments)
 	FailedGrace     time.Duration // How long the connection may stay failed before the session ends (0 = DefaultFailedGrace)
 	LogWriter       io.Writer
@@ -79,7 +77,7 @@ type laneState struct {
 	recvNotifyCh  chan struct{}
 }
 
-// Session wraps a Pion PeerConnection with 4 hublink DataChannel lanes.
+// Session wraps a Pion PeerConnection with 3 hublink DataChannel lanes.
 type Session struct {
 	id            uint32
 	role          string
@@ -88,7 +86,6 @@ type Session struct {
 	creditBatch   uint64
 	inboundCredit uint64
 	maxMessageCap uint32
-	enableMedia   bool
 	failedGrace   time.Duration
 	cb            Callbacks
 
@@ -96,7 +93,7 @@ type Session struct {
 	closeCh chan struct{}
 
 	mu                sync.Mutex
-	lanes             [proto.TotalLaneCount]laneState
+	lanes             [proto.LaneCount]laneState
 	remoteDescSet     bool
 	pendingRemoteICE  []webrtc.ICECandidateInit
 	openEmitted       bool
@@ -110,8 +107,7 @@ type Session struct {
 	closeReason       string
 }
 
-func boolPtr(v bool) *bool       { return &v }
-func uint16Ptr(v uint16) *uint16 { return &v }
+func boolPtr(v bool) *bool { return &v }
 
 // NewSession constructs and initializes a WebRTC PeerConnection L0 session.
 func NewSession(cfg Config, cb Callbacks) (*Session, error) {
@@ -188,7 +184,6 @@ func NewSession(cfg Config, cb Callbacks) (*Session, error) {
 		creditBatch:   creditBatch,
 		inboundCredit: cfg.InboundCredit,
 		maxMessageCap: maxCap,
-		enableMedia:   cfg.EnableMedia,
 		failedGrace:   grace,
 		cb:            cb,
 		pc:            pc,
@@ -342,7 +337,7 @@ func (s *Session) createOffererChannels() error {
 	ordered := &webrtc.DataChannelInit{
 		Ordered: boolPtr(true),
 	}
-	coreLabels := []struct {
+	laneSpecs := []struct {
 		lane  proto.LaneID
 		label string
 	}{
@@ -350,25 +345,12 @@ func (s *Session) createOffererChannels() error {
 		{proto.LaneEvents, "events"},
 		{proto.LaneBulk, "bulk"},
 	}
-	for _, spec := range coreLabels {
+	for _, spec := range laneSpecs {
 		dc, err := s.pc.CreateDataChannel(spec.label, ordered)
 		if err != nil {
 			return fmt.Errorf("create %s datachannel: %w", spec.label, err)
 		}
 		s.attachDataChannel(spec.lane, dc)
-	}
-
-	// Optional 4th unordered, non-retransmitting DataChannel for GUI window video frames.
-	if s.enableMedia {
-		unreliable := &webrtc.DataChannelInit{
-			Ordered:        boolPtr(false),
-			MaxRetransmits: uint16Ptr(0),
-		}
-		dc, err := s.pc.CreateDataChannel("media", unreliable)
-		if err != nil {
-			return fmt.Errorf("create media datachannel: %w", err)
-		}
-		s.attachDataChannel(proto.LaneMedia, dc)
 	}
 	return nil
 }
@@ -383,20 +365,11 @@ func (s *Session) handleIncomingDataChannel(dc *webrtc.DataChannel) {
 		_ = dc.Close()
 		return
 	}
-	// Validate channel reliability contract per lane.
-	if lane < proto.CoreLaneCount {
-		if !dc.Ordered() || dc.MaxRetransmits() != nil || dc.MaxPacketLifeTime() != nil {
-			_ = dc.Close()
-			s.emitError("invalid_channel_config", fmt.Sprintf("core lane %q must be ordered and reliable", dc.Label()), "")
-			return
-		}
-	} else if lane == proto.LaneMedia {
-		retrans := dc.MaxRetransmits()
-		if dc.Ordered() || retrans == nil || *retrans != 0 {
-			_ = dc.Close()
-			s.emitError("invalid_channel_config", "media lane must be unordered with maxRetransmits=0", "")
-			return
-		}
+	// Validate channel reliability contract: all hublink lanes are ordered and reliable.
+	if !dc.Ordered() || dc.MaxRetransmits() != nil || dc.MaxPacketLifeTime() != nil {
+		_ = dc.Close()
+		s.emitError("invalid_channel_config", fmt.Sprintf("lane %q must be ordered and reliable", dc.Label()), "")
+		return
 	}
 
 	ls := &s.lanes[lane]
@@ -466,7 +439,7 @@ func (s *Session) attachDataChannel(lane proto.LaneID, dc *webrtc.DataChannel) {
 		if alreadyOpen {
 			return
 		}
-		s.checkOpenReady(lane)
+		s.checkOpenReady()
 	}
 
 	dc.OnOpen(onOpen)
@@ -478,11 +451,8 @@ func (s *Session) attachDataChannel(lane proto.LaneID, dc *webrtc.DataChannel) {
 		if s.isClosed() {
 			return
 		}
-		// Closing a core lane ends the L0 session; media lane closing is non-fatal.
-		if lane < proto.CoreLaneCount {
-			name, _ := proto.LaneName(lane)
-			s.Close("datachannel_closed:" + name)
-		}
+		name, _ := proto.LaneName(lane)
+		s.Close("datachannel_closed:" + name)
 	})
 
 	dc.OnError(func(err error) {
@@ -499,9 +469,9 @@ func (s *Session) attachDataChannel(lane proto.LaneID, dc *webrtc.DataChannel) {
 	}
 }
 
-func (s *Session) checkOpenReady(openedLane proto.LaneID) {
+func (s *Session) checkOpenReady() {
 	// Snapshot open flags under each lane's mutex before locking s.mu.
-	var flags [proto.TotalLaneCount]bool
+	var flags [proto.LaneCount]bool
 	for i := range s.lanes {
 		s.lanes[i].mu.Lock()
 		flags[i] = s.lanes[i].open
@@ -509,10 +479,6 @@ func (s *Session) checkOpenReady(openedLane proto.LaneID) {
 	}
 
 	if !flags[proto.LaneControl] || !flags[proto.LaneEvents] || !flags[proto.LaneBulk] {
-		return
-	}
-	// On offerer with media enabled, all locally-created channels open together when SCTP connects.
-	if s.role == RoleOfferer && s.enableMedia && !flags[proto.LaneMedia] {
 		return
 	}
 
@@ -536,25 +502,10 @@ func (s *Session) checkOpenReady(openedLane proto.LaneID) {
 	s.mu.Unlock()
 
 	if !alreadyEmitted {
-		lanes := []string{"control", "events", "bulk"}
-		if flags[proto.LaneMedia] {
-			lanes = append(lanes, "media")
-		}
 		s.emitEvent(proto.Event{
 			Op:         "open",
 			MaxMessage: maxMsg,
-			Lanes:      lanes,
-			Media:      flags[proto.LaneMedia],
-		})
-		return
-	}
-
-	// Late-opening optional media lane (e.g., on answerer if media DCEP arrives after core 3).
-	if openedLane == proto.LaneMedia && flags[proto.LaneMedia] {
-		s.emitEvent(proto.Event{
-			Op:         "laneOpen",
-			Lane:       "media",
-			MaxMessage: maxMsg,
+			Lanes:      []string{"control", "events", "bulk"},
 		})
 	}
 }
@@ -809,10 +760,10 @@ func (s *Session) Send(lane proto.LaneID, payload []byte) error {
 	return nil
 }
 
-// GrantRecvCredit replenishes per-lane inbound byte credit for reliable lanes,
+// GrantRecvCredit replenishes per-lane inbound byte credit,
 // unblocking a backpressured DataChannel OnMessage loop for this session.
 func (s *Session) GrantRecvCredit(lane proto.LaneID, grant uint32) {
-	if !proto.IsValidLane(lane) || grant == 0 || s.inboundCredit == 0 || lane >= proto.CoreLaneCount {
+	if !proto.IsValidLane(lane) || grant == 0 || s.inboundCredit == 0 {
 		return
 	}
 	ls := &s.lanes[lane]
@@ -847,7 +798,7 @@ func (s *Session) computeCreditGrantLocked(ls *laneState, amt uint64) uint32 {
 }
 
 func (s *Session) waitRecvCredit(lane proto.LaneID, n int) bool {
-	if s.inboundCredit == 0 || lane >= proto.CoreLaneCount || n <= 0 {
+	if s.inboundCredit == 0 || n <= 0 {
 		return !s.isClosed()
 	}
 	ls := &s.lanes[lane]

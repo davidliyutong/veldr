@@ -4,7 +4,7 @@
 // Wire layout:
 //   [0..3]  length : uint32be  (byte length of header + body; 6 <= length <= 6 + RTC_MAX_FRAME_PAYLOAD)
 //   [4]     type   : uint8     (Cmd=1, Event=2, Data=3, Pause=4, Drain=5, Credit=6)
-//   [5]     lane   : uint8     (0=control, 1=events, 2=bulk, 3=media)
+//   [5]     lane   : uint8     (0=control, 1=events, 2=bulk)
 //   [6..9]  sid    : uint32be  (session id; 0 for process-level control frames)
 //   [10..]  body   : Uint8Array (JSON for Cmd/Event, raw bytes for Data, uint64be for Pause/Drain, uint32be for Credit)
 
@@ -30,7 +30,6 @@ export const RtcLaneId = {
   Control: 0,
   Events: 1,
   Bulk: 2,
-  Media: 3,
 } as const;
 
 export type RtcLaneIdValue = (typeof RtcLaneId)[keyof typeof RtcLaneId];
@@ -71,7 +70,6 @@ export type RtcCommand =
       inboundCredit?: number;
       maxMessageSize?: number;
       maxMessageCap?: number;
-      enableMedia?: boolean;
       includeLoopback?: boolean;
     }
   | { op: 'createOffer'; iceRestart?: boolean }
@@ -88,8 +86,7 @@ export type RtcEvent =
   | { op: 'sdp'; type: 'offer' | 'answer'; sdp: string; iceRestart?: boolean }
   | { op: 'iceCandidate'; candidate: string; sdpMid?: string; sdpMLineIndex?: number; usernameFragment?: string }
   | { op: 'state'; connectionState: string; iceConnectionState: string; iceGatheringState: string }
-  | { op: 'open'; maxMessage: number; lanes: string[]; media?: boolean }
-  | { op: 'laneOpen'; lane: string; maxMessage: number }
+  | { op: 'open'; maxMessage: number; lanes: string[] }
   | { op: 'iceRestart'; phase: 'started' | 'completed' | 'failed'; generation: number; message?: string }
   | { op: 'closed'; reason: string }
   | { op: 'error'; code: string; message: string; opRef?: string };
@@ -108,7 +105,7 @@ export function isValidRtcFrameType(v: number): v is RtcFrameTypeValue {
 }
 
 export function isValidRtcLaneId(v: number): v is RtcLaneIdValue {
-  return v >= RtcLaneId.Control && v <= RtcLaneId.Media;
+  return v >= RtcLaneId.Control && v <= RtcLaneId.Bulk;
 }
 
 /** Encodes a single binary stdio frame with its 4-byte big-endian length prefix. */

@@ -123,8 +123,6 @@ export interface RtcSessionOptions {
   readonly lowWaterMark?: number;
   readonly maxMessageSize?: number;
   readonly maxMessageCap?: number;
-  /** Enable the 4th unordered, non-retransmitting `media` lane (default true). */
-  readonly enableMedia?: boolean;
   /** Allow loopback ICE candidates (for local testing). */
   readonly includeLoopback?: boolean;
   /** Maximum bytes queued per lane before an onMessage receiver is registered (default 4 MiB). */
@@ -134,7 +132,6 @@ export interface RtcSessionOptions {
 export interface RtcOpenInfo {
   readonly maxMessage: number;
   readonly lanes: readonly string[];
-  readonly media: boolean;
 }
 
 export interface RtcConnectionStateEvent {
@@ -153,7 +150,6 @@ export interface RtcTransport extends Transport {
   readonly kind: 'rtc';
   readonly sid: number;
   readonly role: 'offerer' | 'answerer';
-  readonly media?: Lane;
   readonly isOpen: boolean;
   readonly iceRestartCount: number;
   createOffer(): Promise<RtcSessionDescription>;
@@ -166,7 +162,6 @@ export interface RtcTransport extends Transport {
   onIceCandidate(fn: (cand: RtcIceCandidate) => void): void;
   onStateChange(fn: (state: RtcConnectionStateEvent) => void): void;
   onIceRestart(fn: (ev: RtcIceRestartEvent) => void): void;
-  onMediaReady(fn: (lane: Lane) => void): void;
   /** Subscribes to asynchronous transport errors reported by the helper for this session. */
   onError(fn: (err: RtcTransportError) => void): () => void;
 }
@@ -231,7 +226,7 @@ class RtcLaneImpl implements Lane {
     this.session = session;
     this.id = id;
     this.preQueueCap = preQueueCap;
-    this.inbox = new LaneReceiver(id === RtcLaneId.Media ? 'drop-oldest' : () => session.close('pre_handler_overflow'), preQueueCap);
+    this.inbox = new LaneReceiver(() => session.close('pre_handler_overflow'), preQueueCap);
     this.sendCredit = initialSendCredit;
     this.inboundCreditBatch = Math.min(MAX_INBOUND_CREDIT_BATCH, Math.max(1, Math.floor(preQueueCap / 4)));
   }
@@ -302,7 +297,7 @@ class RtcLaneImpl implements Lane {
   }
 
   flushInboundCreditIfNeeded(): void {
-    if (this.id === RtcLaneId.Media || this.inboundConsumed <= 0 || this.session.isClosed) return;
+    if (this.inboundConsumed <= 0 || this.session.isClosed) return;
     // Cap batch threshold so withheld credit can never leave Go's waitRecvCredit
     // with less than one maxMessage (avoiding deadlock when preQueueCap <= maxMessage + batch).
     const effectiveBatch = Math.min(this.inboundCreditBatch, Math.max(1, this.preQueueCap - this.session.maxMessage));
@@ -318,7 +313,7 @@ class RtcLaneImpl implements Lane {
   }
 
   private noteInboundConsumed(bytes: number): void {
-    if (this.id === RtcLaneId.Media || bytes <= 0 || this.session.isClosed) return;
+    if (bytes <= 0 || this.session.isClosed) return;
     this.inboundConsumed += bytes;
     this.flushInboundCreditIfNeeded();
   }
@@ -337,10 +332,9 @@ class RtcSessionImpl implements RtcTransport {
   readonly sid: number;
   readonly role: 'offerer' | 'answerer';
   readonly lanes: Record<LaneClass, Lane>;
-  readonly media?: Lane;
 
   private readonly manager: RtcHelperManager;
-  private readonly laneById: readonly (RtcLaneImpl | undefined)[];
+  private readonly laneById: readonly RtcLaneImpl[];
   private readonly preQueueCap: number;
   private state: SessionState = { kind: 'opening', waiters: new Set() };
   private _iceRestartCount = 0;
@@ -349,8 +343,6 @@ class RtcSessionImpl implements RtcTransport {
   private readonly iceCandidateListeners = new Set<(cand: RtcIceCandidate) => void>();
   private readonly stateListeners = new Set<(state: RtcConnectionStateEvent) => void>();
   private readonly restartListeners = new Set<(ev: RtcIceRestartEvent) => void>();
-  // The optional media lane may open after the three reliable lanes.
-  private mediaReady: Set<(lane: Lane) => void> | 'ready' = new Set();
   private readonly errorListeners = new Set<(err: RtcTransportError) => void>();
 
   constructor(manager: RtcHelperManager, sid: number, opts: RtcSessionOptions) {
@@ -364,11 +356,9 @@ class RtcSessionImpl implements RtcTransport {
     const control = new RtcLaneImpl(this, RtcLaneId.Control, cap, initialSendCredit);
     const events = new RtcLaneImpl(this, RtcLaneId.Events, cap, initialSendCredit);
     const bulk = new RtcLaneImpl(this, RtcLaneId.Bulk, cap, initialSendCredit);
-    const media = opts.enableMedia === false ? undefined : new RtcLaneImpl(this, RtcLaneId.Media, cap, initialSendCredit);
 
     this.lanes = { control, events, bulk };
-    this.media = media;
-    this.laneById = [control, events, bulk, media];
+    this.laneById = [control, events, bulk];
   }
 
   get maxMessage(): number {
@@ -463,18 +453,6 @@ class RtcSessionImpl implements RtcTransport {
     this.restartListeners.add(fn);
   }
 
-  onMediaReady(fn: (lane: Lane) => void): void {
-    if (this.isClosed || !this.media) return;
-    if (this.mediaReady === 'ready') {
-      const m = this.media;
-      queueMicrotask(() => {
-        if (!this.isClosed) fn(m);
-      });
-      return;
-    }
-    this.mediaReady.add(fn);
-  }
-
   onError(fn: (err: RtcTransportError) => void): () => void {
     if (this.isClosed) return () => {};
     this.errorListeners.add(fn);
@@ -504,7 +482,6 @@ class RtcSessionImpl implements RtcTransport {
       inboundCredit: this.preQueueCap,
       maxMessageSize: opts.maxMessageSize,
       maxMessageCap: opts.maxMessageCap,
-      enableMedia: opts.enableMedia,
       includeLoopback: opts.includeLoopback,
     });
   }
@@ -533,7 +510,7 @@ class RtcSessionImpl implements RtcTransport {
   }
 
   handlePipeDrain(): void {
-    for (const lane of this.laneById) lane?.handlePipeDrain();
+    for (const lane of this.laneById) lane.handlePipeDrain();
   }
 
   handleEvent(ev: RtcEvent): void {
@@ -578,17 +555,10 @@ class RtcSessionImpl implements RtcTransport {
           return;
         }
         const { waiters } = this.state;
-        const info = { maxMessage: ev.maxMessage, lanes: ev.lanes, media: !!ev.media && !!this.media };
+        const info = { maxMessage: ev.maxMessage, lanes: ev.lanes };
         this.state = { kind: 'open', info };
         for (const done of waiters) done(info);
-        for (const lane of this.laneById) lane?.flushInboundCreditIfNeeded();
-        if (info.media) this.markMediaReady();
-        break;
-      }
-      case 'laneOpen': {
-        if (ev.lane === 'media' && this.media) {
-          this.markMediaReady();
-        }
+        for (const lane of this.laneById) lane.flushInboundCreditIfNeeded();
         break;
       }
       case 'iceRestart': {
@@ -619,13 +589,6 @@ class RtcSessionImpl implements RtcTransport {
       case 'ready':
         break;
     }
-  }
-
-  private markMediaReady(): void {
-    if (!this.media || this.mediaReady === 'ready' || this.isClosed) return;
-    const listeners = this.mediaReady;
-    this.mediaReady = 'ready';
-    this.emit(listeners, this.media);
   }
 
   private emit<T>(listeners: Set<(event: T) => void>, event: T): void {
@@ -670,11 +633,10 @@ class RtcSessionImpl implements RtcTransport {
     for (const op of this.pendingOps) op.reject(error);
     this.pendingOps.clear();
     if (state.kind === 'opening') for (const done of state.waiters) done(error);
-    for (const lane of this.laneById) lane?.cleanup();
+    for (const lane of this.laneById) lane.cleanup();
     this.iceCandidateListeners.clear();
     this.stateListeners.clear();
     this.restartListeners.clear();
-    if (this.mediaReady !== 'ready') this.mediaReady.clear();
     this.errorListeners.clear();
 
     if (source === 'local') {

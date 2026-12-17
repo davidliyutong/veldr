@@ -50,7 +50,6 @@ function fakeHelper() {
         onIceCandidate() {},
         onStateChange: (fn) => void states.add(fn),
         onIceRestart() {},
-        onMediaReady() {},
         onError: () => () => {},
         close(reason = 'closed') {
           if (closed.length > 0) return;
@@ -62,7 +61,7 @@ function fakeHelper() {
       peers.push({
         transport,
         closed,
-        open: () => open({ maxMessage: server.maxMessage, lanes: ['control', 'events', 'bulk'], media: false }),
+        open: () => open({ maxMessage: server.maxMessage, lanes: ['control', 'events', 'bulk'] }),
         state: (connectionState) => {
           for (const fn of states) fn({ connectionState, iceConnectionState: connectionState, iceGatheringState: 'complete' });
         },

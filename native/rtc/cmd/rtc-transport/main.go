@@ -3,7 +3,6 @@
 //
 // It implements L0 transport ONLY over private length-prefixed binary stdio:
 //   - 3 ordered, reliable DataChannels (control, events, bulk)
-//   - 1 unordered, non-retransmitting DataChannel (media) for GUI window video
 //   - SCTP MaxMessageSize reporting, BufferedAmount backpressure/drain,
 //     in-process ICE restart, and graceful teardown on stdin EOF / SIGTERM.
 //

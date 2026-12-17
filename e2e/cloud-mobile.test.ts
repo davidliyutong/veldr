@@ -253,7 +253,6 @@ async function connectLoopbackMobileRtc(opts: {
 
   const offerer = await helper.openSession({
     role: 'offerer',
-    enableMedia: false,
     includeLoopback: true,
   });
 

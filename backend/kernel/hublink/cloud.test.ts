@@ -170,7 +170,6 @@ class FakeRtcHelper implements CloudRtcHelper {
       },
       onStateChange() {},
       onIceRestart() {},
-      onMediaReady() {},
       onError: () => () => {},
       close(reason = 'closed') {
         finishClose(reason);
@@ -193,7 +192,7 @@ class FakeRtcHelper implements CloudRtcHelper {
       markOpen: () => {
         if (opened || closed) return;
         opened = true;
-        resolveOpen?.({ maxMessage: pair.server.maxMessage, lanes: ['control', 'events', 'bulk'], media: false });
+        resolveOpen?.({ maxMessage: pair.server.maxMessage, lanes: ['control', 'events', 'bulk'] });
       },
       isClosed: () => closed,
       closeReasons,

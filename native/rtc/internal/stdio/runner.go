@@ -283,11 +283,6 @@ func (r *Runner) handleInit(sid uint32, cmd proto.Command) {
 		})
 	}
 
-	enableMedia := true
-	if cmd.EnableMedia != nil {
-		enableMedia = *cmd.EnableMedia
-	}
-
 	cfg := peer.Config{
 		SessionID:       sid,
 		Role:            cmd.Role,
@@ -297,7 +292,6 @@ func (r *Runner) handleInit(sid uint32, cmd proto.Command) {
 		InboundCredit:   cmd.InboundCredit,
 		MaxMessageSize:  cmd.MaxMessageSize,
 		MaxMessageCap:   cmd.MaxMessageCap,
-		EnableMedia:     enableMedia,
 		IncludeLoopback: r.allowLoopback || cmd.IncludeLoopback,
 		LogWriter:       r.logWriter,
 	}

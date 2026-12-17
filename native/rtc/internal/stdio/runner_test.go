@@ -95,11 +95,10 @@ func TestStdioRunnerEndToEndLoopbackAndICERestart(t *testing.T) {
 		}
 	}
 
-	enableMedia := true
-	if err := offerer.fw.WriteCommand(1, proto.Command{Op: "init", Role: "offerer", EnableMedia: &enableMedia}); err != nil {
+	if err := offerer.fw.WriteCommand(1, proto.Command{Op: "init", Role: "offerer"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := answerer.fw.WriteCommand(2, proto.Command{Op: "init", Role: "answerer", EnableMedia: &enableMedia}); err != nil {
+	if err := answerer.fw.WriteCommand(2, proto.Command{Op: "init", Role: "answerer"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := offerer.fw.WriteCommand(1, proto.Command{Op: "createOffer"}); err != nil {
@@ -107,7 +106,7 @@ func TestStdioRunnerEndToEndLoopbackAndICERestart(t *testing.T) {
 	}
 
 	// Pump signaling events between the two stdio runners until both open.
-	var offerOpen, answerOpen, answerMediaOpen bool
+	var offerOpen, answerOpen bool
 	dataOfferer := make(chan proto.Frame, 32)
 	dataAnswerer := make(chan proto.Frame, 32)
 	restartDone := make(chan proto.Event, 4)
@@ -177,13 +176,6 @@ func TestStdioRunnerEndToEndLoopbackAndICERestart(t *testing.T) {
 				offerOpen = true
 			} else {
 				answerOpen = true
-				if ev.Media {
-					answerMediaOpen = true
-				}
-			}
-		case "laneOpen":
-			if !item.fromOfferer && ev.Lane == "media" {
-				answerMediaOpen = true
 			}
 		case "iceRestart":
 			if item.fromOfferer && ev.Phase == "completed" {
@@ -195,17 +187,17 @@ func TestStdioRunnerEndToEndLoopbackAndICERestart(t *testing.T) {
 	}
 
 	deadline := time.After(15 * time.Second)
-	for !(offerOpen && answerOpen && answerMediaOpen) {
+	for !(offerOpen && answerOpen) {
 		select {
 		case item := <-merged:
 			handleFrame(item)
 		case <-deadline:
-			t.Fatalf("timed out waiting for stdio loopback open (offer=%v answer=%v media=%v)", offerOpen, answerOpen, answerMediaOpen)
+			t.Fatalf("timed out waiting for stdio loopback open (offer=%v answer=%v)", offerOpen, answerOpen)
 		}
 	}
 
-	// Send data on all 4 lanes via binary stdio DATA frames.
-	for _, lane := range []proto.LaneID{proto.LaneControl, proto.LaneEvents, proto.LaneBulk, proto.LaneMedia} {
+	// Send data on all 3 lanes via binary stdio DATA frames.
+	for _, lane := range []proto.LaneID{proto.LaneControl, proto.LaneEvents, proto.LaneBulk} {
 		payload := []byte("hello-stdio-lane-" + string(rune('0'+lane)))
 		if err := offerer.fw.WriteData(1, lane, payload); err != nil {
 			t.Fatalf("WriteData lane %d: %v", lane, err)
@@ -375,18 +367,17 @@ func TestStdioRunnerPerLaneCreditFlow(t *testing.T) {
 	<-offerer.frames  // ready
 	<-answerer.frames // ready
 
-	disableMedia := false
 	const hwm uint64 = 64 * 1024
 	const lwm uint64 = 16 * 1024
 	const inboundCap uint64 = 32 * 1024
 
 	if err := offerer.fw.WriteCommand(1, proto.Command{
-		Op: "init", Role: "offerer", EnableMedia: &disableMedia, HighWaterMark: hwm, LowWaterMark: lwm,
+		Op: "init", Role: "offerer", HighWaterMark: hwm, LowWaterMark: lwm,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := answerer.fw.WriteCommand(2, proto.Command{
-		Op: "init", Role: "answerer", EnableMedia: &disableMedia, HighWaterMark: hwm, LowWaterMark: lwm, InboundCredit: inboundCap,
+		Op: "init", Role: "answerer", HighWaterMark: hwm, LowWaterMark: lwm, InboundCredit: inboundCap,
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -240,7 +240,6 @@ export class CloudRtcBridge {
       const sessionOpts: RtcSessionOptions = {
         role: 'answerer',
         ...(iceServers.length > 0 ? { iceServers } : {}),
-        enableMedia: false,
         includeLoopback: isLoopbackCloudUrl(this.d.getCloudUrl()),
       };
 

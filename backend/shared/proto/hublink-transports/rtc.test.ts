@@ -81,7 +81,7 @@ function createFakeHelper(opts: { autoRespond?: boolean; maxMessage?: number; hi
   };
   const emitData = (sid: number, lane: number, payload: Uint8Array) => {
     if (exited) return;
-    stdout.write(encodeRtcData(sid, lane as 0 | 1 | 2 | 3, payload));
+    stdout.write(encodeRtcData(sid, lane as 0 | 1 | 2, payload));
   };
   const emitPause = (sid: number, lane: number, buffered: number) => {
     if (exited) return;
@@ -93,7 +93,7 @@ function createFakeHelper(opts: { autoRespond?: boolean; maxMessage?: number; hi
   };
   const emitCredit = (sid: number, lane: number, grant: number) => {
     if (exited) return;
-    stdout.write(encodeRtcCredit(sid, lane as 0 | 1 | 2 | 3, grant));
+    stdout.write(encodeRtcCredit(sid, lane as 0 | 1 | 2, grant));
   };
 
   const decoder = new RtcFrameDecoder();
@@ -139,8 +139,7 @@ function createFakeHelper(opts: { autoRespond?: boolean; maxMessage?: number; hi
             emitEvent(frame.sid, {
               op: 'open',
               maxMessage,
-              lanes: ['control', 'events', 'bulk', 'media'],
-              media: true,
+              lanes: ['control', 'events', 'bulk'],
             });
           }
           break;
@@ -218,7 +217,7 @@ describe('rtcProto binary stdio framing', () => {
       { type: RtcFrameType.Cmd, lane: 0, sid: 1, body: Buffer.from('{"op":"init","role":"offerer"}') },
       { type: RtcFrameType.Event, lane: 0, sid: 0, body: Buffer.from('{"op":"ready","protocol":1}') },
       { type: RtcFrameType.Data, lane: RtcLaneId.Control, sid: 42, body: new Uint8Array([1, 2, 3, 4]) },
-      { type: RtcFrameType.Data, lane: RtcLaneId.Media, sid: 42, body: Buffer.alloc(65536, 0xcd) },
+      { type: RtcFrameType.Data, lane: RtcLaneId.Bulk, sid: 42, body: Buffer.alloc(65536, 0xcd) },
       { type: RtcFrameType.Pause, lane: RtcLaneId.Bulk, sid: 42, body: encodeBackpressureAmount(1048576) },
       { type: RtcFrameType.Drain, lane: RtcLaneId.Bulk, sid: 42, body: encodeBackpressureAmount(8192) },
       { type: RtcFrameType.Credit, lane: RtcLaneId.Bulk, sid: 42, body: encodeCreditAmount(262144) },
@@ -269,7 +268,7 @@ describe('rtcProto binary stdio framing', () => {
     const badLane = Buffer.alloc(10);
     badLane.writeUInt32BE(6, 0);
     badLane[4] = RtcFrameType.Data;
-    badLane[5] = 4;
+    badLane[5] = 3;
     expect(() => new RtcFrameDecoder().push(badLane, () => {})).toThrow(RtcFramingError);
 
     expect(() => decodeBackpressureAmount(new Uint8Array([1, 2, 3]))).toThrow(RtcFramingError);
@@ -280,7 +279,7 @@ describe('rtcProto binary stdio framing', () => {
     const badCreditLane = Buffer.alloc(14);
     badCreditLane.writeUInt32BE(10, 0);
     badCreditLane[4] = RtcFrameType.Credit;
-    badCreditLane[5] = 4;
+    badCreditLane[5] = 3;
     badCreditLane.writeUInt32BE(1024, 10);
     expect(() => new RtcFrameDecoder().push(badCreditLane, () => {})).toThrow(RtcFramingError);
   });
@@ -333,7 +332,6 @@ describe('RtcHelperManager & RtcTransport', () => {
     expect(manager.isRunning).toBe(true);
     expect(transport.kind).toBe('rtc');
     expect(isSinglePipe(transport)).toBe(false);
-    expect(transport.media).toBeDefined();
 
     // Disabling cleanly shuts down helper and closes active session.
     let closeReason = '';
@@ -345,7 +343,7 @@ describe('RtcHelperManager & RtcTransport', () => {
     expect(closeReason).toBe('remote_disabled');
   });
 
-  test('exposes 3 ordered lanes + optional media lane and negotiates SCTP maxMessage', async () => {
+  test('exposes 3 ordered lanes and negotiates SCTP maxMessage', async () => {
     let rig!: FakeHelperRig;
     const manager = new RtcHelperManager({
       enabled: true,
@@ -356,57 +354,51 @@ describe('RtcHelperManager & RtcTransport', () => {
       },
     });
 
-    const t = await manager.openSession({ role: 'offerer', enableMedia: true });
+    const t = await manager.openSession({ role: 'offerer' });
     const offer = await t.createOffer();
     expect(offer.type).toBe('offer');
     await t.setRemoteDescription({ type: 'answer', sdp: 'v=0\r\n' });
     const openInfo = await t.waitForOpen(2000);
 
     expect(openInfo.maxMessage).toBe(131072);
-    expect(openInfo.media).toBe(true);
+    expect(openInfo.lanes).toEqual(['control', 'events', 'bulk']);
     expect(t.maxMessage).toBe(131072);
     expect(t.lanes.control).not.toBe(t.lanes.events);
     expect(t.lanes.events).not.toBe(t.lanes.bulk);
-    expect(t.media).toBeDefined();
 
     // Pre-handler buffering works and delivers in order upon registration.
     rig.emitData(t.sid, RtcLaneId.Control, Buffer.from('ctrl-1'));
     rig.emitData(t.sid, RtcLaneId.Events, Buffer.from('evt-1'));
     rig.emitData(t.sid, RtcLaneId.Bulk, Buffer.from('bulk-1'));
-    rig.emitData(t.sid, RtcLaneId.Media, Buffer.from('frame-1'));
     await flush();
 
-    const got: Record<string, string[]> = { control: [], events: [], bulk: [], media: [] };
+    const got: Record<string, string[]> = { control: [], events: [], bulk: [] };
     t.lanes.control.onMessage((m) => got.control!.push(Buffer.from(m).toString('utf8')));
     t.lanes.events.onMessage((m) => got.events!.push(Buffer.from(m).toString('utf8')));
     t.lanes.bulk.onMessage((m) => got.bulk!.push(Buffer.from(m).toString('utf8')));
-    t.media!.onMessage((m) => got.media!.push(Buffer.from(m).toString('utf8')));
 
     expect(got).toEqual({
       control: ['ctrl-1'],
       events: ['evt-1'],
       bulk: ['bulk-1'],
-      media: ['frame-1'],
     });
 
     // Rejects messages exceeding negotiated maxMessage.
     expect(() => t.lanes.bulk.send(new Uint8Array(131073))).toThrow(RtcTransportError);
 
-    // Sending valid payloads on all 4 lanes writes matching DATA frames to helper stdin.
-    const fourReceived = Promise.withResolvers<void>();
+    // Sending valid payloads on all 3 lanes writes matching DATA frames to helper stdin.
+    const threeReceived = Promise.withResolvers<void>();
     rig.onData(() => {
-      if (rig.receivedData.length >= 4) fourReceived.resolve();
+      if (rig.receivedData.length >= 3) threeReceived.resolve();
     });
     expect(t.lanes.control.send(Buffer.from('c'))).toBe(true);
     expect(t.lanes.events.send(Buffer.from('e'))).toBe(true);
     expect(t.lanes.bulk.send(Buffer.from('b'))).toBe(true);
-    expect(t.media!.send(Buffer.from('m'))).toBe(true);
-    if (rig.receivedData.length < 4) await fourReceived.promise;
+    if (rig.receivedData.length < 3) await threeReceived.promise;
     expect(rig.receivedData.map((d) => [d.lane, Buffer.from(d.payload).toString('utf8')])).toEqual([
       [RtcLaneId.Control, 'c'],
       [RtcLaneId.Events, 'e'],
       [RtcLaneId.Bulk, 'b'],
-      [RtcLaneId.Media, 'm'],
     ]);
 
     await manager.shutdown();
@@ -706,22 +698,17 @@ describe('RtcHelperManager & RtcTransport', () => {
     expect(s2BulkDrains).toBe(0);
     expect(s1.lanes.bulk.send(Buffer.alloc(8 * 1024, 4))).toBe(true);
 
-    // Consuming inbound reliable data emits batched FrameCredit back to the helper; media does not.
+    // Consuming inbound data emits batched FrameCredit back to the helper.
     const creditSent = Promise.withResolvers<{ sid: number; lane: number; grant: number }>();
     rig.onCredit((entry) => {
       if (entry.sid === s1.sid && entry.lane === RtcLaneId.Bulk) creditSent.resolve(entry);
     });
     rig.emitData(s1.sid, RtcLaneId.Bulk, Buffer.alloc(16 * 1024, 0x11));
-    for (const id of [1, 2, 3]) rig.emitData(s1.sid, RtcLaneId.Media, Buffer.alloc(32 * 1024, id));
     await flush();
     expect(rig.receivedCredits).toEqual([]);
     s1.lanes.bulk.onMessage(() => {});
-    const media: number[] = [];
-    s1.media!.onMessage((frame) => media.push(frame[0]!));
-    expect(media).toEqual([2, 3]);
     const granted = await creditSent.promise;
     expect(granted).toEqual({ sid: s1.sid, lane: RtcLaneId.Bulk, grant: 16 * 1024 });
-    expect(rig.receivedCredits.some((c) => c.lane === RtcLaneId.Media)).toBe(false);
 
     await manager.shutdown();
   });
@@ -874,7 +861,7 @@ describe('RtcHelperManager & RtcTransport', () => {
   });
 
   extended(
-    'end-to-end loopback with real compiled Go/Pion rtc-transport helper (4 lanes + ICE restart)',
+    'end-to-end loopback with real compiled Go/Pion rtc-transport helper (3 lanes + ICE restart)',
     async () => {
       const tmp = mkdtempSync(join(tmpdir(), 'rtc-helper-it-'));
       const os = process.platform === 'win32' ? 'windows' : process.platform;
@@ -911,8 +898,8 @@ describe('RtcHelperManager & RtcTransport', () => {
         });
 
         try {
-          const offerer = await offerMgr.openSession({ role: 'offerer', enableMedia: true, includeLoopback: true });
-          const answerer = await answerMgr.openSession({ role: 'answerer', enableMedia: true, includeLoopback: true });
+          const offerer = await offerMgr.openSession({ role: 'offerer', includeLoopback: true });
+          const answerer = await answerMgr.openSession({ role: 'answerer', includeLoopback: true });
 
           offerer.onIceCandidate((c) => answerer.addIceCandidate(c));
           answerer.onIceCandidate((c) => offerer.addIceCandidate(c));
@@ -926,29 +913,24 @@ describe('RtcHelperManager & RtcTransport', () => {
           expect(openA.maxMessage).toBeGreaterThanOrEqual(MIN_MAX_MESSAGE);
           expect(openB.maxMessage).toBeGreaterThanOrEqual(MIN_MAX_MESSAGE);
 
-          // Wait for answerer media lane if opened slightly after core 3.
-          await new Promise<void>((resolveMedia) => answerer.onMediaReady(() => resolveMedia()));
-
-          // Exchange messages on all 4 lanes.
+          // Exchange messages on all 3 lanes.
           const recv = new Promise<string[]>((resolveRecv) => {
             const items: string[] = [];
             const push = (tag: string, m: Uint8Array) => {
               items.push(`${tag}:${Buffer.from(m).toString('utf8')}`);
-              if (items.length === 4) resolveRecv(items);
+              if (items.length === 3) resolveRecv(items);
             };
             answerer.lanes.control.onMessage((m) => push('control', m));
             answerer.lanes.events.onMessage((m) => push('events', m));
             answerer.lanes.bulk.onMessage((m) => push('bulk', m));
-            answerer.media!.onMessage((m) => push('media', m));
           });
 
           offerer.lanes.control.send(Buffer.from('c0'));
           offerer.lanes.events.send(Buffer.from('e0'));
           offerer.lanes.bulk.send(Buffer.from('b0'));
-          offerer.media!.send(Buffer.from('m0'));
 
           const items = await recv;
-          expect(items.sort()).toEqual(['bulk:b0', 'control:c0', 'events:e0', 'media:m0']);
+          expect(items.sort()).toEqual(['bulk:b0', 'control:c0', 'events:e0']);
 
           // Real in-process ICE restart through the Go/Pion binary.
           let closed = false;
