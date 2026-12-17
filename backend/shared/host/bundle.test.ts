@@ -637,6 +637,92 @@ describe('commitBundle & recoverBundle', () => {
     expect(stat(a, { private: true }).exists).toBe(true);
     expect(fs.existsSync(bundleJournalPath(dir, 'pair'))).toBe(false);
   });
+
+  extended('recoverBundle rolls forward after child process SIGKILL inside second hooks.renameFile', async () => {
+    const dir = temp();
+    const scriptDir = temp();
+    try {
+      const a = join(dir, 'a.json');
+      const b = join(dir, 'b.json');
+      commitBundle({
+        dir,
+        bundleId: 'pair',
+        entries: [
+          { path: a, data: '{"v":1}\n', expected: missing, private: true },
+          { path: b, data: '{"v":1}\n', expected: missing, private: true },
+        ],
+      });
+
+      const worker = join(scriptDir, 'crash-worker.ts');
+      const bundleUrl = new URL('./bundle.ts', import.meta.url).href;
+      const userfileUrl = new URL('./userfile.ts', import.meta.url).href;
+      fs.writeFileSync(
+        worker,
+        `
+        import { commitBundle } from ${JSON.stringify(bundleUrl)};
+        import { hooks, read } from ${JSON.stringify(userfileUrl)};
+        const [dir, a, b] = Bun.argv.slice(2);
+        const ra = read(a!, { private: true });
+        const rb = read(b!, { private: true });
+        if (!ra.sig.exists || !rb.sig.exists || !ra.data || !rb.data) {
+          throw new Error('missing initial targets');
+        }
+        const realRename = hooks.renameFile;
+        let renames = 0;
+        hooks.renameFile = (from, to) => {
+          if (++renames === 2) {
+            process.kill(process.pid, 'SIGKILL');
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
+            throw new Error('SIGKILL did not terminate child');
+          }
+          realRename(from, to);
+        };
+        commitBundle({
+          dir: dir!,
+          bundleId: 'pair',
+          entries: [
+            { path: a!, data: '{"v":2}\\n', expected: ra.sig, private: true, rollbackData: ra.data },
+            { path: b!, data: '{"v":2}\\n', expected: rb.sig, private: true, rollbackData: rb.data },
+          ],
+        });
+        `,
+      );
+
+      const child = Bun.spawn([process.execPath, worker, dir, a, b], { stdout: 'pipe', stderr: 'pipe' });
+      try {
+        const exitCode = await child.exited;
+        const stderr = await new Response(child.stderr).text();
+        expect(stderr).toBe('');
+        expect(exitCode).not.toBe(0);
+        if (process.platform !== 'win32') {
+          expect(child.signalCode).toBe('SIGKILL');
+        }
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill(9);
+        await child.exited;
+      }
+
+      // First target was renamed before the crash; second target, journal, and staged file remain pending.
+      const journalPath = bundleJournalPath(dir, 'pair');
+      expect(fs.readFileSync(a, 'utf8')).toBe('{"v":2}\n');
+      expect(fs.readFileSync(b, 'utf8')).toBe('{"v":1}\n');
+      expect(fs.existsSync(journalPath)).toBe(true);
+      const journal = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as { entries: { staged: string }[] };
+      const stagedB = join(dir, journal.entries[1]!.staged);
+      expect(fs.existsSync(stagedB)).toBe(true);
+
+      const rec = recoverBundle(dir, 'pair');
+      expect(rec).toEqual({ status: 'committed', files: [a, b] });
+      expect(fs.readFileSync(a, 'utf8')).toBe('{"v":2}\n');
+      expect(fs.readFileSync(b, 'utf8')).toBe('{"v":2}\n');
+      expect(fs.existsSync(journalPath)).toBe(false);
+      expect(fs.existsSync(stagedB)).toBe(false);
+      expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'a.json', 'b.json']);
+    } finally {
+      fs.rmSync(scriptDir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('pruneStagedTemps', () => {
