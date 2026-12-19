@@ -1,6 +1,7 @@
 // @state file-cache | Machine generation and path | File change, disconnect or replacement | Revalidate on reconnect and fetch again on replacement | Evict idle entries and abort a load after its last reader leaves | Machine file version
 // @state-input media | A new file generation retires shared reads
 // @state-input machine-list | Connection changes require revalidation
+import { within } from '@workspace/client-core/paths';
 import { fileRead } from './reads';
 import type { PluginContext } from '@host/services';
 import { workingCopies } from '@host/documents';
@@ -94,7 +95,12 @@ export function startFileCache(ctx: Pick<PluginContext, 'onDeactivate'>) {
         const bom = ev.stat.bom ?? hasBom;
         putCachedFile(ev.m, ev.path, cleanText, { size: ev.stat.size, mtime: ev.stat.mtime, stamp: ev.stat.stamp, bom }, Date.now());
       } else {
-        dropCachedFile(ev.m, ev.path);
+        // Replacing or moving a directory invalidates every file beneath
+        // it, including reads still in progress for the old contents.
+        const prefix = cacheKey(ev.m, '');
+        const affected = (key: string) => key.startsWith(prefix) && within(key.slice(prefix.length), ev.path);
+        for (const key of cache.keys()) if (affected(key)) evictOne(key);
+        for (const [key, entry] of inflight) if (affected(key)) retire(key, entry);
       }
     }),
   );

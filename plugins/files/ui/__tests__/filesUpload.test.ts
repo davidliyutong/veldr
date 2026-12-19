@@ -125,6 +125,20 @@ const fileEntry = (name: string, fail = false): FileSystemEntry =>
   }) as unknown as FileSystemEntry;
 
 describe('reading a drop', () => {
+  it('accepts a File from the document that received the drop', async () => {
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    try {
+      const child = frame.contentWindow as Window & typeof globalThis;
+      const picked = new child.File(['contents'], 'child.txt', { type: 'text/plain' });
+      const result = await readEntries([picked]);
+      expect(result.unreadable).toBe(0);
+      expect(result.picked[0]?.rel).toBe('child.txt');
+      expect(result.picked[0]?.file).toBe(picked);
+    } finally {
+      frame.remove();
+    }
+  });
+
   it('takes folders with everything in them, read in batches', async () => {
     const tree = dirEntry('photos', [
       fileEntry('a.jpg'),
@@ -260,6 +274,29 @@ describe('uploading into a folder', () => {
     expect(uploads()).toEqual([['/r/photos/sub/a.jpg', true]]);
   });
 
+  it('reviews a merged folder once and leaves a later edit and an unrelated draft intact', async () => {
+    there = { '/r/photos': true };
+    const copies = ['one.txt', 'two.txt', 'untouched.txt'].map((name) => {
+      const path = '/r/photos/' + name;
+      const { copy } = workingCopies.acquire({ uri: fileCopyUri('m', path), m: 'm', path, name }, 'view:' + name);
+      copy.updateContent({ dirty: true, hydrated: true });
+      return copy;
+    });
+    try {
+      const sent = uploadInto('m', '/r', [{ rel: 'photos' }, pick('photos/one.txt'), pick('photos/two.txt')]);
+      await answer('replace');
+      const review = await answer('replace');
+      expect(review.message).toContain('/r/photos/one.txt');
+      expect(review.message).toContain('/r/photos/two.txt');
+      expect(review.message).not.toContain('untouched');
+      copies[1].updateContent({ dirty: true, hydrated: true });
+      await sent;
+      expect(copies.map((c) => c.disposed)).toEqual([true, false, false]);
+    } finally {
+      workingCopies.reset();
+    }
+  });
+
   it('invalidates fileCache and notifies live WorkingCopy on same-name replacing upload', async () => {
     resetFileCache();
     workingCopies.reset();
@@ -278,6 +315,7 @@ describe('uploading into a folder', () => {
       await single;
       expect(getCachedFile('m', '/r/report.txt')).toBeUndefined();
       expect(events).toContain('external-changed');
+      expect(copy.disposed).toBe(true);
 
       const merged = uploadInto('m', '/r', [{ rel: 'photos' }, pick('photos/note.txt', 4)]);
       await answer('replace');

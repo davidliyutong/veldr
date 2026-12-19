@@ -92,25 +92,21 @@ test('ShellDiagnostics strips control characters from channel and code so diagno
   }
 });
 
-test('createIpcRouter allows diagnostics.list on main & detached windows in both modes, and restricts diagnostics.clear to main', async () => {
+test('the opener can list diagnostics for a child but can clear them only for the main window', async () => {
   const handlers = new Map<string, (ev: IpcEventLike, ...args: unknown[]) => unknown>();
   const fakeIpc: IpcMainLike = {
     handle: (ch, fn) => void handlers.set(ch, fn),
     on: () => {},
   };
   const mainFrame = { url: `${APP_ORIGIN}/`, origin: APP_ORIGIN };
-  const detFrame = { url: `${APP_ORIGIN}/window/tab`, origin: APP_ORIGIN };
   const mainSender = { mainFrame };
-  const detSender = { mainFrame: detFrame };
+  const target = { id: 'det-1' };
 
   const router = createIpcRouter(fakeIpc, {
     origin: APP_ORIGIN,
     platform: 'darwin',
-    resolveWindow(sender) {
-      if (sender === mainSender) return { window: 'main', mode: 'remote' };
-      if (sender === detSender) return { window: 'detached', mode: 'remote' };
-      return undefined;
-    },
+    mainMode: (sender) => (sender === mainSender ? 'remote' : undefined),
+    resolveTarget: (id) => (id === target.id ? target : undefined),
   });
   const diag = new ShellDiagnostics();
   diag.record({ channel: 'shell:hublink', level: 'error', message: 'dial refused' });
@@ -124,10 +120,22 @@ test('createIpcRouter allows diagnostics.list on main & detached windows in both
   assert.equal(mainList.allowed, true);
   assert.equal((mainList.result as unknown[]).length, 1);
 
-  const detList = await router.dispatch(channels.diagnosticsList, 'call', { sender: detSender, senderFrame: detFrame });
+  const detList = await router.dispatch(
+    channels.diagnosticsList,
+    'call',
+    { sender: mainSender, senderFrame: mainFrame },
+    undefined,
+    target,
+  );
   assert.equal(detList.allowed, true);
 
-  const detClear = await router.dispatch(channels.diagnosticsClear, 'call', { sender: detSender, senderFrame: detFrame });
+  const detClear = await router.dispatch(
+    channels.diagnosticsClear,
+    'call',
+    { sender: mainSender, senderFrame: mainFrame },
+    undefined,
+    target,
+  );
   assert.equal(detClear.allowed, false);
   assert.equal(detClear.code, 'window_not_allowed');
 

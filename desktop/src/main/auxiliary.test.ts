@@ -69,8 +69,8 @@ for (const hub of [DEFAULT_LOCAL_HUB_ID, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']) {
     const policy: IpcSenderPolicy = {
       platform: 'darwin',
       origin,
-      resolveWindow: (sender) =>
-        windowForContents(state, sender as WebContents)?.kind === 'main' ? { window: 'main', mode: 'local' } : undefined,
+      mainMode: (sender) =>
+        windowForContents(state, sender as WebContents)?.kind === 'main' ? (hub === DEFAULT_LOCAL_HUB_ID ? 'local' : 'remote') : undefined,
       resolveTarget: (...args) => auxiliaryTarget(state, ...args),
     };
     const send = (sender: WebContents, request = 'request', frame = sender.mainFrame) =>

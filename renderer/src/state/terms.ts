@@ -279,8 +279,11 @@ export class TermModel {
   focusLocal(m: string, pane?: string) {
     if (this.display(m).select(pane)) this.publish(m);
   }
+  followDocument(m: string, key: string, from: string, to: string, fields: Record<string, unknown>) {
+    this.display(m).follow(key, from, to, fields);
+  }
   refreshDisplay(m: string) {
-    this.display(m).project(this.layout(m), true);
+    this.display(m).project(this.layout(m), this.syncedVersion(m) !== undefined, true);
     this.publish(m);
   }
 
@@ -293,7 +296,7 @@ export class TermModel {
     const source = this.layout(m);
     const shared = keys.filter((k) => !L.isHeld(k));
     if (!keys.every((key) => L.locate(layout, key))) return false;
-    const valid = (l: L.Layout) => shared.every((key) => L.samePane(L.findLeaf(layout, key)!, L.findLeaf(l, key)));
+    const valid = (l: L.Layout) => shared.every((key) => display.matches(l, key, L.findLeaf(layout, key)!));
     const finish = display.closing(layout, keys);
     const spaces = workspaces.filter((id) => {
       const ws = source?.workspaces.find((w) => w.id === id);
@@ -429,7 +432,7 @@ export class TermModel {
       }
       const terminals: Record<string, TerminalRecord> = {};
       for (const r of this.store.terminals(m)) terminals[r.address] = r;
-      const layout = this.display(m).project(this.layout(m));
+      const layout = this.display(m).project(this.layout(m), this.syncedVersion(m) !== undefined);
       if (old && old.backend === backend && old.layout === layout && sameRecords(old.terminals, terminals)) continue;
       Object.defineProperty(machines, m, { value: { backend, terminals, layout }, enumerable: true, configurable: true });
       changed = true;

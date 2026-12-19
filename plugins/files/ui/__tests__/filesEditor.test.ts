@@ -296,7 +296,7 @@ import { docViewState } from '@host/docViewState';
 import { codeDocView, markdownDocView } from '../editor/viewState';
 import { filesPlugin } from '../index';
 import { documentGuard, unsavedPanes } from '../../../../renderer/src/state/panes';
-import { moveFileCopies } from '../moved';
+import { moveFileCopies } from '../followMove';
 import { fileCopyUri, workingCopies } from '../../../../renderer/src/editor/workingCopy';
 
 import { registerQuickDiff } from '../quickDiff';
@@ -1328,9 +1328,10 @@ describe('EditorPane', () => {
       file = undefined;
       await advance(CHECK_MS);
       expect(gone()).toBe(true);
-      await act(async () => button(t('files.conflict.overwrite'))!.click());
+      await act(async () => button(t('files.conflict.recreate'))!.click());
       await advance(0);
-      expect(writes.at(-1)?.q.get('force')).toBe('1');
+      expect(writes.at(-1)?.q.get('new')).toBe('1');
+      expect(writes.at(-1)?.q.has('force')).toBe(false);
       expect(gone()).toBe(false);
     });
 

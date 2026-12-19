@@ -159,7 +159,7 @@ export const filesApi = {
   copy: (m: string, paths: string[], dir: string, signal?: AbortSignal) => change(m, 'copy', { paths, dir }, signal),
   trash: (m: string, paths: string[]) => change(m, 'trash', { paths }),
   /** Puts back what trash moved: paths (in the trash, as trash answered)
-   * to dests, replacing nothing. A node of an earlier release: outdated. */
+   * to dests, replacing nothing. */
   untrash: (m: string, paths: string[], dests: string[]) => change(m, 'untrash', { paths, dests }),
   /** Deletes for good. */
   remove: (m: string, paths: string[], signal?: AbortSignal) => change(m, 'remove', { paths }, signal),

@@ -84,6 +84,7 @@ export type KeepMounted = 'document' | 'conversation';
 export interface PaneViewDef {
   /** Editable document shown even when its component is not mounted. */
   doc?(m: string, view: PluginView): string | undefined;
+  moved?(view: PluginView, to: string, relocate: (path: string) => string): Record<string, unknown> | undefined;
   icon: IconComponent;
   /** An icon chosen for this pane's view (e.g. a chat's agent brand mark);
    * falls back to `icon` when omitted or returning undefined. The same

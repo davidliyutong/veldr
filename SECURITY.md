@@ -43,7 +43,7 @@ Terminal input and quick approvals are never replayed after a disconnect. A lost
 
 The desktop shell serves the installed UI to sandboxed, context-isolated windows. The main process validates senders, origins and payloads before handing out native operations.
 
-A detached tab inherits the opener's origin and may inherit its preload. Neither grants it native IPC or a hub MessagePort. Only the registered main frame can call the desktop bridge. The hub channel also accepts frames of registered program windows on their own hub origin and isolated VS Code guests through their separate origin and machine checks. Unknown senders and unregistered frame trees are denied.
+A detached tab inherits the opener's origin and may inherit its preload. Neither grants it native IPC or a hub MessagePort. The desktop bridge accepts calls only from the main window’s registered top frame. It resolves a child as a target only after verifying the opener. The hub channel also accepts frames of registered program windows on their own hub origin and isolated VS Code guests through their separate origin and machine checks. Unknown senders and unregistered frame trees are denied.
 
 Opening a blank child consumes a short-lived grant bound to the opener document and hub. Menu commands, native view handoff and close requests travel through the opener. A close answer must match the outstanding request. Navigating the opener revokes its grants and closes its children.
 

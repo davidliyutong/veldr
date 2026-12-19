@@ -8,7 +8,7 @@ import { useStore } from '@host/windowState';
 import { gitApi, GitError, writeIndexWithRetry, type WriteIndexResult } from './api';
 import type { GitIndexBaseline } from './indexCopy';
 import { baseName, join } from './ops';
-import { refresh } from './state';
+import { noteMissingRepository, refresh } from './state';
 
 type Pending = Submission & { repo: string; mode?: '100644' | '100755' };
 type Match = Pick<WriteIndexResult, 'oid' | 'mode'> & { text: string };
@@ -136,6 +136,7 @@ export async function saveIndex(copy: WorkingCopy, m: string, repo: string, path
         { current: () => current() && copy.model?.getAlternativeVersionId() === at },
       );
     } catch (err) {
+      if (current()) noteMissingRepository(m, repo, err);
       if (!isUnconfirmedWrite(err)) throw err;
     }
     if (!claim.current()) return;

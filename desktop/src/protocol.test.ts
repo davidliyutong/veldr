@@ -61,7 +61,6 @@ test("the session's https handler: the UI's files to the shell, the app's other 
     ['/', 'GET'],
     ['/index.html', 'GET'],
     ['/assets/a.js', 'HEAD'],
-    ['/window/tab?m=local', 'GET'],
     ['/m/local/gui/3', 'GET'],
   ])
     assert.equal(await (await handler!(made(`${APP_ORIGIN}${path}`, APP_ORIGIN, method))).text(), 'shell', path);
@@ -82,7 +81,6 @@ test("the session's https handler: the UI's files to the shell, the app's other 
     ['GET', '/', APP_ORIGIN, APP_ORIGIN],
     ['GET', '/index.html', APP_ORIGIN, APP_ORIGIN],
     ['HEAD', '/assets/a.js', APP_ORIGIN, APP_ORIGIN],
-    ['GET', '/window/tab', APP_ORIGIN, APP_ORIGIN],
     ['GET', '/m/local/gui/3', APP_ORIGIN, APP_ORIGIN],
   ]);
   assert.deepEqual(toHub, [

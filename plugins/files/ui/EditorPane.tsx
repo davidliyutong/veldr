@@ -18,6 +18,7 @@ import { isDomElement } from '@workspace/ui/window';
 // tab switches (keptPanes.ts) so returning to an already-opened file never
 // flashes "Loading..." and only revalidates silently in the background.
 
+import { saveAs } from './writeReceipt';
 import { bindEditor } from './editorService';
 import { useDeferredValue, useLayoutEffect, useRef } from 'react';
 import { isMediaPath } from '@host/media';
@@ -312,6 +313,10 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
         showEditor={showEditor}
         onReload={() => void reload()}
         onOverwrite={() => void file.save(true)}
+        onSaveAs={() => {
+          const copy = file.copyRef.current;
+          if (copy) void saveAs(copy);
+        }}
         onDismissConflict={file.dismissConflict}
       />
       <div className={`files-editor-body ${isMarkdown && md.mdMode === 'split' ? 'split' : ''}`} hidden={!file.isTextReady}>

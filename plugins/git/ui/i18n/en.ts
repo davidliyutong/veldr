@@ -346,9 +346,12 @@ export const en = {
   'git.diff.discardRanges': 'Discard the changes in the selected ranges? This cannot be undone.',
   'git.diff.noRanges': 'The selection touches no change.',
   'git.diff.saveFirst': 'Save the file first.',
+  'git.diff.removed': '{name} was removed from the machine.',
+  'git.diff.saveAs': 'Save As…',
   'git.diff.conflict': '{name} changed on disk since it was loaded; it was not saved.',
   'git.diff.stagedConflict.banner': '{name} changed in the Git index since it was loaded.',
   'git.diff.stagedConflict.reload': 'Reload',
+  'git.diff.stagedConflict.recreate': 'Recreate',
   'git.diff.stagedConflict.overwrite': 'Overwrite',
   'git.diff.stagedConflict.keep': 'Keep Editing',
   'git.diff.worktreeSync.overlap':

@@ -50,7 +50,10 @@ export class WorkingCopyRegistry {
   retire(copy: WorkingCopy) {
     if (this.get(copy.uri) !== copy) return;
     this.disposeCopy(copy);
-    const r = this.replacements.get(copy.uri);
+    this.replaced(copy.uri);
+  }
+  private replaced(uri: string) {
+    const r = this.replacements.get(uri);
     if (r) {
       r.generation++;
       for (const fn of [...r.listeners]) fn();
@@ -83,15 +86,19 @@ export class WorkingCopyRegistry {
   private readonly externalFileListeners = new Set<(ev: ExternalFileSyncEvent) => void>();
   /** A later machine with the same id or a new repository at the same
    * path cannot acquire or save a retired target's text. */
+  orphan(copy: WorkingCopy) {
+    if (!copy.dirty || !this.canSave(copy) || this.get(copy.uri) !== copy) return;
+    const old = copy.uri;
+    this.copies.delete(old);
+    copy.uri = 'unavailable:' + crypto.randomUUID();
+    this.copies.set(copy.uri, copy);
+    publishDraft(old);
+    this.syncUnsaved(copy, false);
+    this.replaced(old);
+  }
   markUnavailable(m: string, root?: string) {
     for (const copy of [...this.copies.values()]) {
-      if (!copy.dirty || copy.m !== m || !this.canSave(copy) || (root && (!copy.repo || !within(copy.repo, root)))) continue;
-      const old = copy.uri;
-      this.copies.delete(old);
-      copy.uri = 'unavailable:' + crypto.randomUUID();
-      this.copies.set(copy.uri, copy);
-      publishDraft(old);
-      this.syncUnsaved(copy, false);
+      if (copy.m === m && (!root || (copy.repo && within(copy.repo, root)))) this.orphan(copy);
     }
   }
   canSave(copy: WorkingCopy) {

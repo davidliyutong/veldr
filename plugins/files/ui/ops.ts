@@ -11,7 +11,7 @@
 // the page (copyAcross), an upload of the status bar's transfers each, never
 // moved: the source stays where it was (docs/features/28-file-explorer.md).
 
-import { saveCopy } from './writeReceipt';
+import { saveAs, saveCopy } from './writeReceipt';
 import { dismissToast } from '@workspace/ui/toast';
 import { setClipboard, useFileClipboard } from './clipboard';
 import {
@@ -51,12 +51,13 @@ import { captureWrite, writeClaims } from '@host/writeContext';
 import { useStore, type ToastKind } from '@host/windowState';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
 import { copyWithFeedback, undoToast } from '@workspace/ui';
-import { COMPARE_VIEW, EDITOR_VIEW, FILES_PANEL, FILES_PLUGIN } from './view';
+import { FILES_PANEL, FILES_PLUGIN } from './view';
 import { compareEntries } from './compare';
 import { ConflictError, errorText, filesApi, FilesError, type Result } from './api';
 import { decorationsOf } from './decorations';
 import { recheckGone } from './gone';
-import { moveFileCopies } from './moved';
+import { followMove } from './followMove';
+import { changeFiles } from '@host/documents';
 import { showProperties } from './properties';
 import { quickDiff } from './quickDiff';
 import { captureServiceAction } from '@host/actionContext';
@@ -427,62 +428,15 @@ export async function create(m: string, dir: string, name: string, kind: 'file' 
 }
 
 /** Where a path is after moves (from → to, folders with what they hold). */
-function afterMoves(pairs: ReadonlyArray<readonly [string, string]>, path: string): string {
-  let p = path;
-  for (const [from, to] of pairs) if (within(p, from)) p = to + p.slice(from.length);
-  return p;
-}
-
-/** What showed paths of m that the explorer moved (from → to) shows them
- * where they are now: its editors, with their unsaved text (moved.ts), and
- * the previews of those paths or of files below a moved folder. Without it
- * an editor would show the file as gone and a save would write it again at
- * the old path. */
-export function followMove(m: string, pairs: ReadonlyArray<readonly [string, string]>) {
-  if (!pairs.length) return;
-  for (const [from, to] of pairs) moveFileCopies(m, from, to);
-  terms.mutate(m, (l) => {
-    let next = l;
-    for (const ws of l.workspaces)
-      for (const tab of ws.tabs)
-        for (const leaf of L.leavesOf(tab.root)) {
-          if (L.isPluginLeaf(leaf) && leaf.view.plugin === FILES_PLUGIN && leaf.view.kind === EDITOR_VIEW) {
-            const path = typeof leaf.view.path === 'string' ? leaf.view.path : '';
-            const to = path && afterMoves(pairs, path);
-            if (to && to !== path)
-              next = L.setViewFields(next, L.viewKey(leaf.view.id), {
-                path: to,
-              });
-          } else if (L.isPluginLeaf(leaf) && leaf.view.plugin === FILES_PLUGIN && leaf.view.kind === COMPARE_VIEW) {
-            // Two files compared: each side goes with its file.
-            const sides: Record<string, string> = {};
-            for (const k of ['left', 'right'] as const) {
-              const path = leaf.view[k];
-              const to = typeof path === 'string' && path ? afterMoves(pairs, path) : undefined;
-              if (to && to !== path) sides[k] = to;
-            }
-            if (Object.keys(sides).length) next = L.setViewFields(next, L.viewKey(leaf.view.id), sides);
-          } else if (
-            // A SQLite file's pane of the database viewer: {source: 'sqlite',
-            // path} (plugins/databases/view.ts, which no plugin imports).
-            L.isPluginLeaf(leaf) &&
-            leaf.view.plugin === 'databases' &&
-            leaf.view.source === 'sqlite' &&
-            typeof leaf.view.path === 'string' &&
-            leaf.view.path
-          ) {
-            const path = leaf.view.path;
-            const to = afterMoves(pairs, path);
-            if (to !== path)
-              next = L.setViewFields(next, L.viewKey(leaf.view.id), {
-                path: to,
-              });
-          } else if (L.isPreviewLeaf(leaf)) {
-            const to = afterMoves(pairs, leaf.preview.path);
-            if (to !== leaf.preview.path) next = L.setPreviewPath(next, L.previewKey(leaf.preview.id), to);
-          }
-        }
-    return next;
+async function renameOne(m: string, from: string, to: string) {
+  const before = terms.presented(m);
+  return changeFiles(m, [from], [to], async (change) => {
+    const result = await filesApi.rename(m, from, to);
+    if (change.current() && !result.failed?.[from]) {
+      change.replaced(to);
+      followMove(m, [[from, to]], before);
+    }
+    return result;
   });
 }
 
@@ -502,15 +456,18 @@ export async function rename(m: string, path: string, name: string) {
   if (bad) return toast(bad);
   const to = join(parentOf(path), name);
   const tree = activeTree();
-  if (!(await attempt(m, () => filesApi.rename(m, path, to)))) return;
-  followMove(m, [[path, to]]);
+  const result = await attempt(m, async () => {
+    const r = await renameOne(m, path, to);
+    if (!r) throw new DOMException('Cancelled', 'AbortError');
+    return r;
+  });
+  if (!result || result.failed?.[path]) return;
   void recheckGone().catch(() => {});
   await reloadDirs([parentOf(path)], m);
   inTree(tree, () => select(to));
   undoToast(t('files.renamed', { from: baseName(path), to: name }), () =>
     undoing(async () => {
-      await filesApi.rename(m, to, path);
-      followMove(m, [[to, path]]);
+      if (!(await renameOne(m, to, path))) return;
       void recheckGone().catch(() => {});
       await reloadDirs([parentOf(path)], m);
       inTree(tree, () => select(path));
@@ -540,10 +497,16 @@ export async function trash(m: string, paths: string[]) {
   }
   let r: Result;
   try {
-    r = await busy(
-      () => t('files.busy.trash', { what: whatOf(paths) }),
-      () => filesApi.trash(m, paths),
-    );
+    const result = await changeFiles(m, [], paths, async (change) => {
+      const reply = await busy(
+        () => t('files.busy.trash', { what: whatOf(paths) }),
+        () => filesApi.trash(m, paths),
+      );
+      for (const path of paths) if (!reply.failed?.[path]) change.replaced(path);
+      return reply;
+    });
+    if (!result) return;
+    r = result;
   } catch (e) {
     const code = (e as { code?: string }).code;
     if (code === 'trash_unavailable') return removeAsked(m, paths, t('files.confirm.noTrash'), permitted);
@@ -564,27 +527,21 @@ export async function trash(m: string, paths: string[]) {
   toastFailed(m, failed);
 }
 
-/** Undo of Move to Trash: each path back from the trash where it was
- * (from → in the trash). A node of an earlier release has no untrash: the
- * path is moved back as a rename, its trash's record staying. */
+/** Restore exactly the items the trash accepted. */
 async function untrash(m: string, trashed: ReadonlyArray<readonly [string, string]>, tree = activeTree()) {
+  const sources = trashed.map(([, path]) => path);
+  const targets = trashed.map(([path]) => path);
   let r: Result;
   try {
-    r = await filesApi.untrash(
-      m,
-      trashed.map(([, inTrash]) => inTrash),
-      trashed.map(([from]) => from),
-    );
-  } catch (e) {
-    if ((e as { code?: string }).code !== 'outdated') throw new Error(errorText(e));
-    r = { failed: {} };
-    for (const [from, inTrash] of trashed) {
-      try {
-        await filesApi.rename(m, inTrash, from);
-      } catch (err) {
-        r.failed![inTrash] = (err as { code?: string }).code ?? 'failed';
-      }
-    }
+    const result = await changeFiles(m, sources, targets, async (change) => {
+      const reply = await filesApi.untrash(m, sources, targets);
+      for (const [target, source] of trashed) if (!reply.failed?.[source]) change.replaced(target);
+      return reply;
+    });
+    if (!result) return;
+    r = result;
+  } catch (error) {
+    throw new Error(errorText(error));
   }
   void reloadDirs(
     trashed.map(([from]) => parentOf(from)),
@@ -615,13 +572,16 @@ async function removeAsked(m: string, paths: string[], why: string | undefined, 
   });
   if (!ok) return;
   if (!permitted()) return void toast(t('files.error.targetChanged'));
-  await attempt(m, () =>
-    busy(
-      () => t('files.busy.remove', { what: whatOf(paths) }),
-      (signal) => filesApi.remove(m, paths, signal),
-      { cancellable: true },
-    ),
-  );
+  await changeFiles(m, [], paths, async (change) => {
+    const result = await attempt(m, () =>
+      busy(
+        () => t('files.busy.remove', { what: whatOf(paths) }),
+        (signal) => filesApi.remove(m, paths, signal),
+        { cancellable: true },
+      ),
+    );
+    if (result) for (const path of paths) if (!result.failed?.[path]) change.replaced(path);
+  });
   void reloadDirs(paths.map(parentOf), m);
   void recheckGone().catch(() => {});
 }
@@ -793,54 +753,74 @@ async function placeInto(m: string, paths: string[], dir: string, copy: boolean)
   const sources = [...plain, ...beside];
   let trashed: Array<readonly [string, string]> = [];
   let moved: Array<readonly [string, string]> = [];
-  const r = await attempt(m, () =>
-    busy(
-      () =>
-        t(copy ? 'files.busy.copy' : 'files.busy.move', {
-          what: whatOf(sources),
-        }),
-      async (signal): Promise<Result> => {
-        const cleared = await clearPlaces(m, replaced, permitted);
-        trashed = cleared.trashed;
-        if (cleared.cancelled || !permitted()) {
-          if (!cleared.cancelled) toast(t('files.error.targetChanged'));
-          const err = new Error('cancelled');
-          err.name = 'AbortError';
-          throw err;
-        }
-        // A source whose place is still taken does not go.
-        const still = (p: string) => cleared.failed[join(dir, baseName(p))];
-        const failed: Record<string, string> = { ...placing.failed };
-        for (const p of plain) if (still(p)) failed[p] = still(p);
-        const go = plain.filter((p) => !still(p));
-        if (copy) {
-          const c = go.length ? await filesApi.copy(m, go, dir, signal) : {};
-          return { paths: c.paths, failed: failedOf(c, { failed }) };
-        }
-        const mv = go.length ? await filesApi.move(m, go, dir, signal) : {};
-        moved = go.filter((p) => !mv.failed?.[p]).map((p) => [p, join(dir, baseName(p))] as const);
-        const claimed = new Set<string>();
-        for (const p of beside) {
-          if (signal.aborted) break;
-          try {
-            const to = await freeName(m, join(dir, baseName(p)), claimed);
-            await filesApi.rename(m, p, to);
-            moved.push([p, to]);
-          } catch (e) {
-            failed[p] = (e as { code?: string }).code ?? 'failed';
+  const before = terms.presented(m);
+  const targets = plain.filter((p) => parentOf(p) !== dir).map((p) => join(dir, baseName(p)));
+  const claimed = new Set(targets);
+  const numberedTargets = new Map<string, string>();
+  for (const path of beside) {
+    try {
+      const target = await freeName(m, join(dir, baseName(path)), claimed);
+      if (!permitted()) return void toast(t('files.error.targetChanged'));
+      numberedTargets.set(path, target);
+    } catch (error) {
+      placing.failed[path] = (error as { code?: string }).code ?? 'failed';
+    }
+  }
+  const r = await changeFiles(m, sources, [...new Set([...replaced, ...targets, ...numberedTargets.values()])], async (change) => {
+    const result = await attempt(m, () =>
+      busy(
+        () =>
+          t(copy ? 'files.busy.copy' : 'files.busy.move', {
+            what: whatOf(sources),
+          }),
+        async (signal): Promise<Result> => {
+          const cleared = await clearPlaces(m, replaced, permitted);
+          trashed = cleared.trashed;
+          if (cleared.cancelled || !permitted()) {
+            if (!cleared.cancelled) toast(t('files.error.targetChanged'));
+            const err = new Error('cancelled');
+            err.name = 'AbortError';
+            throw err;
           }
-        }
-        return {
-          paths: moved.map(([, to]) => to),
-          failed: failedOf(mv, { failed }),
-        };
-      },
-      { cancellable: true },
-    ),
-  );
+          // A source whose place is still taken does not go.
+          const still = (p: string) => cleared.failed[join(dir, baseName(p))];
+          const failed: Record<string, string> = { ...placing.failed };
+          for (const p of plain) if (still(p)) failed[p] = still(p);
+          const go = plain.filter((p) => !still(p));
+          if (copy) {
+            const c = go.length ? await filesApi.copy(m, go, dir, signal) : {};
+            for (const path of c.paths ?? []) change.replaced(path);
+            return { paths: c.paths, failed: failedOf(c, { failed }) };
+          }
+          const mv = go.length ? await filesApi.move(m, go, dir, signal) : {};
+          moved = go.filter((p) => !mv.failed?.[p]).map((p) => [p, join(dir, baseName(p))] as const);
+          for (const [p, to] of numberedTargets) {
+            if (signal.aborted || !change.current()) break;
+            try {
+              const one = await filesApi.rename(m, p, to);
+              if (one.failed?.[p]) failed[p] = one.failed[p];
+              else moved.push([p, to]);
+            } catch (e) {
+              failed[p] = (e as { code?: string }).code ?? 'failed';
+            }
+          }
+          return {
+            paths: moved.map(([, to]) => to),
+            failed: failedOf(mv, { failed }),
+          };
+        },
+        { cancellable: true },
+      ),
+    );
+    if (!copy && change.current()) {
+      for (const [, target] of moved) change.replaced(target);
+      followMove(m, moved, before);
+    }
+    return result;
+  });
   void reloadDirs([dir, ...(copy ? [] : sources.map(parentOf))], m);
   void recheckGone().catch(() => {});
-  if (!copy) followMove(m, moved);
+
   if (r?.paths?.length) inTree(tree, () => select(r.paths![r.paths!.length - 1]));
   const where = baseName(dir) || dir;
   // A copy that replaced something is undone whole: its copies go into
@@ -853,8 +833,19 @@ async function placeInto(m: string, paths: string[], dir: string, copy: boolean)
   } else if (copy) {
     if (!trashed.length) return;
     undoToast(t('files.copiedReplacing', { what: whatOf(sources), dir: where }), async () => {
-      await undoing(() => filesApi.trash(m, copies));
-      await untrash(m, trashed, tree);
+      await undoing(async () => {
+        const removed = await changeFiles(m, [], copies, async (change) => {
+          const reply = await filesApi.trash(m, copies);
+          for (const path of copies) if (!reply.failed?.[path]) change.replaced(path);
+          return reply;
+        });
+        if (removed)
+          await untrash(
+            m,
+            trashed.filter(([path]) => !removed.failed?.[path]),
+            tree,
+          );
+      });
     });
   } else {
     const what = whatOf(moved.map(([p]) => p));
@@ -884,17 +875,15 @@ export async function moveInto(m: string, paths: string[], dir: string): Promise
 
 /** Undo of a move: each path back where it was, under its old name. */
 async function moveBack(m: string, moved: ReadonlyArray<readonly [string, string]>) {
-  const back: Array<readonly [string, string]> = [];
   let failure: unknown;
   for (const [from, to] of moved) {
     try {
-      await filesApi.rename(m, to, from);
-      back.push([to, from]);
+      if (!(await renameOne(m, to, from))) return;
     } catch (e) {
       failure ??= e;
     }
   }
-  followMove(m, back);
+
   void reloadDirs([...new Set(moved.flatMap(([from, to]) => [parentOf(from), parentOf(to)]))], m);
   void recheckGone().catch(() => {});
   if (failure) throw new Error(errorText(failure));
@@ -1380,6 +1369,7 @@ export const fileExplorerApi: FileExplorerApi = {
   fileMenuEntries,
   copyText,
   stat: (m, paths) => filesApi.stat(m, paths),
+  saveAs,
   saveCopy,
   errorText,
   isConflictError: (err): err is ConflictError => err instanceof ConflictError,

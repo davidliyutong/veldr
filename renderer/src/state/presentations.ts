@@ -16,6 +16,11 @@ interface Held extends Position {
   id: string;
   owner?: string;
 }
+interface Binding {
+  from: string;
+  to: string;
+  fields: Record<string, unknown>;
+}
 function position(m: string, layout: L.Layout, key: string): Position | undefined {
   const at = L.locate(layout, key);
   if (!at) return;
@@ -32,11 +37,19 @@ function position(m: string, layout: L.Layout, key: string): Position | undefine
 export class Presentations {
   private readonly held = new Map<string, Held>();
   private readonly pending = new Set<string>();
+  private readonly bindings = new Map<string, Binding[]>();
   private source?: L.Layout;
+  private confirmed = false;
   private local?: L.Layout;
   private selection?: string;
   get closingPanes() {
     return this.pending.size > 0;
+  }
+  matches(layout: L.Layout, key: string, shown: L.Leaf) {
+    if (L.samePane(shown, L.findLeaf(layout, key))) return true;
+    // A successful local move can bind the displayed view to a new
+    // resource before the shared layout reflects that same change.
+    return this.bindings.has(key) && layout === this.source && !!this.layout && L.samePane(shown, L.findLeaf(this.layout, key));
   }
   layout?: L.Layout;
   constructor(private readonly m: string) {}
@@ -54,6 +67,35 @@ export class Presentations {
     if (this.layout && L.locate(this.layout, key)) return key;
     return [...this.held.values()].find((h) => h.key === key)?.id ?? key;
   }
+  private bind(layout: L.Layout, confirmed: boolean) {
+    for (const [key, moves] of this.bindings) {
+      const leaf = L.findLeaf(layout, key);
+      const uri = leaf && L.isPluginLeaf(leaf) && documentOf(this.m, leaf.view);
+      // A → B and B → C may both complete before the first layout
+      // reply. A snapshot at B confirms only the first move.
+      const start = moves.findLastIndex((move) => move.from === uri);
+      if (start < 0 || uri === moves.at(-1)?.to) {
+        if (confirmed) this.bindings.delete(key);
+        continue;
+      }
+      for (let i = start; i < moves.length; ++i) layout = L.retargetView(layout, key, moves[i].fields);
+      if (confirmed && start) moves.splice(0, start);
+    }
+    return layout;
+  }
+  follow(key: string, from: string, to: string, fields: Record<string, unknown>) {
+    const held = this.held.get(key);
+    if (held) {
+      held.view = { ...held.view, ...fields };
+      held.uri = to;
+    } else {
+      const moves = this.bindings.get(key);
+      const step = { from, to, fields };
+      if (moves?.at(-1)?.to === from) moves.push(step);
+      else this.bindings.set(key, [step]);
+    }
+    this.source = undefined;
+  }
   changing(before: L.Layout, after: L.Layout) {
     this.local = after;
     if (L.focusedPane(before) !== L.focusedPane(after)) this.selection = undefined;
@@ -64,13 +106,14 @@ export class Presentations {
     this.source = undefined;
     return true;
   }
-  project(source: L.Layout | undefined, force = false) {
-    if (!force && source === this.source && source) return this.layout;
+  project(source: L.Layout | undefined, confirmed: boolean, force = false) {
+    if (!force && source === this.source && source && (this.confirmed === confirmed || !this.bindings.size)) return this.layout;
     const previous = this.layout;
     const local = this.local === source && !!source;
     this.local = undefined;
     this.source = source;
-    let next = source;
+    this.confirmed = confirmed;
+    let next = source && this.bind(source, confirmed);
     const oldWindows = tabWindows(this.m, previous);
     const newWindows = tabWindows(this.m, next);
     for (const h of this.held.values()) {

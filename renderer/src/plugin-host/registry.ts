@@ -371,6 +371,9 @@ function wrapPaneView(owner: PluginDef, kind: string, raw: PaneViewDef): PaneVie
       : {}),
     ...(raw.path ? { path: (m, view) => safeInvoke(plugin, `paneViews.${kind}.path`, () => raw.path!(m, view)) } : {}),
     ...(raw.directory ? { directory: (m, view) => safeInvoke(plugin, `paneViews.${kind}.directory`, () => raw.directory!(m, view)) } : {}),
+    ...(raw.moved
+      ? { moved: (view, to, relocate) => safeInvoke(plugin, `paneViews.${kind}.moved`, () => raw.moved!(view, to, relocate)) }
+      : {}),
     ...(raw.doc ? { doc: (m, view) => safeInvoke(plugin, `paneViews.${kind}.doc`, () => raw.doc!(m, view)) } : {}),
     ...(raw.preview ? { preview: (m, view) => safeInvoke(plugin, `paneViews.${kind}.preview`, () => raw.preview!(m, view), false) } : {}),
     ...(raw.subscribe

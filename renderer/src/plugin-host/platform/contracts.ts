@@ -192,7 +192,8 @@ export interface FileExplorerApi {
   copyText(text: string): Promise<void>;
   stat(m: string, paths: string[]): Promise<FileStatEntry[]>;
   /** Publish a verified file baseline for the submitted revision. Later edits stay dirty. */
-  saveCopy(copy: WorkingCopy, path: string, force: boolean): Promise<boolean>;
+  saveAs(copy: WorkingCopy): Promise<boolean>;
+  saveCopy(copy: WorkingCopy, path: string, force: boolean | 'recreate'): Promise<boolean>;
   /** Optional error classification helpers for callers writing files. */
   errorText?(err: unknown): string;
   isConflictError?(err: unknown): err is Error & { current: FileStatEntry };

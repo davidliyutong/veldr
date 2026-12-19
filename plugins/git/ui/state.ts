@@ -4,6 +4,8 @@ import { followWindows } from '@workspace/ui/window';
 // @state-input plugin-activation | A retired Git instance cannot publish to its replacement
 // @state-input machine-list | Reconnect resubscribes the watched roots
 import { readOwner } from '@host/listReader';
+import { workingCopies } from '@host/documents';
+import { dirtyGitIndexCopies } from './indexCopy';
 import { MAX_PUSHED_REPOS } from '../shared/contract.ts';
 import { useEffect } from 'react';
 import { create } from 'zustand';
@@ -284,6 +286,14 @@ interface ReadRequest {
   kind: 'branch' | 'status' | 'details';
 }
 
+// A failed status or index write identifies only this repository. Nested
+// repositories can still exist, and a timeout says nothing about either.
+export function noteMissingRepository(m: string, root: string, error: unknown) {
+  if (error instanceof GitError && error.code === 'not_a_repo') {
+    for (const copy of dirtyGitIndexCopies(m, root)) workingCopies.orphan(copy);
+  }
+}
+
 const reads = readOwner(
   (request: ReadRequest, signal) => {
     const { m, root, tr, kind } = request;
@@ -340,6 +350,7 @@ const reads = readOwner(
   },
   (error, { m, root, tr, gen, kind }) => {
     if (kind === 'branch' || tr.writes || tr.gen !== gen) return;
+    noteMissingRepository(m, root, error);
     if (error instanceof GitError && (error.code === 'timeout' || error.code === 'busy')) {
       tr.nextAt = Date.now() + Math.min(MAX_BACKOFF_MS, REFRESH_MS * 2 ** ++tr.failures);
     }

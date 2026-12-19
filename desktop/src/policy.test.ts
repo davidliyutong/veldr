@@ -397,10 +397,10 @@ test('isTrustedTopFrame requires the top-level frame with exact document origin 
   assert.equal(isTrustedTopFrame(top, undefined, origin), false);
 });
 
-function ipcFixture(opts: { mode?: HostMode; platform?: HostPlatform; detachedMode?: HostMode } = {}) {
+function ipcFixture(opts: { mode?: HostMode; platform?: HostPlatform } = {}) {
   const mainFrame = { origin, url: `${origin}/` };
   const mainContents: IpcWebContentsLike = { mainFrame };
-  const detachedFrame = { origin, url: `${origin}/window/tab?m=local&pane=t1` };
+  const detachedFrame = { origin, url: 'about:blank' };
   const detachedContents: IpcWebContentsLike = { mainFrame: detachedFrame };
   const untrackedFrame = { origin, url: `${origin}/m/local/code/` };
   const untrackedContents: IpcWebContentsLike = { mainFrame: untrackedFrame };
@@ -408,15 +408,13 @@ function ipcFixture(opts: { mode?: HostMode; platform?: HostPlatform; detachedMo
   const policy: IpcSenderPolicy<string> = {
     origin,
     platform: opts.platform ?? 'darwin',
-    resolveWindow(sender) {
-      if (sender === mainContents) return { window: 'main', mode: opts.mode ?? 'local' };
-      if (sender === detachedContents) return { window: 'detached', mode: opts.detachedMode ?? opts.mode ?? 'local', detached: 'det-1' };
-      return undefined;
-    },
+    mainMode: (sender) => (sender === mainContents ? (opts.mode ?? 'local') : undefined),
+    resolveTarget: (id) => (id === 'det-1' ? id : undefined),
   };
 
   return {
     policy,
+    forChild: (payload?: unknown) => [payload, { id: 'det-1' }],
     mainEvent: { sender: mainContents, senderFrame: mainFrame } satisfies IpcEventLike,
     mainSubframeEvent: { sender: mainContents, senderFrame: { origin, url: `${origin}/m/local/code/` } } satisfies IpcEventLike,
     detachedEvent: { sender: detachedContents, senderFrame: detachedFrame } satisfies IpcEventLike,
@@ -427,7 +425,7 @@ function ipcFixture(opts: { mode?: HostMode; platform?: HostPlatform; detachedMo
       const c: IpcWebContentsLike = { mainFrame: f };
       const p: IpcSenderPolicy<string> = {
         ...policy,
-        resolveWindow: (s) => (s === c ? { window: 'main', mode: 'local' } : undefined),
+        mainMode: (s) => (s === c ? 'local' : undefined),
       };
       return { event: { sender: c, senderFrame: f } satisfies IpcEventLike, policy: p };
     })(),
@@ -464,13 +462,9 @@ test('IPC endpoint table defines valid window, mode, platform, and schema rules 
 test('IPC validation checks sender top-level frame, window allowlist, mode, and platform in order', () => {
   const f = ipcFixture({ mode: 'local', platform: 'darwin' });
 
-  // Valid main & detached top-level senders resolve cleanly.
-  assert.equal(validateIpcSender(f.mainEvent, f.policy)?.window, 'main');
-  assert.equal(validateIpcSender(f.detachedEvent, f.policy)?.window, 'detached');
-  assert.equal(validateIpcSender(f.detachedEvent, f.policy)?.detached, 'det-1');
-
-  // Subframes, untracked windows (VS Code/GUI/guests), and sandboxed opaque documents are denied.
-  for (const badEvent of [f.mainSubframeEvent, f.detachedSubframeEvent, f.untrackedEvent]) {
+  assert.equal(validateIpcSender(f.mainEvent, f.policy)?.sender, f.mainEvent.sender);
+  // An inherited origin does not make a child a sender.
+  for (const badEvent of [f.mainSubframeEvent, f.detachedEvent, f.detachedSubframeEvent, f.untrackedEvent]) {
     assert.equal(validateIpcSender(badEvent, f.policy), undefined);
     const res = validateIpcCall(channels.unsaved, 'send', badEvent, [1], f.policy);
     assert.deepEqual(res, { ok: false, code: 'invalid_sender' });
@@ -480,9 +474,9 @@ test('IPC validation checks sender top-level frame, window allowlist, mode, and 
     code: 'invalid_sender',
   });
 
-  // Each app page reports only its own list. Both use the same schema.
-  assert.equal(validateIpcCall(channels.menuState, 'send', f.detachedEvent, [['pane.zoom']], f.policy).ok, true);
-  assert.equal(validateIpcCall(channels.menuState, 'send', f.detachedEvent, [['not valid']], f.policy).ok, false);
+  // The opener reports the menu state for each child separately.
+  assert.equal(validateIpcCall(channels.menuState, 'send', f.mainEvent, f.forChild(['pane.zoom']), f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.menuState, 'send', f.mainEvent, f.forChild(['not valid']), f.policy).ok, false);
 
   // Main-only endpoints reject detached windows.
   for (const [ch, kind, args] of [
@@ -495,15 +489,15 @@ test('IPC validation checks sender top-level frame, window allowlist, mode, and 
     [channels.verifyAvailable, 'call', []],
     [channels.verifyProve, 'call', ['n'.repeat(43)]],
   ] as const) {
-    assert.deepEqual(validateIpcCall(ch, kind, f.detachedEvent, [...args], f.policy), { ok: false, code: 'window_not_allowed' }, ch);
+    assert.deepEqual(validateIpcCall(ch, kind, f.mainEvent, f.forChild(args[0]), f.policy), { ok: false, code: 'window_not_allowed' }, ch);
   }
 
-  // Detached-only endpoint rejects main window and allows detached window.
+  // Only a request targeting a registered child can ask about its position.
   assert.deepEqual(validateIpcCall(channels.windowIsOverMain, 'call', f.mainEvent, [{ x: 10, y: 20 }], f.policy), {
     ok: false,
     code: 'window_not_allowed',
   });
-  const okOver = validateIpcCall(channels.windowIsOverMain, 'call', f.detachedEvent, [{ x: 10, y: 20 }], f.policy);
+  const okOver = validateIpcCall(channels.windowIsOverMain, 'call', f.mainEvent, f.forChild({ x: 10, y: 20 }), f.policy);
   assert.equal(okOver.ok, true);
 
   // Remote mode denies local-only endpoints while permitting remote-capable endpoints.
@@ -638,15 +632,16 @@ test('IPC validation enforces parameter limits and rejects extra arguments and u
   );
 
   assert.equal(
-    validateIpcCall(channels.windowIsOverMain, 'call', f.detachedEvent, [{ x: CONTRACT_LIMITS.maxScreenCoord + 1, y: 0 }], f.policy).ok,
+    validateIpcCall(channels.windowIsOverMain, 'call', f.mainEvent, f.forChild({ x: CONTRACT_LIMITS.maxScreenCoord + 1, y: 0 }), f.policy)
+      .ok,
     false,
   );
-  assert.equal(validateIpcCall(channels.windowIsOverMain, 'call', f.detachedEvent, [{ x: 1, y: 2, z: 3 }], f.policy).ok, false);
+  assert.equal(validateIpcCall(channels.windowIsOverMain, 'call', f.mainEvent, f.forChild({ x: 1, y: 2, z: 3 }), f.policy).ok, false);
 
   const viewId = 'local|v1';
   assert.equal(validateIpcCall(channels.windowDock, 'call', f.mainEvent, [], f.policy).ok, false);
-  assert.equal(validateIpcCall(channels.windowDock, 'call', f.detachedEvent, [], f.policy).ok, true);
-  assert.equal(validateIpcCall(channels.windowDock, 'call', f.detachedEvent, [{ viewId }], f.policy).ok, false);
+  assert.equal(validateIpcCall(channels.windowDock, 'call', f.mainEvent, f.forChild(), f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.windowDock, 'call', f.mainEvent, f.forChild({ viewId }), f.policy).ok, false);
   const page = { viewId, url: 'https://example.org', adopt: true };
   assert.equal(validateIpcCall(channels.browserCreate, 'call', f.mainEvent, [page], f.policy).ok, true);
   assert.equal(validateIpcCall(channels.browserCreate, 'call', f.mainEvent, [{ ...page, adopt: 'true' }], f.policy).ok, false);
@@ -679,12 +674,12 @@ test('IPC validation enforces parameter limits and rejects extra arguments and u
   const clear = { profileId: 'work', digest: 'a'.repeat(64), rev: 0 };
   for (const target of ['', clear]) {
     assert.equal(validateIpcCall(channels.profilesClearData, 'call', f.mainEvent, [target], f.policy).ok, true);
-    assert.equal(validateIpcCall(channels.profilesClearData, 'call', f.detachedEvent, [target], f.policy).ok, false);
+    assert.equal(validateIpcCall(channels.profilesClearData, 'call', f.mainEvent, f.forChild(target), f.policy).ok, false);
   }
   for (const target of ['work', { ...clear, digest: 'bad' }, { ...clear, rev: -1 }])
     assert.equal(validateIpcCall(channels.profilesClearData, 'call', f.mainEvent, [target], f.policy).ok, false);
   const removal = { profileId: 'work', removalId: 'a'.repeat(64) };
-  assert.deepEqual(validateIpcCall(channels.profilesDeletePartition, 'call', f.detachedEvent, [removal], f.policy), {
+  assert.deepEqual(validateIpcCall(channels.profilesDeletePartition, 'call', f.mainEvent, f.forChild(removal), f.policy), {
     ok: false,
     code: 'window_not_allowed',
   });
@@ -745,7 +740,7 @@ test('createIpcRouter guards ipcMain listeners, rejects unlisted/duplicate regis
   // Guarded ipcMain.handle returns endpoint fallback on denial without invoking handler.
   assert.equal(await handles.get(channels.windowIsOverMain)!(f.mainEvent, { x: 10, y: 20 }), false);
   assert.equal(overMainCalls, 0);
-  assert.equal(await handles.get(channels.windowIsOverMain)!(f.detachedEvent, { x: 10, y: 20 }), true);
+  assert.equal(await handles.get(channels.windowIsOverMain)!(f.mainEvent, ...f.forChild({ x: 10, y: 20 })), true);
   assert.equal(overMainCalls, 1);
 
   // Direct dispatch rejects unlisted channels even from a valid main window.
@@ -834,7 +829,7 @@ test('plugin IPC endpoints share main-process validation, scope registration per
   assert.equal(router.missingEndpoints().includes('sample.stop'), false);
 
   // Guarded plugin handle enforces sender, window, params, and returns fallback on denial.
-  assert.equal(await handles.get('desktop:plugin:sample:ping')!(f.detachedEvent, 7), false);
+  assert.equal(await handles.get('desktop:plugin:sample:ping')!(f.mainEvent, ...f.forChild(7)), false);
   assert.equal(await handles.get('desktop:plugin:sample:ping')!(f.mainSubframeEvent, 7), false);
   assert.equal(await handles.get('desktop:plugin:sample:ping')!(f.mainEvent, 99), false);
   assert.equal(await handles.get('desktop:plugin:sample:ping')!(f.mainEvent, 7, 'extra'), false);

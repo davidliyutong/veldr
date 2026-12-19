@@ -243,7 +243,7 @@ test('the IPC endpoints take an id, never a path, from the main or a detached wi
   const router = createIpcRouter(fakeIpc, {
     origin: ORIGIN,
     platform: 'darwin',
-    resolveWindow: (s) => (s === main ? { window: 'main', mode: 'local' } : undefined),
+    mainMode: (s) => (s === main ? 'local' : undefined),
   });
   const asked: string[] = [];
   router.handle('downloads.reveal', (_ctx, id) => {
