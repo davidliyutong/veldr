@@ -1,5 +1,9 @@
 /* The home list (HomePage.tsx): the Hub's name leads the bar, its
    connection the dot beside it; a press opens the Hub switcher. */
+.m-pair-actions {
+  display: grid;
+  gap: 8px;
+}
 .m-hub-button {
   display: inline-flex;
   align-items: center;

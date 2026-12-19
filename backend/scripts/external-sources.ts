@@ -24,7 +24,7 @@ import {
   extensionFile,
   tarballFile,
 } from '../shared/artifacts/pins/code-server.ts';
-import { PRICE_REVIEW_URL, STATUS_URLS, strictUrlRefusal } from '../shared/lib/http.ts';
+import { LITELLM_URL, STATUS_URLS, strictUrlRefusal } from '../shared/lib/http.ts';
 import { VERSION as HC_VERSION, PLATFORMS as HC_PLATFORMS, forPlatform as hcForPlatform, urlOf as hcUrlOf } from './hcdist.ts';
 import {
   ENDPOINT_SKIP_FILES,
@@ -56,7 +56,7 @@ export type ExternalSourceCategory =
   | 'auth-claim'
   | 'build-download'
   | 'cloud-turn'
-  | 'dataset-review'
+  | 'model-pricing'
   | 'installer'
   | 'offline-guard'
   | 'provider-api'
@@ -145,12 +145,12 @@ export const MANUAL_REVIEW_BOUNDARIES: readonly ManualReviewBoundary[] = [
 /** Authoritative inventory of every hardcoded external host allowed in production, build, and non-TS repo files. */
 export function declaredExternalSources(slug: string): readonly DeclaredExternalSource[] {
   return [
-    // Public metadata, pricing review, status feeds, and academic reference lookups
+    // Public metadata, model pricing, status feeds, and academic reference lookups
     {
       file: 'backend/shared/lib/http.ts',
       host: 'raw.githubusercontent.com',
-      category: 'dataset-review',
-      purpose: 'LiteLLM candidate price table for offline/scheduled pricing review',
+      category: 'model-pricing',
+      purpose: 'LiteLLM runtime price and context table',
     },
     {
       file: 'backend/shared/lib/http.ts',
@@ -600,7 +600,7 @@ function scanNonTsEndpoints(root: string): { files: number; endpoints: Discovere
     }
   }
 
-  // 3. Top-level spec/*.json files (excludes pricing.json, vectors/, generated/, hub-api/, codex-app-server/).
+  // 3. Top-level spec/*.json files (excludes vectors/, generated/, hub-api/, codex-app-server/).
   const specDir = join(root, 'spec');
   if (existsSync(specDir)) {
     for (const entry of readdirSync(specDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -864,7 +864,7 @@ export function checkEmbeddedPins(root: string): string[] {
   }
 
   // 5. Embedded external URL constant tables.
-  const priceWhy = strictUrlRefusal(PRICE_REVIEW_URL, { label: 'PRICE_REVIEW_URL' });
+  const priceWhy = strictUrlRefusal(LITELLM_URL, { label: 'LITELLM_URL' });
   if (priceWhy) errors.push(`http.ts: ${priceWhy}`);
   for (const [k, url] of Object.entries(STATUS_URLS)) {
     const why = strictUrlRefusal(url, { label: `STATUS_URLS.${k}` });

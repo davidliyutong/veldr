@@ -32,6 +32,15 @@
       "expect": { "kernel": "host", "libc": "glibc 2.27" }
     },
     {
+      "name": "docker-debian-12-rg13",
+      "kind": "docker",
+      "arches": ["amd64", "arm64"],
+      "image": "debian:12-slim",
+      "digest": "sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+      "prepare": "apt-get update -qq && apt-get install -y --no-install-recommends ripgrep",
+      "expect": { "kernel": "host", "libc": "glibc 2.36" }
+    },
+    {
       "name": "docker-debian-10",
       "kind": "docker",
       "arches": ["amd64", "arm64"],

@@ -91,11 +91,11 @@
 - **变量库**：API 密钥用你的主口令加密，保存在 Hub 所在电脑上，编程智能体经你批准后通过 MCP 服务器读取，也可以注入新建的终端和对话（[30](docs/features/30-variable-vault.md)）。
   它还能记住 SSH 机器的密码（[02](docs/features/02-multi-machine-transport.md)）。
 - **AI 用量**：各机器上已登录的 AI 订阅还剩多少，以及你的会话按 API 价格折算的费用。
-修改自定义价格后，即使智能体空闲，状态栏也会刷新会话费用估算。
-  缺价时标明已知小计。
-  概览标明自定义单价、智能体记录的费用和未确认的型号前缀。
-  若无法验证已选价表，设置页会显示警告，估算改用随包价格。
-  可以在“设置 › 模型定价”中维护自定义价格、离线验证并启用签名价表，或单独订阅签名价表更新；停用模型定价插件时仍保留 Token 统计并将费用显示为未知（[29](docs/features/29-ai-usage.md)、[57](docs/features/57-model-pricing.md)）。
+  Hub 每天从 LiteLLM 更新价表。
+  可以在“设置 › 模型定价”中按模型 ID 补充单价或手动刷新。
+  离线或首次下载成功前，费用显示为未知。
+  缺价的用量可在有价格后补算，调价不会改变已存费用，聊天状态栏也一样。
+  停用定价也会停用价表提供的上下文窗口（[29](docs/features/29-ai-usage.md)、[57](docs/features/57-model-pricing.md)）。
 - **布局检查**。可信的启动程序可以申请[查看布局](docs/reference.md#local-layout-inspection)，最多共享一分钟，随时可以停止。
   共享前请核对工作区和 Hub。
   查看插件状态、采样帧间隔和单次截图分别需要你的同意。
@@ -348,7 +348,14 @@ make desktop-install             # macOS：.app，并复制到 /Applications
 
 在「设置 › 远程访问」中通过 SSH、WSS 或[自建 Cloud](docs/deployment.md#self-hosting-cloud--mobile-pwa-on-cloudflare) 发布 Hub。
 Hub 默认不开启 TCP 监听。
-使用配对码或 Cloud 二维码配对，在两端核对指纹后确认。
+可以用配对码直连，也可以从 Cloud 目录选择已发布的 Hub。
+手机还可以扫描 Cloud 二维码。
+
+对于[无法通过 SSH 访问或没有显示器的服务器](docs/deployment.md#pair-a-headless-hub-through-cloud)，部署时在控制台登录并发布 Hub，再运行 `veldr pair --cloud`。
+桌面端在 Hub 切换器选择「+ › Cloud」，手机在「Hub」中选择目标。
+在两个屏幕上核对 Hub 和设备的指纹，均一致后在两端确认。
+Cloud 条目优先尝试受信任的 WSS，再尝试 WebRTC。
+直连条目保持独立。
 
 **升级前**，请撤销不应继续控制 Hub 的设备。
 所有保留配对的设备都会获得完整权限，包括手机和原来只能查看的设备。

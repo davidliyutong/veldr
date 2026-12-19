@@ -1,10 +1,10 @@
 import { expect, test } from 'bun:test';
-import { publicAddress, isLoopbackHost, readBoundedResponse, publicMetadata, PRICE_REVIEW_URL, type MetadataOptions } from './http.ts';
+import { resolveAddress, isLoopbackHost, readBoundedResponse, publicMetadata, LITELLM_URL, type MetadataOptions } from './http.ts';
 import { readBoundedText } from './response-body.ts';
 
 const url = 'https://catalog.example.org/manifest.json';
 const pair = { purpose: 'manifest' as const, url, signature: url + '.sig', maxManifest: 16, maxSignature: 4 };
-const review = { purpose: 'price-review' as const };
+const pricing = { purpose: 'model-prices' as const };
 
 test('a trailing DNS root dot applies to localhost but not IPv6 literals', () => {
   expect(isLoopbackHost('[::1]')).toBe(true);
@@ -12,46 +12,22 @@ test('a trailing DNS root dot applies to localhost but not IPv6 literals', () =>
   expect(isLoopbackHost('localhost.')).toBe(true);
 });
 
-test('DNS rejects mixed, zoned and malformed results before a connection', async () => {
-  await expect(publicAddress('no-address.example', async () => [])).rejects.toThrow();
+test('a fake-IP DNS answer is dialed, and only unusable answers are refused before a connection', async () => {
+  await expect(resolveAddress('github.com', async () => [{ address: '198.18.1.73' }])).resolves.toBe('198.18.1.73');
   await expect(
-    publicAddress('failed.example', async () => {
+    resolveAddress('releases.example.com', async () => [{ address: '2606:4700:4700::1111' }, { address: '1.1.1.1' }]),
+  ).resolves.toBe('1.1.1.1');
+  await expect(resolveAddress('no-address.example', async () => [])).rejects.toMatchObject({ code: 'manifest_url_refused' });
+  await expect(
+    resolveAddress('failed.example', async () => {
       throw new Error('dns');
     }),
-  ).rejects.toThrow();
-  for (const badAddr of [
-    'fe80::1%en0',
-    '::1%lo0',
-    '2606:4700:4700::1111%en0',
-    '',
-    'not-an-ip',
-    'releases.example.com',
-    '0177.0.0.1',
-    '[::1]',
-    '127.0.0.1',
-    '169.254.169.254',
-    '::ffff:8.8.8.8',
-    '64:ff9b::8.8.8.8',
-    '2001:db8::1',
-    '3fff::1',
-    '2001:2::1',
-    '2001:10::1',
-    '2001:20::1',
-  ]) {
-    await expect(publicAddress('releases.example.com', async () => [{ address: badAddr }])).rejects.toMatchObject({
+  ).rejects.toMatchObject({ code: 'manifest_url_refused' });
+  for (const unusable of ['fe80::1%en0', '', 'not-an-ip', undefined as unknown as string]) {
+    await expect(resolveAddress('releases.example.com', async () => [{ address: unusable }])).rejects.toMatchObject({
       code: 'manifest_url_refused',
     });
   }
-  await expect(
-    publicAddress('releases.example.com', async () => [{ address: '1.1.1.1' }, { address: 'fe80::1%en0' }]),
-  ).rejects.toMatchObject({ code: 'manifest_url_refused' });
-  await expect(publicAddress('releases.example.com', async () => [{ address: undefined as unknown as string }])).rejects.toMatchObject({
-    code: 'manifest_url_refused',
-  });
-
-  await expect(
-    publicAddress('releases.example.com', async () => [{ address: '2606:4700:4700::1111' }, { address: '1.1.1.1' }]),
-  ).resolves.toBe('1.1.1.1');
 });
 
 test('a transport that followed a redirect cannot supply public metadata', async () => {
@@ -63,9 +39,8 @@ test('a transport that followed a redirect cannot supply public metadata', async
 test('complete-file requests reject a partial response even when it contains valid JSON', async () => {
   const fetch = async () => new Response('{}', { status: 206 });
   for (const request of [
-    review,
+    pricing,
     pair,
-    { purpose: 'signed-pricing', url },
     { purpose: 'provider-status', provider: 'codex' },
     { purpose: 'doi', id: '10.1234/record' },
     { purpose: 'arxiv', id: '1706.03762' },
@@ -89,20 +64,15 @@ test('offline, pre-cancelled, unknown and untrusted inputs make no lookup or HTT
   await expect(publicMetadata(pair, { ...opts, offline: true })).rejects.toMatchObject({ code: 'offline' });
   const ctl = new AbortController();
   ctl.abort();
-  await expect(publicMetadata(review, { ...opts, signal: ctl.signal })).rejects.toMatchObject({ code: 'cancelled' });
+  await expect(publicMetadata(pricing, { ...opts, signal: ctl.signal })).rejects.toMatchObject({ code: 'cancelled' });
   await expect(publicMetadata({ purpose: 'unknown' } as never, opts)).rejects.toMatchObject({ code: 'bad_request' });
   for (const item of [
     { ...pair, signature: 'https://malicious.example' },
     { ...pair, url: 'http://example.org/a', signature: 'http://example.org/a.sig' },
-    { ...pair, url: 'https://169.254.169.254/a', signature: 'https://169.254.169.254/a.sig' },
     { ...pair, url: 'https://user:secret@catalog.example.org/path', signature: 'https://user:secret@catalog.example.org/path.sig' },
   ]) {
     await expect(publicMetadata(item, opts)).rejects.toMatchObject({ code: 'manifest_url_refused' });
   }
-  expect(touched).toEqual([]);
-  await expect(
-    publicMetadata(review, { ...opts, lookup: async () => [{ address: '1.1.1.1' }, { address: '127.0.0.1' }] }),
-  ).rejects.toMatchObject({ code: 'manifest_url_refused' });
   expect(touched).toEqual([]);
 });
 
@@ -128,7 +98,7 @@ test('cancellation during resolution prevents a late lookup from opening a conne
   expect(touched).toEqual(['catalog.example.org']);
 });
 
-test('fixed review source, manual redirects and omitted credentials for every member', async () => {
+test('fixed pricing source, manual redirects and omitted credentials for every member', async () => {
   const seen: string[] = [];
   const opts: MetadataOptions = {
     fetch: async (address, init) => {
@@ -139,11 +109,11 @@ test('fixed review source, manual redirects and omitted credentials for every me
       return new Response('ok');
     },
   };
-  expect((await publicMetadata(review, opts))[0].toString()).toBe('ok');
+  expect((await publicMetadata(pricing, opts))[0].toString()).toBe('ok');
   await publicMetadata(pair, opts);
-  expect(seen).toEqual([PRICE_REVIEW_URL, url, pair.signature]);
+  expect(seen).toEqual([LITELLM_URL, url, pair.signature]);
   await expect(
-    publicMetadata(review, { fetch: async () => new Response(null, { status: 302, headers: { Location: 'http://localhost' } }) }),
+    publicMetadata(pricing, { fetch: async () => new Response(null, { status: 302, headers: { Location: 'http://localhost' } }) }),
   ).rejects.toMatchObject({ code: 'manifest_redirect_refused' });
 });
 
@@ -185,7 +155,7 @@ test('cancellation releases a stalled reader even when the transport and cancel 
       { highWaterMark: 0 },
     ),
   );
-  const task = publicMetadata(review, { signal: ctl.signal, fetch: async () => res });
+  const task = publicMetadata(pricing, { signal: ctl.signal, fetch: async () => res });
   await ready.promise;
   ctl.abort();
   await expect(task).rejects.toMatchObject({ code: 'cancelled' });

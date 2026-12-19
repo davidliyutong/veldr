@@ -75,8 +75,12 @@ async function withHub(
     try {
       if (h.op !== Op.Plugin || h.plugin !== 'usage') return void (await writeLine(conn.stream, { ok: false, error: 'unsupported' }));
       const params = (h.params_length ? await readBody(conn.reader, h.params_length) : (h.params ?? {})) as Record<string, unknown>;
-      calls.push([h.action ?? '', params]);
-      await writeLine(conn.stream, await answer(h.action ?? '', params)).catch(() => {});
+      const { pricingScope, pricingRevision, ...recorded } = params;
+      calls.push([h.action ?? '', recorded]);
+      const reply =
+        h.action === 'pricing' && !opts.pricing ? { ok: true, plugin: { present: true } } : await answer(h.action ?? '', params);
+      if (reply.ok && reply.plugin && pricingRevision) Object.assign(reply.plugin, { priceVersion: pricingRevision });
+      await writeLine(conn.stream, reply).catch(() => {});
     } finally {
       conn.reader.release();
       closeStream(conn.stream);
@@ -128,6 +132,8 @@ const usageOf = (model = 'claude-opus-5-5') =>
 /** The agents' default answers. */
 const answers: Answer = (action) => {
   switch (action) {
+    case 'pricing':
+      return { ok: true, plugin: { present: true } };
     case 'limits':
       return {
         ok: true,
@@ -246,6 +252,7 @@ test('a session’s numbers', async () => {
   expect(res.status).toBe(200);
   expect(body).not.toContain(marker);
   expect(JSON.parse(body)).toEqual({
+    priceVersion: pricing.active().version,
     model: 'gpt-6.1-sol',
     input: 7,
     cached: 0,
@@ -438,19 +445,18 @@ test('event-driven hub scheduler omits claudeKeychain at startup and enables it 
   ).toBe(true);
 });
 
-test('a signed price version crosses the agent protocol only on a miss and separates session caches', async () => {
-  const { price, keys, start } = await import('../../../../backend/shared/testdata/pricing.ts');
-  const { verifyPricing } = await import('../../../pricing/shared/signed.ts');
-  let selected = verifyPricing(price(1), keys, start);
+test('a price version crosses the agent protocol only on a miss and separates session caches', async () => {
+  const { price } = await import('../../../../backend/shared/testdata/pricing.ts');
+
+  let selected = price();
   const pricing = fakePricing({ selected });
   let held = '';
   let misses = 0;
   const { request, of } = await withHub(
     async (action, p) => {
       if (action === 'pricing') {
-        if (p.publication) {
-          const copy = verifyPricing(p.publication as typeof selected.publication, keys, start);
-          held = copy.info.revision;
+        if (p.providers) {
+          held = (await import('../../../pricing/shared/index.ts')).createPricing(p.providers).version;
         }
         return { ok: true, plugin: { present: held === p.revision } };
       }
@@ -460,48 +466,28 @@ test('a signed price version crosses the agent protocol only on a miss and separ
           return { ok: false, code: 'pricing_missing', error: 'session replaced' };
         }
         if (p.pricingRevision !== held) return { ok: false, code: 'bad_params', error: 'wrong revision' };
-        return { ok: true, plugin: { ...usageOf().plugin, priceVersion: selected.snapshot.version } };
+        return { ok: true, plugin: { ...usageOf().plugin, priceVersion: selected.version } };
       }
       return answers(action, p);
     },
     { pricing },
   );
   const read = async (id: string) => (await session(request, 'codex', id)).json();
-  expect(await read(SESSION)).toMatchObject({ priceVersion: selected.info.version, cost: 0.5, priced: true });
-  expect(of('pricing').filter((p) => p.publication)).toHaveLength(2);
-  expect(await read(SESSION.slice(0, -1) + 'a')).toMatchObject({ priceVersion: selected.info.version });
-  expect(of('pricing').filter((p) => p.publication)).toHaveLength(2);
-  selected = verifyPricing(price(2, 14), keys, start);
+  expect(await read(SESSION)).toMatchObject({ priceVersion: selected.version, cost: 0.5, priced: true });
+  expect(of('pricing').filter((p) => p.providers)).toHaveLength(2);
+  expect(await read(SESSION.slice(0, -1) + 'a')).toMatchObject({ priceVersion: selected.version });
+  expect(of('pricing').filter((p) => p.providers)).toHaveLength(2);
+  selected = price(14);
   pricing.state.selected = selected;
   pricing.notify();
-  expect(await read(SESSION)).toMatchObject({ priceVersion: selected.info.version, priced: true });
-  expect(of('pricing').filter((p) => p.publication)).toHaveLength(3);
-});
-
-test('an older node cannot attach baseline spend to the selected publication', async () => {
-  const { price, keys, start } = await import('../../../../backend/shared/testdata/pricing.ts');
-  const { verifyPricing } = await import('../../../pricing/shared/signed.ts');
-  const selected = verifyPricing(price(1), keys, start);
-  const pricing = fakePricing({ selected });
-  const { request, of } = await withHub(
-    (action, p) => (action === 'pricing' ? { ok: false, code: 'bad_params', error: 'unknown action "pricing"' } : answers(action, p)),
-    { pricing },
-  );
-  expect(await (await session(request, 'codex', SESSION)).json()).toMatchObject({ input: 10, priced: false, cost: 0 });
-  const report = (await (await request('GET', '/api/p/usage/cost?days=7')).json()) as {
-    rows: unknown[];
-    machines: Record<string, { priceVersion?: string }>;
-  };
-  expect(report.rows).toHaveLength(2);
-  for (const row of report.rows) expect(row).toMatchObject({ priced: false, cost: 0 });
-  expect(report.machines.box.priceVersion).toBeUndefined();
-  expect(of('pricing').some((p) => p.publication)).toBe(false);
+  expect(await read(SESSION)).toMatchObject({ priceVersion: selected.version, priced: true });
+  expect(of('pricing').filter((p) => p.providers)).toHaveLength(3);
 });
 
 test('disabled pricing passes pricingDisabled, keeps all token counts, omits priceVersion/priceRevision, and skips pricing negotiation', async () => {
-  const { price, keys, start } = await import('../../../../backend/shared/testdata/pricing.ts');
-  const { verifyPricing } = await import('../../../pricing/shared/signed.ts');
-  const selected = verifyPricing(price(1), keys, start);
+  const { price } = await import('../../../../backend/shared/testdata/pricing.ts');
+
+  const selected = price();
   const pricing = fakePricing({ enabled: false, selected, own: { 'gpt-6.1-sol': { inputMax: null, input: 3, cached: 0.3, output: 20 } } });
   const { request, of } = await withHub(
     (action, p) => {

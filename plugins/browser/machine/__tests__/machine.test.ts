@@ -141,6 +141,28 @@ async function freePort(): Promise<number> {
 }
 
 describe('dial', () => {
+  test('a service can finish its greeting and still receive the hub reply', async () => {
+    const reply = Promise.withResolvers<string>();
+    const port = await bindLoopback(
+      () =>
+        createServer({ allowHalfOpen: true }, (c) => {
+          let data = '';
+          c.on('data', (chunk) => {
+            data += chunk;
+          });
+          c.on('end', () => reply.resolve(data));
+          c.end('hello');
+        }),
+      '127.0.0.1',
+    );
+    r = await rig({ features: [browserMachine()] });
+    const { conn } = await open(machineOf(r.session), browserProtocol, 'dial', { port: port! });
+    expect(await conn.reader.chunk()).toEqual(Buffer.from('hello'));
+    expect(await conn.reader.chunk()).toBeNull();
+    conn.stream.end('reply');
+    expect(await reply.promise).toBe('reply');
+  });
+
   for (const host of ['127.0.0.1', '::1'])
     test(`connects the stream to a service on ${host} and carries bytes both ways until the hub closes it`, async () => {
       let accepted = 0;

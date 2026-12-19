@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CloudPairState } from '../../../../packages/hub-contract/src/remote.ts';
+import { CloudPairState, type CloudPairingWindow } from '../../../../packages/hub-contract/src/remote.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { keyFingerprint, PairingErrorCode } from '#shared/proto/pairing/request.ts';
 import { DEVICE_CLASSES, isDeviceClass, OWNER_USER, type Access, type DeviceClass } from '../../access/index.ts';
@@ -8,12 +8,13 @@ import { normalizePushPubkey, normalizeX25519Pubkey, type HubIdentity } from '..
 import { validateRegisterInput, MAX_PAIRED_DEVICES } from '../../devices/store.ts';
 import { Fail } from '../../fail.ts';
 import type { OfferEndpoints } from '../remote-types.ts';
-import type { CloudHttpClient } from './http.ts';
+import type { CloudHttpClient } from '#shared/cloud/http.ts';
 import {
   MAX_PENDING_PAIR_CACHE,
   hubPubkeyBase64Url,
   SESSION_ID_RE,
   trustedWssEndpoints,
+  type CloudBinding,
   type CloudCredentials,
   type CloudPairStatusResult,
   type CloudPairingSessionInfo,
@@ -35,11 +36,24 @@ export interface CloudPairingDeps {
   readonly getDesiredPublish: () => boolean;
   readonly requireSignedIn: () => { url: string; creds: CloudCredentials };
   readonly registerHubOnCloud: (published: boolean, endpoints: OfferEndpoints, signal: AbortSignal) => Promise<void>;
-  readonly rememberCloudDeviceMapping: (pubkeyHex: string, cloudDeviceId: string) => void;
+  readonly rememberCloudDeviceMapping: (pubkeyHex: string, binding: CloudBinding) => void;
   readonly onStateChange: () => void;
 }
 
+// Never let a directory choose the id a local operator acts on. An old
+// approval cannot target a replacement window, even if Cloud reuses ids.
+type Window = {
+  id: string;
+  remoteId: string;
+  expiresAt: number;
+  timer: ReturnType<typeof setTimeout>;
+  claim?: ParsedSession;
+  deciding?: boolean;
+};
 export class CloudQrPairing {
+  private window?: Window;
+  private opening?: AbortController;
+
   private readonly d: CloudPairingDeps;
   private readonly pendingPairs = new Map<string, PendingCloudPairMeta>();
   private readonly confirming = new Map<string, Set<string>>();
@@ -55,6 +69,7 @@ export class CloudQrPairing {
   }
 
   reset() {
+    this.retireWindow();
     this.identity.abort();
     this.identity = new AbortController();
     this.pendingPairs.clear();
@@ -83,6 +98,131 @@ export class CloudQrPairing {
 
   constructor(deps: CloudPairingDeps) {
     this.d = deps;
+  }
+
+  private windowPath() {
+    return '/v1/hubs/' + encodeURIComponent(this.d.identity.hubId) + '/pairing-window';
+  }
+
+  retireWindow() {
+    this.opening?.abort();
+    this.opening = undefined;
+    if (this.window) clearTimeout(this.window.timer);
+    this.window = undefined;
+  }
+
+  private snapshot(w: Window): CloudPairingWindow {
+    const s = w.claim;
+    return {
+      windowId: w.id,
+      expiresAt: w.expiresAt,
+      hubId: this.d.identity.hubId,
+      fingerprint: keyFingerprint(this.d.identity.staticKeyPair.publicKey),
+      ...(s
+        ? {
+            claim: {
+              status: 'claimed',
+              sessionId: s.id,
+              deviceClass: s.claimedDeviceClass!,
+              devicePubkey: s.claimedDevicePubkey!,
+              fingerprint: keyFingerprint(Buffer.from(verifiedClaim(s).claimedHex, 'hex')),
+              deviceName: s.claimedDeviceName || undefined,
+              expiresAt: s.expiresAt,
+            },
+          }
+        : {}),
+    };
+  }
+
+  async openWindow(): Promise<CloudPairingWindow> {
+    if (this.window || this.opening) throw new Fail('busy', 409);
+    const { url, creds, signal, check } = this.attempt();
+    const ac = (this.opening = new AbortController());
+    try {
+      const result = await this.d.http.cloudJson(url, this.windowPath(), {
+        method: 'POST',
+        token: creds.token,
+        signal: AbortSignal.any([signal, ac.signal]),
+      });
+      check();
+      ac.signal.throwIfAborted();
+      const parsed = z.object({ windowId: z.string().regex(SESSION_ID_RE), expiresAt: z.number().positive() }).safeParse(result);
+      if (!parsed.success) throw new Fail('upstream_error', 502);
+      const now = this.d.now();
+      const expiresAt = Math.min(now + 300000, parsed.data.expiresAt);
+      if (expiresAt <= now) throw new Fail(PairingErrorCode.CodeExpired, 410);
+      const id = crypto.randomUUID();
+      const timer = setTimeout(() => {
+        void this.closeWindow(id);
+      }, expiresAt - now);
+      timer.unref?.();
+      return this.snapshot((this.window = { id, remoteId: parsed.data.windowId, expiresAt, timer }));
+    } finally {
+      if (this.opening === ac) this.opening = undefined;
+    }
+  }
+
+  private activeWindow(id: string) {
+    const w = this.window;
+    if (!w || w.id !== id || w.expiresAt <= this.d.now()) throw new Fail(PairingErrorCode.CodeExpired, 410);
+    return w;
+  }
+
+  async closeWindow(id: string) {
+    if (!this.window || this.window.id !== id) return;
+    const { remoteId } = this.window;
+    this.retireWindow();
+    try {
+      const { url, creds, signal } = this.attempt();
+      await this.d.http.cloudJson(url, this.windowPath() + '/' + remoteId, { method: 'DELETE', token: creds.token, signal });
+    } catch {
+      /* Local closure is final even if Cloud must expire its copy. */
+    }
+  }
+
+  async readWindow(id: string) {
+    const w = this.activeWindow(id);
+    if (w.deciding || w.claim) return this.snapshot(w);
+    const { url, creds, signal, check } = this.attempt();
+    const result = await this.d.http.cloudJson(url, this.windowPath() + '/' + w.remoteId, { method: 'GET', token: creds.token, signal });
+    check();
+    if (this.activeWindow(id) !== w) throw new Fail('conflict', 409);
+    const parsed = z.array(pairingSession).max(32).safeParse(result.sessions);
+    if (!parsed.success) throw new Fail('upstream_error', 502);
+    if (!w.deciding && !w.claim) {
+      const claim = parsed.data[0];
+      if (claim) {
+        verifiedClaim(claim);
+        if (
+          !claim.claimedDeviceClass ||
+          !claim.challenge ||
+          !SESSION_ID_RE.test(claim.id) ||
+          claim.hubId !== this.d.identity.hubId ||
+          claim.hubPubkey !== hubPubkeyBase64Url(this.d.identity) ||
+          claim.accountId !== creds.user.id ||
+          claim.directoryWindow !== w.remoteId ||
+          claim.expiresAt <= this.d.now()
+        )
+          throw new Fail('conflict', 409);
+      }
+      w.claim = claim;
+    }
+    return this.snapshot(w);
+  }
+
+  async decideWindow(id: string, sid: string, key: string, approve: boolean) {
+    const w = this.activeWindow(id);
+    const claim = w.claim;
+    if (w.deciding || !claim || claim.id !== sid || claim.claimedDevicePubkey !== key || !claim.claimedDeviceClass)
+      throw new Fail('conflict', 409);
+    w.deciding = true;
+    try {
+      if (approve) {
+        await this.confirmCloudPair(sid, { deviceClass: claim.claimedDeviceClass, expectedDevicePubkey: key }, w);
+      }
+    } finally {
+      await this.closeWindow(id);
+    }
   }
 
   /** Creates a Cloud QR pairing session (v1 payload) for pairing a Mobile PWA or remote client. */
@@ -163,11 +303,31 @@ export class CloudQrPairing {
   async confirmCloudPair(
     sessionId: string,
     opts: { deviceClass?: DeviceClass; expectedDevicePubkey?: string; confirmedBy?: string } = {},
+    window?: Window,
   ): Promise<ConfirmCloudPairResult> {
     if (this.d.isClosed()) throw new Fail('unavailable', 503, 'hub is shutting down');
     const sid = validateSessionId(sessionId);
     const { url, creds, signal, check, readSession } = this.attempt();
 
+    const verifyWindow = (s: ParsedSession) => {
+      const original = window?.claim;
+      if (!window && !s.directoryWindow) return;
+      if (
+        !window ||
+        this.activeWindow(window.id) !== window ||
+        !original ||
+        s.directoryWindow !== window.remoteId ||
+        s.hubPubkey !== original.hubPubkey ||
+        s.accountId !== original.accountId ||
+        s.challenge !== original.challenge ||
+        s.claimedDeviceClass !== original.claimedDeviceClass ||
+        s.claimedDeviceName !== original.claimedDeviceName ||
+        s.claimedDevicePubkey !== original.claimedDevicePubkey ||
+        s.claimedPushPubkey !== original.claimedPushPubkey ||
+        s.expiresAt !== original.expiresAt
+      )
+        throw new Fail('conflict', 409, 'Directory pairing changed');
+    };
     if (this.confirming.has(sid)) {
       throw new Fail('conflict', 409, `pairing session ${sid} confirmation is already in progress`);
     }
@@ -183,6 +343,7 @@ export class CloudQrPairing {
     this.confirming.set(sid, revokedIds);
     try {
       const session = await readSession(sid);
+      verifyWindow(session);
       if (session.status === 'confirmed') {
         throw new Fail('conflict', 409, 'cloud pairing session has already been confirmed');
       }
@@ -251,6 +412,7 @@ export class CloudQrPairing {
       check();
       checkTarget();
       const confirmedSession = parsePairingSession(confirmedRes.session);
+      verifyWindow(confirmedSession);
       if (
         confirmedSession.id !== sid ||
         confirmedSession.hubId !== session.hubId ||
@@ -277,7 +439,7 @@ export class CloudQrPairing {
         throw new Fail('conflict', 409, 'Cloud pairing receipt has inconsistent device identifiers');
       if (revokedIds.has(cloudDeviceId)) throw new Fail('conflict', 409, 'Cloud device was revoked');
       const localDevice = devices.register(registration);
-      this.d.rememberCloudDeviceMapping(claimedHex, cloudDeviceId);
+      this.d.rememberCloudDeviceMapping(claimedHex, { id: cloudDeviceId, pairingId: sid });
       // The phone's push key, kept once the pairing stands (nothing to roll
       // back); the phone reports its routing id over its session later.
       this.savePushKey(localDevice.id, localDevice.deviceClass, session.claimedPushPubkey);
@@ -288,7 +450,7 @@ export class CloudQrPairing {
         device: localDevice.id,
         device_class: localDevice.deviceClass,
         session_id: sid,
-        via: 'cloud_qr',
+        via: window ? 'cloud_directory' : 'cloud_qr',
       });
       this.d.access.notify('devices');
       this.d.onStateChange();
@@ -377,6 +539,10 @@ function parseQrPayload(raw: unknown): CloudQrPayload {
 
 const nullableText = z.string().nullable().default(null);
 const pairingSession = z.object({
+  directoryWindow: required.optional(),
+  hubPubkey: required.optional(),
+  challenge: required.optional(),
+  accountId: required.optional(),
   id: required,
   hubId: required,
   status: z.enum(CloudPairState),
@@ -390,7 +556,8 @@ const pairingSession = z.object({
   expiresAt: z.number().positive(),
 });
 
-function parsePairingSession(raw: unknown): CloudPairingSessionInfo {
+type ParsedSession = z.output<typeof pairingSession>;
+function parsePairingSession(raw: unknown): ParsedSession {
   const result = pairingSession.safeParse(raw);
   if (!result.success) throw new Fail('upstream_error', 502, 'cloud server returned an invalid pairing session');
   return result.data;

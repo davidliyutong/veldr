@@ -10,6 +10,8 @@ A phone can reach one hub directly and through Cloud accounts. Scope routes to b
 
 ### Pairing and saved state
 
+The phone and desktop share [directory pairing and transport selection](46-remote-mode.md#the-cloud). A phone can also scan the hub’s QR code. Removing a Cloud pairing asks the hub to revoke it. If the hub does not confirm, keep the record until an explicit local removal or a successful retry. A short separate connection for removal leaves the active workspace alone.
+
 Concurrent tabs must use the first key stored for their scope. Direct pairing verifies the pinned hub key through Noise. Bind Cloud confirmation to the original account, challenge, session, hub, device and push key. Recheck key ownership and pairing in the IndexedDB transaction that installs the result. Late approval cannot restore a removed pairing.
 
 A replacement pairing starts a new local generation even with the same keys. Renames and push route changes preserve it. Retain existing drafts across upgrades within their original pairing. Leaving a hub ends live input immediately. If a session or page record disagrees with its storage key, preserve the entire pairing. Clear drafts, including unopened ones, only after the removal transaction confirms which pairing left.

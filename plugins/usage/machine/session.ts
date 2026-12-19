@@ -10,7 +10,8 @@
 // read again, nor one read here lately; one that grew is read on. At most
 // 2 sessions are read at once; a transcript over MAX_SESSION_BYTES, or a
 // session of more records than are held, is too large.
-import { createCostPricer, disabledCostPricer, type PriceTier as Tier } from '../../pricing/shared/index.ts';
+import { charges } from './charges.ts';
+import { pricingKey, createCostPricer, disabledCostPricer, type PriceTier as Tier } from '../../pricing/shared/index.ts';
 import { lstat, realpath, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import type { z } from '../../../backend/shared/vendor/zod.ts';
@@ -378,7 +379,7 @@ export class SessionReader {
     records: readonly Rec[],
     context: { model: string; used: number; window?: number; tableProvider?: string },
     own: Record<string, Tier> | undefined,
-  ): SessionUsage {
+  ): Promise<SessionUsage> {
     if (!SESSION_PROVIDERS.has(provider)) throw new Fail('bad_params', 400, 'usage: not a session of an agent whose sessions are priced');
     const held = new Held(this.l);
     held.add(records);
@@ -434,6 +435,7 @@ export class SessionReader {
   ): Promise<SessionUsage> {
     const held = new Held(this.l);
     const lists: (readonly Rec[])[] = [];
+    const paths = new Map<Rec, string>();
     let main: Read | undefined;
     for (const [i, f] of files.entries()) {
       e.signal.throwIfAborted();
@@ -446,41 +448,50 @@ export class SessionReader {
       }
       if (i === 0) main = r;
       lists.push(r.ent.records);
+      for (const rec of r.ent.records) if (!rec.k) paths.set(rec, f.path);
     }
     let model = main!.model;
     // The last turn's model, also before its first response.
     if (kind === LOG.codex && main!.ent.codex?.model) model = main!.ent.codex.model;
     if (!model) model = main!.ent.records.at(-1)?.m ?? '';
-    return this.summarize(e, provider, lists, { model, used: main!.used, window: main!.window }, own);
+    return this.summarize(e, provider, lists, { model, used: main!.used, window: main!.window }, own, paths);
   }
 
-  private summarize(
+  private async summarize(
     e: UsageEnv,
     provider: string,
     lists: readonly (readonly Rec[])[],
     context: { model: string; used: number; window?: number; tableProvider?: string },
     own: Record<string, Tier> | undefined,
-  ): SessionUsage {
+    paths?: Map<Rec, string>,
+  ): Promise<SessionUsage> {
     const cutoff = Math.floor(e.now() / 1000) - RETENTION;
     function* currentRecords() {
       for (const list of lists) for (const record of list) if (record.t >= cutoff && !record.e) yield record;
     }
     const recs = dedupe(currentRecords());
-    const prices = e.pricingDisabled ? disabledCostPricer() : createCostPricer(own, e.pricing);
-    const u = { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 0, requests: 0, cost: 0, priced: !e.pricingDisabled };
-    for (const r of recs) {
-      const { cost, priced } = prices.quote(provider, {
-        model: r.m,
-        vendor: r.v,
-        input: r.i,
-        cached: r.c,
-        cacheWrite: r.w,
-        cacheWrite1h: r.h,
-        output: r.o,
-        promptTokens: r.x,
-        recordedCost: r.p,
-        hasRecordedCost: r.recorded,
-      });
+    const prices = e.pricingDisabled || !e.pricing ? disabledCostPricer() : createCostPricer(own, e.pricing);
+    const quotes = await charges(
+      recs.map((r) => ({ prov: provider, r, path: paths?.get(r) })),
+      prices,
+      e.signal,
+      this.scanner.ledger,
+      e.pricingScope,
+      e.now(),
+      e.pricing && pricingKey(e.pricing, own).revision,
+    );
+    const u = {
+      input: 0,
+      cached: 0,
+      cacheWrite: 0,
+      output: 0,
+      reasoning: 0,
+      requests: 0,
+      cost: 0,
+      priced: recs.length > 0 || !!prices.version,
+    };
+    for (const [i, r] of recs.entries()) {
+      const { cost, priced } = quotes[i]!;
       u.input += r.i;
       u.cached += r.c;
       u.cacheWrite += r.w + r.h;
@@ -497,7 +508,7 @@ export class SessionReader {
     if (!size && model) size = prices.contextWindow(provider, model, context.tableProvider ?? recs.at(-1)?.v ?? '');
     model = cutModel(model);
     const out: SessionUsage = {
-      ...(e.pricingDisabled ? {} : { priceVersion: prices.version }),
+      ...(prices.version ? { priceVersion: prices.version } : {}),
       input: u.input,
       cached: u.cached,
       cacheWrite: u.cacheWrite,

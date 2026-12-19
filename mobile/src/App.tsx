@@ -156,6 +156,7 @@ export function App({
     loadPairings: hub.loadPairings,
     disconnectActiveHub: hub.disconnectActiveHub,
     connectToHub: hub.connectToHub,
+    revokeCloudPairing: hub.controller.revokeCloudPairing,
   });
 
   const session = useSessionActions({

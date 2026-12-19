@@ -421,7 +421,11 @@ describe('EditorPane', () => {
   };
   const edit = (text: string) => act(async () => editor.model!.setValue(text));
   const saveInEditor = async () => {
-    await act(async () => editor.save!());
+    const sent = nextWrite();
+    await act(async () => {
+      editor.save!();
+      await sent;
+    });
     await flush();
   };
   const paneKey = async (target: HTMLElement, init: KeyboardEventInit = {}) => {
@@ -554,7 +558,9 @@ describe('EditorPane', () => {
         await act(async () => sharedModel.setValue(text));
         await flush();
         for (const pane of hosts) expect(pane.querySelector('.files-dirty')).not.toBeNull();
+        const sent = nextWrite();
         expect((await paneKey(hosts[i])).defaultPrevented).toBe(true);
+        await sent;
         await flush();
         expect(writes).toHaveLength(i + 1);
         expect(writes[i].body).toBe(text);
@@ -623,7 +629,9 @@ describe('EditorPane', () => {
     expect(model.getValue()).toBe('from-staged\n');
     expect(host.querySelector('.files-dirty')).toBeNull();
     await act(async () => model.setValue('from-staged-edited\n'));
+    const sent = nextWrite();
     await paneKey(host);
+    await sent;
     await flush();
     expect(new TextDecoder('utf-8', { ignoreBOM: true }).decode(writes.at(-1)!.raw)).toBe('\ufefffrom-staged-edited\n');
   });
@@ -641,7 +649,9 @@ describe('EditorPane', () => {
         editors.push((await spy.mock.results[spy.mock.results.length - 1].value).editor);
       }
       await act(async () => editors[0].model!.setValue('first'));
+      const first = nextWrite();
       await act(async () => editors[0].save!());
+      await first;
       await flush();
       expect(writes.map((w) => [w.q.get('path'), w.body])).toEqual([['/home/u/a.txt', 'first']]);
 
@@ -650,7 +660,9 @@ describe('EditorPane', () => {
       expect((await paneKey(hosts[1], { shiftKey: true })).defaultPrevented).toBe(false);
       expect((await paneKey(hosts[1], { repeat: true })).defaultPrevented).toBe(true);
       expect(writes).toHaveLength(1);
+      const second = nextWrite();
       expect((await paneKey(hosts[1])).defaultPrevented).toBe(true);
+      await second;
       await flush();
       expect(writes.map((w) => [w.q.get('path'), w.body])).toEqual([
         ['/home/u/a.txt', 'first'],
@@ -956,7 +968,9 @@ describe('EditorPane', () => {
     expect(toast.kind).toBe('error');
     expect(toast.msg).toBe(t('files.saveFailed', { error: t('files.error.partial_write.no_space') }));
     expect(toast.action?.label).toBe(t('files.saveAgain'));
+    const sent = nextWrite();
     await act(async () => toast.action!.run());
+    await sent;
     await flush();
     expect(writes.at(-1)!.q.get('force')).toBe('1');
     expect(file?.text).toBe('hello world');
@@ -1454,7 +1468,8 @@ describe('EditorPane', () => {
       expect(editor.readOnly).toBe(true);
       expect(host.querySelector('[data-notice="eol"]')?.textContent).toBe(t('eol.readOnly', { name: 'mixed.txt' }));
       await edit('changed\n');
-      await saveInEditor();
+      await act(async () => editor.save!());
+      await flush();
       expect(writes).toEqual([]);
       // A file that does not mix them is edited as any.
       file = { text: 'a\nb\n', size: 4, mtime: 2000 };

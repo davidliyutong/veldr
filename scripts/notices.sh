@@ -31,6 +31,12 @@ trap 'rm -f "$tmp"' EXIT
   echo "The hub also embeds a video encoder for Linux machines (https://github.com/davidliyutong/veldr-encoder), built from FFmpeg (LGPL-2.1-or-later), libvpx, libva, libdrm and nv-codec-headers; see licenses/encoder/ for their licenses and sources."
   echo "The helpers built from native/ in this repository go with it: pty-holder (each machine's terminals), gpupick and the GUI helper (Linux machines; the GUI helper is a static executable built with Zig that includes parts of Zig's standard library, MIT, and Go's image/jpeg encoder ported, BSD-3-Clause, both below), and the QUIC and WebRTC transport helpers, built with Go (its runtime and standard library, BSD-3-Clause, below) and the modules listed after it."
   echo
+  echo "## LiteLLM model pricing data (downloaded at runtime)"
+  echo
+  echo '```text'
+  cat licenses/litellm/LICENSE
+  echo '```'
+  echo
   echo "## Go (the runtime of the QUIC and WebRTC helpers; image/jpeg, adapted in the GUI helper)"
   echo
   echo '```text'

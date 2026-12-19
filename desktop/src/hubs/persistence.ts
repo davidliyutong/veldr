@@ -299,8 +299,16 @@ export class HubsStore {
     const idx = records.findIndex((x) => x.id === clean.id);
     if (idx >= 0) {
       const prev = records[idx]!;
-      if (prev.pubkey !== clean.pubkey) {
-        throw new HubKeyMismatchError(`hub ${clean.id} pubkey mismatch (pinned key differs from offered key)`);
+      // An SSH server supplies its own Hub ID. It cannot take over a Cloud
+      // route's partition, even if it knows the public pin.
+      if (
+        prev.pubkey !== clean.pubkey ||
+        (prev.address.kind === 'rtc') !== (clean.address.kind === 'rtc') ||
+        (prev.address.kind === 'rtc' &&
+          clean.address.kind === 'rtc' &&
+          (clean.address.hubId !== prev.address.hubId || clean.address.cloudUrl !== prev.address.cloudUrl))
+      ) {
+        throw new HubKeyMismatchError(`hub ${clean.id} pinned identity or Cloud route changed`);
       }
       const merged: StoredHubRecord = {
         ...prev,

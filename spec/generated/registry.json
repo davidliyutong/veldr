@@ -1060,7 +1060,6 @@
     "settings.group.cursor",
     "settings.group.depsChannel",
     "settings.group.pricingCustom",
-    "settings.group.pricingUpdates",
     "settings.group.text",
     "settings.group.usageAlerts",
     "settings.group.usageAntigravity",
@@ -1138,9 +1137,7 @@
     "settings.plugins.vault.enabled",
     "settings.plugins.vscode.enabled",
     "settings.plugins.whiteboard.enabled",
-    "settings.pricing.autoUpdate",
     "settings.pricing.prices",
-    "settings.pricing.url",
     "settings.purpose.ai.commit",
     "settings.purpose.ai.commit.fallback",
     "settings.purpose.ai.complete",
@@ -2492,9 +2489,6 @@
       "effect": "reconnect",
       "advanced": true
     },
-    "pricing.url": {
-      "advanced": true
-    },
     "purpose.ai.commit": {
       "growing": true
     },
@@ -2888,9 +2882,7 @@
     "plugins.vault.enabled": "backend",
     "plugins.vscode.enabled": "backend",
     "plugins.whiteboard.enabled": "backend",
-    "pricing.autoUpdate": "backend",
     "pricing.prices": "backend",
-    "pricing.url": "backend",
     "purpose.ai.commit": "backend",
     "purpose.ai.commit.fallback": "backend",
     "purpose.ai.complete": "backend",
@@ -3122,9 +3114,7 @@
     "plugins.vault.enabled": true,
     "plugins.vscode.enabled": false,
     "plugins.whiteboard.enabled": true,
-    "pricing.autoUpdate": false,
     "pricing.prices": [],
-    "pricing.url": "",
     "purpose.ai.commit": "",
     "purpose.ai.commit.fallback": "",
     "purpose.ai.complete": "",

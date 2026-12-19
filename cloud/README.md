@@ -1,6 +1,6 @@
 # Cloud
 
-The optional Cloud you host on Cloudflare (`cloud/`): accounts and an admin portal, the directory of published hubs, Cloud QR pairing, WebRTC signaling and TURN credentials, and the relay of the hubs' encrypted lock-screen notifications to phones. The [Mobile PWA](../mobile/README.md) and the hubs use it; neither embeds its address. The order of the deployment steps, from the Cloud to the first paired phone, is in [docs/deployment.md](../docs/deployment.md#self-hosting-cloud--mobile-pwa-on-cloudflare).
+The optional Cloud you host on Cloudflare (`cloud/`): accounts and an admin portal, the directory of published hubs, directory and QR pairing, WebRTC signaling and TURN credentials, and the relay of the hubs' encrypted lock-screen notifications to phones. Configure its address on the desktop, in the [Mobile PWA](../mobile/README.md) and on each [headless publisher](../docs/deployment.md#pair-a-headless-hub-through-cloud). The order of the deployment steps, from the Cloud to the first paired phone, is in [docs/deployment.md](../docs/deployment.md#self-hosting-cloud--mobile-pwa-on-cloudflare).
 
 ## Design
 

@@ -255,6 +255,15 @@ export type CloudPairStatusResult = {
     }
 );
 
+export type DirectoryClaim = Extract<CloudPairStatusResult, { status: 'claimed' }>;
+export interface CloudPairingWindow {
+  readonly windowId: string;
+  readonly expiresAt: number;
+  readonly hubId: string;
+  readonly fingerprint: string;
+  readonly claim?: DirectoryClaim;
+}
+
 export interface ConfirmCloudPairResult {
   readonly device: PairedDevice;
   readonly session: CloudPairingSessionInfo & {
@@ -323,4 +332,13 @@ export function normalizeCloudUrl(raw: string): string {
   if (!s) return '';
   const u = new URL(s);
   return `${u.origin}${u.pathname}`.replace(/\/+$/, '');
+}
+
+/** Whether a Cloud base URL points to a loopback host (allowing http:// and loopback ICE candidates). */
+export function isLoopbackCloudUrl(url: string): boolean {
+  try {
+    return isLoopbackHostname(new URL(url).hostname);
+  } catch {
+    return false;
+  }
 }

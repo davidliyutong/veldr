@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, jest, test } from 'bun:test';
 import { RemoteErrorCode } from '../remote-types.ts';
-import { CloudHttpClient } from './http.ts';
+import { CloudHttpClient } from '#shared/cloud/http.ts';
 import { CloudSignalingClient } from './signaling.ts';
 import { WS_OPEN, type CloudCredentials, type CloudWebSocketLike } from './types.ts';
 
@@ -40,6 +40,7 @@ class FakeSocket implements CloudWebSocketLike {
 const CREDS: CloudCredentials = {
   url: 'https://cloud.example.com',
   token: 'tok_1',
+  registrationId: 'reg_1',
   user: { id: 'u1', username: 'alice', email: null, displayName: null },
   savedAt: 1,
 };

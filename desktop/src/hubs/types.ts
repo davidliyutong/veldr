@@ -135,6 +135,9 @@ export interface RemoteHubManagerOptions {
   readonly platform?: string;
   readonly controlDir?: string;
   readonly defaultDeviceName?: string;
+  readonly rtcBin?: string;
+  readonly cloudNetwork?: Parameters<typeof import('../../../backend/shared/cloud/http').cloudNetwork>[0];
+  readonly localHub?: (path: string, init?: RequestInit) => Promise<Response>;
   readonly prepareKeychain?: () => Promise<Prepared>;
   readonly runSshPair?: SshPairRunner;
   readonly dialTransport?: HubTransportDialer;

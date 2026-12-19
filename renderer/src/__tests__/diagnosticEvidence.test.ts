@@ -101,7 +101,6 @@ it('distinguishes an old price estimate, missing node versions and a response af
     version: current,
     checkedAt: '2026-12-10T01:00:00Z',
     attemptedAt: '2026-12-11T01:00:00Z',
-    available: { verifiedAt: '2026-12-09T01:00:00Z', version: older },
   });
   report.costs({
     priceVersion: current,

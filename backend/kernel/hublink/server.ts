@@ -45,7 +45,7 @@ import {
   type Entry,
   type HublinkServerOptions,
 } from './server/types.ts';
-import { handleSocketOwnerCommand } from './socket-owner.ts';
+import { type CloudOwnerHandler, handleSocketOwnerCommand } from './socket-owner.ts';
 
 export {
   BROWSER_CONTROL_CAPABILITY,
@@ -94,6 +94,12 @@ export class HublinkServer {
   /** Network handshakes under way, per remote address. */
   private readonly handshakingFrom = new Map<string, number>();
   private closed = false;
+  private cloudOwner?: CloudOwnerHandler;
+
+  setCloudOwner(handler: CloudOwnerHandler | undefined) {
+    this.cloudOwner = handler;
+  }
+
   private currentPolicy: HublinkPolicy;
   private readonly presenceFns = new Set<(deviceId: string) => void>();
   /** The devices whose presence changed since the listeners were last told. */
@@ -319,13 +325,14 @@ export class HublinkServer {
     }
 
     // Direct non-relayed connections on client.sock may invoke `socket-owner`
-    // commands (`pair` and `devices` ONLY). Relayed connections (`<slug> dial`
+    // management commands. Relayed connections (`<slug> dial`
     // sending DIAL_RELAY_MAGIC) NEVER reach this branch.
     if (!relayed && transport.kind === 'socket') {
       const peeked = await peekFirstMessage(transport, SOCKET_PEEK_TIMEOUT_MS);
       if (!peeked) return;
       if (isJsonObjectMessage(peeked.message)) {
-        const reply = handleSocketOwnerCommand(peeked.message, {
+        const reply = await handleSocketOwnerCommand(peeked.message, {
+          cloud: this.cloudOwner,
           identity: this.opts.identity,
           access: this.opts.access,
           audit: this.opts.audit,
@@ -530,11 +537,15 @@ export class HublinkServer {
     );
   }
 
-  /** Stop work immediately. Byte-stream transports only convey EOF on close,
-   * so give the peer a chance to receive the reason on the control lane. */
+  /** Queue the authenticated reason before aborting the requests. Otherwise
+   * the FIN for a self-revocation can reach the caller before its GOAWAY.
+   * The grace period is for transport delivery only. Work stops immediately. */
   private dismissSession(active: ActiveSession, reason: string): void {
-    this.finishSession(active, reason);
-    active.session.mux.goaway(0, reason, GOAWAY_GRACE_MS);
+    try {
+      active.session.mux.goaway(0, reason, GOAWAY_GRACE_MS);
+    } finally {
+      this.finishSession(active, reason);
+    }
   }
 
   /** Disconnects every active hublink session belonging to deviceId immediately. */

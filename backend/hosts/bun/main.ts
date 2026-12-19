@@ -19,7 +19,7 @@ import { HUB_BIN, SLUG } from '#shared/lib/brand.ts';
 import { isForeignRuntimeVar } from '#shared/lib/bunenv.ts';
 import { stderrLogger } from '#shared/lib/log.ts';
 
-const USAGE = `usage: ${HUB_BIN} [serve] [flags] | dial|pair|devices [flags] | open [-g] PATH... | PATH... | fetch-assets [flags] DIR | node [dial|stop|migrate-terminal-core] [flags] | mcp [flags] | version`;
+const USAGE = `usage: ${HUB_BIN} [serve] [flags] | dial|pair|devices|cloud [flags] | open [-g] PATH... | PATH... | fetch-assets [flags] DIR | node [dial|stop|migrate-terminal-core] [flags] | mcp [flags] | version`;
 const MCP_LINK_NAME = `${SLUG}-mcp`;
 
 function isMcpLink(argv0: string): boolean {
@@ -64,6 +64,10 @@ async function main(argv: string[]): Promise<void> {
     case 'dial': {
       const { dialCommand } = await import('./remote-cli.ts');
       process.exit(await dialCommand(argv));
+    }
+    case 'cloud': {
+      const { cloudCommand } = await import('./remote-cli.ts');
+      process.exit(await cloudCommand(argv));
     }
     case 'pair': {
       const { pairCommand } = await import('./remote-cli.ts');

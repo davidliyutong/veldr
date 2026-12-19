@@ -12,6 +12,8 @@ export interface AiWorkerData {
 export function operations({ path, readOnly = false }: AiWorkerData) {
   const store = new AiStore(path, stateLog, { readOnly });
   return {
+    resolvePrices: (_signal: AbortSignal, rates: import('./store.ts').PendingRates | undefined, now: number) =>
+      store.resolvePrices(rates, now),
     recordUsage: (_signal: AbortSignal, delta: UsageDelta) => store.recordUsage(delta),
     queryUsage: (_signal: AbortSignal, range: UsageRange, nowMs?: number) => store.queryUsage(range, nowMs),
     addCounters: (_signal: AbortSignal, delta: CounterDelta) => store.addCounters(delta),

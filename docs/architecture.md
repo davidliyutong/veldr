@@ -4,7 +4,7 @@ The map of the components and the protocols between them, and the rules that kee
 
 ```
 desktop app (Electron) ──stdio mux───────────────▶ hub: `veldr desktop` (in the app) or `veldr serve` (headless)
-remote desktop app ──────hublink over SSH or WSS──▶   ├─ kernel: guards, pairing, event channels, machines
+remote desktop app ──────hublink SSH/WSS/WebRTC──▶   ├─ kernel: guards, pairing, event channels, machines
 Mobile PWA ──────────────hublink over WSS/WebRTC──▶   ├─ features' hub sides, settings, keybindings
   │                                                    ├─ Cloud connector (optional) ──signaling, push──▶ Cloud Worker
   └─ sign-in ──▶ Cloud Worker (optional)               └─ one session per machine: ssh or the local socket, yamux (QUIC optional)
@@ -55,6 +55,8 @@ The shell runs the hub executable as a child process (`veldr desktop`, instance 
 
 The sandboxed renderer reaches the shell through the typed IPC allowlist composed of core endpoints (`packages/desktop-contract`) and generated desktop plugin endpoint tables (`desktop/src/pluginEndpoints.ts`). Runtime schemas determine the payload types. The main process independently checks the frame, channel, window, mode, platform and arguments. Only the shell's [pairing catalog](features/46-remote-mode.md#desktop-client) can authorize a remote partition. The shell checks view identity on open and acknowledges a detached window’s return only after transferring its browser and editor views together. The renderer reads capabilities through its desktop adapter. Local diagnostics remain available when the hub is unreachable.
 
+The shell and the phone use the [same Cloud pairing and connection policy](features/46-remote-mode.md#the-cloud). The main process and the hub share a device-code client and use separate native WebRTC helpers. The browser uses its own WebRTC implementation.
+
 ## Hublink
 
 The protocol between clients and hubs, in three layers ([46](features/46-remote-mode.md)):
@@ -65,11 +67,11 @@ The protocol between clients and hubs, in three layers ([46](features/46-remote-
 
 The [pairing protocol](../backend/shared/proto/pairing/request.ts) runs over a request stream. An unknown key can only request pairing. Approval registers the key. Only a new handshake can open a workspace session, so pending requests never inherit workspace access.
 
-Paired sessions share the HTTP and WebSocket router used by the built-in desktop. Hub API 3 removed user and resource grants and moved model pricing routes under `/api/p/pricing` ([57](features/57-model-pricing.md)). Hub API 4 replaced saving a whiteboard's scene with its live session: `whiteboard.*` messages on `/ws` and routes for its images ([51](features/51-whiteboard.md)). The Noise handshake and wire framing remain at protocol version 1.
+Paired sessions share the HTTP and WebSocket router used by the built-in desktop. Hub API 3 removed user and resource grants and moved model pricing routes under `/api/p/pricing` ([57](features/57-model-pricing.md)). Hub API 4 replaced saving a whiteboard's scene with its live session: `whiteboard.*` messages on `/ws` and routes for its images ([51](features/51-whiteboard.md)). Hub API 5 removes signed price import and selection. The hub sends normalized pricing snapshots over authenticated machine connections. Usage and chat share per-hub charges on the machine ([57](features/57-model-pricing.md)). The Noise handshake and wire framing remain at protocol version 1.
 
 ## Hub ↔ node protocol
 
-Local sockets and SSH carry the same [multiplexed session](features/02-multi-machine-transport.md). Each operation starts with an agent protocol header and reply. A stream then carries the operation’s data. A machine can also open streams to its hubs. Use explicit framing when the uploader needs a response because yamux has no half-close.
+Local sockets and SSH carry the same [multiplexed session](features/02-multi-machine-transport.md). Each operation starts with an agent protocol header and reply. A stream then carries the operation’s data. A machine can also open streams to its hubs. Yamux and QUIC streams support independent EOF in each direction. Uploads use explicit chunk framing to mark the end of the body.
 
 A machine may upgrade to authenticated QUIC. Failure leaves the SSH transport available. A stable machine ID can span transport replacement, so work tied to a session must check its lifetime even if the machine remains ready.
 

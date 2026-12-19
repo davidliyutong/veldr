@@ -157,6 +157,7 @@ export const errorsZhCN: Record<keyof typeof errorsEn, string> = {
   'error.manifest_invalid_json': '签名包不是有效的 JSON。',
   'error.manifest_invalid_schema': '签名数据不兼容或无效。',
   'error.manifest_untrusted': '签名与受信任的发行密钥不匹配。',
+  'error.pricing_invalid': '下载的价表无效。',
   'error.pricing_missing': '节点缺少当前价表，请重试。',
   'error.manifest_fetch_failed': '无法拉取或校验依赖清单。',
   'error.manifest_redirect_refused': '出于安全原因，拒绝了依赖清单服务器的重定向响应。',

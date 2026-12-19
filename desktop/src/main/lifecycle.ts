@@ -378,6 +378,8 @@ export async function bootApp(
   const hubsManager = new RemoteHubManager({
     userDataDir,
     safeStorage,
+    rtcBin,
+    localHub: (path, init) => host.fetch(path, init),
     appVersion: app.getVersion(),
     platform,
     prepareKeychain,

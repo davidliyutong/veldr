@@ -3,6 +3,8 @@
 // remote loopback listeners).
 import type {
   HubListSnapshot,
+  DesktopCloudCommand,
+  DesktopCloudResult,
   HubPairProgress,
   HubStatusEvent,
   PairOfferArgs,
@@ -48,6 +50,7 @@ export interface HubsPort {
   readonly available: boolean;
   list(): Promise<HubListSnapshot>;
   pairSsh(args: PairSshArgs): Promise<PairSshResult>;
+  cloud?(args: DesktopCloudCommand): Promise<DesktopCloudResult>;
   /** Pairs by a one-time code (an offer's link or QR text, or a bare code);
    * resolves once the administrator decided or the pairing failed. */
   pairOffer(args: PairOfferArgs): Promise<PairOfferResult>;

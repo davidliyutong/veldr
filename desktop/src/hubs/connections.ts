@@ -13,6 +13,8 @@ import {
 import {
   CONTRACT_LIMITS,
   type HubListSnapshot,
+  type DesktopCloudCommand,
+  type DesktopCloudResult,
   type KnownHubAddress,
   type PairedHubSummary,
   type PairOfferArgs,
@@ -29,6 +31,10 @@ import {
   type RemoteSessionProvider,
   type RemoteSessionSnapshot,
 } from '../remoteRouter';
+import { DesktopCloud, cloudError } from './cloud';
+import { CloudApiError } from '../../../backend/shared/cloud/lease';
+import { authenticatedDevice, connectByPriority } from '../../../backend/shared/cloud/routes';
+import { sendHublinkRequest } from '../remoteRouter';
 import { DeviceKeyStore } from './deviceKey';
 import { dialWss, HubDialError, HubDialErrorCode, hubDialErrorCode, parseRevokedCloseReason, TLS_DIAL_FAILURES } from './dial';
 import { bestEffortSelfRevoke, runCodeOfferPairing, runSshPairing, type HubPairingContext } from './pairing';
@@ -106,6 +112,7 @@ function closeChannel(link: HubLink): void {
 export class RemoteHubManager implements RemoteSessionProvider {
   readonly deviceKeys: DeviceKeyStore;
   readonly store: HubsStore;
+  private readonly cloud: DesktopCloud;
   private readonly runtimes = new Map<string, HubRuntime>();
   private readonly apiRange: { min: number; max: number };
   private readonly reconnectMinMs: number;
@@ -122,6 +129,34 @@ export class RemoteHubManager implements RemoteSessionProvider {
   constructor(private readonly opts: RemoteHubManagerOptions) {
     this.deviceKeys = new DeviceKeyStore(opts.userDataDir, opts.safeStorage, { prepare: opts.prepareKeychain });
     this.store = new HubsStore(opts.userDataDir, opts.onPartitionDecision);
+    this.cloud = new DesktopCloud(opts, {
+      existing: (id) => this.store.get(id),
+      change: (active) => {
+        for (const rec of this.store.list()) {
+          if (rec.address.kind !== 'rtc') continue;
+          const rt = this.ensureRuntime(rec.id);
+          if (rt.connection.state === 'removing') continue;
+          if (active) {
+            if (this.shouldMaintainSession(rt)) void this.connect(rec.id);
+          } else {
+            this.transition(rt, { state: 'error', errorCode: 'cloud_auth_expired' }, 'signed_out');
+            this.opts.onRevoked?.(rt.id, 'signed_out');
+            this.emitStatus(rt.id);
+          }
+        }
+      },
+      save: async (record, key, signal) => {
+        if (this.store.get(record.id) || !this.store.writable || this.disposed) throw new CloudApiError(409, 'pairing_changed');
+        this.cloud.store.save(record.id, key);
+        try {
+          await this.runPairing((ctx) => ctx.save(record), signal);
+        } catch (error) {
+          if (!this.store.get(record.id)) this.cloud.store.remove(record.id);
+          throw error;
+        }
+        if (!this.disposed && !signal.aborted) void this.connect(record.id);
+      },
+    });
     this.apiRange = opts.apiRange ?? { min: SUPPORTED_API_MIN, max: SUPPORTED_API_MAX };
     this.reconnectMinMs = opts.reconnectMinMs ?? RECONNECT_MIN_MS;
     this.reconnectMaxMs = opts.reconnectMaxMs ?? RECONNECT_MAX_MS;
@@ -198,7 +233,14 @@ export class RemoteHubManager implements RemoteSessionProvider {
       ...status,
       ...(rec.build ? { build: rec.build } : {}),
       ...(rec.apiVersion ? { apiVersion: rec.apiVersion } : {}),
-      ...(session ? { caps: [...session.caps] } : {}),
+      ...(session
+        ? {
+            caps: [...session.caps],
+            ...(session.transportKind === 'rtc' || session.transportKind === 'ssh' || session.transportKind === 'wss'
+              ? { transport: session.transportKind as 'rtc' | 'ssh' | 'wss' }
+              : {}),
+          }
+        : {}),
     };
   }
 
@@ -306,7 +348,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
       });
     }
     if (address.kind === 'wss') return await dialWss(address, opts);
-    throw new HubDialError(HubDialErrorCode.DialFailed, `transport '${address.kind}' is not configured in this build`);
+    throw new HubDialError(HubDialErrorCode.InvalidAddress, 'Cloud dials require the paired device');
   }
 
   /** Explicit calls may connect even without a window or a background subscription. */
@@ -328,7 +370,16 @@ export class RemoteHubManager implements RemoteSessionProvider {
     this.emitStatus(hubId);
     if (rt.connection === attempt) {
       void this.performConnect(rt, rec, rec.address, attempt).catch((err) => {
-        if (rt.connection === attempt) this.failed(rt, handshakeFailure(err, attempt.stderr));
+        if (rt.connection !== attempt) return;
+        if (rec.address.kind === 'rtc' && !(err instanceof HublinkHandshakeError)) {
+          const code = cloudError(err);
+          if (['cloud_auth_expired', 'cloud_rtc_unavailable', 'keychain_unavailable', 'pairing_changed'].includes(code)) {
+            this.transition(rt, { state: 'error', errorCode: code }, code);
+            this.emitStatus(rt.id);
+          } else this.failed(rt, { state: code === 'device_revoked' ? 'revoked' : 'disconnected', errorCode: code });
+          return;
+        }
+        this.failed(rt, handshakeFailure(err, attempt.stderr));
       });
     }
     return task;
@@ -361,7 +412,10 @@ export class RemoteHubManager implements RemoteSessionProvider {
   }
 
   private async performConnect(rt: HubRuntime, rec: StoredHubRecord, address: KnownHubAddress, attempt: HubAttempt): Promise<void> {
-    const device = await this.deviceKeys.loadOrCreate();
+    const { signal } = attempt.controller;
+    const route =
+      address.kind === 'rtc' ? await this.cloud.connection(rt.id, address.hubId, address.cloudUrl, rec.pubkey, signal) : undefined;
+    const device = route ?? (await this.deviceKeys.loadOrCreate());
     if (rt.connection !== attempt) return;
     if (!device) {
       this.transition(
@@ -382,42 +436,60 @@ export class RemoteHubManager implements RemoteSessionProvider {
     let owner: HubAttempt | HubLink = attempt;
     const current = () => rt.connection === owner;
     const pinned = pubkeyHexToBytes(rec.pubkey);
-    let transport: Transport;
-    try {
-      transport = await this.dialAddress(
-        address,
+    const dial = (target: KnownHubAddress) =>
+      this.dialAddress(
+        target,
         rt.id,
         (line) => {
-          if (current()) owner.stderr = (owner.stderr ? `${owner.stderr}\n${line}` : line).slice(-CONTRACT_LIMITS.maxHubStderrLen);
+          if (current()) owner.stderr = (owner.stderr ? owner.stderr + '\n' + line : line).slice(-CONTRACT_LIMITS.maxHubStderrLen);
         },
-        { signal: attempt.controller.signal },
+        { signal },
       );
-    } catch (err) {
-      if (!current()) return;
-      const errorCode = hubDialErrorCode(err);
-      this.failed(rt, {
-        state: TLS_DIAL_FAILURES.has(errorCode) ? 'error' : 'disconnected',
-        errorCode,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      return;
-    }
-    if (!current()) {
-      transport.close('cancelled');
-      return;
-    }
-    attempt.transport = transport;
-    const session = await openClientSession(transport, {
-      hello: this.clientHello(),
-      staticKeyPair: device.keyPair,
-      serverStaticPubKey: pinned,
-      handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
-      mux: {
-        onClose: (reason) => {
-          if (current()) this.sessionClosed(rt, reason);
+    const handshake = async (transport: Transport) => {
+      if (!current()) {
+        transport.close('cancelled');
+        throw new Error('cancelled');
+      }
+      attempt.transport = transport;
+      return openClientSession(transport, {
+        hello: this.clientHello(),
+        staticKeyPair: device.keyPair,
+        serverStaticPubKey: pinned,
+        handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
+        mux: {
+          onClose: (reason) => {
+            if (current() && attempt.transport === transport) this.sessionClosed(rt, reason);
+          },
         },
-      },
-    });
+      });
+    };
+    let session;
+    if (route) {
+      session = await connectByPriority({
+        endpoints: route.endpoints,
+        signal,
+        wss: (url) => dial({ kind: 'wss', url }),
+        rtc: route.rtc,
+        handshake,
+        transportLost: (err) => err instanceof HublinkHandshakeError && err.transportLost,
+        unreachable: () => new CloudApiError(503, 'hub_offline'),
+      });
+    } else {
+      let transport: Transport;
+      try {
+        transport = await dial(address);
+      } catch (err) {
+        if (!current()) return;
+        const errorCode = hubDialErrorCode(err);
+        this.failed(rt, {
+          state: TLS_DIAL_FAILURES.has(errorCode) ? 'error' : 'disconnected',
+          errorCode,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+      session = await handshake(transport);
+    }
     if (!current()) return session.close('cancelled');
     if (session.mux.closed) return this.sessionClosed(rt, 'connection closed');
     if (!session.peerStaticPubKey || !Buffer.from(session.peerStaticPubKey).equals(pinned)) {
@@ -429,10 +501,21 @@ export class RemoteHubManager implements RemoteSessionProvider {
     }
     if (session.mode === 'pairing') return this.failed(rt, pendingApproval);
 
-    if (rec.build !== session.peerBuild || rec.apiVersion !== session.api) {
+    let deviceId = rec.deviceId;
+    if (address.kind === 'rtc') {
+      const response = await sendHublinkRequest(
+        session,
+        new Request('https://localhost/api/devices', { signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) }),
+      );
+      if (!response.ok) throw new CloudApiError(503, 'hub_offline');
+      deviceId = authenticatedDevice(await response.json(), address.hubId, device.keyPair.publicKey);
+      if (!current()) return;
+      if (!deviceId) return this.failed(rt, { state: 'key_mismatch', errorCode: 'key_mismatch' });
+    }
+    if (rec.build !== session.peerBuild || rec.apiVersion !== session.api || rec.deviceId !== deviceId) {
       await this.store.whenIdle();
       if (!current()) return;
-      await this.store.patchMetadata(rt.id, { build: session.peerBuild, apiVersion: session.api }).catch(() => undefined);
+      await this.store.patchMetadata(rt.id, { build: session.peerBuild, apiVersion: session.api, deviceId }).catch(() => undefined);
       if (!current()) return;
     }
     const saved = this.store.connectionRecord(rt.id);
@@ -644,14 +727,54 @@ export class RemoteHubManager implements RemoteSessionProvider {
     return true;
   }
 
+  async cloudCommand(cmd: DesktopCloudCommand): Promise<DesktopCloudResult> {
+    try {
+      if (cmd.action === 'remove' || cmd.action === 'forget') {
+        if (this.store.get(cmd.id)?.address.kind !== 'rtc') return { phase: 'error', error: 'not_found' };
+        return (await this.removeHub(cmd.id, cmd.action === 'forget'))
+          ? { phase: 'removed' }
+          : { phase: 'error', error: 'cloud_revoke_failed' };
+      }
+      if (cmd.action === 'pair' && !this.store.writable) return { phase: 'error', error: 'unavailable' };
+      return await this.cloud.command(cmd);
+    } catch (error) {
+      return { phase: 'error', error: cloudError(error) };
+    }
+  }
+
+  private async revokeCloud(id: string, key: string) {
+    const { session } = await this.connect(id);
+    if (!session) return false;
+    const { deviceId, pairingId } = await this.cloud.store.device(id, key);
+    if (this.snapshot(id).session !== session) return false;
+    try {
+      const response = await sendHublinkRequest(
+        session,
+        new Request('https://localhost/api/remote/cloud/pairing', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ deviceId, pairingId }),
+          signal: AbortSignal.timeout(20000),
+        }),
+      );
+      if (response.ok) return true;
+    } catch {
+      /* An authenticated GOAWAY can overtake the HTTP reply. */
+    }
+    return session.mux.peerGoaway === 'device_revoked';
+  }
+
   /** The partition can be cleared only after the original registration is gone
    * from the catalog and its windows have closed. */
-  async removeHub(hubId: string): Promise<boolean> {
+  async removeHub(hubId: string, forget = false): Promise<boolean> {
     if (this.disposed) return false;
     const rec = this.store.get(hubId);
-    const removal = this.store.prepareRemoval(hubId);
-    if (!rec || !removal) return false;
+    if (!rec || !this.store.writable) return false;
     const rt = this.ensureRuntime(hubId);
+    if (rec.address.kind === 'rtc' && !forget && (!(await this.revokeCloud(hubId, rec.pubkey)) || this.runtimes.get(hubId) !== rt))
+      return false;
+    const removal = this.store.prepareRemoval(hubId);
+    if (!removal) return false;
     const prior = rt.connection;
     if (prior.state === 'removing') return false;
     this.supersedePairings(hubId);
@@ -659,13 +782,14 @@ export class RemoteHubManager implements RemoteSessionProvider {
     const removing = { state: 'removing', session } as const;
     this.transition(rt, removing, 'removed');
     try {
-      if (session) await bestEffortSelfRevoke(this.deviceKeys, session, rec.deviceId).catch(() => {});
+      if (session && rec.address.kind !== 'rtc') await bestEffortSelfRevoke(this.deviceKeys, session, rec.deviceId).catch(() => {});
       if (!removal.current() || rt.connection !== removing) return false;
       return await removal.commit(
         {
           detach: async () => {
             if (this.disposed || rt.connection !== removing) return false;
             this.runtimes.delete(hubId);
+            if (rec.address.kind === 'rtc' && /^rtc-[0-9a-f]{40}$/.test(hubId)) this.cloud.store.remove(hubId);
             this.transition(rt, { state: 'disconnected' }, 'removed');
             await this.opts.onRemoved?.(hubId);
             return !this.disposed;
@@ -685,6 +809,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
 
   dispose(): void {
     this.disposed = true;
+    void this.cloud.close();
     this.pairing?.abort();
     for (const rt of this.runtimes.values()) this.transition(rt, { state: 'disconnected' }, 'app_quit');
     this.runtimes.clear();

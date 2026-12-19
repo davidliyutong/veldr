@@ -208,6 +208,15 @@ export function hubRig(
     drop() {
       for (const t of [...open]) t.close('network lost');
     },
+    // End-to-end tests can deliver the first reply without the next
+    // control message arriving in the same microtask queue.
+    pauseAfterNextReply() {
+      for (const link of links.values())
+        link.intercept((from, lane, message) => {
+          if (from === 'server') link.pause(from, lane);
+          return message;
+        });
+    },
     /** Silences every open connection both ways without closing it, as a
      * phone that locked or left the network leaves its connections. */
     silence() {

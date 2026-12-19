@@ -55,6 +55,8 @@ async function parseOptionalJson<S extends z.ZodType>(c: Ctx, schema: S, limit =
 /** Registers /api/remote and /api/remote/cloud/* on http. */
 export function remoteRoutes(http: Http, deps: RemoteRoutesDeps): void {
   const { app } = http;
+  const managed = () => deps.status?.().headless === false;
+  const shell = (c: Ctx) => c.env.desktop && !c.req.raw.headers.has('origin');
   const meta = routeMeta({ owner: 'backend', operation: 'access' });
 
   app.get('/api/remote', meta, (c) => {
@@ -62,7 +64,29 @@ export function remoteRoutes(http: Http, deps: RemoteRoutesDeps): void {
     return c.json(deps.status());
   });
 
+  app.post('/api/remote/cloud/bind', meta, http.mutating('remote.cloud_login'), async (c) => {
+    if (!shell(c) || !managed()) throw new Fail('forbidden', 403);
+    const grant = await parseOptionalJson(
+      c,
+      z.strictObject({
+        url: z.string().min(1),
+        user: z.strictObject({
+          id: z.string().min(1),
+          username: z.string().min(1),
+          email: z.string().nullable(),
+          displayName: z.string().nullable(),
+        }),
+        registration: z.string().min(1),
+        registrationId: z.string().min(1),
+        savedAt: z.number(),
+      }),
+    );
+    await requireCloud(deps).bindDesktop(grant, c.req.raw.signal);
+    return c.json({ ok: true });
+  });
+
   app.post('/api/remote/cloud/login', meta, http.mutating('remote.cloud_login'), async (c) => {
+    if (managed()) throw new Fail('forbidden', 403);
     const pending = await requireCloud(deps).startLogin();
     return c.json(pending);
   });
@@ -73,7 +97,36 @@ export function remoteRoutes(http: Http, deps: RemoteRoutesDeps): void {
   });
 
   app.post('/api/remote/cloud/logout', meta, http.mutating('remote.cloud_logout'), async (c) => {
+    if (managed() && !shell(c)) throw new Fail('forbidden', 403);
     await requireCloud(deps).logout();
+    return c.json({ ok: true });
+  });
+
+  app.delete('/api/remote/cloud/pairing', meta, http.mutating('device.revoke'), async (c) => {
+    if (c.env.desktop || !c.env.deviceId) throw new Fail('forbidden', 403);
+    const { deviceId, pairingId } = await parseOptionalJson(
+      c,
+      z.strictObject({ deviceId: z.string().min(1).max(128), pairingId: z.string().min(1).max(128) }),
+    );
+    c.var.audit.device = c.env.deviceId;
+    await requireCloud(deps).revokeSelf(c.env.deviceId, deviceId, pairingId);
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/remote/cloud/window', meta, http.mutating('remote.cloud_pair_start'), async (c) =>
+    c.json(await requireCloud(deps).openWindow(), 201),
+  );
+  app.get('/api/remote/cloud/window/:id', meta, async (c) => c.json(await requireCloud(deps).readWindow(c.req.param('id')!)));
+  app.delete('/api/remote/cloud/window/:id', meta, http.mutating('remote.cloud_pair_cancel'), async (c) => {
+    await requireCloud(deps).closeWindow(c.req.param('id')!);
+    return c.json({ ok: true });
+  });
+  app.post('/api/remote/cloud/window/:id', meta, http.mutating('remote.cloud_pair_confirm'), async (c) => {
+    const input = await parseOptionalJson(
+      c,
+      z.strictObject({ sessionId: z.string().min(1).max(128), devicePubkey: z.string().min(1).max(256), approve: z.boolean() }),
+    );
+    await requireCloud(deps).decideWindow(c.req.param('id')!, input.sessionId, input.devicePubkey, input.approve);
     return c.json({ ok: true });
   });
 

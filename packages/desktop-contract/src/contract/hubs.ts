@@ -85,6 +85,7 @@ const unknownAddress = z
   .check(z.refine((v) => Object.keys(v).length <= 32));
 const address = z.union([known, unknownAddress]).check(z.overwrite(omitUndefined));
 const key = z.string().check(z.regex(HEX64_RE));
+const transport = z.enum(['rtc', 'ssh', 'wss']);
 const status = {
   build: text(limits.maxHubBuildLen),
   apiVersion: integerSchema.check(z.gte(1)),
@@ -101,6 +102,7 @@ export const pairedHubSchema = z
     notifications: z.boolean(),
     supportedAddress: z.boolean(),
     state,
+    transport: z.optional(transport),
     build: z.optional(status.build),
     apiVersion: z.optional(status.apiVersion),
     caps: z.optional(boundedList(text(64, 1), limits.maxHubCaps)),
@@ -122,6 +124,7 @@ const hubStatusEventSchema = z
   .object({
     hubId: hubIdSchema,
     state,
+    transport: z.optional(transport),
     build: bestEffort(status.build),
     apiVersion: bestEffort(status.apiVersion),
     caps: bestEffort(boundedList(text(64), limits.maxHubCaps)),

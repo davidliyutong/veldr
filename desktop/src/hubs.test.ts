@@ -39,6 +39,7 @@ import {
   runSystemSshPair,
   type SshPairCommandResult,
 } from './hubs';
+import { CloudStore, cloudRouteId } from './hubs/cloudStore';
 import { channels } from './bridge';
 import { extended } from './extended';
 import { createIpcRouter, type IpcEventLike, type IpcWebContentsLike } from './ipcContract';
@@ -576,6 +577,17 @@ test('HubsStore writes 0600, preserves unknown future address kinds untouched, a
       (err: unknown) => err instanceof HubKeyMismatchError,
     );
     assert.equal(reloaded.get('hub-ssh')?.pubkey, pk1);
+    await assert.rejects(
+      () =>
+        reloaded.upsert({
+          id: 'hub-rtc',
+          name: 'Different route',
+          address: { kind: 'ssh', target: 'dev@box' },
+          pubkey: pk3,
+        }),
+      HubKeyMismatchError,
+    );
+    assert.equal(reloaded.get('hub-rtc')?.address.kind, 'rtc');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1168,6 +1180,122 @@ test('disposing RemoteHubManager or failing detach during removeHub retains part
 // 4. SSH Pairing, MITM pubkey mismatch rejection, P6 dial-only pair request,
 //    Multi-hub background notifications, & Hub removal cleanup
 // ---------------------------------------------------------------------------
+test('Cloud tries trusted WSS in order with its own Noise key. Removing it never disturbs the direct session', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-cloud-'));
+  const remote = createMockRemoteHub('lab');
+  const session = {
+    url: 'https://example.org/self',
+    user: { id: 'u', username: 'ann', email: null, displayName: null },
+    savedAt: 1,
+    token: 'private-account-token',
+  };
+  const id = cloudRouteId(session, remote.hubId);
+  const device = generateX25519KeyPair();
+  const key = Buffer.from(device.publicKey).toString('hex');
+  const secret = Buffer.from(device.privateKey).toString('hex');
+  const peers = new Map<string, string>();
+  const dials: string[] = [];
+  let acknowledged = false;
+  let cloudRequests = 0;
+  let reject = false;
+  let advertisedId = remote.hubId;
+  const opts = {
+    userDataDir: dir,
+    appVersion: 'test',
+    safeStorage: fakeSafeStorage(),
+    cloudNetwork: {
+      fetch: async () => {
+        cloudRequests++;
+        return Response.json({}, { status: 401 });
+      },
+    },
+  };
+  const manager = new RemoteHubManager({
+    ...opts,
+    dialTransport: (address, { hubId }) => {
+      if (address.kind !== 'wss') throw new Error('Only WSS expected');
+      dials.push(address.url);
+      assert.equal(address.spkiPin, undefined);
+      if (address.url.includes('offline')) throw new Error('unreachable');
+      const { client, server } = createMemoryTransportPair();
+      void remote
+        .acceptTransport(server, {
+          authorize: (pub) => {
+            peers.set(hubId, Buffer.from(pub).toString('hex'));
+            return reject ? 'revoked' : 'normal';
+          },
+          onHttp: ({ method, path }) => {
+            if (method === 'GET' && path === '/api/devices')
+              return Response.json({ hubId: advertisedId, devices: [{ id: 'registered', pubkey: key }] });
+            return Response.json({ ok: acknowledged }, { status: acknowledged ? 200 : 409 });
+          },
+        })
+        .catch(() => {});
+      return Object.assign(client, { kind: 'wss' as const });
+    },
+  });
+  try {
+    const store = new CloudStore(opts);
+    store.save('account', session);
+    store.save(id, {
+      secret,
+      hubKey: remote.pubkeyHex,
+      route: id,
+      deviceId: 'cloud-device',
+      pairingId: 'ps1',
+      endpoints: [
+        { kind: 'wss', priority: 20, url: 'wss://reachable.test/hublink' },
+        { kind: 'wss', priority: 10, url: 'wss://offline.test/hublink' },
+        { kind: 'wss', priority: 1, url: 'wss://user:password@unsafe.test/hublink' },
+        { kind: 'wss', priority: 30, url: 'wss://unused.test/hublink' },
+      ],
+    });
+    await manager.start();
+    const record = { name: 'Lab', pubkey: remote.pubkeyHex, notifications: false };
+    await manager.store.upsert({ ...record, id: remote.hubId, address: { kind: 'wss', url: 'wss://direct.test/hublink' } });
+    await manager.store.upsert({ ...record, id, address: { kind: 'rtc', cloudUrl: session.url, hubId: remote.hubId } });
+    const direct = await manager.ensureConnected('lab');
+    assert.equal(direct.state, 'connected');
+    assert.equal((await manager.ensureConnected(id)).state, 'connected');
+    assert.deepEqual(dials, ['wss://direct.test/hublink', 'wss://offline.test/hublink', 'wss://reachable.test/hublink']);
+    assert.equal(peers.get(id), key);
+    assert.notEqual(peers.get('lab'), key);
+    const snap = await manager.listSnapshot('lab');
+    assert.equal(snap.hubs.length, 2);
+    assert.equal(snap.hubs[1]?.transport, 'wss');
+    const manifest = await readFile(join(dir, 'hubs.json'), 'utf8');
+    assert.ok(!manifest.includes(secret) && !manifest.includes(session.token));
+    if (process.platform !== 'win32') {
+      for (const file of ['cloud-account.bin', 'cloud-' + id + '.bin']) assert.equal((await stat(join(dir, file))).mode & 0o777, 0o600);
+    }
+    assert.deepEqual(await manager.cloudCommand({ action: 'remove', id }), { phase: 'error', error: 'cloud_revoke_failed' });
+    assert.ok(manager.store.get(id));
+    assert.deepEqual(JSON.parse(remote.requests.at(-1)!.body), { deviceId: 'cloud-device', pairingId: 'ps1' });
+    manager.snapshot(id).session!.close('idle');
+    advertisedId = 'another-hub';
+    assert.equal((await manager.ensureConnected(id)).state, 'key_mismatch');
+    advertisedId = remote.hubId;
+    reject = true;
+    assert.equal((await manager.ensureConnected(id)).state, 'revoked');
+    assert.ok(!dials.some((url) => url.includes('unused')));
+    assert.equal(cloudRequests, 0);
+    reject = false;
+    acknowledged = true;
+    assert.deepEqual(await manager.cloudCommand({ action: 'remove', id }), { phase: 'removed' });
+    assert.equal(manager.snapshot('lab').session, direct.session);
+    assert.deepEqual(
+      manager.store.list().map((h) => h.id),
+      ['lab'],
+    );
+    assert.equal(direct.session!.mux.closed, false);
+    assert.ok(await store.account());
+    await assert.rejects(store.device(id, remote.pubkeyHex), { code: 'pairing_changed' });
+  } finally {
+    manager.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair request, notifications, and full removal cleanup', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'hubs-mgr-'));
   try {

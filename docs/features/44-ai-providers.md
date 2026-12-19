@@ -8,7 +8,7 @@ Without a shared list each feature keeps its own idea of a provider: one officia
 
 ## Decisions
 
-The [signed price table](29-ai-usage.md) provides estimates for known models. It cannot register providers or change how a request reaches them.
+The [LiteLLM price table](57-model-pricing.md) provides estimates for known models. It cannot register providers or change how a request reaches them.
 
 The HTTP receiver releases responses that arrive after cancellation. The provider controls authorization and refuses redirects before any model output can be consumed. Sharing the receiver with downloaders never forwards model credentials to an artifact host.
 
@@ -61,6 +61,6 @@ Every [paired device](08-web-access-and-security.md) can change the endpoint for
 
 ### Historical API estimates
 
-An OpenAI-compatible proxy can charge different rates for the same model. Only a recognized provider hostname selects a bundled table for a compatible entry. The display name is editable and carries no pricing authority.
+An OpenAI-compatible proxy can charge different rates for the same model. Only a recognized provider hostname selects a price table for a compatible entry. The display name is editable and carries no pricing authority.
 
 The AI assistant records the price version and coverage with daily usage. Two snapshots on the same day retain separate subtotals. A missing price or token count leaves the request in activity totals with an unknown cost. Calls served locally and cache hits without a provider call have no API estimate. Earlier aggregates keep their stored amounts and are marked as legacy because the original prompt sizes and price basis cannot be recovered.

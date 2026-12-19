@@ -15,6 +15,14 @@ import { openRegular } from '../logs.ts';
 import { usageMachine, type UsageMachineOptions } from '../index.ts';
 import { usageProtocol } from '../../protocol.ts';
 
+import { fixturePricing } from '../../../../backend/shared/testdata/pricing.ts';
+
+const pricingScope = '00000000-0000-4000-8000-000000000001';
+const active = { pricingScope, pricingRevision: fixturePricing.version };
+async function offer(m: ReturnType<typeof machineOf>) {
+  await call(m, usageProtocol, 'pricing', { revision: fixturePricing.version, providers: fixturePricing.providers });
+}
+
 let r: Rig | undefined;
 const apis: FakeAPI[] = [];
 afterEach(async () => {
@@ -136,15 +144,18 @@ describe('the actions', () => {
       }),
     );
     d.close();
-    const rep = await call(m, usageProtocol, 'cost', { since: 0, tzOffset: 0 });
+    await offer(m);
+    const rep = await call(m, usageProtocol, 'cost', { ...active, since: 0, tzOffset: 0 });
     expect(rep.rows.map((x) => [x.provider, x.model, x.project, x.cost, x.priced])).toEqual([
       ['claude', 'claude-opus-5-5', 'work', 6, true],
       ['opencode', 'deepseek-v4-flash', undefined, 0.25, true],
     ]);
-    const again = await call(m, usageProtocol, 'cost', { since: 0, tzOffset: 0, ifNoneMatch: rep.etag });
+    const again = await call(m, usageProtocol, 'cost', { ...active, since: 0, tzOffset: 0, ifNoneMatch: rep.etag });
     expect(again).toMatchObject({ notModified: true, rows: [], etag: rep.etag });
 
-    // With pricingDisabled, both Claude and OpenCode keep all token counts with priced=false, cost=0, and no priceVersion.
+    const disabled = await call(m, usageProtocol, 'cost', { since: 0, tzOffset: 0, pricingDisabled: true, pricingScope });
+    expect(disabled.rows).toEqual(rep.rows);
+    // Offline requests omit the history scope and hide even recorded costs.
     const off = await call(m, usageProtocol, 'cost', { since: 0, tzOffset: 0, pricingDisabled: true });
     expect(off.priceVersion).toBeUndefined();
     expect(off.rows.map((x) => [x.provider, x.model, x.input, x.output, x.cost, x.priced])).toEqual([
@@ -226,7 +237,8 @@ describe('a session', () => {
         },
       }) + '\n',
     );
-    const u = await call(m, usageProtocol, 'session', { kind, session });
+    await offer(m);
+    const u = await call(m, usageProtocol, 'session', { ...active, kind, session });
     expect(asked).toBe(`${kind}/${session}`);
     expect(u).toMatchObject({ model: 'claude-opus-5-5', input: 10, cached: 5, output: 2, requests: 1, priced: true, contextUsed: 15 });
     const uOff = await call(m, usageProtocol, 'session', { kind, session, pricingDisabled: true });
@@ -295,7 +307,8 @@ describe('a session', () => {
         },
       }) + '\n',
     );
-    expect(await call(m, usageProtocol, 'session', { kind: 'grok', session: '', cwd })).toMatchObject({
+    await offer(m);
+    expect(await call(m, usageProtocol, 'session', { ...active, kind: 'grok', session: '', cwd })).toMatchObject({
       model: 'grok-4.6-0709',
       input: 1500,
       cached: 500,
@@ -315,7 +328,7 @@ describe('a session', () => {
         usage: { inputOther: 1000, inputCacheRead: 200, inputCacheCreation: 50, output: 80 },
       }) + '\n',
     );
-    expect(await call(m, usageProtocol, 'session', { kind: 'kimi', session: '', cwd })).toMatchObject({
+    expect(await call(m, usageProtocol, 'session', { ...active, kind: 'kimi', session: '', cwd })).toMatchObject({
       model: 'kimi-k2.5',
       input: 1000,
       cached: 200,
@@ -346,7 +359,7 @@ describe('a session', () => {
       }),
     );
     d.close();
-    expect(await call(m, usageProtocol, 'session', { kind: 'opencode', session: 'ses_alpha01' })).toMatchObject({
+    expect(await call(m, usageProtocol, 'session', { ...active, kind: 'opencode', session: 'ses_alpha01' })).toMatchObject({
       model: 'deepseek-v4-flash',
       input: 300,
       cached: 100,
@@ -355,7 +368,7 @@ describe('a session', () => {
       contextUsed: 400,
       priced: true,
     });
-    expect(await call(m, usageProtocol, 'session', { kind: 'opencode', session: '', cwd })).toMatchObject({
+    expect(await call(m, usageProtocol, 'session', { ...active, kind: 'opencode', session: '', cwd })).toMatchObject({
       model: 'deepseek-v4-flash',
       cost: 0.12,
     });
@@ -383,7 +396,7 @@ describe('a session', () => {
         }) +
         '\n',
     );
-    expect(await call(m, usageProtocol, 'session', { kind: 'codex', session: '', cwd, codexHomes: [altCodex] })).toMatchObject({
+    expect(await call(m, usageProtocol, 'session', { ...active, kind: 'codex', session: '', cwd, codexHomes: [altCodex] })).toMatchObject({
       model: 'gpt-5.3-codex',
       input: 400,
       cached: 100,
@@ -405,7 +418,7 @@ describe('a session', () => {
         },
       }) + '\n',
     );
-    expect(await call(m, usageProtocol, 'session', { kind: 'claude', session: '', cwd })).toMatchObject({
+    expect(await call(m, usageProtocol, 'session', { ...active, kind: 'claude', session: '', cwd })).toMatchObject({
       model: 'claude-opus-5-5',
       input: 1200,
       cached: 800,

@@ -3,6 +3,8 @@
 // @state-input mobile-sessions | A new pairing invalidates pending session and navigation reads
 // React subscribes to this controller via useMobileHub. A mount, a visit to
 // a pairing and a live transport can each end independently (see feature 53).
+import { APP_SLUG } from '../brand.ts';
+import { authenticatedDevice, connectByPriority } from '../../../backend/shared/cloud/routes.ts';
 import { onForgetClientScope } from '@workspace/client-core/clientScope';
 import { activeNamespace, hubScope, isSelected, pairingIdentity } from '../state/pairing.ts';
 import { ChatGaps } from '@workspace/conversation/chatRevisions';
@@ -32,6 +34,8 @@ import { useMobileStore, type MobileAppState } from '../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, samePairing, MobileNamespaceStore, type HubPairingRecord } from '../storage/index.ts';
 import { probePeer } from '../../../backend/shared/proto/hublink/liveness.ts';
 import {
+  hubHost,
+  hublinkRequest,
   connectBrowserWebRtcTransport,
   connectBrowserWssTransport,
   MobileNoiseError,
@@ -140,6 +144,7 @@ type Mount =
       boot: { kind: 'ready' } | { kind: 'initial' | 'direct' | 'retry'; request: AbortController };
       reconcileQueued: boolean;
       cleanup: (() => void)[];
+      removal?: AbortController;
     };
 
 type PairingVisit = { pairing: HubPairingRecord | null; stop?: () => void };
@@ -345,7 +350,10 @@ export class MobileHubController {
     cleanup.push(
       useMobileStore.subscribe((next, previous) => {
         // A sign-out followed by sign-in may settle in one microtask.
-        if (next.account !== previous.account) this.retireDirectory();
+        if (next.account !== previous.account) {
+          if (this.mount.kind === 'running') this.mount.removal?.abort();
+          this.retireDirectory();
+        }
         this.syncNamespace();
         this.syncWatchedMachine();
         this.scheduleReconcile();
@@ -384,6 +392,7 @@ export class MobileHubController {
     if (mount.kind === 'disposed') return;
     this.mount = { kind: 'disposed' };
     if (mount.kind === 'running') {
+      mount.removal?.abort();
       if (mount.boot.kind !== 'ready') mount.boot.request.abort();
       for (const stop of mount.cleanup) stop();
     }
@@ -491,6 +500,108 @@ export class MobileHubController {
     }
   }
 
+  private async dialPairing(
+    pairing: HubPairingRecord,
+    signal: AbortSignal,
+    events: Pick<BrowserWebRtcConnectOptions, 'onLeaseRenewed' | 'onRevoked'> = {},
+  ) {
+    const deviceKeys = await this.storage.getDeviceKeys(pairing.accountId);
+    signal.throwIfAborted();
+    if (!deviceKeys) return;
+    const direct = pairing.accountId === LOCAL_ACCOUNT_ID;
+    const cloud = this.snapshot.cloud;
+    const keys = {
+      staticKeyPair: { privateKey: deviceKeys.noisePrivateKey, publicKey: deviceKeys.noisePublicKeyRaw },
+      pinnedHubPubkey: pairing.hubPubkey,
+    };
+    const handshake = async (transport: Transport) => {
+      const cancel = () => transport.close('superseded');
+      signal.addEventListener('abort', cancel, { once: true });
+      try {
+        return await openMobileHublinkSession(transport, keys);
+      } finally {
+        signal.removeEventListener('abort', cancel);
+      }
+    };
+    let leaseExpires: number | null = null;
+    const session = await connectByPriority({
+      signal,
+      endpoints: pairing.directEndpoints,
+      wss: (url) => this.connectWss(url, signal),
+      handshake,
+      transportLost: (err) => err instanceof MobileNoiseError && (err.code === 'handshake_closed' || err.code === 'handshake_timeout'),
+      unreachable: () => new MobileTransportError('hub_unreachable', t('status.hubUnreachable')),
+      rtc:
+        direct || !cloud
+          ? undefined
+          : async () => {
+              const rtc = await this.connectRtc({
+                signal,
+                cloud,
+                hubId: pairing.hubId,
+                deviceId: pairing.deviceId,
+                requirePairing: true,
+                ...events,
+              });
+              leaseExpires = rtc.leaseExpiresAt;
+              return rtc;
+            },
+    });
+    try {
+      signal.throwIfAborted();
+      if (session.noise.mode !== 'normal') throw new MobileNoiseError('device_unknown', 'Device not paired');
+      if (!direct) {
+        const res = await hublinkRequest(session.mux, hubHost(pairing.hubId, APP_SLUG), {
+          method: 'GET',
+          path: '/api/devices',
+          signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+        });
+        if (res.status !== 200 || !authenticatedDevice(res.json(), pairing.hubId, deviceKeys.noisePublicKeyRaw))
+          throw new MobileNoiseError('hub_pubkey_mismatch', 'Hub identity changed');
+      }
+      signal.throwIfAborted();
+      return { session, leaseExpires };
+    } catch (e) {
+      session.close('verification_failed');
+      throw e;
+    }
+  }
+
+  // Reuse the selected link or briefly open a second one. Removing a
+  // background Hub must not change the workspace or its queued operations.
+  readonly revokeCloudPairing = async (pairing: HubPairingRecord): Promise<boolean> => {
+    const mount = this.mount;
+    const { account } = useMobileStore.getState();
+    const pairingId = pairing.cloudPairingId;
+    if (mount.kind !== 'running' || !pairingId || !account || account.id !== pairing.accountId || !this.snapshot.cloud) return false;
+    const current = () =>
+      this.mount === mount &&
+      useMobileStore.getState().account === account &&
+      useMobileStore.getState().pairings.some((p) => samePairing(pairing, p));
+    if (!current()) return false;
+    const attached = isSelected(useMobileStore.getState(), pairing) ? this.session : null;
+    let session = attached;
+    if (mount.removal) return false;
+    const removal = (mount.removal = new AbortController());
+    const signal = AbortSignal.any([removal.signal, AbortSignal.timeout(45000)]);
+    try {
+      if (!session) session = (await this.dialPairing(pairing, signal))?.session ?? null;
+      if (!session || !current()) return false;
+      const result = await hublinkRequest(session.mux, hubHost(pairing.hubId, APP_SLUG), {
+        method: 'DELETE',
+        path: '/api/remote/cloud/pairing',
+        body: { deviceId: pairing.deviceId, pairingId },
+        signal,
+      });
+      return result.status === 200 || session.mux.peerGoaway === 'device_revoked';
+    } catch {
+      return session?.mux.peerGoaway === 'device_revoked';
+    } finally {
+      mount.removal = undefined;
+      if (!attached) session?.close('removal_complete');
+    }
+  };
+
   /** Connects to a paired Hub over WSS (in priority order) or Cloud-signaled WebRTC. */
   readonly connectToHub = async (pairing: HubPairingRecord, opts?: { readonly isReconnect?: boolean }): Promise<void> => {
     const store = useMobileStore.getState();
@@ -527,96 +638,18 @@ export class MobileHubController {
       leaseExpiresAt: null,
     });
 
-    let leaseExpires: number | null = null;
     try {
-      const deviceKeys = await this.storage.getDeviceKeys(pairing.accountId);
-      if (!current()) return;
-      if (!deviceKeys) {
-        this.stopReconnecting('disconnected', t('status.deviceKeysMissing'));
-        return;
-      }
-      const keys = {
-        staticKeyPair: { privateKey: deviceKeys.noisePrivateKey, publicKey: deviceKeys.noisePublicKeyRaw },
-        pinnedHubPubkey: pairing.hubPubkey,
-      };
-      // Once a transport is open the Noise handshake owns it until
-      // ownership passes to the session or this attempt is retired.
-      const handshake = async (transport: Transport) => {
-        const cancel = () => transport.close('superseded');
-        attempt.signal.addEventListener('abort', cancel, { once: true });
-        try {
-          return await openMobileHublinkSession(transport, keys);
-        } finally {
-          attempt.signal.removeEventListener('abort', cancel);
-        }
-      };
-      const wssUrls = pairing.directEndpoints
-        .filter((ep) => ep.kind === 'wss' && ep.url?.startsWith('wss://'))
-        .sort((a, b) => a.priority - b.priority)
-        .map((ep) => ep.url!);
-
-      // Each WSS endpoint in turn, a handshake the Hub closed there too;
-      // then, for a cloud pairing, Cloud-signaled WebRTC. A Hub's refusal
-      // (revoked, unknown, another version or key) ends the attempt.
-      let session: MobileHublinkSession | null = null;
-      let last: unknown = null;
-      for (const url of wssUrls) {
-        let l0: Transport;
-        try {
-          l0 = await this.connectWss(url, attempt.signal);
-        } catch (err) {
-          if (!current()) return;
-          last = err;
-          continue;
-        }
-        if (!current()) {
-          l0.close('superseded');
-          return;
-        }
-        try {
-          session = await handshake(l0);
-          break;
-        } catch (err) {
-          last = err;
-          if (err instanceof MobileNoiseError && err.code !== 'handshake_closed' && err.code !== 'handshake_timeout') throw err;
-        }
-        if (!current()) return;
-      }
-      if (!session && !direct && cloud) {
-        const rtc = await this.connectRtc({
-          signal: attempt.signal,
-          cloud,
-          hubId: pairing.hubId,
-          deviceId: pairing.deviceId,
-          onLeaseRenewed: (lease) => {
-            if (current() && this.session) {
-              useMobileStore.getState().setConnection({ status: 'connected', leaseExpiresAt: lease.expiresAt });
-            }
-          },
-          onRevoked: () => {
-            if (current()) this.stopReconnecting('revoked', null);
-          },
-        });
-        if (!current()) {
-          rtc.close('superseded');
-          return;
-        }
-        leaseExpires = rtc.leaseExpiresAt;
-        session = await handshake(rtc);
-      }
-      if (!session) {
-        throw last instanceof MobileNoiseError ? last : new MobileTransportError('hub_unreachable', t('status.hubUnreachable'));
-      }
-      if (!current()) {
-        session.close('superseded');
-        return;
-      }
-      if (session.noise.mode !== 'normal') {
-        session.close('not_paired');
-        this.stopReconnecting('disconnected', t('status.notPaired'));
-        return;
-      }
-
+      const opened = await this.dialPairing(pairing, attempt.signal, {
+        onLeaseRenewed: (lease) => {
+          if (current() && this.session) useMobileStore.getState().setConnection({ status: 'connected', leaseExpiresAt: lease.expiresAt });
+        },
+        onRevoked: () => {
+          if (current()) this.stopReconnecting('revoked', null);
+        },
+      });
+      if (!current()) return opened?.session.close('superseded');
+      if (!opened) return this.stopReconnecting('disconnected', t('status.deviceKeysMissing'));
+      const { session, leaseExpires } = opened;
       const since = Date.now();
       this.link = { kind: 'connected', attempt, session };
       const resolvedTransportKind = session.transportKind === 'wss' ? 'wss' : 'rtc';

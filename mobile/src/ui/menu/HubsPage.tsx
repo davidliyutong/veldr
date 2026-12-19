@@ -234,7 +234,12 @@ export function HubsPage() {
           {pairings.map((p) => (
             <PairedHubRow key={p.nsKey} pairing={p} />
           ))}
-          <MenuRow icon={<Plus />} title={t('hubs.pairNew')} onOpen={() => navigate({ page: 'menu', menu: 'pair' })} row="pair" />
+          <MenuRow
+            icon={<Plus />}
+            title={t(cloudEnabled ? 'home.codePairAction' : 'hubs.pairNew')}
+            onOpen={() => navigate({ page: 'menu', menu: 'pair' })}
+            row="pair"
+          />
         </Rows>
         {pairings.length === 0 && <Note>{t('hubs.empty')}</Note>}
       </Group>
@@ -312,7 +317,7 @@ export function HubsPage() {
                     onOpen={() =>
                       paired
                         ? navigate({ page: 'menu', menu: 'hub', hubId: paired.hubId, pairingKey: paired.nsKey })
-                        : navigate({ page: 'menu', menu: 'pair' })
+                        : navigate({ page: 'menu', menu: 'pair', hubId: d.hubId })
                     }
                     data-row={`published:${d.hubId}`}
                   />

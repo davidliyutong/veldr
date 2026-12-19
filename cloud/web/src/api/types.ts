@@ -77,6 +77,7 @@ export interface CloudDevice {
 }
 
 export interface CloudHub {
+  registrationId?: string;
   hubId: string;
   name: string;
   hubPubkey: string;

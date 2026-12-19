@@ -1,21 +1,12 @@
-// QR Pairing client implementing PLAN.md §8.3 against `cloud/src/core/pairing.ts`.
-//
-// Flow:
-//   1. Parse & validate Hub's one-time QR payload (5-min expiry, 32-byte Hub X25519 pubkey).
-//   2. Ensure account has a non-extractable device key bundle & scoped HPKE push key in IndexedDB.
-//   3. Sign canonical Proof-of-Possession message with the non-extractable signing CryptoKey.
-//   4. Claim the pairing session via Cloud Worker (`POST /v1/pairing/sessions/:id/claim`).
-//   5. Wait for Hub operator confirmation (`GET /v1/pairing/sessions/:id`) and pin the Hub's
-//      static public key into the isolated `(accountId, hubId)` IndexedDB namespace.
-
+// QR and directory pairing share the Cloud claim and receipt. Directory
+// pairing also needs the user's comparison on this device before saving.
 import { cleanHubName } from '../../../backend/shared/proto/pairing/offer.ts';
-import { base64UrlDecode, utf8Decode } from '../../../backend/shared/push/hpke.ts';
-import { PAIR_POP_DOMAIN } from '../brand.ts';
+import { buildPairingPopMessage } from '../../../backend/shared/cloud/pairing.ts';
+export { buildPairingPopMessage };
 import {
   generateMobileDeviceKeyBundle,
   generateScopedPushKey,
   signPairingPopMessage,
-  type DirectEndpointRecord,
   type HpkePushKeyRecord,
   type HubPairingRecord,
   type MobileDeviceKeyBundle,
@@ -32,145 +23,19 @@ export const CloudPairingStage = {
 } as const;
 export type CloudPairingStage = (typeof CloudPairingStage)[keyof typeof CloudPairingStage];
 
-export interface QrPairingPayload {
-  readonly v: 1;
-  readonly sessionId: string;
-  readonly hubId: string;
-  readonly hubPubkey: string;
-  readonly credential: string;
-  readonly challenge: string;
-  readonly expiresAt: number;
-  readonly directEndpoints?: readonly DirectEndpointRecord[];
-}
-
-export class QrPairingError extends Error {
-  readonly code: string;
-
-  constructor(code: string, message: string) {
-    super(message);
-    this.name = 'QrPairingError';
-    this.code = code;
-  }
-}
-
-/**
- * Canonical domain-separated Proof-of-Possession message matching
- * `cloud/src/core/pairing.ts` (`buildPairingPopMessage`) byte-for-byte.
- */
-export function buildPairingPopMessage(input: {
-  readonly sessionId: string;
-  readonly hubId: string;
-  readonly hubPubkey: string;
-  readonly devicePubkey: string;
-  readonly challenge: string;
-}): string {
-  return [PAIR_POP_DOMAIN, input.sessionId, input.hubId, input.hubPubkey, input.devicePubkey, input.challenge].join('\n');
-}
-
-function validateDirectEndpoints(raw: unknown): DirectEndpointRecord[] | undefined {
-  if (raw === undefined) return undefined;
-  if (!Array.isArray(raw)) throw new QrPairingError('invalid_qr', 'directEndpoints must be an array');
-  const out: DirectEndpointRecord[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const o = item as Record<string, unknown>;
-    if (o.kind !== 'wss' && o.kind !== 'rtc' && o.kind !== 'lan') continue;
-    const priority = typeof o.priority === 'number' && Number.isFinite(o.priority) ? o.priority : out.length;
-    out.push({
-      kind: o.kind,
-      ...(typeof o.url === 'string' && o.url ? { url: o.url } : {}),
-      ...(typeof o.certPin === 'string' && o.certPin ? { certPin: o.certPin } : {}),
-      priority,
-    });
-  }
-  return out;
-}
-
-/**
- * Parses a QR pairing string (raw JSON, base64url JSON, or pairing URI `#data=...` / `?data=...`)
- * and validates structure, Hub X25519 public key length (32 bytes), and expiry.
- */
-export function parseQrPairingPayload(rawInput: string, now = Date.now()): QrPairingPayload {
-  const trimmed = rawInput.trim();
-  if (!trimmed) {
-    throw new QrPairingError('invalid_qr', 'QR payload is empty');
-  }
-
-  let jsonText = trimmed;
-  if (!trimmed.startsWith('{')) {
-    // Support pairing URLs (`https://.../pair?data=<b64url>` or `#<b64url>`) or raw base64url JSON.
-    let encoded = trimmed;
-    try {
-      const u = new URL(trimmed);
-      encoded = u.searchParams.get('data') || u.searchParams.get('qr') || u.hash.replace(/^#/, '') || '';
-    } catch {
-      // Not a URL — treat as base64url encoded JSON.
-    }
-    if (!encoded) {
-      throw new QrPairingError('invalid_qr', 'QR URI missing pairing data');
-    }
-    try {
-      jsonText = utf8Decode(base64UrlDecode(encoded.trim()));
-    } catch {
-      throw new QrPairingError('invalid_qr', 'Malformed QR pairing encoding');
-    }
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch {
-    throw new QrPairingError('invalid_qr', 'QR payload is not valid JSON');
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new QrPairingError('invalid_qr', 'QR payload must be a JSON object');
-  }
-
-  const o = parsed as Record<string, unknown>;
-  if (o.v !== 1) throw new QrPairingError('unsupported_qr_version', `Unsupported QR version: ${String(o.v)}`);
-  const reqStr = (k: string): string => {
-    const v = o[k];
-    if (typeof v !== 'string' || !v.trim()) throw new QrPairingError('invalid_qr', `QR payload missing ${k}`);
-    return v.trim();
-  };
-
-  const sessionId = reqStr('sessionId');
-  const hubId = reqStr('hubId');
-  const hubPubkey = reqStr('hubPubkey');
-  const credential = reqStr('credential');
-  const challenge = reqStr('challenge');
-  const expiresAt = typeof o.expiresAt === 'number' && Number.isFinite(o.expiresAt) ? o.expiresAt : 0;
-  if (expiresAt <= 0) {
-    throw new QrPairingError('invalid_qr', 'QR payload missing expiresAt');
-  }
-  if (expiresAt <= now) {
-    throw new QrPairingError('pairing_expired', 'QR pairing code has expired');
-  }
-
-  let pubBytes: Uint8Array;
-  try {
-    pubBytes = base64UrlDecode(hubPubkey);
-  } catch {
-    throw new QrPairingError('invalid_hub_pubkey', 'Hub public key must be valid base64url');
-  }
-  if (pubBytes.byteLength !== 32) {
-    throw new QrPairingError('invalid_hub_pubkey', `Hub X25519 public key must be 32 bytes, got ${pubBytes.byteLength}`);
-  }
-
-  const directEndpoints = validateDirectEndpoints(o.directEndpoints);
-
-  return {
-    v: 1,
-    sessionId,
-    hubId,
-    hubPubkey,
-    credential,
-    challenge,
-    expiresAt,
-    ...(directEndpoints ? { directEndpoints } : {}),
-  };
-}
-
+import {
+  type QrPairingPayload,
+  QrPairingError,
+  confirmReceipt,
+  waitForConfirmation,
+  type WaitForPairingConfirmationOptions,
+} from '../../../backend/shared/cloud/clientPair.ts';
+export {
+  parseQrPairingPayload,
+  QrPairingError,
+  type QrPairingPayload,
+  type WaitForPairingConfirmationOptions,
+} from '../../../backend/shared/cloud/clientPair.ts';
 export interface ClaimQrPairingInput {
   readonly signal?: AbortSignal;
   readonly cloud: MobileCloudClient;
@@ -219,6 +84,7 @@ export async function claimQrPairing(input: ClaimQrPairingInput): Promise<Claime
 
   input.signal?.throwIfAborted();
   const previous = await input.store.getPairing(input.accountId, input.qr.hubId);
+  if (previous && previous.hubPubkey !== input.qr.hubPubkey) throw new QrPairingError('hub_pubkey_mismatch', 'Hub key changed');
   const deviceKeys = await ensureAccountDeviceKeys(input.store, input.accountId, nowFn(), input.signal);
   input.signal?.throwIfAborted();
   let pushKey = await input.store.getPushKey(input.accountId, input.qr.hubId);
@@ -259,16 +125,6 @@ export async function claimQrPairing(input: ClaimQrPairingInput): Promise<Claime
   return { session, deviceKeys, pushKey, popSignature, previous };
 }
 
-export interface WaitForPairingConfirmationOptions {
-  readonly cloud: MobileCloudClient;
-  readonly sessionId: string;
-  readonly expiresAt: number;
-  readonly pollIntervalMs?: number;
-  readonly maxPolls?: number;
-  readonly now?: () => number;
-  readonly signal?: AbortSignal;
-}
-
 function isDocumentHidden(): boolean {
   return typeof document !== 'undefined' && document.visibilityState === 'hidden';
 }
@@ -299,34 +155,8 @@ function waitForVisiblePoll(delay: number, signal?: AbortSignal): Promise<void> 
  * Hub operator confirms the claimed device, or until expiry / cancellation / abort.
  * Pauses polling while the document is hidden and wakes immediately on visibilitychange.
  */
-export async function waitForPairingConfirmation(opts: WaitForPairingConfirmationOptions): Promise<CloudPairingSession> {
-  const nowFn = opts.now ?? (() => Date.now());
-  const intervalMs = Math.max(10, opts.pollIntervalMs ?? 1_500);
-  const maxPolls = Math.max(1, Math.min(300, opts.maxPolls ?? 200));
-
-  for (let attempt = 0; attempt < maxPolls; attempt++) {
-    const delay = attempt === 0 ? 0 : Math.min(intervalMs, opts.expiresAt - nowFn());
-    const wait = waitForVisiblePoll(delay, opts.signal);
-    if (wait) await wait;
-    if (opts.signal?.aborted) throw new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted');
-    if (nowFn() >= opts.expiresAt) {
-      throw new QrPairingError('pairing_expired', 'QR pairing session expired before Hub confirmation');
-    }
-
-    const session = await opts.cloud.getPairingSession(opts.sessionId, opts.signal);
-    if (opts.signal?.aborted) throw new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted');
-    if (session.status === 'confirmed') {
-      return session;
-    }
-    if (session.status === 'expired') {
-      throw new QrPairingError('pairing_expired', 'QR pairing session has expired');
-    }
-    if (session.status === 'cancelled') {
-      throw new QrPairingError('pairing_cancelled', 'QR pairing session was cancelled');
-    }
-  }
-
-  throw new QrPairingError('pairing_timeout', 'Timed out waiting for Hub operator confirmation');
+export function waitForPairingConfirmation(opts: WaitForPairingConfirmationOptions) {
+  return waitForConfirmation(opts, waitForVisiblePoll);
 }
 
 /**
@@ -352,33 +182,15 @@ export async function finalizeConfirmedPairing(input: {
   readonly pushPubkey: string;
   readonly now?: number;
 }): Promise<HubPairingRecord> {
-  if (input.confirmedSession.status !== 'confirmed' || !input.confirmedSession.confirmedDeviceId) {
-    throw new QrPairingError('pairing_not_confirmed', `Pairing session is not confirmed (status=${input.confirmedSession.status})`);
-  }
-  if (input.confirmedSession.hubPubkey !== input.qr.hubPubkey) {
-    throw new QrPairingError('hub_pubkey_mismatch', 'Confirmed Hub public key does not match scanned QR public key');
-  }
-
-  const receipt = input.confirmedSession;
-  if (
-    receipt.id !== input.qr.sessionId ||
-    receipt.hubId !== input.qr.hubId ||
-    receipt.accountId !== input.accountId ||
-    receipt.challenge !== input.qr.challenge ||
-    receipt.claimedPopVerified !== true ||
-    receipt.claimedDevicePubkey !== input.devicePublicKey ||
-    receipt.claimedPushPubkey !== input.pushPubkey ||
-    (receipt.claimedDeviceId != null && receipt.claimedDeviceId !== receipt.confirmedDeviceId)
-  ) {
-    throw new QrPairingError('pairing_changed', 'Pairing confirmation does not match this claim');
-  }
+  const deviceId = confirmReceipt({ ...input, deviceClass: 'mobile' });
   return input.store.savePairing(
     {
       accountId: input.accountId,
       hubId: input.qr.hubId,
       hubName: cleanHubName(input.hubName ?? '') ?? '',
       hubPubkey: input.qr.hubPubkey,
-      deviceId: input.confirmedSession.confirmedDeviceId,
+      deviceId,
+      cloudPairingId: input.qr.sessionId,
       deviceName: input.deviceName.trim() || 'Mobile PWA',
       directEndpoints: input.qr.directEndpoints ?? [],
       pushRoutingId: null,

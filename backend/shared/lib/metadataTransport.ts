@@ -1,4 +1,4 @@
-// A public metadata GET dials only the literal IP approved by the resolver.
+// A public metadata GET dials only the literal IP the resolver returned.
 // Host and TLS identity remain those of the original URL. A proxy likewise
 // receives a numeric CONNECT target, with exclusions matched before pinning
 // via the shared proxy engine (proxy.ts).

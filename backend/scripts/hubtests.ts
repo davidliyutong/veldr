@@ -2,7 +2,7 @@
 // relative until the runner switches to backend/ to load its Bun preload.
 import { join, posix } from 'node:path';
 
-const hubRoots = ['shared/agents', 'shared/lib', 'shared/proto', 'kernel', 'hosts/common', 'hosts/desktop'];
+const hubRoots = ['shared/agents', 'shared/host', 'shared/lib', 'shared/proto', 'kernel', 'hosts/common', 'hosts/desktop'];
 
 function tests(root: string, pattern: string, suffix = 'ts') {
   return [...new Bun.Glob(pattern + '/**/*.test.' + suffix).scanSync({ cwd: root })]

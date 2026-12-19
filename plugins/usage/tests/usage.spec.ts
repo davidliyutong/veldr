@@ -1,17 +1,41 @@
+import { execFileSync } from 'node:child_process';
+import { paths, repoRoot } from '../../../e2e/harness/paths';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, expect } from '../../../e2e/harness/fixtures';
 import { showPanel } from '../../../e2e/harness/ui';
-import { waitFor } from '../../../e2e/harness/wait';
 
+// Seed a previous successful download before the isolated hub starts.
+test.use({
+  instanceOptions: {
+    prepare(instance) {
+      const settings = join(instance.home, '.' + paths.slug + '-' + instance.name, 'settings.json');
+      execFileSync(
+        'bun',
+        [
+          '-e',
+          `
+ import {PricingStore} from './plugins/pricing/hub/store.ts';
+ import {hubDBBeside} from './backend/shared/store/index.ts';
+ import {fixturePricing} from './backend/shared/testdata/pricing.ts';
+ const store=new PricingStore(hubDBBeside(process.argv.at(-1),'settings'));
+ try{store.replace(fixturePricing,new Date().toISOString())}finally{store.close()}
+ `,
+          settings,
+        ],
+        { cwd: repoRoot },
+      );
+    },
+  },
+});
 interface Cost {
   priceVersion: string;
   machines: Record<string, { priceVersion?: string; prefixConflicts?: number }>;
   rows: { provider: string; model: string; cost: number; priced: boolean; machine: string }[];
 }
 
-function seedCost(instance: { home: string; work: string }) {
+function seedCost(instance: { home: string; work: string }, id = '1') {
   // One assistant message of claude-opus-5-5: 1M input tokens at $4 and
   // 100k output tokens at $20 per million make $6.
   const dir = join(instance.home, '.claude', 'projects', '-work');
@@ -19,18 +43,23 @@ function seedCost(instance: { home: string; work: string }) {
   const line = {
     type: 'assistant',
     timestamp: new Date().toISOString(),
-    uuid: '00000000-0000-4000-8000-000000000001',
+    uuid: '00000000-0000-4000-8000-00000000000' + id,
     cwd: instance.work,
-    message: { role: 'assistant', id: 'msg_e2e', model: 'claude-opus-5-5', usage: { input_tokens: 1_000_000, output_tokens: 100_000 } },
+    message: {
+      role: 'assistant',
+      id: 'msg_e2e' + id,
+      model: 'claude-opus-5-5',
+      usage: { input_tokens: 1_000_000, output_tokens: 100_000 },
+    },
   };
-  writeFileSync(join(dir, '00000000-0000-4000-8000-0000000000aa.jsonl'), JSON.stringify(line) + '\n');
+  writeFileSync(join(dir, '00000000-0000-4000-8000-0000000000a' + id + '.jsonl'), JSON.stringify(line) + '\n');
 }
 
-test('AI usage prices a Claude Code log at API prices, and at the user’s own', async ({ app, instance }) => {
+test('AI usage retains recorded charges when a custom rate changes', async ({ app, instance }) => {
   seedCost(instance);
   const cost = await instance.api<Cost>('GET', '/api/p/usage/cost?days=7&tz=0');
-  const price = await instance.api<{ version: string; bundled: string }>('GET', '/api/p/pricing');
-  expect(price.version).toBe(price.bundled);
+  const price = await instance.api<{ version: string }>('GET', '/api/p/pricing');
+  expect(price.version).toHaveLength(64);
   expect(cost.priceVersion).toBe(price.version);
   expect(cost.machines.local.priceVersion).toBe(price.version);
   expect(cost.rows).toEqual([
@@ -47,14 +76,12 @@ test('AI usage prices a Claude Code log at API prices, and at the user’s own',
   await expect(panel).toContainText('Claude $6.00');
   await expect(panel).toContainText('claude-opus-5-5');
 
+  seedCost(instance, '2');
   // The user's price for the model: $1 in, $0.5 cached, $10 out → $2.
   await instance.api('PUT', '/api/settings', { key: 'pricing.prices', value: ['claude-opus-5-5 1 0.5 10'] });
-  await waitFor(async () => (await instance.api<Cost>('GET', '/api/p/usage/cost?days=7&tz=0')).rows[0]?.cost === 2, {
-    what: 'the cost at the user’s price',
-  });
-  // The panel reads the report again at once.
-  await expect(panel).toContainText('Claude $2.00');
-  await expect(panel).toContainText('Custom rates applied to claude/claude-opus-5-5');
+  const after = await instance.api<Cost>('GET', '/api/p/usage/cost?days=7&tz=0');
+  expect(after.rows).toEqual([expect.objectContaining({ cost: 8, priced: true, priceBasis: expect.arrayContaining(['exact', 'user']) })]);
+  await expect(panel).toContainText('Claude $8.00');
 });
 
 test('AI usage reads OpenCode’s database on the machine, its steps at the cost OpenCode recorded', async ({ instance }) => {
@@ -118,18 +145,20 @@ test('an unrecognized variant has a prefix warning but is absent from the diagno
 
 test.describe('offline usage', () => {
   test.use({ instanceOptions: { args: ['--offline'], settings: { 'usage.refresh': 'adaptive' } } });
-  test('a headless offline hub refuses external checks and keeps log costs visible in Electron', async ({ app, instance }) => {
+  test('a headless offline hub refuses external checks and keeps token counts and hides costs in Electron', async ({ app, instance }) => {
     seedCost(instance);
     const snapshot = await instance.api('GET', '/api/p/usage?watch=1');
     expect(snapshot).toMatchObject({ offline: true, interval: 0, polling: false, status: {} });
-    for (const path of ['/api/p/usage/refresh', '/api/m/local/p/usage/agy-read']) {
+    for (const path of ['/api/p/pricing/check', '/api/p/usage/refresh', '/api/m/local/p/usage/agy-read']) {
       const reply = await instance.fetch('POST', path);
       expect(reply.status).toBe(400);
       expect(await reply.json()).toMatchObject({ error: 'offline' });
     }
     const panel = await showPanel(app, 'AI Usage');
     await expect(panel).toContainText('Hub offline');
-    await expect(panel).toContainText('Claude $6.00');
+    await expect(panel).toContainText('Claude Unknown');
+    const costs = await instance.api<Cost>('GET', '/api/p/usage/cost?days=7&tz=0');
+    expect(costs.rows[0]).toMatchObject({ input: 1000000, output: 100000, cost: 0, priced: false });
     await expect(panel.locator('[data-action="usage.refresh"]')).toHaveAttribute('aria-disabled', 'true');
   });
 });

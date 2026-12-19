@@ -8,7 +8,8 @@ import { DEVICE_CLASSES } from '../access/types.ts';
 import type { SocketOwnerResponse } from './socket-client.ts';
 import type { Audit } from '../audit.ts';
 import type { HubIdentity } from '../devices/index.ts';
-import { failOf } from '../fail.ts';
+import type { CloudPairingWindow, RemoteCloudStatus } from '../../../packages/hub-contract/src/remote.ts';
+import { Fail, failOf } from '../fail.ts';
 
 export { callSocketOwner, type SocketOwnerResponse } from './socket-client.ts';
 
@@ -39,10 +40,35 @@ const devicesReqSchema = z.discriminatedUnion('action', [
   z.object({ op: z.literal('devices'), action: z.literal('revoke'), id: z.string().min(1).max(128) }),
 ]);
 
-const requestSchema = z.union([pairReqSchema, devicesReqSchema]);
+const windowId = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
+const cloudReqSchema = z.object({
+  op: z.literal('cloud'),
+  command: z.discriminatedUnion('action', [
+    z.strictObject({ action: z.enum(['status', 'publish', 'unpublish', 'logout', 'open']) }),
+    z.strictObject({ action: z.literal('login'), url: z.string().max(512).optional() }),
+    z.strictObject({ action: z.literal('cancelLogin'), userCode: z.string().max(64) }),
+    z.strictObject({ action: z.enum(['read', 'close']), windowId }),
+    z.strictObject({
+      action: z.literal('decide'),
+      windowId,
+      sessionId: windowId,
+      devicePubkey: z.string().min(1).max(256),
+      approve: z.boolean(),
+    }),
+  ]),
+});
+export type CloudOwnerCommand = z.output<typeof cloudReqSchema>['command'];
+export interface CloudOwnerResult {
+  cloud: RemoteCloudStatus;
+  name: string;
+  window?: CloudPairingWindow;
+}
+export type CloudOwnerHandler = (command: CloudOwnerCommand) => Promise<CloudOwnerResult>;
+const requestSchema = z.union([pairReqSchema, devicesReqSchema, cloudReqSchema]);
 export type SocketOwnerRequest = z.infer<typeof requestSchema>;
 
 export interface SocketOwnerHandlerDeps {
+  cloud?: CloudOwnerHandler;
   identity: HubIdentity;
   access: Access;
   audit: Audit;
@@ -51,8 +77,8 @@ export interface SocketOwnerHandlerDeps {
 }
 
 /** Executes a single `socket-owner` control command on a direct (non-relayed)
- * `client.sock` connection. Strictly limited to `pair` and `devices`. */
-export function handleSocketOwnerCommand(rawBytes: Uint8Array, deps: SocketOwnerHandlerDeps): SocketOwnerResponse {
+ * `client.sock` connection. Only explicit management operations are accepted. */
+export async function handleSocketOwnerCommand(rawBytes: Uint8Array, deps: SocketOwnerHandlerDeps): Promise<SocketOwnerResponse> {
   if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_SOCKET_OWNER_BYTES) {
     return { ok: false, error: 'bad_request', message: 'command payload out of bounds' };
   }
@@ -85,6 +111,10 @@ export function handleSocketOwnerCommand(rawBytes: Uint8Array, deps: SocketOwner
   const header = { ok: true, hubId: deps.identity.hubId, pubkey: deps.identity.publicKeyHex } as const;
   const { devices } = deps.access;
   try {
+    if (req.op === 'cloud') {
+      if (!deps.cloud) throw new Fail('unavailable', 503);
+      return { ...header, ...(await deps.cloud(req.command)) };
+    }
     if (req.op === 'devices' && req.action === 'list') return { ...header, devices: devices.list() };
     const pairing = req.op === 'pair';
     const { device, disconnected } = pairing ? { device: devices.register(req), disconnected: undefined } : devices.revoke(req.id);

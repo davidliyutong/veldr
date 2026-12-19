@@ -13,7 +13,7 @@ import {
   type CloudUser,
 } from '../auth/index.ts';
 import { APP_DOMAIN } from '../brand.ts';
-import { MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
+import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
 
 const ALICE_USER: CloudUser = {
   id: 'usr_alice_1',
@@ -28,6 +28,16 @@ const ALICE_USER: CloudUser = {
 };
 
 describe('QR Pairing Claim + PoP Flow & Password/MFA Cookie Auth against Cloud Contract', () => {
+  it('rejects a Cloud account that would share the local direct-pairing key', async () => {
+    const cloud = new MobileCloudClient({
+      baseUrl: 'https://cloud.example.test',
+      fetchImpl: async () => Response.json({ user: { ...ALICE_USER, id: LOCAL_ACCOUNT_ID } }),
+    });
+    await expect(cloud.getMe()).rejects.toMatchObject({ code: 'cloud_unreachable' });
+    await expect(cloud.login('alice', 'fixture')).rejects.toMatchObject({ code: 'cloud_unreachable' });
+    await expect(cloud.verifyMfa('000000')).rejects.toMatchObject({ code: 'cloud_unreachable' });
+  });
+
   it('authenticates via /api/auth/{login,mfa,me,logout}, signs PoP verifiable by cloud/src/core/crypto.ts, and pins Hub pubkey', async () => {
     const now = 1_700_000_000_000;
     const hubPubBytes = new Uint8Array(32).fill(0x2a);

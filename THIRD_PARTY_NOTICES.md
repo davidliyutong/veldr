@@ -12,6 +12,32 @@ The machine side carries herdr's agent detection rules (herdr v0.9.5, https://gi
 The hub also embeds a video encoder for Linux machines (https://github.com/davidliyutong/veldr-encoder), built from FFmpeg (LGPL-2.1-or-later), libvpx, libva, libdrm and nv-codec-headers; see licenses/encoder/ for their licenses and sources.
 The helpers built from native/ in this repository go with it: pty-holder (each machine's terminals), gpupick and the GUI helper (Linux machines; the GUI helper is a static executable built with Zig that includes parts of Zig's standard library, MIT, and Go's image/jpeg encoder ported, BSD-3-Clause, both below), and the QUIC and WebRTC transport helpers, built with Go (its runtime and standard library, BSD-3-Clause, below) and the modules listed after it.
 
+## LiteLLM model pricing data (downloaded at runtime)
+
+```text
+MIT License
+
+Copyright (c) 2023 Berri AI
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## Go (the runtime of the QUIC and WebRTC helpers; image/jpeg, adapted in the GUI helper)
 
 ```text

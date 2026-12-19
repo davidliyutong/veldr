@@ -18,6 +18,7 @@ export {
 import { apiResult, type ApiResult } from './accessApi';
 import { jsonInit } from '@host/http';
 import type {
+  CloudPairingWindow,
   CloudLoginPending,
   RemoteStatus,
   StartCloudPairResult,
@@ -30,6 +31,7 @@ export {
   CloudPairState,
   type SshSetting,
   type CloudLoginPending,
+  type CloudPairingWindow,
   type RemoteStatus,
   type StartCloudPairResult,
   type CloudPairStatusResult,
@@ -63,6 +65,24 @@ export function cancelCloudLogin(): Promise<ApiResult<{ ok: boolean }>> {
 
 export function logoutCloud(): Promise<ApiResult<{ ok: boolean }>> {
   return apiResult(`${REMOTE_CLOUD}/logout`, jsonInit('POST'));
+}
+
+const cloudWindowUrl = (id: string) => REMOTE_CLOUD + '/window/' + encodeURIComponent(id);
+
+export function openCloudWindow() {
+  return apiResult<CloudPairingWindow>(REMOTE_CLOUD + '/window', jsonInit('POST'));
+}
+
+export function readCloudWindow(id: string, signal: AbortSignal) {
+  return apiResult<CloudPairingWindow>(cloudWindowUrl(id), { signal });
+}
+
+export function decideCloudWindow(id: string, sessionId: string, devicePubkey: string, approve: boolean) {
+  return apiResult<{ ok: true }>(cloudWindowUrl(id), jsonInit('POST', { sessionId, devicePubkey, approve }));
+}
+
+export function closeCloudWindow(id: string) {
+  return apiResult<{ ok: true }>(cloudWindowUrl(id), jsonInit('DELETE'));
 }
 
 export function startCloudPair(deviceClass: DeviceClass): Promise<ApiResult<StartCloudPairResult>> {

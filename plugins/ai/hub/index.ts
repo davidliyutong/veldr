@@ -291,10 +291,22 @@ export function aiFeature(o: AiOptions): FeatureDef {
 
       ctx.service('lifecycle', async (signal) => {
         hubSignal = signal;
+        const resolvePrices = () => {
+          const active = o.pricing.active();
+          void Promise.resolve(
+            store.resolvePrices(active.enabled ? { providers: active.snapshot.providers, own: active.own } : undefined, now()),
+          ).catch(() => {});
+        };
+        const offPricing = o.pricing.onChanged(resolvePrices);
+        resolvePrices();
+        const sweep = setInterval(resolvePrices, 86400_000);
+        sweep.unref?.();
         await new Promise<void>((resolve) => {
           if (signal.aborted) return resolve();
           signal.addEventListener('abort', () => resolve(), { once: true });
         });
+        clearInterval(sweep);
+        offPricing();
         unsubSettings();
         unsubDeps?.();
         models.close();

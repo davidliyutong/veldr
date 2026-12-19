@@ -1,3 +1,4 @@
+import { lookupModelPriceEntry as modelPricing } from '../../../../backend/shared/testdata/pricing.ts';
 // OpenCode's and Antigravity's SQLite databases, made here with SQLite:
 // their steps and generations priced as the spend prices them, read again
 // when they or their write-ahead log change (a writer's commits that are
@@ -38,7 +39,7 @@ import {
   readOpenCode,
 } from '../databases.ts';
 import { NO_ANSWER, SQLiteWorker } from '../sqlworker.ts';
-import { lookupModelPriceEntry as modelPricing, selectPriceTier as tierOf, tierCost } from '../../../pricing/shared/index.ts';
+import { selectPriceTier as tierOf, tierCost } from '../../../pricing/shared/index.ts';
 import { CostScanner, type CostOptions } from '../scan.ts';
 
 import { near, rowsBy } from '../../tests/fixtures/testdata/costs.ts';
@@ -472,7 +473,7 @@ function conversation(p: string) {
       cached: 2000,
       output: 100,
       content: 100,
-      model: 'gpt-oss-120b',
+      model: 'gpt-oss-120b-medium',
       req: 'req-4',
       cascade: cid,
       last: 4,
@@ -485,7 +486,7 @@ function conversation(p: string) {
       output: 200,
       thinking: 80,
       content: 120,
-      model: 'gemini-4-hydrogen',
+      model: 'gemini-4-hydrogen-tiered-high',
       req: 'req-5',
       cascade: cid,
       last: 6,
@@ -497,6 +498,20 @@ function conversation(p: string) {
 }
 
 describe('Antigravity', () => {
+  test('keeps the original model when no complete thinking level matches', () => {
+    for (const model of [
+      'gemini-4-hydrogen',
+      'gemini-4-hydrogen-tiered',
+      'gemini-4-hydrogen-tiered-higher',
+      'gemini-4-hydrogen-tiered-unknown-high',
+      'gemini-4-hydrogen-tiered-high-preview',
+      'gemini-4-hydrogen-sonar',
+      'gemini-4-argon-trial',
+    ]) {
+      expect(parseGen(genBlob({ model, prompt: 1 }))?.model).toBe(model);
+    }
+  });
+
   test('protobuf: usage, model, request, steps; trajectory and step times; malformed input never fails', () => {
     const steps = Uint8Array.from([...varint(7), ...varint(8)]);
     const f1 = cat(
@@ -592,6 +607,7 @@ describe('Antigravity', () => {
       expect(fl).toMatchObject({ output: 300, reasoning: 120 });
       expect(near(fl.cost, (4000 * 0.75 + 8000 * 0.075 + 300 * 3.75) / 1e6)).toBe(true);
       const hyd = rows['antigravity|gemini-4-hydrogen|my app']!;
+      expect(hyd).toMatchObject({ priced: true, requests: 1 });
       expect(near(hyd.cost, (3000 * 1.5 + 20000 * 0.075 + 200 * 7.5) / 1e6)).toBe(true);
       expect(rows['antigravity|gpt-oss-120b|my app']).toMatchObject({
         requests: 1,

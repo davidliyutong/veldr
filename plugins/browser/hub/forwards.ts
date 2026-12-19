@@ -27,6 +27,7 @@
 // becomes an auto forward, which is never kept: it ends when unused.
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import type { ForwardTargetStream as Dialed } from '../../../backend/kernel/hublink/forward.ts';
+import { pipeSocket } from '../../../backend/shared/proto/socketPipe.ts';
 import { formatRFC3339 } from '../../../backend/shared/lib/times.ts';
 import type { Logger } from '../../../backend/shared/lib/log.ts';
 import { inUse, other } from '../../../backend/shared/host/loopback.ts';
@@ -179,7 +180,7 @@ export interface Listening {
 /** Listens on host and port, a loopback address, with a server of its own. */
 function listenOn(host: string, port: number): Promise<Server> {
   return new Promise((resolve, reject) => {
-    const s = createServer({ pauseOnConnect: false });
+    const s = createServer({ allowHalfOpen: true });
     s.once('error', reject);
     s.listen({ host, port, ipv6Only: host.includes(':'), exclusive: true }, () => {
       s.off('error', reject);
@@ -828,7 +829,7 @@ export class Forwards {
   }
 
   /** Connects sock to the forward's port on its machine and copies both
-   * ways until either side ends, or the forward does. */
+   * ways until both directions finish, or the forward does. */
   private async carry(f: Entry, sock: Socket): Promise<void> {
     let d: Dialed;
     try {
@@ -838,13 +839,6 @@ export class Forwards {
       return;
     }
     if (sock.destroyed) return d.close();
-    let done = false;
-    const end = () => {
-      if (done) return;
-      done = true;
-      sock.destroy();
-      d.close();
-    };
     // Bytes carried are a use of the forward, noted at most every
     // useEveryMs: a clock reading and a comparison for a chunk.
     const every = this.o.useEveryMs ?? 1000;
@@ -852,12 +846,7 @@ export class Forwards {
       const now = this.now();
       if (now - f.used >= every) f.used = now;
     };
-    for (const s of [sock, d.readable, d.writable]) s.on('error', end).once('close', end);
-    sock.once('end', end);
-    d.readable.once('end', end);
-    sock.on('data', note);
-    d.readable.on('data', note);
-    sock.pipe(d.writable, { end: false });
-    d.readable.pipe(sock, { end: false });
+    await pipeSocket(sock, d.readable, d.writable, note);
+    d.close();
   }
 }

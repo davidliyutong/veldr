@@ -163,7 +163,7 @@ describe('changes', () => {
     expect(await f.code('rename', { path: `${d}/nope`, to: `${d}/x` })).toBe('not_found');
     // Folders with their parents; a file in the way is exists.
     expect((await f.act('mkdirs', { paths: [`${d}/x/y`, `${d}/x`] })).paths).toEqual([`${d}/x/y`, `${d}/x`]);
-    expect(await f.code('mkdirs', { paths: [`${d}/c.txt/z`] })).toBe('exists');
+    expect((await f.act('mkdirs', { paths: [`${d}/c.txt/z`] })).failed).toEqual({ [`${d}/c.txt/z`]: 'exists' });
   });
 
   test('copies get new names beside their source; a move replaces nothing; links are copied as links', async () => {

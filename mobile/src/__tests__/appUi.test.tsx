@@ -577,6 +577,8 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
       document.body.querySelector<HTMLButtonElement>('button.primary.danger')!.click();
       await Promise.resolve();
     });
+    await until(() => !!button(document.body, t('hubs.forgetLocal')));
+    await act(async () => button(document.body, t('hubs.forgetLocal'))!.click());
     await until(() => useMobileStore.getState().pairings.length === 1);
     expect(useTerminalPreviewState.getState().panes[hub1Form]).toBeUndefined();
     const stored = Object.keys(JSON.parse(storage.get(TERMINAL_PREVIEW_STORAGE_KEY) ?? '{}') as object);
@@ -587,6 +589,74 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     await flushAct();
     expect(inputHistory(terminalComposerId('local', 't1'))).toEqual([]);
     expect(draftOf(chat()).text).toBe('');
+  });
+
+  it('pairs from the Cloud directory only after local fingerprint confirmation, and withdraws cancelled claims', async () => {
+    useFakeClock();
+    const hubId = 'hub_new',
+      hubPubkey = publicKey(0x55),
+      expiresAt = Date.now() + 300000;
+    const hub = { hubId, name: 'Remote Lab', hubPubkey, online: true, published: true, endpoints: [] };
+    let claim: { devicePubkey: string; pushPubkey: string };
+    let withdrawn = 0,
+      polls = 0;
+    const session = { id: 'pair_1', hubId, hubPubkey, accountId: DEV_USER.id, challenge: 'challenge', directoryWindow: 'win', expiresAt };
+    const cloud = cloudClient((url, method, init) => {
+      if (url.endsWith('/api/auth/me')) return Response.json({ user: DEV_USER });
+      if (url.endsWith('/v1/directory/hubs')) return Response.json({ hubs: [hub] });
+      if (url.endsWith('/v1/pairing/sessions')) {
+        expect(JSON.parse(String(init.body))).toEqual({ hubId, directory: true });
+        return Response.json({
+          qrPayload: { v: 1, hubId, hubPubkey, credential: 'cred', challenge: 'challenge', sessionId: session.id, expiresAt },
+          session: { ...session, status: 'open' },
+        });
+      }
+      if (url.endsWith('/pair_1/claim')) {
+        claim = JSON.parse(String(init.body));
+        return Response.json({ session: { ...session, status: 'claimed' } });
+      }
+      if (url.endsWith('/pair_1')) {
+        if (method === 'DELETE') {
+          withdrawn++;
+          return Response.json({ ok: true });
+        }
+        polls++;
+        return Response.json({
+          session: {
+            ...session,
+            status: 'confirmed',
+            claimedPopVerified: true,
+            claimedDeviceClass: 'mobile',
+            claimedDevicePubkey: claim.devicePubkey,
+            claimedPushPubkey: claim.pushPubkey,
+            confirmedDeviceId: 'device_1',
+          },
+        });
+      }
+      return notFound();
+    });
+    const { store, root } = await renderSignedOut({ cloud, autoConnect: false }, at());
+    await until(() => !!button(root, t('home.cloudPairAction')));
+    expect(button(root, t('home.codePairAction'))).not.toBeNull();
+    await act(async () => button(root, t('home.cloudPairAction'))!.click());
+    await until(() => !!row(root, 'published:' + hubId));
+    await openRow(root, 'published:' + hubId);
+    expect(root.querySelector('#mobile-qr-payload')).toBeNull();
+    const request = async () => {
+      await act(async () => button(root, t('pair.request'))!.click());
+      await until(() => !!button(root, t('pair.match')));
+      expect(root.textContent).toContain(keyFingerprint(base64UrlDecode(hubPubkey)));
+      expect(root.textContent).toContain(keyFingerprint(base64UrlDecode(claim.devicePubkey)));
+      expect(polls).toBe(0);
+      expect(await store.getPairing(DEV_USER.id, hubId)).toBeUndefined();
+    };
+    await request();
+    await act(async () => button(root, t('dialog.cancel'))!.click());
+    await until(() => withdrawn === 1);
+    await request();
+    await act(async () => button(root, t('pair.match'))!.click());
+    await until(() => !!button(root, t('pair.done')));
+    expect(await store.getPairing(DEV_USER.id, hubId)).toMatchObject({ hubPubkey, deviceId: 'device_1', cloudPairingId: 'pair_1' });
   });
 
   it('polls QR pairing confirmation in UI until confirmed and pins the Hub public key', async () => {
@@ -1098,7 +1168,7 @@ describe('pairing by code, without a cloud account', () => {
     await act(async () => {
       (row(container, 'published:hub_unpaired')!.querySelector('.ui-row-main') as HTMLButtonElement).click();
     });
-    expect(useMobileStore.getState().nav.at(-1)).toEqual({ page: 'menu', menu: 'pair' });
+    expect(useMobileStore.getState().nav.at(-1)).toEqual({ page: 'menu', menu: 'pair', hubId: 'hub_unpaired' });
 
     // On HubPage, tapping the pinned key fingerprint row copies it and shows feedback.
     let copied = '';

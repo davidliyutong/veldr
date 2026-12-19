@@ -8,7 +8,7 @@ const UTF8_DECODER = new TextDecoder('utf-8', { ignoreBOM: true });
 
 export const HUBLINK_PROLOGUE = UTF8_ENCODER.encode('hublink/1');
 export const HUBLINK_PROTO_VERSION = 1;
-export const HUBLINK_API_VERSION = 4;
+export const HUBLINK_API_VERSION = 5;
 /** The hub preserves file digests and staged modes through node dispatch. */
 export const SAVE_PRECONDITIONS_CAPABILITY = 'save.preconditions';
 
@@ -59,14 +59,21 @@ export interface HelloReject {
 export type HelloReply = HelloAccept | HelloReject;
 
 export class HublinkHandshakeError extends Error {
+  readonly transportLost: boolean;
   readonly code: HandshakeErrorCode;
   readonly peerProto?: VersionRange;
   readonly peerApi?: VersionRange;
   readonly peerBuild?: string;
 
-  constructor(code: HandshakeErrorCode, message: string, peer?: { proto?: VersionRange; api?: VersionRange; build?: string }) {
+  constructor(
+    code: HandshakeErrorCode,
+    message: string,
+    peer?: { proto?: VersionRange; api?: VersionRange; build?: string },
+    transportLost = false,
+  ) {
     super(message);
     this.name = 'HublinkHandshakeError';
+    this.transportLost = transportLost;
     this.code = code;
     this.peerProto = peer?.proto;
     this.peerApi = peer?.api;

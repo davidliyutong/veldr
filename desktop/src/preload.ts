@@ -286,6 +286,7 @@ const shared = {
   hubs: {
     list: () => invokeVoid('hubs.list'),
     pairSsh: (args: EndpointParams<'hubs.pairSsh'>) => invokeValidated('hubs.pairSsh', args),
+    cloud: (args: EndpointParams<'hubs.cloud'>) => invokeValidated('hubs.cloud', args),
     pairOffer: (args: EndpointParams<'hubs.pairOffer'>) => invokeValidated('hubs.pairOffer', args),
     cancelPair: () => invokeVoid('hubs.cancelPair'),
     onPairProgress: (fn: (p: EndpointParams<'hubs.pairProgress'>) => void) => listenEndpoint('hubs.pairProgress', fn),

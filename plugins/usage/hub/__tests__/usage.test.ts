@@ -317,7 +317,7 @@ test('the spend at the user’s prices', async () => {
   expect(got).toEqual([undefined, { 'grok-5': { inputMax: null, input: 3, cached: 0.75, output: 9 } }]);
 });
 
-test('offline fallback under changed prices preserves token counts without reusing the previous amounts', async () => {
+test('a disconnected machine retains its recorded charges after a price edit', async () => {
   const pricing = fakePricing();
   const t = testUsage({ pricing, ready: ['box'], known: ['box'], now: Date.UTC(2026, 10, 16, 12) });
   t.f.cost = () =>
@@ -331,13 +331,13 @@ test('offline fallback under changed prices preserves token counts without reusi
   t.env.ready = [];
   pricing.setLines(['grok-5 3 0.75 9']);
   const rep = (await t.report(7, 0)).rep;
-  expect(rep.rows[0]).toMatchObject({ input: 1000, cost: 0, priced: false });
-  expect(rep.recent[0]).toMatchObject({ tokens: 1000, cost: 0, priced: false });
-  expect(rep.machines.box?.unpriced).toEqual(['grok/grok-5']);
+  expect(rep.rows[0]).toMatchObject({ input: 1000, cost: 17, priced: true });
+  expect(rep.recent[0]).toMatchObject({ tokens: 1000, cost: 17, priced: true });
+  expect(rep.machines.box?.unpriced).toBeUndefined();
   expect(first.rows[0]?.cost).toBe(17);
 });
 
-test('disabled pricing omits price metadata and preserves offline token counts with unpriced zero cost', async () => {
+test('disabled pricing preserves prior charges and omits current price metadata', async () => {
   const pricing = fakePricing();
   const t = testUsage({ pricing, ready: ['box'], known: ['box'], now: Date.UTC(2026, 10, 16, 12) });
   const paramsSeen: CostParams[] = [];
@@ -358,11 +358,11 @@ test('disabled pricing omits price metadata and preserves offline token counts w
   expect(live.priceRevision).toBeUndefined();
   expect(paramsSeen.at(-1)?.pricingDisabled).toBe(true);
   expect(paramsSeen.at(-1)?.prices).toBeUndefined();
-  expect(live.rows[0]).toMatchObject({ input: 1000, output: 200, requests: 2, cost: 0, priced: false });
-  expect(live.recent[0]).toMatchObject({ tokens: 1200, requests: 2, cost: 0, priced: false });
+  expect(live.rows[0]).toMatchObject({ input: 1000, output: 200, requests: 2, cost: 17, priced: true });
+  expect(live.recent[0]).toMatchObject({ tokens: 1200, requests: 2, cost: 17, priced: true });
   t.env.ready = [];
   const offlineRep = (await t.report(7, 0)).rep;
-  expect(offlineRep.rows[0]).toMatchObject({ input: 1000, output: 200, requests: 2, cost: 0, priced: false });
+  expect(offlineRep.rows[0]).toMatchObject({ input: 1000, output: 200, requests: 2, cost: 17, priced: true });
 });
 
 test('settings', () => {
@@ -817,7 +817,7 @@ test('the spend of machines not connected', async () => {
   t.clock.now += COST_FRESH + 1000;
   await t.poll();
   const r2 = (await t.report(30, 0)).rep;
-  expect([r2.rows.length, r2.machines.box]).toEqual([3, { files: 2 }]);
+  expect([r2.rows.length, r2.machines.box?.files]).toEqual([3, 2]);
   // A narrower range and a provider off filter its rows without asking it.
   expect((await t.report(7, 0)).rep.rows).toHaveLength(2);
   t.st.set('usage.providers.codex', '', false);
@@ -853,7 +853,7 @@ test('disabled hosts emit disabled status instead of error or account issues', a
     });
   };
   await t.poll();
-  expect((await t.report(30, 0)).rep.machines.box).toEqual({ files: 2, failed: ['claude:read'] });
+  expect((await t.report(30, 0)).rep.machines.box).toMatchObject({ files: 2, failed: ['claude:read'] });
   // Box fails once while enabled -> issue recorded on account.
   failBox = true;
   t.clock.now += HOUR;
@@ -867,7 +867,7 @@ test('disabled hosts emit disabled status instead of error or account issues', a
   expect(find(t.snap(), 'claude:c1')?.issues).toBeUndefined();
   const rep = (await t.report(30, 0)).rep;
   expect(rep.rows).toHaveLength(2);
-  expect(rep.machines.box).toEqual({ files: 2, disabled: true });
+  expect(rep.machines.box).toMatchObject({ files: 2, disabled: true });
   // Even if box is still transiently in ready when a scan/poll races with disable, no error is emitted.
   t.env.ready = ['local', 'box'];
   t.clock.now += COST_FRESH + 1000;
@@ -875,7 +875,7 @@ test('disabled hosts emit disabled status instead of error or account issues', a
   expect(t.snap().machines.box?.status).toBe('disabled');
   expect(find(t.snap(), 'claude:c1')?.issues).toBeUndefined();
   const rep2 = (await t.report(30, 0)).rep;
-  expect(rep2.machines.box).toEqual({ files: 2, disabled: true });
+  expect(rep2.machines.box).toMatchObject({ files: 2, disabled: true });
 });
 
 // Switching accounts on a machine evicts the prior account immediately for
@@ -1119,7 +1119,7 @@ test('Spend.report does not cache stale pre-disable state when invalidated mid-f
 
   // Next report must not serve the stale pre-disable report from Spend's cache.
   const fresh = (await t.report(30, 0)).rep;
-  expect(fresh.machines.local).toEqual({ files: 1, disabled: true });
+  expect(fresh.machines.local).toMatchObject({ files: 1, disabled: true });
 });
 
 // Lazy macOS Keychain gating: claudeKeychain is omitted during unattended

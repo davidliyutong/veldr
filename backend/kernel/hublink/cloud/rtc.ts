@@ -1,6 +1,7 @@
 // Lazy Go/Pion WebRTC answerer bridge: binary resolution, TURN refresh,
 // incoming SDP offer / ICE restart renegotiation, ICE buffering, and handoff
 // of opened `rtc` Transports straight into HublinkServer for Noise IK.
+import { buildIceServers } from '#shared/cloud/ice.ts';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
@@ -12,7 +13,7 @@ import type { RtcIceCandidate, RtcIceServer } from '#shared/proto/hublink-transp
 import { isLoopbackCloudUrl } from '../listen.ts';
 import { RemoteErrorCode } from '../remote-types.ts';
 import type { HublinkServer } from '../server.ts';
-import type { CloudHttpClient } from './http.ts';
+import type { CloudHttpClient } from '#shared/cloud/http.ts';
 import {
   MAX_PENDING_ICE,
   MAX_RTC_SESSIONS,
@@ -398,28 +399,7 @@ export class CloudRtcBridge {
         // Use previously issued TURN credentials if refresh fails.
       }
     }
-    const servers: RtcIceServer[] = [];
-    if (this.lastTurn && this.lastTurn.urls.length > 0) {
-      const stunUrls: string[] = [];
-      const turnUrls: string[] = [];
-      const seen = new Set<string>();
-      for (const raw of this.lastTurn.urls) {
-        const u = raw.trim();
-        if (!u || seen.has(u)) continue;
-        seen.add(u);
-        if (/^stuns?:/i.test(u)) stunUrls.push(u);
-        else if (/^turns?:/i.test(u)) turnUrls.push(u);
-      }
-      if (stunUrls.length > 0) {
-        servers.push({ urls: stunUrls });
-      }
-      const username = this.lastTurn.username.trim();
-      const credential = this.lastTurn.credential.trim();
-      if (turnUrls.length > 0 && username && credential) {
-        servers.push({ urls: turnUrls, username, credential });
-      }
-    }
-    return servers;
+    return this.lastTurn ? buildIceServers(undefined, this.lastTurn) : [];
   }
 
   /** Ends a peer whose connection stays `failed` for the grace; one that

@@ -1,3 +1,4 @@
+import { fixturePricing } from '../../../../backend/shared/testdata/pricing.ts';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -37,8 +38,8 @@ import { AiStore, MemoryAiStore } from '../store.ts';
 import { WorkerAiStore } from '../store-worker.ts';
 import { AI_PURPOSES, AI_TEXT_TASKS } from '../../shared/settings.ts';
 import { quoteAiCost, type ActivePricing, type PricingService } from '../../../pricing/hub/index.ts';
-import { bundledPricing, pricingKey } from '../../../pricing/shared/index.ts';
-import { verifyPricing } from '../../../pricing/shared/signed.ts';
+import { pricingKey } from '../../../pricing/shared/index.ts';
+
 import { providerEditPath } from '../../../providers/shared/contract.ts';
 import { providersFeature } from '../../../providers/hub/index.ts';
 import { MemoryModelCache } from '../../../providers/hub/modelcache.ts';
@@ -124,17 +125,18 @@ function refreshModels(h: ReturnType<typeof makeAiHub>, kind: string) {
 }
 
 const makePricingService = (getActive: () => ActivePricing): PricingService => ({
+  scope: () => '00000000-0000-4000-8000-000000000001',
   enabled: () => getActive().enabled,
   active: getActive,
   aiCost: (provider, model, inputTokens, outputTokens) => quoteAiCost(getActive(), provider, model, inputTokens, outputTokens),
   onChanged: () => () => {},
 });
 
-const defaultBundledActive: ActivePricing = {
+const defaultActive: ActivePricing = {
   enabled: true,
-  snapshot: bundledPricing,
-  ...pricingKey(bundledPricing),
-  version: bundledPricing.version,
+  snapshot: fixturePricing,
+  ...pricingKey(fixturePricing),
+  version: fixturePricing.version,
 };
 
 function makeAiHub(o: {
@@ -149,7 +151,7 @@ function makeAiHub(o: {
   const useStubRuntime = !o.ai?.runtime && !o.ai?.runtimeCacheDir && o.ai?.runtimeDir === undefined;
   const feature = aiFeature({
     store: new MemoryAiStore(),
-    pricing: makePricingService(() => defaultBundledActive),
+    pricing: makePricingService(() => defaultActive),
     ...(useStubRuntime ? { runtime: makeStubRuntime() } : {}),
     ...o.ai,
     registry: providers.registry,
@@ -455,10 +457,10 @@ describe('AI feature routes & security guardrails', () => {
     }
   });
 
-  test('each AI request retains the price publication from its start even if the rate changes before the reply', async () => {
-    const { price, keys, start } = await import('../../../../backend/shared/testdata/pricing.ts');
-    const first = verifyPricing(price(1), keys, start).snapshot;
-    const second = verifyPricing(price(2, 12), keys, start).snapshot;
+  test('each AI request retains the price snapshot from its start even if the rate changes before the reply', async () => {
+    const { price } = await import('../../../../backend/shared/testdata/pricing.ts');
+    const first = price();
+    const second = price(12);
     let active = first;
     const h = makeAiHub({
       keys: { openai: 'fixture' },
@@ -499,11 +501,19 @@ describe('AI feature routes & security guardrails', () => {
 
   test('records tokens with missing_price when pricing is disabled and applies custom user prices when enabled', async () => {
     let pricingState: ActivePricing = { enabled: false, key: 'disabled', version: '', revision: '' };
+    let changed = () => {};
+    const service = makePricingService(() => pricingState);
+    service.onChanged = (fn) => {
+      changed = fn;
+      return () => {
+        changed = () => {};
+      };
+    };
     const h = makeAiHub({
       keys: { openai: 'fixture' },
       settings: { 'purpose.ai.explain': 'openai/custom-test-model' },
       ai: {
-        pricing: makePricingService(() => pricingState),
+        pricing: service,
         fetch: async () =>
           Response.json({
             model: 'custom-test-model',
@@ -534,12 +544,15 @@ describe('AI feature routes & security guardrails', () => {
       // With pricing enabled and custom user prices: run uses active.own rates (100 * 20 + 50 * 40 = 4000 micros).
       pricingState = {
         enabled: true,
-        snapshot: bundledPricing,
+        snapshot: fixturePricing,
         own: { 'custom-test-model': { inputMax: null, input: 20, cached: 0, output: 40 } },
-        key: `${bundledPricing.version}"own-test"`,
-        version: bundledPricing.version,
+        key: `${fixturePricing.version}"own-test"`,
+        version: fixturePricing.version,
         revision: 'rev-own-test',
       };
+      const originalRevision = pricingKey(fixturePricing, pricingState.own).revision;
+      pricingState = { ...pricingState, revision: originalRevision };
+      changed();
       const customRes = await h.request('POST', '/api/p/ai/run', {
         body: JSON.stringify({ task: 'explain', text: 'custom pricing', language: 'en' }),
       });
@@ -551,23 +564,21 @@ describe('AI feature routes & security guardrails', () => {
           requests: 2,
           inputTokens: 200,
           outputTokens: 100,
-          costUsdMicros: 4000,
-          costs: expect.arrayContaining([
-            { status: 'missing_price', version: '', requests: 1, costUsdMicros: 0 },
-            { status: 'estimated', version: 'rev-own-test', requests: 1, costUsdMicros: 4000 },
-          ]),
+          costUsdMicros: 8000,
+          costs: expect.arrayContaining([{ status: 'estimated', version: originalRevision, requests: 2, costUsdMicros: 8000 }]),
         },
       });
 
       // Updating custom rates records a separate row under the new revision instead of merging into rev-own-test.
       pricingState = {
         enabled: true,
-        snapshot: bundledPricing,
+        snapshot: fixturePricing,
         own: { 'custom-test-model': { inputMax: null, input: 30, cached: 0, output: 60 } },
-        key: `${bundledPricing.version}"own-test-2"`,
-        version: bundledPricing.version,
+        key: `${fixturePricing.version}"own-test-2"`,
+        version: fixturePricing.version,
         revision: 'rev-own-test-2',
       };
+      changed();
       const customRes2 = await h.request('POST', '/api/p/ai/run', {
         body: JSON.stringify({ task: 'explain', text: 'custom pricing updated', language: 'en' }),
       });
@@ -579,13 +590,16 @@ describe('AI feature routes & security guardrails', () => {
           requests: 3,
           inputTokens: 300,
           outputTokens: 150,
-          costUsdMicros: 10000,
+          costUsdMicros: 14000,
           costs: expect.arrayContaining([
-            { status: 'missing_price', version: '', requests: 1, costUsdMicros: 0 },
-            { status: 'estimated', version: 'rev-own-test', requests: 1, costUsdMicros: 4000 },
+            { status: 'estimated', version: originalRevision, requests: 2, costUsdMicros: 8000 },
             { status: 'estimated', version: 'rev-own-test-2', requests: 1, costUsdMicros: 6000 },
           ]),
         },
+      });
+      pricingState = { enabled: false, key: 'hidden', version: '', revision: '' };
+      expect(await (await h.request('GET', '/api/p/ai/usage?range=all')).json()).toMatchObject({
+        totals: { requests: 3, inputTokens: 300, costUsdMicros: 0, costs: [{ status: 'missing_price' }] },
       });
     } finally {
       await h.close();

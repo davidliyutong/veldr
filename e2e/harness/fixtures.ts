@@ -67,7 +67,13 @@ interface WorkerFixtures {
 interface TestFixtures {
   instance: Instance;
   /** What the instance fixture launches with (test.use). */
-  instanceOptions: { settings?: Record<string, unknown>; codeServerSeed?: string; args?: readonly string[]; executable?: string };
+  instanceOptions: {
+    settings?: Record<string, unknown>;
+    codeServerSeed?: string;
+    args?: readonly string[];
+    prepare?: (instance: Instance) => void;
+    executable?: string;
+  };
   term: TermClient;
   /** Options controlling the Electron remote-mode `app` / `remoteClient` fixture. */
   appOptions: AppOptions;

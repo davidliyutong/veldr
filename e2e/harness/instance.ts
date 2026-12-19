@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 // One isolated headless Hub backend instance for a test, listening ONLY on its
 // `client.sock` (no TCP listener, no `--listen`, no `--local-only`): a home of
 // its own (home.ts: instance name, settings, environment, nothing of the
@@ -161,10 +162,17 @@ export class Instance {
 
   /** Starts a headless hub on a new instance and waits until its terminal core runs. */
   static async start(
-    options: { settings?: Record<string, unknown>; codeServerSeed?: string; args?: readonly string[]; executable?: string } = {},
+    options: {
+      settings?: Record<string, unknown>;
+      codeServerSeed?: string;
+      args?: readonly string[];
+      prepare?: (instance: Instance) => void;
+      executable?: string;
+    } = {},
   ): Promise<Instance> {
     const inst = new Instance(undefined, options);
     try {
+      options.prepare?.(inst);
       await inst.launch(options.executable);
       await inst.ready();
     } catch (e) {
@@ -239,7 +247,7 @@ export class Instance {
     const st = await this.api<{ values?: Record<string, { value?: unknown }> }>('GET', '/api/settings');
     for (const [k, v] of Object.entries(this.h.settings)) {
       const got = st.values?.[k]?.value;
-      if (got !== v) throw new Error(`setting ${k} is ${JSON.stringify(got)}, not ${JSON.stringify(v)}`);
+      if (!isDeepStrictEqual(got, v)) throw new Error(`setting ${k} is ${JSON.stringify(got)}, not ${JSON.stringify(v)}`);
     }
     await waitFor(async () => (await this.machine()).status === 'ready', { what: 'the local machine to connect', timeout: 20_000 });
     await this.api('POST', '/api/m/local/hc/start');

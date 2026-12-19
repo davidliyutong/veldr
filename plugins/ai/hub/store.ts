@@ -13,7 +13,7 @@ import type {
 export type { CacheSummary };
 import { lstatSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
-import type { CostStatus } from '../../pricing/shared/index.ts';
+import { createPricing, estimateAiCost, type PricingSnapshot, type UserPrice, type CostStatus } from '../../pricing/shared/index.ts';
 import { Fail } from '../../../backend/kernel/fail.ts';
 import { DEFAULT_BUSY_TIMEOUT, exists, hubDBBeside, NewerError, openSharedFeature, type DB } from '../../../backend/shared/store/index.ts';
 import type { ClearCacheRequest, UsageRange } from '../protocol.ts';
@@ -138,6 +138,7 @@ const MIGRATIONS = [
 	INSERT INTO ai_usage_daily(day,task,provider,model,requests,ok_count,error_count,cancel_count,cache_hits,input_tokens,output_tokens,audio_ms,duration_ms,cost_usd_micros)
     SELECT day,task,provider,model,requests,ok_count,error_count,cancel_count,cache_hits,input_tokens,output_tokens,audio_ms,duration_ms,cost_usd_micros FROM ai_usage_prior;
 	DROP TABLE ai_usage_prior;`,
+  `CREATE TABLE ai_pending_prices(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, delta TEXT NOT NULL);`,
 ];
 
 /** The AI store's schema version (its feature version in store_features). */
@@ -171,7 +172,20 @@ export function aiHubDBFile(settingsFile: string): string {
   return hubDBBeside(settingsFile, 'settings');
 }
 
+export type PendingRates = { providers: PricingSnapshot['providers']; own?: Readonly<Record<string, UserPrice>> };
+function backfill(rates: PendingRates) {
+  const snapshot = createPricing(rates.providers);
+  return (d: UsageDelta) => {
+    const result = estimateAiCost(snapshot, rates.own, d.pending!.provider, d.model, d.inputTokens, d.outputTokens);
+    if (result.costStatus !== 'estimated' && result.costStatus !== 'free') return;
+    const remove = { ...d, pending: undefined };
+    for (const k of ['requests', 'ok', 'error', 'cancel', 'cacheHits', 'inputTokens', 'outputTokens', 'audioMs', 'durationMs'] as const)
+      remove[k] = -(d[k] ?? 0);
+    return [remove, { ...d, ...result, pending: undefined }];
+  };
+}
 export interface UsageDelta {
+  pending?: { provider: string; at: number };
   day: string; // YYYY-MM-DD (UTC)
   task: string;
   provider: string;
@@ -254,6 +268,7 @@ export interface CounterRow {
 export interface AiPersistence {
   readonly file: string;
   recordUsage(delta: UsageDelta): void | Promise<void>;
+  resolvePrices(rates: PendingRates | undefined, now: number): void | Promise<void>;
   addCounters(delta: CounterDelta): void | Promise<void>;
   queryCounters(range: UsageRange, nowMs?: number): CounterRow[] | Promise<CounterRow[]>;
   queryUsage(range: UsageRange, nowMs?: number): UsageSummary | Promise<UsageSummary>;
@@ -542,8 +557,33 @@ export class AiStore implements AiPersistence {
     this.use((db, writable) => {
       if (!writable) return;
       db.update(() => {
-        db.run(
-          `INSERT INTO ai_usage_daily (
+        if (delta.pending && delta.costStatus === 'missing_price')
+          db.run('INSERT INTO ai_pending_prices(at,delta) VALUES(?,?)', delta.pending.at, JSON.stringify(delta));
+        this.addUsage(db, delta);
+      });
+    });
+  }
+  resolvePrices(rates: PendingRates | undefined, now: number) {
+    if (this.readOnly) return;
+    this.use((db, writable) => {
+      if (!writable) return;
+      db.update(() => {
+        db.run('DELETE FROM ai_pending_prices WHERE at<=?', now - 90 * 86400_000);
+        if (!rates) return;
+        const quote = backfill(rates);
+        for (const row of db.all<{ id: number; delta: string }>('SELECT id,delta FROM ai_pending_prices')) {
+          const changes = quote(JSON.parse(row.delta));
+          if (!changes) continue;
+          for (const d of changes) this.addUsage(db, d);
+          db.run('DELETE FROM ai_pending_prices WHERE id=?', row.id);
+        }
+        db.run("DELETE FROM ai_usage_daily WHERE requests=0 AND cost_status='missing_price'");
+      });
+    });
+  }
+  private addUsage(db: DB, delta: UsageDelta) {
+    db.run(
+      `INSERT INTO ai_usage_daily (
             day, task, provider, model,
             requests, ok_count, error_count, cancel_count, cache_hits,
             input_tokens, output_tokens, audio_ms, duration_ms, cost_usd_micros,cost_status,price_version
@@ -559,27 +599,24 @@ export class AiStore implements AiPersistence {
             audio_ms = audio_ms + excluded.audio_ms,
             duration_ms = duration_ms + excluded.duration_ms,
             cost_usd_micros = cost_usd_micros + excluded.cost_usd_micros`,
-          delta.day,
-          delta.task,
-          delta.provider,
-          delta.model,
-          delta.requests ?? 0,
-          delta.ok ?? 0,
-          delta.error ?? 0,
-          delta.cancel ?? 0,
-          delta.cacheHits ?? 0,
-          delta.inputTokens ?? 0,
-          delta.outputTokens ?? 0,
-          delta.audioMs ?? 0,
-          delta.durationMs ?? 0,
-          delta.costUsdMicros ?? 0,
-          delta.costStatus ?? 'legacy',
-          delta.priceVersion ?? '',
-        );
-      });
-    });
+      delta.day,
+      delta.task,
+      delta.provider,
+      delta.model,
+      delta.requests ?? 0,
+      delta.ok ?? 0,
+      delta.error ?? 0,
+      delta.cancel ?? 0,
+      delta.cacheHits ?? 0,
+      delta.inputTokens ?? 0,
+      delta.outputTokens ?? 0,
+      delta.audioMs ?? 0,
+      delta.durationMs ?? 0,
+      delta.costUsdMicros ?? 0,
+      delta.costStatus ?? 'legacy',
+      delta.priceVersion ?? '',
+    );
   }
-
   addCounters(delta: CounterDelta): void {
     if (this.readOnly) return;
     const entries = Object.entries(delta.counters).filter(([, v]) => Number.isFinite(v) && v !== 0);
@@ -903,8 +940,20 @@ export class MemoryAiStore implements AiPersistence {
     this.readOnly = Boolean(limits.readOnly);
   }
 
+  private pending: UsageDelta[] = [];
+  resolvePrices(rates: PendingRates | undefined, now: number) {
+    const quote = rates && backfill(rates);
+    this.pending = this.pending.filter((d) => {
+      if (d.pending!.at <= now - 90 * 86400_000) return false;
+      const changes = quote?.(d);
+      if (!changes) return true;
+      for (const change of changes) this.recordUsage(change);
+      return false;
+    });
+  }
   recordUsage(delta: UsageDelta): void {
     if (this.readOnly) return;
+    if (delta.pending && delta.costStatus === 'missing_price') this.pending.push(delta);
     const cost_status = delta.costStatus ?? 'legacy',
       price_version = delta.priceVersion ?? '';
     const k = JSON.stringify([delta.day, delta.task, delta.provider, delta.model, cost_status, price_version]);
@@ -936,7 +985,8 @@ export class MemoryAiStore implements AiPersistence {
     cur.audio_ms += delta.audioMs ?? 0;
     cur.duration_ms += delta.durationMs ?? 0;
     cur.cost_usd_micros += delta.costUsdMicros ?? 0;
-    this.usage.set(k, cur);
+    if (!cur.requests && cost_status === 'missing_price') this.usage.delete(k);
+    else this.usage.set(k, cur);
   }
 
   queryUsage(range: UsageRange, nowMs = Date.now()): UsageSummary {

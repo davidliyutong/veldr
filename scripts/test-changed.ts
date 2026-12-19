@@ -364,10 +364,6 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
       }
     }
 
-    if (changedSet.has('.github/workflows/pricecheck.yml') || changedSet.has('.github/workflows/price-health.yml')) {
-      if (existing('plugins/pricing/scripts/__tests__/pricecheck.test.ts'))
-        backendExtraTests.add('plugins/pricing/scripts/__tests__/pricecheck.test.ts');
-    }
     if (changedFiles.some(isExternalSourcesNonTsInput) && existing('backend/scripts/external-sources.test.ts')) {
       backendExtraTests.add('backend/scripts/external-sources.test.ts');
     }

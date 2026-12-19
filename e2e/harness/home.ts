@@ -127,6 +127,10 @@ export class TestHome {
       await new Promise((r) => setTimeout(r, 200));
       left = processesOf(this.dir);
     }
+    const details = left.map(({ pid, command }) => {
+      const age = spawnSync('ps', ['-p', String(pid), '-o', 'etime='], { encoding: 'utf8' }).stdout?.trim();
+      return `${pid} elapsed=${age || 'unknown'} ${command}`;
+    });
     for (const p of left) {
       try {
         process.kill(p.pid, 'SIGKILL');
@@ -136,10 +140,7 @@ export class TestHome {
     }
     rmSync(this.dir, RM);
     rmSync(controlDir(this.instance), RM);
-    if (left.length)
-      throw new Error(
-        `processes of instance ${this.name} outlived it by ${LINGER / 1000} s:\n${left.map((p) => `${p.pid} ${p.command}`).join('\n')}`,
-      );
+    if (left.length) throw new Error(`processes of instance ${this.name} outlived it by ${LINGER / 1000} s:\n${details.join('\n')}`);
   }
 }
 

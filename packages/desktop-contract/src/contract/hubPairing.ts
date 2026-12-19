@@ -107,7 +107,62 @@ export type PairOfferArgs = z.output<typeof pairOfferArgsSchema>;
 export type PairOfferResult = z.output<typeof pairOfferResultSchema>;
 export type HubPairProgress = z.output<typeof hubPairProgressSchema>;
 
+const service = plainText(limits.maxWebUrlLen, 1);
+const attempt = plainText(128, 1);
+const cloudCommand = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.enum(['status', 'directory', 'logout', 'cancelLogin', 'bind']) }),
+  z.strictObject({ action: z.literal('login'), url: service }),
+  z.strictObject({
+    action: z.literal('pair'),
+    id: hubIdSchema,
+    hubId: hubIdSchema,
+    hubPubkey: z.string().check(z.regex(/^[A-Za-z0-9_-]{43}$/)),
+  }),
+  z.strictObject({ action: z.enum(['confirm', 'cancel']), attemptId: attempt }),
+  z.strictObject({ action: z.enum(['remove', 'forget']), id: hubIdSchema }),
+]);
+const cloudResult = z.discriminatedUnion('phase', [
+  z.strictObject({ phase: z.literal('error'), error: plainText(64, 1) }),
+  z.strictObject({ phase: z.literal('signedOut'), url: z.optional(service) }),
+  z.strictObject({
+    phase: z.literal('pending'),
+    userCode: attempt,
+    verificationUrl: service,
+    verificationUrlComplete: service,
+    expiresAt: z.number(),
+  }),
+  z.strictObject({ phase: z.literal('signedIn'), username: attempt, url: service }),
+  z.strictObject({
+    phase: z.literal('directory'),
+    hubs: z
+      .array(
+        z.strictObject({
+          hubId: hubIdSchema,
+          hubPubkey: plainText(43, 43),
+          name: plainText(limits.maxHubNameLen, 1),
+          online: z.boolean(),
+          id: hubIdSchema,
+        }),
+      )
+      .check(z.maxLength(64)),
+  }),
+  z.strictObject({ phase: z.literal('verify'), attemptId: attempt, expiresAt: z.number(), hubFingerprint: attempt, fingerprint: attempt }),
+  z.strictObject({ phase: z.literal('paired'), id: hubIdSchema }),
+  z.strictObject({ phase: z.literal('removed') }),
+]);
+export type DesktopCloudCommand = z.output<typeof cloudCommand>;
+export type DesktopCloudResult = z.output<typeof cloudResult>;
 export const HUB_PAIR_ENDPOINTS = {
+  'hubs.cloud': {
+    name: 'hubs.cloud',
+    channel: 'desktop:hubs-cloud',
+    kind: 'call',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: cloudCommand,
+    result: cloudResult,
+    fallback: { phase: 'error', error: 'unavailable' } as DesktopCloudResult,
+  },
   'hubs.pairSsh': {
     name: 'hubs.pairSsh',
     channel: 'desktop:hubs-pair-ssh',

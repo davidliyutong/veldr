@@ -18,6 +18,23 @@ afterEach(async () => {
 const hubRig = () => makeHubRig(cleanups);
 
 describe('the phone on a real Hub (same hublink session layer as the desktop)', () => {
+  it('sees an authenticated revocation when the Hub cancels the phone’s own removal request', async () => {
+    const rig = hubRig();
+    const keys = await generateMobileDeviceKeyBundle('acc_1');
+    const device = rig.devices.register({ pubkey: keys.noisePublicKeyRaw, name: 'Phone', user: 'owner', deviceClass: 'mobile' });
+    const session = await rig.connect(keys);
+    cleanups.push(rig.devices.onRevoke(() => rig.pauseAfterNextReply()));
+    const acknowledgement = await hublinkRequest(session.mux, hubHost(rig.identity.hubId, APP_SLUG), {
+      method: 'DELETE',
+      path: '/api/devices/' + device.id,
+    }).then(
+      (reply) => reply.status,
+      () => session.mux.peerGoaway,
+    );
+    expect(rig.devices.get(device.id)).toBeUndefined();
+    expect([200, 'device_revoked']).toContain(acknowledgement);
+  });
+
   it('shares a single opening inbox channel across concurrent subscriptions', async () => {
     const rig = hubRig();
     const keys = await generateMobileDeviceKeyBundle('acc_1');

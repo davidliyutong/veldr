@@ -55,7 +55,7 @@ The [screenshot gallery](../../README.md#screenshots) shows every user-facing fe
 | 54 | [Project statistics](54-project-statistics.md) | On-demand counts of saved files and lines by language on a machine. |
 | 55 | [LaTeX Studio](55-latex-studio.md) | Live formula previews, structural hints and local citations in the editor. |
 | 56 | [Diagnostic evidence](56-diagnostic-evidence.md) | Redacted previews, local event ordering and synthetic replay. |
-| 57 | [Model pricing](57-model-pricing.md) | Centralized model price table, custom rates, signed publications and health checks. |
+| 57 | [Model pricing](57-model-pricing.md) | LiteLLM updates, custom model rates and retained charges. |
 
 ## Writing a feature document
 

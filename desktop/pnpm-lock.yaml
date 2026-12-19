@@ -172,6 +172,9 @@ importers:
       '@workspace/desktop-contract':
         specifier: link:../packages/desktop-contract
         version: link:../packages/desktop-contract
+      '@workspace/hub-contract':
+        specifier: link:../packages/hub-contract
+        version: link:../packages/hub-contract
       '@workspace/input':
         specifier: link:../packages/input
         version: link:../packages/input

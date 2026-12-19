@@ -94,7 +94,7 @@ export function MenuLayer({ menu, hubId, pairingKey }: { readonly menu: MenuPage
     case 'hub':
       return <HubPage hubId={hubId ?? ''} pairingKey={pairingKey} />;
     case 'pair':
-      return <PairPage />;
+      return <PairPage key={hubId} hubId={hubId} />;
     case 'notifications':
       return <NotificationsPage />;
     case 'appearance':

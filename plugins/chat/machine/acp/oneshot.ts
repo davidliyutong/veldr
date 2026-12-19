@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path';
 import { FileTooLarge, NotRegular, readRegularSync } from '../../../../backend/shared/host/regular.ts';
 import type { Logger } from '../../../../backend/shared/lib/log.ts';
 import { ExitController, type ExitReason } from '../../../../backend/shared/lib/process-lifecycle.ts';
+import { agyUsageModel } from '../../../../backend/machine/agents/agyUsage.ts';
 import type { ChatSpec } from '../../../../backend/shared/agents/kinds.ts';
 import { Fail } from '../../../../backend/kernel/fail.ts';
 import { AgentProcesses, type AgentProcess, type StopTiming } from '../agentproc.ts';
@@ -861,6 +862,7 @@ export async function runAcpOneshot(req: AcpOneshotRequest): Promise<AcpOneshotR
       const chunks: string[] = [];
       let sessionId = '';
       let activeModel = '';
+      let currentOptions: ReturnType<typeof configOptions> = null;
       worker.onNotification = (method, params) => {
         if (method !== 'session/update') return;
         const piece = extractUpdateText(params, sessionId || undefined);
@@ -868,6 +870,7 @@ export async function runAcpOneshot(req: AcpOneshotRequest): Promise<AcpOneshotR
         if (isObj(params) && (!sessionId || params.sessionId === sessionId) && isObj(params.update)) {
           if (params.update.sessionUpdate === 'config_option_update') {
             const cfg = configOptions(params.update.configOptions);
+            if (cfg) currentOptions = cfg;
             const m = cfg ? optionOf(cfg, 'model') : undefined;
             if (m?.currentValue) activeModel = m.currentValue;
           }
@@ -889,6 +892,7 @@ export async function runAcpOneshot(req: AcpOneshotRequest): Promise<AcpOneshotR
       if (!sessionId) throw oneshotFail(OneshotCode.ProviderError, agent, '', 'empty sessionId');
 
       const { modelId: defaultModel, configId: modelConfigId } = currentModelOf(created);
+      currentOptions ??= configOptions(created.configOptions);
       if (defaultModel && !activeModel) activeModel = defaultModel;
 
       await selectPlanMode(worker.conn, sessionId, created, req.signal);
@@ -899,6 +903,7 @@ export async function runAcpOneshot(req: AcpOneshotRequest): Promise<AcpOneshotR
           .catch(() => undefined);
         if (setRes !== undefined) {
           const updated = isObj(setRes) ? configOptions(setRes.configOptions) : null;
+          if (updated) currentOptions = updated;
           const updatedModel = updated ? optionOf(updated, 'model')?.currentValue : undefined;
           activeModel = updatedModel || req.model;
         }
@@ -926,7 +931,22 @@ export async function runAcpOneshot(req: AcpOneshotRequest): Promise<AcpOneshotR
       }
 
       const usage = extractPromptUsage(promptRes);
-      const reportedModel = usage.modelId || activeModel || req.model || req.kind;
+      let reportedModel = usage.modelId || activeModel || req.model || req.kind;
+      if (req.kind === 'agy') {
+        const level = currentOptions?.find((o) => o.id === 'thought_level' || o.category === 'thought_level');
+        const models = modelOptions(undefined, created.models ?? worker.init.models, false);
+        // A level from the legacy capture can locate a model but cannot
+        // override the efforts declared for it by this agent.
+        const candidate = agyUsageModel(
+          reportedModel,
+          level?.options.map((o) => o.value),
+        );
+        const declared =
+          models.find((m) => m.value === reportedModel)?.efforts ??
+          models.find((m) => m.value === candidate)?.efforts ??
+          models.find((m) => m.efforts && agyUsageModel(reportedModel, m.efforts) === m.value)?.efforts;
+        reportedModel = declared ? agyUsageModel(reportedModel, declared) : candidate;
+      }
       return {
         text,
         model: reportedModel,

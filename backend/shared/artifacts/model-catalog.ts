@@ -3,7 +3,6 @@
 // URLs, versions, byte sizes, licenses and SHA-256 checksums verified before
 // activation (features/ai/models/manager.ts).
 import { z } from 'zod';
-import { isNonPublicHost } from '#shared/lib/ip.ts';
 
 export const RUNTIME_ABI_VERSION = 1;
 
@@ -182,13 +181,14 @@ const SAFE_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MAX_MODEL_FILE_BYTES = 16 * 1024 * 1024 * 1024; // 16 GiB
 
+// Private and internal hosts are allowed: an air-gapped site serves models
+// from an internal mirror, and each file's SHA-256 verifies what it sends.
 function isSafeCatalogUrl(raw: string): boolean {
   if (!raw || raw.length > 2048 || /[\u0000-\u001f\u007f]/.test(raw)) return false;
   try {
     const u = new URL(raw);
     if (u.protocol !== 'https:') return false;
     if (u.username || u.password) return false;
-    if (isNonPublicHost(u.hostname)) return false;
     return true;
   } catch {
     return false;
@@ -198,7 +198,7 @@ function isSafeCatalogUrl(raw: string): boolean {
 export const catalogFileSchema = z.object({
   key: z.enum(['main', 'tokens']),
   filename: z.string().refine((s) => SAFE_FILENAME_RE.test(s) && !s.includes('..'), 'unsafe model filename'),
-  url: z.string().refine(isSafeCatalogUrl, 'model url must be a public https URL without credentials'),
+  url: z.string().refine(isSafeCatalogUrl, 'model url must be an https URL without credentials'),
   sizeBytes: z.number().int().positive().max(MAX_MODEL_FILE_BYTES),
   sha256: z.string().refine((s) => HEX64_RE.test(s), 'model file sha256 must be 64 lowercase hex chars'),
 });

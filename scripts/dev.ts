@@ -29,11 +29,6 @@ export async function datasetDetails(id: string) {
   return describeDataset(id);
 }
 
-export function datasetStatus(online: boolean, exitCode: number) {
-  if (exitCode === 0) return online ? 'matched' : 'passed';
-  return online && exitCode === 1 ? 'review-required' : online && exitCode === 2 ? 'collection-failed' : 'failed';
-}
-
 async function run(cmd: string[], cwd: string, report: boolean | ((text: string) => void) = false, env = process.env) {
   const child = Bun.spawn(cmd, {
     cwd,
@@ -282,39 +277,31 @@ if (import.meta.main) {
       args,
       allowPositionals: true,
       options: {
-        online: { type: 'boolean' },
         list: { type: 'boolean' },
         json: { type: 'boolean' },
       },
     });
-    if (!positionals.length && values.list && !values.online) {
+    if (!positionals.length && values.list) {
       const { describeDatasets } = await import('./dev-datasets.ts');
       const datasets = await describeDatasets();
       if (values.json) console.log(JSON.stringify({ version: 1, status: 'not-run', datasets }, null, 2));
       else for (const row of datasets) console.log(row.id, row.owner, row.version ?? 'private', row.freshness);
     } else {
       if (positionals.length !== 1) throw new Error('Expected a dataset id or --list');
-      const online = values.online === true;
-      if (online && positionals[0] !== 'pricing')
-        throw new Error('Only pricing supports --online. Use the authorized dependency or provider check for other sources.');
       const dataset = await datasetDetails(positionals[0]!);
-      const argv = online
-        ? ['bun', '../plugins/pricing/scripts/pricecheck.ts']
-        : ['bun', 'test', ...dataset.replay.map((path) => '../' + path)];
+      const argv = ['bun', 'test', ...dataset.replay.map((path) => '../' + path)];
       const startedAt = new Date().toISOString();
       const exitCode = values.list ? null : await run(argv, join(REPO_ROOT, 'backend'), !!values.json);
-      const status = exitCode === null ? 'not-run' : datasetStatus(online, exitCode);
-      const collectedAt = online && (status === 'matched' || status === 'review-required') ? new Date().toISOString() : null;
+      const status = exitCode === null ? 'not-run' : exitCode === 0 ? 'passed' : 'failed';
       const report = {
         version: 1,
         dataset,
-        mode: online ? 'online' : 'offline',
+        mode: 'offline',
         argv,
         cwd: 'backend',
         status,
         exitCode,
         startedAt: values.list ? null : startedAt,
-        collectedAt,
       };
       if (values.json) console.log(JSON.stringify(report, null, 2));
       else console.log(report);

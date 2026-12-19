@@ -132,14 +132,18 @@ describe('L0 stdio transport', () => {
 });
 
 describe('L0 socket transport & socket-owner scope', () => {
-  test('socket-owner is strictly limited to pair and devices on direct non-relayed client.sock', () => {
+  test('socket-owner is strictly limited to management on direct non-relayed client.sock', () => {
     expect(isSocketOwnerOp('pair')).toBe(true);
     expect(isSocketOwnerOp('devices')).toBe(true);
     expect(isSocketOwnerOp('request')).toBe(false);
     expect(isSocketOwnerOp('dial')).toBe(false);
     expect(isSocketOwnerOp('vault')).toBe(false);
 
-    // Direct local client.sock: allowed for pair & devices only
+    expect(canUseSocketOwner({ kind: 'socket', relayed: false, encrypted: false }, 'cloud')).toBe(true);
+    expect(canUseSocketOwner({ kind: 'socket', relayed: true, encrypted: false }, 'cloud')).toBe(false);
+    expect(canUseSocketOwner({ kind: 'rtc', relayed: false, encrypted: true }, 'cloud')).toBe(false);
+    expect(canUseSocketOwner({ kind: 'wss', relayed: false, encrypted: true }, 'cloud')).toBe(false);
+    // Direct local client.sock
     expect(canUseSocketOwner({ kind: 'socket', relayed: false, encrypted: false }, 'pair')).toBe(true);
     expect(canUseSocketOwner({ kind: 'socket', relayed: false, encrypted: false }, 'devices')).toBe(true);
     expect(canUseSocketOwner({ kind: 'socket', relayed: false, encrypted: false }, 'terminal')).toBe(false);

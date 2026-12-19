@@ -17,9 +17,6 @@ import { inventorySources, inventoryTest } from './dev-sources.ts';
 import { backendSource } from './lib/workspace.mts';
 import { REPO_ROOT } from './lib/runner-utils.ts';
 
-/** Non-TS files explicitly permitted to reference a declared dataset snapshot (e.g. CI audit hashing). */
-const ALLOWED_NON_TS_SNAPSHOT_REFS = new Set<string>(['.github/workflows/pricecheck.yml -> plugins/pricing/data/pricing.json']);
-
 const NON_TS_DATASET_GLOBS = [
   'scripts/*.sh',
   'native/scripts/*.sh',
@@ -37,7 +34,7 @@ function normalizeSnapshotCandidate(raw: string, fromFile: string, snapshots: Re
   if (snapshots.has(stripped)) return stripped;
   const rel = posix.normalize(posix.join(posix.dirname(fromFile), cleaned)).replace(/^\/+/, '');
   if (snapshots.has(rel)) return rel;
-  const embedded = /(?:^|\/)((?:spec\/(?:pricing|datasets)|plugins\/[a-z][a-z0-9]*\/data)\/[^\s"'`]+)$/.exec(cleaned)?.[1];
+  const embedded = /(?:^|\/)((?:spec\/datasets|plugins\/[a-z][a-z0-9]*\/data)\/[^\s"'`]+)$/.exec(cleaned)?.[1];
   if (embedded) {
     const norm = posix.normalize(embedded);
     if (snapshots.has(norm)) return norm;
@@ -94,7 +91,6 @@ function scanNonTsSnapshotRefs(root: string, snapshots: ReadonlyMap<string, stri
       if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
       for (const snap of snapshotList) {
         if (!trimmed.includes(snap)) continue;
-        if (ALLOWED_NON_TS_SNAPSHOT_REFS.has(`${file} -> ${snap}`)) continue;
         const owner = snapshots.get(snap)!;
         throw Error(`${file}:${i + 1} must use ${owner} instead of referencing ${snap} directly`);
       }
@@ -114,7 +110,7 @@ export function scanDatasets(base = REPO_ROOT) {
     if (snapshots.has(snapshot)) throw Error('Duplicate snapshot ' + snapshot);
     snapshots.set(snapshot, owner);
   }
-  for (const pattern of ['spec/{pricing,datasets}/**/*.json', 'plugins/*/data/**/*.json']) {
+  for (const pattern of ['spec/datasets/**/*.json', 'plugins/*/data/**/*.json']) {
     for (const name of new Bun.Glob(pattern).scanSync({ cwd: root, onlyFiles: false })) {
       const file = name.replaceAll('\\', '/');
       if (!snapshots.has(file) || !lstatSync(join(root, file)).isFile()) throw Error('Undeclared dataset snapshot ' + file);
@@ -179,14 +175,6 @@ const resolveVersion = new Map<string, () => Promise<{ version: string | null; c
         sha256: createHash('sha256').update(JSON.stringify(rows)).digest('hex'),
         candidate: 'Reviewed CLI compatibility and verified dependency manifest',
       };
-    },
-  ],
-  [
-    'pricing',
-    async () => {
-      const { PRICE_VERSION } = await import('../plugins/pricing/shared/index.ts');
-      const { LITELLM_URL } = await import('../plugins/pricing/scripts/pricecheck.ts');
-      return { version: PRICE_VERSION, candidate: LITELLM_URL };
     },
   ],
   [

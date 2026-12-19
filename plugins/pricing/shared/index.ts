@@ -1,9 +1,5 @@
-// Shared API price-table lookup, user price overrides, and cost calculation
-// from plugins/pricing/data/pricing.json (Node-clean, usable by Hub features
-// and machine-side cost scans).
 import { createHash } from 'node:crypto';
 import { z } from '../../../backend/shared/vendor/zod.ts';
-import table from '../data/pricing.json' with { type: 'json' };
 import { MAX_PRICES, MAX_RATE, PRICE_MODEL, priceFields, validRate } from './contract.ts';
 
 export { MAX_PRICES, MAX_RATE, PRICE_MODEL, priceFields, validRate };
@@ -11,9 +7,7 @@ export { MAX_PRICES, MAX_RATE, PRICE_MODEL, priceFields, validRate };
 export type PriceBasis = 'exact' | 'dated' | 'alias' | 'missing' | 'prefix-conflict' | 'unknown-provider';
 export type ExtendedPriceBasis = PriceBasis | 'user' | 'recorded';
 
-// Publications can name rate aliases, never register providers, change
-// billing units or supply matching logic.
-export const PRICING_RULES = 4;
+export const PRICING_RULES = 5;
 const modelId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9.:_/@-]{0,199}$/);
 const rate = z.number().min(0).max(MAX_RATE);
 const tier = z.strictObject({
@@ -29,17 +23,6 @@ const price = z.strictObject({
   // Some families changed prices between dated releases. Require an
   // explicit record in that case, including for dated variants of aliases.
   inheritDates: z.literal(false).optional(),
-  source: z
-    .string()
-    .max(1024)
-    .refine((raw) => {
-      try {
-        const url = new URL(raw);
-        return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash && !/\s/.test(raw);
-      } catch {
-        return false;
-      }
-    }),
   contextWindow: z.int().positive().optional(),
   tiers: z
     .array(tier)
@@ -52,10 +35,10 @@ const price = z.strictObject({
     ),
 });
 const models = z.record(modelId, price).refine((m) => Object.keys(m).length > 0);
-const providerSchema = z.strictObject({ grok: models, claude: models, codex: models, antigravity: models, kimi: models });
+export const providerSchema = z.strictObject({ grok: models, claude: models, codex: models, antigravity: models, kimi: models });
 export type PriceTier = z.output<typeof tier>;
 export type ModelPrice = z.output<typeof price>;
-type Table = Record<string, Record<string, ModelPrice>>;
+type Table = z.output<typeof providerSchema> & Record<string, Record<string, ModelPrice>>;
 
 export const userPriceSchema = z.strictObject({
   inputMax: z.null(),
@@ -125,7 +108,7 @@ export function releaseBase(model: string): string {
   return year >= 2000 && d.getUTCMonth() === month - 1 && d.getUTCDate() === day ? model.slice(0, suffix.index) : model;
 }
 
-/** Compile the same names once per provider for usage, AI and review.
+/** Compile the same names once per provider for Usage and AI.
  * An explicit dated price takes precedence over its family's rate. */
 export function priceIndex(rows: Readonly<Record<string, Pick<ModelPrice, 'aliases' | 'inheritDates'>>>) {
   const aliases = new Map<string, string>();
@@ -183,8 +166,8 @@ export interface AiCostResult {
 
 export function createPricing(input: unknown) {
   const parsed = providerSchema.parse(input);
-  const providers: Table = {};
-  for (const [id, providerModels] of Object.entries(parsed)) {
+  const providers = {} as Table;
+  for (const [id, providerModels] of Object.entries(parsed).sort(([a], [b]) => a.localeCompare(b))) {
     const rows: Table[string] = Object.create(null);
     for (const model of Object.keys(providerModels).sort()) {
       const entry = providerModels[model]!;
@@ -230,9 +213,6 @@ export function createPricing(input: unknown) {
   return snapshot;
 }
 export type PricingSnapshot = ReturnType<typeof createPricing>;
-export const bundledPricing = createPricing(table.providers);
-export const { version: PRICE_VERSION, lookupModelPriceEntry, lookupModelPrice, lookupContextWindow, aiCost } = bundledPricing;
-
 /** Overlay the user's prices (own, by model name prefix, for every provider):
  * one of the same name as the table's entry replaces it, and the longest prefix
  * of the two lists wins, so a price the user gives for a model the table does
@@ -240,15 +220,14 @@ export const { version: PRICE_VERSION, lookupModelPriceEntry, lookupModelPrice, 
 export function pricingWith(
   provider: string,
   model: string,
-  own?: Readonly<Record<string, PriceTier>>,
-  snapshot: PricingSnapshot = bundledPricing,
+  own: Readonly<Record<string, PriceTier>> | undefined,
+  snapshot: PricingSnapshot,
 ): { key: string; price?: ModelPrice; basis: PriceBasis | 'user' } {
   const match = snapshot.lookupModelPriceEntry(provider, model);
   let { key, price } = match;
   let basis: PriceBasis | 'user' = match.basis;
   for (const [k, t] of Object.entries(own ?? {})) {
-    if (model.startsWith(k) && (k === model || k.length > key.length || k === key))
-      [key, price, basis] = [k, { source: 'pricing.prices', tiers: [t] }, 'user'];
+    if (model.startsWith(k) && (k === model || k.length > key.length || k === key)) [key, price, basis] = [k, { tiers: [t] }, 'user'];
   }
   return { key, price, basis };
 }
@@ -271,7 +250,7 @@ export function pricingKey(
 /** Prices an AI Assistant request against snapshot (undefined when pricing is
  * disabled) and optional user overrides. When a user override matches, records
  * customRevision (or the canonical pricingKey revision) so custom rate changes
- * stay distinct from bundled/signed versions and from each other. */
+ * stay distinct from upstream versions and from each other. */
 export function estimateAiCost(
   snapshot: PricingSnapshot | undefined,
   own: Readonly<Record<string, PriceTier>> | undefined,
@@ -305,11 +284,6 @@ export function estimateAiCost(
   if (!Number.isSafeInteger(Math.round(micros)) || micros < 0) return result('missing_price');
   const version = matched.basis === 'user' ? customRevision || pricingKey(snapshot, own).revision : snapshot.version;
   return result(selectedTier.input === 0 && selectedTier.output === 0 ? 'free' : 'estimated', Math.round(micros), version);
-}
-
-/** Numeric subtotal for callers that do not present price coverage. */
-export function estimateAiCostMicros(provider: string, model: string, inputTokens = 0, outputTokens = 0) {
-  return aiCost(provider, model, inputTokens, outputTokens).costUsdMicros;
 }
 
 /** The price of tokens at t, in USD: input, cache reads, cache writes of 5
@@ -353,7 +327,7 @@ function priceTable(provider: string, model: string, vendor = '') {
 
 /** One lookup cache per report, including session details. Never keep a
  * resolved override across changes to the selected snapshot or settings. */
-export function createCostPricer(own?: Readonly<Record<string, PriceTier>>, snapshot: PricingSnapshot = bundledPricing): CostPricer {
+export function createCostPricer(own: Readonly<Record<string, PriceTier>> | undefined, snapshot: PricingSnapshot): CostPricer {
   const prices = new Map<string, ReturnType<typeof pricingWith>>();
   return {
     version: snapshot.version,
@@ -389,9 +363,6 @@ export function createCostPricer(own?: Readonly<Record<string, PriceTier>>, snap
     },
   };
 }
-
-/** Alias for createCostPricer kept for report-scoped callers. */
-export const reportPrices = createCostPricer;
 
 /** Pricer used when the pricing plugin is disabled: reports zero context window
  * and unpriced zero cost for every record. */

@@ -1,3 +1,4 @@
+import { fixturePricing } from '../../../../../backend/shared/testdata/pricing.ts';
 import { describe, expect, test } from 'bun:test';
 import { extended } from '../../../../../backend/shared/testdata/extended.ts';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -6,6 +7,7 @@ import { join } from 'node:path';
 import { waitFor } from '../../../../../backend/kernel/testing.ts';
 import { discard } from '../../../../../backend/shared/lib/log.ts';
 import { chatSpec } from '../../../../../backend/shared/agents/kinds.ts';
+import { estimateAiCost } from '../../../../pricing/shared/index.ts';
 import { AgentProcesses } from '../../agentproc.ts';
 import { extractAndValidateJson } from '../../oneshot-text.ts';
 import { AcpWarmPool, listAcpModels, prepareAcpSandbox, runAcpOneshot } from '../../acp/oneshot.ts';
@@ -101,7 +103,7 @@ describe.skipIf(process.platform === 'win32')(
               method: 'session/update',
               params: { sessionId: 'sess-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(info) } } },
             });
-            send({ id: msg.id, result: { stopReason: 'end_turn', _meta: { modelId: 'reported-model-v1', usage: { inputTokens: 17, outputTokens: 9 } } } });
+            send({ id: msg.id, result: { stopReason: 'end_turn', _meta: { modelId: 'reported-model-high', usage: { inputTokens: 17, outputTokens: 9 } } } });
           } else if (msg.method === 'session/close') {
             send({ id: msg.id, result: {} });
           }
@@ -133,7 +135,7 @@ describe.skipIf(process.platform === 'win32')(
             signal: new AbortController().signal,
           });
           const kimiSeen = JSON.parse(kimiRes.text) as Record<string, unknown>;
-          expect(kimiRes.model).toBe('reported-model-v1');
+          expect(kimiRes.model).toBe('reported-model-high');
           expect(kimiRes.inputTokens).toBe(17);
           expect(kimiRes.outputTokens).toBe(9);
           expect(kimiSeen.home).not.toBe(dir);
@@ -170,6 +172,7 @@ describe.skipIf(process.platform === 'win32')(
             logger: discard,
             signal: new AbortController().signal,
           });
+          expect(grokRes.model).toBe('reported-model-high');
           const grokSeen = JSON.parse(grokRes.text) as Record<string, unknown>;
           expect(grokSeen.home).not.toBe(dir);
           expect(grokSeen.homeMode).toBe(0o700);
@@ -731,13 +734,24 @@ describe.skipIf(process.platform === 'win32')(
         import { createInterface } from 'node:readline';
         const rl = createInterface({ input: process.stdin });
         const send = (m: Record<string, unknown>) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n');
+        let selected;
         rl.on('line', (line) => {
           const msg = JSON.parse(line);
           if (msg.method === 'initialize') send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {} } } } });
-          else if (msg.method === 'session/new') send({ id: msg.id, result: { sessionId: 'agy-1', models: { currentModelId: 'gemini-4-neon-high' } } });
+          else if (msg.method === 'session/new') send({ id: msg.id, result: { sessionId: 'agy-1', models: {
+            currentModelId: 'gemini-4-neon-high',
+            availableModels: process.argv.includes('--with-efforts')
+              ? [{ modelId: 'gemini-4-hydrogen', _meta: { reasoningEfforts: [{ value: 'xhigh' }] } }]
+              : undefined,
+          } } });
+          else if (msg.method === 'session/set_config_option') {
+            selected = msg.params.value;
+            const level = { id: 'thought_level', name: 'Thinking', type: 'select', currentValue: 'very-deep', options: [{ value: 'very-deep', name: 'Deep' }] };
+            send({ id: msg.id, result: selected.startsWith('gemini-4-hydrogen-') ? {} : { configOptions: [level] } });
+          }
           else if (msg.method === 'session/prompt') {
-            send({ method: 'session/update', params: { sessionId: 'agy-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify({ home: process.env.HOME, secret: process.env.VELDR_SECRET ?? null }) } } } });
-            send({ id: msg.id, result: { stopReason: 'end_turn' } });
+            send({ method: 'session/update', params: { sessionId: 'agy-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify({ selected, home: process.env.HOME, secret: process.env.VELDR_SECRET ?? null }) } } } });
+            send({ id: msg.id, result: { stopReason: 'end_turn', _meta: { usage: { inputTokens: 1000, outputTokens: 100 } } } });
           } else if (msg.method === 'session/close') send({ id: msg.id, result: {} });
         });
         `,
@@ -745,22 +759,44 @@ describe.skipIf(process.platform === 'win32')(
           const procs = new AgentProcesses();
           const userEnv = { PATH: process.env.PATH ?? '/usr/bin', HOME: userHome, VELDR_SECRET: 'strip-me' };
 
-          const res = await runAcpOneshot({
-            kind: 'agy',
-            argv: [process.execPath, 'run', fake],
-            spec: chatSpec('agy')!,
-            userEnv,
-            procs,
-            client: { name: 'test', version: '0.0.0' },
-            system: 'Sys',
-            user: 'Hi',
-            scratchRoot,
-            logger: discard,
-            signal: new AbortController().signal,
+          const run = (model?: string) =>
+            runAcpOneshot({
+              model,
+              kind: 'agy',
+              argv: [process.execPath, 'run', fake, ...(model ? ['--with-efforts'] : [])],
+              spec: chatSpec('agy')!,
+              userEnv,
+              procs,
+              client: { name: 'test', version: '0.0.0' },
+              system: 'Sys',
+              user: 'Hi',
+              scratchRoot,
+              logger: discard,
+              signal: new AbortController().signal,
+            });
+          const res = await run();
+          expect(res.model).toBe('gemini-4-neon');
+          expect(estimateAiCost(fixturePricing, undefined, 'sub_agy', res.model, res.inputTokens, res.outputTokens)).toMatchObject({
+            costStatus: 'estimated',
+            costUsdMicros: 4500,
           });
-          expect(res.model).toBe('gemini-4-neon-high');
           expect(JSON.parse(res.text)).toEqual({ home: userHome, secret: null });
 
+          const custom = await run('gemini-4-neon-very-deep');
+          expect(JSON.parse(custom.text).selected).toBe('gemini-4-neon-very-deep');
+          expect(custom.model).toBe('gemini-4-neon');
+          expect((await run('model-high')).model).toBe('model-high');
+          // The live model offers only xhigh. A level in the legacy capture cannot override it.
+          expect((await run('gemini-4-hydrogen-tiered-high')).model).toBe('gemini-4-hydrogen-tiered-high');
+          const tiered = await run('gemini-4-hydrogen-tiered-xhigh');
+          expect(JSON.parse(tiered.text).selected).toBe('gemini-4-hydrogen-tiered-xhigh');
+          expect(tiered.model).toBe('gemini-4-hydrogen');
+          expect(estimateAiCost(fixturePricing, undefined, 'sub_agy', tiered.model, tiered.inputTokens, tiered.outputTokens)).toMatchObject(
+            {
+              costStatus: 'estimated',
+              costUsdMicros: 2250,
+            },
+          );
           const models = await listAcpModels({
             kind: 'agy',
             argv: [process.execPath, 'run', fake],

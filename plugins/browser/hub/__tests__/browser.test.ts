@@ -172,6 +172,35 @@ async function setup(
   };
 }
 
+test('a forwarded client can send FIN before the service replies', async () => {
+  const srv = createServer({ allowHalfOpen: true }, (c) => {
+    let data = '';
+    c.on('data', (chunk) => {
+      data += chunk;
+    });
+    c.once('end', () => c.end('received ' + data));
+  });
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  cleanups.push(() => void srv.close());
+  const port = (srv.address() as AddressInfo).port;
+  const forwards = new Forwards({
+    logger: () => {},
+    dial: async () => {
+      const target = connect({ host: '127.0.0.1', port, allowHalfOpen: true });
+      return { readable: target, writable: target, close: () => target.destroy() };
+    },
+  });
+  cleanups.push(() => forwards.close());
+  const f = await forwards.ensure('x', port);
+  const client = connect({ host: '127.0.0.1', port: f.local });
+  cleanups.push(() => void client.destroy());
+  client.end('request');
+  let data = '';
+  for await (const chunk of client) data += chunk;
+  expect(data).toBe('received request');
+  await waitFor('forward drained', () => forwards.entry('x', port)?.conns === 0);
+});
+
 /** A service on loopback that answers each line with "echo: " and it. */
 async function echo(): Promise<number> {
   const srv = createServer((c) => {

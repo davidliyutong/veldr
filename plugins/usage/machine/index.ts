@@ -163,7 +163,7 @@ export function usageMachine(o: UsageMachineOptions = {}) {
         },
 
         pricing(p, ctx) {
-          return { present: pricing.offer(ctx.session, p.revision, now(), p.publication) };
+          return { present: pricing.offer(ctx.session, p.revision, p.providers) };
         },
         async cost(p, ctx) {
           const snapshot = p.pricingDisabled ? undefined : pricing.select(ctx.session, p.pricingRevision);
@@ -205,6 +205,7 @@ export function usageMachine(o: UsageMachineOptions = {}) {
           if (!valid) throw new Fail('bad_params', 400, 'usage: not a session of an agent whose sessions are priced');
           const signal = within(ctx.signal, t.sessionMs);
           const e = usageEnv(signal);
+          e.pricingScope = p.pricingScope;
           if (p.pricingDisabled) {
             e.pricingDisabled = true;
           } else {

@@ -38,7 +38,7 @@ Shared reader counts separate list refreshes, independently keyed reads and star
 
 The global preview includes a point-in-time count of plugin activations and resources still owned by them. Service requests count pending hooks separately from their callers because several callers can share one import. Retired and failed hooks count exits since the renderer started. The oldest pending activation and oldest service request use the renderer clock. These totals exclude plugin names, service names and callback data. They describe the current renderer only.
 
-Price observations come from checks already performed. A source verification time, an attempted refresh and a successful refresh can all differ. A node that omitted its version is distinguishable from one that used another version. An ambiguous price means a model had only an unapproved prefix match. The hub counts distinct provider and model pairs per machine. Any missing, stale, incomplete or omitted node makes the total unknown. No comparison needs model identifiers or spend in the diagnostic report.
+Price observations come from checks already performed. An attempted refresh and the last successful refresh can differ. The snapshot version identifies rates available for new estimates. Previously priced records can have different versions. A node that omitted its version is distinguishable from one that used another version. An ambiguous price means a model had only an unapproved prefix match. The hub counts distinct provider and model pairs per machine. Any missing, stale, incomplete or omitted node makes the total unknown. No comparison needs model identifiers or spend in the diagnostic report.
 
 ## Invariants
 

@@ -21,7 +21,7 @@ afterEach(async () => {
 const jsonRes = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-function makeRig(opts: { withPublisher?: boolean; claimedDeviceClass?: 'mobile' | 'desktop' } = {}) {
+function makeRig(opts: { builtin?: boolean; withPublisher?: boolean; claimedDeviceClass?: 'mobile' | 'desktop' } = {}) {
   const dir = tempDir('hl-routes-');
   const link = testHublink({ allowedOrigins: [ORIGIN] });
   const { records, audit, access, identity, devices, settings, hub, server: hublink } = link;
@@ -43,7 +43,7 @@ function makeRig(opts: { withPublisher?: boolean; claimedDeviceClass?: 'mobile' 
             nodeInstance: 'dev',
             selfSignedFile: join(dir, 'hub-wss.json'),
             cloudFile: join(dir, 'hub-cloud.json'),
-            headless: false,
+            headless: !opts.builtin,
             strictFlags: false,
           },
           system: {
@@ -57,6 +57,13 @@ function makeRig(opts: { withPublisher?: boolean; claimedDeviceClass?: 'mobile' 
           },
           cloud: {
             fetch: async (input, init) => {
+              if (input.endsWith('/registration'))
+                return jsonRes({ registration: 'secret', registrationId: 'reg', hubId: identity.hubId, accountId: 'u1' });
+              if (input.endsWith('/session')) return jsonRes({ token: 'short', expiresAt: Date.now() + 900000 });
+              if (input.endsWith('/registration/reg')) {
+                signedIn = false;
+                return jsonRes({ ok: true });
+              }
               if (input.endsWith('/api/device-code/start')) {
                 return jsonRes({
                   device_code: 'dc_routes_1',
@@ -75,7 +82,6 @@ function makeRig(opts: { withPublisher?: boolean; claimedDeviceClass?: 'mobile' 
                 });
               }
               if (input.endsWith('/api/auth/logout')) {
-                signedIn = false;
                 return new Response(null, { status: 204 });
               }
               if (input.includes('/v1/hubs/') && init?.method === 'PUT') {
@@ -161,6 +167,40 @@ const desktop: Peer = { desktop: true };
 const phone: Peer = { desktop: false, user: 'alice', deviceClass: 'mobile', deviceId: 'd_mob' };
 
 describe('/api/remote and /api/remote/cloud/* routes', () => {
+  test('a built-in publisher accepts a single account grant only from the local shell', async () => {
+    const r = makeRig({ builtin: true });
+    await r.publisher!.start();
+    const url = 'https://example.org/cloud';
+    r.settings.set(RemoteKey.CloudUrl, '', url);
+    await r.publisher!.reconcile();
+    const endpoint = '/api/remote/cloud/bind';
+    const grant = {
+      registration: 'opaque',
+      registrationId: 'reg',
+      user: { id: 'u1', username: 'alice', displayName: null, email: null },
+      url,
+      savedAt: Date.now(),
+    };
+    const shell = (body: unknown, peer = desktop) =>
+      r.hub.fetch(
+        new Request(ORIGIN + endpoint, {
+          method: 'POST',
+          headers: { Host: HOST, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+        peer,
+      );
+    expect((await r.call('POST', '/api/remote/cloud/login', phone)).status).toBe(403);
+    expect((await r.call('POST', endpoint, desktop, grant)).status).toBe(403);
+    expect((await shell(grant, phone)).status).toBe(403);
+    expect((await shell({ ...grant, token: 'client-only' })).status).toBe(400);
+    expect((await shell({ ...grant, url: 'https://elsewhere.example' })).status).toBe(409);
+    expect((await shell(grant)).status).toBe(200);
+    expect((await shell({ ...grant, user: { ...grant.user, id: 'different' } })).status).toBe(409);
+    expect((await r.call('POST', '/api/remote/cloud/logout', phone)).status).toBe(403);
+    expect(r.publisher!.status().cloud.user?.id).toBe('u1');
+  });
+
   test('executes full login -> QR pair -> poll -> confirm -> logout lifecycle via HTTP', async () => {
     const r = makeRig();
     await r.publisher!.start();

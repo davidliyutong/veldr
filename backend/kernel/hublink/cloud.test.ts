@@ -27,13 +27,13 @@ import {
   removeCloudCredentials,
   resolveRtcBinary,
   saveCloudCredentials,
-  type CloudCredentials,
+  type HubRegistration,
   type CloudFetch,
   type CloudRtcHelper,
   type CloudWebSocketLike,
   type CloudWebSocketOptions,
 } from './cloud.ts';
-import { hubSignalingWsUrl } from './cloud/http.ts';
+import { hubSignalingWsUrl } from '#shared/cloud/http.ts';
 import { cloudUrlRefusal, isLoopbackCloudUrl, normalizeCloudUrl } from './listen.ts';
 import { RemoteErrorCode, type OfferEndpoints } from './remote-types.ts';
 import { testHublink } from './testing.ts';
@@ -211,6 +211,7 @@ class FakeRtcHelper implements CloudRtcHelper {
 function makeHarness(
   opts: {
     fetch?: CloudFetch;
+    exchange?: CloudFetch;
     endpoints?: () => OfferEndpoints;
     credentialsFile?: string;
     rtcHelper?: CloudRtcHelper;
@@ -244,7 +245,16 @@ function makeHarness(
       stateChanges++;
       access.notify('remote');
     },
-    fetch: opts.fetch ?? (async () => new Response('{}', { status: 404 })),
+    fetch: async (input, init) => {
+      if (input.endsWith('/session')) {
+        if (opts.exchange) return opts.exchange(input, init);
+        const secret = new Headers(init?.headers).get('authorization')?.slice(7);
+        return jsonRes({ token: 'access_' + secret, expiresAt: (opts.now?.() ?? Date.now()) + 900000 });
+      }
+      if (input.endsWith('/registration'))
+        return jsonRes({ registration: 'grant_1', registrationId: 'reg', accountId: 'usr_9', hubId: identity.hubId });
+      return opts.fetch?.(input, init) ?? new Response('{}', { status: 404 });
+    },
     createWebSocket: (url, options) => {
       const ws = new FakeWebSocket(url, options);
       sockets.push(ws);
@@ -323,12 +333,13 @@ describe('cloud credentials store (hub-cloud.json)', () => {
   test('saves atomically with mode 0600, loads cleanly, and refuses symlinks', () => {
     const dir = tempDir('hl-cloud-');
     const file = join(dir, 'hub-cloud.json');
-    const sample: CloudCredentials = {
+    const sample: HubRegistration = {
       url: 'https://cloud.example.com/',
-      token: 'tok_secret_123',
+      registrationId: 'reg',
+      registration: 'tok_secret_123',
       user: { id: 'usr_1', username: 'alice', email: 'alice@example.com', displayName: 'Alice' },
       savedAt: 1_700_000_000_000,
-      cloudDevices: { ['a'.repeat(64)]: 'dev_cloud_1' },
+      cloudDevices: { ['a'.repeat(64)]: { id: 'dev_cloud_1', pairingId: 'old' } },
     };
 
     saveCloudCredentials(file, sample);
@@ -365,7 +376,8 @@ describe('cloud credentials store (hub-cloud.json)', () => {
     const credFile = join(dir, 'hub-cloud.json');
     saveCloudCredentials(credFile, {
       url: 'https://cloud-a.example.com',
-      token: 'tok_a',
+      registrationId: 'reg',
+      registration: 'tok_a',
       user: { id: 'u1', username: 'alice', email: null, displayName: null },
       savedAt: 1_700_000_000_000,
     });
@@ -424,6 +436,23 @@ describe('resolveRtcBinary', () => {
 });
 
 describe('device-code login & logout', () => {
+  test('verification stays on the configured service and uses the displayed code', async () => {
+    const url = 'https://cloud.example.com/team';
+    const verification_url = url + '/device';
+    let complete = 'https://other.example.com/device?code=TEST-1234';
+    const h = makeHarness({
+      fetch: async () => jsonRes({ device_code: 'private', user_code: 'TEST-1234', verification_url, verification_url_complete: complete }),
+    });
+    await h.cloud.reconcile({ url, publish: false, locked: false, endpoints: {} });
+    await expect(h.cloud.startLogin()).rejects.toMatchObject({ code: 'upstream_error' });
+    complete = verification_url + '?code=TEST-9876';
+    await expect(h.cloud.startLogin()).rejects.toMatchObject({ code: 'upstream_error' });
+    expect(h.cloud.status().pendingLogin).toBeUndefined();
+    complete = verification_url + '?code=TEST-1234';
+    expect((await h.cloud.startLogin()).verificationUrlComplete).toBe(complete);
+    h.cloud.cancelLogin();
+  });
+
   test('a replaced or cancelled login cannot start polling after a late device code', async () => {
     const replies: ((response: Response) => void)[] = [];
     const signals: AbortSignal[] = [];
@@ -444,6 +473,38 @@ describe('device-code login & logout', () => {
     expect(await Promise.all([old, next])).toEqual(['cancelled', 'cancelled']);
     expect(h.cloud.status().pendingLogin).toBeUndefined();
     expect(signals.length).toBe(2);
+  });
+
+  test('revalidates the durable registration when only its short service session was rejected', async () => {
+    const url = 'https://cloud.example.com';
+    const credentialsFile = join(tempDir('hub-access-'), 'hub-cloud.json');
+    saveCloudCredentials(credentialsFile, {
+      url,
+      registrationId: 'reg',
+      registration: 'durable',
+      user: { id: 'u1', username: 'alice', email: null, displayName: null },
+      savedAt: Date.now(),
+    });
+    const exchanged: string[] = [];
+    const h = makeHarness({
+      credentialsFile,
+      exchange: async (_url, init) => {
+        exchanged.push(new Headers(init?.headers).get('authorization')!);
+        return exchanged.length === 1
+          ? jsonRes({ token: 'first', expiresAt: Date.now() + 900000 })
+          : jsonRes({ error: 'registration_revoked' }, 401);
+      },
+      fetch: async () => jsonRes({ error: 'publisher_session_expired' }, 401),
+    });
+    const desired = { url, publish: true, locked: false, endpoints: {} };
+    await h.cloud.reconcile(desired);
+    expect(h.cloud.status()).toMatchObject({ signedIn: true, published: false });
+    expect(h.cloud.pushRelay()).toBeNull();
+    expect(existsSync(credentialsFile)).toBe(true);
+    await h.cloud.reconcile(desired);
+    expect(exchanged).toEqual(['Bearer durable', 'Bearer durable']);
+    expect(h.cloud.status()).toMatchObject({ signedIn: false, error: RemoteErrorCode.CloudAuthExpired });
+    expect(existsSync(credentialsFile)).toBe(false);
   });
 
   test('polls authorization_pending -> slow_down -> 200, persists 0600 credentials and notifies /ws', async () => {
@@ -496,7 +557,8 @@ describe('device-code login & logout', () => {
     expect(st.user).toEqual({ id: 'usr_9', username: 'alice', email: 'alice@example.com', displayName: 'Alice Chen' });
     expect(JSON.stringify(st)).not.toContain('bearer_live_token');
     expect(existsSync(h.credFile)).toBe(true);
-    expect(readFileSync(h.credFile, 'utf8')).toContain('bearer_live_token');
+    expect(readFileSync(h.credFile, 'utf8')).not.toContain('bearer_live_token');
+    expect(readFileSync(h.credFile, 'utf8')).toContain('grant_1');
     expect(h.stateChanges()).toBeGreaterThanOrEqual(2);
 
     // Logout clears credentials and calls Cloud /api/auth/logout best-effort.
@@ -550,7 +612,8 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
     const url = 'https://cloud.example.com';
     saveCloudCredentials(credentialsFile, {
       url,
-      token: 'fixture',
+      registrationId: 'reg',
+      registration: 'fixture',
       user: { id: 'u1', username: 'alice', email: null, displayName: null },
       savedAt: Date.now(),
     });
@@ -614,7 +677,7 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
             201,
           );
         }
-        if (input.includes('/v1/devices/') && input.endsWith('/revoke')) {
+        if (input.includes('/pairings/') && init?.method === 'DELETE') {
           return jsonRes({ ok: true });
         }
         if (input.endsWith('/publish')) {
@@ -641,12 +704,13 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
     });
     saveCloudCredentials(h.credFile, {
       url: 'http://127.0.0.1:8787',
-      token: 'hub_tok_1',
+      registrationId: 'reg',
+      registration: 'hub_tok_1',
       user: { id: 'u1', username: 'owner', email: null, displayName: null },
       savedAt: Date.now(),
       cloudDevices: {
-        [pairedMobile.pubkey]: 'dev_cloud_mobile_1',
-        [pairedMobile2.pubkey]: 'dev_cloud_mobile_2',
+        [pairedMobile.pubkey]: { id: 'dev_cloud_mobile_1', pairingId: 'old' },
+        [pairedMobile2.pubkey]: { id: 'dev_cloud_mobile_2', pairingId: 'old' },
       },
     });
 
@@ -857,13 +921,13 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
     expect(h2.devices.get(pairedOnH2.id)).toBeUndefined();
     expect(h2.devices.isRevoked(mobileKp.publicKey)).toBe(true);
     expect(loadCloudCredentials(h.credFile)?.cloudDevices?.[pairedOnH2.pubkey]).toBeUndefined();
-    expect(loadCloudCredentials(h.credFile)?.cloudDevices?.[paired2OnH2.pubkey]).toBe('dev_cloud_mobile_2');
-    expect(httpCalls.some((c) => c.url.endsWith('/v1/devices/dev_cloud_mobile_1/revoke'))).toBe(false);
+    expect(loadCloudCredentials(h.credFile)?.cloudDevices?.[paired2OnH2.pubkey]?.id).toBe('dev_cloud_mobile_2');
+    expect(httpCalls.some((c) => c.url.endsWith('/pairings/dev_cloud_mobile_1/old'))).toBe(false);
 
-    // Local PairedDevices revoke fires best-effort POST /v1/devices/:cloudId/revoke.
+    // Local revocation is scoped to this pairing, including its generation.
     h2.devices.revoke(paired2OnH2.id);
-    await waitUntil(() => httpCalls.some((c) => c.url.endsWith('/v1/devices/dev_cloud_mobile_2/revoke')), 2_000, 'cloud revoke notify');
-    expect(httpCalls.some((c) => c.url.endsWith('/v1/devices/dev_cloud_mobile_1/revoke'))).toBe(false);
+    await waitUntil(() => httpCalls.some((c) => c.url.endsWith('/pairings/dev_cloud_mobile_2/old')), 2_000, 'cloud revoke notify');
+    expect(httpCalls.some((c) => c.url.endsWith('/pairings/dev_cloud_mobile_1/old'))).toBe(false);
   });
 
   test('Cloud device_revoked signaling revokes local PairedDevices, kicks direct sessions, and never echoes Cloud HTTP revoke', async () => {
@@ -881,10 +945,11 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
     });
     saveCloudCredentials(credFile, {
       url: 'https://cloud.example.com',
-      token: 'tok_rev',
+      registrationId: 'reg',
+      registration: 'tok_rev',
       user: { id: 'u1', username: 'owner', email: null, displayName: null },
       savedAt: Date.now(),
-      cloudDevices: { [seededDev.pubkey]: 'dev_cloud_lost_1' },
+      cloudDevices: { [seededDev.pubkey]: { id: 'dev_cloud_lost_1', pairingId: 'old' } },
     });
 
     const h = makeHarness({
@@ -905,7 +970,7 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
             201,
           );
         }
-        if (input.includes('/v1/devices/') && input.endsWith('/revoke')) {
+        if (input.includes('/pairings/') && init?.method === 'DELETE') {
           revokeHttpCalls.push(input);
           return jsonRes({ ok: true });
         }
@@ -972,6 +1037,86 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
   });
 });
 
+describe('directory pairing', () => {
+  test.each(['request changed', 'receipt changed', 'window closed', 'deadline passed'] as const)(
+    'rejects a Cloud acknowledgement after %s',
+    async (cause) => {
+      const url = 'https://cloud.example.com/selfhost';
+      const credentialsFile = join(tempDir('directory-'), 'hub-cloud.json');
+      let now = 1000000;
+      saveCloudCredentials(credentialsFile, {
+        url,
+        registrationId: 'reg',
+        registration: 'secret',
+        user: { id: 'u', username: 'alice', email: null, displayName: null },
+        savedAt: now,
+      });
+      const grant = Promise.withResolvers<Response>();
+      const started = Promise.withResolvers<void>();
+      const key = Buffer.from(generateX25519KeyPair().publicKey).toString('base64url');
+      const request = {
+        id: 'pair_1',
+        directoryWindow: 'win',
+        hubId: '',
+        hubPubkey: '',
+        accountId: 'u',
+        challenge: 'original',
+        status: 'claimed',
+        claimedDeviceClass: 'desktop',
+        claimedDeviceName: 'Lab',
+        claimedDevicePubkey: key,
+        claimedPopVerified: true,
+        expiresAt: now + 300000,
+      };
+      const h = makeHarness({
+        credentialsFile,
+        now: () => now,
+        fetch: async (input, init) => {
+          if (input.endsWith('/pairing-window')) return jsonRes({ windowId: 'win', expiresAt: request.expiresAt });
+          if (input.endsWith('/pairing-window/win')) return jsonRes({ sessions: [request] });
+          if (input.endsWith('/v1/signal/tickets')) return jsonRes({ ticket: 'ticket' });
+          if (init?.method === 'PUT') return jsonRes({ hub: { hubId: request.hubId, published: true } });
+          if (input.endsWith('/confirm')) {
+            started.resolve();
+            return grant.promise;
+          }
+          return jsonRes({ session: request });
+        },
+      });
+      request.hubId = h.identity.hubId;
+      request.hubPubkey = hubPubkeyBase64Url(h.identity);
+      await h.cloud.reconcile({ url, publish: true, locked: false, endpoints: {} });
+      const w = await h.cloud.openWindow();
+      expect(w.windowId).not.toBe(request.directoryWindow);
+      const { claim } = await h.cloud.readWindow(w.windowId);
+      expect(claim?.devicePubkey).toBe(key);
+      await expect(h.cloud.confirmCloudPair(request.id, { deviceClass: 'desktop', expectedDevicePubkey: key })).rejects.toMatchObject({
+        code: 'conflict',
+      });
+      await expect(h.cloud.decideWindow(w.windowId, request.id, 'different', true)).rejects.toMatchObject({ code: 'conflict' });
+      if (cause === 'request changed') request.challenge = 'changed';
+      const accept = h.cloud.decideWindow(w.windowId, request.id, key, true);
+      if (cause !== 'request changed') {
+        await started.promise;
+        expect(h.devices.list()).toEqual([]);
+        if (cause === 'window closed') await h.cloud.closeWindow(w.windowId);
+        if (cause === 'deadline passed') now = request.expiresAt;
+        if (cause === 'receipt changed') request.challenge = 'changed';
+        grant.resolve(jsonRes({ session: { ...request, status: 'confirmed', confirmedDeviceId: 'device_1' } }));
+      }
+      await expect(accept).rejects.toBeDefined();
+      expect(h.devices.list()).toEqual([]);
+      expect(loadCloudCredentials(credentialsFile)?.cloudDevices).toBeUndefined();
+      if (cause === 'window closed') {
+        const replacement = await h.cloud.openWindow();
+        await h.cloud.readWindow(replacement.windowId);
+        await expect(h.cloud.decideWindow(w.windowId, request.id, key, true)).rejects.toMatchObject({ code: 'pairing_code_expired' });
+        expect(h.devices.list()).toEqual([]);
+      }
+    },
+  );
+});
+
 describe('Cloud QR pairing lifecycle', () => {
   test.each(['mismatched receipt', 'logout', 'local revocation', 'Cloud revocation'] as const)(
     'a delayed Cloud acknowledgement cannot pair after %s',
@@ -980,7 +1125,8 @@ describe('Cloud QR pairing lifecycle', () => {
       const url = 'https://cloud.example.com';
       saveCloudCredentials(credFile, {
         url,
-        token: 'example',
+        registrationId: 'reg',
+        registration: 'example',
         user: { id: 'u', username: 'alice', email: null, displayName: null },
         savedAt: Date.now(),
       });
@@ -1048,10 +1194,11 @@ describe('Cloud QR pairing lifecycle', () => {
     const credFile = join(tempDir('hl-cloud-'), 'hub-cloud.json');
     saveCloudCredentials(credFile, {
       url: 'https://cloud.example.com',
-      token: 'tok_pair',
+      registrationId: 'reg',
+      registration: 'tok_pair',
       user: { id: 'u1', username: 'alice', email: null, displayName: null },
       savedAt: Date.now(),
-      cloudDevices: { [Buffer.from(phoneKp.publicKey).toString('hex')]: 'dev_old' },
+      cloudDevices: { [Buffer.from(phoneKp.publicKey).toString('hex')]: { id: 'dev_old', pairingId: 'old' } },
     });
 
     const h = makeHarness({
@@ -1125,7 +1272,7 @@ describe('Cloud QR pairing lifecycle', () => {
             pairing: { deviceId: 'dev_cloud_42', devicePubkey: phonePubB64 },
           });
         }
-        if (input.includes('/v1/devices/') && input.endsWith('/revoke')) {
+        if (input.includes('/pairings/') && init?.method === 'DELETE') {
           revokeCalls.push(input);
           return oldRevoke.promise;
         }
@@ -1136,7 +1283,7 @@ describe('Cloud QR pairing lifecycle', () => {
     // The push relay is the configured Cloud's, and only once signed in to it.
     expect(h.cloud.pushRelay()).toBeNull();
     await h.cloud.reconcile({ url: 'https://cloud.example.com', publish: false, locked: false, endpoints: {} });
-    expect(h.cloud.pushRelay()).toEqual({ url: 'https://cloud.example.com/v1/push/relay', token: 'tok_pair' });
+    expect(h.cloud.pushRelay()).toEqual({ url: 'https://cloud.example.com/v1/push/relay', token: 'access_tok_pair' });
 
     const started = await h.cloud.startCloudPair({ deviceClass: 'mobile' });
     expect(started.sessionId).toBe('pair_1');
@@ -1193,8 +1340,8 @@ describe('Cloud QR pairing lifecycle', () => {
     // A delayed revoke response for the old pairing must not erase the new mapping.
     oldRevoke.resolve(jsonRes({ ok: true }));
     await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(revokeCalls).toEqual(['https://cloud.example.com/v1/devices/dev_old/revoke']);
-    expect(loadCloudCredentials(credFile)?.cloudDevices?.[confirmed.device.pubkey]).toBe('dev_cloud_42');
+    expect(revokeCalls).toEqual([expect.stringContaining('/pairings/dev_old/old')]);
+    expect(loadCloudCredentials(credFile)?.cloudDevices?.[confirmed.device.pubkey]?.id).toBe('dev_cloud_42');
     // The phone's claimed push key is kept for its notifications; its routing id comes from the phone itself.
     expect(h.devices.pushOf(confirmed.device.id)).toEqual({ pushPubkey: phonePushB64, routingId: null, enabled: false });
   });
@@ -1204,7 +1351,8 @@ describe('Cloud QR pairing lifecycle', () => {
     const credFile = join(dir, 'hub-cloud.json');
     saveCloudCredentials(credFile, {
       url: 'https://cloud.example.com',
-      token: 'tok_esc',
+      registrationId: 'reg',
+      registration: 'tok_esc',
       user: { id: 'u1', username: 'alice', email: null, displayName: null },
       savedAt: Date.now(),
     });
@@ -1335,7 +1483,8 @@ describe('Cloud QR pairing lifecycle', () => {
     const credFile = join(tempDir('hl-cloud-'), 'hub-cloud.json');
     saveCloudCredentials(credFile, {
       url: 'https://cloud.example.com',
-      token: 'hubtok_pong',
+      registrationId: 'reg',
+      registration: 'hubtok_pong',
       user: { id: 'u1', username: 'alice', email: null, displayName: null },
       savedAt: Date.now(),
     });
@@ -1379,7 +1528,8 @@ describe('Cloud QR pairing lifecycle', () => {
     const credFile = join(tempDir('hl-cloud-offline-'), 'hub-cloud.json');
     saveCloudCredentials(credFile, {
       url: 'https://cloud.example.com',
-      token: 'hubtok_offline',
+      registrationId: 'reg',
+      registration: 'hubtok_offline',
       user: { id: 'u1', username: 'alice', email: null, displayName: null },
       savedAt: Date.now(),
     });

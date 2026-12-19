@@ -1,24 +1,19 @@
 // Cloud device-code login flow (start, cancel and abortable background polling).
-import type { Audit } from '../../audit.ts';
-import { Fail } from '../../fail.ts';
-import { RemoteErrorCode, type CloudLoginPending, type OfferEndpoints } from '../remote-types.ts';
-import type { CloudHttpClient } from './http.ts';
-import { isRecord, isSafeVerificationUrl, sanitizeHubName, sleepAbortable, type CloudCredentials } from './types.ts';
+import { Fail } from '../lib/fail.ts';
+import { sleep } from '../lib/wait.ts';
+import { RemoteErrorCode, type CloudLoginPending } from '../../../packages/hub-contract/src/remote.ts';
+import { isRecord, type CloudHttpClient, type CloudSession } from './http.ts';
 
 export interface CloudLoginDeps {
-  readonly hubId: string;
-  readonly hubName: () => string;
-  readonly offerEndpoints: () => OfferEndpoints;
-  readonly audit: Audit;
+  readonly clientName: () => string;
   readonly http: CloudHttpClient;
   readonly now: () => number;
   readonly isClosed: () => boolean;
   readonly getCloudUrl: () => string;
   readonly requireConfiguredUrl: () => string;
-  readonly getDesiredPublish: () => boolean;
-  readonly saveCredentials: (creds: CloudCredentials) => void;
+  readonly saveCredentials: (creds: CloudSession, signal: AbortSignal) => Promise<void> | void;
   readonly setLastError: (err: RemoteErrorCode | undefined) => void;
-  readonly startPublishing: (endpoints: OfferEndpoints) => Promise<void>;
+  readonly onSignedIn?: (creds: CloudSession) => Promise<void>;
   readonly onStateChange: () => void;
 }
 
@@ -56,7 +51,7 @@ export class CloudDeviceLogin {
   }
 
   private async begin(url: string, ac: AbortController): Promise<CloudLoginPending> {
-    const clientName = sanitizeHubName(this.d.hubName(), this.d.hubId);
+    const clientName = this.d.clientName();
     const res = await this.d.http.cloudJson<{
       device_code?: unknown;
       user_code?: unknown;
@@ -82,11 +77,16 @@ export class CloudDeviceLogin {
     const intervalSec = typeof res.interval === 'number' && Number.isFinite(res.interval) ? res.interval : 5;
     const expiresInSec = typeof res.expires_in === 'number' && Number.isFinite(res.expires_in) ? res.expires_in : 600;
 
-    if (!deviceCode || !userCode || !verificationUrl || !isSafeVerificationUrl(verificationUrl)) {
+    // Never send a user to a second origin or show a different code from
+    // the one the browser will approve. The base includes a self-hosted prefix.
+    if (
+      !deviceCode ||
+      deviceCode.length > 256 ||
+      !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(userCode) ||
+      verificationUrl !== url + '/device' ||
+      (verificationUrlComplete !== verificationUrl && verificationUrlComplete !== verificationUrl + '?code=' + userCode)
+    ) {
       throw new Fail('upstream_error', 502, 'cloud server returned an invalid device-code response');
-    }
-    if (!isSafeVerificationUrl(verificationUrlComplete)) {
-      throw new Fail('upstream_error', 502, 'cloud server returned an invalid verification URL');
     }
 
     const expiresAt = this.d.now() + Math.max(10, Math.min(3600, Math.floor(expiresInSec))) * 1000;
@@ -130,7 +130,7 @@ export class CloudDeviceLogin {
         this.d.onStateChange();
         return;
       }
-      const ok = await sleepAbortable(Math.min(intervalMs, remaining), signal);
+      const ok = await sleep(Math.min(intervalMs, remaining), signal, { unref: true });
       if (!ok || signal.aborted || this.d.isClosed() || this.d.getCloudUrl() !== url) return;
 
       if (this.d.now() >= expiresAt) continue;
@@ -147,14 +147,25 @@ export class CloudDeviceLogin {
           const body = isRecord(res.body) ? res.body : {};
           const token = typeof body.token === 'string' ? body.token.trim() : '';
           const rawUser = isRecord(body.user) ? body.user : null;
-          if (!token || !rawUser || typeof rawUser.id !== 'string' || typeof rawUser.username !== 'string') {
+          if (
+            !token ||
+            token.length > 4096 ||
+            /[\p{Cc}\p{Cf}]/u.test(token) ||
+            !rawUser ||
+            typeof rawUser.id !== 'string' ||
+            !/^[a-zA-Z0-9_-]{1,128}$/.test(rawUser.id) ||
+            typeof rawUser.username !== 'string' ||
+            !rawUser.username.trim() ||
+            rawUser.username.length > 128 ||
+            /[\p{Cc}\p{Cf}]/u.test(rawUser.username)
+          ) {
             this.pendingLogin = undefined;
             this.loginAbort = undefined;
             this.d.setLastError(RemoteErrorCode.CloudUnreachable);
             this.d.onStateChange();
             return;
           }
-          const creds: CloudCredentials = {
+          const creds: CloudSession = {
             url,
             token,
             user: {
@@ -170,25 +181,22 @@ export class CloudDeviceLogin {
             },
             savedAt: this.d.now(),
           };
-          this.pendingLogin = undefined;
-          this.loginAbort = undefined;
           try {
-            this.d.saveCredentials(creds);
+            await this.d.saveCredentials(creds, signal);
+            if (signal.aborted || this.loginAbort?.signal !== signal) return;
+            this.pendingLogin = undefined;
+            this.loginAbort = undefined;
           } catch {
+            if (signal.aborted || this.loginAbort?.signal !== signal) return;
+            this.pendingLogin = undefined;
+            this.loginAbort = undefined;
             // A one-time device code has been consumed. Do not poll it again.
             this.d.setLastError(RemoteErrorCode.CloudCredentialsSave);
             this.d.onStateChange();
             return;
           }
           this.d.setLastError(undefined);
-          this.d.audit.log(null, 'remote.publish', {
-            endpoint: 'cloud',
-            state: 'signed_in',
-            username: creds.user.username,
-          });
-          if (this.d.getDesiredPublish()) {
-            await this.d.startPublishing(this.d.offerEndpoints());
-          }
+          await this.d.onSignedIn?.(creds);
           this.d.onStateChange();
           return;
         }

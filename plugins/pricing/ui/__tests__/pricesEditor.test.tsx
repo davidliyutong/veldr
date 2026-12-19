@@ -39,25 +39,6 @@ const pricingDefs: SettingDef[] = [
     group: 'pricingCustom',
     order: 10,
   },
-  {
-    key: 'pricing.url',
-    type: 'string',
-    default: '',
-    scope: 'app',
-    section: 'pricing',
-    group: 'pricingUpdates',
-    order: 20,
-    advanced: true,
-  },
-  {
-    key: 'pricing.autoUpdate',
-    type: 'bool',
-    default: false,
-    scope: 'app',
-    section: 'pricing',
-    group: 'pricingUpdates',
-    order: 21,
-  },
   { key: 'plugins.pricing.enabled', type: 'bool', default: true, scope: 'app', section: 'plugins', order: 39 },
 ];
 

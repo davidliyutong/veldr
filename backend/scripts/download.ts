@@ -5,7 +5,7 @@ import { closeSync, existsSync, lstatSync, openSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { sha256File } from '../shared/host/checksum.ts';
 import { readRegularSync } from '../shared/host/regular.ts';
-import { publicAddress, strictUrlRefusal, type DnsLookupLike, type FetchLike } from '../shared/lib/http.ts';
+import { resolveAddress, strictUrlRefusal, type DnsLookupLike, type FetchLike } from '../shared/lib/http.ts';
 import { metadataGet } from '../shared/lib/metadataTransport.ts';
 import { BoundedBody, discardResponse, receiveResponse, streamResponseBody } from '../shared/lib/response-body.ts';
 import { waitForResult } from '../shared/lib/wait.ts';
@@ -54,7 +54,7 @@ async function download(
   let target = origin;
   for (let hops = 0; ; hops++) {
     signal.throwIfAborted();
-    const address = await waitForResult(publicAddress(target.hostname, transport?.lookup), signal);
+    const address = await waitForResult(resolveAddress(target.hostname, transport?.lookup), signal);
     let res: Response;
     try {
       res = await receiveResponse(

@@ -24,7 +24,7 @@ import {
 } from '@workspace/desktop-contract';
 import { HubSwitcher, RemoteHubNotice } from '../../components/hubs';
 import { t } from '../../i18n';
-import { countdownText, looksLikePairingCode } from '../../components/hubs/HubSwitcher';
+import { countdownText, looksLikePairingCode, removePairedHub } from '../../components/hubs/HubSwitcher';
 import { applySettings, loadSettings, setSetting, useSettings } from '../../core/settings';
 import { isItem, useMenu } from '@workspace/ui/contextMenu';
 import { useDialog } from '@workspace/ui/dialogState';
@@ -145,6 +145,85 @@ describe('hubs UI components & remote settings split', () => {
     });
     expect(pairCalls).toEqual([{ target: 'alice@gpu' }]);
     expect(document.querySelector('.hub-pair-stderr')?.textContent).toContain('Permission denied');
+  });
+
+  it('presents both directory fingerprints before confirming, and cancels a claim on tab change', async () => {
+    const id = 'rtc-lab',
+      attemptId = 'pair-1';
+    const entry = { hubId: 'lab', hubPubkey: 'A'.repeat(43), online: true, name: 'Lab', id };
+    const calls: string[] = [];
+    installHubShell(
+      { activeHubId: 'local', devicePubkey: '', hubs: [] },
+      {
+        cloud: async (cmd) => {
+          calls.push(cmd.action);
+          switch (cmd.action) {
+            case 'directory':
+              return { phase: 'directory', hubs: [entry] };
+            case 'pair':
+              return { phase: 'verify', attemptId, expiresAt: Date.now() + 50000, hubFingerprint: 'HUB ABCD', fingerprint: 'DEVICE EFGH' };
+            case 'confirm':
+              return { phase: 'paired', id };
+            default:
+              return { phase: 'signedIn', username: 'ann', url: 'https://example.org/cloud' };
+          }
+        },
+      },
+    );
+    await act(async () => root.render(createElement(HubSwitcher)));
+    const click = (selector: string) => act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
+    await click('[data-testid="hub-switcher-trigger"]');
+    await click('[data-testid="hub-pair-toggle"]');
+    const tab = '[role="tab"][data-value="cloud"]';
+    await click(tab);
+    const control = (label: string) =>
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="desktop-cloud"] button')).find(
+        (el) => el.textContent === label,
+      )!;
+    await act(async () => control(t('hubs.cloud.request')).click());
+    expect(Array.from(document.querySelectorAll('.hub-pair-fingerprint'), (n) => n.textContent)).toEqual(['HUB ABCD', 'DEVICE EFGH']);
+    expect(calls).not.toContain('confirm');
+    await click('[role="tab"][data-value="ssh"]');
+    expect(calls.at(-1)).toBe('cancel');
+    await click(tab);
+    await act(async () => control(t('hubs.cloud.request')).click());
+    await act(async () => control(t('hubs.cloud.confirm')).click());
+    expect(calls.at(-1)).toBe('confirm');
+    expect(document.querySelector('[data-testid="desktop-cloud"]')).toBeNull();
+    expect(
+      decodeEndpointResult('hubs.cloud', { phase: 'signedIn', username: 'ann', url: 'https://example.org/cloud', token: 'private' }).ok,
+    ).toBe(false);
+  });
+
+  it('offers retry or explicit local removal after a Cloud revocation could not be confirmed', async () => {
+    const calls: string[] = [];
+    installHubShell(
+      { activeHubId: 'local', devicePubkey: '', hubs: [] },
+      {
+        cloud: async ({ action }) => {
+          calls.push(action);
+          return action === 'forget' ? { phase: 'removed' } : { phase: 'error', error: 'cloud_revoke_failed' };
+        },
+      },
+    );
+    const removal = removePairedHub({ id: 'rtc-lab', name: 'Lab', address: { kind: 'rtc', hubId: 'lab' } }, { refresh: async () => {} });
+    const answer = async (alt = false) => {
+      const ask = useDialog.getState().current;
+      if (ask?.kind !== 'confirm') throw new Error('No dialog');
+      useDialog.setState({ current: undefined });
+      await act(async () => ask.resolve(!alt, undefined, alt));
+    };
+    await answer();
+    expect(calls).toEqual(['remove']);
+    expect(useDialog.getState().current).toMatchObject({
+      confirm: t('ui.retry'),
+      alt: t('hubs.cloud.forget'),
+      message: t('hubs.cloud.revokeFailed'),
+    });
+    await answer();
+    await answer(true);
+    expect(await removal).toBe(true);
+    expect(calls).toEqual(['remove', 'remove', 'forget']);
   });
 
   it('HubSwitcher pairs by code: the link alone, a bare code with its SSH target and key, the wait with the fingerprint, cancel and the outcome', async () => {

@@ -2,16 +2,17 @@
 
 Commands, flags, settings, keyboard shortcuts, endpoints, environment variables and files. `make check` fails when a flag or a route of the hub is missing here (`backend/scripts/reference.ts`); the tables of settings and commands are generated (`make tokens`), never edited by hand.
 
-The release-only [price publication command](../RELEASING.md#independent-price-publication) prepares the reviewed baseline for offline signing. It does not change a running hub.
-
 ## Commands
 
-The hub's executable is also the machine build of its platform ([42](features/42-typescript-backend.md)); a machine runs its own from `~/.veldr/agent/<build>/veldr`. The machine side's commands and `dial`, `pair` and `devices` run on Linux and macOS.
+The hub's executable is also the machine build of its platform ([42](features/42-typescript-backend.md)); a machine runs its own from `~/.veldr/agent/<build>/veldr`. The machine side's commands and `dial`, `pair`, `devices` and `cloud` run on Linux and macOS.
 
 - `veldr [serve] [flags]`: the headless hub ([flags](#serve-flags)).
 - `veldr desktop`: the desktop app's built-in hub, started by the app.
 - `veldr dial [--instance NAME]`: connects stdin and stdout to the hub's `client.sock` as a hublink client and nothing more: the forced command of a restricted SSH key ([deployment](deployment.md#remote-mode-hublink)).
 - `veldr pair [--instance NAME] [--pubkey KEY --name NAME [--device-class desktop|mobile]]`: pairs a device's key directly, as the owner of `client.sock`.
+- `veldr cloud login [--url URL] [--instance NAME]` signs the running headless hub into the configured service or a [self-hosted Cloud](deployment.md#remote-mode-hublink). Approve the device code in a browser.
+- `veldr cloud status [--json] [--instance NAME]` shows the account and publication state. `veldr cloud publish|unpublish|logout [--instance NAME]` changes publication or ends the registration.
+- `veldr pair --cloud [--instance NAME]` opens a short directory pairing window. Compare both fingerprints on the hub and the client before approving.
 - `veldr devices [--instance NAME] [list | revoke ID] [--json]`: lists paired devices or revokes one.
 - `veldr fetch-assets [flags] DIR`: downloads code-server releases and extensions for an offline site ([deployment](deployment.md#air-gapped-networks)); `--help` lists its flags.
 - `veldr version`: the version.
@@ -204,9 +205,7 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `usage.providers.pi` | `true`, `false` | `true` | – | – | `backend` |
 | `pricing.prices` | list of strings | `[]` | – | – | `backend` |
 | `collab.mcp.default` | `true`, `false` | `false` | – | – | `backend` |
-| `pricing.url` | string | `""` | – | – | `backend` |
 | `collab.managedConfig.default` | `true`, `false` | `false` | – | – | `backend` |
-| `pricing.autoUpdate` | `true`, `false` | `false` | – | – | `backend` |
 | `collab.approvalTimeout` | integer, 10–600 | `60` | – | – | `backend` |
 | `collab.waitTimeout` | integer, 1–120 | `30` | – | – | `backend` |
 | `plugins.pricing.enabled` | `true`, `false` | `true` | – | – | `backend` |
@@ -475,7 +474,7 @@ Run `bun scripts/dev.ts inspect --playground` for an isolated sample in Chromium
 
 `make test TEST_ARGS='--plugin git'` selects the server and renderer tests owned by one plugin. An empty selection fails without running unrelated suites. Use `--extended` to include extended cases.
 
-`bun scripts/dev.ts dataset --list --json` reports all declared external data sources, owners, version information and offline samples. Private provider model lists report a null baseline and version. The inventory reads repository declarations only. Use `dataset <id> --list` to see the replay command or omit `--list` to run it. Only `dataset pricing --online` fetches public candidates.
+`bun scripts/dev.ts dataset --list --json` reports all declared external data sources, owners, version information and offline samples. Private provider model lists report a null baseline and version. The inventory reads repository declarations only. Use `dataset <id> --list` to see the replay command or omit `--list` to run it.
 
 `bun scripts/dev.ts inventory --plugin <id>` reports the package, commands, routes and related integration checks. `mountedBy` identifies the feature that registered a route. `enabledBy` identifies its switch, if any.
 
@@ -489,7 +488,7 @@ Preview a trusted repository contribution with `bun scripts/dev.ts plugin new pa
 
 Use `bun scripts/dev.ts guide --index --json` to compare the source files in the state inventory with the local Codegraph database. Files outside that inventory and the completeness of graph edges remain unchecked.
 
-Run `bun scripts/dev.ts inventory` offline. To inspect a single declaration use `--route 'POST /api/m/:id/p/latex/compile'` or `--state media`. Add `--symbol updateSession` to `--state mobile-sessions` to find calls and references in the owner's TypeScript projects. With both options, `--all-projects` extends the search to TypeScript projects in every package scanned by the inventory. For a backend owner, including a plugin Hub or machine module, use `--state price-publications --store` to locate calls to the shared SQLite wrapper in the owner and its immediate backend importers. Run this separately from a symbol query. The route selector matches a registered pattern exactly. The route entry names its owning plugin and default audit events. See the [contributor guide](../CONTRIBUTING.md).
+Run `bun scripts/dev.ts inventory` offline. To inspect a single declaration use `--route 'POST /api/m/:id/p/latex/compile'` or `--state media`. Add `--symbol updateSession` to `--state mobile-sessions` to find calls and references in the owner's TypeScript projects. With both options, `--all-projects` extends the search to TypeScript projects in every package scanned by the inventory. For a backend owner, including a plugin Hub or machine module, use `--state price-snapshots --store` to locate calls to the shared SQLite wrapper in the owner and its immediate backend importers. Run this separately from a symbol query. The route selector matches a registered pattern exactly. The route entry names its owning plugin and default audit events. See the [contributor guide](../CONTRIBUTING.md).
 
 Run `bun scripts/dev.ts inventory --readers` to resolve shared reader calls in the renderer and plugin UIs. The command reports the owning state declarations at each call site and exits with a failure for a direct production call in a file without a declaration. Review indirect uses and unresolved references separately.
 
@@ -537,10 +536,28 @@ Run `bun scripts/dev.ts replay REPORT.json.gz` to see which scenarios have enoug
 | `GET /api/access/pair-codes`, `POST /api/access/pair-codes`, `GET /api/access/pair-codes/{cid}`, `POST /api/access/pair-codes/{cid}/approve`, `DELETE /api/access/pair-codes/{cid}` | Create an offer for a `deviceClass`, list codes, inspect a claim, approve or cancel. |
 | `GET /api/devices`, `DELETE /api/devices/{did}` | List devices or revoke a pairing and end its sessions. |
 | `GET /api/remote` | Check SSH, WSS and Cloud publication. |
-| `POST /api/remote/cloud/login`, `DELETE /api/remote/cloud/login`, `POST /api/remote/cloud/logout` | Start or cancel a Cloud sign-in, or sign out. |
+| `POST /api/remote/cloud/login`, `DELETE /api/remote/cloud/login`, `POST /api/remote/cloud/logout` | Start or cancel a headless Cloud sign-in, or sign out. The desktop shell manages the built-in account. |
+| `POST /api/remote/cloud/bind` | Install the built-in publisher’s registration over private desktop stdio. |
+| `POST /api/remote/cloud/window`, `GET /api/remote/cloud/window/{id}`, `DELETE /api/remote/cloud/window/{id}` | Open a directory pairing window, check a claim or close the window. |
+| `POST /api/remote/cloud/window/{id}` | Approve or reject the displayed session and device key. |
+| `DELETE /api/remote/cloud/pairing` | Revoke this authenticated device’s Cloud pairing on this hub. |
 | `POST /api/remote/cloud/pair`, `GET /api/remote/cloud/pair/{sid}`, `POST /api/remote/cloud/pair/{sid}/confirm` | Start, poll or confirm QR pairing. |
 | `PUT /api/push/target`, `DELETE /api/push/target` | Set or remove this phone's [notification target](features/53-mobile-pwa.md#notifications). |
 | `PUT /api/push/presence` | Report whether this phone shows the app. |
+
+#### Cloud service
+
+The [self-hosted service](deployment.md#self-hosting-cloud--mobile-pwa-on-cloudflare) handles the following operations outside the hub API.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /v1/hubs/{hubId}/registration`, `DELETE /v1/hubs/{hubId}/registration/{id}` | Register a publisher after interactive sign-in or revoke that registration. |
+| `POST /v1/hubs/{hubId}/session` | Exchange a registration secret for a short-lived session for that hub. |
+| `GET /v1/directory/hubs` | List the account’s published hubs. |
+| `POST /v1/hubs/{hubId}/pairing-window`, `GET /v1/hubs/{hubId}/pairing-window/{id}`, `DELETE /v1/hubs/{hubId}/pairing-window/{id}` | Allow directory requests, poll claims or close the window. |
+| `POST /v1/pairing/sessions`, `GET /v1/pairing/sessions/{id}`, `DELETE /v1/pairing/sessions/{id}` | Create or read a pairing session, or withdraw a directory request. Send `directory: true` when selecting a hub from the list. |
+| `POST /v1/pairing/sessions/{id}/claim`, `POST /v1/pairing/sessions/{id}/confirm` | Submit proof of possession or record the hub’s confirmation. |
+| `DELETE /v1/hubs/{hubId}/pairings/{deviceId}/{sessionId}` | Revoke the specified pairing and its tickets, leases and push routes. |
 
 ### Machines
 
@@ -734,14 +751,12 @@ The pinned dependencies and their update channel ([SECURITY.md](../SECURITY.md))
 
 ### Model pricing
 
-The bundled, custom and release-signed model price tables ([57](features/57-model-pricing.md), `plugins.pricing.enabled`).
+The [pricing plugin](features/57-model-pricing.md) supplies rates and context limits.
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/p/pricing` | Effective pricing version, verified publication, signature identity, expiry and scheduled check status. Distinguishes a missing or unverifiable selection from an unavailable staged publication. |
-| `POST /api/p/pricing/check` | Check the configured signed price source (`pricing.url`) and stage the verified result. Disabled offline. |
-| `POST /api/p/pricing/import` | Verify and stage the signed JSON text and its detached signature without changing active estimates. |
-| `POST /api/p/pricing/apply` | Select the staged revision by its envelope digest or restore `bundled`. |
+| `GET /api/p/pricing` | Current snapshot version (empty when unavailable), offline flag and refresh timestamps. |
+| `POST /api/p/pricing/check` | Refresh from LiteLLM and immediately activate valid prices. Returns the snapshot version. Unavailable offline. |
 
 ## Environment variables
 

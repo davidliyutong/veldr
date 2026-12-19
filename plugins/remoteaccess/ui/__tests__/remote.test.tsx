@@ -141,6 +141,16 @@ function fakeHub(): Hub {
       if (url === '/api/remote') return Response.json(hub.status);
       if (url === '/api/access') return Response.json(hub.access);
       if (url === '/api/devices') return Response.json(hub.devices);
+      if (url === '/api/remote/cloud/window' || url === '/api/remote/cloud/window/w1') {
+        if (method === 'DELETE' || (url.endsWith('w1') && method === 'POST')) return Response.json({ ok: true });
+        return Response.json({
+          windowId: 'w1',
+          hubId: hub.status.hubId,
+          fingerprint: hub.status.fingerprint,
+          expiresAt: Date.now() + 300000,
+          claim: hub.cloudPairs['ps-cloud-1'],
+        });
+      }
       if (url === '/api/remote/cloud/login' && method === 'POST') {
         const pending = {
           userCode: 'ABCD-1234',
@@ -939,9 +949,32 @@ describe('Settings › Remote Access', () => {
       hub.status.pairing.code = false;
     } else hub.status.ssh = { ...hub.status.ssh, enabled: false, listening: false };
     await openPair();
-    await click(dialog('[role="radio"][data-value="mobile"]'));
+    if (withWss) await click(dialog('[role="radio"][data-value="mobile"]'));
+    else {
+      expect(dialog('[role="radio"][data-value="desktop"]')).toBeNull();
+      expect(dialog()!.textContent).not.toContain(t('error.remote_not_published'));
+    }
     return hub;
   }
+  it('approves exactly the displayed Cloud directory claim, with no Enter-to-approve default', async () => {
+    const hub = await openCloudPair();
+    await click(dialog('[data-action="directory"]'));
+    expect(dialog()!.textContent).toContain(hub.status.fingerprint);
+    claimCloud(hub, { deviceName: 'Studio', deviceClass: 'desktop' });
+    await advance(1600);
+    expect(document.activeElement).toBe(dialog('[data-testid="cloud-pair-claim"]'));
+    expect(dialog()!.textContent).toContain('ABCD 1234 EFGH 5678');
+    claimCloud(hub, { devicePubkey: 'a1'.repeat(32) });
+    await advance(1800);
+    await click(dialog('[data-action="approve"]'));
+    expect(hub.calls.find((c) => c.method === 'POST' && c.url.endsWith('/window/w1'))?.body).toEqual({
+      sessionId: 'ps-cloud-1',
+      devicePubkey: '99'.repeat(32),
+      approve: true,
+    });
+    expect(dialog()!.textContent).toContain('Studio is paired');
+  });
+
   it('pairs a mobile device via Cloud QR: choice with trusted WSS, issue, poll claimed, fingerprint, confirm and stop polling', async () => {
     const hub = await openCloudPair(true);
     // Segmented choice offered with Cloud (WebRTC) as default; Direct WSS is also selectable.

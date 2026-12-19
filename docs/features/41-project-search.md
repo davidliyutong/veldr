@@ -42,7 +42,7 @@ Deliberate and external engine-specific differences:
 - **User-written `\w` and `\b` in regex mode**: ripgrep's Rust regex treats `\w` and `\b` as Unicode-aware, whereas RE2JS and JavaScript `/u` keep `\w` and `\b` ASCII-only (`[A-Za-z0-9_]`); use the Whole Word toggle or explicit `\p{...}` classes for script-independent boundaries.
 - **RE2JS `Other_Alphabetic` edge**: RE2JS lacks the named `\p{Alphabetic}` property and approximates it with `\p{L}\p{Nl}`, so rare `Other_Alphabetic` symbols outside general categories `L`/`Nl` (for example `ⓚ` U+24DA) act as boundaries in the walker but as word characters in ripgrep and JS engines.
 - **Monaco interactive editor find**: Retains zero-length regex matches (such as `^` or `$`) and supports multiline regexes (`\n`, `\r`, `\W`) so Replace and Replace All can prefix/suffix lines or span line breaks.
-- **Remote ripgrep versions**: ripgrep 14+ implements `--word-regexp` with zero-width half-assertions (`\b{start-half}`/`\b{end-half}`), matching adjacent single-separator words (`a,a,a`, `+++`); older ripgrep binaries (<14) consume surrounding `\W` and may miss immediately adjacent whole-word matches on the same line.
+- **Remote ripgrep versions**: ripgrep 14+ implements `--word-regexp` with zero-width half-assertions (`\b{start-half}`/`\b{end-half}`), matching adjacent single-separator words (`a,a,a`, `+++`); older binaries may miss adjacent matches. Debian 12’s ripgrep 13 finds all three words in `a,a,a` but only the first and last symbols in `+++`.
 
 ### Bounded, not streamed
 

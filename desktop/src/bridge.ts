@@ -147,6 +147,7 @@ export const channels = {
   /** page → shell, answered: pair a remote hub via SSH (or submit P6 pair request). */
   hubsPairSsh: HOST_ENDPOINTS['hubs.pairSsh'].channel,
   /** page → shell, answered: pair a hub by a one-time code (its offer's link or QR text, or a bare code). */
+  hubsCloud: HOST_ENDPOINTS['hubs.cloud'].channel,
   hubsPairOffer: HOST_ENDPOINTS['hubs.pairOffer'].channel,
   /** page → shell, answered: cancel the pairing by code under way. */
   hubsCancelPair: HOST_ENDPOINTS['hubs.cancelPair'].channel,

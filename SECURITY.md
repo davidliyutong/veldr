@@ -25,9 +25,15 @@ A hub opens no TCP port by default. Publish it explicitly in [Remote Access](doc
 - A corrupt or symlinked hub identity stops startup instead of being replaced.
 - Hub identity, WSS and Cloud credentials are private files. Desktop device keys are in the system credential store, a phone's are non-extractable WebCrypto keys. Compromise of the device, or of the origin serving the phone app, still lets an attacker use them.
 
-### Cloud and phones
+### Cloud and remote devices
 
 The [Cloud](docs/features/53-mobile-pwa.md) is optional, and the hub ships without a Cloud address. Cloud sign-in, leases and signaling never replace the hub's device check. A Cloud QR registration requires proof of possession and explicit fingerprint confirmation. After an interrupted registration, check both device lists before trying again.
+
+A compromised directory can substitute a key on first use. Compare the hub and device fingerprints independently of Cloud on both trusted endpoints before approving. Both WSS and WebRTC authenticate the pinned identity. The client checks the hub ID over that encrypted session before opening a workspace. The service and any TURN relay can observe metadata or prevent connections.
+
+The device-code verification page belongs to the configured service. The desktop main process encrypts its account token and independent Cloud device keys with system safe storage. The built-in hub receives only its publisher registration over private stdio. The registration can be revoked separately and cannot open a workspace. The local management socket accepts Cloud commands only from its unrelayed owner.
+
+Removing a Cloud pairing requires the caller’s authenticated device key and the original pairing identifier. Forgetting it locally leaves the remote outcome unverified.
 
 Revocation also closes established WebRTC sessions, which can outlast their signaling socket. Push messages are encrypted for the phone on the hub; the relay sees routing and delivery metadata. Treat the origin serving the PWA as trusted code, and keep Cloud administrator credentials and the bootstrap secret private.
 
@@ -85,7 +91,7 @@ The [usage plugin](docs/features/29-ai-usage.md) reads CLI credentials on the ma
 
 ### Model pricing
 
-The [pricing plugin](docs/features/57-model-pricing.md) verifies release-signed price tables against compiled-in release keys, enforces a monotonic sequence floor against rollback and refuses non-HTTPS, credentialed or redirected URLs for both publication fetches and optional health-check heartbeat webhooks. Treat heartbeat URLs as bearer secrets and pass them only through CI secrets.
+By default the hub’s [pricing plugin](docs/features/57-model-pricing.md) fetches unsigned JSON from exactly `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json` on startup, daily, on retry and on manual refresh. Disabling the plugin or running with `--offline` prevents even DNS lookup. The public HTTPS transport refuses redirects, bounds time and size, and sends no model identifiers, usage or provider credentials. The hub trusts LiteLLM and HTTPS for rate accuracy and freshness. There is no release signature or rollback protection for this metadata. Compromised or stale data can distort estimates and context limits. Both hub and node validate table structure. Only the authenticated hub supplies prices to a node. Artifact verification is unchanged.
 
 ### AI providers
 

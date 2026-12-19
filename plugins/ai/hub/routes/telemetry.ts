@@ -93,6 +93,12 @@ export function registerTelemetryRoutes(rctx: AiRouteContext): void {
     const parsed = usageRangeSchema.safeParse(rawRange);
     if (!parsed.success) throw new Fail('bad_request', 400, 'range must be one of 7d, 30d, 90d, 365d, all');
     const summary = await deps.store.queryUsage(parsed.data, deps.now());
+    if (deps.pricing.active().key === 'hidden') {
+      for (const row of [summary.totals, ...summary.byDay, ...summary.byModel, ...summary.byTask]) {
+        row.costUsdMicros = 0;
+        row.costs = [{ status: 'missing_price', requests: row.requests, version: '', costUsdMicros: 0 }];
+      }
+    }
     return noStoreJson(c, summary);
   });
 }

@@ -8,6 +8,8 @@ import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import { ExternalLink, Lock, X } from 'lucide-react';
 import { APP_SLUG } from '@workspace/client-core/brand';
 import { t, type MessageKey } from '@host/i18n';
+import { hostCaps } from '@host/desktop';
+import { cloudCommand, DesktopCloudAccount, signOutDesktopCloud } from '@host/hubSwitcher';
 import { codeText } from '@host/http';
 import { safeWebUrl } from '@workspace/client-core/webUrl';
 import { setSetting, type SettingValue } from '@host/settings';
@@ -590,12 +592,25 @@ function openVerificationUrl(url: string): void {
 
 function CloudCard({ status, onChanged }: { status: RemoteStatus; onChanged(): void }) {
   const { cloud } = status;
+  const builtin = !status.headless;
+  const local = builtin && hostCaps().hubs && hostCaps().mode === 'local';
   const { value: configuredUrl, locked: urlLocked } = useRemoteValue<string>(RemoteSetting.CloudUrl, cloud.url, true);
   const { value: publishOn, locked: publishLocked } = useRemoteValue<boolean>(RemoteSetting.CloudPublish, cloud.publish, true);
   const locked = cloud.locked || urlLocked;
 
   const [urlDraft, setUrlDraft] = useState(configuredUrl);
   useEffect(() => setUrlDraft(configuredUrl), [configuredUrl]);
+  // Offer the access account's server without changing publication settings.
+  useEffect(() => {
+    if (!local || configuredUrl || locked) return;
+    let current = true;
+    void cloudCommand({ action: 'status' }).then((result) => {
+      if (current && result.phase === 'signedIn') setUrlDraft((draft) => draft || result.url);
+    });
+    return () => {
+      current = false;
+    };
+  }, [local, configuredUrl, locked]);
   // A POST/DELETE's answer can arrive before the next status read. Once
   // the hub reports a new snapshot, only its own login may be displayed.
   const [login, setLogin] = useState<{ owner: RemoteStatus['cloud']; pending?: CloudLoginPending }>();
@@ -653,6 +668,11 @@ function CloudCard({ status, onChanged }: { status: RemoteStatus; onChanged(): v
       if (publishLocked || (publishOn && live && !(await ask('cloud.unpublish')))) return;
       const failure = await setSetting(RemoteSetting.CloudPublish, !publishOn);
       if (failure) throw failure;
+    } else if (builtin) {
+      if (!local || action !== 'logout') return;
+      const result = await signOutDesktopCloud();
+      if (!result || !target.current()) return;
+      if (result.phase === 'error') throw codeText(result.error);
     } else {
       if (action === 'logout' && (cloud.published || live) && !(await ask('cloud.signOut'))) return;
       const res = await (action === 'login' ? startCloudLogin() : action === 'cancel' ? cancelCloudLogin() : logoutCloud());
@@ -745,7 +765,13 @@ function CloudCard({ status, onChanged }: { status: RemoteStatus; onChanged(): v
       </div>
       {locked && <Locked />}
 
-      {configuredUrl !== '' && !cloud.signedIn && (
+      {builtin && !local && <p className="setting-desc">{t('remote.cloud.localAccount')}</p>}
+      {configuredUrl !== '' && !cloud.signedIn && local && (
+        <div className="remote-subcard">
+          <DesktopCloudAccount key={server} purpose="publish" url={configuredUrl} onBound={onChanged} />
+        </div>
+      )}
+      {configuredUrl !== '' && !cloud.signedIn && !builtin && (
         <div className="remote-subcard remote-cloud-login">
           {pending ? (
             <div className="remote-cloud-login" data-testid="remote-cloud-login-pending">
@@ -800,9 +826,11 @@ function CloudCard({ status, onChanged }: { status: RemoteStatus; onChanged(): v
               </span>
             }
             control={
-              <button type="button" className="sm" data-action="cloud-logout" disabled={busy} onClick={() => void run('logout')}>
-                {t('remote.cloud.signOut')}
-              </button>
+              (!builtin || local) && (
+                <button type="button" className="sm" data-action="cloud-logout" disabled={busy} onClick={() => void run('logout')}>
+                  {t('remote.cloud.signOut')}
+                </button>
+              )
             }
           />
           <SettingItem

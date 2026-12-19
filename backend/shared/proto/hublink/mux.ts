@@ -752,6 +752,13 @@ export class Multiplexer {
     return this.state.phase === 'closed';
   }
 
+  // A caller revoking its own device can receive an authenticated GOAWAY
+  // before its HTTP response. An L0 close string cannot acknowledge it.
+  private receivedGoaway?: string;
+  get peerGoaway() {
+    return this.receivedGoaway;
+  }
+
   stats(): MuxStats {
     return {
       openStreams: this.streams.size,
@@ -1146,6 +1153,7 @@ export class Multiplexer {
         return;
       case FrameType.GOAWAY: {
         const g = decodeGoawayPayload(frame.payload);
+        this.receivedGoaway = g?.reason;
         this.close(g ? `goaway(${g.code}): ${g.reason}` : 'goaway');
         return;
       }

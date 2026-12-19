@@ -170,7 +170,7 @@ describe('AiStore (SQLite hub DB)', () => {
       const store = new AiStore(dbPath, () => {});
       const e1 = sampleEntry(1);
       store.putReviewBatch([e1], 1000);
-      expect(AI_SCHEMA_VERSION).toBe(5);
+      expect(AI_SCHEMA_VERSION).toBe(6);
       expect(store.queryUsage('all').totals.costs).toEqual([{ status: 'legacy', version: '', requests: 3, costUsdMicros: 101 }]);
       const db = openShared(dbPath);
       try {
@@ -603,5 +603,44 @@ test('same-day price changes keep their original amounts and count unknown reque
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('missing AI requests are backfilled at individual tiers once across restarts', async () => {
+  const { tempDir } = await import('../../../../backend/shared/testdata/tempdir.ts');
+  const { fixturePricing } = await import('../../../../backend/shared/testdata/pricing.ts');
+  const path = join(tempDir('ai-prices-'), 'hub.db');
+  const store = new AiStore(path, () => {});
+  const now = Date.UTC(2027, 0, 1);
+  {
+    for (const inputTokens of [200000, 300000])
+      store.recordUsage({
+        day: '2027-01-01',
+        task: 'explain',
+        provider: 'custom',
+        model: 'gpt-5.4',
+        inputTokens,
+        outputTokens: 0,
+        requests: 1,
+        ok: 1,
+        costStatus: 'missing_price',
+        pending: { provider: 'openai', at: now },
+      });
+    expect(store.queryUsage('all').totals.costs).toMatchObject([{ status: 'missing_price', requests: 2 }]);
+  }
+  const next = new AiStore(path, () => {});
+  {
+    next.resolvePrices({ providers: fixturePricing.providers }, now);
+    next.resolvePrices(
+      { providers: fixturePricing.providers, own: { 'gpt-5.4': { inputMax: null, input: 1, cached: 1, output: 1 } } },
+      now,
+    );
+    expect(next.queryUsage('all').totals).toMatchObject({
+      requests: 2,
+      ok: 2,
+      inputTokens: 500000,
+      costUsdMicros: 2000000,
+      costs: [{ status: 'estimated', requests: 2 }],
+    });
   }
 });

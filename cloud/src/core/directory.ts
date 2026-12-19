@@ -8,6 +8,7 @@ export const MAX_HUBS_PER_ACCOUNT = 32;
 export const MAX_ENDPOINTS_PER_HUB = 16;
 
 interface HubRow {
+  registration_id?: string | null;
   hub_id: string;
   account_id: string;
   name: string;
@@ -32,6 +33,7 @@ export function mapHubRow(row: HubRow): HubDirectoryRecord {
   }
   return {
     hubId: row.hub_id,
+    ...(row.registration_id ? { registrationId: row.registration_id } : {}),
     accountId: row.account_id,
     name: row.name,
     hubPubkey: row.hub_pubkey,
@@ -127,6 +129,7 @@ export async function requireOwnedHub(db: SqlDatabase, accountId: string, hubId:
 }
 
 interface HubMetadata {
+  registrationId?: string;
   accountId: string;
   hubId: string;
   endpoints?: EndpointCandidate[];
@@ -168,6 +171,8 @@ async function writeHub(
          last_seen_at = MAX(last_seen_at, ?), updated_at = MAX(updated_at, ?)
        WHERE hub_id = ? AND account_id = ? AND hub_pubkey = ? AND created_at = ?
          AND EXISTS (SELECT 1 FROM users WHERE id = hub_directory.account_id AND status = 'active')
+         AND (? IS NULL OR EXISTS (SELECT 1 FROM hub_registrations r WHERE r.hub_id=hub_directory.hub_id AND r.id=?))
+         AND (? = hub_pubkey OR NOT EXISTS (SELECT 1 FROM hub_registrations r WHERE r.hub_id=hub_directory.hub_id))
        RETURNING *`,
       [
         registration?.name ?? null,
@@ -182,13 +187,16 @@ async function writeHub(
         accountId,
         previous.hub_pubkey,
         previous.created_at,
+        input.registrationId ?? null,
+        input.registrationId ?? null,
+        registration?.hubPubkey ?? previous.hub_pubkey,
       ],
     );
     if (!updated) throw new CloudError(404, 'hub_not_found', 'Hub not found');
     return mapHubRow(updated);
   }
 
-  if (!registration) throw new CloudError(404, 'hub_not_found', 'Hub not found');
+  if (!registration || input.registrationId) throw new CloudError(404, 'hub_not_found', 'Hub not found');
   // The last free slot can be taken between two first registrations.
   const inserted = await db.first<HubRow>(
     `INSERT INTO hub_directory (
@@ -277,7 +285,10 @@ export async function setHubOfflineIfGeneration(db: SqlDatabase, hubId: string, 
  * Lists all Hubs owned by the account (including unpublished ones for management).
  */
 export async function listOwnedHubs(ctx: CloudServiceContext, accountId: string): Promise<HubDirectoryRecord[]> {
-  const rows = await ctx.db.all<HubRow>('SELECT * FROM hub_directory WHERE account_id = ? ORDER BY updated_at DESC', [accountId]);
+  const rows = await ctx.db.all<HubRow>(
+    'SELECT h.*,r.id AS registration_id FROM hub_directory h LEFT JOIN hub_registrations r ON r.hub_id=h.hub_id WHERE h.account_id = ? ORDER BY h.updated_at DESC',
+    [accountId],
+  );
   return rows.map(mapHubRow);
 }
 

@@ -17,7 +17,7 @@ export const en = {
   'status.replaced': 'Another tab or window took over this pairing’s session. Come back to this one to take it again.',
   'status.signInAgain': 'The cloud sign-in expired: sign in again to reach this Hub.',
   'status.connectFailed': 'Could not connect ({message}). Retrying…',
-  'status.transport.rtc': 'WebRTC P2P',
+  'status.transport.rtc': 'WebRTC',
   'status.transport.wss': 'Direct WSS',
 
   'auth.signInHint':
@@ -54,6 +54,20 @@ export const en = {
   'hubs.notPairedHint': 'Not paired on this phone',
 
   'pair.title': 'Pair a Hub',
+  'pair.directoryHint': 'On the Hub, open Cloud pairing in Remote access or run {command}. Keep both screens in view.',
+  'pair.request': 'Request pairing',
+  'pair.compare': 'Compare both fingerprints with the Hub screen. If either differs, cancel on both screens.',
+  'pair.hubKey': 'Hub fingerprint',
+  'pair.deviceKey': 'This phone',
+  'pair.match': 'Both fingerprints match',
+  'pair.windowClosed': 'Open Cloud pairing on the Hub and try again.',
+  'hubs.cloudRemoveHint': 'Revoke this phone on the Hub and remove its saved pairing',
+  'hubs.cloudRemoveBody':
+    'This asks the Hub to revoke this phone and removes the pairing, local data and notifications from this phone. Other Hubs stay paired.',
+  'hubs.revokeFailed':
+    'The Hub did not confirm revocation. Try again or forget the pairing here. If you forget it, check the device list on the Hub and revoke this phone there.',
+  'hubs.forgetLocal': 'Forget on this phone only',
+  'hubs.removeFailed': 'Could not remove the saved pairing. Try again.',
   'pair.hint':
     'On the Hub, open Settings › Remote Access › Pairing and choose Pair a Device. Scan the QR code or paste the pairing text here.',
   'pair.payloadLabel': 'Pairing text',
@@ -182,6 +196,9 @@ export const en = {
   'home.corelessHint': 'Its terminal service is not running: sessions show once it is started',
   'home.pairTitle': 'Pair this phone with a Hub',
   'home.pairHint': 'On the Hub, open Settings › Remote Access › Pair a Device, then scan or paste its pairing text here.',
+  'home.cloudPairAction': 'Choose a Cloud Hub',
+  'home.cloudPairHint': 'Sign in to choose a published Hub, or use a pairing code from the Hub.',
+  'home.codePairAction': 'Scan or paste a code',
   'home.pairAction': 'Pair a Hub',
   'home.signInTitle': 'Sign in to reach your paired Hubs',
   'home.signInHint': 'This phone has Hubs paired through the Cloud. Sign in to your Cloud account to show and connect to them.',

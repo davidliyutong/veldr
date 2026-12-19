@@ -1,74 +1,67 @@
-// The administrator selects the publication URL separately from dependency
-// updates. A manual check only stages the result. Only a scheduled check
-// under a still-current subscription can activate it in the same commit.
 import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { publicMetadata, type FetchLike } from '../../../backend/shared/lib/http.ts';
+import { liteLLMPricing } from './litellm.ts';
 import type { PricingStore } from './store.ts';
 
-interface Options {
-  store: PricingStore;
-  policy: () => { url: string; automatic: boolean };
-  offline: boolean;
-  fetch?: FetchLike;
-  activated: () => void;
-}
-
 export class PriceUpdates {
-  private readonly options: Options;
-  private current?: AbortController;
+  private pending?: Promise<string>;
+  private controller = new AbortController();
   private failures = 0;
-  constructor(options: Options) {
+  private timer?: ReturnType<typeof setTimeout>;
+  attemptedAt?: string;
+  private readonly store: PricingStore;
+  private readonly options: { offline: boolean; fetch?: FetchLike; now: () => number; interval: number; changed: () => void };
+  constructor(store: PricingStore, options: PriceUpdates['options']) {
+    this.store = store;
     this.options = options;
   }
-  state() {
-    const { url } = this.options.policy();
-    return { ...this.options.store.history(url), ...this.policy() };
+  start() {
+    if (this.options.offline) return;
+    if (this.controller.signal.aborted) this.controller = new AbortController();
+    this.schedule(0);
   }
-  policy() {
-    const { url, automatic } = this.options.policy();
-    return { configured: !!url, automatic, offline: this.options.offline };
-  }
-  cancel() {
-    this.current?.abort();
-    this.current = undefined;
-  }
-  reset() {
-    this.cancel();
+  stop() {
+    clearTimeout(this.timer);
+    this.controller.abort();
+    this.pending = undefined;
     this.failures = 0;
   }
-  delay(interval: number) {
-    return this.failures ? Math.min(interval, 60_000 * 2 ** Math.min(this.failures - 1, 11)) : interval;
+  private schedule(delay: number) {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      void this.check().catch(() => {});
+    }, delay);
+    this.timer.unref?.();
   }
-  async check(mode: 'manual' | 'scheduled', parent: AbortSignal) {
+  async check() {
+    if (this.options.offline) throw new Fail('offline', 400);
+    if (this.controller.signal.aborted) throw new Fail('cancelled', 499);
+    if (this.pending) return this.pending;
+    const { signal } = this.controller;
+    this.pending = this.refresh(signal).finally(() => {
+      if (signal.aborted) return;
+      this.pending = undefined;
+      const interval = this.options.interval;
+      this.schedule(this.failures ? Math.min(interval, 60000 * 2 ** Math.min(this.failures - 1, 11)) : interval);
+    });
+    return this.pending;
+  }
+  private async refresh(signal: AbortSignal) {
     const o = this.options;
-    const { url, automatic } = o.policy();
-    if (o.offline) throw new Fail('offline', 400);
-    if (!url) throw new Fail('channel_pinned', 400);
-    const auto = mode === 'scheduled';
-    if (parent.aborted || (auto && !automatic)) throw new Fail('cancelled', 499);
-    if (this.current) throw new Fail('busy', 409);
-    const token = o.store.begin(url);
-    const controller = (this.current = new AbortController());
-    const signal = AbortSignal.any([parent, controller.signal]);
+    this.attemptedAt = new Date(o.now()).toISOString();
     try {
-      const [doc, sig] = await publicMetadata({ purpose: 'signed-pricing', url }, { offline: o.offline, signal, fetch: o.fetch });
-      const latest = o.policy();
-      if (signal.aborted || latest.url !== url || (auto && !latest.automatic)) throw new Fail('cancelled', 499);
-      const utf8 = new TextDecoder('utf8', { fatal: true, ignoreBOM: true });
-      const info = o.store.stage({ raw: utf8.decode(doc), signature: utf8.decode(sig) }, auto, token);
+      const [bytes] = await publicMetadata({ purpose: 'model-prices' }, { offline: o.offline, signal, fetch: o.fetch });
+      signal.throwIfAborted();
+      const snapshot = liteLLMPricing(JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(bytes)));
+      const changed = snapshot.version !== this.store.current?.version;
+      this.store.replace(snapshot, new Date(o.now()).toISOString());
       this.failures = 0;
-      if (auto) o.activated();
-      return info;
+      if (changed) o.changed();
+      return snapshot.version;
     } catch (error) {
       if (signal.aborted) throw new Fail('cancelled', 499);
-      const fail = error instanceof Fail ? error : new Fail('manifest_fetch_failed', 502);
-      if (controller === this.current && fail.code !== 'cancelled') {
-        this.failures++;
-        o.store.failed(token, fail.code);
-      }
-      throw fail;
-    } finally {
-      if (controller === this.current) this.current = undefined;
+      this.failures++;
+      throw error instanceof Fail ? error : new Fail('pricing_invalid', 502);
     }
   }
 }

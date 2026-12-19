@@ -22,6 +22,11 @@ import { deviceClassLabel, formatCountdown } from './labels';
 import { QrCode } from './QrCode';
 import { Callout, useNow, useRemoteTarget, useRemoteValue } from './ui';
 import {
+  openCloudWindow,
+  readCloudWindow,
+  closeCloudWindow,
+  decideCloudWindow,
+  type CloudPairingWindow,
   approvePairCode,
   cancelPairCode,
   CloudPairState,
@@ -113,8 +118,10 @@ type Shown = Omit<IssuedPairCode, 'code'> & { kind: 'direct'; code: PairCodeView
 type CodeReply = Pick<Shown, 'rev' | 'code'>;
 type CloudShown = { kind: 'cloud'; created: StartCloudPairResult; status: CloudPairStatusResult };
 type CloudOutcome = { kind: 'confirmed'; receipt: ConfirmCloudPairResult } | { kind: 'unconfirmed'; error?: string };
-type Step = Shown | CloudShown | CloudOutcome | { kind: 'choose' };
+type WindowStep = { kind: 'directory'; opened: CloudPairingWindow };
+type Step = Shown | CloudShown | CloudOutcome | WindowStep | { kind: 'choose' };
 type Change =
+  | WindowStep
   | { kind: 'choose' }
   | { kind: 'issued'; issued: IssuedPairCode; now: number }
   | { kind: 'cloud'; created: StartCloudPairResult }
@@ -129,6 +136,7 @@ function pendingCloud(status: CloudPairState) {
 function transition(step: Step, change: Change): Step {
   switch (change.kind) {
     case 'choose':
+    case 'directory':
       return change;
     case 'issued': {
       const { issued, now } = change;
@@ -170,6 +178,13 @@ export function PairDeviceDialog({
   const [step, dispatch] = useReducer(transition, { kind: 'choose' });
   const shown = step.kind === 'direct' ? step : undefined;
   const again = () => dispatch({ kind: 'choose' });
+  const windowId = step.kind === 'directory' ? step.opened.windowId : undefined;
+  useEffect(
+    () => () => {
+      if (windowId) void closeCloudWindow(windowId);
+    },
+    [windowId],
+  );
   // A code that may still be claimed is withdrawn when the dialog goes away.
   const live = useRef<string | undefined>(undefined);
   const liveId = shown && isLiveCode(shown.code.state) ? shown.code.id : undefined;
@@ -217,6 +232,8 @@ export function PairDeviceDialog({
     >
       {shown ? (
         <CodeStep shown={shown} dispatch={dispatch} {...actions} />
+      ) : step.kind === 'directory' ? (
+        <DirectoryStep opened={step.opened} onChanged={onChanged} {...actions} />
       ) : step.kind === 'cloud' ? (
         <CloudPairStep shown={step} dispatch={dispatch} onChanged={onChanged} {...actions} />
       ) : step.kind === 'confirmed' || step.kind === 'unconfirmed' ? (
@@ -239,6 +256,7 @@ export function PairDeviceDialog({
           onPublishing={onPublishing}
           onCancel={onClose}
           onIssued={(issued) => dispatch({ kind: 'issued', issued, now: Date.now() })}
+          onOpened={(opened) => dispatch({ kind: 'directory', opened })}
           onCloudIssued={(created) => dispatch({ kind: 'cloud', created })}
         />
       )}
@@ -252,16 +270,20 @@ function ChooseStep({
   onCancel,
   onIssued,
   onCloudIssued,
+  onOpened,
 }: {
   status: RemoteStatus | undefined;
   onPublishing(): void;
   onCancel(): void;
   onIssued(issued: IssuedPairCode): void;
   onCloudIssued(created: StartCloudPairResult): void;
+  onOpened(opened: CloudPairingWindow): void;
 }) {
-  const [cls, setCls] = useState<DeviceClass>('desktop');
+  const [chosen, setCls] = useState<DeviceClass>('desktop');
   const [mobileMethod, setMobileMethod] = useState<MobileMethod>(MobileMethod.Cloud);
   const cloudReady = isCloudPublished(status);
+  const cloudOnly = cloudReady && endpointProblem(status, 'desktop') === Problem.NotPublished;
+  const cls = cloudOnly ? 'mobile' : chosen;
   const wssTrusted = isTrustedWss(status);
   const showMobileMethod = cls === 'mobile' && cloudReady && wssTrusted;
   const useCloud = cls === 'mobile' && cloudReady && (!wssTrusted || mobileMethod === MobileMethod.Cloud);
@@ -269,10 +291,10 @@ function ChooseStep({
   const blocked = problem !== undefined && NO_ENDPOINT.has(problem);
   // A request belongs to the selected endpoint. Closing or switching retires
   // it, but a code already issued by the Hub still needs withdrawing.
-  type Task = DeviceClass | 'cloud' | 'enable';
+  type Task = DeviceClass | 'cloud' | 'enable' | 'directory';
   const target = useCloud ? 'cloud' : cls;
   const [task, setTask] = useState<Task>();
-  const capture = useRemoteTarget(status?.hubId, target, useCloud && status?.cloud.url, useCloud && status?.cloud.user?.id);
+  const capture = useRemoteTarget(status?.hubId, target, status?.cloud.url, status?.cloud.user?.id, cloudReady);
   const [submit, { busy, error: failure }] = useAsyncAction(async (next: Task) => {
     setTask(next);
     if (next === 'enable') {
@@ -281,6 +303,13 @@ function ChooseStep({
       return;
     }
     const { current } = capture();
+    if (next === 'directory') {
+      const open = await openCloudWindow();
+      if (!open.ok) throw open.error;
+      if (!current() || open.data.hubId !== status?.hubId) void closeCloudWindow(open.data.windowId);
+      else onOpened(open.data);
+      return;
+    }
     const res = next === 'cloud' ? await startCloudPair('mobile') : await issuePairCode(next);
     if (!current()) {
       if (res.ok && 'code' in res.data) void cancelPairCode(res.data.code.id);
@@ -290,7 +319,7 @@ function ChooseStep({
     if ('code' in res.data) onIssued(res.data);
     else onCloudIssued(res.data);
   }, String);
-  const error = task === target ? failure : undefined;
+  const error = task === target || task === 'directory' ? failure : undefined;
   const codes = useRemoteValue<boolean>(RemoteSetting.PairingCode, status?.pairing.code ?? true, true);
   const codesOff = !useCloud && status && !codes.value;
 
@@ -303,17 +332,30 @@ function ChooseStep({
   return (
     <>
       <div className="dialog-body form remote-pair-choose">
-        <div className="remote-row">
-          <span className="remote-label">{t('remote.pair.class')}</span>
-          <Segmented<DeviceClass>
-            size="sm"
-            options={DEVICE_CLASSES.map((c) => ({ value: c, label: deviceClassLabel(c) }))}
-            value={cls}
-            aria-label={t('remote.pair.class')}
-            disabledReason={busy ? 'running' : undefined}
-            onChange={setCls}
-          />
-        </div>
+        {cloudReady && (
+          <div className="remote-fields">
+            <span className="setting-desc">{t('remote.pair.directory.about')}</span>
+            <div>
+              <button type="button" className="primary" data-action="directory" disabled={busy} onClick={() => void submit('directory')}>
+                {t('remote.pair.directory.open')}
+              </button>
+            </div>
+            <strong>{t(cloudOnly ? 'remote.pair.directory.qr' : 'remote.pair.directory.other')}</strong>
+          </div>
+        )}
+        {!cloudOnly && (
+          <div className="remote-row">
+            <span className="remote-label">{t('remote.pair.class')}</span>
+            <Segmented<DeviceClass>
+              size="sm"
+              options={DEVICE_CLASSES.map((c) => ({ value: c, label: deviceClassLabel(c) }))}
+              value={cls}
+              aria-label={t('remote.pair.class')}
+              disabledReason={busy ? 'running' : undefined}
+              onChange={setCls}
+            />
+          </div>
+        )}
         {showMobileMethod && (
           <div className="remote-row" data-testid="pair-mobile-method">
             <span className="remote-label">{t('remote.pair.method')}</span>
@@ -328,7 +370,7 @@ function ChooseStep({
           </div>
         )}
         <Callout kind="warning">{t('remote.pair.fullControl')}</Callout>
-        {useCloud && status?.cloud && !status.cloud.rtcAvailable && <Callout kind="warning">{t('remote.cloud.rtcUnavailable')}</Callout>}
+        {cloudReady && status?.cloud && !status.cloud.rtcAvailable && <Callout kind="warning">{t('remote.cloud.rtcUnavailable')}</Callout>}
         {problem && !(problem === Problem.NotPublished && error === PairCodeError.NotPublished) && (
           <Callout kind="warning">
             {problem === Problem.NotPublished ? t('error.remote_not_published') : t(`remote.pair.${problem}` as MessageKey)} {toPublishing}
@@ -394,7 +436,7 @@ function PairStep({
   onAnother,
   onClose,
 }: StepActions & {
-  deviceClass: DeviceClass;
+  deviceClass?: DeviceClass;
   final: boolean;
   error?: string;
   children: ReactNode;
@@ -403,7 +445,7 @@ function PairStep({
   return (
     <>
       <div className="dialog-body remote-pair-step">
-        <p className="setting-desc remote-pair-for">{deviceClassLabel(deviceClass)}</p>
+        {deviceClass && <p className="setting-desc remote-pair-for">{deviceClassLabel(deviceClass)}</p>}
         {!final && <Callout kind="warning">{t('remote.pair.fullControl')}</Callout>}
         {children}
         {error && <Callout kind="error">{accessErrorText(error)}</Callout>}
@@ -460,6 +502,7 @@ function Claim({
   fingerprint,
   remaining,
   cloud = false,
+  directory = false,
   warning,
   children,
 }: {
@@ -467,11 +510,12 @@ function Claim({
   fingerprint: string;
   remaining: number;
   cloud?: boolean;
+  directory?: boolean;
   warning?: ReactNode;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const title = t(cloud ? 'remote.pair.cloud.claimed' : 'remote.pair.claimed', { device });
+  const title = t(directory ? 'remote.pair.directory.claimed' : cloud ? 'remote.pair.cloud.claimed' : 'remote.pair.claimed', { device });
   useEffect(() => {
     ref.current?.focus({ preventScroll: true });
   }, [fingerprint, device]);
@@ -590,6 +634,108 @@ function CodeStep({ shown, dispatch, ...actions }: StepProps<Shown>) {
       }
     >
       {body}
+    </PairStep>
+  );
+}
+
+function DirectoryStep({ opened, onChanged, ...actions }: StepActions & { opened: CloudPairingWindow; onChanged(): void }) {
+  const [view, setView] = useState(opened);
+  const [error, setError] = useState<string>();
+  const [result, setResult] = useState<'approved' | 'rejected' | 'unknown'>();
+  const { claim, windowId } = view;
+  const now = useNow(!result);
+  const remaining = Math.min(view.expiresAt, claim?.expiresAt ?? Infinity) - now;
+  const expired = remaining <= 0;
+  const capture = useRemoteTarget(opened.hubId, windowId, claim);
+  // Freeze the displayed claim. Approval must name exactly that device.
+  useEffect(() => {
+    if (claim || expired) return;
+    const ac = new AbortController();
+    const stop = startVisiblePolling(CLOUD_PAIR_POLL_MS, async () => {
+      const res = await readCloudWindow(windowId, ac.signal);
+      if (ac.signal.aborted) return;
+      if (!res.ok) return setError(res.error);
+      if (res.data.windowId !== windowId || res.data.hubId !== opened.hubId || res.data.fingerprint !== opened.fingerprint)
+        return setError('conflict');
+      setError(undefined);
+      setView(res.data);
+    });
+    return () => {
+      ac.abort();
+      stop();
+    };
+  }, [windowId, opened, claim, expired]);
+  const [decide, { busy }] = useAsyncAction(async (approve: boolean) => {
+    if (!claim || expired || result) return;
+    const { current } = capture();
+    const reply = await decideCloudWindow(windowId, claim.sessionId, claim.devicePubkey, approve);
+    if (!current()) return;
+    setResult(!reply.ok ? 'unknown' : approve ? 'approved' : 'rejected');
+    if (!reply.ok) setError(reply.error);
+    onChanged();
+  }, String);
+  const final = !!result || (expired && !busy);
+  const reason = busy ? ('running' as const) : undefined;
+  return (
+    <PairStep
+      {...actions}
+      deviceClass={claim?.deviceClass}
+      final={final}
+      error={error}
+      controls={
+        claim && (
+          <>
+            <FootButton reason={reason} onPress={() => void decide(false)} data-action="reject">
+              {t('remote.pair.reject')}
+            </FootButton>
+            <FootButton reason={reason} className="primary" data-action="approve" onPress={() => void decide(true)}>
+              {t('remote.pair.approve')}
+            </FootButton>
+          </>
+        )
+      }
+    >
+      {final ? (
+        result === 'unknown' ? (
+          <Callout kind="warning">{t('remote.pair.cloud.unconfirmed')}</Callout>
+        ) : result === 'approved' ? (
+          <Result
+            cloud
+            state={CloudPairState.Confirmed}
+            text={t('remote.pair.result.approved', { device: claim?.deviceName || deviceClassLabel(claim!.deviceClass) })}
+          />
+        ) : (
+          <Result
+            cloud
+            state={CloudPairState.Cancelled}
+            text={t(result === 'rejected' ? 'remote.pair.cloud.result.cancelled' : 'remote.pair.cloud.result.expired')}
+          />
+        )
+      ) : (
+        <>
+          <div className="remote-fields">
+            <span className="remote-label">{t('remote.pair.directory.hub')}</span>
+            <code className="remote-fingerprint">{view.fingerprint}</code>
+          </div>
+          {claim ? (
+            <Claim
+              cloud
+              directory
+              fingerprint={claim.fingerprint}
+              device={claim.deviceName || deviceClassLabel(claim.deviceClass)}
+              remaining={remaining}
+              warning={t('remote.pair.directory.compare')}
+            >
+              {null}
+            </Claim>
+          ) : (
+            <>
+              <p>{t('remote.pair.directory.waiting')}</p>
+              <span className="muted small">{t('remote.pair.expiresIn', { time: formatCountdown(remaining) })}</span>
+            </>
+          )}
+        </>
+      )}
     </PairStep>
   );
 }

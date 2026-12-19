@@ -141,8 +141,12 @@ export const filesMachine = (o: FilesOptions = {}) =>
     const uploadStore = env.uploads ?? new LeasedUploadStore({ hostDir: env.host, baseDir: env.base, logger: env.logger });
 
     /** Runs f on every path: the paths it made, and the codes of those it
-     * failed on. One path that fails alone fails the action. */
-    const each = async (paths: string[], f: (p: string) => Promise<string> | string): Promise<Result> => {
+     * failed on. Upload preparation needs a per-path result even for one folder. */
+    const each = async (
+      paths: string[],
+      f: (p: string) => Promise<string> | string,
+      errors: 'single' | 'perPath' = 'single',
+    ): Promise<Result> => {
       if (paths.length === 0 || paths.length > MAX_PATHS) throw new Fail('bad_params', 400, `between 1 and ${MAX_PATHS} paths`);
       const out: string[] = [];
       const failed: Record<string, string> = {};
@@ -151,7 +155,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
           const m = await f(p);
           if (m) out.push(m);
         } catch (e) {
-          if (paths.length === 1) throw codeOf(e);
+          if (errors === 'single' && paths.length === 1) throw codeOf(e);
           failed[p] = codeOf(e).code;
         }
       }
@@ -269,17 +273,21 @@ export const filesMachine = (o: FilesOptions = {}) =>
           // Folders with the folders that lead to them; one there already
           // is fine (the folders of an upload), a file in the way is exists.
           const g = guardOf(ctx);
-          return each(p.paths, (x) => {
-            const abs = g.resolve(x);
-            try {
-              mkdirSync(abs, { recursive: true, mode: 0o755 });
-              if (!statSync(abs).isDirectory()) throw new Fail('exists', 409, `${abs} is not a directory`);
-            } catch (e) {
-              if (errCode(e) === 'ENOTDIR') throw new Fail('exists', 409, (e as Error).message);
-              throw codeOf(e);
-            }
-            return abs;
-          });
+          return each(
+            p.paths,
+            (x) => {
+              const abs = g.resolve(x);
+              try {
+                mkdirSync(abs, { recursive: true, mode: 0o755 });
+                if (!statSync(abs).isDirectory()) throw new Fail('exists', 409, `${abs} is not a directory`);
+              } catch (e) {
+                if (errCode(e) === 'ENOTDIR') throw new Fail('exists', 409, (e as Error).message);
+                throw codeOf(e);
+              }
+              return abs;
+            },
+            'perPath',
+          );
         },
 
         create: (p, ctx) => {

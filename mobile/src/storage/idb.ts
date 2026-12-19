@@ -77,6 +77,8 @@ export interface HubPairingRecord {
   /** The Hub's id of this device; '' when a direct pairing found the device
    * already paired and the Hub did not say. */
   readonly deviceId: string;
+  /** The confirmed Cloud session, so removal cannot revoke a newer pairing. */
+  readonly cloudPairingId?: string;
   readonly deviceName: string;
   readonly directEndpoints: readonly DirectEndpointRecord[];
   readonly pushRoutingId: string | null;
@@ -99,6 +101,7 @@ export function samePairing(a: HubPairingRecord, b: HubPairingRecord) {
     a.pairedAt === b.pairedAt &&
     a.hubPubkey === b.hubPubkey &&
     a.deviceId === b.deviceId &&
+    a.cloudPairingId === b.cloudPairingId &&
     a.pushPubkey === b.pushPubkey &&
     a.revoked === b.revoked
   );

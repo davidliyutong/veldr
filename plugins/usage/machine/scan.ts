@@ -30,7 +30,7 @@ import {
   type ValidationPolicy,
 } from '../../../backend/machine/agents/version.ts';
 import {
-  PRICE_VERSION,
+  pricingKey,
   createCostPricer,
   disabledCostPricer,
   type PriceTier as Tier,
@@ -38,7 +38,8 @@ import {
 } from '../../pricing/shared/index.ts';
 import type { z } from '../../../backend/shared/vendor/zod.ts';
 import type { costReport } from '../protocol.ts';
-import { cacheState, dropStale, loadCache, saveCache } from './cache.ts';
+import { charges, type ChargeItem, type Ledger } from './charges.ts';
+import { chargeBatch, cacheState, dropStale, loadCache, saveCache } from './cache.ts';
 import type { CacheWorker } from './cache-worker.ts';
 import { DB_LIMITS, DBError, dbFiles, readAntigravity, readOpenCode, type DBLimits, type DBRead } from './databases.ts';
 import { SQLiteWorker } from './sqlworker.ts';
@@ -71,6 +72,7 @@ export const SLOT = 900;
 /** What a scan reports (the action's params). */
 export interface CostOptions {
   pricing?: PricingSnapshot;
+  pricingScope?: string;
   pricingDisabled?: boolean;
   /** The first instant reported (Unix seconds; at most RETENTION back). */
   since: number;
@@ -444,9 +446,11 @@ export class CostScanner {
     this.maxFullPrefixBytes = maxFullPrefixBytes;
   }
 
+  readonly ledger: Ledger = async (batch, signal) => (this.cache ? this.cache.charges(batch, signal) : chargeBatch(this.base, batch));
+
   /** Scans for o, after the scan before ended. */
   scan(e: UsageEnv, o: CostOptions): Promise<CostReport> {
-    return this.queue.run(() => this.run(e, o));
+    return this.queue.run(() => this.run(e, { ...o, pricing: o.pricing ?? e.pricing }));
   }
 
   /** A copy of the cache's entry of a log of kind at p, undefined when it has
@@ -614,19 +618,26 @@ export class CostScanner {
     if (this.dirty && this.base && (await this.persistDue(e, read))) await this.save();
     const fails = [...failed].sort();
     const etag = this.etag(o, fails);
-    if (this.base && o.ifNoneMatch && o.ifNoneMatch === etag)
+    if (!o.pricingScope && this.base && o.ifNoneMatch && o.ifNoneMatch === etag)
       return {
-        ...(o.pricingDisabled ? {} : { priceVersion: o.pricing?.version ?? PRICE_VERSION }),
+        ...(o.pricingDisabled ? {} : { priceVersion: o.pricing?.version }),
         since: o.since,
         rows: [],
         files: 0,
         etag,
         notModified: true,
       };
-    const rep = await aggregate(files, seen, o, e.signal);
+    const rep = await aggregate(files, seen, o, e.signal, this.ledger, e.now());
     if (fails.length) rep.failed = fails;
-    rep.etag = etag;
-    if (!o.pricingDisabled) rep.priceVersion = o.pricing?.version ?? PRICE_VERSION;
+    rep.etag = o.pricingScope
+      ? createHash('sha256')
+          .update(etag + JSON.stringify(rep))
+          .digest('hex')
+          .slice(0, 16)
+      : etag;
+    if (o.pricingScope && rep.etag === o.ifNoneMatch)
+      return { priceVersion: o.pricing?.version, since: o.since, rows: [], files: 0, etag: rep.etag, notModified: true };
+    if (!o.pricingDisabled) rep.priceVersion = o.pricing?.version;
     return rep;
   }
 
@@ -636,7 +647,8 @@ export class CostScanner {
     const prices = o.pricingDisabled ? [] : Object.entries(o.prices ?? {}).sort(([a], [b]) => cmp(a, b));
     const key = [
       this.nonce,
-      o.pricingDisabled ? 'disabled' : (o.pricing?.version ?? PRICE_VERSION),
+      o.pricingScope,
+      o.pricingDisabled ? 'disabled' : o.pricing?.version,
       this.gen,
       o.since,
       o.tzOffset ?? 0,
@@ -656,7 +668,14 @@ type Slot = NonNullable<CostReport['recent']>[number];
 /** The records of the logs seen summed: deduplicated across logs (the
  * most output wins), by day, model and project from since on, by provider
  * and quarter of an hour from recentSince on. */
-export async function aggregate(files: Map<string, Entry>, seen: Set<string>, o: CostOptions, signal?: AbortSignal): Promise<CostReport> {
+export async function aggregate(
+  files: Map<string, Entry>,
+  seen: Set<string>,
+  o: CostOptions,
+  signal = new AbortController().signal,
+  ledger?: Ledger,
+  now?: number,
+): Promise<CostReport> {
   const rep: CostReport = { since: o.since, rows: [], files: 0 };
   const slicer = new Slicer();
   // Legacy Grok records name their session; its events name the model.
@@ -667,7 +686,7 @@ export async function aggregate(files: Map<string, Entry>, seen: Set<string>, o:
   }
   const from = o.recentSince ? Math.min(o.since, o.recentSince) : o.since;
   const best = new Map<string, { prov: string; r: Rec }>();
-  const plain: { prov: string; r: Rec }[] = [];
+  const plain: ChargeItem[] = [];
   let retries = 0;
   let nfiles = 0;
   for (const p of [...files.keys()].sort()) {
@@ -684,7 +703,7 @@ export async function aggregate(files: Map<string, Entry>, seen: Set<string>, o:
       }
       if (r.s && !r.m) r = { ...r, m: sid.get(r.s) || 'unknown' };
       if (!r.k) {
-        plain.push({ prov, r });
+        plain.push({ prov, r, path: p });
         continue;
       }
       const b = best.get(r.k);
@@ -703,21 +722,11 @@ export async function aggregate(files: Map<string, Entry>, seen: Set<string>, o:
     if (s === undefined) days.set(d, (s = new Date(d * 86400_000).toISOString().slice(0, 10)));
     return s;
   };
-  const prices = o.pricingDisabled ? disabledCostPricer() : createCostPricer(o.prices, o.pricing);
-  for (const { prov, r } of plain) {
+  const prices = o.pricingDisabled || !o.pricing ? disabledCostPricer() : createCostPricer(o.prices, o.pricing);
+  const quotes = await charges(plain, prices, signal, ledger, o.pricingScope, now, o.pricing && pricingKey(o.pricing, o.prices).revision);
+  for (const [index, { prov, r }] of plain.entries()) {
     if (slicer.due()) await slicer.pause(signal);
-    const { label, cost, priced, basis } = prices.quote(prov, {
-      model: r.m,
-      vendor: r.v,
-      input: r.i,
-      cached: r.c,
-      cacheWrite: r.w,
-      cacheWrite1h: r.h,
-      output: r.o,
-      promptTokens: r.x,
-      recordedCost: r.p,
-      hasRecordedCost: r.recorded,
-    });
+    const { label, cost, priced, basis } = quotes[index]!;
     if (!priced && r.t >= o.since) unpriced.add(`${prov}/${r.m}`);
     if (o.recentSince && r.t >= o.recentSince) {
       const at = r.t - (r.t % SLOT);

@@ -301,7 +301,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'ai.stats.hint.timeouts': '较多建议超时：可换用更小的模型或更快的提供方。',
   'ai.stats.hint.rarelyAccepted': '建议很少被采纳：可尝试更大的模型或更多上下文。',
   'ai.cache.count': '{n} 条 · {size}',
-  'ai.usage.costHint': '按请求时的 API 价格估算。缺少价格、用量或历史计费依据的请求标为未知。',
+  'ai.usage.costHint': '缺价时可在以后补算，已存费用不随调价改变。缺少价格、用量或历史计费依据的请求标为未知。',
   'ai.usage.okError': '{n}（成功 {ok}，失败 {error}）',
   'ai.setup': '选择模型',
   'ai.setupHint': '为「{task}」选择模型',

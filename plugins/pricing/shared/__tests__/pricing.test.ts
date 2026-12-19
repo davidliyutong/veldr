@@ -1,33 +1,25 @@
 import { describe, expect, test } from 'bun:test';
-import { generateKeyPairSync, sign } from 'node:crypto';
+import {
+  fixturePricing,
+  lookupModelPriceEntry,
+  lookupModelPrice,
+  lookupContextWindow,
+  pricingWith,
+  price,
+} from '../../../../backend/shared/testdata/pricing.ts';
 import { PriceCache } from '../cache.ts';
 import {
-  aiCost,
   antigravityTableForModel,
-  bundledPricing,
   createCostPricer,
-  createPricing,
   disabledCostPricer,
   estimateAiCost,
-  estimateAiCostMicros,
-  lookupContextWindow,
-  lookupModelPrice,
-  lookupModelPriceEntry,
   parsePrices,
-  PRICE_VERSION,
-  PRICING_RULES,
-  pricingWith,
-  reportPrices,
   selectPriceTier,
   tierCost,
   userPricesSchema,
 } from '../index.ts';
-import { verifyPricing } from '../signed.ts';
-
-/** Models of OpenAI's and Anthropic's APIs the AI assistant is commonly used with. */
-const OPENAI_MODELS = ['gpt-4.1-mini', 'gpt-4.1', 'gpt-5-mini', 'gpt-5', 'o4-mini'];
-const ANTHROPIC_MODELS = ['claude-haiku-4-5', 'claude-sonnet-4-5', 'claude-opus-4-6'];
-
+const { aiCost } = fixturePricing;
+const estimateAiCostMicros = (...args: Parameters<typeof aiCost>) => aiCost(...args).costUsdMicros;
 describe('shared pricing table lookup', () => {
   test('matches the base model for dated releases', () => {
     const mini = lookupModelPriceEntry('codex', 'gpt-4.1-mini-2025-04-14');
@@ -40,23 +32,8 @@ describe('shared pricing table lookup', () => {
     expect(haiku.price?.tiers[0]?.input).toBe(1.0);
     expect(haiku.price?.tiers[0]?.output).toBe(5.0);
 
-    // A recognized date is insufficient where the same family changed rates.
-    expect(aiCost('openai', 'gpt-3.5-turbo-0613', 100, 100).costUsdMicros).toBe(350);
-    expect(aiCost('openai', 'gpt-3.5-turbo-0125', 100, 100).costUsdMicros).toBe(200);
-    expect(aiCost('openai', 'gpt-3.5-turbo-0301', 100, 100).costStatus).toBe('missing_price');
     expect(lookupModelPrice('codex', 'nonexistent-model')).toBeUndefined();
     expect(lookupModelPrice('unknown-provider', 'gpt-5')).toBeUndefined();
-  });
-
-  test('prices common OpenAI and Anthropic models non-zero', () => {
-    for (const model of OPENAI_MODELS) {
-      const micros = estimateAiCostMicros('openai', model, 1000, 500);
-      expect(micros).toBeGreaterThan(0);
-    }
-    for (const model of ANTHROPIC_MODELS) {
-      const micros = estimateAiCostMicros('anthropic', model, 1000, 500);
-      expect(micros).toBeGreaterThan(0);
-    }
   });
 
   test('computes exact USD micro-dollars and switches tiers for long prompts', () => {
@@ -102,8 +79,8 @@ describe('shared pricing table lookup', () => {
 });
 
 test('known zero, absent counts, unknown models and local calls have distinct coverage', () => {
-  expect(PRICE_VERSION).toMatch(/^[a-f0-9]{64}$/);
-  expect(aiCost('openai', 'gpt-5', 0, 0)).toEqual({ costStatus: 'estimated', costUsdMicros: 0, priceVersion: PRICE_VERSION });
+  expect(fixturePricing.version).toMatch(/^[a-f0-9]{64}$/);
+  expect(aiCost('openai', 'gpt-5', 0, 0)).toEqual({ costStatus: 'estimated', costUsdMicros: 0, priceVersion: fixturePricing.version });
   expect(aiCost('openai', 'gpt-5', 100).costStatus).toBe('missing_tokens');
   expect(aiCost('openai', 'gpt-5-unknown', 100, 200).costStatus).toBe('missing_price');
   expect(aiCost('local_llama', 'local', 100, 200).costStatus).toBe('not_applicable');
@@ -150,7 +127,7 @@ describe('user prices parsing, overrides, and cost calculation', () => {
     const exact = pricingWith('codex', 'gpt-5', own);
     expect(exact.basis).toBe('user');
     expect(exact.key).toBe('gpt-5');
-    expect(exact.price?.source).toBe('pricing.prices');
+
     expect(exact.price?.tiers[0]?.input).toBe(9);
 
     const longest = pricingWith('codex', 'gpt-5-custom-v2', own);
@@ -165,15 +142,15 @@ describe('user prices parsing, overrides, and cost calculation', () => {
     expect(builtInLonger.key).toBe('gpt-4.1-mini');
 
     // estimateAiCost uses custom overrides and reports 'free' for zero rates
-    const customQuote = estimateAiCost(bundledPricing, own, 'openai', 'gpt-5-custom-v2', 1000, 500);
+    const customQuote = estimateAiCost(fixturePricing, own, 'openai', 'gpt-5-custom-v2', 1000, 500);
     expect(customQuote).toMatchObject({
       costStatus: 'estimated',
       costUsdMicros: 8000,
     });
     expect(customQuote.priceVersion).toMatch(/^[a-f0-9]{64}$/);
-    expect(customQuote.priceVersion).not.toBe(PRICE_VERSION);
+    expect(customQuote.priceVersion).not.toBe(fixturePricing.version);
 
-    const freeQuote = estimateAiCost(bundledPricing, own, 'custom-provider', 'free-model', 1000, 500);
+    const freeQuote = estimateAiCost(fixturePricing, own, 'custom-provider', 'free-model', 1000, 500);
     expect(freeQuote).toMatchObject({
       costStatus: 'free',
       costUsdMicros: 0,
@@ -182,18 +159,18 @@ describe('user prices parsing, overrides, and cost calculation', () => {
 
     // Changing a custom rate produces a distinct priceVersion so daily rows do not merge across rate edits
     const updatedOwn = parsePrices(['gpt-5 9 1 18', 'gpt-5-custom 6 0.5 12', 'free-model 0 0 0']);
-    const updatedQuote = estimateAiCost(bundledPricing, updatedOwn, 'openai', 'gpt-5-custom-v2', 1000, 500);
+    const updatedQuote = estimateAiCost(fixturePricing, updatedOwn, 'openai', 'gpt-5-custom-v2', 1000, 500);
     expect(updatedQuote.costUsdMicros).toBe(12000);
     expect(updatedQuote.priceVersion).toMatch(/^[a-f0-9]{64}$/);
     expect(updatedQuote.priceVersion).not.toBe(customQuote.priceVersion);
-    expect(updatedQuote.priceVersion).not.toBe(PRICE_VERSION);
+    expect(updatedQuote.priceVersion).not.toBe(fixturePricing.version);
 
     // Table-matched models keep snapshot.version even when unrelated custom overrides exist
-    const tableMatched = estimateAiCost(bundledPricing, ownShort, 'openai', 'gpt-4.1-mini', 1000, 500);
+    const tableMatched = estimateAiCost(fixturePricing, ownShort, 'openai', 'gpt-4.1-mini', 1000, 500);
     expect(tableMatched).toEqual({
       costStatus: 'estimated',
       costUsdMicros: 1200,
-      priceVersion: PRICE_VERSION,
+      priceVersion: fixturePricing.version,
     });
   });
 
@@ -208,9 +185,8 @@ describe('user prices parsing, overrides, and cost calculation', () => {
 
   test('createCostPricer handles table lookup, OpenCode vendor mapping, Pi recorded-only, and user overrides', () => {
     const own = parsePrices(['my-model 2 0.2 8']);
-    const pricer = createCostPricer(own);
-    expect(reportPrices).toBe(createCostPricer);
-    expect(pricer.version).toBe(PRICE_VERSION);
+    const pricer = createCostPricer(own, fixturePricing);
+    expect(pricer.version).toBe(fixturePricing.version);
 
     // OpenCode vendor mapping
     expect(pricer.contextWindow('opencode', 'claude-opus-4-6', 'anthropic')).toBe(1_000_000);
@@ -295,55 +271,16 @@ describe('user prices parsing, overrides, and cost calculation', () => {
   });
 });
 
-describe('PriceCache', () => {
-  test('isolates verified publications per session, evicts old revisions, and fails on missing revision', () => {
-    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-    const keys = [{ id: 'test', pem: publicKey.export({ format: 'pem', type: 'spki' }).toString() }];
-    const now = Date.UTC(2026, 11, 1);
-    const makePub = (sequence: number, input: number) => {
-      const providers = structuredClone(bundledPricing.providers);
-      providers.codex['gpt-5.99'] = {
-        source: 'https://example.org/evidence',
-        tiers: [{ inputMax: null, input, output: 9, cached: 0 }],
-      };
-      const raw = JSON.stringify({
-        format: 'pricing.v1',
-        unit: 'million-tokens',
-        currency: 'USD',
-        sequence,
-        minRules: PRICING_RULES,
-        maxRules: PRICING_RULES,
-        verifiedAt: new Date(now).toISOString(),
-        expiresAt: new Date(now + 3600_000).toISOString(),
-        sha256: createPricing(providers).digest,
-        providers,
-      });
-      return { raw, signature: sign(null, Buffer.from(raw), privateKey).toString('base64') };
-    };
-
-    const cache = new PriceCache(keys);
-    const s1 = {};
-    const s2 = {};
-    const pub1 = makePub(1, 5);
-    const pub2 = makePub(2, 6);
-    const pub3 = makePub(3, 7);
-    const rev1 = verifyPricing(pub1, keys, now).info.revision;
-    const rev2 = verifyPricing(pub2, keys, now).info.revision;
-    const rev3 = verifyPricing(pub3, keys, now).info.revision;
-
-    expect(cache.select(s1)).toBeUndefined();
-    expect(cache.offer(s1, rev1, now)).toBe(false);
-    expect(() => cache.offer(s1, rev2, now, pub1)).toThrow();
-    expect(cache.offer(s1, rev1, now, pub1)).toBe(true);
-    expect(cache.offer(s1, rev1, now)).toBe(true);
-    expect(cache.select(s1, rev1)?.lookupModelPrice('codex', 'gpt-5.99')?.tiers[0]?.input).toBe(5);
-    // Unrelated session cannot see s1's cache
-    expect(() => cache.select(s2, rev1)).toThrow();
-    // Adding 2 more revisions evicts rev1 (keeps at most 2)
-    expect(cache.offer(s1, rev2, now, pub2)).toBe(true);
-    expect(cache.offer(s1, rev3, now, pub3)).toBe(true);
-    expect(() => cache.select(s1, rev1)).toThrow();
-    expect(cache.select(s1, rev2)?.lookupModelPrice('codex', 'gpt-5.99')?.tiers[0]?.input).toBe(6);
-    expect(cache.select(s1, rev3)?.lookupModelPrice('codex', 'gpt-5.99')?.tiers[0]?.input).toBe(7);
-  });
+test('machine snapshots validate shape and version and are isolated by connection', () => {
+  const cache = new PriceCache(),
+    a = {},
+    b = {},
+    snapshot = price();
+  expect(cache.offer(a, snapshot.version)).toBe(false);
+  expect(() => cache.offer(a, snapshot.version, price(3).providers)).toThrow();
+  expect(cache.offer(a, snapshot.version, snapshot.providers)).toBe(true);
+  expect(cache.select(a, snapshot.version)?.version).toBe(snapshot.version);
+  expect(() => cache.select(b, snapshot.version)).toThrow();
+  for (const v of [price(3), price(4)]) cache.offer(a, v.version, v.providers);
+  expect(cache.offer(a, snapshot.version)).toBe(false);
 });

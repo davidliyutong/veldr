@@ -16,7 +16,7 @@ Subscription tasks run outside chat sessions and project directories. The hub re
 
 Only a backup explicitly chosen for this task may receive the same prompt. A disabled task stays disabled. An unavailable provider or a model failure can trigger one fallback. Cancellation, a task deadline, a busy hub, a warming worker or failure to read the staged changes cannot. Those conditions apply independently of the provider.
 
-A fallback result identifies both choices. Usage counts a failed primary call separately. Both attempts use the [Model pricing](57-model-pricing.md) service snapshot from the start of the request (recording tokens with unknown cost if pricing is disabled or a model has no rate). A daily aggregate cannot reconstruct the individual pricing tiers, so historical totals retain their original pricing version. Audit records and logs contain metadata only.
+A fallback result identifies both choices. Usage counts a failed primary call separately. Both attempts use the [Model pricing](57-model-pricing.md) snapshot from request start. Missing rates leave token counts intact. Pending requests keep individual prompt sizes for later pricing because a daily total cannot reconstruct tiers. Existing charges retain their original pricing version. Audit records and logs contain metadata only.
 
 ## Prompts and Git reviews
 

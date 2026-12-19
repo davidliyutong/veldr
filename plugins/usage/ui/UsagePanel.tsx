@@ -122,9 +122,7 @@ export function UsagePanel() {
     };
     return startVisiblePolling(60_000, look, { maxBackoffMs: 60_000, immediate: true, runOnShow: true });
   }, [access]);
-  // The user's prices, pricing plugin state, and the providers shown change
-  // what the logs cost: the report is read again when they change, not at its
-  // next refresh. Legacy hubs did not publish effective price changes.
+  // Refresh on rate changes to pick up newly priced records.
   const pricingOn = usePluginOn('pricing');
   const pricingEnabled = useSettings((s) => s.values['plugins.pricing.enabled']?.value);
   const own = useSettings((s) => JSON.stringify(s.values['pricing.prices']?.value));

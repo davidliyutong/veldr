@@ -3,13 +3,8 @@
 // offers advertise (`remote.wss.advertise`). Pure: the settings' checks
 // (kernel/config/remote.ts) use it without the endpoint itself.
 import { isIP, isIPv6 } from 'node:net';
-import {
-  HOST_NAME_RE,
-  isLoopbackHostname,
-  parseListenAddress as parseAddress,
-  type ListenAddress,
-} from '../../../packages/hub-contract/src/remote.ts';
-export { cloudUrlRefusal, normalizeCloudUrl, type ListenAddress } from '../../../packages/hub-contract/src/remote.ts';
+import { HOST_NAME_RE, parseListenAddress as parseAddress, type ListenAddress } from '../../../packages/hub-contract/src/remote.ts';
+export { isLoopbackCloudUrl, cloudUrlRefusal, normalizeCloudUrl, type ListenAddress } from '../../../packages/hub-contract/src/remote.ts';
 
 /** The path the endpoint upgrades (every other path is answered 404). */
 export const WSS_PATH = '/hublink';
@@ -74,13 +69,4 @@ export function advertisedUrl(item: string, port: number): string {
   const p = m[2] === undefined ? port : Number(m[2]);
   if (!Number.isInteger(p) || p < 1 || p > 65535) throw new Error(`port ${m[2] ?? p} out of range`);
   return wssUrl(host, p);
-}
-
-/** Whether a Cloud base URL points to a loopback host (allowing http:// and loopback ICE candidates). */
-export function isLoopbackCloudUrl(url: string): boolean {
-  try {
-    return isLoopbackHostname(new URL(url).hostname);
-  } catch {
-    return false;
-  }
 }

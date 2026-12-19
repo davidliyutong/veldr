@@ -8,7 +8,7 @@ import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import type { InspectionOutput } from '../packages/desktop-contract/src/contract/inspection.ts';
 import { pluginImpact } from './dev-guidance.ts';
-import { indexCoverage, indexFiles, guidance, datasetStatus, datasetDetails, localMatches } from './dev.ts';
+import { indexCoverage, indexFiles, guidance, datasetDetails, localMatches } from './dev.ts';
 test('shows integration obligations even without affected unit tests', () => {
   const checks = guidance(['native/pty-holder/protocol.h', 'e2e/cloud-mobile.test.ts']);
   expect(checks.map((c) => c.command)).toEqual([
@@ -166,10 +166,10 @@ test('inventory traces owners and consumers without invoking a live operation', 
     'terminal-records': ['terminal-adoption'],
     'keychain-migration': ['desktop-vault-unlock'],
     'plugin-activation': ['plugin-subscriptions', 'git-file-leases', 'assistant-status', 'collaboration-openings'],
-    'working-copies': ['board-editor'],
-    whiteboards: ['board-editor'],
+    'working-copies': ['save-receipts', 'git-diff-view'],
+    whiteboards: ['board-connection'],
     'machine-list': ['followed-machines', 'media', 'terminal-layout', 'database-page'],
-    'price-publications': ['price-sessions'],
+    'price-snapshots': ['price-sessions'],
     'database-summaries': ['database-page'],
     'web-profiles': ['browser-profiles', 'web-catalog'],
     'terminal-layout': ['close-confirmation', 'layout-sharing'],
@@ -227,20 +227,10 @@ test('inventory traces owners and consumers without invoking a live operation', 
   expect(state('layout-sharing').sites.map((s) => s.symbol)).toEqual(
     expect.arrayContaining(['useAccess.subscribe', 'useStore.subscribe', 'useTerms.subscribe']),
   );
-  expect(state('price-publications').tests).toContain('plugins/pricing/hub/__tests__/pricing.test.ts');
+  expect(state('price-snapshots').tests).toContain('plugins/pricing/hub/__tests__/pricing.test.ts');
   expect(state('price-sessions').tests).toContain('plugins/pricing/shared/__tests__/pricing.test.ts');
   expect(state('models').directImporters).toContain('plugins/providers/ui/ModelPicker.tsx');
   expect(result.discovery.unclassified.length).toBeGreaterThan(0);
-});
-
-test('pricing can be inspected without a Git change or network request', async () => {
-  const dataset = await datasetDetails('pricing');
-  expect(dataset.version).toMatch(/^[a-f0-9]{64}$/);
-  expect(dataset.consumers).toContain('plugins/usage/machine/scan.ts');
-  expect(dataset.consumers).toContain('plugins/pricing/hub/index.ts');
-  expect(datasetStatus(false, 1)).toBe('failed');
-  expect(datasetStatus(true, 1)).toBe('review-required');
-  expect(datasetStatus(true, 2)).toBe('collection-failed');
 });
 
 test('catalog discovery uses the same baseline as the dependency resolver', async () => {

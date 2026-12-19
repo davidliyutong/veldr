@@ -18,6 +18,7 @@ import { fromBase64url } from './relay';
 
 /** The parts of Electron's safeStorage the store uses. */
 export interface SafeStorage {
+  getSelectedStorageBackend?(): string;
   isEncryptionAvailable(): boolean;
   encryptString(plaintext: string): Buffer;
   decryptString(encrypted: Buffer): string;

@@ -1,3 +1,4 @@
+import { fixturePricing } from '../../../../../backend/shared/testdata/pricing.ts';
 // Helpers of the machine side's tests, never used by the product: a home
 // of a test's own (never the user's ~/.claude, ~/.codex or keychain), the
 // machine as the readers see it at a fixed clock, fake providers on
@@ -125,6 +126,7 @@ export function testEnv(home: string, o: Partial<UsageEnv> & { api?: FakeAPI } =
   const { api, ...rest } = o;
   return {
     home,
+    pricing: fixturePricing,
     base: join(home, '.app'),
     env: {},
     platform: 'linux',

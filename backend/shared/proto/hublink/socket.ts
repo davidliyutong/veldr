@@ -3,7 +3,7 @@
 // Also defines the dial relay marker and socket-owner authorization scope
 // (PLAN.md §6.3, §6.5):
 //   - Direct local connections to client.sock carry socket-owner privileges,
-//     strictly scoped to `pair` and `devices`.
+//     limited to device and Cloud management.
 //   - `<slug> dial` sends DIAL_RELAY_MAGIC immediately upon connecting to
 //     client.sock; the server strips the marker and strips socket-owner, so
 //     the relayed connection can only establish a Noise IK session.
@@ -18,9 +18,9 @@ import type { Transport, TransportKind } from './transport';
 export const DIAL_RELAY_MAGIC = Uint8Array.from([0x48, 0x4c, 0x52, 0x4c, 0x59, 0x01, 0x00, 0x00]); // "HLRLY\x01\x00\x00"
 
 /** Operations permitted under the local `socket-owner` identity (PLAN.md §6.3). */
-export type SocketOwnerOp = 'pair' | 'devices';
+export type SocketOwnerOp = 'pair' | 'devices' | 'cloud';
 
-export const SOCKET_OWNER_OPS: ReadonlySet<SocketOwnerOp> = new Set<SocketOwnerOp>(['pair', 'devices']);
+export const SOCKET_OWNER_OPS: ReadonlySet<SocketOwnerOp> = new Set<SocketOwnerOp>(['pair', 'devices', 'cloud']);
 
 export function isSocketOwnerOp(op: string): op is SocketOwnerOp {
   return SOCKET_OWNER_OPS.has(op as SocketOwnerOp);
@@ -33,7 +33,7 @@ export interface SocketOwnerContext {
 }
 
 /** Returns true iff the connection holds local `socket-owner` privilege for op:
- * direct (non-relayed), non-Noise connection on client.sock, for `pair` or `devices` only. */
+ * direct (non-relayed), non-Noise connection on client.sock, for explicit management commands only. */
 export function canUseSocketOwner(ctx: SocketOwnerContext, op: string): boolean {
   return ctx.kind === 'socket' && !ctx.relayed && !ctx.encrypted && isSocketOwnerOp(op);
 }

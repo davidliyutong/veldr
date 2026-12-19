@@ -29,7 +29,7 @@ import {
   type DisabledReason,
 } from '@workspace/ui';
 
-import { addressSummary, hubActions, hubDisplayName, hubStatus, removePairedHub, stateLabel, useHubList } from '@host/hubSwitcher';
+import { connectionSummary, hubActions, hubDisplayName, hubStatus, removePairedHub, stateLabel, useHubList } from '@host/hubSwitcher';
 
 /** The key of this computer's own hub among the rows. */
 const LOCAL = 'local';
@@ -133,7 +133,7 @@ export function HubsPage() {
               <RowContent
                 icon={<StatusDot status={hubStatus(hub.state)} />}
                 title={hubDisplayName(hub)}
-                meta={[addressSummary(hub.address), hub.build].filter(Boolean).join(' · ')}
+                meta={[connectionSummary(hub), hub.build].filter(Boolean).join(' · ')}
                 badge={
                   <>
                     {active === hub.id && <Badge tone="accent">{t('hubs.active')}</Badge>}

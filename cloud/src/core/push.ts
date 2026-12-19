@@ -269,7 +269,7 @@ export function parseOpaquePushRelayPayload(raw: unknown): PushRelayPayload {
  */
 export async function enqueuePushRelay(
   ctx: CloudServiceContext,
-  input: { accountId: string; rawPayload: unknown },
+  input: { accountId: string; hubId?: string; rawPayload: unknown },
 ): Promise<{ accepted: true; deduplicated: boolean; routingId: string; eventId: string }> {
   const now = ctx.now();
   const payload = parseOpaquePushRelayPayload(input.rawPayload);
@@ -285,7 +285,7 @@ export async function enqueuePushRelay(
   );
 
   const sub = await getPushSubscriptionWithStatus(ctx.db, payload.routingId);
-  if (!sub || sub.account_id !== input.accountId) {
+  if (!sub || sub.account_id !== input.accountId || (input.hubId && sub.hub_id !== input.hubId)) {
     throw new CloudError(404, 'push_subscription_not_found', 'Push routingId not found');
   }
   if (sub.user_status !== 'active') {

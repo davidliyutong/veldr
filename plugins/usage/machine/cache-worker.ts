@@ -14,6 +14,9 @@ export class CacheWorker {
     this.life = life;
   }
 
+  charges(batch: import('./charges.ts').ChargeBatch, signal: AbortSignal) {
+    return this.worker.request('charges', signal, batch);
+  }
   state(signal: AbortSignal) {
     return this.worker.request('state', signal);
   }

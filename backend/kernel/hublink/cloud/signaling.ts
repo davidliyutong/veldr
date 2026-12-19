@@ -3,7 +3,7 @@
 import type { Logger } from '#shared/lib/log.ts';
 import type { RtcIceCandidate } from '#shared/proto/hublink-transports/rtcProto.ts';
 import { RemoteErrorCode } from '../remote-types.ts';
-import { hubSignalingWsUrl, type CloudHttpClient } from './http.ts';
+import { openSignalSocket, signalingTicket, type CloudHttpClient } from '#shared/cloud/http.ts';
 import {
   REVOCATION_REASONS,
   WS_OPEN,
@@ -30,7 +30,7 @@ export interface CloudSignalingDeps {
   readonly getCreds: () => CloudCredentials | null;
   readonly getDesiredPublish: () => boolean;
   readonly setLastError: (err: RemoteErrorCode | undefined) => void;
-  readonly handlePublishError: (err: unknown) => void;
+  readonly handlePublishError: (err: unknown, token: string) => void;
   readonly onReconnectTick: (gen: number) => Promise<void>;
   readonly onTurnCredentials: (turn: TurnCredentials) => void;
   readonly onSignalingClosed: () => void;
@@ -262,7 +262,7 @@ export class CloudSignalingClient {
       !abort.signal.aborted &&
       !this.d.isClosed() &&
       this.d.getCloudUrl() === url &&
-      this.d.getCreds()?.token === token &&
+      this.d.getCreds()?.registrationId === creds.registrationId &&
       this.d.getDesiredPublish();
 
     let ticketRes: {
@@ -270,16 +270,11 @@ export class CloudSignalingClient {
       turn?: unknown;
     };
     try {
-      ticketRes = await this.d.http.cloudJson(url, '/v1/signal/tickets', {
-        method: 'POST',
-        token,
-        body: { hubId: this.d.hubId, role: 'hub' },
-        signal: abort.signal,
-      });
+      ticketRes = await signalingTicket(this.d.http, { url, token }, this.d.hubId, abort.signal);
     } catch (e) {
       if (!stillFetching()) return;
       this.state = transitionToIdle(this.state);
-      this.d.handlePublishError(e);
+      this.d.handlePublishError(e, token);
       if (this.canRun(gen)) this.scheduleReconnect(gen);
       return;
     }
@@ -298,10 +293,9 @@ export class CloudSignalingClient {
     if (turn) this.d.onTurnCredentials(turn);
     if (!stillFetching()) return;
 
-    const wsUrl = hubSignalingWsUrl(url, this.d.hubId);
     let ws: CloudWebSocketLike;
     try {
-      ws = this.d.createWs(wsUrl, { headers: { 'X-Signaling-Ticket': ticket } });
+      ws = openSignalSocket(this.d.createWs, url, this.d.hubId, ticket);
     } catch {
       this.state = transitionToIdle(this.state);
       this.d.logger('cloud signaling socket failed');

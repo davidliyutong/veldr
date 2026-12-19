@@ -1,38 +1,17 @@
-// Hub Cloud connectivity, credentials, signaling WebSocket, WebRTC answerer
-// bridge and Cloud QR pairing (docs/features/46-remote-mode.md).
-//
-// Connects both the headless Hub (`serve`) and Desktop built-in Hub (`desktop`)
-// to any self-hosted or official Cloud server configured via `remote.cloud.url`
-// with ZERO hardcoded Cloud URLs:
-//   - Credentials stored atomically at `<data>/hub-cloud.json` (0600, refusing
-//     symlinks) and bound strictly to the normalized Cloud URL.
-//   - Device-code login flow (start + AbortController-backed background poll)
-//     emitting `/ws` `{ t: 'access', kind: 'remote' }` updates on transitions.
-//   - Hub registration (`PUT /v1/hubs/:hubId`), signaling ticket exchange, and
-//     auto-reconnecting signaling WebSocket (`/v1/signal/:hubId`, `X-Signaling-Ticket`).
-//   - Lazy Go/Pion WebRTC L0 helper (`RtcHelperManager`) handling incoming SDP
-//     offers, ICE candidates and in-process ICE restarts, handing opened `rtc`
-//     Transports straight into `HublinkServer.acceptTransport` for Noise IK.
-//   - Bidirectional device revocation (Cloud signaling -> close RTC sessions +
-//     local PairedDevices revoke; local PairedDevices revoke -> best-effort Cloud revoke).
-//   - Cloud QR pairing lifecycle (`startCloudPair`, `getCloudPair`,
-//     `confirmCloudPair` with receipt verification before local authorization).
-//
-// Node APIs only (no Bun.* / bun:*) so both Bun and Electron/Node run it.
+// Publishes one Hub using a revocable registration. Cloud names signaling
+// peers, while only the pinned Noise session authenticates a device.
+// The shared Cloud client also runs in Electron's main process.
 import { VERSION } from '#shared/proto/agentproto/index.ts';
-import { createOutboundFetch, createProxyWebSocketFactory } from '#shared/lib/outbound.ts';
-import { defaultRedactor } from '#shared/lib/redact.ts';
+import { PublisherAccess } from './cloud/access.ts';
 import type { DeviceClass } from '../access/index.ts';
 import { Fail } from '../fail.ts';
-import { loadCloudCredentials, removeCloudCredentials, saveCloudCredentials } from './cloud/credentials.ts';
-import { CloudHttpClient } from './cloud/http.ts';
-import { CloudDeviceLogin } from './cloud/login.ts';
+import { cloudNetwork, type CloudHttpClient, type CloudSession } from '#shared/cloud/http.ts';
+import { CloudDeviceLogin } from '#shared/cloud/login.ts';
 import { CloudQrPairing } from './cloud/pairing.ts';
 import { CloudRevocationSync } from './cloud/revocation.ts';
 import { CloudRtcBridge } from './cloud/rtc.ts';
 import { CloudSignalingClient } from './cloud/signaling.ts';
 import {
-  DEFAULT_HTTP_TIMEOUT_MS,
   DEFAULT_PING_INTERVAL_MS,
   DEFAULT_RECONNECT_BASE_MS,
   DEFAULT_RECONNECT_MAX_MS,
@@ -41,6 +20,7 @@ import {
   directoryEndpoints,
   hubPubkeyBase64Url,
   sanitizeHubName,
+  type CloudBinding,
   type CloudCredentials,
   type CloudDesiredConfig,
   type CloudPairStatusResult,
@@ -49,6 +29,7 @@ import {
   type HubCloudConnectorOptions as BaseHubCloudConnectorOptions,
   type StartCloudPairResult,
 } from './cloud/types.ts';
+import { registerPublisher, type PublisherGrant } from '#shared/cloud/registration.ts';
 import { normalizeCloudUrl } from './listen.ts';
 import { RemoteErrorCode, type CloudLoginPending, type OfferEndpoints, type RemoteCloudStatus } from './remote-types.ts';
 
@@ -62,6 +43,7 @@ export { resolveRtcBinary } from './cloud/rtc.ts';
 export {
   hubPubkeyBase64Url,
   type CloudCredentials,
+  type HubRegistration,
   type CloudDesiredConfig,
   type CloudEndpointCandidate,
   type CloudFetch,
@@ -90,8 +72,10 @@ export class HubCloudConnector implements HubCloudActions {
   private cloudUrl = '';
   private desiredPublish = false;
   private urlLocked = false;
-  private creds: CloudCredentials | null = null;
-  private disposeCredToken?: () => void;
+  private readonly account: PublisherAccess;
+  private get creds(): CloudCredentials | null {
+    return this.account.current;
+  }
   private published = false;
   private publishedEndpointsKey = '';
   private registration?: AbortController;
@@ -103,36 +87,27 @@ export class HubCloudConnector implements HubCloudActions {
   constructor(opts: HubCloudConnectorOptions) {
     this.o = opts;
     this.offline = Boolean(opts.offline);
-    const fetchImpl =
-      opts.fetch ??
-      createOutboundFetch({
-        policy: { kind: 'credentialed', offline: this.offline },
-        env: opts.env,
-      });
-    const createWs =
-      opts.createWebSocket ??
-      createProxyWebSocketFactory({
-        env: opts.env,
-        offline: this.offline,
-      });
+    const { http, createWs } = cloudNetwork(opts);
+    this.http = http;
     const now = opts.now ?? (() => Date.now());
     const reconnectBaseMs = Math.max(10, opts.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS);
     const reconnectMaxMs = Math.max(reconnectBaseMs, opts.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS);
     const pingIntervalMs = Math.max(100, opts.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
     const rtcOpenTimeoutMs = Math.max(100, opts.rtcOpenTimeoutMs ?? DEFAULT_RTC_OPEN_TIMEOUT_MS);
-    const httpTimeoutMs = Math.max(100, opts.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS);
 
-    this.http = new CloudHttpClient(fetchImpl, httpTimeoutMs);
-
-    if (opts.credentialsFile) {
-      try {
-        this.creds = loadCloudCredentials(opts.credentialsFile);
-        if (this.creds?.token) this.disposeCredToken = defaultRedactor.register(this.creds.token, 'cloud:token');
-      } catch (e) {
-        opts.logger(`cloud credentials: ${(e as Error).message}`);
-        this.creds = null;
-      }
-    }
+    this.account = new PublisherAccess({
+      file: opts.credentialsFile,
+      http,
+      now,
+      hubId: opts.identity.hubId,
+      report: (error) => opts.logger('cloud credentials: ' + String(error)),
+      onExpired: () => this.registrationExpired(),
+      onRestored: () => {
+        this.lastError = undefined;
+        if (this.desiredPublish && !this.closed) void this.startPublishing(opts.offerEndpoints());
+        opts.onStateChange();
+      },
+    });
 
     this.rtc = new CloudRtcBridge({
       hubId: opts.identity.hubId,
@@ -165,7 +140,8 @@ export class HubCloudConnector implements HubCloudActions {
       http: this.http,
       getCloudUrl: () => this.cloudUrl,
       getCreds: () => this.creds,
-      saveDeviceMap: (map) => this.saveDeviceMap(map),
+      hubId: opts.identity.hubId,
+      saveDeviceMap: (map) => this.account.saveDevices(map),
       closeRtcPeersForCloudDevice: (cloudDeviceId, reason) => this.rtc.closeForCloudDevice(cloudDeviceId, reason),
       onStateChange: opts.onStateChange,
     });
@@ -186,7 +162,7 @@ export class HubCloudConnector implements HubCloudActions {
       setLastError: (err) => {
         this.lastError = err;
       },
-      handlePublishError: (err) => this.handlePublishError(err),
+      handlePublishError: (err, token) => this.handlePublishError(err, token),
       onReconnectTick: (gen) => this.handleReconnectTick(gen),
       onTurnCredentials: (turn) => this.rtc.setLastTurn(turn),
       onSignalingClosed: () => this.rtc.closeUnopened('signaling_closed'),
@@ -200,6 +176,7 @@ export class HubCloudConnector implements HubCloudActions {
           }
         } else {
           this.rtc.closeAll(reason);
+          if (reason === 'registration_revoked' || reason === 'account_disabled') this.registrationExpired();
         }
       },
       onOffer: (fromPeerId, sessionId, sdp, fromDeviceId) => {
@@ -210,21 +187,26 @@ export class HubCloudConnector implements HubCloudActions {
     });
 
     this.login = new CloudDeviceLogin({
-      hubId: opts.identity.hubId,
-      hubName: opts.hubName,
-      offerEndpoints: opts.offerEndpoints,
-      audit: opts.audit,
+      clientName: () => sanitizeHubName(opts.hubName(), opts.identity.hubId),
       http: this.http,
       now,
       isClosed: () => this.closed,
       getCloudUrl: () => this.cloudUrl,
       requireConfiguredUrl: () => this.requireConfiguredUrl(),
-      getDesiredPublish: () => this.desiredPublish,
-      saveCredentials: (creds) => this.saveCredentials(creds),
+      saveCredentials: async (creds, signal) => {
+        try {
+          await this.bindAccount(creds, signal);
+        } finally {
+          void http.cloudJson(creds.url, '/api/auth/logout', { method: 'POST', token: creds.token }).catch(() => {});
+        }
+      },
       setLastError: (err) => {
         this.lastError = err;
       },
-      startPublishing: (endpoints) => this.startPublishing(endpoints),
+      onSignedIn: async (creds) => {
+        opts.audit.log(null, 'remote.publish', { endpoint: 'cloud', state: 'signed_in', username: creds.user.username });
+        if (this.desiredPublish) await this.startPublishing(opts.offerEndpoints());
+      },
       onStateChange: opts.onStateChange,
     });
 
@@ -240,7 +222,7 @@ export class HubCloudConnector implements HubCloudActions {
       getDesiredPublish: () => this.desiredPublish,
       requireSignedIn: () => this.requireSignedIn(),
       registerHubOnCloud: (published, endpoints, signal) => this.registerHubOnCloud(published, endpoints, signal),
-      rememberCloudDeviceMapping: (pubkeyHex, cloudDeviceId) => this.rememberCloudDeviceMapping(pubkeyHex, cloudDeviceId),
+      rememberCloudDeviceMapping: (pubkeyHex, binding) => this.rememberCloudDeviceMapping(pubkeyHex, binding),
       onStateChange: opts.onStateChange,
     });
 
@@ -262,21 +244,26 @@ export class HubCloudConnector implements HubCloudActions {
       this.cloudUrl = nextUrl;
       this.login.cancel(false);
       // Clearing or changing remote.cloud.url invalidates credentials bound to another URL.
-      if (this.creds && (!nextUrl || normalizeCloudUrl(this.creds.url) !== nextUrl)) {
+      if (this.account.bound && (!nextUrl || normalizeCloudUrl(this.account.bound.url) !== nextUrl)) {
         this.clearCredentials();
       }
       await this.stopPublishing(false, 'cloud_url_changed');
       if (configuration !== this.configuration || this.closed) return;
       this.lastError = undefined;
-    } else if (!nextUrl && this.creds) {
+    } else if (!nextUrl && this.account.bound) {
       // Initial start with empty cloudUrl invalidates stale credentials on disk.
       this.clearCredentials();
-    } else if (nextUrl && this.creds && normalizeCloudUrl(this.creds.url) !== nextUrl) {
+    } else if (nextUrl && this.account.bound && normalizeCloudUrl(this.account.bound.url) !== nextUrl) {
       // Initial start where on-disk credentials belong to a different URL.
       this.clearCredentials();
     }
 
     this.desiredPublish = cfg.publish;
+    if (!this.offline && this.cloudUrl && this.account.bound && !this.creds) {
+      await this.account.ensure();
+      if (configuration !== this.configuration || this.closed) return;
+      if (this.account.bound && !this.creds) this.lastError = RemoteErrorCode.CloudUnreachable;
+    }
 
     if (this.offline || !this.cloudUrl || !this.creds || !this.desiredPublish) {
       if (this.published || this.registration || this.signaling.hasSocketOrReconnect) {
@@ -307,14 +294,15 @@ export class HubCloudConnector implements HubCloudActions {
 
   /** Returns the Cloud section of RemoteStatus (never exposes bearer tokens or device codes). */
   status(): RemoteCloudStatus {
-    const signedIn = Boolean(this.cloudUrl && this.creds && normalizeCloudUrl(this.creds.url) === this.cloudUrl);
+    const account = this.account.bound;
+    const signedIn = Boolean(this.cloudUrl && account?.url === this.cloudUrl);
     const pendingLogin = this.login.pending;
     return {
       url: this.cloudUrl,
       locked: this.urlLocked,
       publish: this.desiredPublish,
       signedIn,
-      ...(signedIn && this.creds ? { user: { ...this.creds.user } } : {}),
+      ...(signedIn && account ? { user: { ...account.user } } : {}),
       ...(pendingLogin ? { pendingLogin } : {}),
       published: this.published,
       connected: this.signaling.isConnected,
@@ -348,7 +336,7 @@ export class HubCloudConnector implements HubCloudActions {
   async logout(): Promise<void> {
     this.login.cancel(false);
     const prev = this.creds;
-    const wasPublished = this.published || !!this.registration;
+    const binding = this.account.bound;
     this.lastError = undefined;
 
     // Retire local access before any network wait. An old logout reply
@@ -357,26 +345,27 @@ export class HubCloudConnector implements HubCloudActions {
     const stopping = this.stopPublishing(false, 'cloud_signed_out');
     this.o.audit.log(null, 'remote.publish', { endpoint: 'cloud', state: 'signed_out' });
     this.o.onStateChange();
-    if (prev && !this.offline) {
-      const base = normalizeCloudUrl(prev.url);
-      if (wasPublished) {
-        await this.http
-          .cloudJson(base, `/v1/hubs/${encodeURIComponent(this.o.identity.hubId)}/publish`, {
-            method: 'POST',
-            token: prev.token,
-            body: { published: false },
-          })
-          .catch(() => {});
-      }
-      await this.http
-        .cloudJson(base, '/api/auth/logout', {
-          method: 'POST',
-          token: prev.token,
-        })
-        .catch(() => {});
-    }
-
+    if (binding && !this.offline) await this.account.unregister(binding, prev);
     await stopping;
+  }
+
+  async revokeSelf(localId: string, cloudId: string, pairingId: string) {
+    await this.revocation.revokeSelf(localId, cloudId, pairingId, this.pairing.signal);
+    this.o.access.notify('devices');
+  }
+
+  openWindow() {
+    if (!this.published || !this.desiredPublish || this.closed || this.offline) throw new Fail('remote_not_published', 409);
+    return this.pairing.openWindow();
+  }
+  readWindow(id: string) {
+    return this.pairing.readWindow(id);
+  }
+  closeWindow(id: string) {
+    return this.pairing.closeWindow(id);
+  }
+  decideWindow(id: string, sid: string, key: string, approve: boolean) {
+    return this.pairing.decideWindow(id, sid, key, approve);
   }
 
   /** Creates a Cloud QR pairing session (v1 payload) for pairing a Mobile PWA or remote client. */
@@ -405,8 +394,7 @@ export class HubCloudConnector implements HubCloudActions {
     if (this.closed) return;
     this.closed = true;
     this.cancelRegistration();
-    this.disposeCredToken?.();
-    this.disposeCredToken = undefined;
+    this.account.close();
     this.unsubRevoke?.();
     this.unsubRevoke = undefined;
     this.login.cancel(false);
@@ -437,46 +425,49 @@ export class HubCloudConnector implements HubCloudActions {
   private clearCredentials(): void {
     this.cancelRegistration();
     this.pairing.reset();
-    this.creds = null;
-    this.disposeCredToken?.();
-    this.disposeCredToken = undefined;
-    try {
-      removeCloudCredentials(this.o.credentialsFile);
-    } catch (e) {
-      this.o.logger(`cloud credentials cleanup: ${(e as Error).message}`);
-    }
+    this.account.clear();
   }
 
-  private saveCredentials(creds: CloudCredentials): void {
-    if (this.o.credentialsFile) saveCloudCredentials(this.o.credentialsFile, creds);
-    if (this.creds?.token !== creds.token || this.creds?.user.id !== creds.user.id) {
-      this.cancelRegistration();
-      this.pairing.reset();
-    }
-    this.creds = creds;
-    this.disposeCredToken?.();
-    this.disposeCredToken = creds.token ? defaultRedactor.register(creds.token, 'cloud:token') : undefined;
+  async bindDesktop(grant: PublisherGrant, signal: AbortSignal) {
+    if (this.closed || this.offline || !this.cloudUrl || this.cloudUrl !== grant.url || this.account.bound) throw new Fail('conflict', 409);
+    await this.acceptGrant(grant, signal);
+    if (!signal.aborted && this.desiredPublish) await this.startPublishing(this.o.offerEndpoints());
   }
 
-  private rememberCloudDeviceMapping(pubkeyHex: string, cloudDeviceId: string): void {
+  private async bindAccount(creds: CloudSession, signal: AbortSignal) {
+    const grant = await registerPublisher(
+      this.http,
+      creds,
+      { hubId: this.o.identity.hubId, hubPubkey: hubPubkeyBase64Url(this.o.identity), name: this.o.hubName() },
+      signal,
+    );
+    return this.acceptGrant(grant, signal);
+  }
+
+  private async acceptGrant(creds: PublisherGrant, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (this.closed || this.offline || this.cloudUrl !== creds.url) throw new Fail('conflict', 409);
+    this.cancelRegistration();
+    this.pairing.reset();
+    await this.account.enroll(creds, signal);
+    if (signal.aborted || this.closed || this.cloudUrl !== creds.url) return;
+    this.o.onStateChange();
+  }
+
+  private registrationExpired() {
+    this.lastError = RemoteErrorCode.CloudAuthExpired;
+    this.clearCredentials();
+    void this.stopPublishing(false, 'registration_revoked');
+    this.o.onStateChange();
+  }
+
+  private rememberCloudDeviceMapping(pubkeyHex: string, binding: CloudBinding): void {
     if (!this.creds) return;
     const prev = this.creds.cloudDevices ?? {};
     const entries = Object.entries(prev).filter(([k]) => k !== pubkeyHex);
-    entries.push([pubkeyHex, cloudDeviceId]);
+    entries.push([pubkeyHex, binding]);
     while (entries.length > MAX_CLOUD_DEVICE_MAP) entries.shift();
-    this.saveDeviceMap(Object.fromEntries(entries));
-  }
-
-  private saveDeviceMap(map: Readonly<Record<string, string>>): void {
-    if (!this.creds) return;
-    const { cloudDevices: _drop, ...creds } = this.creds;
-    // Live revocations need the latest mapping even when persistence fails.
-    this.creds = Object.keys(map).length ? { ...creds, cloudDevices: map } : creds;
-    try {
-      if (this.o.credentialsFile) saveCloudCredentials(this.o.credentialsFile, this.creds);
-    } catch (e) {
-      this.o.logger(`cloud credentials save: ${(e as Error).message}`);
-    }
+    this.account.saveDevices(Object.fromEntries(entries));
   }
 
   /** What the Cloud's directory has of the hub that settings change: its
@@ -513,6 +504,7 @@ export class HubCloudConnector implements HubCloudActions {
     this.cancelRegistration();
     const task = (this.registration = new AbortController());
     const key = this.directoryKey(endpoints);
+    const token = this.creds?.token;
     const current = () =>
       !task.signal.aborted && this.desiredPublish && !this.closed && (gen === undefined || this.signaling.isCurrent(gen));
     try {
@@ -524,7 +516,7 @@ export class HubCloudConnector implements HubCloudActions {
       return true;
     } catch (e) {
       if (current()) {
-        this.handlePublishError(e);
+        this.handlePublishError(e, token);
         if (gen !== undefined && this.creds && this.desiredPublish) this.signaling.scheduleReconnect(gen);
       }
       return false;
@@ -549,6 +541,7 @@ export class HubCloudConnector implements HubCloudActions {
 
   private async stopPublishing(unpublishRemote: boolean, reason: string): Promise<void> {
     this.cancelRegistration();
+    this.pairing.retireWindow();
     this.signaling.stop(1000, reason);
     this.rtc.closeAll(reason);
     this.o.hublink.closeTransportKind('rtc', reason);
@@ -573,11 +566,9 @@ export class HubCloudConnector implements HubCloudActions {
     }
   }
 
-  private handlePublishError(err: unknown): void {
-    if (err instanceof Fail && err.code === 'unauthenticated') {
-      this.lastError = RemoteErrorCode.CloudAuthExpired;
-      this.clearCredentials();
-    } else if (err instanceof Fail && err.code === 'upstream_unreachable') {
+  private handlePublishError(err: unknown, token?: string): void {
+    if (err instanceof Fail && (err.code === 'unauthenticated' || err.code === 'upstream_unreachable')) {
+      if (token && err.code === 'unauthenticated') this.account.rejected(token);
       this.lastError = RemoteErrorCode.CloudUnreachable;
     } else {
       this.lastError = RemoteErrorCode.CloudPublishFailed;

@@ -17,7 +17,7 @@
 // carries no empty members.
 import { z } from '../../backend/shared/vendor/zod.ts';
 import { userPricesSchema, type UserPrice } from '../pricing/shared/index.ts';
-import { publication } from '../pricing/shared/signed.ts';
+import { providerSchema } from '../pricing/shared/index.ts';
 import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
 
 /** How long the hub waits for each action. */
@@ -109,6 +109,7 @@ export type LimitsParams = z.input<typeof limitsParams>;
 
 const revision = z.string().regex(/^[0-9a-f]{64}$/);
 export const costParams = z.object({
+  pricingScope: z.string().uuid().optional(),
   pricingDisabled: z.boolean().optional(),
   pricingRevision: revision.optional(),
   since: z.number(),
@@ -187,7 +188,7 @@ export const usageProtocol = defineProtocol('usage', {
   pricing: {
     params: z.strictObject({
       revision,
-      publication: publication.optional(),
+      providers: providerSchema.optional(),
     }),
     result: z.object({ present: z.boolean() }),
     timeoutMs: 10000,
@@ -198,6 +199,7 @@ export const usageProtocol = defineProtocol('usage', {
   deepseekKeyStatus: { params: z.object({}), result: z.object({ saved: z.boolean() }) },
   session: {
     params: z.object({
+      pricingScope: z.string().uuid().optional(),
       pricingDisabled: z.boolean().optional(),
       pricingRevision: revision.optional(),
       kind: z.string(),

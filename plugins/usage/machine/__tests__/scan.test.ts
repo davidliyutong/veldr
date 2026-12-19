@@ -1,3 +1,4 @@
+import { lookupModelPriceEntry as modelPricing, pricingWith } from '../../../../backend/shared/testdata/pricing.ts';
 // The cost of the CLIs' logs: Claude Code's, Codex's (both formats),
 // Grok's (and its legacy log), Kimi Code's; dedupe, pricing tiers and the
 // user's prices, days in the user's zone, the quarters of an hour; the
@@ -24,7 +25,7 @@ import { removeHomes, tempHome, testEnv, testNowSec, write } from '../../tests/f
 import { CACHE_VERSION, cacheDB, entryJSON, loadCache, saveCache } from '../cache.ts';
 import type { UsageEnv } from '../env.ts';
 import { hashKey, kimiModelName, rec, type Entry } from '../parsers.ts';
-import { lookupModelPriceEntry as modelPricing, pricingWith, selectPriceTier as tierOf, tierCost } from '../../../pricing/shared/index.ts';
+import { selectPriceTier as tierOf, tierCost } from '../../../pricing/shared/index.ts';
 import { CostScanner, dedupe, type CostOptions } from '../scan.ts';
 
 import { near, rowsBy } from '../../tests/fixtures/testdata/costs.ts';
@@ -632,39 +633,17 @@ describe('the cache', () => {
   });
 });
 
-test('signed prices remain scoped to a hub session and reprice the same log without reusing an older ETag', async () => {
-  const { keys, start, price } = await import('../../../../backend/shared/testdata/pricing.ts');
-  const { verifyPricing } = await import('../../../pricing/shared/signed.ts');
-  const { PriceCache } = await import('../../../pricing/shared/cache.ts');
+test('a price change fills missing costs once and isolates hub histories', async () => {
+  const { price } = await import('../../../../backend/shared/testdata/pricing.ts');
   const { home, cost } = setup({ fixtures: false });
   write(join(home, '.codex/sessions/2026/11/15/rollout-new.jsonl'), codexNew.replaceAll('gpt-5.5', 'gpt-5.99'));
-  const baseline = await cost();
-  expect(baseline.rows?.[0]?.priced).toBe(false);
-  const session = () => ({}) as import('../../../../backend/machine/feature.ts').MachineSession;
-  const a = session(),
-    b = session();
-  const cache = new PriceCache(keys);
-  const published = price(1);
-  const { info } = verifyPricing(published, keys, start);
-  expect(cache.offer(a, info.revision, start)).toBe(false);
-  expect(() => cache.offer(a, info.revision, start, { ...published, raw: published.raw + ' ' })).toThrow();
-  expect(cache.offer(a, info.revision, start, published)).toBe(true);
-  expect(cache.offer(a, info.revision, start)).toBe(true);
-  expect(() => cache.select(b, info.revision)).toThrow();
-  const pricing = cache.select(a, info.revision);
-  if (!baseline.etag) throw new Error('missing baseline ETag');
-  const changed = await cost({ pricing, ifNoneMatch: baseline.etag });
-  if (!changed.etag) throw new Error('missing updated ETag');
-  expect(changed.priceVersion).toBe(info.version);
-  expect(changed.etag).not.toBe(baseline.etag);
-  expect(changed.rows?.[0]).toMatchObject({ priced: true, cost: (200000 * 9 + 1000 * 9) / 1e6 });
-  expect((await cost({ pricing, ifNoneMatch: changed.etag })).notModified).toBe(true);
-  for (const n of [2, 3]) {
-    const update = price(n, n);
-    cache.offer(a, verifyPricing(update, keys, start).info.revision, start, update);
-  }
-  expect(cache.offer(a, info.revision, start)).toBe(false);
-  expect(pricing?.version).toBe(info.version);
+  const first = await cost({ pricingScope: 'a' });
+  expect(first.rows?.[0]?.priced).toBe(false);
+  const filled = await cost({ pricing: price(), pricingScope: 'a', ifNoneMatch: first.etag ?? undefined });
+  expect(filled.rows?.[0]?.cost).toBe(1.809);
+  expect((await cost({ pricing: price(12), pricingScope: 'a' })).rows).toEqual(filled.rows);
+  expect((await cost({ pricingDisabled: true, pricingScope: 'a' })).rows).toEqual(filled.rows);
+  expect((await cost({ pricing: price(12), pricingScope: 'b' })).rows?.[0]?.cost).toBe(2.409);
 });
 
 test('unknown longer model names remain unpriced until the user supplies a matching rate', async () => {
@@ -720,4 +699,14 @@ test('pricingDisabled preserves all token counts, omits priceVersion, and marks 
   const notMod = await cost({ recentSince, pricingDisabled: true, ifNoneMatch: disabled.etag ?? undefined });
   expect(notMod).toMatchObject({ notModified: true, etag: disabled.etag });
   expect(notMod.priceVersion).toBeUndefined();
+});
+
+test('charge retention starts with pricing and reads do not extend it', async () => {
+  const { chargeBatch } = await import('../cache.ts');
+  const base = tempHome();
+  const batch = { scope: 'a', keys: ['a'], now: Date.UTC(2027, 0, 1) };
+  const quote = { priced: true, cost: 0, label: 'free', basis: 'user' as const };
+  expect(chargeBatch(base, { ...batch, save: [{ quote, key: 'a', version: 'version' }] })).toEqual([quote]);
+  expect(chargeBatch(base, { ...batch, now: batch.now + 89 * 86400_000 })).toEqual([quote]);
+  expect(chargeBatch(base, { ...batch, now: batch.now + 90 * 86400_000 })).toEqual([null]);
 });

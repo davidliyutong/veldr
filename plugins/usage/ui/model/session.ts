@@ -52,7 +52,7 @@ export function sessionUsageOf(v: unknown): SessionUsage | undefined {
 }
 
 /** A session's cost as the spend shows money; unknown when a model of it
- * has no price or model pricing is turned off. */
+ * has no recorded cost. */
 export function sessionCost(u: SessionUsage): string {
   return u.priced ? money(u.cost) : t('usage.cost.unknown');
 }

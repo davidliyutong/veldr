@@ -165,6 +165,7 @@ export const errorsEn = {
   'error.manifest_invalid_json': 'The signed publication is not valid JSON.',
   'error.manifest_invalid_schema': 'The signed data is incompatible or invalid.',
   'error.manifest_untrusted': 'The signature does not match a trusted release key.',
+  'error.pricing_invalid': 'The downloaded price table is invalid.',
   'error.pricing_missing': 'The node needs the selected price table. Try again.',
   'error.manifest_fetch_failed': 'Could not fetch or verify the dependency manifest.',
   'error.manifest_redirect_refused': 'The manifest server returned a redirect, which is refused for security.',

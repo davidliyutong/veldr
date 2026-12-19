@@ -28,7 +28,7 @@ import { Fail, offline } from '../../../backend/kernel/fail.ts';
 import { readBody } from '../../../backend/kernel/http/app.ts';
 import type { Ctx } from '../../../backend/kernel/http/env.ts';
 import type { PricingService } from '../../pricing/hub/index.ts';
-import type { VerifiedPricing } from '../../pricing/shared/signed.ts';
+import type { PricingSnapshot } from '../../pricing/shared/index.ts';
 import { ERROR_CODES, usageProtocol, type UserPrice } from '../protocol.ts';
 import { SESSION_PROVIDERS } from '../shared/providers.ts';
 import { settings } from './settings.ts';
@@ -94,12 +94,12 @@ export const usageFeature = (o: UsageOptions) =>
       };
       const withPricing = async <T>(
         m: ReturnType<typeof machine>,
-        selected: VerifiedPricing | undefined,
+        selected: PricingSnapshot | undefined,
         request: AbortSignal,
         run: (signal: AbortSignal, revision?: string) => Promise<T>,
       ): Promise<T> => {
         // A missing revision may need one retry. Never redirect that
-        // retry, the signed document or the log scan to a new session.
+        // retry, the price table or the log scan to a new session.
         const peer = m.live();
         const signal = AbortSignal.any([request, peer.retired]);
         const check = () => {
@@ -114,18 +114,12 @@ export const usageFeature = (o: UsageOptions) =>
         };
         try {
           if (!selected) return await read();
-          const revision = selected.info.revision;
+          const revision = selected.version;
           const offer = (send: boolean) => {
             check();
-            return ctx.call(m, usageProtocol, 'pricing', { revision, publication: send ? selected.publication : undefined }, { signal });
+            return ctx.call(m, usageProtocol, 'pricing', { revision, providers: send ? selected.providers : undefined }, { signal });
           };
-          try {
-            if (!(await offer(false)).present) await offer(true);
-          } catch (e) {
-            // Earlier nodes still return activity, with their own version.
-            if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message)) return await read();
-            throw e;
-          }
+          if (!(await offer(false)).present) await offer(true);
           try {
             return await read(revision);
           } catch (e) {
@@ -295,7 +289,9 @@ export const usageFeature = (o: UsageOptions) =>
                 codexHomes?: string[];
                 prices?: Record<string, UserPrice>;
                 pricingDisabled?: boolean;
+                pricingScope?: string;
               } = { kind, session };
+              if (prices.key !== 'hidden') params.pricingScope = o.pricing.scope();
               if (hasCwd) params.cwd = cwd;
               if (pid !== undefined) params.pid = pid;
               if (codexHomes) params.codexHomes = codexHomes;
@@ -304,15 +300,15 @@ export const usageFeature = (o: UsageOptions) =>
               } else if (prices.own) {
                 params.prices = { ...prices.own };
               }
-              const selected = prices.enabled ? prices.selected : undefined;
+              const selected = prices.enabled ? prices.snapshot : undefined;
               const result = await withPricing(m, selected, shared, (signal, revision) =>
                 ctx.call(m, usageProtocol, 'session', revision ? { ...params, pricingRevision: revision } : params, { signal }),
               );
-              if (!prices.enabled) {
+              if (prices.key === 'hidden') {
                 const { priceVersion: _, ...rest } = result;
                 return { ...rest, priced: false, cost: 0 };
               }
-              if (selected && selected.snapshot.version !== result.priceVersion) return { ...result, priced: false, cost: 0 };
+              if (selected && selected.version !== result.priceVersion) return { ...result, priced: false, cost: 0 };
               return result;
             } finally {
               const left = (reads.get(m.id) ?? 1) - 1;

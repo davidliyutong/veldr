@@ -307,7 +307,7 @@ export const en = {
   'ai.stats.hint.rarelyAccepted': 'Few suggestions are accepted: try a larger model or more context.',
   'ai.cache.count': '{n} · {size}',
   'ai.usage.costHint':
-    'API estimates use the prices at request time. Unknown counts include requests missing prices, token counts or historical price data.',
+    'Missing prices can be filled later. Recorded costs stay fixed. Unknown counts include requests missing prices, token counts or historical price data.',
   'ai.usage.okError': '{n} ({ok} ok, {error} failed)',
   'ai.setup': 'Choose a Model',
   'ai.setupHint': 'Choose the model {task} uses',

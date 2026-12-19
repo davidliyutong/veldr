@@ -23,8 +23,5 @@ export const OIDC_STATE_COOKIE_NAME = `${SLUG}_oidc`;
 /** Opaque session token prefix. */
 export const SESSION_TOKEN_PREFIX = `${SLUG}_`;
 
-/** Canonical domain-separation tag for QR pairing proof-of-possession signatures. */
-export const PAIR_POP_DOMAIN = `${SLUG}-pair-pop-v1`;
-
 /** Default VAPID contact subject for Web Push JWTs. */
 export const DEFAULT_VAPID_SUBJECT = `mailto:push@${DOMAIN}`;

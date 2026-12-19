@@ -303,6 +303,7 @@ describe('a cloud pairing over WebRTC', () => {
       hubName: 'lab',
       hubPubkey: rig.offer().key,
       deviceId: dev.id,
+      cloudPairingId: 'pair_1',
       deviceName: 'Phone',
       // Its WSS endpoint is out of reach: WebRTC it is.
       directEndpoints: [{ kind: 'wss', url: 'wss://unreachable.test/hublink', priority: 0 }],
@@ -432,10 +433,18 @@ describe('a cloud pairing over WebRTC', () => {
     act(() => navigate({ page: 'menu', menu: 'hub', hubId: lab.identity.hubId }));
     await act(async () => (row(app.container, 'remove')!.querySelector('.ui-row-main') as HTMLButtonElement).click());
     const dialog = document.querySelector('.modal.dialog') as HTMLElement;
-    expect(dialog.textContent).toContain(t('hubs.removeBody'));
+    expect(dialog.textContent).toContain(t('hubs.cloudRemoveBody'));
     expect(document.activeElement?.textContent).toBe(t('dialog.cancel'));
     await act(async () => (dialog.querySelector('button.danger') as HTMLButtonElement).click());
 
+    // This rig has no Cloud publisher. An unconfirmed removal preserves the pairing.
+    await until(() => !!button(document.body, t('hubs.forgetLocal')));
+    expect(document.body.textContent).toContain(t('hubs.revokeFailed'));
+    expect(state().pairings).toHaveLength(1);
+    expect(unsubscribed).toBe(0);
+    await act(async () => button(document.body, t('ui.retry'))!.click());
+    await until(() => !!button(document.body, t('hubs.forgetLocal')));
+    await act(async () => button(document.body, t('hubs.forgetLocal'))!.click());
     await until(() => unsubscribed === 1 && state().pairings.length === 0);
     await flushAct();
     expect(lab.devices.pushOf(phone.device.id)).toMatchObject({ routingId: null, enabled: false });

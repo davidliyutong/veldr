@@ -1,3 +1,4 @@
+import { fixturePricing } from '../../../../backend/shared/testdata/pricing.ts';
 // Helpers of the feature's tests, never used by the product: a scheduler
 // over machines whose agents answer what a test gives them, at a clock of
 // the test's, with its settings and database in a temporary directory.
@@ -7,8 +8,8 @@ import { join } from 'node:path';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
 import { quoteAiCost, type ActivePricing, type PricingService } from '../../../pricing/hub/index.ts';
-import { bundledPricing, parsePrices, pricingKey, type UserPrice } from '../../../pricing/shared/index.ts';
-import type { VerifiedPricing } from '../../../pricing/shared/signed.ts';
+import { parsePrices, pricingKey, type UserPrice } from '../../../pricing/shared/index.ts';
+import type { PricingSnapshot } from '../../../pricing/shared/index.ts';
 import { account, costReport, window, type Account, type CostParams, type CostReport, type LimitsParams } from '../../protocol.ts';
 import { settings } from '../../hub/settings.ts';
 import { hubDBFile, Store } from '../../hub/store.ts';
@@ -64,11 +65,11 @@ export interface View {
 export const find = (s: { accounts: View[] }, key: string) => s.accounts.find((a) => a.key === key);
 
 /** A mutable PricingService stub for unit tests (enabled/disabled, custom
- * lines, or a verified signed publication). */
+ * lines, or a normalized snapshot). */
 export function fakePricing(
-  initial: { enabled?: boolean; own?: Record<string, UserPrice>; selected?: VerifiedPricing } = {},
+  initial: { enabled?: boolean; own?: Record<string, UserPrice>; selected?: PricingSnapshot } = {},
 ): PricingService & {
-  state: { enabled: boolean; own?: Record<string, UserPrice>; selected?: VerifiedPricing };
+  state: { enabled: boolean; own?: Record<string, UserPrice>; selected?: PricingSnapshot };
   setLines(lines: readonly string[]): void;
   notify(): void;
 } {
@@ -83,12 +84,12 @@ export function fakePricing(
   };
   const active = (): ActivePricing => {
     if (!state.enabled) return { enabled: false, key: 'disabled', version: '', revision: '' };
-    const snapshot = state.selected?.snapshot ?? bundledPricing;
+    const snapshot = state.selected ?? fixturePricing;
     const { key, revision } = pricingKey(snapshot, state.own);
     return {
       enabled: true,
       snapshot,
-      ...(state.selected ? { selected: state.selected } : {}),
+
       ...(state.own ? { own: state.own } : {}),
       key,
       version: snapshot.version,
@@ -103,6 +104,7 @@ export function fakePricing(
       notify();
     },
     notify,
+    scope: () => '00000000-0000-4000-8000-000000000001',
     enabled: () => state.enabled,
     active,
     aiCost: (provider, model, inputTokens, outputTokens) => quoteAiCost(active(), provider, model, inputTokens, outputTokens),
@@ -140,7 +142,7 @@ export function testUsage(
     settings: st,
     pricing: o.pricing ?? fakePricing(),
     limits: async (m, p) => f.limits(m, p),
-    cost: async (m, p, signal) => f.cost(m, p, signal),
+    cost: async (m, p, signal, snapshot) => ({ priceVersion: snapshot?.version, ...(await f.cost(m, p, signal)) }),
     ready: () => env.ready,
     known: (m) => (o.known ?? env.ready).includes(m),
     disabled: (m) => env.disabled.includes(m),

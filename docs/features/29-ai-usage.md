@@ -30,11 +30,9 @@ A rotated or rewritten file can preserve length and modification time. Scans, se
 
 Pi can route the same model to different providers. Count only the recorded total on each assistant entry. Zero is valid and a missing total is unknown. OpenCode records subscription steps as free, so prefer the serving provider's API rate and fall back to recorded cost.
 
-A shared prefix alone cannot establish an official rate. Matching rules, custom overrides and signed publications live in the [Model pricing plugin](57-model-pricing.md); Usage consumes them through its hub service, and when pricing is disabled or a model lacks a price, token counts stay intact while cost displays as unknown. Daily totals retain pricing evidence because a single row can combine sources.
+Antigravity can append a thinking level to a model ID. Keep the full ID for model selection. For cost estimates, remove a declared effort suffix. Hydrogen subagents also report `gemini-4-hydrogen-tiered-<effort>`. Estimate those calls at the Hydrogen rate only when the complete effort is recognized. Other variants retain their own identifiers. Generation records and legacy sessions that omit the declaration use the CLI’s [captured options](../../spec/vectors/chat/acp/agy/02-session-new.jsonl).
 
-### Price review and selection
-
-Price verification, signed publication imports, rollback pins and collection health are owned by the [Model pricing plugin](57-model-pricing.md) (**Settings › Model Pricing**). Usage subscribes to pricing changes so spend reports and session estimates refresh whenever the active table, custom rates or plugin switch changes.
+The [Model pricing plugin](57-model-pricing.md) supplies the current LiteLLM snapshot and custom rates. Usage and chat share each machine’s saved charges. A new rate can fill missing charges but leaves known ones intact. Disabling pricing stops new estimates and removes table-supplied context capacity. Offline mode hides all charges.
 
 ### Other programs' databases
 
@@ -57,4 +55,4 @@ Service tiles keep quota summaries visible as accounts grow. The panel and statu
 - The hub keeps history for disabled or offline machines. Removal invalidates outstanding scans and cache loads even if the ID is reused. Machine validators belong to the reporting agent.
 - Session IDs and process IDs are local to a connection. Price negotiation, retries and log reads must stay on it. Reconnection warrants a fresh snapshot and session lookup because the replacement node may support more.
 - Retiring the plugin cancels reads and clears reports, session estimates and diagnostic counts together. Late replies and notifications belong to the old activation.
-- Each scan uses immutable prices. The machine identifies its own table and rules. Changes to rates or local overrides invalidate visible estimates even before the first poll. Where repricing requires missing prompt-level detail, retain activity counts and withhold estimates until a fresh scan.
+- Each scan uses immutable prices. Changes invalidate reports and session views so the next read can fill unknown charges. A disconnected machine retains the charges it reported before disconnection.

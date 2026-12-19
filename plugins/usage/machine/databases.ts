@@ -30,6 +30,7 @@
 // protobuf blobs, decoded by a reader of the wire format that checks every
 // length against what is left (protoFields).
 import { pathToFileURL } from 'node:url';
+import { agyUsageModel } from '../../../backend/machine/agents/agyUsage.ts';
 import { sqliteStamp } from '../../../backend/machine/agents/version.ts';
 import { firstNonEmpty, isObj, obj, str } from './env.ts';
 import { projectName, rec, type Rec } from './parsers.ts';
@@ -582,7 +583,7 @@ export function parseGen(b: Uint8Array): Gen | null {
           if (g.output === 0 && (g.thinking > 0 || content > 0)) g.output = g.thinking + content;
         } else if (p.num === 19) {
           const m = protoString(p.b, 200);
-          if (m) g.model = m;
+          if (m) g.model = agyUsageModel(m);
         } else if (p.num === 20) {
           let k = '';
           let v = '';

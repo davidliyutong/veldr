@@ -120,6 +120,8 @@ function receiveOnce(transport: Transport, timeoutMs: number, onFail?: () => voi
       return new HublinkHandshakeError(
         'handshake_failed',
         reason === undefined ? `handshake timed out after ${timeoutMs}ms` : `transport closed during handshake: ${reason}`,
+        undefined,
+        true,
       );
     },
   });

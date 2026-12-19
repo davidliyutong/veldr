@@ -1,3 +1,4 @@
+import { fixturePricing } from '../../../../backend/shared/testdata/pricing.ts';
 import { spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { readFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -56,7 +57,7 @@ import { createChatOneshotRuntime } from '../../../chat/machine/oneshot-runtime.
 import { fakeRegistry, fakeSdk } from '../../../chat/machine/__tests__/testdata/sdk.ts';
 import { SdkProvision } from '../../../chat/hub/sdkprovision.ts';
 import { quoteAiCost, type ActivePricing, type PricingService } from '../../../pricing/hub/index.ts';
-import { bundledPricing, pricingKey } from '../../../pricing/shared/index.ts';
+import { pricingKey } from '../../../pricing/shared/index.ts';
 import { providersFeature } from '../../../providers/hub/index.ts';
 import { MemoryModelCache } from '../../../providers/hub/modelcache.ts';
 import { Artifacts, DEFAULT_VERSION as CODE_SERVER_DEFAULT_VERSION, PINNED as CODE_SERVER_PINNED } from '../../../vscode/hub/artifacts.ts';
@@ -138,11 +139,12 @@ function makeDepsHub(
   if (o.withAi) {
     const active: ActivePricing = {
       enabled: true,
-      snapshot: bundledPricing,
-      ...pricingKey(bundledPricing),
-      version: bundledPricing.version,
+      snapshot: fixturePricing,
+      ...pricingKey(fixturePricing),
+      version: fixturePricing.version,
     };
     const pricingStub: PricingService = {
+      scope: () => '00000000-0000-4000-8000-000000000001',
       enabled: () => true,
       active: () => active,
       aiCost: (provider, model, inputTokens, outputTokens) => quoteAiCost(active, provider, model, inputTokens, outputTokens),
@@ -337,28 +339,12 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
     expect(((await redirRes.json()) as { error: string }).error).toBe('manifest_redirect_refused');
     returnRedirect = false;
 
-    // 5. SSRF & URL guard refuses http, credentials, query, loopback, private IPs, metadata
+    // 5. The URL guard refuses http, credentials, query and fragments
     for (const badUrl of [
       'http://releases.example.com/deps-manifest.v1.json',
       'https://user:pass@releases.example.com/deps-manifest.v1.json',
       'https://releases.example.com/deps-manifest.v1.json?token=abc',
       'https://releases.example.com/deps-manifest.v1.json#frag',
-      'https://127.0.0.1/deps-manifest.v1.json',
-      'https://0.0.0.0/deps-manifest.v1.json',
-      'https://10.0.0.1/deps-manifest.v1.json',
-      'https://100.64.0.1/deps-manifest.v1.json',
-      'https://169.254.169.254/latest/meta-data',
-      'https://[::ffff:169.254.169.254]/deps-manifest.v1.json',
-      'https://[::ffff:7f00:1]/deps-manifest.v1.json',
-      'https://[::127.0.0.1]/deps-manifest.v1.json',
-      'https://[::ffff:0:127.0.0.1]/deps-manifest.v1.json',
-      'https://[2002:7f00:1::1]/deps-manifest.v1.json',
-      'https://[2001:0000::1]/deps-manifest.v1.json',
-      'https://[fec0::1]/deps-manifest.v1.json',
-      'https://[100::1]/deps-manifest.v1.json',
-      'https://localhost../deps-manifest.v1.json',
-      'https://intranet/deps-manifest.v1.json',
-      'https://metadata.google.internal/deps-manifest.v1.json',
     ]) {
       expect(manifestUrlRefusal(badUrl)).toBeDefined();
       const ssrfRes = await req('/api/p/deps/check', {
@@ -1209,6 +1195,11 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
 
     // Valid main + tokens with distinct filenames passes
     expect(catalogModelsSchema.safeParse([mkModel([fileMain, fileTokens])]).success).toBe(true);
+
+    // An internal mirror is a valid source
+    for (const url of ['https://mirror.internal/models/Model.gguf', 'https://10.0.0.5/models/Model.gguf']) {
+      expect(catalogModelsSchema.safeParse([mkModel([{ ...fileMain, url }])]).success).toBe(true);
+    }
 
     // Missing 'main' entry fails
     expect(catalogModelsSchema.safeParse([mkModel([fileTokens])]).success).toBe(false);

@@ -35,6 +35,7 @@ bun --no-env-file --no-install e2e/machines/payloads/machine-node/driver.ts --tr
 
 ```sh
 e2e/machines/payloads/machine-node/build.sh
+e2e/machines/machines.py remote - e2e/machines/payloads/ripgrep/run.sh docker-debian-12-rg13
 e2e/machines/machines.py remote - e2e/machines/payloads/machine-node/run.sh vm-centos-7 vm-ubuntu-18.04 docker-centos-7 -j 3
 make test-remote SUITE=doctor                            # the repository's own suites on LINUX_TEST_HOST
 ```

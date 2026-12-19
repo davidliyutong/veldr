@@ -117,6 +117,7 @@ export const DEFAULT_PROGRAMS: Programs = {
 /** The machine as the readers see it. */
 export interface UsageEnv {
   pricing?: import('../../pricing/shared/index.ts').PricingSnapshot;
+  pricingScope?: string;
   pricingDisabled?: boolean;
   home: string;
   /** The agent's data directory (~/.<slug>[-<instance>]): the DeepSeek key

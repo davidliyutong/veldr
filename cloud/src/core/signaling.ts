@@ -328,6 +328,7 @@ export async function issueSignalingTicket(
     accountId: string;
     hubId: string;
     role: SignalingRole;
+    registrationId?: string;
     deviceId?: string | null;
     requirePairing?: boolean;
     leaseTtlMs?: number;
@@ -391,12 +392,28 @@ export async function issueSignalingTicket(
   const ticketTtlMs = Math.min(ctx.config.ticketTtlMs ?? DEFAULT_TICKET_TTL_MS, MAX_TICKET_TTL_MS);
   const expiresAt = now + ticketTtlMs;
 
-  await ctx.db.run(
+  const issued = await ctx.db.run(
     `INSERT INTO signaling_tickets (
        id, ticket_hash, account_id, hub_id, device_id, role, lease_id, expires_at, redeemed_at, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-    [ticketId, ticketHash, input.accountId, input.hubId, deviceId, input.role, leaseBundle?.lease.id ?? null, expiresAt, now],
+     ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?
+       WHERE ? IS NULL OR EXISTS (SELECT 1 FROM hub_registrations r JOIN hub_directory h ON h.hub_id=r.hub_id
+         WHERE r.id=? AND r.hub_id=? AND h.published=1)`,
+    [
+      ticketId,
+      ticketHash,
+      input.accountId,
+      input.hubId,
+      deviceId,
+      input.role,
+      leaseBundle?.lease.id ?? null,
+      expiresAt,
+      now,
+      input.registrationId ?? null,
+      input.registrationId ?? null,
+      input.hubId,
+    ],
   );
+  if (!issued.changes) throw new CloudError(401, 'registration_revoked', 'Hub registration is inactive');
 
   const turn: TurnCredentials = await resolveIceCredentials(ctx, {
     subject: deviceId ? `${input.hubId}:${deviceId}` : `${input.hubId}:hub`,

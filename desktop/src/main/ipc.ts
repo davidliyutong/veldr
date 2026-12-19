@@ -242,6 +242,7 @@ export function registerMainIpc(
   ipc.handle('hubs.pairSsh', async (_ctx, args) =>
     state.remoteHubs ? await state.remoteHubs.pairSsh(args) : ({ ok: false, error: 'unavailable' } as const),
   );
+  ipc.handle('hubs.cloud', (_ctx, args) => state.remoteHubs?.cloudCommand(args) ?? { phase: 'error' as const, error: 'unavailable' });
   ipc.handle('hubs.pairOffer', async (_ctx, args) =>
     state.remoteHubs ? await state.remoteHubs.pairOffer(args) : ({ ok: false, error: 'unavailable' } as const),
   );

@@ -3,7 +3,7 @@
 // the agent's data directory, MACHINE_DB, named after the host): a row per
 // log with its entry as JSON and that JSON's SHA-256 (usage_cost_files),
 // and the cache's version, when it was last saved and a generation every
-// save bumps (usage_cost_state): the entries of version 2, which the
+// save bumps (usage_cost_state): the entries, which the
 // nodes of other releases on the machine read and save too. A save writes
 // the entries that changed since the last and removes those gone, in one
 // transaction, so another agent of the instance sees either save whole;
@@ -12,6 +12,8 @@
 //
 // These operations run on the machine's state worker. The scanner sends
 // only changed entries, unless the worker needs to replace the cache.
+import type { ChargeBatch } from './charges.ts';
+import type { CostQuote } from '../../pricing/shared/index.ts';
 import { createHash } from 'node:crypto';
 import { parsePrefixProof } from '../../../backend/machine/agents/version.ts';
 import { DB, MACHINE_DB, exists, hostFile, openSharedFeature } from '../../../backend/shared/store/index.ts';
@@ -19,7 +21,7 @@ import { rec, type Entry, type Rec } from './parsers.ts';
 
 /** The cache's version: a cache of another is not read, and a save
  * replaces it whole. */
-export const CACHE_VERSION = 2;
+export const CACHE_VERSION = 3;
 /** A cache whose entries take more than this is not loaded. */
 const MAX_CACHE_BYTES = 256 << 20;
 const FEATURE = 'usage';
@@ -37,6 +39,8 @@ const MIGRATIONS = [
 		saved INTEGER NOT NULL,
 		gen INTEGER NOT NULL
 	);`,
+  `CREATE TABLE usage_charges(scope TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, quote TEXT NOT NULL, version TEXT NOT NULL, PRIMARY KEY(scope,id));
+   CREATE INDEX usage_charges_at ON usage_charges(at);`,
 ];
 
 /** The machine's database below the data directory base: this host's. */
@@ -46,6 +50,42 @@ export const cacheDB = (base: string): string => hostFile(base, MACHINE_DB);
  * are of a newer version. The caller closes it. */
 function openDB(base: string): { db: DB; writable: boolean } {
   return openSharedFeature(cacheDB(base), FEATURE, MIGRATIONS);
+}
+
+export function chargeBatch(base: string, b: ChargeBatch) {
+  const { db, writable } = openDB(base);
+  try {
+    const cutoff = b.now - 90 * 86400_000;
+    const read = () => {
+      const found = new Map(
+        db
+          .all<{ id: string; quote: string }>(
+            'SELECT id,quote FROM usage_charges WHERE scope=? AND at>? AND id IN (SELECT value FROM json_each(?))',
+            b.scope,
+            cutoff,
+            JSON.stringify(b.keys),
+          )
+          .map((row) => [row.id, JSON.parse(row.quote) as CostQuote]),
+      );
+      return b.keys.map((key) => found.get(key) ?? null);
+    };
+    if (!b.save || !writable) return read();
+    return db.update(() => {
+      db.run('DELETE FROM usage_charges WHERE at<=?', cutoff);
+      for (const { key, quote, version } of b.save!)
+        db.run(
+          'INSERT OR IGNORE INTO usage_charges(scope,id,at,quote,version) VALUES(?,?,?,?,?)',
+          b.scope,
+          key,
+          b.now,
+          JSON.stringify(quote),
+          version,
+        );
+      return read();
+    });
+  } finally {
+    db.close();
+  }
 }
 
 interface State {
@@ -270,6 +310,10 @@ export function cacheOperations(base: string) {
     await batches.return(emptyBatch());
   };
   return {
+    charges(signal: AbortSignal, batch: ChargeBatch) {
+      signal.throwIfAborted();
+      return chargeBatch(base, batch);
+    },
     state(signal: AbortSignal) {
       signal.throwIfAborted();
       return cacheState(base);
@@ -307,6 +351,7 @@ export function dropStale(base: string, cutoffMs: number): void {
   try {
     const { db, writable } = openDB(base);
     try {
+      if (writable) db.run('DELETE FROM usage_charges WHERE at<=?', cutoffMs);
       const s = stateOf(db);
       if (!writable || !s || s.savedMs >= cutoffMs) return;
       db.update(() => {

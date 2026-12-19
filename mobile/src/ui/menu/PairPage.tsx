@@ -10,7 +10,7 @@ import { APP_SLUG } from '../../brand.ts';
 import { useApp } from '../../app/context.ts';
 import type { PairingProgress } from '../../app/usePairingAndAuth.ts';
 import { navigateBack } from '../../app/navigation.ts';
-import { CloudPairingStage, DirectPairingStage, MAX_DEVICE_NAME } from '../../auth/index.ts';
+import { type CloudDirectoryHub, CloudPairingStage, DirectPairingStage, MAX_DEVICE_NAME } from '../../auth/index.ts';
 import { t } from '../../i18n/index.ts';
 import { hubLabel } from '../../model/hubName.ts';
 import { pairingErrorText, isPairingAborted } from '../pairingText.ts';
@@ -64,8 +64,9 @@ function writeSavedDeviceName(name: string) {
   if (trimmed) localPreferences.set(DEVICE_NAME_KEY, trimmed);
 }
 
-export function PairPage() {
-  const { auth } = useApp();
+export function PairPage({ hubId }: { hubId?: string }) {
+  const { auth, hub } = useApp();
+  const selected = hubId ? hub.directoryHubs.find((d) => d.hubId === hubId) : undefined;
   const { handleCancelPair } = auth;
   const [text, setText] = useState('');
   const [deviceName, setDeviceName] = useState(() => readSavedDeviceName());
@@ -87,10 +88,10 @@ export function PairPage() {
     [handleCancelPair],
   );
 
-  const start = async (raw: string, scan: symbol | null = null) => {
+  const start = async (raw: string | CloudDirectoryHub, scan: symbol | null = null) => {
     const request = Symbol();
     if (!transition(scan, { kind: 'pairing', request })) return;
-    if (scan) setText(raw);
+    if (scan && typeof raw === 'string') setText(raw);
     writeSavedDeviceName(deviceName);
     try {
       const paired = await auth.handlePair(raw, deviceName, (progress) => transition(request, { kind: 'pairing', request, progress }));
@@ -105,29 +106,33 @@ export function PairPage() {
   const status = statusText(step);
   return (
     <MenuFrame title={t('pair.title')}>
-      <p className="m-note">{t('pair.hint')}</p>
-      <Group title={t('pair.title')}>
+      <p className="m-note">{hubId ? t('pair.directoryHint', { command: APP_SLUG + ' pair --cloud' }) : t('pair.hint')}</p>
+      {hubId && !selected && <Note tone="error">{t('pair.error.changed')}</Note>}
+      <Group title={selected ? selected.name : t('pair.title')}>
         <form
           className="m-form"
           onSubmit={(e) => {
             e.preventDefault();
-            if (text.trim()) void start(text);
+            if (selected) void start(selected);
+            else if (!hubId && text.trim()) void start(text);
           }}
         >
-          <label className="m-field">
-            <span>{t('pair.payloadLabel')}</span>
-            <textarea
-              id="mobile-qr-payload"
-              className="input mono"
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              placeholder={t('pair.payloadPlaceholder', { scheme: PAIRING_OFFER_SCHEME })}
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              disabled={pairing || scanning}
-            />
-          </label>
+          {!hubId && (
+            <label className="m-field">
+              <span>{t('pair.payloadLabel')}</span>
+              <textarea
+                id="mobile-qr-payload"
+                className="input mono"
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                placeholder={t('pair.payloadPlaceholder', { scheme: PAIRING_OFFER_SCHEME })}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                disabled={pairing || scanning}
+              />
+            </label>
+          )}
           <label className="m-field">
             <span>{t('pair.deviceNameLabel')}</span>
             <input
@@ -140,10 +145,12 @@ export function PairPage() {
             />
           </label>
           <div className="m-buttons">
-            <button type="submit" className="primary" disabled={!text.trim() || pairing || scanning}>
-              {t('pair.claimButton')}
-            </button>
-            {qrScanSupported() && (
+            {(!hubId || (!pairing && step.kind !== 'paired')) && (
+              <button type="submit" className="primary" disabled={(hubId ? !selected : !text.trim()) || pairing || scanning}>
+                {t(hubId ? 'pair.request' : 'pair.claimButton')}
+              </button>
+            )}
+            {!hubId && qrScanSupported() && (
               <button
                 type="button"
                 disabled={pairing}
@@ -170,6 +177,21 @@ export function PairPage() {
         {scanning && <QrScanner onResult={(value) => void start(value, step.request)} />}
       </Group>
 
+      {progress?.stage === 'verify' && (
+        <Group title={t('pair.fingerprintLabel')}>
+          <div className="pair-waiting" role="status">
+            <p className="m-form-hint">{t('pair.compare')}</p>
+            <div>{t('pair.hubKey')}</div>
+            <div className="pair-fingerprint mono">{progress.hubFingerprint}</div>
+            <div>{t('pair.deviceKey')}</div>
+            <div className="pair-fingerprint mono">{progress.fingerprint}</div>
+            <Countdown until={progress.expiresAt} />
+            <button type="button" className="primary" onClick={progress.confirm}>
+              {t('pair.match')}
+            </button>
+          </div>
+        </Group>
+      )}
       {progress?.stage === DirectPairingStage.Waiting && (
         <Group title={t('pair.fingerprintLabel')}>
           <div className="pair-waiting" role="status">

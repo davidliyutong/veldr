@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "api": 4,
+  "api": 5,
   "proto": 1,
   "capabilities": [
     "browser.control",
@@ -1258,17 +1258,7 @@
     },
     {
       "method": "POST",
-      "path": "/api/p/pricing/apply",
-      "kind": "http"
-    },
-    {
-      "method": "POST",
       "path": "/api/p/pricing/check",
-      "kind": "http"
-    },
-    {
-      "method": "POST",
-      "path": "/api/p/pricing/import",
       "kind": "http"
     },
     {
@@ -1517,6 +1507,11 @@
       "kind": "http"
     },
     {
+      "method": "POST",
+      "path": "/api/remote/cloud/bind",
+      "kind": "http"
+    },
+    {
       "method": "DELETE",
       "path": "/api/remote/cloud/login",
       "kind": "http"
@@ -1544,6 +1539,31 @@
     {
       "method": "POST",
       "path": "/api/remote/cloud/pair/:sid/confirm",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/remote/cloud/pairing",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/remote/cloud/window",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/remote/cloud/window/:id",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/remote/cloud/window/:id",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/remote/cloud/window/:id",
       "kind": "http"
     },
     {
@@ -2102,6 +2122,7 @@
     "port_in_use",
     "port_proxy_disabled",
     "prf_required",
+    "pricing_invalid",
     "pricing_missing",
     "proto_mismatch",
     "provider_changed",

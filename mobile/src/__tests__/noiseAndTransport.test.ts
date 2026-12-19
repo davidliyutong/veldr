@@ -643,6 +643,14 @@ describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
     expect(rig.calls.some((u) => u.endsWith('/v1/leases/lease_1/revoke'))).toBe(true);
   });
 
+  it('losing the publisher registration drops the link without revoking the phone', async () => {
+    const rig = await openMockRtc();
+    rig.signalWs.signal({ type: 'revoked', reason: 'registration_revoked' });
+    expect(rig.closeReason).toBe('registration_revoked');
+    expect(rig.revokedReason).toBeNull();
+    await rig.revokedPromise;
+  });
+
   it('only Cloud revoking the device, its pairing or the account reads as revoked', async () => {
     for (const [status, error, revoked] of [
       [403, 'pairing_revoked', true],

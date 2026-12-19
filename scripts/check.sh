@@ -366,7 +366,6 @@ echo "==> flags and endpoints documented"
 
 echo "==> external reference dataset ownership and imports"
 bun scripts/dev-datasets.ts || fail=1
-bun plugins/pricing/scripts/price-review.ts || fail=1
 
 echo "==> hub UI vs backend ownership and dependency direction"
 # Every HTTP route, WebSocket endpoint, /ws event and setting carries an

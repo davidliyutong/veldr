@@ -1,16 +1,40 @@
 // Cloud JSON HTTP client (with timeouts and Fail mapping) and default `ws` WebSocket adapter.
-import { WebSocket as WsWebSocket, type RawData } from 'ws';
-import { cloudRequest } from '#shared/lib/cloud-http.ts';
-import { PairingErrorCode } from '#shared/proto/pairing/request.ts';
-import { Fail } from '../../fail.ts';
-import { normalizeCloudUrl } from '../listen.ts';
-import { isRecord, type CloudFetch, type CloudWebSocketLike, type CloudWebSocketOptions } from './types.ts';
+import {
+  createOutboundFetch,
+  createProxyWebSocketFactory,
+  type OutboundWebSocketLike as CloudWebSocketLike,
+  type OutboundWebSocketOptions as CloudWebSocketOptions,
+} from '../lib/outbound.ts';
+import { CloudApiError } from './lease.ts';
+import { cloudRequest } from '../lib/cloud-http.ts';
+import { PairingErrorCode } from '../proto/pairing/request.ts';
+import { Fail } from '../lib/fail.ts';
+import { normalizeCloudUrl, type RemoteCloudUser } from '../../../packages/hub-contract/src/remote.ts';
 
-function rawDataToString(data: RawData): string {
-  if (typeof data === 'string') return data;
-  if (Buffer.isBuffer(data)) return data.toString('utf8');
-  if (Array.isArray(data)) return Buffer.concat(data).toString('utf8');
-  return Buffer.from(data).toString('utf8');
+export type { CloudWebSocketLike, CloudWebSocketOptions };
+export type CloudFetch = (input: string, init?: RequestInit) => Promise<Response>;
+export type CloudWebSocketFactory = (url: string, options?: CloudWebSocketOptions) => CloudWebSocketLike;
+export interface CloudSession {
+  readonly url: string;
+  readonly token: string;
+  readonly user: RemoteCloudUser;
+  readonly savedAt: number;
+}
+export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+export function cloudNetwork(opts: {
+  fetch?: CloudFetch;
+  createWebSocket?: CloudWebSocketFactory;
+  offline?: boolean;
+  env?: NodeJS.ProcessEnv;
+  httpTimeoutMs?: number;
+}) {
+  const { offline, env } = opts;
+  const fetchImpl = opts.fetch ?? createOutboundFetch({ policy: { kind: 'credentialed', offline }, env });
+  return {
+    http: new CloudHttpClient(fetchImpl, Math.max(100, opts.httpTimeoutMs ?? 15000)),
+    createWs: opts.createWebSocket ?? createProxyWebSocketFactory({ env, offline }),
+  };
 }
 
 export function hubSignalingWsUrl(baseUrl: string, hubId: string): string {
@@ -22,34 +46,24 @@ export function hubSignalingWsUrl(baseUrl: string, hubId: string): string {
   return u.toString();
 }
 
-export function defaultWebSocketFactory(url: string, options?: CloudWebSocketOptions): CloudWebSocketLike {
-  // Leave room for the Cloud's envelope around a forwarded signaling frame.
-  const ws = new WsWebSocket(url, { headers: options?.headers, maxPayload: 256 << 10, handshakeTimeout: 15000, followRedirects: false });
-  const adapter: CloudWebSocketLike = {
-    get readyState() {
-      return ws.readyState;
-    },
-    send(data: string) {
-      ws.send(data);
-    },
-    close(code?: number, reason?: string) {
-      try {
-        if (code !== undefined) ws.close(code, reason);
-        else ws.close();
-      } catch {
-        // ignore close on already-closing socket
-      }
-    },
-    onopen: null,
-    onmessage: null,
-    onerror: null,
-    onclose: null,
-  };
-  ws.on('open', () => adapter.onopen?.());
-  ws.on('message', (data) => adapter.onmessage?.({ data: rawDataToString(data) }));
-  ws.on('error', (err) => adapter.onerror?.(err));
-  ws.on('close', (code, reason) => adapter.onclose?.({ code, reason: reason.toString('utf8') }));
-  return adapter;
+export function openSignalSocket(create: CloudWebSocketFactory, baseUrl: string, hubId: string, ticket: string) {
+  return create(hubSignalingWsUrl(baseUrl, hubId), { headers: { 'X-Signaling-Ticket': ticket } });
+}
+
+export function signalingTicket(
+  http: CloudHttpClient,
+  creds: Pick<CloudSession, 'url' | 'token'>,
+  hubId: string,
+  signal: AbortSignal,
+  deviceId?: string,
+) {
+  const send = deviceId ? http.clientJson.bind(http) : http.cloudJson.bind(http);
+  return send<Record<string, unknown>>(creds.url, '/v1/signal/tickets', {
+    method: 'POST',
+    token: creds.token,
+    signal,
+    body: deviceId ? { hubId, role: 'client', deviceId, requirePairing: true } : { hubId, role: 'hub' },
+  });
 }
 
 export interface CloudRequestOptions {
@@ -91,6 +105,14 @@ export class CloudHttpClient {
       signal,
       'control',
     );
+  }
+
+  async clientJson<T = Record<string, unknown>>(url: string, path: string, opts: CloudRequestOptions): Promise<T> {
+    const res = await this.rawFetchJson(url, path, opts);
+    opts.signal?.throwIfAborted();
+    if (!res.ok)
+      throw new CloudApiError(res.status, isRecord(res.body) && typeof res.body.error === 'string' ? res.body.error : 'cloud_unreachable');
+    return res.body as T;
   }
 
   async cloudJson<T = Record<string, unknown>>(baseUrl: string, path: string, opts: CloudRequestOptions): Promise<T> {

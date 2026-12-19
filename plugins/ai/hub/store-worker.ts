@@ -79,6 +79,11 @@ export class WorkerAiStore implements AiPersistence {
     }
   }
 
+  async resolvePrices(rates: import('./store.ts').PendingRates | undefined, now: number) {
+    if (this.readOnly) return;
+    if (this.fallback) return this.fallback.resolvePrices(rates, now);
+    await this.use((w, signal) => w.request('resolvePrices', signal, rates, now), undefined);
+  }
   async recordUsage(delta: UsageDelta): Promise<void> {
     if (this.readOnly) return;
     if (this.fallback) {

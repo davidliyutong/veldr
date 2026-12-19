@@ -3,16 +3,17 @@ import { readPrivateJson, remove, write } from '#shared/host/userfile.ts';
 import { normalizeX25519Pubkey } from '../../devices/index.ts';
 import { cloudUrlRefusal, normalizeCloudUrl } from '../listen.ts';
 import { z } from 'zod';
-import type { CloudCredentials } from './types.ts';
+import type { HubRegistration, CloudBinding } from './types.ts';
 
 const persistedCloudFile = z.object({
-  version: z.literal(1).optional(),
+  version: z.literal(2),
   url: z
     .string()
     .trim()
     .min(1)
     .refine((url) => !cloudUrlRefusal(url)),
-  token: z.string().refine((token) => !!token.trim()),
+  registrationId: z.string().min(1),
+  registration: z.string().min(1),
   user: z.object({
     id: z.string().min(1),
     username: z.string().min(1),
@@ -20,25 +21,26 @@ const persistedCloudFile = z.object({
     displayName: z.string().nullable().catch(null),
   }),
   savedAt: z.number().catch(() => Date.now()),
-  cloudDevices: z.record(z.string(), z.unknown()).catch({}).default({}),
+  cloudDevices: z.record(z.string(), z.object({ id: z.string().min(1), pairingId: z.string().min(1) })).default({}),
 });
 
 /** Loads persisted Cloud credentials from `filePath` (refuses symlinks, enforces mode 0600). */
-export function loadCloudCredentials(filePath: string): CloudCredentials | null {
+export function loadCloudCredentials(filePath: string): HubRegistration | null {
   if (!filePath) return null;
   const parsed = readPrivateJson(filePath);
   if (parsed === undefined) return null;
   const result = persistedCloudFile.safeParse(parsed);
   if (!result.success) throw new Error(`${filePath}: invalid ${String(result.error.issues[0]?.path[0] ?? 'credentials')}`);
-  const { url, token, user, savedAt, cloudDevices: devices } = result.data;
-  const cloudDevices: Record<string, string> = {};
+  const { url, registrationId, registration, user, savedAt, cloudDevices: devices } = result.data;
+  const cloudDevices: Record<string, CloudBinding> = {};
   for (const [key, value] of Object.entries(devices)) {
     const hex = normalizeX25519Pubkey(key);
-    if (hex && typeof value === 'string' && value.trim()) cloudDevices[hex] = value.trim();
+    if (hex) cloudDevices[hex] = value;
   }
   return {
     url: normalizeCloudUrl(url),
-    token,
+    registration,
+    registrationId,
     user,
     savedAt,
     ...(Object.keys(cloudDevices).length ? { cloudDevices } : {}),
@@ -46,12 +48,13 @@ export function loadCloudCredentials(filePath: string): CloudCredentials | null 
 }
 
 /** Saves Cloud credentials atomically with mode 0600, refusing symlinks. */
-export function saveCloudCredentials(filePath: string, creds: CloudCredentials): void {
+export function saveCloudCredentials(filePath: string, creds: HubRegistration): void {
   if (!filePath) return;
   const payload: z.input<typeof persistedCloudFile> = {
-    version: 1,
+    version: 2,
     url: normalizeCloudUrl(creds.url),
-    token: creds.token,
+    registration: creds.registration,
+    registrationId: creds.registrationId,
     user: {
       id: creds.user.id,
       username: creds.user.username,

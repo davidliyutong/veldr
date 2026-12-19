@@ -133,7 +133,7 @@ function PairingPage({ hubId, pairing }: { hubId: string; pairing: HubPairingRec
   const { hub, auth } = useApp();
   const active = useMobileStore((s) => !!pairing && isSelected(s, pairing));
   const transport = useMobileStore((s) => s.transportKind);
-  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [removal, setRemoval] = useState<'closed' | 'confirm' | 'busy' | 'unconfirmed' | 'failed'>('closed');
   const [renaming, setRenaming] = useState(false);
   const [keyCopy, setKeyCopy] = useState<'copied' | 'failed' | null>(null);
   useEffect(() => {
@@ -151,6 +151,16 @@ function PairingPage({ hubId, pairing }: { hubId: string; pairing: HubPairingRec
     );
   }
   const direct = pairing.accountId === LOCAL_ACCOUNT_ID;
+  const remove = (localOnly = false) => {
+    setRemoval('busy');
+    void auth.handleRemovePairing(pairing, localOnly).then(
+      (outcome) => {
+        if (outcome === 'unconfirmed') setRemoval('unconfirmed');
+        else navigateBack();
+      },
+      () => setRemoval('failed'),
+    );
+  };
   const connected = active && state.status === 'connected';
   const busy = active && (state.status === 'connecting' || state.status === 'reconnecting');
   const own = ownHubName(pairing);
@@ -204,6 +214,7 @@ function PairingPage({ hubId, pairing }: { hubId: string; pairing: HubPairingRec
                 </button>
               )
             }
+            className="m-hub-detail"
             data-row="connection"
           />
         </Rows>
@@ -236,27 +247,37 @@ function PairingPage({ hubId, pairing }: { hubId: string; pairing: HubPairingRec
       <Group title={t('hubs.pairingGroup')}>
         <Rows>
           <ListRow
-            className="m-row-danger"
+            className="m-row-danger m-hub-detail"
             icon={<Trash2 />}
             title={t('hubs.remove')}
-            meta={t('hubs.removeHint')}
-            onOpen={() => setConfirmRemove(true)}
+            meta={t(direct ? 'hubs.removeHint' : 'hubs.cloudRemoveHint')}
+            onOpen={() => setRemoval('confirm')}
             data-row="remove"
           />
         </Rows>
       </Group>
 
-      {confirmRemove && (
+      {removal !== 'closed' && (
         <ConfirmDialog
           title={t('hubs.removeTitle', { hub: hubLabel(pairing) })}
-          body={t('hubs.removeBody')}
-          confirm={t('hubs.remove')}
+          body={
+            removal === 'unconfirmed' ? (
+              <>
+                <p role="alert">{t('hubs.revokeFailed')}</p>
+                <button type="button" onClick={() => remove(true)}>
+                  {t('hubs.forgetLocal')}
+                </button>
+              </>
+            ) : (
+              t(direct ? 'hubs.removeBody' : 'hubs.cloudRemoveBody')
+            )
+          }
+          busy={removal === 'busy'}
+          error={removal === 'failed' ? <p role="alert">{t('hubs.removeFailed')}</p> : undefined}
+          confirm={t(removal === 'unconfirmed' ? 'ui.retry' : 'hubs.remove')}
           danger
-          onCancel={() => setConfirmRemove(false)}
-          onConfirm={() => {
-            setConfirmRemove(false);
-            void auth.handleRemovePairing(pairing).then(() => navigateBack());
-          }}
+          onCancel={() => setRemoval('closed')}
+          onConfirm={() => remove()}
         />
       )}
       {renaming && <RenameDialog pairing={pairing} onDone={() => setRenaming(false)} />}

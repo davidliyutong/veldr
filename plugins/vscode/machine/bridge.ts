@@ -33,6 +33,7 @@ export function bridgeSession(sessions: MachineSession[], socket: string): Machi
 
 /** Tunnels the window's connection c to a hub once it sent something. */
 export async function relayWindow(c: Socket, sessions: () => MachineSession[], socket: string): Promise<void> {
+  c.allowHalfOpen = true;
   c.on('error', () => {});
   const r = new Reader(c);
   let first: Buffer | null;

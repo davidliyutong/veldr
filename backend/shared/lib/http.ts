@@ -5,15 +5,7 @@ import { Fail } from './fail.ts';
 import { createOutboundFetch } from './outbound.ts';
 import { discardResponse, readResponseBody, receiveResponse } from './response-body.ts';
 import { waitForResult } from './wait.ts';
-import {
-  isLoopbackIp,
-  isNonPublicHost,
-  isPrivateOrReservedIpv4,
-  isPrivateOrReservedIpv6,
-  parseIpv4,
-  parseIpv6,
-  unwrapIpLiteral,
-} from './ip.ts';
+import { isLoopbackIp, parseIpv4, parseIpv6, unwrapIpLiteral } from './ip.ts';
 import { metadataGet } from './metadataTransport.ts';
 import { shownURL } from './urls.ts';
 
@@ -30,30 +22,16 @@ export function isLoopbackHost(host: string): boolean {
   return raw.replace(/\.+$/, '') === 'localhost';
 }
 
-/** Whether a hostname is disallowed for strict public artifact/manifest fetches (SSRF guard). */
-function isDisallowedPublicHost(hostname: string): boolean {
-  return isNonPublicHost(hostname, {
-    blockAllIpv4Mapped: true,
-    blockAllNat64: true,
-    blockSingleLabel: true,
-    blockInternalNames: true,
-  });
+/** Whether raw is an IP address a connection can dial: no zone, nothing else. */
+function isDialableIp(raw: unknown): raw is string {
+  return typeof raw === 'string' && Boolean(parseIpv4(raw) || parseIpv6(raw, { allowZone: false }));
 }
 
-/** Strict fail-closed check for a resolved DNS IP string. */
-function isPublicResolvedIp(raw: unknown): boolean {
-  if (typeof raw !== 'string') return false;
-  const addr = raw.trim();
-  if (!addr || addr.includes('%')) return false;
-  const v4 = parseIpv4(addr);
-  if (v4) return !isPrivateOrReservedIpv4(v4);
-  const v6 = parseIpv6(addr, { allowZone: false });
-  if (v6) return !isPrivateOrReservedIpv6(v6, { blockAllIpv4Mapped: true, blockAllNat64: true });
-  return false;
-}
-
-/** Validates a strict HTTPS-only URL without credentials, query parameters,
- * fragments, or private/loopback/local hosts (unless allowLoopback in tests). */
+/** Validates a strict HTTPS-only URL (plain HTTP only to loopback with
+ * allowLoopback) without credentials, query parameters or fragments. Private
+ * and reserved hosts are allowed: a fake-IP DNS proxy answers with reserved
+ * addresses, and every paired device already has full access to the hub's
+ * network. */
 export function strictUrlRefusal(raw: string, opts: { allowLoopback?: boolean; label?: string } = {}): string | undefined {
   const label = opts.label ?? 'URL';
   const trimmed = raw.trim();
@@ -76,45 +54,28 @@ export function strictUrlRefusal(raw: string, opts: { allowLoopback?: boolean; l
   if (u.username !== '' || u.password !== '') return `credentials are forbidden in ${label}`;
   if (u.search !== '' || trimmed.includes('?')) return `query parameters are forbidden in ${label}`;
   if (u.hash !== '' || trimmed.includes('#')) return `fragments are forbidden in ${label}`;
-
-  if (!loopback && isDisallowedPublicHost(u.hostname)) {
-    return `private, loopback, or local addresses are not allowed for ${label}s`;
-  }
   return undefined;
 }
 
-/** Reject mixed results and return the exact address for the connection. */
-export async function publicAddress(hostname: string, lookupFn: DnsLookupLike = lookup): Promise<string> {
+/** Resolves hostname once and returns the exact address for the connection. */
+export async function resolveAddress(hostname: string, lookupFn: DnsLookupLike = lookup): Promise<string> {
   const errorCode = 'manifest_url_refused';
-  const trimmed = hostname.trim();
-  if (isDisallowedPublicHost(trimmed)) {
-    throw new Fail(errorCode, 400, 'private, loopback, or invalid host refused');
-  }
-  const clean = unwrapIpLiteral(trimmed);
+  const clean = unwrapIpLiteral(hostname.trim());
   if (!clean) {
     throw new Fail(errorCode, 400, 'invalid host');
   }
-  if (parseIpv4(clean) || parseIpv6(clean, { allowZone: false })) {
-    if (!isPublicResolvedIp(clean)) {
-      throw new Fail(errorCode, 400, 'private IP address refused');
-    }
-    return clean;
-  }
+  if (isDialableIp(clean)) return clean;
   let records: readonly { address: string }[];
   try {
     records = await lookupFn(clean, { all: true, verbatim: true });
   } catch {
-    throw new Fail(errorCode, 400, 'public address lookup failed');
+    throw new Fail(errorCode, 400, 'address lookup failed');
   }
-  if (!records.length) throw new Fail(errorCode, 400, 'public address lookup returned no addresses');
-  for (const r of records) {
-    if (!isPublicResolvedIp(r?.address)) {
-      throw new Fail(errorCode, 400, `manifest host ${clean} resolved to a private, reserved, or unparseable IP address`);
-    }
-  }
+  const addresses = records.map((r) => r?.address).filter(isDialableIp);
+  if (!addresses.length) throw new Fail(errorCode, 400, 'address lookup returned no usable address');
   // Prefer IPv4 on dual-stack machines without an IPv6 route. Both
   // members of a signed pair use this one immutable choice.
-  return (records.find((r) => parseIpv4(r.address)) ?? records[0]).address;
+  return addresses.find((a) => parseIpv4(a)) ?? addresses[0]!;
 }
 
 /** Metadata and the manual registry GET request a complete file, never a
@@ -140,9 +101,9 @@ export async function readBoundedResponse(
   return readResponseBody(res, maxBytes, () => new Fail(tooLargeCode, 502, `${shownURL(url)} exceeds ${maxBytes} bytes`), signal);
 }
 
-// This purpose is invoked only by the maintenance script. Its origin is
+// The pricing plugin uses one origin,
 // fixed independently of every endpoint that accepts an administrator URL.
-export const PRICE_REVIEW_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json';
+export const LITELLM_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json';
 
 // Status feed URLs are public and fixed. The browser opens the human
 // status pages separately and a provider may have only a link.
@@ -183,8 +144,7 @@ export function referenceUrl(input: Reference) {
 export async function publicMetadata(
   request:
     | { purpose: 'manifest'; url: string; signature: string; maxManifest: number; maxSignature: number; allowLoopback?: boolean }
-    | { purpose: 'signed-pricing'; url: string }
-    | { purpose: 'price-review' }
+    | { purpose: 'model-prices' }
     | { purpose: 'provider-status'; provider: string }
     | Reference,
   opts: MetadataOptions = {},
@@ -192,23 +152,16 @@ export async function publicMetadata(
   const status = request.purpose === 'provider-status';
   if (status && (typeof request.provider !== 'string' || !Object.hasOwn(STATUS_URLS, request.provider))) throw new Fail('bad_request', 400);
   const manifest = request.purpose === 'manifest';
-  const signedPrices = request.purpose === 'signed-pricing';
   const reference = request.purpose === 'doi' || request.purpose === 'arxiv';
-  if (!status && !manifest && !signedPrices && !reference && request.purpose !== 'price-review') throw new Fail('bad_request', 400);
+  if (!status && !manifest && !reference && request.purpose !== 'model-prices') throw new Fail('bad_request', 400);
   if (opts.offline) throw new Fail('offline', 400);
-  const url = status
-    ? STATUS_URLS[request.provider]!
-    : manifest || signedPrices
-      ? request.url
-      : reference
-        ? referenceUrl(request)
-        : PRICE_REVIEW_URL;
+  const url = status ? STATUS_URLS[request.provider]! : manifest ? request.url : reference ? referenceUrl(request) : LITELLM_URL;
   const allowLoopback = manifest && request.allowLoopback;
   const why = strictUrlRefusal(reference ? new URL(url).origin : url, { allowLoopback, label: manifest ? 'manifest URL' : undefined });
   if (why || (manifest && request.signature !== url + '.sig')) throw new Fail('manifest_url_refused', 400, why);
   const host = new URL(url).hostname;
   const cancel = new AbortController();
-  const deadline = AbortSignal.timeout(opts.timeoutMs ?? (reference ? 10_000 : manifest || signedPrices || status ? 15_000 : 60_000));
+  const deadline = AbortSignal.timeout(opts.timeoutMs ?? (reference ? 10_000 : manifest || status ? 15_000 : 60_000));
   const signal = AbortSignal.any([cancel.signal, deadline, ...(opts.signal ? [opts.signal] : [])]);
   let address: string | undefined;
   const get = async (target: string, max: number, accept: string) => {
@@ -230,9 +183,8 @@ export async function publicMetadata(
   try {
     signal.throwIfAborted();
     if ((!opts.fetch || opts.lookup) && !(allowLoopback && isLoopbackHost(host))) {
-      address = await waitForResult(publicAddress(host, opts.lookup), signal);
+      address = await waitForResult(resolveAddress(host, opts.lookup), signal);
     }
-    if (signedPrices) return await Promise.all([get(url, 512 << 10, 'application/json'), get(url + '.sig', 1024, 'text/plain')]);
     if (manifest)
       return await Promise.all([
         get(url, request.maxManifest, 'application/json'),

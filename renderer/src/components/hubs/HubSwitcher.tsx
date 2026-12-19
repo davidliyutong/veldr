@@ -36,6 +36,9 @@ import {
 } from '@workspace/ui';
 import { IconButtonSize } from '@workspace/ui/IconButton';
 import { useSecondTick } from '@workspace/ui/scheduler';
+import { DesktopCloudAccount } from './CloudPair';
+export { DesktopCloudAccount };
+export { cloudCommand, signOutDesktopCloud } from './hubOps';
 import { useHubList } from './hubList';
 import { hubDisplayName, removePairedHub } from './hubOps';
 import './hubs.css';
@@ -63,10 +66,11 @@ export function hubStatus(state: string): Status {
   }
 }
 
-/** The two ways to add a hub. */
+/** The ways to add a hub. */
 export const PairTab = {
   Ssh: 'ssh',
   Code: 'code',
+  Cloud: 'cloud',
 } as const;
 export type PairTab = (typeof PairTab)[keyof typeof PairTab];
 
@@ -95,6 +99,17 @@ export function addressSummary(addr: HubAddress): string {
   if (addr.kind === 'wss' && typeof addr.url === 'string') return addr.url;
   if (addr.kind === 'rtc' && typeof addr.hubId === 'string') return `rtc://${addr.hubId}`;
   return `${addr.kind}`;
+}
+
+export function connectionSummary(hub: PairedHubSummary) {
+  if (hub.address.kind !== 'rtc') return addressSummary(hub.address);
+  return [
+    t('hubs.pair.tabCloud'),
+    hub.transport === 'rtc' ? t('hubs.transport.rtc') : hub.transport === 'wss' ? t('hubs.transport.wss') : undefined,
+    hub.address.cloudUrl,
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 export function stateLabel(state: HubConnectionState): string {
@@ -437,7 +452,7 @@ export function HubSwitcher() {
           {(snapshot?.hubs ?? []).map((hub) => {
             const isActive = activeHubId === hub.id;
             const available = !catalogError && hub.supportedAddress;
-            const meta = [addressSummary(hub.address), hub.build, hub.apiVersion !== undefined && `API v${hub.apiVersion}`]
+            const meta = [connectionSummary(hub), hub.build, hub.apiVersion !== undefined && `API v${hub.apiVersion}`]
               .filter(Boolean)
               .join(' · ');
             return (
@@ -507,6 +522,7 @@ export function HubSwitcher() {
                 tabs={[
                   { value: PairTab.Ssh, label: t('hubs.pair.tabSsh') },
                   { value: PairTab.Code, label: t('hubs.pair.tabCode') },
+                  { value: PairTab.Cloud, label: t('hubs.pair.tabCloud') },
                 ]}
                 value={pairTab}
                 onChange={(id) => {
@@ -518,6 +534,16 @@ export function HubSwitcher() {
               />
             </div>
             <TabPanel idBase="hub-pair" value={pairTab}>
+              {pairTab === PairTab.Cloud && (
+                <DesktopCloudAccount
+                  purpose="add"
+                  hubs={snapshot?.hubs ?? []}
+                  onAdded={() => {
+                    setShowPair(false);
+                    void refresh();
+                  }}
+                />
+              )}
               {pairTab === PairTab.Ssh && (
                 <form className="hub-pair-form" onSubmit={onSubmitPair} data-testid="hub-pair-form">
                   {targetField}

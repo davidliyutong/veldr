@@ -293,7 +293,7 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
         'Check the model catalog consumed by the manager against the effective pin and its fallback.',
       );
     if (file.startsWith('plugins/pricing/'))
-      add(file, 'bun scripts/dev.ts dataset pricing', 'Offline pricing, historical estimates and scan cache coverage.');
+      add(file, "make test TEST_ARGS='--plugin pricing'", 'Offline pricing, historical estimates and scan cache coverage.');
     if (sharedScenario.test(file) && existsSync(join(root, file)) && !checks.some((c) => c.path === file)) addScenario(file, file);
   }
   for (const plugin of plugins) {

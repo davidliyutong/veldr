@@ -104,6 +104,7 @@ export interface DesktopTitlebar extends DesktopTitlebarMeta {
 export interface DesktopHubs {
   list: CallMethod<'hubs.list'>;
   pairSsh: CallMethod<'hubs.pairSsh'>;
+  cloud?: CallMethod<'hubs.cloud'>;
   pairOffer?: CallMethod<'hubs.pairOffer'>;
   cancelPair?: CallMethod<'hubs.cancelPair'>;
   onPairProgress?: EventMethod<'hubs.pairProgress'>;

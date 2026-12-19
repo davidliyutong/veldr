@@ -70,10 +70,15 @@ export function HubSwitcher() {
         </Rows>
       </Group>
       <Rows>
-        <ListRow icon={<Plus />} title={t('hubs.pairNew')} onOpen={() => navigate({ page: 'menu', menu: 'pair' })} data-row="pair" />
+        <ListRow
+          icon={<Plus />}
+          title={t(hub.cloud ? 'home.codePairAction' : 'hubs.pairNew')}
+          onOpen={() => navigate({ page: 'menu', menu: 'pair' })}
+          data-row="pair"
+        />
         <ListRow
           icon={<Settings2 />}
-          title={t('switcher.manage')}
+          title={t(hub.cloud ? 'menu.hubs' : 'switcher.manage')}
           onOpen={() => navigate({ page: 'menu', menu: 'hubs' })}
           data-row="manage"
         />

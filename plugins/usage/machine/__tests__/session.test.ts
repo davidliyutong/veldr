@@ -1,3 +1,4 @@
+import { lookupModelPriceEntry as modelPricing } from '../../../../backend/shared/testdata/pricing.ts';
 // One session's usage: the same numbers as the spend counts for its
 // transcripts, each response once across them, the latest request's model
 // and context (not a subagent's, not a made-up message), no content in the
@@ -11,12 +12,7 @@ import { waitFor } from '../../../../backend/kernel/testing.ts';
 import { removeHomes, tempHome, testEnv, testNowSec, write } from '../../tests/fixtures/testdata/machine.ts';
 import type { UsageEnv } from '../env.ts';
 import { openRegular } from '../logs.ts';
-import {
-  lookupModelPriceEntry as modelPricing,
-  selectPriceTier as tierOf,
-  tierCost,
-  type PriceTier as Tier,
-} from '../../../pricing/shared/index.ts';
+import { selectPriceTier as tierOf, tierCost, type PriceTier as Tier } from '../../../pricing/shared/index.ts';
 import { CostScanner, type CostReport } from '../scan.ts';
 import {
   SESSION_LIMITS,
@@ -722,7 +718,7 @@ describe('bounds and errors', () => {
     sum.close();
 
     // Even when sinceMs is AFTER the conversation's mtime (resumed session before first new write),
-    // two-pass fallback finds the conversation and reports 1M contextSize from pricing.json.
+    // two-pass fallback finds the conversation and reports 1M contextSize from the price table.
     const usage = await readAntigravitySessionUsage(e, reader, {
       session: '',
       cwd,
@@ -987,4 +983,28 @@ describe('bounds and errors', () => {
       priced: false,
     });
   });
+});
+
+test('chat and spend share the first successful charge across restart, edits and disabling pricing', async () => {
+  const { home, e, reader } = setup();
+  const path = join(home, '.claude/projects/p/s.jsonl');
+  write(path, claude2130().replaceAll('claude-haiku-5-5', 'claude-missing'));
+  const env = { ...e, pricingScope: 'test-hub' };
+  const before = await reader.cost(env, 'claude', byName(path), undefined);
+  expect(before.priced).toBe(false);
+  const custom = { 'claude-missing': { inputMax: null, input: 2, cached: 0.2, output: 5 } };
+  const first = await reader.cost(env, 'claude', byName(path), custom);
+  expect(first.priced).toBe(true);
+  expect(first.cost).toBeGreaterThan(0);
+  const scanner = new CostScanner(e.base);
+  const report = await scanner.scan(e, {
+    pricingScope: env.pricingScope,
+    since: 0,
+    providers: ['claude'],
+    prices: { 'claude-missing': { ...custom['claude-missing'], input: 500 } },
+  });
+  expect(same(first, totals(report))).toBe(true);
+  const disabled = await new SessionReader(scanner).cost({ ...env, pricingDisabled: true }, 'claude', byName(path), undefined);
+  expect(disabled).toMatchObject({ cost: first.cost, priced: true });
+  expect(disabled.contextSize).toBeUndefined();
 });

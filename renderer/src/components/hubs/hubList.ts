@@ -14,6 +14,7 @@ function applyHubStatusEvent(snap: HubListSnapshot, ev: HubStatusEvent): HubList
       ? {
           ...h,
           state: ev.state,
+          transport: ev.transport,
           build: ev.build ?? h.build,
           apiVersion: ev.apiVersion ?? h.apiVersion,
           caps: ev.caps ?? h.caps,

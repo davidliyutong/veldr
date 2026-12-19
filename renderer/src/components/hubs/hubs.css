@@ -57,7 +57,8 @@
 /* The popover (ui/Popover.tsx places it): the hubs, then pairing. */
 .ui-popover.hub-switcher-popover {
   width: min(380px, calc(100vw - 16px));
-  max-height: min(520px, calc(100vh - var(--h-header) - 56px));
+  max-height: min(600px, calc(100vh - var(--h-header) - 56px));
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -107,7 +108,7 @@
   min-width: 0;
 }
 
-.hub-switcher-row-top > :not(.hub-switcher-select) {
+.hub-switcher-row-top > :not(.hub-switcher-select, .hub-switcher-name, .hub-switcher-note) {
   flex: none;
 }
 

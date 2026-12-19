@@ -53,6 +53,8 @@ export const api = {
   },
 
   hubs: {
+    unregister: (hubId: string, id: string) =>
+      http.del<{ ok: true }>(`/v1/hubs/${encodeURIComponent(hubId)}/registration/${encodeURIComponent(id)}`),
     list: () => http.get<{ hubs: CloudHub[] }>('/v1/hubs'),
     setPublished: (hubId: string, published: boolean) =>
       http.post<{ hub: CloudHub }>(`/v1/hubs/${encodeURIComponent(hubId)}/publish`, { published }),

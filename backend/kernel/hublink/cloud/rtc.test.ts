@@ -6,7 +6,7 @@ import { createMemoryTransportPair } from '#shared/proto/hublink/memory.ts';
 import type { RtcConnectionStateEvent, RtcOpenInfo, RtcSessionOptions, RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
 import { waitFor } from '../../testing.ts';
 import type { HublinkServer } from '../server.ts';
-import type { CloudHttpClient } from './http.ts';
+import type { CloudHttpClient } from '#shared/cloud/http.ts';
 import { CloudRtcBridge } from './rtc.ts';
 import type { CloudRtcHelper } from './types.ts';
 

@@ -31,7 +31,7 @@ export const browserProtocol = defineProtocol('browser', {
   /** Connects to port of the machine's own loopback (127.0.0.1, else ::1,
    * nothing else; refused when nothing answers within 5 s), answers, and
    * then carries the connection's bytes both ways on the stream until
-   * either side ends. */
+   * both directions finish. */
   dial: { params: z.object({ port: z.int().min(1).max(65535) }), result: z.object({}), stream: true },
   /** The listening ports, sorted, one entry per port, at most 200; the
    * agent looks for at most 10 s. Only these members reach the page. */

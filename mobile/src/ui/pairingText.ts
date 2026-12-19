@@ -38,6 +38,8 @@ const ERROR_TEXT: Readonly<Record<string, MessageKey>> = {
   handshake_timeout: 'pair.error.handshake_timeout',
   proto_mismatch: 'pair.error.version_mismatch',
   api_mismatch: 'pair.error.version_mismatch',
+  pairing_window_closed: 'pair.windowClosed',
+  pairing_cancelled: 'pair.cancelled',
   pairing_changed: 'pair.error.changed',
   pairing_expired: 'pair.invalidQr',
   invalid_qr: 'pair.invalidQr',

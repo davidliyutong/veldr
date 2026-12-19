@@ -356,6 +356,9 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       pairSsh(args) {
         return shell.hubs ? shell.hubs.pairSsh(args) : Promise.resolve(UNAVAILABLE_PAIR);
       },
+      cloud(args) {
+        return shell.hubs?.cloud?.(args) ?? Promise.resolve({ phase: 'error' as const, error: 'unavailable' });
+      },
       pairOffer(args) {
         return shell.hubs?.pairOffer ? shell.hubs.pairOffer(args) : Promise.resolve(UNAVAILABLE_PAIR_OFFER);
       },

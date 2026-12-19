@@ -7,8 +7,7 @@ function timestamp(s?: string) {
   if (typeof s !== 'string' || s.length > 36 || !Number.isFinite(Date.parse(s))) return null;
   return new Date(s).toISOString();
 }
-type Revision = { verifiedAt: string; version: string };
-type Status = { version: string; active?: Revision; available?: Revision; attemptedAt?: string; checkedAt?: string };
+type Status = { version: string; attemptedAt?: string; checkedAt?: string };
 type Costs = {
   priceVersion?: string;
   machines: Record<string, { priceVersion?: string; prefixConflicts?: number; unpriced?: string[]; disabled?: boolean; error?: string }>;
@@ -16,10 +15,8 @@ type Costs = {
 
 function statusSummary(s: Status) {
   return {
-    sourceVerifiedAt: timestamp(s.available?.verifiedAt ?? s.active?.verifiedAt),
     attemptedAt: timestamp(s.attemptedAt),
     checkedAt: timestamp(s.checkedAt),
-    available: digest(s.available?.version),
     active: digest(s.version),
   };
 }

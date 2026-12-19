@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { base64UrlEncode, randomBytes, toBuffer, utf8Encode } from '../src/core/crypto';
 import { MAX_ACTIVE_DEVICES_PER_ACCOUNT, registerDevice, revokeDevice } from '../src/core/devices';
+import { assertCloudSessionAuthorized, issueSessionLease, renewSessionLease } from '../src/core/leases';
+import {
+  authenticatePublisher,
+  closePairingWindow,
+  enrollPublisher,
+  issuePublisherSession,
+  openPairingWindow,
+} from '../src/core/registrations';
 import { registerHub } from '../src/core/directory';
 import {
   buildPairingPopMessage,
@@ -8,6 +16,7 @@ import {
   confirmPairingSession,
   createPairingSession,
   MAX_PAIRING_TTL_MS,
+  revokePairing,
 } from '../src/core/pairing';
 import { createTestHarness, createTestUser, type TestHarness } from './helpers';
 
@@ -235,9 +244,16 @@ describe('QR pairing: 5-minute TTL, Proof-of-Possession, and single-winner confi
     }
   });
 
-  async function claimNewDevice(h: TestHarness, accountId: string, hub: { hubId: string; hubPubkey: string }, name: string) {
-    const created = await createPairingSession(h.ctx, { accountId, hubId: hub.hubId });
-    const id = await makeEd25519Identity();
+  async function claimNewDevice(
+    h: TestHarness,
+    accountId: string,
+    hub: { hubId: string; hubPubkey: string },
+    name: string,
+    identity?: Awaited<ReturnType<typeof makeEd25519Identity>>,
+    directory = false,
+  ) {
+    const created = await createPairingSession(h.ctx, { accountId, hubId: hub.hubId, directory });
+    const id = identity ?? (await makeEd25519Identity());
     const popSignature = await id.sign(
       buildPairingPopMessage({
         sessionId: created.session.id,
@@ -260,6 +276,42 @@ describe('QR pairing: 5-minute TTL, Proof-of-Possession, and single-winner confi
     });
     return { sessionId: created.session.id, pubkey: id.pubkey };
   }
+
+  test('a directory claim dies with the window, and revocation follows only the accepted pairing generation', async () => {
+    const h = (harness = await createTestHarness());
+    const { accountId, hub } = await setupAccountAndHub(h);
+    const other = await registerHub(h.ctx, { accountId, name: 'Home', hubPubkey: base64UrlEncode(randomBytes(32)), published: true });
+    const reg = await enrollPublisher(h.ctx, { ...hub, accountId });
+    const auth = await authenticatePublisher(h.ctx, (await issuePublisherSession(h.ctx, hub.hubId, reg.registration)).token);
+    const phone = await makeEd25519Identity();
+    const open = await openPairingWindow(h.ctx, auth);
+    const abandoned = await claimNewDevice(h, accountId, hub, 'Phone', phone, true);
+    const confirm = (sessionId: string) =>
+      confirmPairingSession(h.ctx, { sessionId, accountId, confirmedBy: 'operator', expectedDevicePubkey: phone.pubkey });
+    await closePairingWindow(h.ctx, auth, open.windowId);
+    await expect(confirm(abandoned.sessionId)).rejects.toBeDefined();
+    await expect(claimNewDevice(h, accountId, hub, 'Phone', phone, true)).rejects.toMatchObject({ code: 'pairing_window_closed' });
+    await openPairingWindow(h.ctx, auth);
+    const active = await claimNewDevice(h, accountId, hub, 'Phone', phone, true);
+    const { device } = await confirm(active.sessionId);
+    const second = await claimNewDevice(h, accountId, other, 'Phone', phone);
+    expect((await confirm(second.sessionId)).device.id).toBe(device.id);
+    const access = (hubId: string) => ({ hubId, accountId, deviceId: device.id, requirePairing: true });
+    const current = await issueSessionLease(h.ctx, access(hub.hubId));
+    const sibling = await issueSessionLease(h.ctx, access(other.hubId));
+    const renew = (bundle: typeof current) => renewSessionLease(h.ctx, { leaseId: bundle.lease.id, leaseToken: bundle.leaseToken });
+    const remove = (sessionId: string) => revokePairing(h.ctx, accountId, hub.hubId, device.id, sessionId);
+    await expect(remove(abandoned.sessionId)).rejects.toMatchObject({ code: 'pairing_changed' });
+    await renew(current);
+    await remove(active.sessionId);
+    await expect(renew(current)).rejects.toMatchObject({ code: 'lease_revoked' });
+    await expect(assertCloudSessionAuthorized(h.ctx, access(hub.hubId))).rejects.toMatchObject({ code: 'pairing_revoked' });
+    await renew(sibling);
+    const fresh = await claimNewDevice(h, accountId, hub, 'Phone', phone, true);
+    await confirm(fresh.sessionId);
+    await expect(remove(active.sessionId)).rejects.toMatchObject({ code: 'pairing_changed' });
+    await assertCloudSessionAuthorized(h.ctx, access(hub.hubId));
+  });
 
   function pairingState(h: TestHarness, sessionId: string, pubkey: string) {
     const session = h.db.raw

@@ -14,7 +14,9 @@
 //     tried once when the connection stays `disconnected`: while the signaling socket is open
 //     it renegotiates, else (or when the restart does not reconnect in time) the transport ends.
 
-import { CloudApiError, type CloudSessionLease, type MobileCloudClient } from '../auth/cloudClient.ts';
+import { CLOUD_REVOCATION_CODES, manageLease, MAX_LEASE_TTL_MS } from '../../../backend/shared/cloud/lease.ts';
+export { MAX_LEASE_TTL_MS, CLOUD_REVOCATION_CODES } from '../../../backend/shared/cloud/lease.ts';
+import type { CloudSessionLease, MobileCloudClient } from '../auth/cloudClient.ts';
 import {
   LaneReceiver,
   LANE_CLASSES,
@@ -25,14 +27,6 @@ import {
   type Transport,
 } from './transport.ts';
 import { binaryFrame, closeBrowserSocket, defaultWebSocketFactory, type BrowserWebSocketLike, type WebSocketFactory } from './wss.ts';
-
-/** Hard upper bound for cloud-discovered session lease TTL (PLAN.md §8.3). */
-export const MAX_LEASE_TTL_MS = 5 * 60_000;
-
-/** What Cloud answers a lease renewal (or a ticket) with when it revoked
- * this phone's access to the Hub: the device, its pairing or the account
- * (`cloud/src/core/leases.ts`). Anything else ends the transport as a drop. */
-export const CLOUD_REVOCATION_CODES: ReadonlySet<string> = new Set(['device_revoked', 'pairing_revoked', 'account_disabled']);
 
 /** How long the connection may stay `disconnected` before an ICE restart. */
 const DEFAULT_ICE_RESTART_AFTER_MS = 3_000;
@@ -113,44 +107,8 @@ const DEFAULT_LOW_WATER = 128 * 1024;
 const DEFAULT_CONNECT_TIMEOUT_MS = 25_000;
 const WS_OPEN = 1;
 
-/**
- * Builds Safari/Chrome/Firefox-compliant `RTCIceServer` entries from optional
- * caller STUN URLs and Cloud-issued ICE/TURN credentials:
- *   - `stun:` / `stuns:` URIs go into a credential-free entry (avoiding Safari
- *     `InvalidAccessError` on empty username/credential).
- *   - `turn:` / `turns:` URIs are included only when both `username` and
- *     `credential` are non-empty strings.
- */
-export function buildBrowserIceServers(
-  stunUrls: readonly string[] | undefined,
-  turn: { readonly urls: readonly string[]; readonly username: string; readonly credential: string },
-): Array<{ urls: string[]; username?: string; credential?: string }> {
-  const stuns: string[] = [];
-  const turns: string[] = [];
-  const seen = new Set<string>();
-
-  const pushUrl = (raw: string) => {
-    const u = raw.trim();
-    if (!u || seen.has(u)) return;
-    seen.add(u);
-    if (/^stuns?:/i.test(u)) stuns.push(u);
-    else if (/^turns?:/i.test(u)) turns.push(u);
-  };
-
-  for (const u of stunUrls ?? []) pushUrl(u);
-  for (const u of turn.urls) pushUrl(u);
-
-  const out: Array<{ urls: string[]; username?: string; credential?: string }> = [];
-  if (stuns.length > 0) {
-    out.push({ urls: stuns });
-  }
-  const username = turn.username.trim();
-  const credential = turn.credential.trim();
-  if (turns.length > 0 && username && credential) {
-    out.push({ urls: turns, username, credential });
-  }
-  return out;
-}
+import { buildIceServers as buildBrowserIceServers } from '../../../backend/shared/cloud/ice.ts';
+export { buildBrowserIceServers };
 
 function randomSessionId(): string {
   const bytes = new Uint8Array(12);
@@ -205,13 +163,13 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
   const highWater = Math.max(MIN_MAX_MESSAGE, opts.highWaterMark ?? DEFAULT_HIGH_WATER);
   const lowWater = Math.min(highWater >> 1, opts.lowWaterMark ?? DEFAULT_LOW_WATER);
   const connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-  const renewRatio = Math.max(0.2, Math.min(0.85, opts.leaseRenewRatio ?? 0.6));
-
-  let lease = ticketRes.lease?.lease;
-  const leaseId = lease?.id ?? null;
-  const releaseLease = () => {
-    if (leaseId) void opts.cloud.revokeSessionLease(leaseId).catch(() => {});
-  };
+  const lease = manageLease(ticketRes.lease, {
+    renewSessionLease: (id, token, ttl, signal) => opts.cloud.renewSessionLease(id, token, ttl, signal),
+    revokeSessionLease: (id) => opts.cloud.revokeSessionLease(id),
+    close: (reason, revoked) => tearDown(reason, revoked),
+    onRenewed: opts.onLeaseRenewed,
+    renewRatio: opts.leaseRenewRatio,
+  });
   let peer: BrowserPeerConnectionLike | undefined;
   let ws: BrowserWebSocketLike;
   const channels = {} as Record<LaneClass, BrowserDataChannelLike>;
@@ -243,7 +201,7 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     }
     ws = (opts.createWebSocket ?? defaultWebSocketFactory)(signalUrl);
   } catch (err) {
-    releaseLease();
+    lease.stop();
     closePeer();
     throw err;
   }
@@ -272,10 +230,6 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     const turnLabel = hasTurn ? 'yes' : ticketRes.turn.fallbackReason ? `no:${ticketRes.turn.fallbackReason}` : 'no';
     return `${base} (ice=${iceState}, ans=${answerReceived ? 'yes' : 'no'}, turn=${turnLabel}, local=${localSummary}, remote=${remoteSummary})`;
   };
-  const leaseToken: string | null = ticketRes.lease?.leaseToken ?? null;
-  let leaseTtlMs: number = Math.min(ticketRes.lease?.ttlMs ?? requestedLeaseTtl, MAX_LEASE_TTL_MS);
-  let renewal: { controller: AbortController; result: Promise<CloudSessionLease | null> } | undefined;
-  let leaseTimer: Timer | undefined;
   const iceRestartAfterMs = opts.iceRestartAfterMs ?? DEFAULT_ICE_RESTART_AFTER_MS;
   const iceRestartTimeoutMs = opts.iceRestartTimeoutMs ?? DEFAULT_ICE_RESTART_TIMEOUT_MS;
 
@@ -293,8 +247,7 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     const previous = phase;
     transition({ kind: 'closed' });
     negotiation = { kind: 'idle' };
-    clearTimeout(leaseTimer);
-    renewal?.controller.abort();
+    lease.stop(notifyRevoked);
     pc.onicecandidate = pc.onconnectionstatechange = pc.oniceconnectionstatechange = null;
     closeBrowserSocket(ws, reason);
     for (const release of releaseLanes) release();
@@ -302,12 +255,7 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     if (previous.kind === 'connecting') {
       previous.reject(failure ?? new MobileTransportError(notifyRevoked ? 'device_revoked' : 'rtc_connect_failed', reason));
     }
-    if (notifyRevoked) {
-      opts.onRevoked?.(reason);
-    } else {
-      // The lease ends with the transport; Cloud keeps it no longer than its TTL anyway.
-      releaseLease();
-    }
+    if (notifyRevoked) opts.onRevoked?.(reason);
     const list = [...closeListeners];
     closeListeners.clear();
     for (const fn of list) fn(reason);
@@ -317,62 +265,6 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     if (phase.kind === 'closed' || ws.readyState !== WS_OPEN) return;
     ws.send(JSON.stringify(payload));
   };
-
-  const renewLeaseNow = (): Promise<CloudSessionLease | null> => {
-    if (phase.kind === 'closed' || !leaseId || !leaseToken) return Promise.resolve(null);
-    if (renewal) return renewal.result;
-    clearTimeout(leaseTimer);
-    const controller = new AbortController();
-    if (lease) leaseTimer = setTimeout(() => tearDown('lease_expired'), Math.max(0, lease.expiresAt - Date.now()));
-    const result = renew(leaseId, leaseToken, controller.signal).finally(() => {
-      renewal = undefined;
-    });
-    renewal = { controller, result };
-    return result;
-  };
-  async function renew(id: string, token: string, signal: AbortSignal): Promise<CloudSessionLease | null> {
-    try {
-      const renewed = await opts.cloud.renewSessionLease(id, token, leaseTtlMs, signal);
-      if (phase.kind === 'closed') return null;
-      lease = renewed.lease;
-      leaseTtlMs = Math.min(renewed.ttlMs, MAX_LEASE_TTL_MS);
-      opts.onLeaseRenewed?.(renewed.lease);
-      scheduleLeaseRenewal();
-      return renewed.lease;
-    } catch (err) {
-      if (phase.kind === 'closed') return null;
-      if (err instanceof CloudApiError && CLOUD_REVOCATION_CODES.has(err.code)) {
-        tearDown(err.code, true);
-        return null;
-      }
-      // The lease lapsed (Cloud answers 410 lease_expired after a phone slept
-      // past its expiry) or cannot be renewed: an ordinary drop, after which
-      // the caller asks for a new ticket and lease.
-      if (err instanceof CloudApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
-        tearDown(err.code === 'lease_expired' ? 'lease_expired' : `lease_${err.code}`);
-        return null;
-      }
-      // Transient error: if past expiry, tear down; otherwise retry shortly.
-      if (lease && Date.now() >= lease.expiresAt) {
-        tearDown('lease_expired');
-        return null;
-      }
-      scheduleLeaseRenewal(5000);
-      return null;
-    }
-  }
-
-  function scheduleLeaseRenewal(delay = Math.max(1_000, Math.min(Math.floor(leaseTtlMs * renewRatio), MAX_LEASE_TTL_MS - 10_000))) {
-    if (phase.kind === 'closed' || !leaseId || !leaseToken) return;
-    clearTimeout(leaseTimer);
-    leaseTimer = setTimeout(
-      () => {
-        if (lease && Date.now() >= lease.expiresAt) tearDown('lease_expired');
-        else void renewLeaseNow();
-      },
-      lease ? Math.min(delay, Math.max(0, lease.expiresAt - Date.now())) : delay,
-    );
-  }
 
   const getMaxMessage = (): number => {
     const sctpMax = pc.sctp?.maxMessageSize;
@@ -416,7 +308,7 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
       if (phase.waiting.size) return;
       const opening = phase;
       transition({ kind: 'open' });
-      scheduleLeaseRenewal();
+      lease.start();
       opening.resolve(transport);
     };
     dc.onclose = () => tearDown(`datachannel_${laneName}_closed`);
@@ -532,16 +424,16 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     get maxMessage() {
       return getMaxMessage();
     },
-    leaseId,
+    leaseId: lease.current?.id ?? null,
     get leaseExpiresAt() {
-      return lease?.expiresAt ?? null;
+      return lease.current?.expiresAt ?? null;
     },
     get leaseRenewedCount() {
-      return lease?.renewedCount ?? 0;
+      return lease.current?.renewedCount ?? 0;
     },
     lanes,
     iceRestart: () => negotiate(),
-    renewLeaseNow,
+    renewLeaseNow: lease.renewLeaseNow,
     close(reason = 'closed') {
       tearDown(reason);
     },
@@ -577,7 +469,8 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     }
 
     if (msg.type === 'revoked') {
-      tearDown(typeof msg.reason === 'string' ? msg.reason : 'device_revoked', true);
+      const reason = typeof msg.reason === 'string' ? msg.reason : 'hub_unpublished';
+      tearDown(reason, CLOUD_REVOCATION_CODES.has(reason));
       return;
     }
 

@@ -9,7 +9,7 @@
 // disabled or offline machine's last report stays in the total until the
 // machine is removed.
 import type { ActivePricing } from '../../pricing/hub/index.ts';
-import type { VerifiedPricing } from '../../pricing/shared/signed.ts';
+import type { PricingSnapshot } from '../../pricing/shared/index.ts';
 import { createHash } from 'node:crypto';
 import { waitForResult } from '../../../backend/shared/lib/wait.ts';
 import { Fail } from '../../../backend/kernel/fail.ts';
@@ -75,7 +75,7 @@ interface Entry {
 
 /** What the spend uses of the feature. */
 export interface SpendDeps {
-  cost(m: string, p: CostParams, signal: AbortSignal, selected?: VerifiedPricing): Promise<CostReport>;
+  cost(m: string, p: CostParams, signal: AbortSignal, selected?: PricingSnapshot): Promise<CostReport>;
   /** The machines connected now. */
   ready(): string[];
   /** Whether a machine is still configured (a removed one's report goes). */
@@ -86,6 +86,7 @@ export interface SpendDeps {
   options(): { providers: string[]; codexHomes: string[] };
   /** Effective pricing state and the cache key that tells versions/overrides apart. */
   prices(): ActivePricing;
+  pricingScope(): string;
   store: UsageStore;
   now(): number;
   /** Ends the scans when the hub stops. */
@@ -124,6 +125,17 @@ function filtered(r: CostReport, params: CostParams): CostReport {
     files: r.files,
     etag: undefined,
     notModified: undefined,
+  };
+}
+
+function withoutCosts(report: CostReport): CostReport {
+  const missing = [...new Set(report.rows.map((row) => row.provider + '/' + row.model))].sort();
+  return {
+    ...report,
+    priceVersion: undefined,
+    rows: report.rows.map((row) => ({ ...row, priceBasis: undefined, cost: 0, priced: false })),
+    recent: report.recent?.map((slot) => ({ ...slot, cost: 0, priced: false })),
+    unpriced: missing.length ? missing : undefined,
   };
 }
 
@@ -172,6 +184,7 @@ export class Spend {
     let recentSince = Math.floor(now / 1000) - RECENT_SPAN;
     recentSince -= recentSince % 86_400;
     const params: CostParams = {
+      ...(prices.key === 'hidden' ? {} : { pricingScope: this.d.pricingScope() }),
       since,
       tzOffset: tz || undefined,
       codexHomes: o.codexHomes.length ? o.codexHomes : undefined,
@@ -209,7 +222,7 @@ export class Spend {
     };
     // A machine can be forgotten after its own scan completed while
     // another machine is still running. Assemble only after all settle.
-    const selected = prices.enabled ? prices.selected : undefined;
+    const selected = prices.enabled ? prices.snapshot : undefined;
     const scans = await Promise.allSettled(
       targets.map(({ m, lifetime }) => this.machine(m, key, params, prices.key, signal, lifetime, selected)),
     );
@@ -265,7 +278,7 @@ export class Spend {
     priceKey: string,
     signal: AbortSignal,
     lifetime: AbortSignal,
-    selected?: VerifiedPricing,
+    selected?: PricingSnapshot,
   ): Promise<CostReport> {
     const waiting = AbortSignal.any([signal, lifetime, this.d.life]);
     for (;;) {
@@ -298,7 +311,7 @@ export class Spend {
     params: CostParams,
     priceKey: string,
     lifetime: AbortSignal,
-    selected?: VerifiedPricing,
+    selected?: PricingSnapshot,
   ): Promise<CostReport> {
     const signal = AbortSignal.any([AbortSignal.timeout(COST_MS), this.d.life, lifetime]);
     signal.throwIfAborted();
@@ -307,20 +320,10 @@ export class Spend {
     const req = { ...params, ifNoneMatch: prev?.etag || undefined };
     const got = await waitForResult(this.d.cost(m, req, signal, selected), signal);
     signal.throwIfAborted();
-    const rep = got.notModified && prev ? prev.rep : got;
-    if (params.pricingDisabled) {
-      if (rep.priceVersion || rep.rows.some((r) => r.priced || r.cost) || rep.recent?.some((s) => s.priced || s.cost)) {
-        rep.rows = rep.rows.map((row) => ({ ...row, priceBasis: undefined, cost: 0, priced: false }));
-        rep.recent = rep.recent?.map((slot) => ({ ...slot, cost: 0, priced: false }));
-        rep.unpriced = rep.rows.length ? [...new Set(rep.rows.map((row) => row.provider + '/' + row.model))].sort() : undefined;
-        rep.priceVersion = undefined;
-      }
-    } else if (selected && rep.priceVersion !== selected.snapshot.version) {
-      rep.rows = rep.rows.map((row) => ({ ...row, priceBasis: undefined, cost: 0, priced: false }));
-      rep.recent = rep.recent?.map((slot) => ({ ...slot, cost: 0, priced: false }));
-      rep.unpriced = [...new Set(rep.rows.map((row) => row.provider + '/' + row.model))].sort();
-      rep.etag = undefined;
-    }
+    const result = got.notModified && prev ? prev.rep : got;
+    const mismatch = selected && result.priceVersion !== selected.version;
+    const rep = priceKey === 'hidden' || mismatch ? withoutCosts(result) : result;
+    if (mismatch) rep.etag = undefined;
     const entry: Entry = {
       machine: m,
       tzOffset: params.tzOffset ?? 0,
@@ -375,15 +378,7 @@ export class Spend {
     }
     if (!best) return;
     const report = filtered(best.rep, params);
-    if (params.pricingDisabled || (best.priceKey ?? '') !== priceKey) {
-      // Only aggregates remain offline. Retain activity without attributing
-      // yesterday's prices to the new snapshot, the user's overrides, or disabled pricing.
-      report.rows = report.rows.map((row) => ({ ...row, priceBasis: undefined, cost: 0, priced: false }));
-      report.recent = report.recent?.map((slot) => ({ ...slot, cost: 0, priced: false }));
-      report.unpriced = report.rows.length ? [...new Set(report.rows.map((row) => row.provider + '/' + row.model))].sort() : undefined;
-      if (params.pricingDisabled) report.priceVersion = undefined;
-    }
-    return report;
+    return priceKey === 'hidden' ? withoutCosts(report) : report;
   }
 
   /** Reads the kept reports once (newer ones of memory stay). */

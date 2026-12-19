@@ -149,6 +149,7 @@ export async function adminUpdateUser(
   if (isDisabling) {
     statements.push(
       { sql: 'DELETE FROM sessions WHERE user_id = ?', params: [existing.id] },
+      { sql: 'DELETE FROM hub_registrations WHERE account_id = ?', params: [existing.id] },
       { sql: 'UPDATE devices SET revoked_at = COALESCE(revoked_at, ?) WHERE account_id = ?', params: [now, existing.id] },
       {
         sql: 'UPDATE session_leases SET revoked_at = COALESCE(revoked_at, ?), updated_at = ? WHERE account_id = ?',

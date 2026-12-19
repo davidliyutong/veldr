@@ -303,6 +303,7 @@ export class Usage {
       disabled: d.disabled,
       options: () => this.options(),
       prices: () => this.prices(),
+      pricingScope: () => d.pricing.scope(),
       store: d.store,
       now: this.now,
       life: this.life.signal,

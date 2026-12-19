@@ -35,7 +35,9 @@ import { HubCloudConnector, type HubCloudConnectorOptions } from './cloud.ts';
 import { advertisedUrl, isWildcardHost, MAX_ADVERTISED, MAX_ADVERTISED_URL, parseListenAddress, urlHost, wssUrl } from './listen.ts';
 import { RemoteErrorCode, type OfferEndpoints, type RemoteStatus } from './remote-types.ts';
 import { HublinkCloseReason, type HublinkServer } from './server.ts';
-import { clientSocketPath } from './socket-owner.ts';
+import { Fail } from '../fail.ts';
+import { normalizeCloudUrl, cloudUrlRefusal } from './listen.ts';
+import { type CloudOwnerCommand, type CloudOwnerResult, clientSocketPath } from './socket-owner.ts';
 import { RENEW_BEFORE_DAYS, startWssEndpoint, WssEndpointError, type WssEndpoint } from './wss.ts';
 
 /** Fallback/retry interval (ms) when checking or renewing a WSS certificate. */
@@ -246,10 +248,58 @@ export class HubPublisher {
   async start(): Promise<void> {
     if (this.started || this.closed) return;
     this.started = true;
+    if (this.o.host.headless) this.o.hublink.setCloudOwner((cmd) => this.manageCloud(cmd));
     this.unsubscribe = this.o.settings.onChange((changes) => {
       if (changes.some((c) => c.key.startsWith('remote.'))) this.schedule();
     });
     await this.changes.run(() => this.apply(this.o.host.strictFlags));
+  }
+
+  private async manageCloud(cmd: CloudOwnerCommand): Promise<CloudOwnerResult> {
+    if (this.closed) throw new Fail('unavailable', 503);
+    let window: CloudOwnerResult['window'];
+    switch (cmd.action) {
+      case 'login': {
+        if (this.cloud.status().signedIn) throw new Fail('already_signed_in', 409, 'Sign out before changing Cloud accounts');
+        if (cmd.url !== undefined) {
+          if (!cmd.url || cloudUrlRefusal(cmd.url)) throw new Fail('invalid_url', 400);
+          if (normalizeCloudUrl(this.settings.get(RemoteKey.CloudUrl)) !== normalizeCloudUrl(cmd.url)) {
+            this.settings.set(RemoteKey.CloudUrl, '', normalizeCloudUrl(cmd.url));
+            await this.changes.idle();
+          }
+          if (this.cloud.status().url !== normalizeCloudUrl(cmd.url)) throw new Fail('conflict', 409);
+        }
+        await this.cloud.startLogin();
+        break;
+      }
+      case 'cancelLogin':
+        if (this.cloud.status().pendingLogin?.userCode === cmd.userCode) this.cloud.cancelLogin();
+        break;
+      case 'publish':
+      case 'unpublish':
+        if (cmd.action === 'publish' && !this.cloud.status().signedIn) throw new Fail('unauthenticated', 401);
+        this.settings.set(RemoteKey.CloudPublish, '', cmd.action === 'publish');
+        await this.changes.idle();
+        break;
+      case 'logout':
+        await this.cloud.logout();
+        break;
+      case 'open':
+        window = await this.cloud.openWindow();
+        break;
+      case 'read':
+        window = await this.cloud.readWindow(cmd.windowId);
+        break;
+      case 'decide':
+        await this.cloud.decideWindow(cmd.windowId, cmd.sessionId, cmd.devicePubkey, cmd.approve);
+        break;
+      case 'close':
+        await this.cloud.closeWindow(cmd.windowId);
+        break;
+      case 'status':
+        break;
+    }
+    return { cloud: this.cloud.status(), name: this.hubName() ?? this.o.identity.hubId, window };
   }
 
   /** Whether a certificate renewal timer or file watcher is active (for tests). */
@@ -266,6 +316,7 @@ export class HubPublisher {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.o.hublink.setCloudOwner(undefined);
     this.unsubscribe?.();
     this.clearCertMonitor();
     await this.changes.idle();

@@ -105,6 +105,8 @@ export {
 
 export {
   HubPairStage,
+  type DesktopCloudCommand,
+  type DesktopCloudResult,
   type HubPairProgress,
   type PairOfferArgs,
   type PairOfferResult,

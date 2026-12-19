@@ -155,15 +155,15 @@ describe('submodule release pins', () => {
     expect(readdirSync(cacheDir)).toHaveLength(1);
   });
 
-  test('foreign redirects, mixed DNS, loops and interrupted signed streams never leak tokens or leave temporary files', async () => {
+  test('foreign redirects, loops and interrupted signed streams never leak tokens or leave temporary files', async () => {
     const cacheDir = tempDir('deps-refused-');
     const rel = ALL_SUBMODULES.vt;
     const art = rel.artifacts.wasm!;
     const signed = 'https://release-assets.githubusercontent.com/release?sig=secret-token';
-    for (const mode of ['foreign', 'mixed', 'loop', 'interrupted']) {
+    for (const mode of ['foreign', 'loop', 'interrupted']) {
       let requests = 0;
       const transport: DownloadTransport = {
-        lookup: async (host) => (mode === 'mixed' && host !== 'github.com' ? [{ address: '1.1.1.1' }, { address: '127.0.0.1' }] : lookup()),
+        lookup,
         async fetch(input) {
           requests++;
           if (mode === 'foreign') return Response.redirect('https://other.example/file?sig=secret-token');

@@ -30,6 +30,7 @@ export function registerRunRoutes(rctx: AiRouteContext): void {
   const recordUsage = (pricing: ActivePricing, task: RunRequest['task'], m: RunMetrics, durationMs: number) =>
     void Promise.resolve(
       deps.store.recordUsage({
+        pending: { at: deps.now(), provider: m.pricing },
         day: utcDay(deps.now()),
         task,
         provider: m.provider,
@@ -44,7 +45,14 @@ export function registerRunRoutes(rctx: AiRouteContext): void {
         durationMs,
         ...quoteAiCost(pricing, m.invoked ? m.pricing : '', m.model, m.missingTokens !== false ? undefined : m.inputTokens, m.outputTokens),
       }),
-    ).catch(() => {});
+    )
+      .then(() => {
+        if (!pricing.enabled || pricing.revision !== deps.pricing.active().revision) {
+          const active = deps.pricing.active();
+          if (active.enabled) return deps.store.resolvePrices({ providers: active.snapshot.providers, own: active.own }, deps.now());
+        }
+      })
+      .catch(() => {});
 
   ctx.api.post('/run', jsonBody(runRequestSchema, { limit: MAX_RUN_BODY_BYTES }), async (c) => {
     const body = c.req.valid('json');

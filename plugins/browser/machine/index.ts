@@ -196,7 +196,7 @@ export async function skipProbePorts(
 function dialTCP(host: string, port: number, timeoutMs: number, signal: AbortSignal): Promise<Socket> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const c = connect({ host, port });
+    const c = connect({ host, port, allowHalfOpen: true });
     const fail = (e: Error) => {
       clearTimeout(t);
       signal.removeEventListener('abort', abort);
@@ -226,7 +226,7 @@ export function browserMachine(o: BrowserMachineOptions = {}) {
     return {
       actions: {
         // Connects the stream to the port of this machine's loopback, answers,
-        // and then carries bytes both ways until either side ends. Only
+        // and then carries bytes both ways until both directions finish. Only
         // loopback is dialed: the hub reaches what a program of this machine
         // could, not the machine's network.
         dial: async (p, ctx, s) => {

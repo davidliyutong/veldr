@@ -298,15 +298,22 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
     return (
       <Page bar={bar} className="m-home">
         <EmptyState
-          icon={<QrCode />}
+          icon={hub.cloud ? <Server /> : <QrCode />}
           action={
-            <button type="button" className="primary" onClick={() => navigate({ page: 'menu', menu: 'pair' })}>
-              {t('home.pairAction')}
-            </button>
+            <div className="m-pair-actions">
+              {hub.cloud && (
+                <button type="button" className="primary" onClick={() => navigate({ page: 'menu', menu: 'hubs' })}>
+                  {t('home.cloudPairAction')}
+                </button>
+              )}
+              <button type="button" className={hub.cloud ? undefined : 'primary'} onClick={() => navigate({ page: 'menu', menu: 'pair' })}>
+                {t(hub.cloud ? 'home.codePairAction' : 'home.pairAction')}
+              </button>
+            </div>
           }
         >
           <div className="m-empty-title">{t('home.pairTitle')}</div>
-          <div>{t('home.pairHint')}</div>
+          <div>{t(hub.cloud ? 'home.cloudPairHint' : 'home.pairHint')}</div>
         </EmptyState>
       </Page>
     );
