@@ -1,3 +1,4 @@
+import { isDomException } from '@workspace/client-core/window';
 // The one control that chooses what a purpose uses: a searchable list of
 // the models every provider that can serve it shows, grouped by provider,
 // with Off first (and an agent's own default and the model chosen last
@@ -163,7 +164,7 @@ export function ModelPicker(p: ModelPickerProps) {
             const saved = await providerCommands.update(target, { manualModels, visibleModels });
             if (pending.current !== choice || !sameProvider(saved)) return;
           } catch (error) {
-            if (pending.current === choice && !(error instanceof DOMException && error.name === 'AbortError'))
+            if (pending.current === choice && !isDomException(error, 'AbortError'))
               useProviders.setState({ error: providerErrorText(error) });
             return;
           }

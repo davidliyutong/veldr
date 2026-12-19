@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // The vault panel's variables (docs/features/30-variable-vault.md): one
 // list of the kit's (never their values, except one revealed on request),
 // filtered by a text and by a group, a dropdown of the user's groups; with
@@ -64,6 +65,8 @@ const REVEAL_MS = 30_000;
 type Form = { kind: 'group'; group?: VaultGroup; anchor: PopoverAnchor } | { kind: 'move'; names: string[]; anchor: PopoverAnchor };
 
 export function Variables({ unlocked }: { unlocked: boolean }) {
+  const window = useWindow();
+
   const variables = useVault((s) => s.variables);
   const groups = useVault((s) => s.groups);
 

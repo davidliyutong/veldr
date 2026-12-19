@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Incoming VS Code bridge event handlers (/ws `bridge.*` messages) and
 // focused-terminal tracking for "Send to Agent".
 import { actions, workspaceTitle } from '@host/workspace';
@@ -49,7 +50,7 @@ export function pasteToAgent(m: string, text: string, window?: string, folders?:
  * the page with the focus (which has the VS Code that asked). */
 export function bridgeDownload(m: string, paths: string[], window?: string): void {
   if (!Array.isArray(paths)) return;
-  if (!(window && frameOfWindow(m, window)) && !document.hasFocus()) return;
+  if (!(window && frameOfWindow(m, window)) && !commandWindow()?.document.hasFocus()) return;
   startDownload(
     m,
     paths.filter((p) => typeof p === 'string'),
@@ -81,7 +82,9 @@ function leaveWindowPane(m: string, window: string, folders?: string[]): void {
   if (!fr || keyContext() === 'dialog') return;
   setNativeFocused(undefined);
   const pane = L.codeKey(fr.id);
-  const header = document.querySelector<HTMLElement>(`.pane-header[data-m="${CSS.escape(fr.m)}"][data-pane="${CSS.escape(pane)}"]`);
+  const header = commandWindow()?.document.querySelector<HTMLElement>(
+    `.pane-header[data-m="${CSS.escape(fr.m)}"][data-pane="${CSS.escape(pane)}"]`,
+  );
   header?.focus({ preventScroll: true });
 }
 

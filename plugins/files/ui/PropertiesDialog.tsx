@@ -1,3 +1,4 @@
+import { commandWindow, isDomElement } from '@workspace/ui/window';
 // The explorer's Properties (properties.ts): what the paths are and hold on
 // their machine, in a popover anchored on the row they were asked for
 // (docs/features/28-file-explorer.md): it says something about that row,
@@ -29,12 +30,12 @@ import './files.css';
 /** Where Properties asked from nowhere in particular opens (the editor's
  * menu): a little below the window's top, centered, as the palette. */
 function topCenter(): { x: number; y: number } {
-  return { x: Math.round(window.innerWidth / 2), y: Math.round(window.innerHeight * 0.12) };
+  return { x: Math.round(commandWindow().innerWidth / 2), y: Math.round(commandWindow().innerHeight * 0.12) };
 }
 
 function anchorOf(at: PropertiesRequest['anchor']): PopoverAnchor {
   if (!at) return topCenter();
-  return at instanceof Element ? { current: at } : at;
+  return isDomElement(at) ? { current: at } : at;
 }
 
 export function FileProperties() {

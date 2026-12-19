@@ -1,12 +1,13 @@
+import { detachedRecordForTab, useDetachedTabs } from '../workbench/detachedWindow';
 // Pane and tab lifecycle actions: split, zoom, close, undo, pin, mute, move, rename.
 
 import * as L from '../core/layout';
 import { workspaceCreated } from '../plugin-host/registry';
-import { confirmDetachedTabs, detachedRecordForTab, isDetachedWindow, useDetachedTabs } from '../workbench/detachedWindow';
+
 import { isLive } from '@workspace/terminal/protocol';
 import { terms } from '../state/terms';
-import { useStore } from '../state/store';
-import { adoptClosed, takeClosed, type ClosedRecord } from '../workbench/closedPanes';
+import { useWindowUI, useStore } from '../state/store';
+import { takeClosed, type ClosedRecord } from '../workbench/closedPanes';
 import { captureTab } from '../workbench/layoutTarget';
 import { captureWrite } from '../state/writeContext';
 import { clearMulti, tabId } from '../workbench/multiSelect';
@@ -24,7 +25,6 @@ import {
   paneDirectory,
   report,
   tabsAt,
-  undoable,
   workspaceTitle,
   type CloseOptions,
 } from './context';
@@ -96,7 +96,7 @@ function offerMovePaneBack(m: string, pane: string, snap: L.Closed, target: stri
       return next;
     });
     if (!back) throw new Error(t('moved.paneGone'));
-    const s = useStore.getState();
+    const s = useWindowUI.getState();
     if (s.zoomed?.m === m && s.zoomed.pane === pane) s.setZoomed(undefined);
     const layout = terms.layout(m);
     const focused = layout && L.focusedPane(layout);
@@ -138,7 +138,7 @@ export function createPaneActions(self: PaneActionDeps) {
     /** Moves a pane into a new tab of another workspace of its machine and
      * shows it there; Undo puts it back where it was. */
     movePaneToWorkspace(m: string, pane: string, ws: string, create?: { name: string; cwd: string }) {
-      const s = useStore.getState();
+      const s = useWindowUI.getState();
       if (s.zoomed?.m === m && s.zoomed.pane === pane) s.setZoomed(undefined);
       const before = terms.layout(m);
       const at = before ? L.locate(before, pane) : null;
@@ -177,7 +177,7 @@ export function createPaneActions(self: PaneActionDeps) {
 
     /** Shows a pane alone in its tab, or all of the tab again. */
     zoom(m: string, pane: string) {
-      const s = useStore.getState();
+      const s = useWindowUI.getState();
       s.setZoomed(s.zoomed?.m === m && s.zoomed.pane === pane ? undefined : { m, pane });
       focusDom(m, pane);
     },
@@ -190,7 +190,6 @@ export function createPaneActions(self: PaneActionDeps) {
       const valid = guardClose(m, [pane]);
       if (!valid([pane])) return;
       if (!(await confirmUnsaved(m, [pane]))) return;
-      if (!isDetachedWindow() && !(await confirmDetachedTabs(m, [pane]))) return;
       if (!(await confirmBulkClose(m, [pane], { bulk: false, held: opts.held, title: t('guard.closePaneTitle') }))) return;
       const layout = terms.layout(m);
       if (!layout || !L.findLeaf(layout, pane) || !valid([pane])) return;
@@ -255,39 +254,6 @@ export function createPaneActions(self: PaneActionDeps) {
       if (shown && focused) focusDom(shown, focused);
     },
 
-    /** Offers to undo a tab that a detached window closed (its record handed
-     * over, detachedWindow.ts): its terminals end at the record's deadline,
-     * by their closing labels, unless Undo brings the tab back first. */
-    adoptClosedTab(rec: Omit<ClosedRecord, 'group'>) {
-      const record = adoptClosed(rec);
-      if (record) undoable(record.m, record.group, [record], t('closed.tab'), (g) => self.undoClose(g));
-    },
-
-    /** Says that terminals of a closed tab are still running although they
-     * were to end (a detached window could not end them), and offers to
-     * show them in a tab again: none stays running unseen. Those that
-     * ended, are back in a pane or end with Undo Close are not counted. */
-    reportUnended(m: string, terminals: string[]) {
-      const check = () => {
-        const left = terminals.filter((a) => {
-          const r = terms.terminal(m, a);
-          return r && isLive(r) && L.unplaced(terms.layout(m), a) && !terms.closingAt(m, a);
-        });
-        if (!left.length) return;
-        useStore
-          .getState()
-          .toast(
-            t(left.length === 1 ? 'terms.unended' : 'terms.unendedN', { n: left.length }),
-            { label: t('terms.show'), run: () => left.forEach((a) => terms.mutate(m, (l) => L.openTerminal(l, a))), sticky: true },
-            undefined,
-            'error',
-          );
-      };
-      // The events of those that did end arrive first.
-      setTimeout(check, 2000);
-    },
-
-    /** A new terminal in a new tab of a workspace (the selected one). */
     async newTab(m?: string, ws?: string, argv?: string[]) {
       m ??= current()?.m ?? useStore.getState().machineId;
       if (!m) return;
@@ -312,7 +278,6 @@ export function createPaneActions(self: PaneActionDeps) {
       const valid = guardClose(m, panes);
       if (!valid(panes)) return;
       if (!(await confirmUnsaved(m, panes))) return;
-      if (!isDetachedWindow() && !(await confirmDetachedTabs(m, panes))) return;
       if (!(await confirmBulkClose(m, panes, { bulk: false, held: opts.held, title: t('guard.closeTabTitle') }))) return;
       const liveLayout = terms.layout(m);
       const at = liveLayout?.workspaces.find((w) => w.id === ws)?.tabs.findIndex((t) => valid(L.tabPanes(t)));
@@ -334,7 +299,6 @@ export function createPaneActions(self: PaneActionDeps) {
       const valid = guardClose(m, allPanes);
       if (!valid(allPanes)) return;
       if (!(await confirmUnsaved(m, allPanes))) return;
-      if (!isDetachedWindow() && !(await confirmDetachedTabs(m, allPanes))) return;
       const title = t('guard.closeTabsTitle', { n: found.indexes.length });
       if (!(await confirmBulkClose(m, allPanes, { held: opts.held, title, confirm: t('menu.closeTabs', { n: found.indexes.length }) })))
         return;

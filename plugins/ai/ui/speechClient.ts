@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Live microphone PCM streaming client for GET /api/p/ai/speech/ws:
 // captures 16 kHz mono Int16LE PCM via same-origin AudioWorklet
 // (/ai-pcm-worklet.js, CSP-safe) and streams binary frames over openChannel
@@ -224,7 +225,8 @@ export async function startSpeechSession(
   }
 
   try {
-    const AudioCtxCtor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioCtxCtor =
+      commandWindow().AudioContext || (commandWindow() as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     audioCtx = new AudioCtxCtor();
     await raceAbort(audioCtx.audioWorklet.addModule(workletUrl));
     if (signal?.aborted) throw abortError();

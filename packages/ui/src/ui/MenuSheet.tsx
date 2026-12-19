@@ -1,3 +1,4 @@
+import { commandWindow } from '../window';
 // A menu on a touch screen (docs/features/52-ui-components.md): the
 // actions of a row or a page in a sheet from the foot of the screen, over a
 // backdrop, where a pointer opens the kit's menu (Menu.tsx) at the row or
@@ -63,7 +64,7 @@ const menuItems = (menu: Element): HTMLElement[] => Array.from(menu.querySelecto
 function moveFocus(e: KeyboardEvent<HTMLDivElement>) {
   const items = menuItems(e.currentTarget);
   if (!items.length) return;
-  const at = items.indexOf(document.activeElement as HTMLElement);
+  const at = items.indexOf(commandWindow()?.document.activeElement as HTMLElement);
   let to: number;
   switch (e.key) {
     case 'ArrowDown':

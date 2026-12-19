@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/ui/window';
 // @state context-basket | Browser partition and client | local edit or storage event | reload valid references in order | remove on clear or handoff and evict oldest first | Local selection
 // @state-input browser-preferences | Detached windows share the saved selection
 // Selections can contain private text. Keep them local and resolve
@@ -132,13 +133,13 @@ export function restoreToBasket(items: readonly BasketItem[]) {
 
 /** Follows what another window of this browser writes. */
 export function followOtherWindows(): () => void {
-  if (typeof window === 'undefined') return () => {};
+  if (typeof mainWindow() === 'undefined') return () => {};
   const name = `${APP_SLUG}.${scopedKey(KEY)}`;
   const onStorage = (e: StorageEvent) => {
     if (e.key === name || e.key === null) useBasket.setState({ items: read() });
   };
-  window.addEventListener('storage', onStorage);
-  return () => window.removeEventListener('storage', onStorage);
+  mainWindow().addEventListener('storage', onStorage);
+  return () => mainWindow().removeEventListener('storage', onStorage);
 }
 
 /** Reads the basket again from the browser's storage (tests). */

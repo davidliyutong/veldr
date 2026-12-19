@@ -157,13 +157,6 @@ export function mainWindowPreferences(preload: string, partition: string = APP_P
   return { ...appWindowPreferences(preload, partition), autoplayPolicy: 'no-user-gesture-required' as const };
 }
 
-/** Detached tab windows: app or remote hub session, sandboxed preload, default
- * autoplay policy, and webviewTag disabled (native WebContentsViews are
- * attached by the main process). */
-export function detachedWindowPreferences(preload: string, partition: string = APP_PARTITION) {
-  return { ...appWindowPreferences(preload, partition) };
-}
-
 /** The default session partition of browser views; its cookies, storage and
  * permissions are apart from the app's own and from named identity profiles. */
 export const BROWSER_PARTITION = 'persist:browser';

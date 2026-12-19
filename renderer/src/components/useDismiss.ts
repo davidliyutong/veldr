@@ -1,3 +1,4 @@
+import { isHtmlElement, useWindow } from '@workspace/ui/window';
 import { useEffect, type RefObject } from 'react';
 import { useOverlay } from '@workspace/ui/overlay';
 
@@ -22,13 +23,15 @@ export function useDismiss(
  * popup or dialog that took it closes (open turns false or it unmounts),
  * unless the user has put it somewhere else meanwhile. */
 export function useReturnFocus(open: boolean) {
+  const document = useWindow()?.document;
+
   useEffect(() => {
     if (!open) return;
     const before = document.activeElement;
     return () => {
       const now = document.activeElement;
       const lost = !now || now === document.body || !now.isConnected;
-      if (lost && before instanceof HTMLElement && before.isConnected) before.focus({ preventScroll: true });
+      if (lost && isHtmlElement(before) && before.isConnected) before.focus({ preventScroll: true });
     };
   }, [open]);
 }

@@ -1,3 +1,4 @@
+import { commandWindow } from '../window';
 // The height of a row (CSS `--h-row` on the page's root, else
 // spec/tokens.json `size.row` or the density's scaled by the root font size)
 // in CSS pixels, for kit code that lays out by number (option lists,
@@ -36,7 +37,9 @@ function rootFontSize(root: HTMLElement | undefined): number {
 /** A row's height now, rounded to whole pixels. Reads `--h-row` on `:root`
  * when set (matching touch overrides such as the Cloud Portal's 44 px
  * `--ds-touch-row`), falling back to the token size scaled by root font size. */
-export function rowPx(doc: Document | undefined = typeof document === 'undefined' ? undefined : document): number {
+export function rowPx(
+  doc: Document | undefined = typeof commandWindow()?.document === 'undefined' ? undefined : commandWindow()?.document,
+): number {
   const root = doc?.documentElement;
   const fs = rootFontSize(root);
   if (root) {
@@ -53,7 +56,10 @@ export function rowPx(doc: Document | undefined = typeof document === 'undefined
  * the touch row height (`tokens.touch.size.row`, scaled by the root font size)
  * for a coarse pointer, without inflating pages whose `--h-row` is already
  * sized for touch. */
-export function optionRowPx(touch: boolean, doc: Document | undefined = typeof document === 'undefined' ? undefined : document): number {
+export function optionRowPx(
+  touch: boolean,
+  doc: Document | undefined = typeof commandWindow()?.document === 'undefined' ? undefined : commandWindow()?.document,
+): number {
   const base = rowPx(doc);
   if (!touch) return base;
   const fs = rootFontSize(doc?.documentElement);

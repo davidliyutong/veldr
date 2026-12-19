@@ -9,7 +9,7 @@ import { act, createElement, Fragment } from 'react';
 import { withTestRoot } from '@test/teardown';
 import { mockActionWidths } from '@test/panel';
 
-import { useStore } from '../../state/store';
+import { useWindowUI, useStore } from '../../state/store';
 import { terms } from '../../state/terms';
 import { terminalTitle } from '../../lib/machine';
 import { PaneHeader } from '../../components/PaneHeader';
@@ -108,7 +108,7 @@ describe('PaneHeader', () => {
       children: [{ split: 'vertical', children: [{ terminal: 'p1' }, { terminal: 't1' }] }, { terminal: 'p2' }],
     });
     await act(async () => buttons()[5].click());
-    expect(useStore.getState().zoomed).toEqual({ m: 'm', pane: 'p1' });
+    expect(useWindowUI.getState().zoomed).toEqual({ m: 'm', pane: 'p1' });
     useStore.getState().setZoomed(undefined);
     // The menu's button has the pane's commands.
     await act(async () => buttons()[6].click());

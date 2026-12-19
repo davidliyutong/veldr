@@ -35,7 +35,7 @@ describe('VS Code detached window frames', () => {
     vi.restoreAllMocks();
   });
 
-  it('evicts a hidden VS Code frame once its pane moves to a detached window', async () => {
+  it('retains the shared VS Code frame once its pane moves to a detached window', async () => {
     const hub = new FakeHub();
     const codeLayout = layoutOf(
       workspaceOf([{ root: { code: { id: 'c1', folder: '/tmp' } }, focused: 'code:c1' }], { id: 'ws1', name: 'demo', cwd: '/tmp' }),
@@ -51,8 +51,8 @@ describe('VS Code detached window frames', () => {
     expect(useCodeFrames.getState().frames['local|c1']).toBeDefined();
 
     await act(async () => {
-      useDetachedTabs.setState({ records: { wc: { winId: 'wc', m: 'local', initialPane: 'code:c1', panes: ['code:c1'] } } });
+      useDetachedTabs.setState({ records: { wc: { winId: 'wc', m: 'local', panes: ['code:c1'] } } });
     });
-    expect(useCodeFrames.getState().frames['local|c1']).toBeUndefined();
+    expect(useCodeFrames.getState().frames['local|c1']).toBeDefined();
   });
 });

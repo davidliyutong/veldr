@@ -1,3 +1,4 @@
+import { isHtmlElement } from '@workspace/ui/window';
 // The file explorer's panel: a tree of a machine's files rooted at the
 // focused terminal's directory (or a directory chosen in the crumbs of its
 // header's scope row), as VS Code's explorer is: expand and collapse, a
@@ -624,7 +625,7 @@ export function FilesPanel() {
 
   const onCopyCut = (ev: React.ClipboardEvent<HTMLDivElement>, cut: boolean) =>
     T(() => {
-      if (ev.target instanceof HTMLElement && ev.target.closest('input, textarea, [contenteditable]')) return;
+      if (isHtmlElement(ev.target) && ev.target.closest('input, textarea, [contenteditable]')) return;
       const st = tree.store.getState();
       const cur = st.cursor;
       const sel = (st.selection.length ? st.selection : cur ? [cur] : []).filter((p) => kinds.has(p));
@@ -636,7 +637,7 @@ export function FilesPanel() {
 
   const onPaste = (ev: React.ClipboardEvent<HTMLDivElement>) =>
     T(() => {
-      if (ev.target instanceof HTMLElement && ev.target.closest('input, textarea, [contenteditable]')) return;
+      if (isHtmlElement(ev.target) && ev.target.closest('input, textarea, [contenteditable]')) return;
       const st = tree.store.getState();
       const cur = st.cursor;
       const row = cur ? rows.find((r) => r.path === cur) : undefined;

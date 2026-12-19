@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Mermaid diagrams of rendered Markdown (```mermaid fenced blocks), drawn by
 // the mermaid package, a chunk of its own loaded with the first diagram. The
 // text is untrusted:
@@ -94,7 +95,7 @@ const themeListeners = new Set<() => void>();
 let themeObserver: MutationObserver | undefined;
 
 function themeSnapshot(): string {
-  const d = document.documentElement.dataset;
+  const d = commandWindow()?.document.documentElement.dataset;
   return `${d.theme ?? ''}/${d.accent ?? ''}/${d.contrast ?? ''}`;
 }
 
@@ -104,7 +105,7 @@ function subscribeTheme(listener: () => void): () => void {
     themeObserver = new MutationObserver(() => {
       for (const l of themeListeners) l();
     });
-    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: THEME_ATTRIBUTES });
+    themeObserver.observe(commandWindow()?.document.documentElement, { attributes: true, attributeFilter: THEME_ATTRIBUTES });
   }
   return () => {
     themeListeners.delete(listener);
@@ -122,7 +123,7 @@ export function useDiagramTheme(): string {
 
 /** Mermaid's configuration with the colors of the theme in use. */
 export function mermaidConfig(): MermaidConfig {
-  const root = document.documentElement;
+  const root = commandWindow()?.document.documentElement;
   const style = getComputedStyle(root);
   const themeVariables: Record<string, string | boolean> = {
     darkMode: root.dataset.theme !== LIGHT,
@@ -252,8 +253,8 @@ export function renderDiagram(source: string, theme: string): Promise<DiagramRes
     } catch (e) {
       result = { ok: false, detail: errorDetail(e) };
     } finally {
-      document.getElementById(`d${id}`)?.remove();
-      document.getElementById(id)?.remove();
+      commandWindow()?.document.getElementById(`d${id}`)?.remove();
+      commandWindow()?.document.getElementById(id)?.remove();
     }
     diagramCache.set(cacheKey(now, source), result);
     return result;

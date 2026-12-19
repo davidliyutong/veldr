@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { host } from '@host/desktop';
 import { useNativeViewSlot } from '@host/nativeViews';
@@ -7,7 +8,7 @@ import { markNativeLoaded, setFrameCrashed, slotElement, useFrames, type Frame }
  * `frame` without rendering any DOM element. */
 export function NativeCodeFrame({ k, frame }: { k: string; frame: Frame }) {
   const shown = useFrames((s) => s.shown[k]);
-  const port = host().vscode;
+  const port = host(useWindow()).vscode;
   const { m, folder, load } = frame;
   const request = useMemo(() => ({ viewId: k, machineId: m, folder, load }), [k, m, folder, load]);
   const [opened, setOpened] = useState<typeof request>();

@@ -1,3 +1,4 @@
+import { isTag, useWindow } from '@workspace/ui/window';
 // The Port Forwards panel (`browser.forwards`,
 // docs/features/32-browser-and-ports.md), in two groups that do two things:
 // Forwarded lists every forward of this window's Hubs (and of the other
@@ -251,6 +252,8 @@ function objectCommands(refs: readonly ObjectRef[]): MenuEntry[] {
 }
 
 export function ForwardsPanel() {
+  const window = useWindow();
+
   // The Listening group's machine: the pane's, or one it is pinned to.
   const scope = usePanelScope(FORWARDS_PANEL);
   const machineId = scope.m;
@@ -824,7 +827,7 @@ export function ForwardsPanel() {
         data-testid="ports-new"
         // Escape on the machine's button closes the row, as in its fields.
         onKeyDown={(e) => {
-          if (e.key !== 'Escape' || e.defaultPrevented || e.target instanceof HTMLInputElement) return;
+          if (e.key !== 'Escape' || e.defaultPrevented || isTag(e.target, 'input')) return;
           e.preventDefault();
           e.stopPropagation();
           stopAdding();

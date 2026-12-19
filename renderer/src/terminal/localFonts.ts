@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // The monospace fonts installed on the computer that shows the page, for the
 // font picker of the settings. Chromium (also the desktop app) lists the
 // computer's fonts with the Local Font Access API, after the user allows it
@@ -117,7 +118,8 @@ const knownUi = [
 let ctx: CanvasRenderingContext2D | null | undefined;
 
 function canvas(): CanvasRenderingContext2D | null {
-  if (ctx === undefined) ctx = typeof document === 'undefined' ? null : document.createElement('canvas').getContext('2d');
+  if (ctx === undefined)
+    ctx = typeof commandWindow()?.document === 'undefined' ? null : commandWindow()?.document.createElement('canvas').getContext('2d');
   return ctx;
 }
 
@@ -313,7 +315,7 @@ export function pickUiFonts(families: readonly string[], check: (family: string)
 /** Loads the families by name, so that they are measured with their own
  * glyphs. */
 async function loadFamilies(families: readonly string[]) {
-  const fonts = typeof document === 'undefined' ? undefined : document.fonts;
+  const fonts = typeof commandWindow()?.document === 'undefined' ? undefined : commandWindow()?.document.fonts;
   if (!fonts?.load) return;
   await Promise.all(families.map((f) => fonts.load(`${SIZE}px ${quote(f)}`).catch(() => [])));
 }

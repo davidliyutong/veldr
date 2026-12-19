@@ -1,3 +1,4 @@
+import { followWindows, workbenchWindows } from '../window';
 import { useEffect, useState } from 'react';
 
 /** Default maximum backoff delay for startVisiblePolling after failures. */
@@ -5,12 +6,15 @@ export const DEFAULT_MAX_BACKOFF_MS = 60_000;
 
 /** Whether the page is currently visible (returns true in non-DOM environments). */
 export function isPageVisible(): boolean {
-  if (typeof document === 'undefined') return true;
-  if (document.hidden) return false;
-  return document.visibilityState === undefined || document.visibilityState === 'visible';
+  const windows = workbenchWindows();
+  return (
+    !windows.length ||
+    windows.some(({ document: d }) => !d?.hidden && (d?.visibilityState === undefined || d.visibilityState === 'visible'))
+  );
 }
 
 // @state visible-scheduling | Window visibility and subscriber | Page hidden, listener removed or task stopped | Resume a visible owner without overlapping a pending poll | Stop timers and release the last document listener | Browser window
+let stopVisibility: (() => void) | undefined;
 const visListeners = new Set<(visible: boolean) => void>();
 
 function handleVisibilityChange() {
@@ -21,13 +25,23 @@ function handleVisibilityChange() {
 /** Subscribes to page visibility transitions; attaches a single shared
  * document visibilitychange listener only while subscribers exist. */
 export function onVisibilityChange(fn: (visible: boolean) => void): () => void {
-  if (typeof document === 'undefined') return () => {};
-  if (visListeners.size === 0) document.addEventListener('visibilitychange', handleVisibilityChange);
+  if (!visListeners.size)
+    stopVisibility = followWindows((owner) => {
+      owner.document?.addEventListener('visibilitychange', handleVisibilityChange);
+      if (visListeners.size) handleVisibilityChange();
+      return () => {
+        owner.document?.removeEventListener('visibilitychange', handleVisibilityChange);
+        if (visListeners.size) handleVisibilityChange();
+      };
+    });
   const listener = (visible: boolean) => fn(visible);
   visListeners.add(listener);
   return () => {
     visListeners.delete(listener);
-    if (visListeners.size === 0) document.removeEventListener('visibilitychange', handleVisibilityChange);
+    if (!visListeners.size) {
+      stopVisibility?.();
+      stopVisibility = undefined;
+    }
   };
 }
 

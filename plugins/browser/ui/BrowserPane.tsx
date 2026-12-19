@@ -1,3 +1,4 @@
+import { commandWindow, useWindow } from '@workspace/ui/window';
 // The browser pane ({view: {plugin: 'browser', kind: 'page', ...}}):
 //   - Dev page: { plugin: 'browser', kind: 'page', id, url, m?, port?, profile? }
 //   - Web App:  { plugin: 'browser', kind: 'page', id, app, profile? }
@@ -122,7 +123,7 @@ const DEFAULT_PROFILE = ':default';
 /** Fields of a dev page view that say where its page is. */
 type DevFields = { url?: string; m?: string; port?: number; title?: string; profile?: string; app?: string };
 
-const outside = (url: string) => void window.open(url, '_blank', 'noopener,noreferrer');
+const outside = (url: string) => void commandWindow().open(url, '_blank', 'noopener,noreferrer');
 
 /** The port of a loopback address, else undefined. */
 function loopbackPort(url: string): number | undefined {
@@ -131,6 +132,8 @@ function loopbackPort(url: string): number | undefined {
 }
 
 export function BrowserPane({ m, pane, view, shown }: PaneViewProps) {
+  const document = useWindow()?.document;
+
   const appId = typeof view.app === 'string' && view.app ? view.app : undefined;
   const appTab = isAppView(view);
   const viewUrl = typeof view.url === 'string' ? view.url : '';

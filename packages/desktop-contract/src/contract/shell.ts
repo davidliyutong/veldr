@@ -28,7 +28,8 @@ type EventMethod<K extends EventEndpointName> =
 
 /** Secondary standalone tab windows managed by the desktop shell. */
 export interface DesktopWindows {
-  openTab: CallMethod<'windows.openTab'>;
+  auxiliary?(token: string): DetachedDesktopShell;
+  openTab?: CallMethod<'windows.openTab'>;
   dock: CallMethod<'windows.dock'>;
   isOverMain(screenX: number, screenY: number): Promise<EndpointResult<'windows.isOverMain'>>;
   onPresence?: EventMethod<'presence.state'>;
@@ -190,7 +191,7 @@ export interface DesktopShell {
   haptic?: SendMethod<'haptics.tick'>;
 }
 
-/** Narrow per-window bridge exposed to detached tab windows (least privilege:
+/** The opener's bridge for targeting a single child (
  * omits main-window-only privacy, titlebar, vault biometric, notifications,
  * metrics, opened-folder queue, profile partition deletion and hubs
  * management). Menu restrictions apply only to the sending window. */
@@ -201,7 +202,6 @@ export type DetachedDesktopShell = Pick<
   | 'onCommand'
   | 'setDisabledCommands'
   | 'pathForFile'
-  | 'setUnsaved'
   | 'onCloseRequest'
   | 'answerClose'
   | 'windows'

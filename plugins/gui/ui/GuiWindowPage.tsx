@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Eye } from 'lucide-react';
 
@@ -19,6 +20,9 @@ const wantsStats = () => location.hash === '#stats';
 
 /** The page of a browser window that shows one program window. */
 export function GuiWindowPage({ m, id }: { m: string; id: number }) {
+  const window = useWindow();
+  const document = window?.document;
+
   const host = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<SessionStatus>('connecting');
   const [blocked, setBlocked] = useState<GuiWindow[]>([]);

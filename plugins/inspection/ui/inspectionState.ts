@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 import { isLive } from '@workspace/terminal/protocol';
 import { workingCopies } from '@host/documents';
 import { useAccess } from '@host/access';
@@ -95,9 +96,9 @@ export function watchInspectionPanels(machine: string, invalidate: () => void) {
 // including focus leaving a control without moving to another one.
 export function watchInspectionFocus(invalidate: () => void) {
   const events = ['focusin', 'focusout', 'blur', 'focus'] as const;
-  for (const event of events) window.addEventListener(event, invalidate);
+  for (const event of events) commandWindow().addEventListener(event, invalidate);
   return () => {
-    for (const event of events) window.removeEventListener(event, invalidate);
+    for (const event of events) commandWindow().removeEventListener(event, invalidate);
   };
 }
 
@@ -116,16 +117,16 @@ function visibleBounds(element: HTMLElement | null | undefined) {
     rect.height >= 1 &&
     rect.right > 0 &&
     rect.bottom > 0 &&
-    rect.left < window.innerWidth &&
-    rect.top < window.innerHeight
+    rect.left < commandWindow().innerWidth &&
+    rect.top < commandWindow().innerHeight
     ? {
         x: rect.x,
         y: rect.y,
         width: rect.width,
         height: rect.height,
         keyboardFocus:
-          document.hasFocus() &&
-          document.activeElement?.closest('.pane[data-pane],aside.panel[data-panel],section.dock[data-panel]') === element,
+          commandWindow()?.document.hasFocus() &&
+          commandWindow()?.document.activeElement?.closest('.pane[data-pane],aside.panel[data-panel],section.dock[data-panel]') === element,
       }
     : null;
 }
@@ -146,7 +147,8 @@ export function inspectionState(scope: 'fixture' | 'desktop'): BoundWindow | und
   const version = terms.syncedVersion(context.m);
   if (version === undefined || terms.layout(context.m) !== context.layout) return;
   const providers = inspectionProviders(context.m);
-  const interactive = scope === 'desktop' && document.hasFocus() && !document.querySelector('[aria-modal="true"]');
+  const interactive =
+    scope === 'desktop' && commandWindow()?.document.hasFocus() && !commandWindow()?.document.querySelector('[aria-modal="true"]');
   return {
     machine: context.m,
     identity: useAccess.getState(),
@@ -190,19 +192,19 @@ export function inspectionState(scope: 'fixture' | 'desktop'): BoundWindow | und
     },
     measurePanel(place, id) {
       const selector = place === 'right' ? 'aside.panel[data-panel]' : 'section.dock[data-panel]';
-      const candidates = [...document.querySelectorAll<HTMLElement>(selector)].filter((el) => el.dataset.panel === id);
+      const candidates = [...commandWindow()?.document.querySelectorAll<HTMLElement>(selector)].filter((el) => el.dataset.panel === id);
       return candidates.length === 1 ? visibleBounds(candidates[0]) : null;
     },
     measure(workspace, keys) {
       const visible = new Map<string, HTMLElement | null>();
-      for (const el of document.querySelectorAll<HTMLElement>('.pane[data-pane]')) {
+      for (const el of commandWindow()?.document.querySelectorAll<HTMLElement>('.pane[data-pane]')) {
         const key = el.dataset.pane;
         if (!key || el.dataset.m !== context.m || el.dataset.ws !== workspace || el.inert || el.hidden) continue;
         visible.set(key, visible.has(key) ? null : el);
       }
       return {
-        width: window.innerWidth,
-        height: window.innerHeight,
+        width: commandWindow().innerWidth,
+        height: commandWindow().innerHeight,
         panes: keys.map((key) => {
           const element = key ? visible.get(key) : null;
           return visibleBounds(element);

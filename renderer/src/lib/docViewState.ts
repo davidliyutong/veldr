@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Where a document's view was left (how far it was scrolled, a PDF's page
 // and zoom, an editor's cursor), for it to be shown the same way again. Two
 // tiers, both bounded LRUs of createViewScrollStore (lib/viewScroll.ts):
@@ -146,13 +147,13 @@ export function createDocViewStateStore(options: DocViewStateStoreOptions = {}):
   if (options.attachLifecycle !== false && typeof globalThis.addEventListener === 'function') {
     const onPageHide = () => tier2.flush();
     const onVisibility = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') tier2.flush();
+      if (typeof commandWindow()?.document !== 'undefined' && commandWindow()?.document.visibilityState === 'hidden') tier2.flush();
     };
     globalThis.addEventListener('pagehide', onPageHide);
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
+    if (typeof commandWindow()?.document !== 'undefined') commandWindow()?.document.addEventListener('visibilitychange', onVisibility);
     detachLifecycle = () => {
       globalThis.removeEventListener('pagehide', onPageHide);
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
+      if (typeof commandWindow()?.document !== 'undefined') commandWindow()?.document.removeEventListener('visibilitychange', onVisibility);
     };
   }
 

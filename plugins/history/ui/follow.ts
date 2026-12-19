@@ -1,3 +1,4 @@
+import { isPageVisible, onVisibilityChange } from '@workspace/ui/scheduler';
 // @state history-preludes | Window, machine, terminal address and snapshot identity | program replacement, list refresh or connection change | keep shown bytes until a fresh list decides | clear on capture disablement, plugin disposal or explicit removal | Terminal scrollback before the running shell
 // @state-input history-snapshots | Captures rotate or move between generations
 // @state-input plugin-activation | Deactivation ends all requests and drops the displayed bytes
@@ -182,7 +183,7 @@ const watched = new Map<string, Watched | Paused>();
 let starts = 0;
 let stopFollowing: (() => void) | undefined;
 
-const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+const hidden = () => !isPageVisible();
 
 /** Codes of failures a later try may not have: the machine away or busy,
  * the network, a reply not understood, the hub's own failure. */
@@ -508,11 +509,11 @@ export function startHistory(): () => void {
   if (starts++ === 0) {
     const offTerms = useTerms.subscribe((s, prev) => s.machines !== prev.machines && sync());
     const offSettings = useSettings.subscribe((s, prev) => s.values !== prev.values && sync());
-    document.addEventListener('visibilitychange', visibility);
+    const offVisibility = onVisibilityChange(visibility);
     stopFollowing = () => {
       offTerms();
       offSettings();
-      document.removeEventListener('visibilitychange', visibility);
+      offVisibility();
       for (const m of [...watched.keys()]) forget(m);
     };
     sync();

@@ -1,3 +1,4 @@
+import { isHtmlElement, isDomNode, useWindow } from '../window';
 // A popover: a float anchored to an element (the button that opened it) or
 // to a point (where the pointer was), the base of the kit's dropdowns,
 // inline forms, hover cards and menus (docs/features/52-ui-components.md).
@@ -143,14 +144,6 @@ export function Popover(props: PopoverProps) {
   return <Presence value={props.open}>{() => <Box {...props} />}</Presence>;
 }
 
-/** A point's popover is placed by the point and closes when the page
- * scrolls (the body holds it), or what its trigger is in. */
-const BODY: RefObject<Element | null> = {
-  get current() {
-    return typeof document === 'undefined' ? null : document.body;
-  },
-};
-
 type FocusManager = NonNullable<ReturnType<typeof useFocusManager>>;
 
 /** Hands the focus manager of the FocusScope it is in to its owner. */
@@ -177,6 +170,9 @@ function Box({
   open: _open,
   ...data
 }: PopoverProps) {
+  const document = useWindow()?.document;
+  const body = useRef(document?.body ?? null);
+
   const point = isPoint(anchor) ? anchor : undefined;
   const element = point ? undefined : (anchor as RefObject<Element | null>);
   const triggerRef = trigger ?? element;
@@ -223,7 +219,7 @@ function Box({
     placement: side,
     updatePosition,
   } = useOverlayPosition({
-    targetRef: point ? (trigger ?? BODY) : placedAt!,
+    targetRef: point ? (trigger ?? body) : placedAt!,
     overlayRef: box,
     placement,
     offset: point && !point.width && !point.height ? 0 : GAP,
@@ -253,7 +249,7 @@ function Box({
   const leave = (dir: 1 | -1) => {
     const from = triggerRef?.current;
     const to = from && box.current ? (dir > 0 ? tabbableAfter(from, box.current) : from) : undefined;
-    if (to instanceof HTMLElement) to.focus({ preventScroll: true });
+    if (isHtmlElement(to)) to.focus({ preventScroll: true });
     close('blur');
   };
 
@@ -301,7 +297,7 @@ function Box({
         // where it is once the commit that moved it is over: an overlay
         // opened from it whose control has autoFocus takes the keyboard
         // before it registers as opened from it.
-        if (!(e.relatedTarget instanceof Node)) return;
+        if (!isDomNode(e.relatedTarget)) return;
         queueMicrotask(() => {
           const at = document.activeElement;
           if (at && at !== document.body && !overlay.contains(at)) close('blur');

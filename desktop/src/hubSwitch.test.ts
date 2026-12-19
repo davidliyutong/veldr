@@ -1,7 +1,3 @@
-// Switching the main window to another hub asks the pages of the windows it
-// replaces about their unsaved changes first: a page that stays cancels the
-// switch and every window stays, still usable; once every page lets go the
-// windows are replaced.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { closeGuard, type CloseGuard } from './closeGuard';
@@ -27,7 +23,7 @@ function shell(windows: ReturnType<typeof fakeWindow>[]) {
   const switcher = hubSwitch({
     canSwitch: () => state.canSwitch,
     current: () => state.hub,
-    guards: () => windows.filter((w) => w.alive).map((w) => w.guard),
+    guard: () => windows.find((w) => w.alive && w.name === 'main')?.guard,
     replace: (hubId) => {
       state.replaced.push(hubId);
       for (const w of windows) w.alive = false;
@@ -73,24 +69,6 @@ test('cancelling a switch in a window with unsaved edits keeps every window and 
   assert.deepEqual(state.replaced, ['hub-b']);
   assert.equal(state.hub, 'hub-b');
   assert.deepEqual(main.closed, [], 'replaced, not closed by the question');
-});
-
-test('every page with unsaved edits must let go, one at a time; a detached window that stays cancels it', async () => {
-  const main = fakeWindow('main', 1);
-  const detached = fakeWindow('detached', 2);
-  const { state, switcher } = shell([main, detached]);
-  const req = switcher.request('hub-b');
-  await turn();
-  const first = main.asked.length ? main : detached;
-  const second = first === main ? detached : main;
-  assert.deepEqual(second.asked, [], 'one question at a time');
-  first.guard.answer('close');
-  await turn();
-  assert.deepEqual(second.asked, ['switch']);
-  second.guard.answer('stay');
-  assert.equal(await req, false);
-  assert.deepEqual(state.replaced, []);
-  assert.ok(main.alive && detached.alive);
 });
 
 test('without unsaved edits the switch happens at once; the same hub is no switch', async () => {

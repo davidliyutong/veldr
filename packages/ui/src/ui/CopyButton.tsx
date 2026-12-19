@@ -1,3 +1,4 @@
+import { useWindow } from '../window';
 // A button that copies a text, showing a check for a moment once it did:
 // an IconButton, or with withText a button with its name. It sits beside
 // the text it copies (a row, a code block, a field), so it is always of the
@@ -27,6 +28,8 @@ export function CopyButton({
    * none: it is styled through a data-* attribute. */
   className?: string;
 } & Data) {
+  const window = useWindow();
+
   const [done, setDone] = useState(false);
   useEffect(() => {
     if (!done) return;

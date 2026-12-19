@@ -96,7 +96,7 @@ function workspaceCwdOf(layout: L.Layout, address: string): string | undefined {
   return typeof cwd === 'string' && cwd ? cwd : undefined;
 }
 
-type CloseOwner = number | 'detached' | 'label';
+type CloseOwner = number | 'label';
 type Closing = { value: string; current: () => boolean } & (
   { kind: 'waiting'; owner: CloseOwner; timer: ReturnType<typeof setTimeout> } | { kind: 'ending' | 'failed' }
 );
@@ -751,9 +751,9 @@ export class TermModel {
     return now.foreground === undefined || now.foreground === now.pid || now.foreground === then.foreground;
   }
 
-  /** A local close belongs to its undo group, or to a departing window.
+  /** A local close belongs to its undo group.
    * No other client should act on it before the pane removal commits. */
-  async closeLater(m: string, address: string, deadline: number, owner: number | 'detached'): Promise<string | undefined> {
+  async closeLater(m: string, address: string, deadline: number, owner: number): Promise<void> {
     const key = m + '\n' + address;
     const pending = this.watchClosing(m, address, String(deadline), owner);
     if (!pending) return;
@@ -762,15 +762,8 @@ export class TermModel {
     if (this.session(m)?.writing) await this.whenWritten(m);
     if (this.closing.get(key) !== pending) return;
     if (!this.canEnd(m, address, pending)) return this.unwatch(key);
-    try {
-      await this.labelClose(m, address, pending.value);
-    } catch {
-      // A departing window cannot keep its timer. Resolve the fallback here
-      // while the originating program and layout can still be checked.
-      if (owner !== 'detached' || this.closing.get(key) !== pending || !this.canEnd(m, address, pending)) return;
-      this.unwatch(key);
-      if (!(await this.kill(m, address)) && this.canEnd(m, address, pending)) return address;
-    }
+    // The local undo timer remains responsible if publishing the label fails.
+    await this.labelClose(m, address, pending.value).catch(() => {});
   }
 
   extendClose(m: string, address: string, deadline: number, group: number) {

@@ -1,3 +1,4 @@
+import { useWindow } from '../window';
 // A dialog over the window, the frame every modal uses: a title, a close
 // button, Escape, a press on the backdrop and Close (Close Pane, Close Tab)
 // all cancel it, and the keyboard goes back where it was. It is the overlay
@@ -33,6 +34,8 @@ interface DialogProps {
 }
 
 export function Dialog({ onCancel, ...rest }: DialogProps & Data) {
+  const document = useWindow()?.document;
+
   const overlay = useOverlay<HTMLDivElement>({ layer: 'dialog', onClose: () => onCancel() });
   return createPortal(
     <div
@@ -57,6 +60,8 @@ export function Dialog({ onCancel, ...rest }: DialogProps & Data) {
 const TAB_STOPS = { tabbable: true, wrap: true } as const;
 
 function Frame({ title, onCancel, onSubmit, className, head, closeLabel, children, ...data }: DialogProps & Data) {
+  const document = useWindow()?.document;
+
   const modalRef = useRef<HTMLElement | null>(null);
   const focus = useFocusManager();
   // The first field of the body takes the keyboard (else the head's

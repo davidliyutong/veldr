@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // The places dictation writes to, of every kind: chat composers
 // (conversation/aiHooks.ts), terminals (terminal/aiHooks.ts) and editors
 // (editorDictation.ts), each registered by what shows it. The target of a
@@ -32,7 +33,7 @@ export function dictationCandidates(): Candidate[] {
   for (const tm of Object.values(useTerminalAiHooks.getState().targets)) {
     out.push({ kind: 'terminal', id: tm.id, label: tm.label, el: tm.el, focusedAt: tm.focusedAt });
   }
-  const active = typeof document === 'undefined' ? null : document.activeElement;
+  const active = typeof commandWindow()?.document === 'undefined' ? null : commandWindow()?.document.activeElement;
   for (const e of Object.values(useEditorDictationTargets.getState().targets)) {
     if (e.readOnly()) continue;
     const focused = !!active && !!e.el?.contains(active);
@@ -48,8 +49,8 @@ const info = (c: Candidate): DictationTargetInfo => ({ kind: c.kind, id: c.id, l
  * within a kind the one registered last). */
 export function resolveActiveDictationTarget(): DictationTargetInfo | undefined {
   const candidates = dictationCandidates();
-  const active = typeof document === 'undefined' ? null : document.activeElement;
-  if (active && active !== document.body) {
+  const active = typeof commandWindow()?.document === 'undefined' ? null : commandWindow()?.document.activeElement;
+  if (active && active !== commandWindow()?.document.body) {
     const focused = candidates.find((c) => c.el && (c.el === active || c.el.contains(active)));
     if (focused) return info(focused);
   }

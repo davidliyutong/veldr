@@ -1,6 +1,7 @@
 // @state machine-list | Hub and connected window | full list, replacement or individual update | reconcile selection against visible machines | forget absent targets only on authoritative updates | Hub machine stream
 // @state-input machine-catalog | Saved changes reach windows through the hub machine stream
 import { create } from 'zustand';
+import { mainWindow, windowStore } from '@workspace/ui/window';
 import type { MachineState } from '../lib/machine';
 import { storage } from '@workspace/client-core/brand';
 import { setToastDismiss, setToastSink, type KitToastKind } from '@workspace/ui/toast';
@@ -143,6 +144,17 @@ export const DOCK_HEIGHT = { def: 240, min: 120, max: 1200 };
  * panes. Every panel can be in either; plugins do not choose. */
 export type PanelPlace = 'right' | 'bottom';
 
+type PaletteMode = 'commands' | 'workspaces';
+export const useWindowUI = windowStore((owner) =>
+  create<{ mode?: PaletteMode; zoomed?: PaneRef; setZoomed(z?: PaneRef): void }>((set) => ({
+    zoomed: owner === mainWindow() ? loadZoomed() : undefined,
+    setZoomed(zoomed) {
+      if (owner === mainWindow()) savePref('zoomed', zoomed ?? null);
+      set({ zoomed });
+    },
+  })),
+);
+
 export interface UIState {
   connected: boolean;
   order: string[];
@@ -155,11 +167,8 @@ export interface UIState {
   machineId?: string;
   /** The workspace the machine's layout selects. */
   workspaceId?: string;
-  /** A pane shown alone in its tab, per browser. */
-  zoomed?: PaneRef;
 
   sidebarOpen: boolean;
-  palette?: 'commands' | 'workspaces';
   /** The settings tab when open: its page and scope (a machine's id, or
    * none for the user's settings), and whether it is the tab shown. */
   settingsTab?: SettingsTab;
@@ -205,7 +214,7 @@ export interface UIState {
   setWorkspace(ws: string | undefined): void;
   setZoomed(z: PaneRef | undefined): void;
   toggleSidebar(): void;
-  setPalette(p: UIState['palette']): void;
+  setPalette(p: PaletteMode | undefined): void;
   /** Opens a destination or restores a closed tab. False closes the tab. */
   openSettings(view: SettingsIntent): void;
   /** Shows the open settings tab (true), or the layout's selected tab again
@@ -424,9 +433,6 @@ export const useStore = create<UIState>((set, get) => ({
   panelPlaces: placesAtLoad,
   lastPlace: shownAtLoad.dock && !shownAtLoad.panel ? 'bottom' : 'right',
   panelScopes: loadPanelScopes(),
-  // The pane shown alone in its tab comes back with the page (a pane that
-  // is gone by then is no longer zoomed: Workspace.tsx).
-  zoomed: loadZoomed(),
   hiddenStatusWidgets: loadIds('hiddenStatusWidgets'),
   railOrder: loadIds('railOrder'),
   hiddenRailPanels: loadIds('hiddenRailPanels'),
@@ -488,16 +494,13 @@ export const useStore = create<UIState>((set, get) => ({
   setWorkspace: (workspaceId) => {
     if (get().workspaceId !== workspaceId) set({ workspaceId });
   },
-  setZoomed: (zoomed) => {
-    savePref('zoomed', zoomed ?? null);
-    set({ zoomed });
-  },
+  setZoomed: (zoomed) => useWindowUI.getState().setZoomed(zoomed),
   toggleSidebar: () => {
     const v = !get().sidebarOpen;
     savePref('sidebarOpen', v);
     set({ sidebarOpen: v });
   },
-  setPalette: (palette) => set({ palette }),
+  setPalette: (mode) => useWindowUI.setState({ mode }),
   settingsTab: loadSettingsTab(),
   openSettings: (view) => {
     const cur = get().settingsTab;

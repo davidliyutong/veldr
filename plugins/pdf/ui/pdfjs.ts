@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // pdf.js (pdfjs-dist, Apache-2.0), loaded with the first PDF a pane shows:
 // the library, its viewer components and their stylesheet are a chunk of
 // their own. Its worker and the data it fetches while it reads a file
@@ -58,7 +59,7 @@ const argsOf = (el: Element): Record<string, unknown> => {
  * language (its own localization would fetch Fluent files): pdf.js's L10n
  * interface, as much of it as they use. */
 export const pdfL10n = {
-  getLanguage: () => document.documentElement.lang || 'en',
+  getLanguage: () => commandWindow()?.document.documentElement.lang || 'en',
   getDirection: () => 'ltr',
   async get(id: string, args: Record<string, unknown> | null = null): Promise<string> {
     return text(id, args ?? {}) ?? '';
@@ -94,7 +95,7 @@ function text(id: string, args: Record<string, unknown>): string | undefined {
       return t('pdf.showComment');
     case 'pdfjs-annotation-date-time-string': {
       const d = typeof args.dateObj === 'number' ? new Date(args.dateObj) : undefined;
-      return d ? d.toLocaleString(document.documentElement.lang || undefined) : '';
+      return d ? d.toLocaleString(commandWindow()?.document.documentElement.lang || undefined) : '';
     }
   }
   return undefined;

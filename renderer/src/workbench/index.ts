@@ -52,7 +52,7 @@ export {
   viewKey,
 } from '../core/layout';
 export { DragClass } from '@workspace/ui/dragClass';
-export { confirmUnsaved, dropEdit, warnOnUnload } from './unsaved';
+export { confirmUnsaved, warnOnUnload } from './unsaved';
 export { answerClose, followDesktopClose } from './quitGuard';
 export { canGo, go, noteFocus, recentPanes, recentSpots, type Place, type Spot } from '../core/paneHistory';
 export { moveToSidebar, openPanelInPane, panelOfView, showPanel, startPanelDrag } from './panelPanes';

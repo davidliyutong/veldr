@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Notification sounds for agents, played in the page. Two short chimes are synthesized with
 // the Web Audio API, so there are no audio files: "request" when an agent
 // needs input, "done" when it finished.
@@ -61,7 +62,8 @@ let ctx: AudioContext | undefined;
 
 function audio(): AudioContext | undefined {
   if (!ctx) {
-    const C = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    const C =
+      commandWindow().AudioContext ?? (commandWindow() as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!C) return undefined;
     ctx = new C();
   }

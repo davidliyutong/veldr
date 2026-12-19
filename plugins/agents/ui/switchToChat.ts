@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // @state cli-to-chat | Window, machine, terminal, program and confirmed session | connection change, new foreground, remount or provider retirement | request a fresh transfer | release the claim without retrying keystrokes | Terminal detection and chat import service
 // @state-input write-context | A reconnect invalidates pending transfers
 // @state-input terminal-layout | Connection replacement retires pending confirmations and delayed input
@@ -86,7 +87,7 @@ function until(pred: () => boolean, ms: number, signal?: AbortSignal): Promise<b
     const finish = (ok: boolean) => {
       if (done) return;
       done = true;
-      window.clearTimeout(timer);
+      commandWindow().clearTimeout(timer);
       unsub();
       signal?.removeEventListener('abort', onAbort);
       resolve(ok);
@@ -96,7 +97,7 @@ function until(pred: () => boolean, ms: number, signal?: AbortSignal): Promise<b
       if (pred()) finish(true);
     });
     signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = window.setTimeout(() => finish(pred()), ms);
+    const timer = commandWindow().setTimeout(() => finish(pred()), ms);
   });
 }
 
@@ -107,12 +108,12 @@ function pause(ms: number, signal?: AbortSignal): Promise<void> {
     const finish = () => {
       if (done) return;
       done = true;
-      window.clearTimeout(timer);
+      commandWindow().clearTimeout(timer);
       signal?.removeEventListener('abort', finish);
       resolve();
     };
     signal?.addEventListener('abort', finish, { once: true });
-    const timer = window.setTimeout(finish, ms);
+    const timer = commandWindow().setTimeout(finish, ms);
   });
 }
 

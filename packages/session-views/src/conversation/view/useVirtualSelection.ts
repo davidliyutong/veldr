@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // Virtualized timeline windowing, scroll-anchor persistence/restore, drag-selection pinning, and paging hook.
 import {
   startTransition,
@@ -52,6 +53,9 @@ export function useVirtualSelection({
   listRef: RefObject<HTMLDivElement | null>;
   onReset: () => void;
 }) {
+  const window = useWindow();
+  const document = window?.document;
+
   const initialSaved = getSavedScroll(source.id);
   const atEnd = useRef(initialSaved ? initialSaved.atEnd : true);
   /** Saved scroll position being actively re-applied during mount / unhide layout shifts. */

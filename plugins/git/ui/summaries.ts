@@ -1,3 +1,5 @@
+import { followWindows } from '@workspace/ui/window';
+import { isPageVisible as visible, onVisibilityChange } from '@workspace/ui/scheduler';
 // The changes counted of the repositories the file explorer shows only as
 // collapsed rows (follow.ts chooses them): read with the machine's
 // summaries, MAX_SUMMARY_BATCH repositories a request, one request at a
@@ -41,8 +43,6 @@ const unsupportedListeners = new Set<() => void>();
 let timer: ReturnType<typeof setTimeout> | undefined;
 let running: AbortController | undefined;
 let again = false;
-
-const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible';
 
 /** Whether machine m's agent counts changes (not known otherwise). */
 export function summariesSupported(m: string): boolean {
@@ -221,29 +221,29 @@ export function followSummaryActivity(ctx: PluginContext) {
     }),
   );
 
-  if (typeof document !== 'undefined') {
-    const show = () => {
-      if (visible()) scheduleNext();
-    };
-    document.addEventListener('visibilitychange', show);
-    ctx.onDeactivate(() => document.removeEventListener('visibilitychange', show));
-  }
-  if (typeof window !== 'undefined') {
-    const focus = () => {
-      if (!visible() || !want.m || !want.repos.length) return;
-      const now = Date.now();
-      let hit = false;
-      for (const r of want.repos) {
-        const k = repoKey(want.m, r);
-        const at = asked.get(k);
-        if (at !== undefined && now - at >= 5_000) {
-          asked.delete(k);
-          hit = true;
+  ctx.onDeactivate(
+    onVisibilityChange((shown) => {
+      if (shown) scheduleNext();
+    }),
+  );
+  ctx.onDeactivate(
+    followWindows((owner) => {
+      const focus = () => {
+        if (!visible() || !want.m || !want.repos.length) return;
+        const now = Date.now();
+        let hit = false;
+        for (const r of want.repos) {
+          const k = repoKey(want.m, r);
+          const at = asked.get(k);
+          if (at !== undefined && now - at >= 5_000) {
+            asked.delete(k);
+            hit = true;
+          }
         }
-      }
-      if (hit) schedule(NUDGE_MS);
-    };
-    window.addEventListener('focus', focus);
-    ctx.onDeactivate(() => window.removeEventListener('focus', focus));
-  }
+        if (hit) schedule(NUDGE_MS);
+      };
+      owner.addEventListener('focus', focus);
+      return () => owner.removeEventListener('focus', focus);
+    }),
+  );
 }

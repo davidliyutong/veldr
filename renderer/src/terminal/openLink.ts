@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Opening what a pane's output names (links.ts): media in a preview pane and
 // code files in a VS Code pane, beside the terminal or in one its workspace
 // has; web addresses in a browser pane or outside the app. A document's web
@@ -19,7 +20,7 @@ export function openWebLink(href: string, m: string, opts: { ask?: boolean } = {
   if (url === undefined) return;
   if (tryOpenWebLink(url, m, opts)) return;
   // No referrer: the UI's address is nothing for the site to know.
-  window.open(url, '_blank', 'noopener,noreferrer');
+  commandWindow().open(url, '_blank', 'noopener,noreferrer');
 }
 
 /** Opens a URL in a new tab, or a path (Cmd/Ctrl+click): a folder in the

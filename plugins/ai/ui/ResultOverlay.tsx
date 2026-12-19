@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // The floating card of Quick Explain and Translate results, drawn over the
 // page (a portal to the body, opaque under window materials) beside what
 // it is about: below the selection's end in an editor or a chat message's
@@ -36,6 +37,8 @@ import { resultIsMarkdown, useAi, type OverlayState } from './state';
 import { fixedInSettings, openTaskSettings, sourceLabel } from './api';
 
 export function ResultOverlay() {
+  const document = useWindow()?.document;
+
   const overlay = useAi((s) => s.overlay);
   if (typeof document === 'undefined') return null;
   return <Presence value={overlay}>{(o) => <ResultCard overlay={o} />}</Presence>;
@@ -105,6 +108,8 @@ function renderOverlayBody(overlay: OverlayState, plain: boolean) {
 }
 
 function ResultCard({ overlay }: { overlay: OverlayState }) {
+  const document = useWindow()?.document;
+
   const setTranslateLanguage = useAi((s) => s.setTranslateLanguage);
   const cancelOverlay = useAi((s) => s.cancelOverlay);
   const closeOverlay = useAi((s) => s.closeOverlay);

@@ -1,7 +1,7 @@
 import * as L from '../core/layout';
 import { terms } from '../state/terms';
 import { captureNavigation, captureWrite } from '../state/writeContext';
-import { detachedRecordForPane, getDetachedCurrent, isDetachedWindow, thisWindowId } from './detachedWindow';
+import { detachedRecordForPane, getDetachedCurrent, portalFor } from './detachedWindow';
 
 // A cached layout may still be visible after a disconnect. Reusing a machine
 // id or terminal address cannot transfer a pending action to the new session.
@@ -22,6 +22,8 @@ export function captureLayoutWrite(m: string) {
 // and moving it to another window changes who can review its edits.
 export function captureView(m: string, pane: string) {
   const current = captureLayout(m);
+  const target = portalFor();
+  const owner = target?.winId;
   const read = () => {
     const layout = terms.layout(m);
     const at = layout && L.locate(layout, pane);
@@ -29,16 +31,16 @@ export function captureView(m: string, pane: string) {
     const ws = layout.workspaces[at.workspace];
     const leaf = L.leafOf(ws.tabs[at.tab].root, pane);
     if (!leaf || !L.isPluginLeaf(leaf)) return;
-    if (isDetachedWindow()) {
-      const tab = getDetachedCurrent();
+    if (target) {
+      const tab = getDetachedCurrent(target.target);
       if (tab?.m !== m || tab.wsId !== ws.id || tab.tabIndex !== at.tab) return;
     }
-    return { view: leaf.view, owner: detachedRecordForPane(m, pane)?.winId ?? thisWindowId };
+    return { view: leaf.view, owner: detachedRecordForPane(m, pane)?.winId };
   };
   const original = read();
   return {
     pane,
-    local: original?.owner === thisWindowId,
+    local: original?.owner === owner,
     current() {
       if (!original || !current()) return false;
       const now = read();
@@ -49,11 +51,11 @@ export function captureView(m: string, pane: string) {
 
 export function captureTab(m: string, ws: string, tab: L.Tab) {
   const current = captureLayout(m);
-  const matches = L.capturePanes(L.tabPanes(tab));
+  const matches = L.captureTabInstance(tab);
   return (): number | undefined => {
     if (!current()) return;
     const tabs = terms.layout(m)?.workspaces.find((w) => w.id === ws)?.tabs;
-    const index = tabs?.findIndex((t) => matches(L.tabPanes(t)));
+    const index = tabs?.findIndex(matches);
     return index !== undefined && index >= 0 ? index : undefined;
   };
 }

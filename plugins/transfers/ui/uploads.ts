@@ -448,12 +448,18 @@ export function uploadFiles(m: string, files: readonly UploadSource[], dir?: str
   );
 }
 
+// Some placed uploads carry only display metadata. A dropped File
+// may come from the auxiliary document that received the drop.
+function hasUploadBody(f: PlacedUpload['files'][number]): f is UploadSource {
+  return ('slice' in f && typeof f.slice === 'function') || isRemoteFile(f as UploadSource);
+}
+
 export function uploadPlaced(m: string, items: PlacedUpload[]) {
   return queue(
     m,
     items,
     (it) => ({ name: it.name, size: it.files.reduce((n, f) => n + f.size, 0), dir: it.dir }),
-    (it) => it.files.filter((f): f is UploadSource => f instanceof Blob || isRemoteFile(f as UploadSource)),
+    (it) => it.files.filter(hasUploadBody),
     runPlaced,
   );
 }
@@ -487,7 +493,7 @@ async function runPlaced(id: string, it: PlacedUpload, resumeFrom?: PlacedResume
     const base = done;
     const resumed = k === startIndex ? resumeFrom : undefined;
     const source = f as UploadSource;
-    const hasBody = source instanceof Blob || isRemoteFile(source);
+    const hasBody = hasUploadBody(f);
     const lease = resumed?.lease ?? startLease(leaseBase, hasBody ? source : undefined);
     l.lease = lease;
     let fileSent = resumed ? Math.max(0, x.sent - base) : 0;

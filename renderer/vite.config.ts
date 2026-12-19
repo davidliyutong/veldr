@@ -144,21 +144,115 @@ function assets(): Plugin {
   };
 }
 
+// Monaco 0.58.0 keeps its window registry and CSSOM clones private. Expose
+// them in the same modules so the optimizer cannot create a second registry.
+function monacoWindows(): Plugin {
+  return {
+    name: 'monaco-windows',
+    enforce: 'pre',
+    transform(code, id) {
+      const file = id.replaceAll('\\', '/').split('?')[0];
+      if (!file.includes('/monaco-editor/esm/vs/')) return;
+      const requireSymbol = (symbol: string) => {
+        if (!code.includes(symbol)) throw new Error(`Monaco window integration: missing ${symbol} in ${file}`);
+      };
+      if (file.endsWith('/editor/browser/services/abstractCodeEditorService.js')) {
+        // Monaco's global type, paste and undo commands pick the first
+        // focused editor. Each open document can have a focused editor.
+        const loop = 'for (const editor of editors) {';
+        const at = code.indexOf('getFocusedCodeEditor() {');
+        requireSymbol('getFocusedCodeEditor() {');
+        requireSymbol(loop + '\n            if (editor.hasTextFocus())');
+        return {
+          code:
+            `import { getActiveDocument } from '../../../base/browser/dom.js';\n` +
+            code.slice(0, at) +
+            code.slice(at).replace(
+              loop,
+              `const owner = getActiveDocument();
+          ${loop}
+            if (editor.getDomNode()?.ownerDocument !== owner) continue;`,
+            ),
+          map: null,
+        };
+      }
+      if (!file.includes('/vs/base/browser/')) return;
+      if (file.endsWith('/dom.js')) {
+        const binding = 'const { getWindow, getDocument,';
+        requireSymbol(binding);
+        requireSymbol('registerWindow(window) {');
+        // Multiple Electron surfaces can report document.hasFocus() at
+        // once. Also track input delivered within an already focused child.
+        const watch = 'const disposables = new DisposableStore();';
+        const start = code.indexOf('registerWindow(window) {');
+        requireSymbol('let lastFocusedWindowId;');
+        requireSymbol(watch);
+        code =
+          code.slice(0, start) +
+          code.slice(start).replace(
+            watch,
+            `${watch}
+          for (const type of windowInput) disposables.add(addDisposableListener(window,type,()=>lastFocusedWindowId=window.vscodeWindowId,true));`,
+          );
+        code = code.replace(
+          'let lastFocusedWindowId;',
+          `let lastFocusedWindowId;
+          const windowInput=['focusin','pointerdown','keydown','beforeinput','compositionstart','paste','copy','cut'];
+          for (const type of windowInput) mainWindow.addEventListener(type,()=>lastFocusedWindowId=mainWindow.vscodeWindowId,true);`,
+        );
+        return {
+          code: code.replace(binding, 'const { registerWindow, getWindow, getDocument,') + '\nexport { registerWindow };',
+          map: null,
+        };
+      }
+      if (file.endsWith('/domStylesheets.js')) {
+        requireSymbol('const globalStylesheets = new Map()');
+        requireSymbol('function cloneGlobalStyleSheet(globalStylesheet, globalStylesheetClones, targetWindow)');
+        return {
+          code:
+            code +
+            `
+          import { registerWindow } from './dom.js';
+          import { ensureCodeWindow } from './window.js';
+          let nextWindowId = 2;
+          export function attachEditorWindow(target) {
+            ensureCodeWindow(target, nextWindowId++);
+            const store = new DisposableStore();
+            try {
+              store.add(registerWindow(target));
+              for (const [sheet, clones] of globalStylesheets) store.add(cloneGlobalStyleSheet(sheet, clones, target));
+              return store;
+            } catch (error) {
+              store.dispose();
+              throw error;
+            }
+          }
+        `,
+          map: null,
+        };
+      }
+    },
+  };
+}
+
 function transforms(optimizer = false): Plugin[] {
-  return builds.flatMap(({ id, transform, optimize, pre }) =>
-    !transform || (optimizer && !optimize)
-      ? []
-      : [
-          {
-            name: 'plugin-transform-' + id,
-            enforce: pre ? ('pre' as const) : undefined,
-            transform(code: string, path: string) {
-              const result = transform(code, path);
-              return result === null ? null : { code: result, map: null };
+  return [
+    monacoWindows(),
+    ...builds.flatMap(({ id, transform, optimize, pre }) =>
+      !transform || (optimizer && !optimize)
+        ? []
+        : [
+            {
+              name: 'plugin-transform-' + id,
+              enforce: pre ? ('pre' as const) : undefined,
+              transform(code: string, path: string) {
+                const result = transform(code, path);
+                return result === null ? null : { code: result, map: null };
+              },
             },
-          },
-        ],
-  );
+          ],
+    ),
+  ];
 }
 
 // Preloads the terminal emulator WebAssembly binary in index.html so the
@@ -296,6 +390,6 @@ export default defineConfig({
     },
     include: ['src/**/*.test.{ts,tsx}', '../plugins/*/ui/__tests__/**/*.test.{ts,tsx}'],
     setupFiles: ['src/__tests__/setup.ts'],
-    server: uiTestServer(),
+    server: { deps: { inline: [...uiTestServer().deps.inline, /monaco-editor\/esm\/vs\/base\/browser\/(dom|domStylesheets)\.js$/] } },
   },
 });

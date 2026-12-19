@@ -8,7 +8,14 @@
 
 import { afterEach, describe, expect, it } from 'vitest';
 import { EXCALIDRAW_ASSET_PATH } from '../excalidrawAssets';
-import { localeOf, namesCdnFallback, withLocaleStrings, withLocalFontFallback, type LocaleStrings } from '../excalidrawPatch';
+import {
+  withCanvasGestures,
+  localeOf,
+  namesCdnFallback,
+  withLocaleStrings,
+  withLocalFontFallback,
+  type LocaleStrings,
+} from '../excalidrawPatch';
 import { EXCALIDRAW_ZH_CN } from '../i18n/excalidraw.zh-CN';
 
 // Node's modules by names TypeScript does not resolve here (the web project
@@ -45,6 +52,13 @@ let tmp: string | undefined;
 afterEach(() => {
   if (tmp) rmSync(tmp, { recursive: true, force: true });
   tmp = undefined;
+});
+
+it.each(BUILDS)('attaches and removes drag listeners on the canvas window (%s)', (build) => {
+  const code = readFileSync(new URL(`${build}/index.js`, DIST), 'utf8');
+  const patched = withCanvasGestures(code);
+  expect(patched).toContain('this.interactiveCanvas.ownerDocument.defaultView.addEventListener("pointermove"');
+  expect(patched).toMatch(/this\.interactiveCanvas\.ownerDocument\.defaultView\.removeEventListener\(\s*"pointerup"/);
 });
 
 describe("Excalidraw's fonts", () => {

@@ -63,6 +63,7 @@
     "./notifyHistory": "./src/ui/notifyHistory.ts",
     "./objectTransfer": "./src/ui/objectTransfer.ts",
     "./options": "./src/ui/options.ts",
+    "./window": "./src/window.ts",
     "./overlay": "./src/ui/overlay.ts",
     "./presence": "./src/ui/presence.tsx",
     "./rowSize": "./src/ui/rowSize.ts",

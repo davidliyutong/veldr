@@ -1,3 +1,5 @@
+import { mainWindow } from '@workspace/ui/window';
+import { inWindow, commandWindow } from '@workspace/ui/window';
 // The desktop app's menu (desktop/src/menu.ts) sends the page the command of
 // an item chosen. Its keys reach the menu only when the page leaves them:
 // the page matches every key it sees itself (keymap.ts) with the desktop
@@ -59,8 +61,8 @@ export function disabledCommands(): string[] {
  * frame). Called before the first paint and whenever zoom
  * changes. */
 export function applyTitlebar(tb: DesktopTitlebar | undefined = host().window.titlebar) {
-  if (typeof document === 'undefined') return;
-  const root = document.documentElement;
+  if (typeof mainWindow()?.document === 'undefined') return;
+  const root = mainWindow().document.documentElement;
   if (!tb) {
     delete root.dataset.titlebar;
     delete root.dataset.fullscreen;
@@ -85,8 +87,8 @@ export function initDesktop(ports: Pick<HostPorts, 'menu' | 'window'> = host()):
   if (!ports.menu.available && !tb) return () => {};
   const off = ports.menu.onCommand(runMenuCommand);
   const offFullScreen = tb?.onFullScreen((full) => {
-    if (full) document.documentElement.dataset.fullscreen = 'true';
-    else delete document.documentElement.dataset.fullscreen;
+    if (full) mainWindow().document.documentElement.dataset.fullscreen = 'true';
+    else delete mainWindow().document.documentElement.dataset.fullscreen;
   });
   const offState = followMenuState(ports.menu);
   const offTitlebar = useSettings.subscribe(() => applyTitlebar(ports.window.titlebar));
@@ -100,7 +102,7 @@ export function initDesktop(ports: Pick<HostPorts, 'menu' | 'window'> = host()):
 
 /** Share the command calculation between app windows. Regular terminal
  * updates must not continuously postpone the next native menu refresh. */
-export function followMenuState(menu: HostPorts['menu']): () => void {
+export function followMenuState(menu: HostPorts['menu'], target: Window = commandWindow()): () => void {
   if (!menu.canSetDisabled) return () => {};
   let last: string | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -108,7 +110,7 @@ export function followMenuState(menu: HostPorts['menu']): () => void {
     if (timer !== undefined) return;
     timer = setTimeout(() => {
       timer = undefined;
-      const list = disabledCommands();
+      const list = inWindow(target, disabledCommands);
       const key = list.join(' ');
       if (key === last) return;
       last = key;

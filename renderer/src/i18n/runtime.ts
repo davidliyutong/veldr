@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 import { detectLocale, localeName as displayName, messageCatalog, type MessagesByLocale } from '@workspace/ui/locale';
 import { installMessages } from '@workspace/session-i18n';
 import { locale, isLocaleReady, loadLocale as loadKit, setLocale as setKit } from '@workspace/ui/kit';
@@ -9,7 +10,7 @@ export type { MessageKey };
 export const localeName = (id: string) => displayName(id, locale);
 
 function documentLanguage() {
-  if (typeof document !== 'undefined') document.documentElement.lang = locale;
+  if (typeof commandWindow()?.document !== 'undefined') commandWindow().document.documentElement.lang = locale;
   return locale;
 }
 

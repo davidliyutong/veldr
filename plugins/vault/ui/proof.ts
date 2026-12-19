@@ -1,3 +1,5 @@
+import { isDomException } from '@workspace/client-core/window';
+import { commandWindow } from '@workspace/ui/window';
 // The vault's biometric/WebAuthn authenticators from the page's side (the
 // hub's model is in plugins/vault/hub): a locked vault has forgotten its key,
 // so an authenticator unlocks it using an unlock entry that keeps the master
@@ -46,7 +48,7 @@ export type WebAuthnState = 'ready' | 'untrusted' | 'unavailable';
 
 /** Whether the browser can make WebAuthn assertions on this page. */
 function browserCan(): boolean {
-  return window.isSecureContext && typeof PublicKeyCredential !== 'undefined' && !!navigator.credentials;
+  return commandWindow().isSecureContext && typeof PublicKeyCredential !== 'undefined' && !!navigator.credentials;
 }
 
 /** What this page can do with WebAuthn credentials:
@@ -86,7 +88,7 @@ export function unlockWays(u: VaultUnlock | undefined, canUnlock: boolean, now =
 
 // ---- WebAuthn assertion helper ----
 
-const cancelled = (e: unknown) => e instanceof DOMException && (e.name === 'NotAllowedError' || e.name === 'AbortError');
+const cancelled = (e: unknown) => isDomException(e, 'NotAllowedError', 'AbortError');
 
 const failed = () => new VaultError('proof_failed');
 

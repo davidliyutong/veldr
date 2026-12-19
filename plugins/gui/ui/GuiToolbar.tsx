@@ -1,3 +1,4 @@
+import { isDomNode, useWindow } from '@workspace/ui/window';
 // The toolbar of a program window's browser window: Send Keys (a menu of
 // key combinations, combos.ts, and any combination typed in it), the
 // virtual keyboard (GuiKeyboard.tsx), the IME's input mode, and Collapse,
@@ -48,6 +49,8 @@ export interface GuiToolbarProps {
 }
 
 export function GuiToolbar({ session, input, keyboard, onKeyboard, ime }: GuiToolbarProps) {
+  const window = useWindow();
+
   const [pinned, setPinned] = useState(() => storage.get(PINNED_KEY) === '1');
   const [hover, setHover] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -72,7 +75,7 @@ export function GuiToolbar({ session, input, keyboard, onKeyboard, ime }: GuiToo
         setHover(true);
         return;
       }
-      if ((e.target instanceof Node && el.current?.contains(e.target)) || hideTimer.current !== undefined) return;
+      if ((isDomNode(e.target) && el.current?.contains(e.target)) || hideTimer.current !== undefined) return;
       hideTimer.current = window.setTimeout(() => {
         hideTimer.current = undefined;
         setHover(false);

@@ -1,3 +1,4 @@
+import { useWindow } from '../window';
 import type { CSSProperties } from 'react';
 
 export function tipPosition(index: number, count: number): CSSProperties {
@@ -32,6 +33,8 @@ interface Bars {
 
 /** A single tab stop. Arrow keys expose the same labels as the pointer. */
 export function BarChart({ label, labels, layers, className, max, active, select, attributes }: Bars) {
+  const document = useWindow()?.document;
+
   const count = labels.length;
   if (!count) return null;
   const w = 300,

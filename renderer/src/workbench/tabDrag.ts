@@ -1,3 +1,4 @@
+import { isHtmlElement, commandWindow } from '@workspace/ui/window';
 // Dragging a tab: along the tab bar it reorders the tabs (reorderDrag.ts);
 // over a pane of the tab shown it moves the whole tab beside that pane, as
 // a split on the side of the pane the pointer is nearest (Edge's split
@@ -75,11 +76,11 @@ function tabAt(el: HTMLElement | null, src: TabSource, ws: L.Workspace) {
 function captureTabs(src: TabSource, element: EventTarget | null | undefined) {
   const live = captureLayoutWrite(src.m);
   const ws = workspace(src);
-  if (!ws || !live() || !(element instanceof HTMLElement) || tabAt(element, src, ws) !== src.index) return;
+  if (!ws || !live() || !isHtmlElement(element) || tabAt(element, src, ws) !== src.index) return;
   const strip = element.closest('.tabs');
   if (!strip) return;
   const panes = ws.tabs.map(L.tabPanes);
-  const matches = panes.map(L.capturePanes);
+  const matches = ws.tabs.map(L.captureTabInstance);
   const visible = shownTabs(src.m, ws).map(({ i }) => i);
   const picked = new Set(src.block);
   const indexes = src.block ? visible.filter((i) => picked.has(panes[i][0])) : [src.index];
@@ -96,7 +97,7 @@ function captureTabs(src: TabSource, element: EventTarget | null | undefined) {
       return;
     }
     if (checked.tabs !== w.tabs) {
-      retired = w.tabs.length !== matches.length || !w.tabs.every((tab, i) => matches[i](L.tabPanes(tab)));
+      retired = w.tabs.length !== matches.length || !w.tabs.every((tab, i) => matches[i](tab));
       if (retired) return;
       checked.tabs = w.tabs;
     }
@@ -126,7 +127,7 @@ export function startTabDrag(ev: DragStart, src: TabSource) {
   const label = many ? t('drag.tabs', { n: indexes.length }) : src.label;
   let spring: { index: number; timer: number; x: number; y: number } | undefined;
   const hovered = (x: number, y: number, ws: L.Workspace) => {
-    const el = document.elementFromPoint(x, y)?.closest<HTMLElement>('.tab[data-tab]');
+    const el = commandWindow()?.document.elementFromPoint(x, y)?.closest<HTMLElement>('.tab[data-tab]');
     return el && strip.contains(el) ? tabAt(el, src, ws) : undefined;
   };
   const rest = (x: number, y: number, ws: L.Workspace) => {
@@ -136,10 +137,10 @@ export function startTabDrag(ev: DragStart, src: TabSource) {
       spring.y = y;
       return;
     }
-    if (spring) window.clearTimeout(spring.timer);
+    if (spring) commandWindow().clearTimeout(spring.timer);
     spring = undefined;
     if (index === undefined || index === ws.selected || !visible.includes(index)) return;
-    const timer = window.setTimeout(() => {
+    const timer = commandWindow().setTimeout(() => {
       if (spring?.timer !== timer) return;
       const point = spring;
       spring = undefined;
@@ -160,7 +161,7 @@ export function startTabDrag(ev: DragStart, src: TabSource) {
       const slot = many ? blockSlot(list.boxes, slots, block, x, y, 'x') : insertSlot(list.boxes, visible.indexOf(src.index), x, y, 'x');
       return slot && { kind: 'slot', ...slot, index: visibleSlotToLayoutSlot(slots, slot.index) };
     }
-    const pane = document.elementFromPoint(x, y)?.closest<HTMLElement>('.pane[data-pane]');
+    const pane = commandWindow()?.document.elementFromPoint(x, y)?.closest<HTMLElement>('.pane[data-pane]');
     if (many || !pane || pane.dataset.m !== src.m || !pane.dataset.pane || !accepts(w, pane.dataset.pane)) return;
     const rect = pane.getBoundingClientRect();
     return { kind: 'pane', pane: pane.dataset.pane, zone: L.nearestEdge((x - rect.left) / rect.width, (y - rect.top) / rect.height), rect };
@@ -201,7 +202,7 @@ export function startTabDrag(ev: DragStart, src: TabSource) {
       }
     },
     end: (target) => {
-      if (spring) window.clearTimeout(spring.timer);
+      if (spring) commandWindow().clearTimeout(spring.timer);
       if (!target || target.kind === 'slot') restore();
     },
     failed: (error) => t('pane.moveFailed', { error }),

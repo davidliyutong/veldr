@@ -1,3 +1,4 @@
+import { inWindow } from '../window';
 // A toolbar that is always one line (docs/features/52-ui-components.md):
 // every action has a priority, and as the bar narrows its fields shrink to
 // their least width, then its text buttons become icon buttons, then the
@@ -257,7 +258,9 @@ function domEntries(root: Element | null | undefined): MenuItem[] {
 /** Opens a menu below a button, as a click on it would. */
 export function openMenuAt(el: Element, entries: MenuEntry[]) {
   const r = el.getBoundingClientRect();
-  openMenu({ clientX: r.left, clientY: r.bottom, preventDefault: () => {}, stopPropagation: () => {}, type: 'click' }, entries);
+  inWindow(el.ownerDocument.defaultView!, () =>
+    openMenu({ clientX: r.left, clientY: r.bottom, preventDefault: () => {}, stopPropagation: () => {}, type: 'click' }, entries),
+  );
 }
 
 /** The focus manager of the FocusScope it is drawn in, handed up. */
@@ -430,7 +433,7 @@ export function ActionBar({ items, label, more, moreLabel, end, roving = true, c
       }
       entries.push(actionMenuItem(i));
     }
-    const own = more?.() ?? [];
+    const own = inWindow(button.ownerDocument.defaultView!, () => more?.() ?? []);
     if (entries.length && own.length) entries.push('sep');
     entries.push(...own);
     openMenuAt(button, entries);

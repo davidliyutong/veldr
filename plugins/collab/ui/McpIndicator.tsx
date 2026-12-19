@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // Whether a chat's agent has its collaboration MCP server, in the chat
 // pane's header (the chat plugin draws it through CollabLinkService), and,
 // from it, what the agent reaches through the server: the other agents and
@@ -101,6 +102,9 @@ function ReachPopover({
   layout: L.Layout | undefined;
   onClose(): void;
 }) {
+  const window = useWindow();
+  const document = window?.document;
+
   const records = useTerms((s) => s.machines[m]?.terminals);
   const loading = useCollab((s) => s.loading);
   const box = useRef<HTMLDivElement | null>(null);

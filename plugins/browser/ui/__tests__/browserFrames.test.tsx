@@ -55,7 +55,7 @@ describe('the frames of browser panes', () => {
     expect(Object.keys(nextFrames(f, shown(view('a', '4')), () => false, 21_000))).toEqual(['a|4']);
   });
 
-  it('drops a hidden browser frame immediately once its pane moves to a detached window', async () => {
+  it('retains the shared frame when its pane moves to a detached window', async () => {
     const hub = new FakeHub();
     hub.machine(
       'local',
@@ -76,9 +76,9 @@ describe('the frames of browser panes', () => {
       await ui.renderAsync(createElement(BrowserLayer));
       expect(useFrames.getState().frames['local|b1']).toBeDefined();
       await act(async () => {
-        useDetachedTabs.setState({ records: { wb: { winId: 'wb', m: 'local', initialPane: 'view:b1', panes: ['view:b1'] } } });
+        useDetachedTabs.setState({ records: { wb: { winId: 'wb', m: 'local', panes: ['view:b1'] } } });
       });
-      expect(useFrames.getState().frames['local|b1']).toBeUndefined();
+      expect(useFrames.getState().frames['local|b1']).toBeDefined();
     } finally {
       await ui.unmount();
       useDetachedTabs.setState({ records: {} });

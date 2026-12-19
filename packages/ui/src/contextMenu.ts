@@ -1,3 +1,5 @@
+import { isHtmlElement } from './window';
+import { windowStore, commandWindow } from './window';
 // In-app menus: one at a time, opened at the pointer by openMenu (a right
 // click, a long press, Shift+F10) or below an element by openMenuAt (a
 // menu button, ui/Menu.tsx MenuButton), and drawn by the kit's menu
@@ -74,7 +76,7 @@ export interface MenuState {
   anchor?: { left: number; top: number; right: number; bottom: number };
 }
 
-export const useMenu = create<{ menu?: MenuState }>(() => ({}));
+export const useMenu = windowStore(() => create<{ menu?: MenuState }>(() => ({})));
 
 let seq = 0;
 
@@ -144,7 +146,7 @@ export function openMenu(
   if (!list) return;
   ev.preventDefault();
   ev.stopPropagation();
-  useMenu.setState({ menu: { x: ev.clientX, y: ev.clientY, entries: list, restore: document.activeElement, seq: ++seq } });
+  useMenu.setState({ menu: { x: ev.clientX, y: ev.clientY, entries: list, restore: commandWindow().document.activeElement, seq: ++seq } });
 }
 
 /** Opens a menu below an element (a menu button), or above it when there
@@ -157,7 +159,7 @@ export function openMenuAt(el: Element, entries: MenuEntry[], empty?: string) {
   const r = shownAs(el).getBoundingClientRect();
   const anchor = { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
   useMenu.setState({
-    menu: { x: r.left, y: r.bottom + 2, entries: list, restore: document.activeElement, seq: ++seq, trigger: el, anchor },
+    menu: { x: r.left, y: r.bottom + 2, entries: list, restore: commandWindow().document.activeElement, seq: ++seq, trigger: el, anchor },
   });
 }
 
@@ -178,5 +180,5 @@ export function closeMenu(restore: boolean) {
   const m = useMenu.getState().menu;
   if (!m) return;
   useMenu.setState({ menu: undefined });
-  if (restore && m.restore instanceof HTMLElement && m.restore.isConnected) m.restore.focus({ preventScroll: true });
+  if (restore && isHtmlElement(m.restore) && m.restore.isConnected) m.restore.focus({ preventScroll: true });
 }

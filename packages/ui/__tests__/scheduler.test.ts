@@ -9,6 +9,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { withTestRoot } from '@workspace/ui/testing/teardown';
+import { trackWindow } from '@workspace/ui/window';
 import { startVisiblePolling, useMinuteClock, useSecondTick } from '@workspace/ui/scheduler';
 
 function setVisibility(state: 'visible' | 'hidden', dispatch = true) {
@@ -29,6 +30,26 @@ afterEach(() => {
 });
 
 describe('startVisiblePolling', () => {
+  it('resumes shared work for a visible child and pauses on its disposal when the opener stays hidden', async () => {
+    setVisibility('hidden');
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    const child = frame.contentWindow!;
+    Object.defineProperty(child.document, 'hidden', { value: false });
+    Object.defineProperty(child.document, 'visibilityState', { value: 'visible' });
+    const poll = vi.fn();
+    const stop = startVisiblePolling(1000, poll);
+    const dispose = trackWindow(child);
+    try {
+      expect(poll).toHaveBeenCalledTimes(1);
+      dispose();
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(poll).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+      dispose();
+      frame.remove();
+    }
+  });
   it('clears all timers when hidden (zero wakeups) and triggers a fresh poll on visibilitychange to visible', async () => {
     let calls = 0;
     const stop = startVisiblePolling(1000, () => {

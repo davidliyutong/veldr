@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // Composer slash-command and `@` mention autocomplete state and selection
 // hook: the agent's commands after a `/`, and after an `@` the one mention
 // source's (mentions/): the chat directory's files (its source's), then the
@@ -56,6 +57,8 @@ export function useComposerMenu({
   /** Says why a mention could not be inserted. */
   fail?: (message: string) => void;
 }) {
+  const document = useWindow()?.document;
+
   const [active, setActive] = useState(0);
 
   const allCommands = useMemo((): SlashCommand[] => {

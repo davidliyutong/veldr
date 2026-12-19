@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Lightweight chat plugin factory: keeps state, status dots, new-tab items,
 // commands and hub message handling synchronous while allowing the app entry
 // (plugins/index.ts) to supply lazy-loaded ChatPane, ChatsPanel and
@@ -53,12 +54,14 @@ function newChatCommand() {
   const kinds = offeredKinds(c.m);
   if (kinds.length === 1) return void newChat(c.m, kinds[0].id);
   if (!kinds.length && agentsKnown(c.m)) return void useStore.getState().toast(t('chat.noAgents', { machine: machineLabel(c.m) }));
-  const header = c.pane ? document.querySelector(`.pane-header[data-m="${CSS.escape(c.m)}"][data-pane="${CSS.escape(c.pane)}"]`) : null;
+  const header = c.pane
+    ? commandWindow()?.document.querySelector(`.pane-header[data-m="${CSS.escape(c.m)}"][data-pane="${CSS.escape(c.pane)}"]`)
+    : null;
   const r = header?.getBoundingClientRect();
   openMenu(
     {
-      clientX: r ? r.left + 8 : window.innerWidth / 2,
-      clientY: r ? r.bottom : window.innerHeight / 3,
+      clientX: r ? r.left + 8 : commandWindow().innerWidth / 2,
+      clientY: r ? r.bottom : commandWindow().innerHeight / 3,
       preventDefault() {},
       stopPropagation() {},
     },

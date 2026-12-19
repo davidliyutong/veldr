@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/ui/window';
 // After the hub is replaced, a page loaded from the old build keeps running
 // its old code against the new hub (settings it has no labels for, missing
 // features). On every reconnect the page compares its entry script with the
@@ -11,7 +12,7 @@ function entry(doc: Document): string | undefined {
 }
 
 export function initUpdateCheck() {
-  const mine = entry(document);
+  const mine = entry(mainWindow()?.document);
   if (!mine) return;
   let offered = false;
   let was = useStore.getState().connected;

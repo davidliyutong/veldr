@@ -1,3 +1,4 @@
+import { isHtmlElement, isDomElement, useWindow } from '@workspace/ui/window';
 // A machine directory, shared by the explorer, pickers and folder preview.
 // The explorer opts into editing and owns the navigation history.
 import {
@@ -55,6 +56,8 @@ export function pathEditKey(e: React.KeyboardEvent) {
 type Address = { kind: 'crumbs' } | { kind: 'editing'; error?: string } | { kind: 'opening'; request: AbortController };
 
 export function PathBar(props: PathBarProps) {
+  const document = useWindow()?.document;
+
   const { path, children, className, navigation } = props;
   const previousFocus = useRef<HTMLElement | null>(null);
   const [address, setAddress] = useState<Address>({ kind: 'crumbs' });
@@ -64,7 +67,7 @@ export function PathBar(props: PathBarProps) {
   const edit = () => {
     if (field.current) field.current.select();
     else {
-      previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      previousFocus.current = isHtmlElement(document.activeElement) ? document.activeElement : null;
       setAddress({ kind: 'editing' });
     }
   };
@@ -231,7 +234,7 @@ export function folderKey(
   const mod = isMac ? e.metaKey && !e.altKey : e.altKey && !e.metaKey;
   if (mod && !e.ctrlKey && !e.shiftKey && e.key === 'ArrowUp') return 'up';
   if (mod && !e.ctrlKey && !e.shiftKey && e.key === 'ArrowDown') return 'into';
-  const field = e.target instanceof Element && !!e.target.closest('input, textarea, [contenteditable]');
+  const field = isDomElement(e.target) && !!e.target.closest('input, textarea, [contenteditable]');
   if (e.key === 'Backspace' && !field && !e.metaKey && !e.ctrlKey && !e.altKey) return 'up';
   return undefined;
 }

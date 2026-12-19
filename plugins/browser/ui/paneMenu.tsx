@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // The browser pane's own items at the head of its header's "⋯" and its
 // tab's menu (PaneViewDef.menu): reload, the address (copy it, open it in
 // the system's browser), Developer Tools, the profile's site data, and for
@@ -31,7 +32,13 @@ export function browserPaneMenu(m: string, view: PluginView): MenuEntry[] {
     ...(page ? [{ label: t('browser.reload'), icon: <RotateCw />, run: () => reloadPage(k) }] : []),
     ...(shown ? [{ label: t('browser.copyAddress'), icon: <Copy />, run: () => void copyWithFeedback(shown) }] : []),
     ...(loaded
-      ? [{ label: t('browser.openOutside'), icon: <ExternalLink />, run: () => void window.open(loaded, '_blank', 'noopener,noreferrer') }]
+      ? [
+          {
+            label: t('browser.openOutside'),
+            icon: <ExternalLink />,
+            run: () => void commandWindow().open(loaded, '_blank', 'noopener,noreferrer'),
+          },
+        ]
       : []),
     ...(page ? [{ label: t('browser.devtools'), icon: <Terminal />, run: () => void openDevTools(k) }] : []),
     ...(profiles && page && host().profiles.canClearData

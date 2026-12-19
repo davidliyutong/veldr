@@ -761,30 +761,27 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
         query: `m=${m}&pane=${pane}`,
         fragment: gutterActionOf(d) ?? '',
       });
-      const modUri =
+      const resource =
         d.mode === 'worktree'
-          ? monaco.Uri.from({ scheme: 'file', path: absPath, query: `m=${m}` })
-          : d.mode === 'staged'
-            ? monaco.Uri.from({ scheme: 'git-index', path: '/' + d.path, query: `m=${m}&repo=${d.repo}` })
-            : monaco.Uri.from({ scheme: scheme('r'), path: '/' + d.path, query: `m=${m}&pane=${pane}` });
+          ? { scheme: 'file', path: absPath, query: `m=${m}` }
+          : { scheme: 'git-index', path: '/' + d.path, query: `m=${m}&repo=${d.repo}` };
 
       const rawDetached = copy?.takeDetachedState<DetachedDiffState>(m, pane);
       const detached = rawDetached && rawDetached.key === key ? rawDetached : undefined;
       if (rawDetached && !detached) rawDetached.original.dispose();
 
       const original = detached?.original ?? monaco.editor.getModel(origUri) ?? monaco.editor.createModel('', undefined, origUri);
-      const existingMod = copy?.model && !copy.model.isDisposed?.() ? (copy.model as TextModel) : monaco.editor.getModel(modUri);
-      const modified = existingMod ?? monaco.editor.createModel('', undefined, modUri);
       const hadDirtyBuffer = !!(copy && (copy.dirty || detached));
       if (detached) originalShown.current = true;
-      if (copy && (copy.hydrated || existingMod)) modifiedShown.current = true;
-
-      if (copy) {
-        attachTextModel(copy, monaco, modified);
-        savedAt.current = copy.savedAt;
-      } else {
-        savedAt.current = modified.getAlternativeVersionId();
-      }
+      if (copy && (copy.hydrated || copy.model)) modifiedShown.current = true;
+      const modified = copy
+        ? attachTextModel(copy, monaco, resource)
+        : monaco.editor.createModel(
+            '',
+            undefined,
+            monaco.Uri.from({ scheme: scheme('r'), path: '/' + d.path, query: `m=${m}&pane=${pane}` }),
+          );
+      savedAt.current = copy?.savedAt ?? modified.getAlternativeVersionId();
       editor.setModel({ original, modified });
       const viewport = diffViewport(editor, scrollKey);
       ed.current = { ...created, viewport };

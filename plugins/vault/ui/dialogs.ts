@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Which of the vault's file dialogs is open (Transfer.tsx): exporting
 // variables into an encrypted file, importing one. They are drawn over
 // every page by the plugin's status item, so the panel and other places (a
@@ -32,11 +33,11 @@ export function exportFileName(now = new Date()): string {
 /** Hands the browser a file to save (the export file: ciphertext only). */
 export function saveFile(text: string, name: string) {
   const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
-  const a = document.createElement('a');
+  const a = commandWindow()?.document.createElement('a');
   a.href = url;
   a.download = name;
   a.style.display = 'none';
-  document.body.appendChild(a);
+  commandWindow()?.document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10_000);

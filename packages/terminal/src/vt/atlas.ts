@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/client-core/window';
 // Glyphs drawn once into a canvas and reused: text in the terminal font (the
 // browser falls back for characters the font lacks), box-drawing and block
 // characters as shapes so borders join at any cell size, and the lines of
@@ -352,7 +353,7 @@ export class Atlas {
     this.canvas =
       typeof OffscreenCanvas !== 'undefined'
         ? new OffscreenCanvas(size, size)
-        : Object.assign(document.createElement('canvas'), { width: size, height: size });
+        : Object.assign(mainWindow()?.document.createElement('canvas'), { width: size, height: size });
     // Drawn on the CPU on purpose: its pixels are read back after each
     // change (whether a glyph has color, the WebGL texture's upload), which
     // a canvas on the GPU would answer with a readback each time.
@@ -507,7 +508,7 @@ export class SharedAtlas {
     this.canvas =
       typeof OffscreenCanvas !== 'undefined'
         ? new OffscreenCanvas(size, size)
-        : Object.assign((doc ?? document).createElement('canvas'), { width: size, height: size });
+        : Object.assign((doc ?? mainWindow()?.document).createElement('canvas'), { width: size, height: size });
     this.ctx = this.canvas.getContext('2d', { willReadFrequently: true }) as Ctx2D;
   }
 

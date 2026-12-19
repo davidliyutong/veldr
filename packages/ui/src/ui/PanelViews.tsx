@@ -1,3 +1,4 @@
+import { commandWindow, isHtmlElement, useWindow, mainWindow } from '../window';
 // A panel's views (docs/features/52-ui-components.md#panels): each tab of a
 // panel's header is a view, and a view can leave the tabs for a section of
 // its own, stacked with the tab area above or below it, as VS Code stacks the
@@ -180,11 +181,11 @@ const notify = () => {
   for (const l of listeners) l();
 };
 const subscribe = (fn: () => void) => {
-  if (!listeners.size) window.addEventListener('storage', notify);
+  if (!listeners.size) mainWindow().addEventListener('storage', notify);
   listeners.add(fn);
   return () => {
     listeners.delete(fn);
-    if (!listeners.size) window.removeEventListener('storage', notify);
+    if (!listeners.size) mainWindow().removeEventListener('storage', notify);
   };
 };
 
@@ -229,7 +230,7 @@ function trackPointer(
 ) {
   if (gesture && gesture.pointer !== pointer) return false;
   gesture?.cancel();
-  const controller = new window.AbortController();
+  const controller = new (commandWindow().AbortController)();
   const { signal } = controller;
   const options = { signal, capture: true };
   const finish = (release?: PointerEvent) => {
@@ -243,13 +244,13 @@ function trackPointer(
   const follow = (f: (ev: PointerEvent) => void) => (ev: PointerEvent) => {
     if (!signal.aborted && ev.pointerId === pointer) f(ev);
   };
-  window.addEventListener('pointermove', follow(move), options);
-  window.addEventListener('pointerup', follow(finish), options);
-  window.addEventListener('pointercancel', follow(cancel), options);
-  window.addEventListener('lostpointercapture', follow(cancel), options);
-  window.addEventListener('blur', cancel, { signal });
-  window.addEventListener('pagehide', cancel, { signal });
-  window.addEventListener(
+  commandWindow().addEventListener('pointermove', follow(move), options);
+  commandWindow().addEventListener('pointerup', follow(finish), options);
+  commandWindow().addEventListener('pointercancel', follow(cancel), options);
+  commandWindow().addEventListener('lostpointercapture', follow(cancel), options);
+  commandWindow().addEventListener('blur', cancel, { signal });
+  commandWindow().addEventListener('pagehide', cancel, { signal });
+  commandWindow().addEventListener(
     'keydown',
     (ev) => {
       if (ev.key !== 'Escape') return;
@@ -289,6 +290,7 @@ function trackViewDrag(
   label: string,
   find: (x: number, y: number) => ViewTarget | undefined,
 ) {
+  const targetWindow = e.currentTarget.ownerDocument.defaultView ?? commandWindow();
   const start = { x: e.screenX, y: e.screenY, pointer: e.pointerId };
   let ghost: HTMLDivElement | undefined;
   let target: ViewTarget | undefined;
@@ -300,12 +302,12 @@ function trackViewDrag(
   const move = (ev: PointerEvent) => {
     if (!ghost) {
       if (Math.hypot(ev.screenX - start.x, ev.screenY - start.y) < DRAG_THRESHOLD) return;
-      document.body.classList.add(DragClass.Dragging);
-      ghost = document.createElement('div');
+      targetWindow?.document.body.classList.add(DragClass.Dragging);
+      ghost = targetWindow?.document.createElement('div');
       ghost.className = 'ui-panel-views-ghost';
       ghost.dataset.float = '';
       ghost.textContent = label;
-      document.body.append(ghost);
+      targetWindow?.document.body.append(ghost);
     }
     ghost.style.transform = `translate(${ev.clientX + 12}px, ${ev.clientY + 8}px)`;
     const next = find(ev.clientX, ev.clientY);
@@ -319,16 +321,16 @@ function trackViewDrag(
     mark(undefined);
     hideDropHint(ghost);
     ghost.remove();
-    document.body.classList.remove(DragClass.Dragging);
+    targetWindow?.document.body.classList.remove(DragClass.Dragging);
     if (!release) return;
     // The click after a release is part of this drag.
     const swallow = (ev: MouseEvent) => {
-      if (ev instanceof PointerEvent && ev.pointerId > 0 && ev.pointerId !== start.pointer) return;
+      if ('pointerId' in ev && typeof ev.pointerId === 'number' && ev.pointerId > 0 && ev.pointerId !== start.pointer) return;
       ev.stopPropagation();
       ev.preventDefault();
     };
-    window.addEventListener('click', swallow, { capture: true, once: true });
-    setTimeout(() => window.removeEventListener('click', swallow, true), 0);
+    targetWindow.addEventListener('click', swallow, { capture: true, once: true });
+    setTimeout(() => targetWindow.removeEventListener('click', swallow, true), 0);
     const here = find(release.clientX, release.clientY);
     if (here && here.el === done?.el && here.zone === done.zone) here.apply();
   };
@@ -485,6 +487,8 @@ export function PanelViews<Id extends string>({
   className,
   bodyClassName,
 }: PanelViewsProps<Id>): ReactElement {
+  const document = useWindow()?.document;
+
   // The views' ids, the same while they are (the array is made anew).
   const idsKey = views.map((v) => v.id).join('\u0000');
   const ids = useMemo(() => (idsKey ? idsKey.split('\u0000') : []), [idsKey]);
@@ -572,7 +576,7 @@ export function PanelViews<Id extends string>({
 
   // ---- the drag ----
   const blocks = (): HTMLElement[] =>
-    [...(root.current?.children ?? [])].filter((el): el is HTMLElement => el instanceof HTMLElement && el.dataset.viewBlock !== undefined);
+    [...(root.current?.children ?? [])].filter((el): el is HTMLElement => isHtmlElement(el) && el.dataset.viewBlock !== undefined);
   const tabRow = () => [...document.querySelectorAll<HTMLElement>('[data-view-tabs]')].find((el) => el.dataset.viewTabs === key);
   const describe = (part: string, side: 'above' | 'below') =>
     part === TAB_AREA

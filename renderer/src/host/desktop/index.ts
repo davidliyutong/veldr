@@ -74,9 +74,7 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
 
     closeConfirm: {
       get available() {
-        return (
-          typeof shell.onCloseRequest === 'function' && typeof shell.setUnsaved === 'function' && typeof shell.answerClose === 'function'
-        );
+        return typeof shell.onCloseRequest === 'function' && typeof shell.answerClose === 'function';
       },
       setUnsaved(count) {
         shell.setUnsaved?.(count);
@@ -94,7 +92,7 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
         return shell.detached === true;
       },
       get canOpenTab() {
-        return Boolean(shell.windows);
+        return typeof shell.windows?.openTab === 'function';
       },
       canZoom: true,
       get canSampleMetrics() {
@@ -107,7 +105,7 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
         return shell.titlebar;
       },
       openTab(opts) {
-        return shell.windows ? shell.windows.openTab(opts) : Promise.resolve(false);
+        return shell.windows?.openTab?.(opts) ?? Promise.resolve('');
       },
       dock() {
         return shell.windows?.dock?.() ?? Promise.resolve(false);

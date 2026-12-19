@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // The strip floats so showing shortcuts never resizes running terminals.
 import { useEffect } from 'react';
 import { createPortal } from 'react-dom';
@@ -12,6 +13,9 @@ export function ChordHints({ corner = false }: { corner?: boolean }) {
 }
 
 function Strip({ corner, chord, next }: { corner: boolean; chord: string; next: ReturnType<typeof chordNext> }) {
+  const window = useWindow();
+  const document = window?.document;
+
   const overlay = useOverlay<HTMLDivElement>({
     layer: 'tooltip',
     onClose: () => cancelChord(),

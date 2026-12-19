@@ -193,6 +193,20 @@ export const tabTerminals = (tab: Tab): string[] => terminalsOf(tab.root);
 export const workspaceTerminals = (ws: Workspace): string[] => ws.tabs.flatMap(tabTerminals);
 export const layoutTerminals = (layout: Layout): string[] => layout.workspaces.flatMap(workspaceTerminals);
 export const tabViews = (tab: Tab): ViewPane[] => viewsOf(tab.root);
+/** Reordering preserves a view object. Reuse and changing a diff's
+ * baseline can keep both the key and the document while replacing it. */
+export function samePane(leaf: Leaf, other: Leaf | null | undefined) {
+  if (!other || paneKey(leaf) !== paneKey(other)) return false;
+  if (isPluginLeaf(leaf)) return isPluginLeaf(other) && other.view === leaf.view;
+  if (isPreviewLeaf(leaf)) return isPreviewLeaf(other) && other.preview.path === leaf.preview.path;
+  if (isCodeLeaf(leaf)) return isCodeLeaf(other) && other.code.folder === leaf.code.folder;
+  return isTerminalLeaf(other);
+}
+export function captureTabInstance(tab: Tab) {
+  const sameKeys = capturePanes(tabPanes(tab));
+  const leaves = leavesOf(tab.root);
+  return (other: Tab) => sameKeys(tabPanes(other)) && leaves.every((leaf) => samePane(leaf, leafOf(other.root, paneKey(leaf)!)));
+}
 export const workspaceViews = (ws: Workspace): ViewPane[] => ws.tabs.flatMap(tabViews);
 export const layoutViews = (layout: Layout): ViewPane[] => layout.workspaces.flatMap(workspaceViews);
 export const selectedWorkspace = (layout: Layout): Workspace | undefined => layout.workspaces[layout.selected];

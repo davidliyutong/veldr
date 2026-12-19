@@ -117,9 +117,11 @@ function UnsavedDialog({ req }: { req: Extract<DialogRequest, { kind: 'unsaved' 
               <FileIcon name={f.name} kind="file" />
               <Truncate text={f.name} className="unsaved-name" />
               <Truncate text={f.place} className="unsaved-place muted" />
-              <button data-show={i} onClick={() => done({ show: i })}>
-                {t('unsaved.show')}
-              </button>
+              {!f.unavailable && (
+                <button data-show={i} onClick={() => done({ show: i })}>
+                  {t('unsaved.show')}
+                </button>
+              )}
             </li>
           ))}
         </ul>
@@ -132,7 +134,7 @@ function UnsavedDialog({ req }: { req: Extract<DialogRequest, { kind: 'unsaved' 
           {t('unsaved.discard')}
         </button>
         {/* Saving loses nothing: the keyboard starts on it. */}
-        <button type="button" className="primary" autoFocus onClick={() => done('save')}>
+        <button type="button" className="primary" disabled={req.files.some((f) => f.unavailable)} autoFocus onClick={() => done('save')}>
           {t('unsaved.saveAll')}
         </button>
       </div>

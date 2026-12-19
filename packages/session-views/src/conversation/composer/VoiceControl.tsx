@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // Voice dictation integration hook for the conversation composer.
 import { useCallback, useLayoutEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { registerComposerDictationTarget, useConversationAiHooks } from '../aiHooks';
@@ -24,6 +25,8 @@ export function useComposerDictation({
   setPreview: Dispatch<SetStateAction<boolean>>;
   change: (v: string, pos?: number) => void;
 }) {
+  const document = useWindow()?.document;
+
   const ComposerSpeech = useConversationAiHooks((s) => s.composerSpeech);
 
   const registration = useRef<ReturnType<typeof registerComposerDictationTarget>>(undefined);

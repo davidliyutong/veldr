@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Spring physics, magnetic edge snapping, and reduced motion handling for the
 // Terminal Advanced Preview Roll-Down Curtain.
 import { clampSplitRatio, CURTAIN_MAX_SPLIT, CURTAIN_MIN_SPLIT, CurtainMode } from './state';
@@ -12,7 +13,7 @@ export const FLICK_VELOCITY_PER_SEC = 1.6;
  * setting sets (its "system" value following the system's reduced motion;
  * renderer/src/appearance.ts, the Mobile PWA's appearance.ts). */
 export function prefersReducedMotion(): boolean {
-  return typeof document !== 'undefined' && document.documentElement.dataset.motion === 'reduced';
+  return typeof commandWindow()?.document !== 'undefined' && commandWindow()?.document.documentElement.dataset.motion === 'reduced';
 }
 
 /** Resolves the target mode & target fraction when a pointer drag is released.

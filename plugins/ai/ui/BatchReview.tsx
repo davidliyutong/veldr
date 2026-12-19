@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // Read the Git pane's revisions and probe the cache before paying for any
 // model calls. A jump or a cache confirmation stays bound to that batch.
 import { useLayoutEffect, useReducer, useRef, type ReactNode } from 'react';
@@ -521,6 +522,8 @@ function BatchReview(props: GitBatchReviewProps) {
  * its clicks and right clicks kept here (the panel's rows have menus of
  * their own). */
 function BatchDrawer({ onClose, children }: { onClose(): void; children: ReactNode }) {
+  const document = useWindow()?.document;
+
   const float = useAiFloat<HTMLDivElement>(true, onClose);
   if (typeof document === 'undefined') return null;
   return createPortal(

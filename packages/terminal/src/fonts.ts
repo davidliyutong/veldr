@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/client-core/window';
 // The terminal font ships with the UI (fonts/README.md), so every browser
 // renders panes with the same glyphs and cell metrics whatever is installed.
 // The renderer's glyph atlas (vt/atlas.ts) measures the cell from the font
@@ -68,12 +69,12 @@ const faces = new Map<string, FontFace>();
 const loaded = new Set<TermFontWeight>();
 
 function face(key: string): FontFace | undefined {
-  if (typeof FontFace === 'undefined' || !document.fonts) return undefined;
+  if (typeof FontFace === 'undefined' || !mainWindow()?.document.fonts) return undefined;
   let f = faces.get(key);
   if (!f) {
     const [weight, style] = key.split(' ');
     f = new FontFace(family, `url("${files[key]}") format("woff2")`, { weight, style });
-    document.fonts.add(f);
+    mainWindow()?.document.fonts.add(f);
     faces.set(key, f);
   }
   return f;

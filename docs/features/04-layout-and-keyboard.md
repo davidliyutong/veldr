@@ -58,7 +58,7 @@ The terminal carries a closing deadline so another client can finish a close aft
 
 Restarting a program requires checking the original session and program both before launching a replacement and before ending the original. If the decision expires during launch, leave both programs available for inspection. Automatically ending either could destroy new work.
 
-Undo history is local to a window and honors each offer's own lifetime. Restoring a stale entry could overwrite later edits. After a reload, closed-tab history can restore saved views but cannot recreate an expired terminal undo period. Fields, editors and canvases retain their own undo behavior. [Terminals](26-web-terminals.md#undo-in-terminals) keep their input keys.
+The windows share one undo history. Each offer has its own lifetime. Restoring a stale entry could overwrite later edits. After a reload, closed-tab history can restore saved views but cannot recreate an expired terminal undo period. Fields, editors and canvases retain their own undo behavior. [Terminals](26-web-terminals.md#undo-in-terminals) keep their input keys.
 
 Clear Screen changes only this view. Sending a redraw key or a shell command could affect an arbitrary foreground program. The alternate screen is left alone and reattaching may replay stored output.
 

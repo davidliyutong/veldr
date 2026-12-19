@@ -1,3 +1,4 @@
+import { windowOf } from '@workspace/client-core/window';
 // Mouse reporting, selection drag & autoscroll, wheel scrolling and the
 // context menu for TermPane. What is dropped on the pane is the page's
 // (TerminalView, through the kit's drop target).
@@ -45,10 +46,10 @@ export class PanePointerController {
     host.addEventListener('contextmenu', this.onContextMenu, { signal });
     host.addEventListener('mouseleave', this.h.hoverMath.onMouseLeave, { signal });
     host.addEventListener('mousemove', this.onHostMove, { signal });
-    window.addEventListener('mousemove', this.onMouseMove, { signal });
-    window.addEventListener('mouseup', this.onMouseUp, { signal });
-    window.addEventListener('keydown', this.h.hoverMath.onModifier, { signal });
-    window.addEventListener('keyup', this.h.hoverMath.onModifier, { signal });
+    windowOf(this.h.host).addEventListener('mousemove', this.onMouseMove, { signal });
+    windowOf(this.h.host).addEventListener('mouseup', this.onMouseUp, { signal });
+    windowOf(this.h.host).addEventListener('keydown', this.h.hoverMath.onModifier, { signal });
+    windowOf(this.h.host).addEventListener('keyup', this.h.hoverMath.onModifier, { signal });
   }
 
   /** Scrolls the view to a row of the scrollback (the scrollbar). */
@@ -60,7 +61,7 @@ export class PanePointerController {
   }
 
   dispose() {
-    window.clearTimeout(this.autoTimer);
+    windowOf(this.h.host).clearTimeout(this.autoTimer);
     this.autoTimer = undefined;
   }
 
@@ -132,12 +133,12 @@ export class PanePointerController {
   private autoscroll() {
     const term = this.h.getTerm();
     if (!term || this.drag?.kind !== 'select' || !term.autoscroll) {
-      window.clearTimeout(this.autoTimer);
+      windowOf(this.h.host).clearTimeout(this.autoTimer);
       this.autoTimer = undefined;
       return;
     }
     if (this.autoTimer !== undefined) return;
-    this.autoTimer = window.setTimeout(() => {
+    this.autoTimer = windowOf(this.h.host).setTimeout(() => {
       this.autoTimer = undefined;
       const d = this.drag;
       const curTerm = this.h.getTerm();
@@ -155,7 +156,7 @@ export class PanePointerController {
     const term = this.h.getTerm();
     if (!d || !term) return;
     this.drag = undefined;
-    window.clearTimeout(this.autoTimer);
+    windowOf(this.h.host).clearTimeout(this.autoTimer);
     this.autoTimer = undefined;
     const c = this.cellAt(ev.clientX, ev.clientY);
     if (d.kind === 'mouse') {

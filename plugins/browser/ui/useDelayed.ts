@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 import { useEffect, useState } from 'react';
 
 /** How long an action runs before its spinner shows: one that answers
@@ -7,6 +8,8 @@ export const SPINNER_DELAY_MS = 200;
 
 /** on, once it has lasted ms. */
 export function useDelayed(on: boolean, ms = SPINNER_DELAY_MS): boolean {
+  const window = useWindow();
+
   const [shown, setShown] = useState(false);
   useEffect(() => {
     if (!on) return setShown(false);

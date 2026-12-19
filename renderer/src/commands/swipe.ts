@@ -1,3 +1,4 @@
+import { commandWindow, isDomElement } from '@workspace/ui/window';
 // Switching the right sidebar's tools, the workspaces and the workspace's
 // tabs with a swipe: with Cmd held (Alt on Windows and Linux, whose Ctrl
 // with the wheel zooms), two fingers moved up or down on a trackpad, or the
@@ -105,9 +106,13 @@ export function agentOfKey(id: string | undefined): { m: string; pane: string } 
  * Agents section lists, then the workspaces its list shows (of machines
  * unfolded), in its order. */
 const sidebarRows = (): HTMLElement[] =>
-  typeof document === 'undefined'
+  typeof commandWindow()?.document === 'undefined'
     ? []
-    : [...document.querySelectorAll<HTMLElement>('.sidebar .inbox-item[data-m][data-pane], .sidebar .ws-item[data-ws-id][data-m]')];
+    : [
+        ...commandWindow()?.document.querySelectorAll<HTMLElement>(
+          '.sidebar .inbox-item[data-m][data-pane], .sidebar .ws-item[data-ws-id][data-m]',
+        ),
+      ];
 
 const rowKey = (r: HTMLElement) => (r.dataset.pane ? agentKey(r.dataset.m!, r.dataset.pane) : workspaceKey(r.dataset.m!, r.dataset.wsId!));
 const isWorkspaceRow = (r: HTMLElement) => r.dataset.wsId !== undefined;
@@ -207,7 +212,9 @@ function agentPicked(): boolean {
  * from the page's down, and whether the last of them has it (not a frame
  * of another origin, a plugin's content, or a browser pane's webview,
  * whose keys only the desktop app's shell sees: DesktopBrowser.onKeyUp). */
-export function keyboardFrames(doc: Document | undefined = typeof document === 'undefined' ? undefined : document): {
+export function keyboardFrames(
+  doc: Document | undefined = typeof commandWindow()?.document === 'undefined' ? undefined : commandWindow()?.document,
+): {
   windows: Window[];
   reached: boolean;
 } {
@@ -243,7 +250,7 @@ let unframe: Array<() => void> = [];
  * Escape, as in the page, while a swipe is under way. */
 function followFrames() {
   const { windows, reached } = keyboardFrames();
-  seen = reached && typeof document !== 'undefined' && document.hasFocus();
+  seen = reached && typeof commandWindow()?.document !== 'undefined' && commandWindow()?.document.hasFocus();
   for (const w of windows) {
     try {
       w.addEventListener('keyup', onRelease, true);
@@ -292,7 +299,7 @@ function holds(ev: Modifiers): boolean {
 /** A wheel delta in CSS pixels. */
 function px(delta: number, mode: number): number {
   if (mode === 1) return delta * 16;
-  if (mode === 2) return delta * (typeof window === 'undefined' ? 800 : window.innerHeight);
+  if (mode === 2) return delta * (typeof commandWindow() === 'undefined' ? 800 : commandWindow().innerHeight);
   return delta;
 }
 
@@ -301,7 +308,7 @@ const along = (target: SwipeTarget, ev: WheelEvent) => px(target === 'tab' ? ev.
 
 /** What a swipe up or down picks where ev is: over the left sidebar its
  * workspaces, elsewhere the right sidebar's tools. */
-const vertical = (ev: WheelEvent): SwipeTarget => (ev.target instanceof Element && ev.target.closest('.sidebar') ? 'workspace' : 'panel');
+const vertical = (ev: WheelEvent): SwipeTarget => (isDomElement(ev.target) && ev.target.closest('.sidebar') ? 'workspace' : 'panel');
 
 /** Starts a swipe through target's items on the one shown; false with
  * nothing to pick from. */
@@ -393,18 +400,18 @@ export function followSwipe(): () => void {
     upSince = true;
     if (active()) endSwipe(true);
   });
-  window.addEventListener('wheel', onWheel, { capture: true, passive: false });
-  window.addEventListener('keydown', onKeyDown, true);
-  window.addEventListener('keyup', onRelease, true);
-  window.addEventListener('pointermove', onRelease, { capture: true, passive: true });
-  window.addEventListener('blur', onBlur);
+  commandWindow().addEventListener('wheel', onWheel, { capture: true, passive: false });
+  commandWindow().addEventListener('keydown', onKeyDown, true);
+  commandWindow().addEventListener('keyup', onRelease, true);
+  commandWindow().addEventListener('pointermove', onRelease, { capture: true, passive: true });
+  commandWindow().addEventListener('blur', onBlur);
   return () => {
     endSwipe(false);
-    window.removeEventListener('wheel', onWheel, { capture: true });
-    window.removeEventListener('keydown', onKeyDown, true);
-    window.removeEventListener('keyup', onRelease, true);
-    window.removeEventListener('pointermove', onRelease, { capture: true });
-    window.removeEventListener('blur', onBlur);
+    commandWindow().removeEventListener('wheel', onWheel, { capture: true });
+    commandWindow().removeEventListener('keydown', onKeyDown, true);
+    commandWindow().removeEventListener('keyup', onRelease, true);
+    commandWindow().removeEventListener('pointermove', onRelease, { capture: true });
+    commandWindow().removeEventListener('blur', onBlur);
     offShell?.();
   };
 }

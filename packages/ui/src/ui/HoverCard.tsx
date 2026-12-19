@@ -1,3 +1,4 @@
+import { isDomElement, isDomNode, useWindow } from '../window';
 // Hover leaves keyboard focus with the trigger. Pinning asks the overlay
 // stack to handle Escape even when focus is elsewhere. A trigger with an
 // action keeps its click and offers Alt+Down to pin the card.
@@ -212,6 +213,9 @@ type Delay = { kind: 'open' | 'switch' | 'close' | 'defer'; timer: ReturnType<ty
 
 /** A card about its trigger (see the header). */
 export function HoverCard(props: HoverCardProps) {
+  const window = useWindow();
+  const document = window?.document;
+
   const {
     content,
     label,
@@ -286,7 +290,7 @@ export function HoverCard(props: HoverCardProps) {
       n.onOpenChange?.(isOpen);
     }
     const hitOf = (target: EventTarget | null): Hit | undefined => {
-      if (!(target instanceof Element) || !target.isConnected) return undefined;
+      if (!isDomElement(target) || !target.isConnected) return undefined;
       const tr = latest.current.triggers;
       if (tr) {
         const el = target.closest(tr.selector);
@@ -387,7 +391,7 @@ export function HoverCard(props: HoverCardProps) {
       s.last = pt;
       const st = now.current.view;
       const box = cardEl();
-      if (box && e.target instanceof Node && box.contains(e.target)) {
+      if (box && isDomNode(e.target) && box.contains(e.target)) {
         s.hit = undefined;
         s.overCard = true;
         s.aiming = false;

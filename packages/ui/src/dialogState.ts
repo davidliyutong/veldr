@@ -1,3 +1,4 @@
+import { windowStore, commandWindow } from './window';
 // In-app dialogs replacing the browser's confirm() and prompt(): callers
 // await a result, Dialogs.tsx renders the request. One dialog is shown at a
 // time; a new request cancels the previous one.
@@ -58,25 +59,36 @@ export type DialogRequest =
   | {
       kind: 'unsaved';
       /** The files with unsaved changes, and where each is. */
-      files: { name: string; place: string }[];
+      files: { name: string; place: string; unavailable?: boolean }[];
       /** A hub switch replaces the window, rather than its closing. */
       switching?: boolean;
       /** Save all, Don't Save, Cancel, or show the file at that index. */
       resolve(v: UnsavedAnswer | undefined): void;
     };
 
-export const useDialog = create<{ current?: DialogRequest }>(() => ({}));
+export const useDialog = windowStore(() => create<{ current?: DialogRequest }>(() => ({})));
 
+const owners = new WeakMap<DialogRequest, Window>();
+
+export function cancelWindowDialog(target: Window) {
+  const store = useDialog.forWindow(target);
+  const prev = store.getState().current;
+  if (!prev) return;
+  store.setState({ current: undefined });
+  if (prev.kind === 'confirm') prev.resolve(false);
+  else prev.resolve(undefined);
+}
 function show(req: DialogRequest) {
-  const prev = useDialog.getState().current;
-  if (prev?.kind === 'confirm') prev.resolve(false);
-  else if (prev) prev.resolve(undefined);
-  useDialog.setState({ current: req });
+  const target = commandWindow();
+  cancelWindowDialog(target);
+  owners.set(req, target);
+  useDialog.forWindow(target).setState({ current: req });
 }
 
-/** Closes the dialog shown for req (if it still is). */
+/** An AbortSignal may settle in a different window from the question. */
 export function closeDialog(req: DialogRequest) {
-  if (useDialog.getState().current === req) useDialog.setState({ current: undefined });
+  const store = useDialog.forWindow(owners.get(req));
+  if (store.getState().current === req) store.setState({ current: undefined });
 }
 
 export function confirmDialog(
@@ -164,7 +176,7 @@ export type UnsavedAnswer = 'save' | 'discard' | 'cancel' | { show: number };
 /** Asks, before the app closes (or switching shows another hub in its
  * window), about the files with unsaved changes it lists with where each
  * is (Escape cancels). */
-export function quitDialog(files: { name: string; place: string }[], switching = false): Promise<UnsavedAnswer> {
+export function quitDialog(files: { name: string; place: string; unavailable?: boolean }[], switching = false): Promise<UnsavedAnswer> {
   return new Promise((resolve) => show({ kind: 'unsaved', files, switching, resolve: (v) => resolve(v ?? 'cancel') }));
 }
 

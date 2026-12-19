@@ -30,7 +30,7 @@ Force push, rebase onto another branch, aborting an operation and discarding cha
 
 An ordinary file editor and a working-tree diff share a [working copy](28-file-explorer.md#shared-resource-working-copies). The files plugin saves both so the byte order mark, line endings, cache and change notifications agree. Only staged edits use the index writer. A reload can refresh the comparison side after more typing, but cannot replace the newer draft or its baseline. A save acknowledgement belongs to that copy even after the initiating pane closes. Only a clean copy permits closing without further review.
 
-A discard can succeed while someone edits a file or reuses its pane. Close only the original views whose edits this window reviewed. Leave another window's editors open because it owns their unsaved changes.
+A discard can succeed while someone edits a file or reuses its pane. Close only the original views whose edits the workbench reviewed. All windows of the app share a working copy.
 
 Staged content belongs to the index, including across unmounted panes. Its identity includes the machine and the exact repository boundary so that repositories with a common path prefix do not share drafts. Check pending staged edits before committing or unstaging. Publish the new mode and object ID before notifying split views of a save.
 

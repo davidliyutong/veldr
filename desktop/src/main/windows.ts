@@ -1,15 +1,16 @@
 // Main window & detached tab window creation, hub switching, and sequential quit coordination.
 import { app, BrowserWindow, dialog, screen } from 'electron';
+import crypto from 'node:crypto';
 import { join } from 'node:path';
 import { NAME } from '../../../backend/shared/lib/brand';
 import type { OpenTabWindowOptions } from '@workspace/desktop-contract';
 import { channels } from '../bridge';
 import { closeGuard, type CloseGuard } from '../closeGuard';
-import { clampWindowBounds, DETACHED_MIN_HEIGHT, DETACHED_MIN_WIDTH, detachedWindowUrl, MAX_DETACHED_WINDOWS } from '../detached';
+import { clampWindowBounds, DETACHED_MIN_HEIGHT, DETACHED_MIN_WIDTH, MAX_DETACHED_WINDOWS } from '../detached';
 import { DesktopError } from '../hub';
 import { quitsWithLastWindow } from '../platform';
 import { answered, unattended } from './unattended';
-import { detachedWindowPreferences, mainWindowPreferences } from '../policy';
+import { mainWindowPreferences } from '../policy';
 import { applyScreenshotWindow, screenshotWindowOptions } from '../screenshotMode';
 import { windowFrameOptions } from '../titlebar';
 import { DEFAULT_LOCAL_HUB_ID } from '../vscodeHost';
@@ -20,7 +21,6 @@ import {
   detachedWindowId,
   MAIN_WINDOW_ID,
   advanceQuit,
-  closeReason,
   canShowHub,
   windowHubSwitch,
   windowOriginFor,
@@ -64,7 +64,7 @@ function leaveUnattended(state: MainState, question: string): boolean {
 export interface WindowController {
   readonly showMain: () => void;
   readonly createWindow: (opts?: { bounds?: Electron.Rectangle; maximized?: boolean }) => void;
-  readonly openDetachedTabWindow: (req: OpenTabWindowOptions, callerHubId?: string) => boolean;
+  readonly openDetachedTabWindow: (req: OpenTabWindowOptions, callerHubId?: string) => string;
   readonly switchMainWindowHub: (targetHubId: string) => boolean;
   readonly requestHubSwitch: (targetHubId: string) => Promise<boolean>;
 }
@@ -84,6 +84,7 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     const win = previous?.win;
     if (targetHubId === state.mainHubId && win && !win.isDestroyed()) return true;
 
+    if (win && !win.isDestroyed()) state.auxiliary.revoke(win.webContents);
     state.plugins?.emitMainHubSwitch(targetHubId);
     for (const entry of liveWindows(state)) if (entry.kind === 'detached') entry.win.destroy();
     const bounds = win && !win.isDestroyed() ? win.getBounds() : undefined;
@@ -138,31 +139,61 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     register(win, hubId, `${windowOriginFor(state, hubId)}/`);
   }
 
-  function openDetachedTabWindow(req: OpenTabWindowOptions, hubId = state.mainHubId): boolean {
-    if (!canShowHub(state, hubId)) return false;
-    const key = `${req.m}\n${req.pane}`;
-    const existing = state.windows.get(detachedWindowId(key));
-    if (existing && !existing.win.isDestroyed()) {
-      if (existing.hubId !== hubId) return false;
-      bringForward(existing.win);
-      return true;
-    }
-    if (liveWindows(state).filter((entry) => entry.kind === 'detached').length >= MAX_DETACHED_WINDOWS) return false;
-    if (hubId !== DEFAULT_LOCAL_HUB_ID && !ensureRemoteHubRouter(state, hubId)) return false;
+  function openDetachedTabWindow(req: OpenTabWindowOptions, hubId = state.mainHubId): string {
+    const opener = state.mainWindow?.webContents;
+    if (
+      !opener ||
+      opener.isDestroyed() ||
+      state.switchingMainWindow ||
+      state.quitting ||
+      hubId !== state.mainHubId ||
+      !canShowHub(state, hubId) ||
+      state.quitAfterClose ||
+      state.auxiliary.pending + liveWindows(state).filter((e) => e.kind === 'detached').length >= MAX_DETACHED_WINDOWS
+    )
+      return '';
     const display =
       req.x !== undefined && req.y !== undefined ? screen.getDisplayNearestPoint({ x: req.x, y: req.y }) : screen.getPrimaryDisplay();
-    const win = new BrowserWindow({
-      ...defaults(req.title || NAME),
-      ...clampWindowBounds(req, display.workArea),
-      minWidth: DETACHED_MIN_WIDTH,
-      minHeight: DETACHED_MIN_HEIGHT,
-      webPreferences: detachedWindowPreferences(state.preloadPath, windowPartitionFor(hubId)),
+    const token = state.auxiliary.issue({
+      opener,
+      hub: hubId,
+      options: {
+        ...defaults(req.title || NAME),
+        ...clampWindowBounds(req, display.workArea),
+        minWidth: DETACHED_MIN_WIDTH,
+        minHeight: DETACHED_MIN_HEIGHT,
+      },
+      register(win) {
+        const child = win.webContents;
+        child.setWindowOpenHandler(() => ({ action: 'deny' }));
+        child.on('will-frame-navigate', (e) => e.preventDefault());
+        child.on('will-redirect', (e) => e.preventDefault());
+        let initial = true;
+        child.once('did-finish-load', () => {
+          initial = false;
+        });
+        child.on('did-start-navigation', (e) => {
+          if (initial && e.isMainFrame && e.url === 'about:blank') {
+            initial = false;
+            return;
+          }
+          if (win.isDestroyed()) return;
+          state.diagnostics.record({
+            channel: 'shell:window',
+            level: 'error',
+            code: 'navigation',
+            message: 'Auxiliary navigation blocked',
+          });
+          win.destroy();
+        });
+        register(win, hubId, undefined, token);
+        if (!state.screenshotMode.enabled) win.show();
+      },
     });
-    register(win, hubId, detachedWindowUrl(windowOriginFor(state, hubId), req.m, req.pane), key);
-    return true;
+    return token;
   }
 
-  function register(win: BrowserWindow, hubId: string, url: string, key?: string): void {
+  function register(win: BrowserWindow, hubId: string, url?: string, key?: string): void {
     const id = key === undefined ? MAIN_WINDOW_ID : detachedWindowId(key);
     const name = key === undefined ? 'main window' : `detached window ${key}`;
     const previous = state.windows.get(id);
@@ -171,34 +202,35 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     // Hub switches deliberately leave the old BrowserWindow alive until
     // the IPC response. Its events must never act on the new owner of id.
     const current = () => state.windows.get(id) === entry && !win.isDestroyed();
-    const guard: CloseGuard = closeGuard({
-      ask(purpose) {
-        if (!current()) return;
-        // A clean detached tab still needs a close request, without stealing focus.
-        if (entry.kind === 'main' || guard.hasUnsaved()) bringForward(win);
-        contents.send(channels.closeRequest, closeReason(state, entry, purpose));
-      },
-      close: () => {
-        if (current()) win.close();
-      },
-      cancelled: () => {
-        if (state.quitTarget === win) cancelQuit(state);
-      },
-      async confirmNative() {
-        if (!current() || contents.isDestroyed()) return false;
-        if (leaveUnattended(state, 'unsaved changes (hub switch)')) return true;
-        const frame = contents.mainFrame;
-        const { response } = await dialog.showMessageBox(win, leavePrompt(state));
-        return response === 0 && current() && !contents.isDestroyed() && frame === contents.mainFrame;
-      },
-      unattended: () => leaveUnattended(state, 'unsaved changes'),
-      setTimer(fn, ms) {
-        const timer = setTimeout(fn, ms);
-        return () => clearTimeout(timer);
-      },
-    });
-    const shared = { id, hubId, win, guard, disabledCommands: new Set<string>() };
-    const entry: TrackedWindow = key === undefined ? { ...shared, kind: 'main' } : { ...shared, kind: 'detached' };
+    const guard = (): CloseGuard =>
+      closeGuard({
+        ask(purpose) {
+          if (!current()) return;
+          if (entry.kind !== 'main') return;
+          bringForward(win);
+          contents.send(channels.closeRequest, purpose === 'switch' ? 'switch' : undefined);
+        },
+        close: () => {
+          if (current()) win.close();
+        },
+        cancelled: () => {
+          if (state.quitTarget === win) cancelQuit(state);
+        },
+        async confirmNative() {
+          if (!current() || contents.isDestroyed()) return false;
+          if (leaveUnattended(state, 'unsaved changes (hub switch)')) return true;
+          const frame = contents.mainFrame;
+          const { response } = await dialog.showMessageBox(win, leavePrompt(state));
+          return response === 0 && current() && !contents.isDestroyed() && frame === contents.mainFrame;
+        },
+        unattended: () => leaveUnattended(state, 'unsaved changes'),
+        setTimer(fn, ms) {
+          const timer = setTimeout(fn, ms);
+          return () => clearTimeout(timer);
+        },
+      });
+    const shared = { id, hubId, win, disabledCommands: new Set<string>() };
+    const entry: TrackedWindow = key === undefined ? { ...shared, kind: 'main', guard: guard() } : { ...shared, kind: 'detached' };
     state.windows.set(id, entry);
     if (drawnMaterial(state)) applyMaterial(state, win);
     if (hubId !== DEFAULT_LOCAL_HUB_ID) state.remoteHubs?.attachWindow(id, hubId);
@@ -214,9 +246,17 @@ export function createWindowController(state: MainState, onFail: (error: unknown
       if (current()) state.systemShutdown = true;
     });
     win.on('close', (event) => {
-      if (!current() || (entry.kind === 'detached' && entry.dockTimer)) return;
-      // Direct close removes the detached tab. Quitting preserves it.
-      if (!guard.onClose(state.systemShutdown, closeReason(state, entry, 'close') === 'close')) event.preventDefault();
+      if (!current()) return;
+      if (entry.kind === 'detached') {
+        if (state.systemShutdown || state.quitting || state.quitAfterClose) return;
+        event.preventDefault();
+        if (!entry.closeRequest) {
+          entry.closeRequest = crypto.randomUUID();
+          state.mainWindow?.webContents.send(channels.closeRequest, 'close', id, entry.closeRequest);
+        }
+        return;
+      }
+      if (!entry.guard.onClose(state.systemShutdown)) event.preventDefault();
     });
     contents.on('will-prevent-unload', (event) => {
       // preventDefault here accepts the unload despite a frame's objection.
@@ -244,8 +284,8 @@ export function createWindowController(state: MainState, onFail: (error: unknown
           message: `${name} renderer gone (${details.reason}, exit ${details.exitCode})`,
         });
       }
-      guard.reset();
       if (entry.kind === 'detached') return win.destroy();
+      entry.guard.reset();
       forgetMainPage(state);
       if (!state.quitting) void onFail(new DesktopError('desktop.rendererGone', details.reason));
     });
@@ -261,7 +301,11 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     });
     if (entry.kind === 'main') {
       contents.on('did-start-navigation', (details) => {
-        if (current() && details.isMainFrame && !details.isSameDocument) forgetMainPage(state);
+        if (current() && details.isMainFrame && !details.isSameDocument) {
+          state.auxiliary.revoke(contents);
+          for (const other of liveWindows(state)) if (other.kind === 'detached') other.win.destroy();
+          forgetMainPage(state);
+        }
       });
       if (state.platform === 'darwin') {
         const fullScreen = (full: boolean) => {
@@ -286,11 +330,12 @@ export function createWindowController(state: MainState, onFail: (error: unknown
       if (state.quitAfterClose) advanceQuit(state, () => app.quit());
       else if (entry.kind === 'main' && quitsWithLastWindow(state.platform)) app.quit();
     });
-    void win.loadURL(url).catch((error) => {
-      if (!current()) return;
-      if (entry.kind === 'detached') win.destroy();
-      else if (!state.quitting) return onFail(error);
-    });
+    if (url)
+      void win.loadURL(url).catch((error) => {
+        if (!current()) return;
+        if (entry.kind === 'detached') win.destroy();
+        else if (!state.quitting) return onFail(error);
+      });
   }
 
   return {

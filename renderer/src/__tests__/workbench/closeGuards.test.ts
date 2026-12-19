@@ -3,9 +3,7 @@
 // The guards before panes close (docs/features/52-ui-components.md): what
 // a closing ends is counted, a closing of several terminals or of agents at
 // work asks first while one that ends nothing does not, a held menu item
-// answers, each Undo toast brings back its own closing, a tab closed by a
-// detached window can be undone here, and a terminal that could not be
-// ended is said.
+// answers and each Undo toast brings back its own closing.
 import { installMachineSidebar } from '../../../../plugins/machines/ui/sidebar';
 import { mountResidents } from '../../plugin-host/platform/resident';
 import { installProgramMenu } from '../../../../plugins/terminals/ui/programMenu';
@@ -17,7 +15,7 @@ import { layoutOf, termTab, viewTab, workspaceOf } from '../layoutFixtures';
 import { answerConfirm } from '../answerDialog';
 import { actions, closeCount, confirmBulkClose, holdFor, lostText } from '../../actions';
 import '../../commands/commands';
-import { rememberClosed, resetClosed } from '../../workbench/closedPanes';
+import { resetClosed } from '../../workbench/closedPanes';
 import { useDialog } from '@workspace/ui/dialogState';
 import { resetDismissed } from '../../state/dismissedAttention';
 import { machineMenu } from '../../plugin-host/machineSidebar';
@@ -214,38 +212,6 @@ describe('Undo toasts', () => {
   });
 });
 
-describe('a tab closed by a detached window', () => {
-  it('can be undone in the main window, from the record handed over', async () => {
-    const record = rememberClosed('m', hub.layout('m')!, ['p1'])!;
-    const { group: _group, ...handed } = record;
-    resetClosed(30_000);
-    hub.model.mutate('m', (l) => ({ ...l, workspaces: l.workspaces.map((w, i) => (i ? w : { ...w, tabs: w.tabs.slice(1) })) }));
-    await settle();
-    expect(tabNames()).toEqual(['b', 'c']);
-    actions.adoptClosedTab(handed);
-    expect(toasts().at(-1)).toMatchObject({ msg: 'Tab closed.', action: { label: 'Undo' } });
-    toasts().at(-1)!.action!.run();
-    await settle();
-    expect(tabNames()).toEqual(['a', 'b', 'c']);
-    // A record whose time is over offers nothing.
-    useStore.setState({ toasts: [] });
-    actions.adoptClosedTab({ ...handed, deadline: Date.now() - 1 });
-    expect(toasts()).toEqual([]);
-  });
-
-  it('says which of its terminals still run, and shows them again', async () => {
-    vi.useFakeTimers();
-    // x9 is in no pane and is not about to end; p1 is in a pane.
-    actions.reportUnended('m', ['x9', 'p1', 'gone']);
-    await vi.advanceTimersByTimeAsync(2000);
-    const toast = toasts().at(-1)!;
-    expect(toast).toMatchObject({ kind: 'error', msg: 'A terminal of the closed window could not be ended and is still running.' });
-    toast.action!.run();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(hub.layout('m')!.workspaces[0].tabs.some((t) => t.focused === 'x9')).toBe(true);
-  });
-});
-
 describe('close identity', () => {
   it.each(['reconnect', 'identity change'])('retires a close question on %s even if the terminal names still match', async (change) => {
     const closing = actions.closeTab('m', 'w1w1w1w1', 1);
@@ -311,13 +277,6 @@ describe('close identity', () => {
     } else hub.event('m', 'foreground', 'p1', { pid: 1234 });
     await vi.advanceTimersByTimeAsync(1100);
     expect(labels()).toHaveLength(1);
-    expect(hub.calls.some((c) => c.method === 'terminal.kill')).toBe(false);
-  });
-  it('keeps a detached window’s failed handoff from ending a replacement program', async () => {
-    hub.refuse.add('terminal.label');
-    const done = hub.model.closeLater('m', 'x9', Date.now() + 1000, 'detached');
-    hub.event('m', 'restarted', 'x9', FakeHub.term('x9'));
-    expect(await done).toBeUndefined();
     expect(hub.calls.some((c) => c.method === 'terminal.kill')).toBe(false);
   });
   it.each(['reopen', 'restart'])('ignores a retry after a %s of the terminal', async (change) => {

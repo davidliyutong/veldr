@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // The menu of a web app's row, the same in the sidebar's list and on the
 // settings page: open it (with a profile of the user's choosing), outside
 // the app, copy its address, edit it, remove it (with Undo).
@@ -37,7 +38,11 @@ export function appMenuEntries(app: WebApp, profiles: readonly WebProfile[], o: 
   const out: MenuEntry[] = [
     { label: t('browser.webApps.openApp'), run: () => void openWebApp(app) },
     { label: t('browser.webApps.openWithProfile'), submenu: profileItems },
-    { label: t('browser.openOutside'), icon: <ExternalLink />, run: () => void window.open(app.url, '_blank', 'noopener,noreferrer') },
+    {
+      label: t('browser.openOutside'),
+      icon: <ExternalLink />,
+      run: () => void commandWindow().open(app.url, '_blank', 'noopener,noreferrer'),
+    },
     { label: t('browser.copyAddress'), icon: <Copy />, run: () => void copyWithFeedback(app.url) },
   ];
   if (o.stale) return out;

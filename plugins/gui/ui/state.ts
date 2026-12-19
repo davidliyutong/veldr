@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Windows of programs on machines (docs/features/14-gui-windows.md). The
 // hub sends each machine's display state; a window that appeared while
 // this page was open is "unseen" until it is opened, and marked on its
@@ -180,7 +181,7 @@ export async function closeGuiWindow(m: string, id: number): Promise<boolean> {
 /** Opens (or brings forward) the browser window showing a program window.
  * Returns false when the browser blocked the pop-up. */
 export function openGuiWindow(m: string, w: GuiWindow): boolean {
-  const win = window.open(
+  const win = commandWindow().open(
     guiUrl(m, w.id),
     `${APP_SLUG}-gui-${m}-${w.id}`,
     `popup,width=${Math.max(w.w, 240)},height=${Math.max(w.h, 160)}`,

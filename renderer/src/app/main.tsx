@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/ui/window';
 import { createRoot } from 'react-dom/client';
 import './desktopHosts';
 import './plugins';
@@ -15,7 +16,7 @@ import { hostCaps } from '../host';
 import { initUpdateCheck } from '../shell/update';
 import { initDebugHandle } from '../platform/debugHandle';
 import { followStandalonePage, matchStandaloneRoute } from '../platform/windowMode';
-import { parseDetachedTab } from '../workbench/detachedWindow';
+
 import { initDesktopPresence } from '../attention/presence';
 import { wheelStepsEnabled } from '../core/prefs';
 import { refuseStrayFileDrops } from '../workbench/drop';
@@ -56,15 +57,12 @@ installDesktopMentions();
 refuseStrayFileDrops();
 guardImeKeys();
 containSelections();
-// A standalone secondary page registered by a plugin (e.g. a GUI program window
-// in plugins/gui/), or a detached tab window showing only the tab's core panes
-// (see detachedWindow.ts).
 const standalone = matchStandaloneRoute(location.pathname, location.search);
-const detachedTab = standalone ? undefined : parseDetachedTab(location.pathname, location.search);
+
 if (standalone) {
   // Fetch settings and the standalone page chunk in parallel.
   const { settings } = startBootstrap({ preloadFont: standalone.route.preloadFont ?? false });
-  const root = createRoot(document.getElementById('root')!);
+  const root = createRoot(mainWindow()?.document.getElementById('root')!);
   const stop = followStandalonePage(standalone.route.id, location.pathname, location.search, settings, (page) => {
     const Page = page?.component;
     root.render(
@@ -73,17 +71,6 @@ if (standalone) {
   });
   if (import.meta.hot) import.meta.hot.dispose(stop);
   initDesktopPresence({ unlockSound: false });
-} else if (detachedTab) {
-  // Standalone core-pane window: keeps native window frame (no macOS titlebar inset).
-  const { settings } = startBootstrap({ preloadFont: true });
-  void Promise.all([settings, import('./DetachedTabApp')]).then(([, { DetachedTabApp }]) =>
-    createRoot(document.getElementById('root')!).render(
-      <UiProvider>
-        <DetachedTabApp m={detachedTab.m} pane={detachedTab.pane} />
-      </UiProvider>,
-    ),
-  );
-  initDesktopPresence();
 } else {
   applyTitlebar();
   // Fetch settings, keybindings, config and the bundled terminal font in
@@ -92,13 +79,13 @@ if (standalone) {
   const { settings } = startBootstrap({ preloadFont: true });
   initUpdateCheck();
   void settings.then(() => {
-    createRoot(document.getElementById('root')!).render(
+    createRoot(mainWindow()?.document.getElementById('root')!).render(
       <UiProvider>
         <App />
       </UiProvider>,
     );
     // The page's Notification permission needs a user gesture (windows without the shell's notification port).
-    if (!hostCaps().notifications) window.addEventListener('pointerdown', () => void requestNotifyPermission(), { once: true });
+    if (!hostCaps().notifications) mainWindow().addEventListener('pointerdown', () => void requestNotifyPermission(), { once: true });
   });
   // Input, shell window/subview focus, OS lock-screen, and mobile push policy
   // keep the hub updated for sound selection and mobile push arbitration.

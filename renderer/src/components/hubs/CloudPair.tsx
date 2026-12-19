@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 import { useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import type { DesktopCloudResult, PairedHubSummary } from '@workspace/desktop-contract';
@@ -28,6 +29,8 @@ function TimeLeft({ until }: { until: number }) {
 /** A shared device-code sign-in for the switcher and the built-in publisher.
  * The shell keeps the device code and token even if this view closes. */
 export function DesktopCloudAccount(props: Add | Publish) {
+  const window = useWindow();
+
   const [state, setState] = useState<Phase<'signedIn' | 'signedOut' | 'pending'>>();
   const [error, setError] = useState('');
   const [url, setUrl] = useState('');

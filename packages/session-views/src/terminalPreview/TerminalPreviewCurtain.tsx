@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // Terminal Advanced Preview Roll-Down Curtain (PLAN.md §11.1).
 //
 // Mounts inside .term-host as a zero-layout-impact absolute overlay so the
@@ -163,6 +164,8 @@ interface InnerProps extends TerminalPreviewCurtainProps {
 }
 
 function TerminalPreviewCurtainInner({ m, terminal, shown, agent, routes, sourceOptions, enterDelayMs }: InnerProps) {
+  const window = useWindow();
+
   const host = terminalPreviewHost;
   const layerRef = useRef<HTMLDivElement>(null);
   const cancelSpringRef = useRef<(() => void) | null>(null);

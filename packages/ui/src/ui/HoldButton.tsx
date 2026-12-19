@@ -1,3 +1,4 @@
+import { useWindow } from '../window';
 // A button that acts only when held: for an action started with the
 // pointer that ends several things or a running program at once
 // (docs/features/52-ui-components.md, the guards). It fills while it is
@@ -49,6 +50,8 @@ export function HoldButton({
   label?: string;
   children?: ReactNode;
 } & Data) {
+  const window = useWindow();
+
   const [holding, setHolding] = useState(false);
   const [hinting, setHinting] = useState(false);
   const timer = useRef<number | undefined>(undefined);

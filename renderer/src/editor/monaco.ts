@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Monaco, the editor of VS Code, for plugins' panes (the file explorer's
 // editor, diffs). It loads on first use: the main bundle does not carry it.
 // What loads is its core with every editor feature, its languages (their
@@ -182,17 +183,19 @@ const THEME = { dark: 'app-dark', light: 'app-light' } as const;
 /** Defines the app's themes from its design tokens and applies the one in
  * use. */
 function defineThemes(monaco: Monaco) {
-  const style = getComputedStyle(document.documentElement);
+  const style = getComputedStyle(commandWindow()?.document.documentElement);
   const v = (name: string, fallback: string) => hexColor(style.getPropertyValue(name), fallback);
   // Over a see-through window material (styles/material.css) the editor
   // lets its pane's tint through, and the current line is a tint of the
   // text; the sticky lines of scopes stay opaque over the code they cover.
-  const glass = !!document.documentElement.dataset.material;
+  const glass = !!commandWindow()?.document.documentElement.dataset.material;
   for (const kind of ['dark', 'light'] as const) {
     const dark = kind === 'dark';
     // The tokens are those of the theme in use; the other theme gets
     // Monaco's own colors until it is in use.
-    const own = document.documentElement.dataset.theme === kind || (!document.documentElement.dataset.theme && dark);
+    const own =
+      commandWindow()?.document.documentElement.dataset.theme === kind ||
+      (!commandWindow()?.document.documentElement.dataset.theme && dark);
     // A token's type is its role (tokensProvider); Monaco's own tokenizers
     // name theirs alike (comment, keyword, string, number, type, tag…), so
     // the languages they still color take the same colors. JSON's keys are

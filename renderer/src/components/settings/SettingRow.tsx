@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // @state setting-edit | Window, setting key and scope | Value, target or edit changes | Preserve newer typing and ask before overwriting another change | Discard on escape or leaving this control | Displayed setting and local draft
 // @state-input effective-settings | A changed baseline requires an explicit choice
 // @state-input write-context | A replacement connection retires implicit commits
@@ -120,6 +121,8 @@ export function SettingRow({
   requirementAbove?: boolean;
   pageOwner?: 'ui' | 'backend';
 }) {
+  const document = useWindow()?.document;
+
   const [feedback, setFeedback] = useState<{ kind: 'saving' } | Awaited<ReturnType<typeof editSetting>>>();
   const attempt = useRef(0);
   useEffect(() => {

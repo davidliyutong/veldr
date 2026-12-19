@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { withTestRoot } from '@test/teardown';
 
-import { useStore } from '../../state/store';
+import { useWindowUI, useStore } from '../../state/store';
 import { FakeHub, settle } from '../fakeTerms';
 import type { MachineState } from '../../lib/machine';
 import { Palette } from '../../components/Palette';
@@ -174,7 +174,7 @@ describe('the palette', () => {
     expect(ui.host.querySelector('.palette-backdrop')?.getAttribute('data-state')).toBe('open');
     expect(shellKeyContext()).toBe('dialog');
     await key('Escape');
-    expect(useStore.getState().palette).toBeUndefined();
+    expect(useWindowUI.getState().mode).toBeUndefined();
     // Leaving: drawn closed, taking nothing.
     expect(ui.host.querySelector('.palette-backdrop')?.getAttribute('data-state')).toBe('closed');
     expect(shellKeyContext()).toBe('shell');

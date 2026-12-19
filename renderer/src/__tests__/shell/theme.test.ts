@@ -248,6 +248,7 @@ describe('window materials', () => {
       'modal-backdrop': 'a dialog over the whole window, always a portal to the body, outside every see-through region',
     };
     const byFile: Record<string, string> = {
+      'app/DetachedTabApp.tsx': 'The root of another window has its own background and overlay stack.',
       '../../plugins/ai/ui/BatchReview.tsx': 'its drawer (a variable) is .ai-overlay-backdrop, kept opaque',
       '../../plugins/ai/ui/DiffReview.tsx': 'review cards portaled into Monaco view zones by renderCard: .ai-viewzone-card, kept opaque',
       'editor/monacoFind.tsx': "an editor's find bar in its container: the kit's FindBar, its root .find-bar and data-float",

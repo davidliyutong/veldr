@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/client-core/window';
 // Stream attachment, backoff retries, first-paint deferral, prelude reattach
 // & input queue, program reopen, scroll memory, and credit acks for TermPane.
 
@@ -88,7 +89,7 @@ export class PaneStreamController {
   }
 
   private transition(next: Attachment) {
-    if (this.phase.kind === 'backoff') window.clearTimeout(this.phase.timer);
+    if (this.phase.kind === 'backoff') mainWindow().clearTimeout(this.phase.timer);
     if (this.phase.kind === 'attaching') this.phase.input = undefined;
     this.phase = next;
   }
@@ -318,7 +319,7 @@ export class PaneStreamController {
             return;
           }
           const base = Math.min(ATTACH_RETRY_MAX_MS, ATTACH_RETRY_MIN_MS * 2 ** failures);
-          const timer = window.setTimeout(() => {
+          const timer = mainWindow().setTimeout(() => {
             this.transition({ kind: 'idle' });
             this.begin(failures + 1);
           }, retryDelay(base));
@@ -339,7 +340,7 @@ export class PaneStreamController {
   }
 
   private cancelPaint() {
-    if (typeof this.paint === 'object') window.clearTimeout(this.paint.timer);
+    if (typeof this.paint === 'object') mainWindow().clearTimeout(this.paint.timer);
     this.paint = 'empty';
   }
 
@@ -355,8 +356,8 @@ export class PaneStreamController {
       // Bulk can defer the first paint. A spinner can only bring it forward.
       paint.end = bytes >= PAINT_BULK ? Math.min(paint.limit, now + quiet) : Math.min(paint.end, now + PAINT_QUIET_MS);
     }
-    window.clearTimeout(paint.timer);
-    paint.timer = window.setTimeout(
+    mainWindow().clearTimeout(paint.timer);
+    paint.timer = mainWindow().setTimeout(
       () => {
         if (this.inactive || this.paint !== paint) return;
         this.paint = 'viewed';
@@ -374,8 +375,8 @@ export class PaneStreamController {
    * paused, an attached pane attaches again to show what it is now. */
   private preludeChanged() {
     if (this.h.isDisposed()) return;
-    window.clearTimeout(this.preludeTimer);
-    this.preludeTimer = window.setTimeout(() => {
+    mainWindow().clearTimeout(this.preludeTimer);
+    this.preludeTimer = mainWindow().setTimeout(() => {
       if (preludeOf(this.h.o.m, this.h.o.address) === this.preludeShown) return;
       this.reattach();
     }, PRELUDE_SETTLE_MS);
@@ -454,7 +455,7 @@ export class PaneStreamController {
     this.offPrelude();
     this.offProgram();
     this.h.clearResizeVerify();
-    window.clearTimeout(this.preludeTimer);
+    mainWindow().clearTimeout(this.preludeTimer);
     this.cancelPaint();
   };
 }

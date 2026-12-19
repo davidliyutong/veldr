@@ -1,3 +1,4 @@
+import { commandWindow, isTag } from '@workspace/ui/window';
 // Push-to-talk: the keys of the command ai.pushToTalk (keybindings.ts),
 // wherever the keyboard is in the page (editors and composers included),
 // seen before anything else on the window's capture phase:
@@ -59,15 +60,15 @@ export interface PushToTalkOptions {
 export const usePushToTalk = create<{ mode?: 'held' | 'latched'; key?: string }>(() => ({}));
 
 function isPasswordInputFocused(): boolean {
-  if (typeof document === 'undefined') return false;
-  const el = document.activeElement;
-  return el instanceof HTMLInputElement && el.type.toLowerCase() === 'password';
+  if (typeof commandWindow()?.document === 'undefined') return false;
+  const el = commandWindow()?.document.activeElement;
+  return isTag(el, 'input') && el.type.toLowerCase() === 'password';
 }
 
 /** Where the keyboard is, as keymap.ts names it. */
 function context(): KeyContext {
   if (keyContext() === 'dialog') return 'dialog';
-  const el = typeof document === 'undefined' ? null : document.activeElement;
+  const el = typeof commandWindow()?.document === 'undefined' ? null : commandWindow()?.document.activeElement;
   return el?.closest?.('.term-host') ? 'shell' : 'terminal';
 }
 
@@ -86,7 +87,7 @@ type Held =
   | { kind: 'key'; key: string; code: string; mods: readonly Modifier[]; at: number; started: boolean };
 
 export function installPushToTalk(opts: PushToTalkOptions): () => void {
-  const win = opts.target ?? window;
+  const win = opts.target ?? commandWindow();
   const holdMs = opts.holdMs ?? GESTURE_HOLD_MS;
   const bindings = opts.bindings ?? (() => useKeys.getState().effective);
   const listening = opts.isListening ?? (() => false);
@@ -297,7 +298,7 @@ export function installPushToTalk(opts: PushToTalkOptions): () => void {
   const onBlur = () => stopAll();
 
   const onVisibility = () => {
-    if (typeof document !== 'undefined' && document.hidden) stopAll();
+    if (typeof commandWindow()?.document !== 'undefined' && commandWindow()?.document.hidden) stopAll();
   };
 
   win.addEventListener('keydown', onKeyDown, true);
@@ -306,7 +307,7 @@ export function installPushToTalk(opts: PushToTalkOptions): () => void {
   win.addEventListener('pointerdown', onPointer, true);
   win.addEventListener('mousedown', onPointer, true);
   win.addEventListener('blur', onBlur);
-  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
+  if (typeof commandWindow()?.document !== 'undefined') commandWindow()?.document.addEventListener('visibilitychange', onVisibility);
   // A browser pane's keys reach the page only as Cmd's or Alt's release.
   const offWebviewKeyUp = host().browser.onKeyUp((key) => {
     const mod = modifierOfKey(key);
@@ -326,7 +327,7 @@ export function installPushToTalk(opts: PushToTalkOptions): () => void {
     win.removeEventListener('pointerdown', onPointer, true);
     win.removeEventListener('mousedown', onPointer, true);
     win.removeEventListener('blur', onBlur);
-    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
+    if (typeof commandWindow()?.document !== 'undefined') commandWindow()?.document.removeEventListener('visibilitychange', onVisibility);
     offWebviewKeyUp();
   };
 }

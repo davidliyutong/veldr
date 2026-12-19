@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // @state layout-sharing | Current desktop window, machine and workspace | identity, connection, visibility or workspace change | require a new launch and native confirmation | retire sharing and discard pending replies | Desktop main document and authenticated session
 // @state-input window-access | An identity change ends the active delegation
 // @state-input terminal-layout | Workspace changes end sharing and in-workspace edits invalidate the target
@@ -67,6 +68,9 @@ export function stopLayoutSharing(): LayoutSharingState {
 }
 
 export function LayoutNotice() {
+  const window = useWindow();
+  const document = window?.document;
+
   const port = desktopPlugin('inspection', desktopEndpoints);
   const [notice, setNotice] = useState<LayoutSharingState>(createLayoutSharing);
   const offered = notice.kind === 'unshared' && notice.offered;

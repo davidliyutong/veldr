@@ -98,7 +98,7 @@ describe('tabSelection multi-select and batch close', () => {
   });
 
   it('does not touch a detached tab during batch close and shows the affected terminal count', async () => {
-    useDetachedTabs.setState({ records: { w1: { winId: 'w1', m: 'm', initialPane: 't2', panes: ['t2'] } } });
+    useDetachedTabs.setState({ records: { w1: { winId: 'w1', m: 'm', panes: ['t2'] } } });
     extendTo(scope, 't1', 't3'); // visible range: [t1, t3] (t2 skipped)
     const menu = tabsMenu('m', 'ws1', selectedIds(scope)).filter(isItem);
     const closeItem = menu.find((i) => i.label === 'Close 2 Tabs');

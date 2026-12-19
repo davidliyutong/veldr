@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./window": "./src/window.ts",
     "./bytes": "./src/bytes.ts",
     "./cloudRequest": "./src/cloudRequest.ts",
     "./apiError": "./src/apiError.ts",

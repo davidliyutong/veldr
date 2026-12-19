@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/client-core/window';
 // Window-scoped rAF slot-rect synchronizer shared by offscreen-composited
 // surfaces (shared WebGL2 terminal panes, and reusable by native WebContentsView
 // browser/VS Code slots). Coalesces ResizeObserver, window resize, scroll, and
@@ -100,7 +101,7 @@ export class SlotTracker {
   private disposed = false;
 
   constructor(readonly doc: Document) {
-    this.win = (doc.defaultView as (Window & typeof globalThis) | null) ?? (typeof window !== 'undefined' ? window : undefined);
+    this.win = (doc.defaultView as (Window & typeof globalThis) | null) ?? (typeof mainWindow() !== 'undefined' ? mainWindow() : undefined);
     this.lastWinW = this.win?.innerWidth ?? 0;
     this.lastWinH = this.win?.innerHeight ?? 0;
     this.lastDpr = this.win?.devicePixelRatio || 1;
@@ -327,7 +328,7 @@ export class SlotTracker {
 const trackers = new WeakMap<Document, SlotTracker>();
 
 /** Returns the per-window SlotTracker for `doc`, creating it on first use. */
-export function slotTrackerFor(doc: Document = document): SlotTracker {
+export function slotTrackerFor(doc: Document = mainWindow()?.document): SlotTracker {
   let tracker = trackers.get(doc);
   if (!tracker) {
     tracker = new SlotTracker(doc);
@@ -337,7 +338,7 @@ export function slotTrackerFor(doc: Document = document): SlotTracker {
 }
 
 /** Disposes and removes the SlotTracker for `doc` (tests / window teardown). */
-export function resetSlotTracker(doc: Document = document): void {
+export function resetSlotTracker(doc: Document = mainWindow()?.document): void {
   const tracker = trackers.get(doc);
   if (tracker) {
     tracker.dispose();

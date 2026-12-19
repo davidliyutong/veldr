@@ -2,7 +2,7 @@
 
 import * as L from '../core/layout';
 import { workspaceCreated } from '../plugin-host/registry';
-import { confirmDetachedTabs, isDetachedWindow } from '../workbench/detachedWindow';
+
 import { terms } from '../state/terms';
 import { useStore } from '../state/store';
 import { captureLayoutWrite } from '../workbench/layoutTarget';
@@ -143,7 +143,6 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
       if (!valid()) return;
       const allPanes = list.flatMap((w) => w.tabs.flatMap(L.tabPanes));
       if (!(await confirmUnsaved(m, allPanes))) return;
-      if (!isDetachedWindow() && !(await confirmDetachedTabs(m, allPanes))) return;
       const sure = await confirmBulkClose(m, allPanes, {
         held: opts.held,
         bulk: list.length > 1,
@@ -187,7 +186,6 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
       const panesOf = lists.map(([m, list]) => [m, list.flatMap((w) => w.tabs.flatMap(L.tabPanes))] as const);
       for (const [m, panes] of panesOf) {
         if (!(await confirmUnsaved(m, panes))) return;
-        if (!isDetachedWindow() && !(await confirmDetachedTabs(m, panes))) return;
       }
       const titles = lists.flatMap(([m, list]) => list.map((w) => workspaceTitle(m, w)));
       const sure = await confirmBulkCloseAll(panesOf, {

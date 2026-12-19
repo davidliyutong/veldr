@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // A whiteboard tab without a board (boardId ""), where the new-tab menu's
 // Whiteboard and whiteboard.open start: a new board, or one of the hub's
 // boards, the latest opened in this browser (recent.ts) or changed on the hub
@@ -37,6 +38,8 @@ export interface WhiteboardLandingProps {
 }
 
 export function WhiteboardLanding({ m, workspace, focused, onOpen, onCreate }: WhiteboardLandingProps) {
+  const document = useWindow()?.document;
+
   const boardsMap = useWhiteboards((s) => s.boards);
   const order = useWhiteboards((s) => s.order);
   const loaded = useWhiteboards((s) => s.loaded);

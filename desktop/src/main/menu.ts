@@ -22,7 +22,7 @@ export function runMenuCommand(state: MainState, command: string, focused: BaseW
     }
     if (menuDisabledFor([command], mainDisabled(state), true, det.disabledCommands).has(command)) return;
     if (DETACHED_COMMANDS.has(command)) {
-      det.win.webContents.send(channels.command, command);
+      state.mainWindow?.webContents.send(channels.command, command, det.id);
       return;
     }
   }

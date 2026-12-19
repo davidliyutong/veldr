@@ -26,42 +26,34 @@ function placeOf(m: string, pane: string): string {
  * objection to unloading; another frame's (a VS Code window's) still gets
  * the shell's native question. */
 export async function answerClose(close: Pick<CloseConfirmPort, 'answerClose'>, reason?: CloseReason) {
-  setLeaving(false);
+  setLeaving();
   close.answerClose('asking');
   let answer: 'close' | 'stay' = 'stay';
   let show: { m: string; pane: string } | undefined;
   try {
-    answer = (await confirmWindowEdits((f) => (show = f), reason === 'switch')) ? 'close' : 'stay';
+    const files = allUnsaved();
+    const read = () => allUnsaved().map((file) => file.guard);
+    const { valid, finish } = reviewChanges(
+      files.map((f) => f.guard),
+      read,
+    );
+    const choice = files.length
+      ? await quitDialog(
+          files.map(({ m, pane, guard }) => ({ name: guard.name, place: placeOf(m, pane) })),
+          reason === 'switch',
+        )
+      : 'discard';
+    if (typeof choice === 'object') show = files[choice.show];
+    else if ((choice === 'save' || choice === 'discard') && (await finish(choice)) && valid(read())) {
+      // The unload exemption covers the review, never a later edit.
+      setLeaving(valid);
+      answer = 'close';
+    }
   } catch (e) {
     console.warn(e);
   }
-  if (answer === 'close') setLeaving(true);
   close.answerClose(answer);
   if (show) actions.focusPane(show.m, show.pane);
-}
-
-/** What the user chose: close (saved, or Don't Save) or stay (Cancel, a
- * failed save, Show, which calls show with the pane). */
-export async function confirmWindowEdits(
-  show: (f: { m: string; pane: string }) => void,
-  switching = false,
-  include?: (m: string, pane: string) => boolean,
-  focus?: () => void,
-): Promise<boolean> {
-  const files = allUnsaved(include);
-  if (!files.length) return true;
-  const finish = reviewChanges(
-    files.map((f) => f.guard),
-    () => allUnsaved(include).map((f) => f.guard),
-  );
-  focus?.();
-  const answer = await quitDialog(
-    files.map((f) => ({ name: f.guard.name, place: placeOf(f.m, f.pane) })),
-    switching,
-  );
-  if (answer === 'discard' || answer === 'save') return finish(answer);
-  if (typeof answer === 'object' && files[answer.show]) show(files[answer.show]);
-  return false;
 }
 
 /** Follows the desktop shell's close requests and keeps it told how many

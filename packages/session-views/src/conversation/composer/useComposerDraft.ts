@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // Composer draft state, cross-window draft sync, conflict/unsaved recovery, and textarea auto-grow/selection lifecycle.
 import {
   useCallback,
@@ -51,6 +52,8 @@ export function useComposerDraft({
   setPreview: Dispatch<SetStateAction<boolean>>;
   setCaret: Dispatch<SetStateAction<number>>;
 }) {
+  const window = useWindow();
+
   const [draft, setDraft] = useState(() => draftOf(source));
   // Async callbacks also need edits made before React's next render.
   const draftRef = useRef(draft);

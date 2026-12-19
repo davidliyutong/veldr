@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/ui/window';
 // @state renderer-appearance | Renderer window | Settings or system change | Reapply current preferences | Drop subscriptions on disposal | Rendered desktop appearance
 // @state-input system-appearance | Resolve automatic settings
 // @state-input effective-settings | Apply explicit desktop overrides
@@ -110,8 +111,8 @@ export function currentAppearance(): Appearance {
 
 function apply(p: Prefs) {
   const kind = resolveTheme(p.theme);
-  const root = document.documentElement;
-  applyThemeAttributes(kind, p.colorTheme, document);
+  const root = mainWindow()?.document.documentElement;
+  applyThemeAttributes(kind, p.colorTheme, mainWindow()?.document);
   // A material the desktop app draws behind the page: the page's window
   // surfaces let it through (styles/material.css), the terminals as much as
   // the opacity says (backgroundAlpha).
@@ -136,7 +137,9 @@ function apply(p: Prefs) {
   const monoFont = monoCssFontFamily(p.termFontFamily, p.termCjkFontFamily);
   if (monoFont) root.style.setProperty('--mono', monoFont);
   else root.style.removeProperty('--mono');
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(root).getPropertyValue('--bg').trim());
+  mainWindow()
+    ?.document.querySelector('meta[name="theme-color"]')
+    ?.setAttribute('content', getComputedStyle(root).getPropertyValue('--bg').trim());
   conn.setTheme(kind);
 }
 

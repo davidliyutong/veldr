@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/client-core/window';
 // Ghostty's terminal emulator (libghostty-vt) compiled to WebAssembly
 // (ghostty-vt.wasm, built by backend/scripts/fetch-deps.ts). This module loads
 // it once and gives the rest of vt/ what the C API needs from JavaScript:
@@ -315,7 +316,7 @@ export function loadVt(): Promise<Vt> {
 }
 
 let ready: Vt | undefined;
-void (typeof window !== 'undefined' && typeof WebAssembly !== 'undefined'
+void (typeof mainWindow() !== 'undefined' && typeof WebAssembly !== 'undefined'
   ? loadVt().then(
       (vt) => (ready = vt),
       () => {},

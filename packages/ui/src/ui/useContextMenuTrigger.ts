@@ -1,3 +1,4 @@
+import { isDomElement } from '../window';
 // Opening an element's menu every way it is asked for: a right click (or
 // Control-click on macOS, which the browser reports as one) at the
 // pointer; the menu key or Shift+F10 at the element; a long press on a
@@ -43,7 +44,7 @@ function below(el: Element): { clientX: number; clientY: number } {
 }
 
 /** Whether an event comes from a text field, whose menu is the browser's. */
-const inField = (e: SyntheticEvent) => e.target instanceof Element && !!e.target.closest('input, textarea, [contenteditable]');
+const inField = (e: SyntheticEvent) => isDomElement(e.target) && !!e.target.closest('input, textarea, [contenteditable]');
 
 /** Props for an element whose menu opens by right click, the menu key or
  * Shift+F10, and a long press on touch screens; `open` opens it. */

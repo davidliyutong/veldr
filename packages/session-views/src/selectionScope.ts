@@ -1,3 +1,4 @@
+import { isDomElement, commandWindow, isHtmlElement, isDomNode } from '@workspace/ui/window';
 // Read-only text the user selects and copies (an AI result, a chat's
 // transcript, a Markdown or file preview, a PDF's pages, a dialog) is a
 // selection scope: an element marked data-select-scope, and every modal
@@ -41,7 +42,7 @@ const SURFACE = '.pane:not(.kept), .panel, .settings-panel';
 const DRAG_BOUNDARY = '.pane:not(.kept), .panel-body, .settings-body, .toast';
 const BACKDROP = '.modal-backdrop, .palette-backdrop';
 
-const elementOf = (n: Node | null | undefined): Element | null => (!n ? null : n instanceof Element ? n : n.parentElement);
+const elementOf = (n: Node | null | undefined): Element | null => (!n ? null : isDomElement(n) ? n : n.parentElement);
 
 const isShown = (el: Element): boolean => !el.closest(HIDDEN_SUBTREE);
 
@@ -83,8 +84,8 @@ function activePaneOf(doc: Document): HTMLElement | null {
  * one the selection is anchored in (when target is the page, holds it, or
  * shares its surface), else the sole unambiguous visible scope of target, its
  * surface, or (from the page with no modal open) the focused pane. */
-export function scopeFor(target: EventTarget | null, doc: Document = document): Element | undefined {
-  const el = target instanceof Element ? target : null;
+export function scopeFor(target: EventTarget | null, doc: Document = commandWindow()?.document): Element | undefined {
+  const el = isDomElement(target) ? target : null;
   if (!el || !isShown(el)) return undefined;
   const own = scopeOf(el);
   if (own) return own;
@@ -133,7 +134,7 @@ export function clearHiddenSubtreeState(container: Element | null | undefined): 
   if (!container) return;
   const doc = container.ownerDocument;
   const active = doc.activeElement;
-  if (active instanceof HTMLElement && container.contains(active)) active.blur();
+  if (isHtmlElement(active) && container.contains(active)) active.blur();
   const sel = doc.getSelection();
   if (!sel || sel.rangeCount === 0) return;
   for (const node of [sel.anchorNode, sel.focusNode]) {
@@ -172,7 +173,7 @@ const isPrintKey = (e: KeyboardEvent) => (e.key ?? '').toLowerCase() === 'p' && 
 
 /** Keeps selections and document-level editing shortcuts within their surface
  * boundaries in `win`; returns a disposer. */
-export function containSelections(win: Window = window): () => void {
+export function containSelections(win: Window = commandWindow()): () => void {
   const doc = win.document;
   let pressed: Element | undefined;
   let active: Element | undefined;
@@ -199,7 +200,7 @@ export function containSelections(win: Window = window): () => void {
     end();
     // A finger's drag scrolls; touch selects with handles, not drags.
     if (e.button !== 0 || e.pointerType === 'touch') return;
-    const el = e.target instanceof Node ? elementOf(e.target) : null;
+    const el = isDomNode(e.target) ? elementOf(e.target) : null;
     pressed = el ? dragContainerOf(el) : undefined;
   };
   // Only a drag changes the page's styles (the whole page is styled again).
@@ -216,7 +217,7 @@ export function containSelections(win: Window = window): () => void {
   };
   // What has the keyboard is in a scope (a dialog's button).
   const onScopeKey = (e: KeyboardEvent) => {
-    if (e.defaultPrevented || !isSelectAll(e) || !(e.target instanceof Element)) return;
+    if (e.defaultPrevented || !isSelectAll(e) || !isDomElement(e.target)) return;
     const scope = scopeOf(e.target);
     if (!scope) return;
     e.preventDefault();
@@ -226,7 +227,7 @@ export function containSelections(win: Window = window): () => void {
   // document-wide Select All, ghost Undo/Redo/Cut, Save Page and Print leaks.
   const onKey = (e: KeyboardEvent) => {
     if (e.defaultPrevented || forwardedSave.has(e)) return;
-    const el = e.target instanceof Element ? e.target : null;
+    const el = isDomElement(e.target) ? e.target : null;
     if (isSelectAll(e)) {
       if (el && !scopeOf(el) && el.closest(TEXT_FIELD)) return;
       const scope = scopeFor(e.target, doc);

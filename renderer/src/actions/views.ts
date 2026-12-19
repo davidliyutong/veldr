@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // File preview, plugin view, and unified path opening actions.
 
 import * as L from '../core/layout';
@@ -88,7 +89,7 @@ export function createViewActions(self: ViewActionDeps) {
       const layout = read();
       if (!layout) return;
       const from = L.locate(layout, terminal) ? terminal : undefined;
-      if (typeof document !== 'undefined' && !document.hasFocus()) window.focus();
+      if (typeof commandWindow()?.document !== 'undefined' && !commandWindow()?.document.hasFocus()) commandWindow().focus();
       const { opener, current } = captureFileOpener(() => {
         const active = read();
         return !!active && (!from || !!L.locate(active, from));

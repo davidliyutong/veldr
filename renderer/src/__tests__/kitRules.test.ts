@@ -249,3 +249,30 @@ describe('shrinking kit exceptions', () => {
     expect(problems[2]).toContain(control);
   });
 });
+
+describe('auxiliary window boundaries', () => {
+  it('distinguishes the owning document from globals and rejects cross-realm checks and embedded frames', async () => {
+    const { windowIssues } = (await import(/* @vite-ignore */ fs.realpathSync('scripts/windowRules.mjs'))) as {
+      windowIssues(text: string, file: string): Array<{ line: number }>;
+    };
+    const source = [
+      'function view(window:Window) { const document=window.document; return document.body; }',
+      'function outside() { return document.body; }',
+      'window.addEventListener("focus", callback);',
+      'globalThis.document.body;',
+      'const {window:w}=self;',
+      'el instanceof HTMLInputElement;',
+      'el instanceof owner.Node;',
+      'const frame=<iframe/>;',
+      'const obj=<object/>;',
+      'doc.createElement("embed");',
+      'React.createElement("frame");',
+      'doc.createElementNS(namespace,"iframe");',
+      'value instanceof File;',
+      'event.data instanceof owner.Blob;',
+      'error instanceof DOMException;',
+      'const button=<Button/>; error instanceof Error;',
+    ].join('\n');
+    expect(windowIssues(source, 'example.tsx').map((x) => x.line)).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+  });
+});

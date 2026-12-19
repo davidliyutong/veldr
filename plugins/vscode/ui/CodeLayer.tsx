@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // VS Code panes: mounts isolated-origin native Electron `WebContentsView`
 // instances via `NativeCodeFrame` with rAF sync, `[data-float]` occlusion,
 // and `host().vscode.onFocus` focus reporting, plus what a pane's body says
@@ -13,7 +14,7 @@ import { nudgeNativeViews } from '@host/nativeViews';
 import * as L from '@host/layout';
 import { t } from '@host/i18n';
 import { machineControl } from '@host/machineControl';
-import { detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '@host/detachedWindow';
+import { ownsPane, detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '@host/detachedWindow';
 import { EmptyState, IconButton, usePaneHeader, type ActionBarItem } from '@workspace/ui';
 import type { TerminalHeaderProps } from '@host/contributions';
 import { commandLabel } from '@host/keymap';
@@ -104,7 +105,7 @@ export function useCodeOff(m: string): CodeOff | undefined {
   return disabled ? 'disabled' : stopped ? 'stopped' : undefined;
 }
 
-/** The VS Code panes' layer: isolated native WebContentsView coordinator; once per page. */
+/** The VS Code panes' layer: isolated native WebContentsView coordinator; once per window. */
 export const CodeLayer = memo(function CodeLayer() {
   const frames = useFrames((s) => s.frames);
   const shown = useFrames((s) => s.shown);
@@ -115,22 +116,23 @@ export const CodeLayer = memo(function CodeLayer() {
   const usable = useMemo(() => new Set(usableList ? usableList.split('\n') : []), [usableList]);
   const views = useMemo(() => new Set(viewsList ? viewsList.split('\n') : []), [viewsList]);
   const detachedRecords = useDetachedTabs((s) => s.records);
-  const detachedWin = isDetachedWindow();
+  const target = useWindow();
+  const detachedWin = isDetachedWindow(target);
 
   useEffect(() => {
     // Disabled and removed machines have no code-server.
     const off = (m: string) => !usable.has(m) || !!stopped[m];
-    const isDetached = (fr: Frame) => !detachedWin && !!detachedRecordForPane(fr.m, L.codeKey(fr.id), detachedRecords);
+    if (detachedWin) return;
+    const isDetached = (fr: Frame) => !!detachedRecordForPane(fr.m, L.codeKey(fr.id), detachedRecords);
     // A view is alive while its machine's layout holds it and it has not moved
     // to a detached window; unknown while that layout is not read (away).
     const alive = (fr: Frame) => {
-      if (isDetached(fr)) return false;
       return views.has(`${fr.m}|`) ? views.has(frameKey(fr.m, fr.id)) : undefined;
     };
     const s = useFrames.getState();
     const next = nextFrames(s.frames, s.shown, alive, off, Date.now());
     if (next !== s.frames) {
-      const v = host().vscode;
+      const v = host(target).vscode;
       for (const [k, fr] of Object.entries(s.frames)) {
         if (k in next) continue;
         if (isDetached(fr) && !off(fr.m)) {
@@ -146,12 +148,12 @@ export const CodeLayer = memo(function CodeLayer() {
   }, [shown, stopped, usable, views, detachedRecords, detachedWin]);
 
   // With the plugin turned off or unmounted, destroy live native views and clear state.
-  useEffect(() => destroyLiveFrames, []);
+  useEffect(() => (detachedWin ? undefined : destroyLiveFrames), [detachedWin]);
 
   // Subscribe to main-process focus & crash events so bridge window matching
   // works and renderer crashes show a recovery prompt instead of a white screen.
   useEffect(() => {
-    const v = host().vscode;
+    const v = host(target).vscode;
     const offFocus = v.onFocus((ev) => {
       nativeViewFocused(ev.viewId);
     });
@@ -167,19 +169,21 @@ export const CodeLayer = memo(function CodeLayer() {
         setFrameCrashed(ev.viewId, { reason: ev.reason, detail });
       }) ?? (() => {});
     const onHostFocus = () => setNativeFocused(undefined);
-    window.addEventListener('focus', onHostFocus);
+    target.addEventListener('focus', onHostFocus);
     return () => {
       offFocus();
       offCrash();
-      window.removeEventListener('focus', onHostFocus);
+      target.removeEventListener('focus', onHostFocus);
     };
   }, []);
 
   return (
     <div className="code-layer">
-      {Object.entries(frames).map(([k, fr]) => (
-        <NativeCodeFrame key={k} k={k} frame={fr} />
-      ))}
+      {Object.entries(frames)
+        .filter(([, fr]) => ownsPane(target, fr.m, L.codeKey(fr.id), detachedRecords))
+        .map(([k, fr]) => (
+          <NativeCodeFrame key={k} k={k} frame={fr} />
+        ))}
     </div>
   );
 });

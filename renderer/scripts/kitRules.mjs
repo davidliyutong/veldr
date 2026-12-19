@@ -117,7 +117,7 @@ const SOURCE = /\.(tsx?|mts|mjs|jsx?)$/;
 export const isTest = (rel) => /(^|\/)(__tests__|testdata)\//.test(rel) || /\.test\.[cm]?[jt]sx?$/.test(rel);
 
 /** The sources under dir (relative to root), sorted, node_modules aside. */
-function sources(root, dir, pattern = SOURCE) {
+export function sources(root, dir, pattern = SOURCE) {
   const out = [];
   const walk = (abs) => {
     let names;

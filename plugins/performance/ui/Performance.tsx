@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // The settings' Performance page, below its settings: what the app uses
 // now (sample.ts), read every two seconds while the page is shown, as the
 // kit's Table of its parts, along with main-thread long-task and per-frame
@@ -48,6 +49,8 @@ const usageColumns = (): TableColumn<UsageRow>[] => {
 };
 
 export function Performance() {
+  const window = useWindow();
+
   const [usage, setUsage] = useState<Usage>();
   useEffect(() => {
     let live = true;

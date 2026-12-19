@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // @state editor-placement | Foreground file, machine and editor pane | another opening, focus change or retired provider | resolve active companions again | dismiss the old choice and retain the editor | Current layout and explicit client preference
 // @state-input plugin-activation | An open picker belongs to the panel registration that supplied the choice
 // @state-input terminal-layout | A moved focus or replaced editor cannot receive the previous choice
@@ -164,7 +165,7 @@ async function openWithPanel(m: string, path: string, o: OpenEditorOptions, choi
       usePluginList.subscribe(check),
     ];
     void pick(
-      { x: window.innerWidth / 2, y: window.innerHeight / 3 },
+      { x: commandWindow().innerWidth / 2, y: commandWindow().innerHeight / 3 },
       {
         label,
         signal: token.signal,
@@ -319,11 +320,12 @@ export async function quickLook(m: string, path: string, el?: HTMLElement | null
 
 /** A new terminal in dir, beside the focused pane (else in a new tab). */
 export async function openTerminal(m: string, dir: string): Promise<void> {
-  const layout = terms.layout(m);
-  const from = layout && current()?.m === m ? L.focusedPane(layout) : undefined;
+  const active = current();
+  const from = active?.m === m ? active.focused : undefined;
+  const leaf = active && from && L.findLeaf(active.layout, from);
   try {
     const address = await terms.run(m, { split: true, cwd: dir }, (l, a) => {
-      const next = from ? L.splitPane(l, from, 'horizontal', { terminal: a }) : l;
+      const next = from && leaf && L.samePane(leaf, L.findLeaf(l, from)) ? L.splitPane(l, from, 'horizontal', { terminal: a }) : l;
       return next === l ? L.openTerminal(l, a) : next;
     });
     if (address) {

@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 import {
   machineMenu,
   machinesMenu,
@@ -431,6 +432,9 @@ function keepScroll(top: number) {
  * zero React renders, committing width (or hiding when dragged far left) on
  * pointerup; a double click gives the default width back. */
 const SidebarResizer = memo(function SidebarResizer() {
+  const window = useWindow();
+  const document = window?.document;
+
   const onPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (ev.button !== 0) return;
     ev.preventDefault();

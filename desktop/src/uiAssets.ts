@@ -9,7 +9,7 @@
 // [A-Za-z0-9._@~+-], is not "." or "..", and the file it resolves to is a
 // regular file below the root (no symbolic link leads out). A missing file
 // below assets/ is 404; any other path gets the app shell (index.html),
-// whose client-side routes (`/`, `/window/tab`, `/m/:id/gui/:win`) it is.
+// whose client-side routes (`/`, `/m/:id/gui/:win`) it is.
 import * as fs from 'node:fs';
 import { join, sep } from 'node:path';
 import { SECURITY_HEADERS } from '../../backend/shared/lib/securityHeaders';

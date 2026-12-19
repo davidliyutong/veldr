@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/client-core/window';
 // Shared WebGL2 canvas per window (docs/features/26-web-terminals.md#one-webgl2-canvas-per-window):
 //
 // One fixed WebGL2 canvas sits behind the pane DOM per Document/Window
@@ -92,7 +93,7 @@ export class SharedWebGLHost {
 
   constructor(doc: Document) {
     this.doc = doc;
-    this.win = (doc.defaultView as (Window & typeof globalThis) | null) ?? (typeof window !== 'undefined' ? window : undefined);
+    this.win = (doc.defaultView as (Window & typeof globalThis) | null) ?? (typeof mainWindow() !== 'undefined' ? mainWindow() : undefined);
     const canvas = doc.createElement('canvas');
     canvas.className = 'term-shared-canvas';
     canvas.setAttribute('aria-hidden', 'true');
@@ -507,7 +508,7 @@ export class SharedWebGLHost {
 const hosts = new WeakMap<Document, SharedWebGLHost | null>();
 
 /** Returns this window's SharedWebGLHost, creating it lazily; null when WebGL2 is unavailable. */
-export function getSharedWebGLHost(doc: Document = document): SharedWebGLHost | null {
+export function getSharedWebGLHost(doc: Document = mainWindow()?.document): SharedWebGLHost | null {
   if (hosts.has(doc)) return hosts.get(doc) ?? null;
   try {
     const host = new SharedWebGLHost(doc);
@@ -521,7 +522,7 @@ export function getSharedWebGLHost(doc: Document = document): SharedWebGLHost | 
 
 /** Creates a SharedGLSlotRenderer on `hostEl`'s window; null when WebGL2 is unavailable. */
 export function createSharedRenderer(hostEl: HTMLElement, opts?: { onResize?: () => void }): SharedGLSlotRenderer | null {
-  const doc = hostEl.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined);
+  const doc = hostEl.ownerDocument ?? (typeof mainWindow()?.document !== 'undefined' ? mainWindow()?.document : undefined);
   if (!doc) return null;
   const host = getSharedWebGLHost(doc);
   if (!host) return null;
@@ -529,7 +530,7 @@ export function createSharedRenderer(hostEl: HTMLElement, opts?: { onResize?: ()
 }
 
 /** Disposes and clears the SharedWebGLHost for `doc` (tests / teardown). */
-export function resetSharedWebGLHost(doc: Document = document): void {
+export function resetSharedWebGLHost(doc: Document = mainWindow()?.document): void {
   const host = hosts.get(doc);
   if (host) host.dispose();
   hosts.delete(doc);

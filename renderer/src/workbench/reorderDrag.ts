@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Dragging a tab within the tab bar (tabDrag.ts), or a workspace within its
 // machine's list in the sidebar, reorders it in the machine's layout document; dragging a
 // machine's header among the machines reorders the machines (the hub stores
@@ -130,7 +131,7 @@ export function startWorkspaceDrag(ev: DragStart, src: { m: string; ws: string; 
     current: captureLayoutWrite(src.m),
     order: () => terms.layout(src.m)?.workspaces.map((ws) => ws.id),
     axis: 'y',
-    list: () => document.querySelector(`.machine-body[data-m="${CSS.escape(src.m)}"]`),
+    list: () => commandWindow()?.document.querySelector(`.machine-body[data-m="${CSS.escape(src.m)}"]`),
     items: '.ws-item[data-ws-id]',
     idAttr: 'data-ws-id',
     block: many,
@@ -152,7 +153,7 @@ export function startMachineDrag(
     current: () => writable.every((check) => check()),
     order: () => useStore.getState().order,
     axis: 'y',
-    list: () => document.querySelector('.sidebar-scroll'),
+    list: () => commandWindow()?.document.querySelector('.sidebar-scroll'),
     items: '.machine[data-machine]',
     idAttr: 'data-machine',
     block: many,

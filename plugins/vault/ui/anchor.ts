@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Where a small form opened from a menu goes (the vault's New Group, Move to
 // Group, Who May Read): menus run their items once they closed, so the
 // form is anchored where the item was pressed when that was a moment ago,
@@ -13,9 +14,9 @@ let watching = false;
 
 /** Starts remembering where the pointer last pressed (once per window). */
 export function watchPresses(): void {
-  if (watching || typeof window === 'undefined') return;
+  if (watching || typeof commandWindow() === 'undefined') return;
   watching = true;
-  window.addEventListener(
+  commandWindow().addEventListener(
     'pointerdown',
     (e) => {
       last = { x: e.clientX, y: e.clientY, at: Date.now() };
@@ -29,7 +30,7 @@ export function watchPresses(): void {
 export function anchorNow(el?: Element | null): PopoverAnchor {
   if (el?.isConnected) return { current: el };
   if (last && Date.now() - last.at < RECENT_MS) return { x: last.x, y: last.y };
-  const active = typeof document !== 'undefined' ? document.activeElement : null;
-  if (active && active !== document.body) return { current: active };
-  return { x: Math.round(window.innerWidth / 2), y: Math.round(window.innerHeight / 3) };
+  const active = typeof commandWindow()?.document !== 'undefined' ? commandWindow()?.document.activeElement : null;
+  if (active && active !== commandWindow()?.document.body) return { current: active };
+  return { x: Math.round(commandWindow().innerWidth / 2), y: Math.round(commandWindow().innerHeight / 3) };
 }
