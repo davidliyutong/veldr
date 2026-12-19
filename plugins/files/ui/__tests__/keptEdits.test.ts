@@ -2,9 +2,9 @@
 //
 // Unsaved EditorPane text outlives its pane's component while the pane stays
 // in the layout (another tab, workspace, machine, or zoomed pane), prompts on
-// close, saves without the component, and is freed once the pane leaves the
-// layout.
+// close, saves without the component, and stays editable if the shared pane disappears.
 
+import { saveCopy } from '../writeReceipt';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -82,10 +82,13 @@ vi.mock('../../../../renderer/src/editor/monaco', () => ({
 
 import { anyUnsaved, unsavedPanes } from '../../../../renderer/src/state/panes';
 import { workingCopies } from '../../../../renderer/src/editor/workingCopy';
-import { confirmUnsaved, dropEdit } from '../../../../renderer/src/workbench/unsaved';
+import { confirmUnsaved } from '../../../../renderer/src/workbench/unsaved';
 import { useDialog } from '@workspace/ui/dialogState';
 import { FileExplorerService } from '../../../../renderer/src/plugin-host/platform';
-import { withService } from '@test/plugins';
+import { withPlugins, withService } from '@test/plugins';
+import { filesPlugin } from '../index';
+import { layoutOf, workspaceOf, viewTab } from '@test/layout';
+withPlugins([filesPlugin]);
 import { FakeHub, readyMachine, seedMachines, settle } from '@test/hub';
 import { EditorPane } from '../EditorPane';
 import { fileExplorerApi } from '../ops';
@@ -121,12 +124,21 @@ describe('EditorPane kept edits', () => {
     });
 
   let hub: FakeHub;
+  beforeEach(() => workingCopies.registerSave('file', (copy, force) => saveCopy(copy, copy.path, force)));
   beforeEach(async () => {
     file = { text: 'hello', size: 5, mtime: 7000 };
     writes.length = 0;
     editor.model = undefined;
     hub = new FakeHub();
-    hub.machine('m', [], FakeHub.editorLayout('v1', 'd1'));
+    hub.machine(
+      'm',
+      [],
+      layoutOf(
+        workspaceOf([viewTab(editorPane().props.view), viewTab({ id: 'd1', plugin: 'files', kind: 'editor', path: '/other' })], {
+          id: 'w',
+        }),
+      ),
+    );
     hub.install().subscribe('m');
     await settle();
     vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
@@ -148,7 +160,7 @@ describe('EditorPane kept edits', () => {
     seedMachines([readyMachine('m')]);
   });
   afterEach(() => {
-    dropEdit('m', 'view:v1');
+    workingCopies.reset();
     hub.model.forget('m');
     vi.unstubAllGlobals();
   });
@@ -191,7 +203,7 @@ describe('EditorPane kept edits', () => {
     expect(model.disposed).toBe(true);
   });
 
-  it('frees a clean editor at once, and a kept edit once the layout no longer has its pane', async () => {
+  it('frees a clean editor but preserves a draft across refusal and reconnect', async () => {
     await mount(editorPane());
     const clean = editor.model!;
     expect(workingCopies.mountedTextDirty('m', 'view:v1')).toBe(false);
@@ -218,12 +230,13 @@ describe('EditorPane kept edits', () => {
     hub.model.mutate('m', closed);
     expect(model.disposed).toBe(false);
     await settle();
-    expect(workingCopies.detachedForPane('m', 'view:v1')).toBeUndefined();
-    expect(model.disposed).toBe(true);
-    expect(anyUnsaved()).toBe(false);
+    expect(workingCopies.detachedForPane('m', 'view:v1')?.model).toBe(model);
+    expect(model.disposed).toBe(false);
+    expect(anyUnsaved()).toBe(true);
+    expect(hub.model.presentationKey('m', 'view:v1')).toMatch(/^held:/);
   });
 
-  it('keeps nothing for a pane closed with unsaved text', async () => {
+  it('retains a dirty editor when its shared pane disappears', async () => {
     await mount(editorPane());
     const model = editor.model!;
     await act(async () => model.setValue('edited'));
@@ -233,9 +246,10 @@ describe('EditorPane kept edits', () => {
       await settle();
     });
     await unmount();
-    expect(workingCopies.detachedForPane('m', 'view:v1')).toBeUndefined();
-    expect(model.disposed).toBe(true);
-    expect(anyUnsaved()).toBe(false);
+    expect(workingCopies.detachedForPane('m', 'view:v1')?.model).toBe(model);
+    expect(model.disposed).toBe(false);
+    expect(anyUnsaved()).toBe(true);
+    expect(hub.model.presentationKey('m', 'view:v1')).toMatch(/^held:/);
   });
 
   it('keeps the edit of a pane in another tab', async () => {
@@ -246,6 +260,6 @@ describe('EditorPane kept edits', () => {
     await unmount();
     expect(workingCopies.detachedForPane('m', 'view:v1')).toBeDefined();
     expect(anyUnsaved()).toBe(true);
-    dropEdit('m', 'view:v1');
+    workingCopies.reset();
   });
 });

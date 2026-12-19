@@ -1,3 +1,4 @@
+import { installDocumentLookup } from '../state/panes';
 // The plugins the app has and which of them are on (api.ts).
 import { createElement, memo, type ComponentType, useMemo, useSyncExternalStore } from 'react';
 import { create } from 'zustand';
@@ -370,6 +371,7 @@ function wrapPaneView(owner: PluginDef, kind: string, raw: PaneViewDef): PaneVie
       : {}),
     ...(raw.path ? { path: (m, view) => safeInvoke(plugin, `paneViews.${kind}.path`, () => raw.path!(m, view)) } : {}),
     ...(raw.directory ? { directory: (m, view) => safeInvoke(plugin, `paneViews.${kind}.directory`, () => raw.directory!(m, view)) } : {}),
+    ...(raw.doc ? { doc: (m, view) => safeInvoke(plugin, `paneViews.${kind}.doc`, () => raw.doc!(m, view)) } : {}),
     ...(raw.preview ? { preview: (m, view) => safeInvoke(plugin, `paneViews.${kind}.preview`, () => raw.preview!(m, view), false) } : {}),
     ...(raw.subscribe
       ? {
@@ -972,3 +974,5 @@ export function useWorkspaceIndicators(m: string, ws: string): WorkspaceIndicato
 }
 
 if (import.meta.env.MODE === 'test') globalThis.registerRendererReset('catalog', () => definePlugins([]));
+
+installDocumentLookup((m, view) => paneView(view.plugin, view.kind, m).def?.doc?.(m, view));

@@ -8,15 +8,14 @@ import { t } from '@host/i18n';
 import { REVALIDATE_MS, sameFileVersion } from '@host/files';
 import { captureMachine } from '@host/writeContext';
 import { useStore } from '@host/windowState';
-import type { PaneViewProps } from '@host/contributions';
+
 import { setLanguage } from '@host/editor';
 import { saveHandlers } from '@host/saveKey';
 import { ConflictError, errorText, FilesError, filesApi } from '../api';
 import { dropCachedFile, getCachedFile, observeFileConnection, putCachedFile, touchCachedFile } from '../fileCache';
 import { followFile, noteFile, type FileState } from '../gone';
 import { recoverFile, saveCopy, savingFile } from '../writeReceipt';
-import { movedTo } from '../moved';
-import { keepEditor } from '../ops';
+
 import { useEditorSession } from './session';
 import { acquireLoad, diskKey, loadText, noteLoaded, type EditorInstance, type Loaded, type Version } from './model';
 
@@ -36,7 +35,7 @@ export interface FileLifecycleCallbacks {
 export interface UseFileSyncOptions {
   m: string;
   pane: string;
-  view: PaneViewProps['view'];
+
   path: string;
   currentKey: string;
   isMarkdown: boolean;
@@ -52,7 +51,6 @@ export interface UseFileSyncOptions {
 export function useFileSync({
   m,
   pane,
-  view,
   path,
   currentKey,
   isMarkdown,
@@ -204,6 +202,32 @@ export function useFileSync({
   );
 
   const saveRef = useRef<(force?: boolean) => Promise<boolean>>(async () => false);
+  const reportSaveFailure = (
+    err: unknown,
+    copy: WorkingCopy,
+    base: WorkingCopy['fileVersion'],
+    revision: number,
+    permitted: () => boolean,
+  ) => {
+    // Partial writes can only be retried over the exact draft the user saw.
+    const retry =
+      err instanceof FilesError && err.code === 'partial_write'
+        ? {
+            label: t('files.saveAgain'),
+            run: () => {
+              if (
+                permitted() &&
+                copyRef.current === copy &&
+                copy.fileVersion === base &&
+                copy.revision === revision &&
+                loadKeyRef.current === currentKey
+              )
+                void saveRef.current(true);
+            },
+          }
+        : undefined;
+    saveError(err, retry);
+  };
   const save = useCallback(
     async (force = false) => {
       const copy = copyRef.current;
@@ -221,26 +245,7 @@ export function useFileSync({
       } catch (err) {
         if (session.current !== attempt || copyRef.current !== copy) return false;
         if (err instanceof ConflictError) send({ type: 'failed', attempt, conflict: diskKey(err.current) });
-        else {
-          // Partial writes can only be retried over the exact draft the user saw.
-          const retry =
-            err instanceof FilesError && err.code === 'partial_write'
-              ? {
-                  label: t('files.saveAgain'),
-                  run: () => {
-                    if (
-                      permitted() &&
-                      copyRef.current === copy &&
-                      copy.fileVersion === base &&
-                      copy.revision === revision &&
-                      loadKeyRef.current === currentKey
-                    )
-                      void saveRef.current(true);
-                  },
-                }
-              : undefined;
-          saveError(err, retry);
-        }
+        else reportSaveFailure(err, copy, base, revision, permitted);
         return false;
       } finally {
         // A committed save already published 'loaded' through the working copy.
@@ -253,11 +258,6 @@ export function useFileSync({
     saveRef.current = save;
   });
   const saveKeys = useMemo(() => saveHandlers(() => saveRef.current()), []);
-
-  // The first edit keeps a preview open, as in VS Code.
-  useEffect(() => {
-    if (dirty && view.preview === true) keepEditor(m, pane);
-  }, [dirty, view.preview, m, pane]);
 
   /** Lightweight stat check against disk: reloads silently if clean and changed,
    * shows conflict bar if dirty and changed, never flashes "Loading...". */
@@ -306,21 +306,16 @@ export function useFileSync({
     loadKeyRef.current = currentKey;
 
     const fileName = path.slice(path.lastIndexOf('/') + 1) || path;
-    const { copy, release } = workingCopies.acquire({ uri: fileCopyUri(m, path), m, path, name: fileName }, pane, (force) =>
-      saveRef.current(force),
-    );
+    const { copy, release } = workingCopies.acquire({ uri: fileCopyUri(m, path), m, path, name: fileName }, pane);
     copyRef.current = copy;
-    const backgroundSave = async (force = false): Promise<boolean> => {
-      try {
-        return await saveCopy(copy, movedTo(m, copy.path) ?? copy.path, force);
-      } catch (err) {
-        saveError(err);
-        return false;
-      }
-    };
-
     const offCopy = copy.subscribe((ev) => {
       if (disposed || loadKeyRef.current !== currentKey) return;
+      if (ev.type === 'save-failed') {
+        if (ev.error instanceof ConflictError) send({ type: 'disk', same: false, disk: diskKey(ev.error.current) });
+        else if (copy.owners.values().next().value?.pane === pane)
+          reportSaveFailure(ev.error, copy, ev.baseline, ev.revision, captureMachine(m));
+        return;
+      }
       if (ev.type === 'content') {
         setDirty(copy.dirty);
         if (preview.mode === 'active' && copy.model) setContent(copy.model.getValue());
@@ -411,7 +406,7 @@ export function useFileSync({
       editorCleanupRef.current?.();
       editorCleanupRef.current = undefined;
       if (copyRef.current === copy) copyRef.current = undefined;
-      release({ detachedSave: backgroundSave });
+      release();
     };
   }, [m, pane, path, currentKey, preview, checkDisk, retry, editorCleanupRef, lifecycleRef, session, send, cancelRead]);
 

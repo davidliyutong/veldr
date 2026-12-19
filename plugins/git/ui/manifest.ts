@@ -1,3 +1,5 @@
+import { fileCopyUri } from '@host/documents';
+import { gitIndexCopyUri } from './indexCopy';
 // Lightweight static manifest for the Git plugin: shared by the lazy shell
 // in plugins/index.ts and the full plugin in index.ts/commands.ts so diff/graph
 // view titles, keepMounted, and target-aware command enabled() predicates never drift.
@@ -69,7 +71,7 @@ export function diffTitle(d: DiffView): string {
  * when one has focus: what git.stage / git.unstage act on without targets. */
 export function focusedGitChange(): { ref: GitChangeRef; pane: string; orig?: string } | undefined {
   const active = current();
-  if (!active?.focused) return;
+  if (!active?.focused || L.isHeld(active.focused)) return;
   const { m, layout, focused } = active;
   const leaf = L.findLeaf(layout, focused);
   if (!leaf || !L.isPluginLeaf(leaf) || leaf.view.plugin !== 'git' || leaf.view.kind !== 'diff') return undefined;
@@ -110,6 +112,13 @@ export const gitManifest = {
     },
     diff: {
       icon: FileDiff,
+      preview: (_m, v) => v.preview === true,
+      doc: (m, v) => {
+        const { mode, repo, path } = diffOf(v);
+        if (!repo || !path) return;
+        if (mode === 'worktree') return fileCopyUri(m, join(repo, path));
+        if (mode === 'staged') return gitIndexCopyUri(m, repo, path);
+      },
       title: (_m, v) => diffTitle(diffOf(v)),
       path: (_m, v) => {
         const d = diffOf(v);

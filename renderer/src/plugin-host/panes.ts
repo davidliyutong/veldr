@@ -1,1 +1,1 @@
-export { keyboardLeftBehind, setUnsaved } from '../state/panes';
+export { keyboardLeftBehind, getUnsaved, setUnsaved } from '../state/panes';

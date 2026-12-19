@@ -7,7 +7,7 @@ import { conn } from '../lib/conn';
 import { Sidebar } from '../components/Sidebar';
 import { Workspace, focusShownPane } from '../components/Workspace';
 import { ContextMenu } from '@workspace/ui/Menu';
-import { Notifications } from '../components/Notifications';
+import { UnavailableDrafts, Notifications } from '../components/Notifications';
 import { ChordHints } from '../components/ChordHints';
 import { useDialog } from '@workspace/ui/dialogState';
 import { initDesktop } from '../shell/desktop';
@@ -170,6 +170,7 @@ export function App() {
       )}
       <ContextMenu />
       <Notifications />
+      <UnavailableDrafts />
       <ChordHints />
     </div>
   );

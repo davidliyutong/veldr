@@ -173,14 +173,22 @@ describe('TermModel', () => {
       if (msg.method === 'doc.set') writes.push(msg.rid);
       else handle(msg);
     };
-    model.mutate('m', (l) => L.renameWorkspace(l, 'xxxxxxxx', 'sent'));
-    model.mutate('m', (l) => L.renameWorkspace(l, 'xxxxxxxx', 'queued'));
+    const rename = (name: string) =>
+      model.mutateReported(
+        'm',
+        (l) => L.renameWorkspace(l, 'xxxxxxxx', name),
+        (l) => l.workspaces[0].name === name,
+      );
+    const sent = rename('sent');
+    const queued = rename('queued');
     const result = model.whenWritten('m');
     fm.version += 2;
     hub.event('m', 'doc', '', { name: 'layout', version: fm.version });
     hub.push({ t: 'res', rid: writes[0], result: { version: fm.version - 1 } });
     await settle();
     expect(writes).toHaveLength(1);
+    expect(await sent).toBe('committed');
+    expect(await queued).toBe('rejected');
     expect(await result).toBe(false);
     expect(model.syncedVersion('m')).toBe(fm.version);
     expect(model.layout('m')?.workspaces[0].name).toBe('theirs');

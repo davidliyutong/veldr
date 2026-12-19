@@ -1,3 +1,4 @@
+import { fileCopyUri, workingCopies } from '@host/documents';
 // The file explorer (docs/features/28-file-explorer.md): lightweight eager
 // shell providing frame-0 FileOpenerService while keeping heavy UI (Monaco,
 // FilesPanel, EditorPane, ComparePane, PropertiesDialog), file
@@ -210,6 +211,13 @@ export const filesPlugin: PluginDef = {
     'onService:files.quickDiff',
   ],
   activate(ctx) {
+    ctx.onDeactivate(
+      workingCopies.registerSave('file', async (copy, force) => {
+        const { saveCopy } = await import('./writeReceipt');
+        if (ctx.signal.aborted) return false;
+        return saveCopy(copy, copy.path, force);
+      }),
+    );
     if (isStandalonePage()) return;
     const owner = createRuntime(ctx);
     active = owner;
@@ -247,6 +255,7 @@ export const filesPlugin: PluginDef = {
   paneViews: {
     [EDITOR_VIEW]: {
       icon: FilePen,
+      doc: (m, v) => (pathOf(v) ? fileCopyUri(m, pathOf(v)) : undefined),
       title: (_m, v) => baseName(pathOf(v)) || 'editor',
       path: (_m, v) => pathOf(v) || undefined,
       directory: (_m, v) => (pathOf(v) ? parentOf(pathOf(v)) : undefined),

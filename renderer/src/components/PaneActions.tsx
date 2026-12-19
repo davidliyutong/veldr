@@ -54,7 +54,7 @@ export function PaneActions({
           tabIndex={-1}
           data-pane-close=""
           onPress={() => {
-            const layout = terms.layout(m);
+            const layout = terms.presented(m);
             const live = layout && L.findLeaf(layout, pane);
             if (L.samePane(leaf, live)) void actions.closePane(m, pane);
           }}
@@ -70,6 +70,7 @@ export function PaneActions({
  * Maximize (Restore while maximized). A panel shown as a pane gives them to
  * its panel's header, which is the pane's (plugins/panelHeader.tsx). */
 export function paneOwnActions(m: string, pane: string, leaf: L.Leaf, o: { zoomed?: boolean; placed?: boolean }): ActionBarItem[] {
+  if (L.isHeld(pane)) return [];
   const { zoomed } = o;
   const detached = detachedRecordForPane(m, pane);
   const items: ActionBarItem[] = [];

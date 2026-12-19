@@ -118,6 +118,8 @@ function captureTabs(src: TabSource, element: EventTarget | null | undefined) {
 
 /** Starts tracking a possible drag of a tab. */
 export function startTabDrag(ev: DragStart, src: TabSource) {
+  const displayed = terms.presented(src.m)?.workspaces.find((w) => w.id === src.ws);
+  if (displayed?.tabs.some(L.hasHeld)) return;
   const captured = captureTabs(src, ev.currentTarget);
   if (!captured) return;
   const { current, visible, indexes, strip, key, accepts } = captured;

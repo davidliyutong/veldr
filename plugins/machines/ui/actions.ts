@@ -4,6 +4,7 @@ import { closeDialog, currentDialog, openLogin, type MachineDialog } from './dia
 import { beginCore, coreBusy } from './coreActivity';
 import { moveMachineOrder } from './order';
 import { unfollow } from '@host/followed';
+import { workingCopies } from '@host/documents';
 import { terms } from '@host/terminals';
 import { captureMachineWrite } from '@host/owned/machines';
 import { useStore } from '@host/windowState';
@@ -13,6 +14,10 @@ import { t } from '@host/i18n';
 import { codeText, failureCode, jsonBody, jsonInit, request } from '@host/http';
 import { confirmCheckDialog, confirmDialog } from '@workspace/ui/dialogState';
 import { quotedNames, report } from '@host/actionContext';
+
+function removalMessage(message: string, paths: string[]) {
+  return paths.length ? message + '\n\n' + t('unsaved.replace', { names: paths.join('\n') }) : message;
+}
 
 /** Where the machine requests' failure codes have texts of their own
  * (machine.error.<code>), before the common ones. */
@@ -234,9 +239,10 @@ export const machineActions = {
     const permitted = captureMachineWrite(m, 'configured');
     const st = useStore.getState().machines[m];
     const machine = st?.label ?? m;
+    const review = workingCopies.reviewRemoval([m]);
     const ask = {
       title: t('machine.confirm.removeMachineTitle', { machine }),
-      message: t('machine.confirm.removeMachine', { target: st?.target ?? machine }),
+      message: removalMessage(t('machine.confirm.removeMachine', { target: st?.target ?? machine }), review.paths),
       confirm: t('confirm.remove'),
       danger: true,
     };
@@ -250,6 +256,7 @@ export const machineActions = {
     try {
       const res = await request(`/api/m/${encodeURIComponent(m)}`, { method: 'DELETE' });
       if (!res.ok) throw new Error(t('machine.removeFailed', { machine, detail: await machineError(res) }));
+      review.removed(m);
       useStore.getState().toast(t('machine.removed', { machine }));
     } catch (e) {
       report(e);
@@ -262,9 +269,10 @@ export const machineActions = {
     const list = ids.map((id) => s.machines[id]).filter((st) => st?.kind === 'ssh');
     if (list.length <= 1) return list[0] && machineActions.removeMachine(list[0].id);
     const targets = list.map((st) => ({ st, permitted: captureMachineWrite(st.id, 'configured') }));
+    const review = workingCopies.reviewRemoval(list.map((st) => st.id));
     const ask = {
       title: t('machine.confirm.removeMachinesTitle', { n: list.length }),
-      message: t('machine.confirm.removeMachines', { machines: quotedNames(list.map((st) => st.label)) }),
+      message: removalMessage(t('machine.confirm.removeMachines', { machines: quotedNames(list.map((st) => st.label)) }), review.paths),
       confirm: t('confirm.remove'),
       danger: true,
     };
@@ -284,6 +292,7 @@ export const machineActions = {
       try {
         const res = await request(`/api/m/${encodeURIComponent(st.id)}`, { method: 'DELETE' });
         if (!res.ok) throw new Error(t('machine.removeFailed', { machine: st.label, detail: await machineError(res) }));
+        review.removed(st.id);
         removed++;
       } catch (e) {
         report(e);

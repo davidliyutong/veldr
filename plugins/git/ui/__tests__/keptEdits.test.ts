@@ -84,9 +84,11 @@ vi.mock('../../../../renderer/src/editor/monaco', () => ({
 
 import { anyUnsaved, unsavedPanes } from '../../../../renderer/src/state/panes';
 import { workingCopies } from '../../../../renderer/src/editor/workingCopy';
-import { dropEdit } from '../../../../renderer/src/workbench/unsaved';
 import { FileExplorerService, type FileExplorerApi } from '../../../../renderer/src/plugin-host/platform';
-import { withService } from '@test/plugins';
+import { withPlugins, withService } from '@test/plugins';
+import { gitPlugin } from '../index';
+import { layoutOf, workspaceOf, viewTab } from '@test/layout';
+withPlugins([gitPlugin]);
 import { FakeHub, readyMachine, seedMachines, settle } from '@test/hub';
 import { DiffPane } from '../DiffPane';
 import { useGit } from '../state';
@@ -122,21 +124,22 @@ describe('DiffPane kept edits', () => {
     await act(async () => root.unmount());
     host.remove();
   };
-  const diffPane = () =>
+  const diffPane = (pane = 'view:d1') =>
     createElement(DiffPane, {
       m: 'm',
-      pane: 'view:d1',
+      pane,
       view: { id: 'd1', plugin: 'git', kind: 'diff', repo: '/r', path: 'f.txt', mode: 'worktree' },
       focused: true,
     });
 
   let hub: FakeHub;
+  beforeEach(() => workingCopies.registerSave('file', (copy, force) => fileExplorerDouble.saveCopy!(copy, copy.path, force)));
   beforeEach(async () => {
     writes.length = 0;
     diffEditor.model = undefined;
     useGit.setState({ repos: {} });
     hub = new FakeHub();
-    hub.machine('m', [], FakeHub.editorLayout('d1'));
+    hub.machine('m', [], layoutOf(workspaceOf([viewTab(diffPane().props.view)], { id: 'w' })));
     hub.install().subscribe('m');
     await settle();
     vi.stubGlobal('fetch', async (input: string) => {
@@ -151,12 +154,12 @@ describe('DiffPane kept edits', () => {
     seedMachines([readyMachine('m')]);
   });
   afterEach(() => {
-    dropEdit('m', 'view:d1');
+    workingCopies.reset();
     hub.model.forget('m');
     vi.unstubAllGlobals();
   });
 
-  it('keeps nothing for a diff closed with unsaved text', async () => {
+  it('retains a dirty diff when its shared pane disappears', async () => {
     await mount(diffPane());
     const { modified } = diffEditor.model!;
     await act(async () => modified.setValue('a\nB\nmine\n'));
@@ -165,9 +168,24 @@ describe('DiffPane kept edits', () => {
       await settle();
     });
     await unmount();
-    expect(workingCopies.detachedForPane('m', 'view:d1')).toBeUndefined();
-    expect(modified.disposed).toBe(true);
-    expect(anyUnsaved()).toBe(false);
+    expect(workingCopies.detachedForPane('m', 'view:d1')?.model).toBe(modified);
+    expect(modified.disposed).toBe(false);
+    expect(anyUnsaved()).toBe(true);
+    const key = hub.model.presentationKey('m', 'view:d1');
+    expect(key).toMatch(/^held:/);
+    vi.stubGlobal('fetch', async () => {
+      throw new TypeError('offline');
+    });
+    await mount(diffPane(key));
+    try {
+      expect(host.querySelector('.git-diff-host')?.hasAttribute('hidden')).toBe(false);
+      expect(diffEditor.model?.original.getValue()).toBe('a\nb\n');
+      expect(diffEditor.model?.modified).toBe(modified);
+      await act(async () => modified.setValue('still editing'));
+      expect(unsavedPanes('m', [key])[0].content?.()).toBe('still editing');
+    } finally {
+      await unmount();
+    }
   });
 
   it("keeps a diff's unsaved working tree while its pane is away", async () => {

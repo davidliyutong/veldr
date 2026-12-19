@@ -1,3 +1,7 @@
+import { useSyncExternalStore } from 'react';
+import { RequestCard, RequestStack, copyWithFeedback } from '@workspace/ui';
+import { allUnsaved, onUnsavedChange, unsavedVersion } from '../state/panes';
+import { t } from '../i18n';
 // The window's notification area (ui/notifications.tsx) showing the
 // store's toasts, whose clocks stop while the pointer or the keyboard is in
 // it (state/store.ts pauseToasts). Each window's root mounts one: the main
@@ -40,6 +44,28 @@ export function followToastHistory(): () => void {
     }
     for (const x of s.toasts) if (!shownAt.has(x.id)) shownAt.set(x.id, Date.now());
   });
+}
+
+export function UnavailableDrafts() {
+  useSyncExternalStore(onUnsavedChange, unsavedVersion);
+  useStore((s) => s.machines);
+  const drafts = allUnsaved().filter((d) => d.guard.unavailable?.());
+  if (!drafts.length) return null;
+  return (
+    <RequestStack label={t('unsaved.title')}>
+      {drafts.map(({ guard }) => (
+        <RequestCard
+          key={guard.resource}
+          title={guard.name}
+          tone="warning"
+          deny={{ label: t('unsaved.removeDraft'), onPress: () => guard.discard?.() }}
+          allow={{ label: t('unsaved.copy'), onPress: () => void copyWithFeedback(guard.content?.() ?? '') }}
+        >
+          {t('unsaved.unavailable')}
+        </RequestCard>
+      ))}
+    </RequestStack>
+  );
 }
 
 let following: (() => void) | undefined;

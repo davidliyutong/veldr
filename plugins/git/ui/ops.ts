@@ -22,25 +22,28 @@ import { copyWithFeedback, quickInput, type PickAnchor } from '@workspace/ui';
 import { baseName, diffOf, join, short, type DiffMode, type DiffView } from './manifest';
 export { baseName, diffOf, join, short, type DiffMode, type DiffView };
 
+export const diffIdentity = (d: DiffView) =>
+  JSON.stringify([d.repo, d.path, d.mode, d.rev, d.rev2, d.parent, d.orig, d.revOrig, d.untracked]);
+
 /** Opens a file's diff in a tab of the workspace, as editors open,
  * reusing the pane that shows the same one; a change of the working tree
- * or the index (Source Control's rows) takes over any such pane without
+ * or the index (Source Control's rows) takes over a preview without
  * unsaved edits, as VS Code's preview editor does, so going through the
  * changes opens one pane. With own (several files opened at once) only
  * the file's own pane is reused. With beside (the graph's files), it opens
  * split beside from, and a diff of from's tab without unsaved edits shows
  * the next file. */
 export function openDiff(m: string, d: DiffView, from?: string, o: { own?: boolean; beside?: boolean } = {}) {
-  const same = (v: Record<string, unknown>) =>
-    v.repo === d.repo && v.path === d.path && v.mode === d.mode && (v.rev ?? '') === (d.rev ?? '') && (v.rev2 ?? '') === (d.rev2 ?? '');
+  const identity = diffIdentity(d);
+  const same = (v: Record<string, unknown>) => diffIdentity(diffOf(v)) === identity;
   const local = (mode: unknown) => mode === 'worktree' || mode === 'staged';
   // Beside the graph, any diff of its tab without unsaved edits shows the
   // next file, as a preview does.
   const reuse = (v: Record<string, unknown>) =>
-    same(v) || (!o.own && (o.beside || (local(d.mode) && local(v.mode))) && !hasUnsaved(m, `view:${String(v.id)}`));
+    same(v) || (v.preview === true && !o.own && (o.beside || (local(d.mode) && local(v.mode))) && !hasUnsaved(m, `view:${String(v.id)}`));
   // Fields of the other file it showed are dropped.
   const view = { rev: undefined, rev2: undefined, orig: undefined, revOrig: undefined, parent: undefined, untracked: undefined, ...d };
-  return actions.openView(m, { plugin: 'git', kind: 'diff', ...view }, { from, reuse, tab: !o.beside });
+  return actions.openView(m, { plugin: 'git', kind: 'diff', preview: !o.own, ...view }, { from, reuse, tab: !o.beside });
 }
 
 /** Opens the graph of a repository in a tab of its own (one pane per
@@ -111,20 +114,18 @@ export async function discard(m: string, repo: string, files: StatusFile[], o?: 
     danger: true,
   });
   if (!ok || !current()) return false;
-  // A different window owns its own unsaved guards. Leave its editors open.
-  const layout = terms.layout(m);
+  const layout = terms.presented(m);
   const views = layout
     ? panesOfFiles(layout, repo, [...tracked, ...untracked])
+        .filter((p) => !L.isHeld(p))
         .map((p) => captureView(m, p))
-        .filter((v) => v.local)
     : [];
   const panes = views.map((v) => v.pane);
   const reviewed = guardClose(m, panes);
   if (!(await confirmUnsaved(m, panes)) || !current()) return false;
   o?.onConfirmed?.();
   const done = await runGit(m, repo, 'discard', { paths: tracked, untracked });
-  if (done && panes.length && reviewed(panes) && views.every((v) => v.current()))
-    terms.mutate(m, (l) => panes.reduce((acc, p) => L.closePane(acc, p), l));
+  if (done && panes.length && reviewed(panes) && views.every((v) => v.current())) await terms.closePresentations(m, panes);
   return done;
 }
 

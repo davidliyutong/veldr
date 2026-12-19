@@ -25,14 +25,22 @@ export function createNavigationActions(self: NavigationActionDeps) {
       moveTo(() => {
         useStore.getState().selectMachine(m);
         terms.subscribe(m);
-        terms.mutate(m, (l) => L.selectWorkspace(l, ws));
+        const local = terms.presented(m)?.workspaces.find((w) => w.id === ws);
+        const selected = local?.tabs[local.selected]?.focused;
+        terms.focusLocal(m, L.isHeld(selected) ? selected : undefined);
+        if (!L.isHeld(selected)) terms.mutate(m, (l) => L.selectWorkspace(l, ws));
         showLayoutTab();
       });
     },
 
     selectTab(m: string, ws: string, index: number) {
       moveTo(() => {
-        terms.mutate(m, (l) => L.selectTab(l, ws, index));
+        const tab = terms.presented(m)?.workspaces.find((w) => w.id === ws)?.tabs[index];
+        if (tab && L.hasHeld(tab)) terms.focusLocal(m, tab.focused);
+        else {
+          terms.focusLocal(m);
+          terms.editTab(m, ws, index, (l, i) => L.selectTab(l, ws, i));
+        }
         showLayoutTab();
       });
     },
@@ -42,6 +50,20 @@ export function createNavigationActions(self: NavigationActionDeps) {
      * updates that tab's focused pane in place and brings the detached window
      * forward instead of leaving the main window on a hidden tab. */
     focusPane(m: string, pane: string) {
+      if (L.isHeld(pane)) {
+        const detached = detachedRecordForPane(m, pane);
+        if (detached) {
+          terms.focusLocal(m, pane);
+          void focusDetachedRecord(detached);
+        } else
+          moveTo(() => {
+            useStore.getState().selectMachine(m);
+            terms.subscribe(m);
+            terms.focusLocal(m, pane);
+            focusDom(m, pane);
+          });
+        return;
+      }
       if (!isDetachedWindow()) {
         const detached = detachedRecordForPane(m, pane);
         if (detached) {
@@ -62,6 +84,7 @@ export function createNavigationActions(self: NavigationActionDeps) {
       moveTo(() => {
         useStore.getState().selectMachine(m);
         terms.subscribe(m);
+        terms.focusLocal(m);
         terms.mutate(m, (l) => focusPaneInLayout(l, pane));
         focusDom(m, pane);
       });

@@ -12,7 +12,7 @@ import { loadSides } from './diffSides';
 import { focusedRepo, gitCommands } from './commands';
 import { gitContext } from './context';
 import { followFiles } from './follow';
-import { DiffPane } from './DiffPane';
+import { DiffPane, registerIndexWriter } from './DiffPane';
 import { diffMenu } from './diffMenu';
 import { GitPanel } from './GitPanel';
 import { GraphPane } from './GraphPane';
@@ -30,6 +30,7 @@ async function graphOfFocused() {
 export const gitPlugin: PluginDef = {
   ...manifestBase(gitManifest),
   activate(ctx) {
+    ctx.onDeactivate(registerIndexWriter());
     const { signal } = ctx;
     const requestSignal = (other?: AbortSignal) => (other ? AbortSignal.any([signal, other]) : signal);
     const observe = (subscribe: typeof watchRepoBranch) => (m: string, path: string, update: () => void) => {

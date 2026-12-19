@@ -24,3 +24,35 @@ export async function tearOff(desktop: Desktop, win: Page) {
   expect(child.url()).toBe('about:blank');
   return child;
 }
+
+// Gate a single write around the real hub call, to let another client
+// win the version race or the user edit again before acknowledgement.
+export async function pauseLayoutWrite(page: Page, phase: 'send' | 'reply') {
+  const gate = await page.evaluateHandle(
+    async ({ slug, phase }) => {
+      type Model = { whenWritten(m: string): Promise<boolean>; call(m: string, method: string, ...args: unknown[]): Promise<unknown> };
+      const model = (window as unknown as Record<string, { terms(): Model }>)['__' + slug].terms();
+      await model.whenWritten('local');
+      const original = model.call;
+      let resume!: (lost: boolean) => void;
+      const gate = new Promise<boolean>((resolve) => (resume = resolve));
+      model.call = async function (m, method, ...args) {
+        if (method !== 'doc.set') return original.call(this, m, method, ...args);
+        model.call = original;
+        if (phase === 'send') await gate;
+        const result = await original.call(this, m, method, ...args);
+        if (phase === 'reply' && (await gate)) throw new TypeError('lost reply');
+        return result;
+      };
+      return (lost: boolean) => {
+        model.call = original;
+        resume(lost);
+      };
+    },
+    { slug: paths.slug, phase },
+  );
+  return async (lost = false) => {
+    await gate.evaluate((release, lost) => release(lost), lost);
+    await gate.dispose();
+  };
+}

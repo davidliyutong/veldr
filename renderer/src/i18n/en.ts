@@ -829,6 +829,10 @@ export const en = {
   'tab.newMenu': 'New tab menu',
   'tab.newKind.terminal': 'Terminal',
   // unsaved changes
+  'unsaved.unavailable': 'Cannot save. The machine or repository is no longer available.',
+  'unsaved.copy': 'Copy contents',
+  'unsaved.removeDraft': 'Discard draft',
+  'unsaved.replace': 'Discard unsaved changes to these files if the operation succeeds?\n{names}',
   'unsaved.one': 'Do you want to save the changes you made to {name}?',
   'unsaved.many': 'Do you want to save the changes you made to {n} files ({names})?',
   'unsaved.quitTitle': 'Save Changes Before Closing?',
@@ -846,6 +850,7 @@ export const en = {
   'window.detachedCount': '{n} tab(s) open in separate windows.',
   'window.bringAllBack': 'Bring All Back',
   'window.popupBlocked': 'The browser blocked the new window. Allow pop-ups for this site and try again.',
+  'window.held': 'Closed elsewhere. Kept only in this window.',
   'window.tabGone': 'This tab was closed.',
   'error.push_unavailable': 'This device has no push key. Pair it through the Cloud to get notifications.',
   'error.push_key_mismatch': 'The push key differs from the one this device paired with.',

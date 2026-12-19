@@ -463,6 +463,16 @@
   height: 2px;
 }
 
+.pane-held {
+  flex: none;
+  background: var(--bg-1);
+  color: var(--fg-dim);
+  padding: 4px 10px;
+  font-size: var(--fs-md);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .pane-header {
   display: flex;
   align-items: center;

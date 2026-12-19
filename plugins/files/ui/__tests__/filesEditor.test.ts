@@ -7,6 +7,7 @@
 // show as in Quick Look; a preview is kept by its first edit; the gutter
 // marks lines that differ from the quick diff provider's text.
 
+import { saveCopy as writeCopy } from '../writeReceipt';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { withTransfers } from '@test/transfers';
 import { act, createElement } from 'react';
@@ -293,10 +294,11 @@ import {
 } from '../EditorPane';
 import { docViewState } from '@host/docViewState';
 import { codeDocView, markdownDocView } from '../editor/viewState';
-import { dropEdit } from '@host/unsaved';
-import { unsavedPanes } from '../../../../renderer/src/state/panes';
+import { filesPlugin } from '../index';
+import { documentGuard, unsavedPanes } from '../../../../renderer/src/state/panes';
+import { moveFileCopies } from '../moved';
 import { fileCopyUri, workingCopies } from '../../../../renderer/src/editor/workingCopy';
-import { noteMoved, resetMoves } from '../moved';
+
 import { registerQuickDiff } from '../quickDiff';
 import { databasesServiceApi } from '../../../databases/ui/api';
 import { DatabasesService } from '../../../../renderer/src/plugin-host/platform';
@@ -410,7 +412,7 @@ function stubFetch() {
 }
 
 describe('EditorPane', () => {
-  const files = stubPlugin('files');
+  const files = stubPlugin('files', { paneViews: filesPlugin.paneViews });
   withPlugins([files, mdpreviewPlugin]);
   let host: HTMLDivElement;
   let root: Root;
@@ -485,6 +487,7 @@ describe('EditorPane', () => {
     );
   };
 
+  beforeEach(() => workingCopies.registerSave('file', (copy, force) => writeCopy(copy, copy.path, force)));
   beforeEach(() => {
     file = { text: 'hello', size: 5, mtime: 7000 };
     fileStatus = undefined;
@@ -509,6 +512,7 @@ describe('EditorPane', () => {
   });
   afterEach(async () => {
     await act(async () => root.unmount());
+    workingCopies.reset();
     host.remove();
     vi.unstubAllGlobals();
   });
@@ -743,7 +747,7 @@ describe('EditorPane', () => {
       expect(store.get().actions.find((i) => i.id === 'files.save')!.disabledReason).toBeUndefined();
       // Its edit is not kept for the next pane.
       await act(async () => root.unmount());
-      dropEdit('m', 'view:v1');
+      workingCopies.reset();
       root = createRoot(host);
     });
   });
@@ -783,7 +787,7 @@ describe('EditorPane', () => {
   it('a close request cannot discard a new edit made during a confirmed save', async () => {
     await render();
     await edit('first');
-    const guard = unsavedPanes('m', ['view:v1'])[0];
+    const guard = documentGuard(fileCopyUri('m', notes))!;
     const release = pause('write');
     const sent = nextWrite();
     await act(async () => {
@@ -795,7 +799,7 @@ describe('EditorPane', () => {
     });
     expect(file?.text).toBe('first');
     expect(editor.model!.getValue()).toBe('later');
-    expect(unsavedPanes('m', ['view:v1'])).toHaveLength(1);
+    expect(documentGuard(fileCopyUri('m', notes))).toBe(guard);
   });
 
   it.each(['lost', 'truncated', 'bad-size'] as const)(
@@ -977,16 +981,34 @@ describe('EditorPane', () => {
     expect(host.querySelector('.files-dirty')).toBeNull();
   });
 
+  it('does not attach a moved draft to a new file occupying its old name', async () => {
+    keepPanes('v1');
+    try {
+      await render();
+      await edit('belongs to the moved file');
+      const moved = editor.model;
+      moveFileCopies('m', '/home/u/notes.txt', '/home/u/renamed.txt');
+      await render('/home/u/renamed.txt');
+      expect(editor.model).toBe(moved);
+      await render('/home/u/notes.txt');
+      expect(editor.model).not.toBe(moved);
+      await edit('new occupant');
+      expect(moved?.getValue()).toBe('belongs to the moved file');
+      expect(workingCopies.get(fileCopyUri('m', '/home/u/notes.txt'))?.model?.getValue()).toBe('new occupant');
+    } finally {
+      workingCopies.reset();
+    }
+  });
+
   // A rename in the explorer moves the editor to the new path (followMove):
   // its unsaved text goes along and a save writes the new path, also from
   // text kept for a pane not shown.
   it('keeps unsaved text across a rename of its file, and saves where the file is now', async () => {
-    resetMoves();
     keepPanes('v1');
     try {
       await render();
       await edit('unsaved edit');
-      noteMoved('m', '/home/u/notes.txt', '/home/u/renamed.txt');
+      moveFileCopies('m', '/home/u/notes.txt', '/home/u/renamed.txt');
       await render('/home/u/renamed.txt');
       expect(editor.model?.getValue()).toBe('unsaved edit');
       await saveInEditor();
@@ -994,15 +1016,14 @@ describe('EditorPane', () => {
       // Text kept while the pane is not shown is saved where the file went.
       await edit('more');
       await act(async () => root.unmount());
-      noteMoved('m', '/home/u/renamed.txt', '/home/u/again.txt');
-      const [guard] = unsavedPanes('m', ['view:v1']);
+      moveFileCopies('m', '/home/u/renamed.txt', '/home/u/again.txt');
+      const guard = documentGuard(fileCopyUri('m', '/home/u/again.txt'));
       expect(guard).toBeDefined();
       await act(async () => void (await guard!.save()));
       expect(writes.at(-1)?.q.get('path')).toBe('/home/u/again.txt');
       root = createRoot(host);
     } finally {
-      dropEdit('m', 'view:v1');
-      resetMoves();
+      workingCopies.reset();
     }
   });
 
@@ -1480,7 +1501,7 @@ describe('EditorPane', () => {
 
   describe('view state across tab switches', () => {
     afterEach(() => {
-      dropEdit('m', 'view:v1');
+      workingCopies.reset();
       resetViewStates();
     });
     const kept = () => keptViewState('m', 'view:v1', notes);
@@ -1978,7 +1999,7 @@ describe('EditorPane', () => {
         await returnToFile('/home/u/dirty.txt', 'unsaved work');
       } finally {
         release();
-        dropEdit('m', 'view:v1');
+        workingCopies.reset();
       }
     });
 
@@ -2061,7 +2082,7 @@ describe('EditorPane', () => {
 
   describe('unsaved Markdown restore, Monaco creation race, and save/reload guards', () => {
     afterEach(() => {
-      dropEdit('m', 'view:v1');
+      workingCopies.reset();
       resetViewStates();
     });
 

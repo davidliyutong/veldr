@@ -92,7 +92,7 @@ import { useStore } from '../../../../renderer/src/state/store';
 import type { MachineState, MachineStatus } from '@host/machine';
 import type { EditorViewState } from '../../../../renderer/src/editor/monaco';
 import { DisposableStore } from '../../../../renderer/src/plugin-host/platform';
-import { dropEdit } from '../../../../renderer/src/workbench/unsaved';
+import { workingCopies } from '@host/documents';
 import { FakeHub, machineState, settle } from '@test/hub';
 import { layoutOf, viewTab, workspaceOf } from '@test/layout';
 import { teardown } from '@test/teardown';
@@ -125,7 +125,7 @@ beforeEach(() => {
   editorSpy.model = undefined;
   editorSpy.restoredStates = [];
   resetViewStates();
-  dropEdit('box', 'view:e1');
+  workingCopies.reset();
   useGoneFiles.setState({ gone: {} });
   useStore.setState({ machines: {}, order: [] });
   host = document.createElement('div');
@@ -138,7 +138,7 @@ afterEach(() =>
     () => act(async () => root?.unmount()),
     () => host?.remove(),
     () => resetViewStates(),
-    () => dropEdit('box', 'view:e1'),
+    () => workingCopies.reset(),
     () => vi.useRealTimers(),
     () => vi.unstubAllGlobals(),
   ),

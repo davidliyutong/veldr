@@ -6,7 +6,7 @@ import { refuseStrayFileDrops } from '../workbench/drop';
 import { followViewsSeen } from '../attention/seen';
 import { useDialog, cancelWindowDialog } from '@workspace/ui/dialogState';
 import { actions, paneTitle, tabName } from '../actions';
-import { confirmBulkClose, closeWithUndo, guardClose } from '../actions/context';
+import { closeCount, closeWithUndo, guardClose } from '../actions/context';
 import { TabView } from '../components/Workspace';
 import { Notifications } from '../components/Notifications';
 import { ChordHints } from '../components/ChordHints';
@@ -17,7 +17,7 @@ import * as L from '../core/layout';
 import { isDetachedCommandAllowed, PluginOverlays, useViewsOf } from '../plugin-host/registry';
 import { terms, useTerms } from '../state/terms';
 import { useWindowUI, useStore } from '../state/store';
-import { confirmUnsaved } from '../workbench/unsaved';
+import { getUnsaved, unsavedPanes } from '../state/panes';
 import { portalTabs, syncPortal, useDetachedTabs, type PortalTab } from '../workbench/detachedWindow';
 
 const Palette = lazy(() => import('../components/Palette').then((m) => ({ default: m.Palette })));
@@ -52,28 +52,37 @@ function followWindow(portal: PortalTab) {
     if (moving) return false;
     moving = true;
     try {
-      const before = locate(terms.layout(m), portal.panes);
+      const before = locate(
+        terms.presented(m),
+        portal.panes.map((p) => terms.presentationKey(m, p, portal.winId)),
+      );
       const panes = before ? L.tabPanes(before.tab) : [];
       const valid = guardClose(m, panes);
-      if (panes.length && !target.closed) {
-        if (!(await inWindow(target, () => confirmUnsaved(m, panes)))) return false;
-        if (close && !(await inWindow(target, () => confirmBulkClose(m, panes, { bulk: false, title: t('guard.closeTabTitle') }))))
-          return false;
-        if (!valid(panes)) return false;
-      }
       if (ports.window.detached && !(await ports.window.dock())) {
         useStore.getState().toast(t('window.dockFailed'), undefined, undefined, 'warning');
         return false;
       }
-      const layout = terms.layout(m);
-      const live = locate(layout, portal.panes);
+      const layout = terms.presented(m);
+      const live = locate(
+        layout,
+        portal.panes.map((p) => terms.presentationKey(m, p, portal.winId)),
+      );
       const now = live ? L.tabPanes(live.tab) : [];
       let focus = live?.tab.focused;
-      if (close && layout && live && !target.closed) {
-        if (!valid(now) || !terms.layoutSynced(m)) return false;
-        closeWithUndo(m, layout, [now], t('closed.tab'), (g) => actions.undoClose(g));
-        if (!terms.mutate(m, (l) => L.closeTab(l, live.ws.id, live.ws.tabs.indexOf(live.tab)))) return false;
-        focus = undefined;
+      if (close && layout && live && terms.layoutSynced(m) && valid(now)) {
+        const last = unsavedPanes(m, now);
+        const remove = now.filter((p) => {
+          const guard = getUnsaved(m, p);
+          return (
+            !L.isHeld(p) &&
+            !(guard && last.some((g) => g === guard || (g.resource && g.resource === guard.resource))) &&
+            !closeCount(m, [p]).working
+          );
+        });
+        if (remove.length) {
+          if (!(await closeWithUndo([{ m, panes: remove }], t('closed.tab'), (g) => actions.undoClose(g)))) return false;
+          focus = locate(terms.presented(m), portal.panes)?.tab.focused;
+        }
       }
       portal.dispose();
       if (focus) inWindow(mainWindow(), () => actions.focusPane(m, focus!));
@@ -121,14 +130,25 @@ function DetachedTab({ portal }: { portal: PortalTab }) {
   const machine = useStore((s) => s.machines[m]);
   const paletteOpen = useWindowUI((s) => !!s.mode);
   const dialogOpen = useDialog((s) => !!s.current);
-  const found = locate(layout, portal.panes);
+  const found = locate(
+    layout,
+    portal.panes.map((p) => terms.presentationKey(m, p, portal.winId)),
+  );
   useLayoutEffect(() => followWindow(portal), [portal]);
   useLayoutEffect(() => {
     if (found) syncPortal(portal, L.tabPanes(found.tab));
   }, [portal, found?.tab]);
   useEffect(() => {
     const check = () => {
-      if (terms.syncedVersion(m) !== undefined && !locate(terms.layout(m), portal.panes)) void portal.dock?.(false);
+      if (
+        terms.syncedVersion(m) !== undefined &&
+        !terms.closingPresentations(m) &&
+        !locate(
+          terms.presented(m),
+          portal.panes.map((p) => terms.presentationKey(m, p, portal.winId)),
+        )
+      )
+        void portal.dock?.(false);
     };
     check();
     const off = terms.onLayoutSettled(check);

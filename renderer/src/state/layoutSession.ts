@@ -13,6 +13,11 @@ type Pending = { afterRead?: (layout: Layout) => void };
 export type ResumeRequest = Pending & { pane: ResumeTarget; program: RunningProgram };
 
 type Reply = (ok: boolean) => void;
+export type WriteOutcome = 'committed' | 'rejected' | 'unknown';
+export interface WriteReceipt {
+  included(layout: Layout): boolean;
+  finish(result: WriteOutcome): void;
+}
 type Writing = { kind: 'writing'; sent: Layout; waiters: Set<Reply> };
 type Write = { kind: 'saved' | 'refused' } | Writing;
 export type LayoutReply = { kind: 'saved'; version: unknown } | { kind: 'refused'; code?: string };
@@ -56,6 +61,9 @@ export class LayoutSession {
   /** Restart events can precede the layout and reuse a pid. */
   readonly pendingRestarts = new Set<string>();
   private doc: Document;
+  private sent: WriteReceipt[] = [];
+  private queued: WriteReceipt[] = [];
+
   private announced = 0;
   // A failed write belongs to its base revision. Even a partial read or
   // another snapshot in this session cannot make that revision new again.
@@ -235,10 +243,14 @@ export class LayoutSession {
 
   /** Immutable edits replace the outgoing value. Queue only the newest
    * layout and retain the same waiters until the whole batch finishes. */
-  change(layout: Layout) {
+  change(layout: Layout, receipt?: WriteReceipt) {
     if (this.doc.kind !== 'ready') return;
     this.doc.layout = layout;
-    if (this.doc.write.kind === 'writing') return;
+    if (this.doc.write.kind === 'writing') {
+      if (receipt) this.queued.push(receipt);
+      return;
+    }
+    if (receipt) this.sent.push(receipt);
     this.cancelRead();
     this.doc.write = { kind: 'writing', sent: layout, waiters: new Set() };
     return { value: layout, version: this.doc.version };
@@ -249,7 +261,16 @@ export class LayoutSession {
     if ((doc.kind !== 'ready' && doc.kind !== 'refreshing') || doc.write.kind !== 'writing') return;
     const { sent, waiters } = doc.write;
     const version = result.kind === 'saved' ? result.version : undefined;
-    const saved = this.accepts(version) && version > doc.version;
+    // An announcement may overtake the response. The receipt still
+    // acknowledges this write, even if the session needs a newer snapshot.
+    const committed = typeof version === 'number' && Number.isSafeInteger(version) && version > doc.version;
+    const saved = committed && this.accepts(version);
+    const definite = result.kind === 'refused' && (result.code === 'conflict' || result.code === 'refused');
+    for (const r of this.sent.splice(0)) r.finish(committed ? 'committed' : definite ? 'rejected' : 'unknown');
+    for (const r of this.queued.splice(0)) {
+      if (saved && doc.layout !== sent && r.included(doc.layout)) this.sent.push(r);
+      else r.finish('rejected');
+    }
     if (saved) {
       this.failed = undefined;
       doc.version = version;
@@ -261,7 +282,6 @@ export class LayoutSession {
     }
     const conflict = result.kind === 'refused' && result.code === 'conflict';
     if (!saved) {
-      const definite = conflict || (result.kind === 'refused' && result.code === 'refused');
       this.failed = { version: doc.version, kind: definite ? 'rejected' : 'uncertain' };
     }
     doc.write = { kind: saved ? 'saved' : 'refused' };
@@ -277,6 +297,8 @@ export class LayoutSession {
     this.cancelRead();
     const writing = this.writing;
     this.doc = { kind: 'retired' };
+    for (const r of this.sent.splice(0)) r.finish('unknown');
+    for (const r of this.queued.splice(0)) r.finish('rejected');
     this.terminalEpochs.clear();
     this.restoring.clear();
     this.replacements.clear();

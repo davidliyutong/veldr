@@ -25,3 +25,15 @@ it("opens Source Control's diffs in a tab, reused; the graph's beside the graph"
   expect(L.tabPanes(tabs[0])).toEqual(['s1']);
   expect(L.tabPanes(tabs[2])[0]).toBe(L.viewKey('g1'));
 });
+
+it('a different comparison does not replace a pinned diff of the same index entry', async () => {
+  const hub = await terminalWorkspace('a', 's1', 'w1', '/repo');
+  const entry = { repo: '/repo', path: 'moved.txt', mode: 'staged' as const };
+  const first = await openDiff('a', { ...entry, orig: 'first.txt' }, undefined, { own: true });
+  const second = await openDiff('a', { ...entry, orig: 'other.txt' });
+  expect(second).not.toBe(first);
+  expect(L.pluginViews(hub.model.layout('a')!.workspaces[0], 'git', 'diff').map(({ view }) => view.orig)).toEqual([
+    'first.txt',
+    'other.txt',
+  ]);
+});

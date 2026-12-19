@@ -3,21 +3,31 @@
 // @state-input write-context | A connection or identity change retires pending close confirmations
 // Shared layout, focus, history, title, and undo helpers for user-level actions.
 
+import { commandWindow, inWindow } from '@workspace/ui/window';
+import { askToSave, reviewChanges } from '../workbench/unsaved';
 import { captureNavigation, captureWrite } from '../state/writeContext';
 import * as L from '../core/layout';
 import { describeView, leafView } from '../plugin-host/registry';
-import { getDetachedCurrent, isDetachedWindow, shownTabs } from '../workbench/detachedWindow';
+import { detachedRecordForPane, getDetachedCurrent, isDetachedWindow, shownTabs } from '../workbench/detachedWindow';
 import { isLive, type TerminalRecord } from '@workspace/terminal/protocol';
 import { terms, useTerms } from '../state/terms';
 import { TOAST_PAUSE_MAX, useStore, type SettingsView } from '../state/store';
-import { reviewUnsaved, unsavedPanes } from '../state/panes';
+import { documentGuard, reviewUnsaved, unsavedPanes } from '../state/panes';
 import { capturePane, withView } from '@workspace/terminal/panes';
 import { agentOf, agentStatus, paneName, terminalTitle } from '../lib/machine';
 import { procName, SHELLS } from '../core/terminalPlace';
 import { confirmDialog } from '@workspace/ui/dialogState';
 import { confirmOrStopAsking } from './askAgain';
 import { settingValue } from '../core/settings';
-import { closingGroup, extendClosed, notifyUndoClose, rememberClosed, undoMs, type ClosedRecord } from '../workbench/closedPanes';
+import {
+  closingGroup,
+  extendClosed,
+  notifyUndoClose,
+  rememberClosed,
+  rememberWorkspace,
+  undoMs,
+  type ClosedRecord,
+} from '../workbench/closedPanes';
 import { nameList } from '../workbench/multiSelect';
 import { isSettingsSpot, isWorkspaceSpot, noteFocus, paneOpen, type Place, type SettingsSpot } from '../core/paneHistory';
 import { pageOf } from '../plugin-host/settingsCatalog';
@@ -181,7 +191,7 @@ export function originOf(m: string, layout: L.Layout, from?: string) {
     const c = current();
     if (c?.m === m) from = c.focused;
   }
-  const shown = terms.layout(m);
+  const shown = terms.presented(m);
   const leaf = from && shown && L.findLeaf(shown, from);
   const at = from && leaf && L.samePane(leaf, L.findLeaf(layout, from)) ? L.locate(layout, from) : null;
   const ws = at ? layout.workspaces[at.workspace] : L.selectedWorkspace(layout);
@@ -202,29 +212,56 @@ export function report(e: unknown) {
   useStore.getState().toast?.(errorText(e), undefined, undefined, 'error');
 }
 
-/** Records panes about to close for Undo Close (each list a tab's, all
- * brought back by one undo), has their terminals end when it can no
- * longer bring them back, and says how to bring them back: `onUndo` gets
- * the closing to bring back, so each toast undoes its own. */
-export function closeWithUndo(m: string, layout: L.Layout, tabs: string[][], message: string, onUndo: (group: number) => void) {
+// Snapshot authoritative tabs before the optimistic change. Never record
+// a held pane in undo history or schedule a terminal from an uncommitted close.
+export async function closeWithUndo(
+  targets: readonly { m: string; panes: string[]; workspaces?: string[] }[],
+  message: string,
+  onUndo: (group: number) => void,
+) {
   const group = closingGroup();
-  const now = Date.now();
-  const closed = tabs.flatMap((panes) => rememberClosed(m, layout, panes, now, group) ?? []);
-  undoable(m, group, closed, message, onUndo);
+  const results = await Promise.all(
+    targets.map(async ({ m, panes, workspaces = [] }) => {
+      const close = await terms.closePresentations(m, panes, workspaces);
+      if (!close) return;
+      const { source } = close;
+      const selected = new Set(close.panes);
+      const now = Date.now();
+      const records: ClosedRecord[] = [];
+      if (source)
+        for (const ws of source.workspaces) {
+          if (close.workspaces.includes(ws.id)) {
+            records.push(...(rememberWorkspace(m, source, ws.id, now, group) ?? []));
+            continue;
+          }
+          for (const tab of ws.tabs) {
+            const keys = L.tabPanes(tab).filter((k) => selected.has(k));
+            if (!keys.length) continue;
+            const record = rememberClosed(m, source, keys, now, group);
+            if (record) records.push(record);
+          }
+        }
+      return { records, workspace: close.workspaces.length > 0 };
+    }),
+  );
+  const closed = results.flatMap((r) => r?.records ?? []);
+  if (targets.length)
+    undoable(
+      targets[0].m,
+      group,
+      closed,
+      message,
+      onUndo,
+      results.some((r) => r?.workspace),
+    );
+  return results.every(Boolean);
 }
 
 /** Has the terminals of a closing's records end when Undo Close can no
  * longer bring them back, and says how to bring them back (nothing without
  * records). While the toast's time is stopped (the pointer is on it) the
  * terminals wait with it. */
-export function undoable(
-  m: string,
-  group: number,
-  closed: ClosedRecord[],
-  message: string,
-  onUndo: (group: number) => void,
-  always = false,
-) {
+function undoable(m: string, group: number, closed: ClosedRecord[], message: string, onUndo: (group: number) => void, always = false) {
   // Each record's own machine: a closing may span machines.
   for (const c of closed) for (const a of c.terminals) void terms.closeLater(c.m ?? m, a, c.deadline, group);
   if (!closed.length && !always) return;
@@ -252,44 +289,41 @@ export interface CloseCount {
 // unsaved edits, restarted/replaced terminals and newly busy terminals
 // require a fresh decision.
 export function guardClose(m: string, panes: string[]) {
+  const local = panes.length > 0 && panes.every(L.isHeld);
   const session = terms.layoutSession(m);
   const permitted = captureWrite();
   const matches = L.capturePanes(panes);
-  const unsaved = reviewUnsaved(unsavedPanes(m, panes));
-  const layout = terms.layout(m);
+  const initial = unsavedPanes(m, panes);
+  const unsaved = reviewUnsaved(initial);
+  const owners = panes.map((p) => detachedRecordForPane(m, p)?.winId);
+  const layout = terms.presented(m);
   const activity = new Map(panes.map((p) => [p, closeCount(m, [p])]));
   const identities = new Map(
     panes.map((p) => {
       const leaf = layout ? L.findLeaf(layout, p) : null;
       const record = terms.terminal(m, p);
       if (record && isLive(record)) return [p, terms.guardProgram(m, p)] as const;
-      if (leaf && L.isPluginLeaf(leaf)) {
-        const view = leaf.view;
+      if (leaf && !L.isTerminalLeaf(leaf)) {
         return [
           p,
           () => {
-            const nowLayout = terms.layout(m);
+            const nowLayout = terms.presented(m);
             const nowLeaf = nowLayout ? L.findLeaf(nowLayout, p) : null;
-            return !!nowLeaf && L.isPluginLeaf(nowLeaf) && nowLeaf.view === view;
+            return L.samePane(leaf, nowLeaf);
           },
         ] as const;
       }
-      if (!leaf || L.isTerminalLeaf(leaf)) {
-        return [
-          p,
-          () => {
-            const now = terms.terminal(m, p);
-            return !now || !isLive(now);
-          },
-        ] as const;
-      }
-      return [p, () => true] as const;
+      return [
+        p,
+        () => {
+          const now = terms.terminal(m, p);
+          return !now || !isLive(now);
+        },
+      ] as const;
     }),
   );
-  return (current: string[]) =>
-    session !== undefined &&
-    terms.layoutSession(m) === session &&
-    permitted() &&
+  const sameTargets = (current: string[]) =>
+    (local || (session !== undefined && terms.layoutSession(m) === session && permitted())) &&
     matches(current) &&
     current.every((p) => {
       const before = activity.get(p);
@@ -297,7 +331,15 @@ export function guardClose(m: string, panes: string[]) {
       const same = identities.get(p);
       return before && same?.() && now.terminals === before.terminals && now.working <= before.working && now.running <= before.running;
     }) &&
-    unsaved(unsavedPanes(m, current));
+    owners.every((owner, i) => owner === detachedRecordForPane(m, panes[i])?.winId);
+  return Object.assign(
+    (current: string[]) => {
+      if (!sameTargets(current)) return false;
+      const now = unsavedPanes(m, current);
+      return initial.every((g) => !g.resource || !documentGuard(g.resource) || now.includes(g)) && unsaved(now);
+    },
+    { sameTargets },
+  );
 }
 
 export function closeCount(m: string, panes: readonly string[]): CloseCount {
@@ -405,6 +447,37 @@ export async function confirmBulkCloseAll(of: PanesOf, opts: BulkCloseOptions = 
   return confirmOrStopAsking({ ...ask, setting: CONFIRM_BULK_CLOSE, page: 'layout' });
 }
 
+/** Keep the original window and identities. A new last presentation or
+ * revision can change the question while an earlier one is still open.
+ * Enter the optimistic edit synchronously after the final check. */
+export async function withReviewedClose(of: PanesOf, options: BulkCloseOptions, commit: () => Promise<void>) {
+  const owner = commandWindow();
+  const targets = of.map(([m, keys]) => {
+    const panes = [...keys];
+    const guard = guardClose(m, panes);
+    return () => guard.sameTargets(panes);
+  });
+  const current = () => targets.every((check) => check()) && !owner?.closed;
+  const read = () => of.flatMap(([m, panes]) => unsavedPanes(m, panes));
+  while (current()) {
+    const dirty = read();
+    const { valid: approved, finish } = reviewChanges(dirty, read);
+    const matches = () => {
+      const now = read();
+      return approved(now) && dirty.every((g) => !g.resource || !documentGuard(g.resource) || now.includes(g));
+    };
+    if (dirty.length) {
+      const answer = await inWindow(owner, () => askToSave(dirty));
+      if (answer === 'cancel' || !current()) return;
+      if (!matches()) continue;
+      if (answer === 'save' && !(await finish(answer))) return;
+    }
+    if (!current() || !(await inWindow(owner, () => confirmBulkCloseAll(of, options)))) return;
+    if (!current()) return;
+    if (matches()) return inWindow(owner, commit);
+  }
+}
+
 /** How a closing was started: `held` when the user held the menu item
  * that said what ends, which answers the guard. */
 export interface CloseOptions {
@@ -431,14 +504,14 @@ export function tabsAt(layout: L.Layout, keys: readonly string[]): { ws: L.Works
 
 /** Every pane of the tabs of machine m holding these panes (tabsAt). */
 export function tabsPanes(m: string, keys: readonly string[]): string[] {
-  const layout = terms.layout(m);
+  const layout = terms.presented(m);
   const at = layout && tabsAt(layout, keys);
   return at ? at.indexes.flatMap((i) => L.tabPanes(at.ws.tabs[i])) : [];
 }
 
 /** Every pane of these workspaces of machine m. */
 export function workspacesPanes(m: string, ids: readonly string[]): string[] {
-  return (terms.layout(m)?.workspaces ?? []).filter((w) => ids.includes(w.id)).flatMap((w) => w.tabs.flatMap(L.tabPanes));
+  return (terms.presented(m)?.workspaces ?? []).filter((w) => ids.includes(w.id)).flatMap((w) => w.tabs.flatMap(L.tabPanes));
 }
 
 /** The slot of an insertion (0 before the first item, n after the last) as
@@ -530,7 +603,7 @@ export function tabCaption(m: string, tab: L.Tab, index: number, records?: Recor
  * workspace and its tab ("website · 2", or the tab's own name); '' when it
  * is in no tab. */
 export function terminalPlace(m: string, terminal: string): string {
-  const layout = terms.layout(m);
+  const layout = terms.presented(m);
   const at = layout && L.locate(layout, terminal);
   if (!layout || !at) return '';
   const ws = layout.workspaces[at.workspace];
@@ -556,16 +629,16 @@ export function capturePlacement(m: string, from?: string) {
   if (!from) return valid;
   // A pane can disappear while a directory probe is pending. Do not let
   // originOf fall back to an unrelated workspace or a remounted terminal.
-  const shown = model.layout(m);
+  const shown = model.presented(m);
   const leaf = shown && L.findLeaf(shown, from);
   const at = shown && L.locate(shown, from);
-  if (!leaf || !at || !shown) return () => false;
+  if (!leaf || !at || !shown || L.isHeld(from)) return () => false;
   const original = shown.workspaces[at.workspace].id;
   const mounted = capturePane(m, from);
   const handle = mounted();
   return () => {
     if (!valid() || (handle && mounted() !== handle)) return false;
-    const layout = model.layout(m);
+    const layout = model.presented(m);
     const now = layout && L.locate(layout, from);
     return !!layout && !!now && layout.workspaces[now.workspace].id === original && L.samePane(leaf, L.findLeaf(layout, from));
   };

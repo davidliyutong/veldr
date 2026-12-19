@@ -250,6 +250,28 @@ describe('detached tab windows', () => {
       for (const frame of frames) frame.remove();
     }
   });
+  it('a closed browser popup retires its idle panes and returns its remaining tab on a refused write', async () => {
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    const child = frame.contentWindow!;
+    vi.spyOn(child, 'focus').mockImplementation(() => {});
+    vi.spyOn(window, 'open').mockReturnValue(child);
+    const close = vi.spyOn(terms, 'closePresentations').mockResolvedValue(false);
+    try {
+      await openDetachedTab('local', 'ws1', 0);
+      await act(async () => root.render(createElement(DetachedTabs)));
+      Object.defineProperty(child, 'closed', { value: true, configurable: true });
+      await act(async () => {
+        child.dispatchEvent(new Event('pagehide'));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(close).toHaveBeenCalledWith('local', ['t1'], []);
+      expect(portalTabs()).toHaveLength(0);
+      expect(terms.layout('local')?.workspaces[0].tabs).toHaveLength(2);
+    } finally {
+      act(() => portalTabs().forEach((p) => p.dispose()));
+      frame.remove();
+    }
+  });
   it('a native handoff veto keeps the whole tab and permits a later dock', async () => {
     const frame = document.body.appendChild(document.createElement('iframe'));
     const child = frame.contentWindow!;

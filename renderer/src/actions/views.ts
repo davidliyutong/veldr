@@ -1,3 +1,4 @@
+import { documentOf, documentGuard } from '../state/panes';
 import { commandWindow } from '@workspace/ui/window';
 // File preview, plugin view, and unified path opening actions.
 
@@ -155,11 +156,22 @@ export function createViewActions(self: ViewActionDeps) {
       const target = opts.workspace ? layout.workspaces.find((w) => w.id === opts.workspace) : undefined;
       const o = target ? { ws: target, tab: target.selected, from: undefined } : originOf(m, layout, opts.from);
       if (select) useStore.getState().selectMachine(m);
-      const views = o.ws ? L.pluginViews(o.ws, view.plugin, view.kind).filter((v) => opts.reuse?.(v.view)) : [];
+      const wanted = documentOf(m, { ...view, id: '' });
+      if (wanted && documentGuard(wanted)) view = { ...view, preview: false };
+      const shown = terms.presented(m);
+      const views = o.ws
+        ? L.pluginViews(o.ws, view.plugin, view.kind).filter(({ key, view: old }) => {
+            const visible = shown && L.findLeaf(shown, key);
+            if (!visible || !L.isPluginLeaf(visible) || visible.view !== old || !opts.reuse?.(old)) return false;
+            const prior = documentOf(m, old);
+            return !prior || prior === wanted || (old.preview === true && !documentGuard(prior));
+          })
+        : [];
       // A pane beside from is reused in from's tab only: one in another tab
       // would take the view away from from.
       const found = views.find((v) => v.tab === o.tab) ?? (opts.tab ? views[0] : undefined);
       if (found) {
+        if (found.view.preview !== true && view.preview === true) view = { ...view, preview: false };
         if (!select) {
           terms.mutate(m, (l) => L.setViewFields(l, found.key, view));
           return found.key;

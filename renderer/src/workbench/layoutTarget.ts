@@ -25,7 +25,7 @@ export function captureView(m: string, pane: string) {
   const target = portalFor();
   const owner = target?.winId;
   const read = () => {
-    const layout = terms.layout(m);
+    const layout = terms.presented(m);
     const at = layout && L.locate(layout, pane);
     if (!layout || !at) return;
     const ws = layout.workspaces[at.workspace];
@@ -54,7 +54,7 @@ export function captureTab(m: string, ws: string, tab: L.Tab) {
   const matches = L.captureTabInstance(tab);
   return (): number | undefined => {
     if (!current()) return;
-    const tabs = terms.layout(m)?.workspaces.find((w) => w.id === ws)?.tabs;
+    const tabs = terms.presented(m)?.workspaces.find((w) => w.id === ws)?.tabs;
     const index = tabs?.findIndex(matches);
     return index !== undefined && index >= 0 ? index : undefined;
   };

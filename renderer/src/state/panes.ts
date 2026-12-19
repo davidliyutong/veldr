@@ -1,3 +1,4 @@
+import * as L from '../core/layout';
 import { paneKey } from '../core/paneKey';
 
 /** Whether the keyboard was left where the user no longer sees it: with the
@@ -21,14 +22,60 @@ export interface UnsavedGuard {
    * panes displaying the same WorkingCopy, used to deduplicate prompts and skip
    * prompting when another open pane still holds the dirty buffer. */
   resource?: string;
+  discard?(): void;
+  unavailable?(): boolean;
+  content?(): string;
 }
 
+type Lookup = (m: string, v: L.PluginView) => string | undefined;
+let lookup: Lookup = () => undefined;
+export function installDocumentLookup(fn: Lookup) {
+  lookup = fn;
+}
+export function documentOf(m: string, view: L.PluginView) {
+  return lookup(m, view);
+}
+let shown: (m: string) => L.Layout | undefined = () => undefined;
+export function readPresentations(fn: typeof shown) {
+  shown = fn;
+}
+const documents = new Map<string, LocatedGuard>();
+export function documentGuard(uri: string) {
+  return documents.get(uri)?.guard;
+}
+export function publishDraft(uri: string, draft?: LocatedGuard) {
+  const before = documents.get(uri);
+  if (draft) documents.set(uri, draft);
+  else documents.delete(uri);
+  if (before?.guard !== draft?.guard) changedDrafts();
+}
+export function draftPanes(m: string, uri: string) {
+  const layout = shown(m);
+  return layout
+    ? L.layoutViews(layout)
+        .filter(({ view }) => documentOf(m, view) === uri)
+        .map((v) => v.key)
+    : [];
+}
 const guards = new Map<string, LocatedGuard>();
+let generation = 0;
+export function unsavedVersion() {
+  return generation;
+}
+export function changedDrafts() {
+  generation++;
+  for (const fn of unsavedListeners) fn();
+}
 const unsavedListeners = new Set<() => void>();
 
 /** Returns the unsaved guard registered for (m, pane), if any. */
 export function getUnsaved(m: string, pane: string): UnsavedGuard | undefined {
-  return guards.get(paneKey(m, pane))?.guard;
+  const other = guards.get(paneKey(m, pane))?.guard;
+  if (other) return other;
+  const layout = shown(m);
+  const leaf = layout && L.findLeaf(layout, pane);
+  const uri = leaf && L.isPluginLeaf(leaf) && documentOf(m, leaf.view);
+  return uri ? documentGuard(uri) : undefined;
 }
 
 /** Marks a pane as having unsaved changes (guard) or none (undefined). */
@@ -60,6 +107,10 @@ export interface LocatedGuard {
 export function allUnsaved(): LocatedGuard[] {
   const seen = new Set<string>();
   const out: LocatedGuard[] = [];
+  for (const [uri, draft] of documents) {
+    out.push({ ...draft, pane: draftPanes(draft.m, uri)[0] ?? draft.pane });
+    seen.add(uri);
+  }
   for (const { m, pane, guard: g } of guards.values()) {
     if (g.resource) {
       if (seen.has(g.resource)) continue;
@@ -79,6 +130,8 @@ export function unsavedPanes(m: string, panes: readonly string[]): UnsavedGuard[
   for (const [k, { guard: g }] of guards) {
     if (!closing.has(k) && g.resource) remainingResources.add(g.resource);
   }
+  for (const [uri, draft] of documents)
+    if (draft.m === m && draftPanes(m, uri).some((p) => !closing.has(paneKey(m, p)))) remainingResources.add(uri);
   const seenResources = new Set<string>();
   const out: UnsavedGuard[] = [];
   for (const p of panes) {
@@ -94,7 +147,7 @@ export function unsavedPanes(m: string, panes: readonly string[]): UnsavedGuard[
 }
 
 /** Whether any pane on the page has unsaved changes. */
-export const anyUnsaved = () => guards.size > 0;
+export const anyUnsaved = () => guards.size > 0 || documents.size > 0;
 
 // A confirmation covers these exact revisions. A successful save can
 // remove entries. A new guard or another edit needs its own decision.

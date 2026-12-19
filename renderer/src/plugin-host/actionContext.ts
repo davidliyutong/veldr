@@ -39,6 +39,7 @@ export {
   dirname,
   focusDom,
   guardClose,
+  withReviewedClose,
   holdFor,
   lostText,
   openBeside,

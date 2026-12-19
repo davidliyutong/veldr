@@ -44,7 +44,7 @@ export function dropZone(r: Box, x: number, y: number): Zone {
 export function dropTargetAt(m: string, x: number, y: number, skip: { pane?: string; ws?: string } = {}): DropTarget | undefined {
   const el = commandWindow()?.document.elementFromPoint(x, y) as HTMLElement | null;
   const pane = el?.closest<HTMLElement>('.pane[data-pane]');
-  if (pane && pane.dataset.m === m && pane.dataset.pane !== skip.pane) {
+  if (pane && pane.dataset.m === m && !L.isHeld(pane.dataset.pane) && pane.dataset.pane !== skip.pane) {
     const rect = pane.getBoundingClientRect();
     return { kind: 'pane', pane: pane.dataset.pane!, zone: dropZone(rect, x, y), rect };
   }
@@ -53,9 +53,9 @@ export function dropTargetAt(m: string, x: number, y: number, skip: { pane?: str
     const { ws, tabPane: focused } = tab.dataset;
     const target =
       tab.dataset.m === m && ws && focused
-        ? terms.layout(m)?.workspaces.find((w) => w.id === ws)?.tabs[Number(tab.dataset.tab)]
+        ? terms.presented(m)?.workspaces.find((w) => w.id === ws)?.tabs[Number(tab.dataset.tab)]
         : undefined;
-    if (ws && focused && target?.focused === focused && !(skip.pane && L.tabPanes(target).includes(skip.pane)))
+    if (ws && focused && target?.focused === focused && !L.hasHeld(target) && !(skip.pane && L.tabPanes(target).includes(skip.pane)))
       return { kind: 'tab', ws, focused, rect: tab.getBoundingClientRect() };
     return undefined;
   }
@@ -104,12 +104,12 @@ export function startPaneDrag(ev: DragStart, src: DragSource) {
   const source = (layout: L.Layout | undefined) =>
     layout?.workspaces.find((w) => w.id === src.ws)?.tabs.find((tab) => L.tabPanes(tab).includes(src.pane));
   const owner = commandWindow();
-  const tab = source(terms.layout(src.m));
-  if (!tab || !current()) return;
+  const tab = source(terms.presented(src.m));
+  if (!tab || L.hasHeld(tab) || !current()) return;
   const matches = L.captureTabInstance(tab);
   const valid = () => {
     const live = current() && source(terms.layout(src.m));
-    const shown = source(terms.layout(src.m));
+    const shown = source(terms.presented(src.m));
     return !!(live && shown && matches(live) && matches(shown));
   };
   const detached = isDetachedWindow();

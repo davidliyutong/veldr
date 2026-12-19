@@ -156,6 +156,7 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
       data-m={m}
       onPointerDown={(ev) => {
         if (ev.button !== 0 || zoomed || (ev.target as HTMLElement).closest('button, input')) return;
+        if (L.isHeld(pane)) return;
         startPaneDrag(ev, { m, pane, ws, label: title });
       }}
       // A press focuses the pane and leaves the keyboard in it, not on the

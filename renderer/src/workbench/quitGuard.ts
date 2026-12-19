@@ -8,6 +8,7 @@
 // none, the window closes without asking. Browsers have their own question
 // (unsaved.ts warnOnUnload).
 
+import { t } from '../i18n';
 import { host, type CloseConfirmPort, type CloseReason } from '../host';
 import { allUnsaved, onUnsavedChange } from '../state/panes';
 import { quitDialog } from '@workspace/ui/dialogState';
@@ -39,7 +40,11 @@ export async function answerClose(close: Pick<CloseConfirmPort, 'answerClose'>, 
     );
     const choice = files.length
       ? await quitDialog(
-          files.map(({ m, pane, guard }) => ({ name: guard.name, place: placeOf(m, pane) })),
+          files.map(({ m, pane, guard }) =>
+            guard.unavailable?.()
+              ? { name: guard.name, place: t('unsaved.unavailable'), unavailable: true }
+              : { name: guard.name, place: placeOf(m, pane) },
+          ),
           reason === 'switch',
         )
       : 'discard';

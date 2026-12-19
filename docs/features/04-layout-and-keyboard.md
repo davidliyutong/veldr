@@ -14,6 +14,12 @@ Serialize writes against the last acknowledged version. A conflict requires read
 
 Maximizing a pane, [zooming its content](26-web-terminals.md#a-pinch-zooms-this-panes-font) and arranging the surrounding panels affect only the local view. A pinch should leave other editors and terminals at their current scale. [Settings](13-settings-and-appearance.md#the-settings-tab) also belongs to the window.
 
+### A local view of shared work
+
+A layout change from another device can remove a whole workspace or reuse a pane for another document. Before notifying the UI, preserve the previous position of each affected dirty document in its window. A locally held pane can cover the replacement until the user closes it. It also survives a partial layout, disconnect or rejected edit. Saving the file or reopening it elsewhere leaves the held pane in place.
+
+A held pane supports editing, saving and closing. It has its own identity so an action on it cannot pin, move or close the shared pane underneath. Its position is local. When a remote edit combines two tabs, the destination window can display the shared pane even if its old window still holds a draft under that pane’s former key. Writing it back would make two devices protecting different drafts at the same position fight over the layout. Only an acknowledged shared layout can seed a replacement terminal core.
+
 ### Choosing the target
 
 A tab can move while a menu, confirmation or detached window is opening. Follow the original set of panes through a reorder and abandon the action if membership changes. When choosing the next tab after detaching, respect a newer selection. A drop beside a pane follows that pane's identity. A numbered insertion slot instead depends on the sequence the user saw, including for machine reordering.
@@ -52,7 +58,11 @@ The focused pane's description can shrink before actions fold into the overflow 
 
 ### Closing and undo
 
-Closing a pane removes it from the layout immediately after any required confirmation. A short undo period keeps its program alive. Confirm unsaved changes and agents working or awaiting an answer because restoring a pane cannot recover a lost turn or draft. Bulk closing uses [the shared guards](52-ui-components.md#guards). Recheck pane membership, newly busy programs, dirty guards and the terminal session before acting.
+An editor and a working-tree diff count equally when deciding whether a draft still has a home. Ask only when the whole operation, across all windows and held panes, closes its last presentation. Recheck membership, the view instance, terminal session and active programs after a question. A different edit needs a fresh decision.
+
+An optimistic close hides its panes while the write is pending. Discard only the reviewed revision after the write containing that close succeeds. A later write in the batch cannot decide an earlier one's outcome. Preserve the draft at its original position if the reply is inconclusive or the user has typed again. A purely local close needs no connection.
+
+Closing a detached window asks no questions. Return its held panes, last presentations of drafts and terminals with agents working or waiting for an answer to the main window together in their tab. Close the other panes with the usual undo period. A failed native handoff leaves the whole window intact. To end a busy agent, close its pane explicitly.
 
 The terminal carries a closing deadline so another client can finish a close after the initiating window exits. Expiry alone is insufficient. Wait for the layout write, check that no newer revision is pending and confirm that the synchronized layout still leaves the terminal unplaced. Another client's closing label must still match. If ending the program fails, keep a visible retry path.
 
