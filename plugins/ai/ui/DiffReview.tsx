@@ -1,3 +1,4 @@
+import { isHtmlElement, commandWindow } from '@workspace/ui/window';
 // @state assistant-review-pane | Pane and comparison | editor change or unmount | derive hunks from both editor buffers | release zones, probes, toolbar and unanswered confirmations | Mounted diff viewer
 // @state-input assistant-diff-reviews | All panes of one comparison share cards and cache invalidation
 // @state-input assistant-status | Recheck available review actions and probe after hub cache changes
@@ -246,7 +247,7 @@ export function estimateZoneHeight(summary: string | undefined): number {
  * (the card, a code block): then the editor must not take it. */
 export function canScrollWithin(target: Element | null, root: Element, dx: number, dy: number): boolean {
   for (let el: Element | null = target; el; el = el.parentElement) {
-    if (el instanceof HTMLElement) {
+    if (isHtmlElement(el)) {
       const st = getComputedStyle(el);
       if (dy !== 0 && /auto|scroll/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 1) {
         if (dy > 0 ? el.scrollTop + el.clientHeight < el.scrollHeight - 1 : el.scrollTop > 0) return true;
@@ -338,7 +339,7 @@ export class ReviewZones {
         acc.layoutZone(z.id);
       }
       for (const e of added) {
-        const domNode = document.createElement('div');
+        const domNode = commandWindow()?.document.createElement('div');
         domNode.className = 'ai-viewzone-host';
         domNode.dataset.hunkKey = e.key;
         if (this.cardMax) domNode.style.setProperty('--ai-zone-card-max', this.cardMax);
@@ -512,13 +513,13 @@ export class HunkHeaders {
       }
       for (const e of added) {
         // Monaco sets the zone's node's display (and size): the row inside lays the chip out.
-        const domNode = document.createElement('div');
+        const domNode = commandWindow()?.document.createElement('div');
         domNode.className = 'ai-hunk-head';
         domNode.dataset.hunkKey = e.key;
-        const row = document.createElement('div');
+        const row = commandWindow()?.document.createElement('div');
         row.className = 'ai-hunk-row';
         domNode.appendChild(row);
-        const chip = document.createElement('button');
+        const chip = commandWindow()?.document.createElement('button');
         chip.type = 'button';
         chip.className = 'ai-hunk-chip';
         chip.onclick = (ev) => {

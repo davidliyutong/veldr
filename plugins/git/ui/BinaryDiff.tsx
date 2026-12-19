@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // The Git plugin's diff of binary files (DiffPane.tsx). An image or a PDF
 // (the types the previews' media cache keeps, state/mediaCache.ts) is shown
 // as each version has it: the old beside the new (side by side), or in one
@@ -37,7 +38,7 @@ function downloadEntries(m: string, repo: string, spec: SideSpec): MenuEntry[] {
       label,
       icon: <Download />,
       run: () => {
-        const a = document.createElement('a');
+        const a = commandWindow()?.document.createElement('a');
         a.href = gitApi.rawUrl(m, repo, spec.path, spec.source as Exclude<Source, 'worktree'>, spec.parent);
         a.download = baseName(spec.path);
         a.rel = 'noopener';

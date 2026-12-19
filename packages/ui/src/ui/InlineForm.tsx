@@ -1,3 +1,4 @@
+import { isTag } from '../window';
 // A form in place (docs/features/52-ui-components.md): up to three fields for
 // something that destroys nothing (add a port forward, name a thing), opened
 // under the button that asks for it (InlineFormPopover: a popover, its first
@@ -251,7 +252,7 @@ export function InlineForm({
   const onKeyDown = (e: KeyboardEvent<HTMLFormElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     // Enter that took a field's suggestion is the field's.
-    if (e.key === 'Enter' && e.target instanceof HTMLInputElement && !e.defaultPrevented) {
+    if (e.key === 'Enter' && isTag(e.target, 'input') && !e.defaultPrevented) {
       e.preventDefault();
       e.stopPropagation();
       void submit();

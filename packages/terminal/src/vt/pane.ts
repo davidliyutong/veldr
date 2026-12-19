@@ -1,3 +1,4 @@
+import { windowOf } from '@workspace/client-core/window';
 // One terminal of a machine's terminal core in the page: the hub's stream
 // feeds libghostty-vt (terminal.ts), whose screen a renderer draws
 // (renderer.ts), and the browser's keys, text, pastes, mouse and focus go
@@ -346,7 +347,7 @@ export class TermPane {
   }
 
   private cancelHoldTimer() {
-    window.clearTimeout(this.holdTimer);
+    windowOf(this.host).clearTimeout(this.holdTimer);
     this.holdTimer = undefined;
   }
 
@@ -356,7 +357,7 @@ export class TermPane {
     const left = HOLD_MS - (performance.now() - this.heldSince);
     if (left <= 0) return false;
     this.streamCtrl.ack();
-    this.holdTimer ??= window.setTimeout(() => {
+    this.holdTimer ??= windowOf(this.host).setTimeout(() => {
       this.holdTimer = undefined;
       this.schedule();
     }, Math.ceil(left));
@@ -450,12 +451,12 @@ export class TermPane {
   }
 
   private startBlink() {
-    window.clearInterval(this.blinkTimer);
+    windowOf(this.host).clearInterval(this.blinkTimer);
     this.blinkTimer = undefined;
     this.blinkOn = true;
     const c = this.frame.cursor;
     if (!this.input.focused || this.hidden || !c.visible || !c.blinking) return;
-    this.blinkTimer = window.setInterval(() => {
+    this.blinkTimer = windowOf(this.host).setInterval(() => {
       this.blinkOn = !this.blinkOn;
       this.frame.dirty.add(this.frame.cursor.y);
       this.schedule();
@@ -610,7 +611,7 @@ export class TermPane {
     this.pointer.dispose();
     this.cancelScheduledDraw();
     this.cancelHoldTimer();
-    window.clearInterval(this.blinkTimer);
+    windowOf(this.host).clearInterval(this.blinkTimer);
     this.input.dispose();
     this.listeners.abort();
     this.viewport.dispose();

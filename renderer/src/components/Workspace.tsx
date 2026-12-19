@@ -1,8 +1,9 @@
+import { useWindow } from '@workspace/ui/window';
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowRightLeft, BellOff, ChevronDown, Columns2, List, PanelLeft, Pin, Plus, Settings, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { WorkspaceBanners } from '../workbench/workspaceBanners';
-import { useStore } from '../state/store';
+import { useWindowUI, useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import * as L from '../core/layout';
 import {
@@ -70,7 +71,7 @@ import {
   requestDockAll,
   useDetachedTabs,
 } from '../workbench/detachedWindow';
-import { dropEdit } from '../workbench/unsaved';
+
 import { planMountedPanes, slotKey, type RecentPane } from '../workbench/keptPanes';
 import { usePrefs } from '../core/prefs';
 import { openMenu } from '@workspace/ui/contextMenu';
@@ -483,9 +484,9 @@ const TabItem = memo(function TabItem({
   // Resolve the tab by its pane set at interaction time so a reorder before
   // React commits cannot target whichever tab moved into the old index.
   const liveTab = () => {
-    const matches = L.capturePanes(L.tabPanes(tb));
+    const matches = L.captureTabInstance(tb);
     const tabs = terms.layout(m)?.workspaces.find((ws) => ws.id === wsId)?.tabs;
-    const at = tabs?.findIndex((t) => matches(L.tabPanes(t))) ?? -1;
+    const at = tabs?.findIndex(matches) ?? -1;
     return at >= 0 && tabs ? { index: at, tab: tabs[at] } : undefined;
   };
   return (
@@ -496,11 +497,15 @@ const TabItem = memo(function TabItem({
         aria-selected={active || picked}
         tabIndex={-1}
         data-nav={key}
-        onDoubleClick={(e) => !e.shiftKey && !e.metaKey && !e.ctrlKey && actions.startTabRename(m, wsId, index)}
+        onDoubleClick={(e) => {
+          const current = liveTab();
+          if (current && !e.shiftKey && !e.metaKey && !e.ctrlKey) actions.startTabRename(m, wsId, current.index);
+        }}
         onPointerDown={(e) => {
           if (e.button !== 0 || editing || (e.target as HTMLElement).closest('button, input')) return;
-          const live = terms.layout(m)?.workspaces.find((ws) => ws.id === wsId)?.tabs[index];
-          if (live?.focused !== tb.focused) return;
+          const live = liveTab();
+          if (!live || live.index !== index) return;
+
           const scope = tabScope(m, wsId);
           // With ⌘/Ctrl or Shift the press selects tabs, as in
           // browsers, and shows none of them.
@@ -626,6 +631,8 @@ const TabItem = memo(function TabItem({
 });
 
 export const Workspace = memo(function Workspace() {
+  const document = useWindow()?.document;
+
   const m = useStore((s) => s.machineId);
   const machine = useStore((s) => (s.machineId ? s.machines[s.machineId] : undefined));
   const layout = useTerms((s) => (m ? s.machines[m]?.layout : undefined));
@@ -638,14 +645,6 @@ export const Workspace = memo(function Workspace() {
   const detachedRecords = useDetachedTabs((s) => s.records);
   // The tab a swipe under way picked (swipe.ts), marked until it is shown.
   const swipeTab = useSwipe((s) => (s.target === 'tab' ? s.ids[s.index] : undefined));
-  // Once a tab moves into a detached window, dispose any kept main-window edit
-  // left behind by an unmounting editor (e.g. after choosing Don't Save before
-  // detaching) so it does not linger in the main window's unsaved list.
-  useEffect(() => {
-    for (const r of Object.values(detachedRecords)) {
-      for (const p of r.panes) dropEdit(r.m, p);
-    }
-  }, [detachedRecords]);
   // The new-tab menu follows the plugins that are on.
   useActivePlugins();
   const tabsRef = useRef<HTMLDivElement>(null);
@@ -952,9 +951,12 @@ type HandleTarget = { kind: 'px'; divider: PixelDivider } | { kind: 'pct'; bar: 
  * keep their terminals (and VS Code its window) while the tree around them
  * changes. */
 export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m: string; ws: string; tab: L.Tab; hidden?: boolean }) {
-  const zoomed = useStore((s) => (s.zoomed?.m === m ? s.zoomed.pane : undefined));
+  const window = useWindow();
+  const document = window?.document;
+
+  const zoomed = useWindowUI((s) => (s.zoomed?.m === m ? s.zoomed.pane : undefined));
   const detachedRecords = useDetachedTabs((s) => s.records);
-  const detachedWin = isDetachedWindow();
+  const detachedWin = isDetachedWindow(window);
   const isDetachedElsewhere = (km: string, kpane: string) => !detachedWin && !!detachedRecordForPane(km, kpane, detachedRecords);
   const panes = L.tabPanes(tab);
   const zoom = zoomed && panes.includes(zoomed) ? zoomed : undefined;
@@ -1032,11 +1034,12 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
 
   // A zoomed pane that left the tab is no longer zoomed.
   useEffect(() => {
-    if (zoomed && !panes.includes(zoomed)) useStore.getState().setZoomed(undefined);
+    if (zoomed && !panes.includes(zoomed)) useWindowUI.forWindow(window).getState().setZoomed();
   }, [zoomed, panes.join()]);
 
   const dragBar = (e: React.PointerEvent<HTMLDivElement>, target: HandleTarget) => {
     e.preventDefault();
+    const matches = L.captureTabInstance(tab);
     const handleEl = e.currentTarget;
     const box = body.current!.getBoundingClientRect();
     const axis = target.kind === 'px' ? target.divider.axis : target.bar.axis;
@@ -1084,7 +1087,11 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
       }
       const ratio = ratioAt(ev);
       handleEl.style.setProperty('--split-pos', posOf(ratio));
-      if (panes[0]) terms.mutate(m, (l) => setSplitRatio(l, panes[0], path, ratio));
+      if (panes[0])
+        terms.mutate(m, (l) => {
+          const at = L.locate(l, panes[0]);
+          return at && matches(l.workspaces[at.workspace].tabs[at.tab]) ? setSplitRatio(l, panes[0], path, ratio) : l;
+        });
     };
     const up = (ev: PointerEvent) => finish(ev, true);
     const cancel = (ev: PointerEvent) => finish(ev, false);

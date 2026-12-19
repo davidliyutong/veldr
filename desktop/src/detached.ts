@@ -27,11 +27,6 @@ export function parseOpenTabRequest(v: unknown): OpenTabWindowOptions | undefine
   return decodeOpenTabOptions(v, false);
 }
 
-/** Builds the app-origin URL for a detached tab window (never takes a URL from the page). */
-export function detachedWindowUrl(origin: string, m: string, pane: string): string {
-  return `${origin}/window/tab?m=${encodeURIComponent(m)}&pane=${encodeURIComponent(pane)}`;
-}
-
 /** Clamps requested window bounds onto a display workArea so the titlebar and
  * body are always reachable on screen. */
 export function clampWindowBounds(req: Pick<OpenTabWindowOptions, 'x' | 'y' | 'width' | 'height'>, workArea: Rect): Rect {
@@ -77,22 +72,4 @@ export function menuDisabledFor(
     next.add(id);
   }
   return next;
-}
-
-export interface QuitWindow<T = unknown> {
-  window: T;
-  kind: 'main' | 'detached';
-  unsaved: boolean;
-}
-
-/** Picks the next tracked window to close during app quit. Dirty windows are
- * prompted before any clean window closes so cancelling quit on an unsaved
- * editor never destroys clean windows (including the main window). */
-export function nextQuitTarget<T>(windows: readonly QuitWindow<T>[]): QuitWindow<T> | undefined {
-  return (
-    windows.find((w) => w.unsaved && w.kind === 'detached') ??
-    windows.find((w) => w.unsaved && w.kind === 'main') ??
-    windows.find((w) => !w.unsaved && w.kind === 'detached') ??
-    windows.find((w) => !w.unsaved && w.kind === 'main')
-  );
 }

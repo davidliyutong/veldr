@@ -1,3 +1,4 @@
+import { commandWindow, useWindow } from '@workspace/ui/window';
 // The right sidebar: a rail with a button per panel of the plugins that are
 // on (renderer/src/plugin-host), and the panel shown. On a wide window the panel
 // takes a column of its own and covers no pane; on a narrow one it lies
@@ -58,7 +59,8 @@ export function togglePanel(id: string) {
 }
 
 /** Whether the window is narrow: panels then lie over the panes. */
-export const narrowQuery = () => (typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 760px)') : undefined);
+export const narrowQuery = () =>
+  typeof commandWindow().matchMedia === 'function' ? commandWindow().matchMedia('(max-width: 760px)') : undefined;
 export const narrowWindow = () => !!narrowQuery()?.matches;
 
 /** The rail's two groups, each in the rail's order: the panels at the right
@@ -241,6 +243,8 @@ export function PanelHead({
 }
 
 export const RightBar = memo(function RightBar({ covered = false }: { covered?: boolean }) {
+  const document = useWindow()?.document;
+
   const panels = usePanels();
   const id = useStore((s) => s.panel);
   const dock = useStore((s) => s.dock);
@@ -343,6 +347,9 @@ export const RightBar = memo(function RightBar({ covered = false }: { covered?: 
 });
 
 const Panel = memo(function Panel({ panel, covered }: { panel: PanelDef; covered: boolean }) {
+  const window = useWindow();
+  const document = window?.document;
+
   const frame = usePanelFrame();
   const ref = useRef<HTMLElement>(null);
   const region = useRegion(ref, { label: t(panel.title), role: 'complementary', enabled: !covered });
@@ -371,6 +378,9 @@ const Panel = memo(function Panel({ panel, covered }: { panel: PanelDef; covered
  * hiding when dragged far right) on pointerup; a double click gives the
  * default width back. */
 const PanelResizer = memo(function PanelResizer() {
+  const window = useWindow();
+  const document = window?.document;
+
   const onPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (ev.button !== 0) return;
     ev.preventDefault();

@@ -276,8 +276,6 @@ export const zhCN: Messages = {
   'guard.noUndo': '此操作无法撤销。',
   'terms.endFailed': '已关闭窗格的终端无法结束，仍在运行。',
   'terms.retry': '重试',
-  'terms.unended': '已关闭窗口的一个终端无法结束，仍在运行。',
-  'terms.unendedN': '已关闭窗口的 {n} 个终端无法结束，仍在运行。',
   'terms.show': '显示',
   'palette.recent': '最近使用',
   'terms.exitedCode': '“{title}”已结束，退出码 {code}。',

@@ -1,3 +1,4 @@
+import { useWindow, isDomElement } from '../window';
 // Quick input (docs/features/52-ui-components.md): one line, with suggestions
 // under it, for what takes one or two words (a new branch's name, a rename, a
 // tag, a stash's message), where a dialog would be too much. It opens under
@@ -12,13 +13,11 @@
 // Escape, or a press outside, cancels. It lies in a popover of the overlay
 // stack (Popover) and follows what it is under when that scrolls.
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactElement, type RefObject } from 'react';
-import { createRoot } from 'react-dom/client';
+import { mountPicker } from './mountPicker';
 import { useComboBox, useFilter, useListBox, useOption } from 'react-aria';
 import { Item, useComboBoxState, type ComboBoxState } from 'react-stately';
 import { t } from '../i18n/kit';
 import { Popover, type PopoverAnchor } from './Popover';
-import { exitDuration, PresenceContext } from './presence';
-import { UiProvider } from './UiProvider';
 
 /** Suggestions: a list the typing filters, or what to suggest for what is
  * typed (perhaps read from the hub). */
@@ -49,15 +48,16 @@ export interface QuickInputProps extends QuickInputOptions {
 
 /** Where a quick input with no anchor opens: centered, a little below the
  * window's top, as the palette. */
-function topCenter(): { x: number; y: number } {
-  const w = typeof window === 'undefined' ? 0 : window.innerWidth;
-  const h = typeof window === 'undefined' ? 0 : window.innerHeight;
+function topCenter(owner: Window): { x: number; y: number } {
+  const w = owner?.innerWidth ?? 0;
+  const h = owner?.innerHeight ?? 0;
   return { x: Math.round(w / 2), y: Math.round(h * 0.12) };
 }
 
 /** A quick input (see the header). */
 export function QuickInput({ open, anchor, onCancel, title, placeholder, ...rest }: QuickInputProps): ReactElement {
-  const [at] = useState(() => anchor ?? topCenter());
+  const owner = useWindow();
+  const [at] = useState(() => anchor ?? topCenter(owner));
   const centered = !anchor;
   return (
     <Popover
@@ -249,43 +249,14 @@ function Suggested({ itemKey, text, state }: { itemKey: ItemKey; text: string; s
 
 // ---- the imperative form ----
 
-let openOne: (() => void) | undefined;
-
 /** Asks for a line: resolves with what was entered, or undefined when
  * cancelled (Escape, a press outside, another quick input opened). Under
  * anchor (an element or a point), else at the top of the window, centered. */
 export function quickInput(options: QuickInputOptions & { anchor?: Element | { x: number; y: number } }): Promise<string | undefined> {
-  openOne?.();
-  return new Promise((resolve) => {
-    const host = document.createElement('div');
-    document.body.append(host);
-    const root = createRoot(host);
-    const { anchor: at, ...rest } = options;
-    const anchor: PopoverAnchor | undefined = at === undefined ? undefined : 'x' in at && !(at instanceof Element) ? at : { current: at };
-    let done = false;
-    const view = (state: 'open' | 'closed') => (
-      <UiProvider>
-        <PresenceContext.Provider value={state}>
-          <QuickInput {...rest} open anchor={anchor} onSubmit={(v) => settle(v)} onCancel={() => settle(undefined)} />
-        </PresenceContext.Provider>
-      </UiProvider>
-    );
-    const end = () => {
-      root.unmount();
-      host.remove();
-    };
-    function settle(r: string | undefined) {
-      if (done) return;
-      done = true;
-      if (openOne === cancel) openOne = undefined;
-      resolve(r);
-      const ms = exitDuration();
-      if (!ms) return void queueMicrotask(end);
-      root.render(view('closed'));
-      setTimeout(end, ms);
-    }
-    const cancel = () => settle(undefined);
-    openOne = cancel;
-    root.render(view('open'));
-  });
+  const { anchor: at, ...rest } = options;
+  const anchor: PopoverAnchor | undefined = at === undefined ? undefined : 'x' in at && !isDomElement(at) ? at : { current: at };
+  return mountPicker<string | undefined>(
+    (settle) => <QuickInput {...rest} open anchor={anchor} onSubmit={settle} onCancel={() => settle(undefined)} />,
+    undefined,
+  );
 }

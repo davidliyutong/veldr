@@ -1,3 +1,4 @@
+import { isDomException } from '@workspace/client-core/window';
 // The chat plugin's requests to the hub (plugins/chat), the
 // page's one module of them (the agents plugin's part in chats uses it
 // too): a machine's agents, chats and sessions, and the changes (a new
@@ -58,7 +59,7 @@ async function send<T>(url: string, init?: RequestInit): Promise<T> {
   try {
     r = await fetch(url, init);
   } catch (e) {
-    if (init?.signal?.aborted || (e instanceof DOMException && e.name === 'AbortError')) throw e;
+    if (init?.signal?.aborted || isDomException(e, 'AbortError')) throw e;
     throw new ChatFailure(ClientCode.Network, e instanceof Error ? e.message : String(e));
   }
   return answer<T>(r, failure);

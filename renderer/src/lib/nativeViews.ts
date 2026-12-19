@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Window-scoped rAF placement & [data-float] occlusion coordinator for native
 // Electron WebContentsView surfaces (Browser tabs and isolated-origin VS Code
 // panes). Builds on SlotTracker's frame-sync model so every native view calls
@@ -130,7 +131,8 @@ export class NativeViewCoordinator {
   private disposed = false;
 
   constructor(readonly doc: Document) {
-    this.win = (doc.defaultView as (Window & typeof globalThis) | null) ?? (typeof window !== 'undefined' ? window : undefined);
+    this.win =
+      (doc.defaultView as (Window & typeof globalThis) | null) ?? (typeof commandWindow() !== 'undefined' ? commandWindow() : undefined);
   }
 
   private scheduleRaf(cb: FrameRequestCallback): number {
@@ -402,7 +404,7 @@ export class NativeViewCoordinator {
 const coordinators = new WeakMap<Document, NativeViewCoordinator>();
 
 /** Returns the per-Document NativeViewCoordinator, creating it lazily. */
-export function nativeViewsFor(doc: Document = document): NativeViewCoordinator {
+export function nativeViewsFor(doc: Document = commandWindow()?.document): NativeViewCoordinator {
   let c = coordinators.get(doc);
   if (!c) {
     c = new NativeViewCoordinator(doc);
@@ -442,17 +444,17 @@ export function useNativeViewSlot({ namespace, frame, viewId, port, shown, ready
 }
 
 /** Schedules a rAF placement pass on `doc`'s NativeViewCoordinator if active. */
-export function nudgeNativeViews(doc: Document = document): void {
+export function nudgeNativeViews(doc: Document = commandWindow()?.document): void {
   coordinators.get(doc)?.scheduleFlush();
 }
 
 /** Flushes pending native view placements synchronously (primarily for tests). */
-export function flushNativeViews(doc: Document = document): void {
+export function flushNativeViews(doc: Document = commandWindow()?.document): void {
   coordinators.get(doc)?.flushNow();
 }
 
 /** Disposes and clears the coordinator for `doc` (tests / window teardown). */
-export function resetNativeViews(doc: Document = document): void {
+export function resetNativeViews(doc: Document = commandWindow()?.document): void {
   const c = coordinators.get(doc);
   if (c) {
     c.dispose();

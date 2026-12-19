@@ -118,7 +118,8 @@ describe('keybindings', () => {
   afterEach(() => {
     resetHistory();
     resetFindTargets();
-    useStore.setState({ machineId: undefined, settingsTab: undefined, palette: undefined });
+    useStore.getState().setPalette(undefined);
+    useStore.setState({ machineId: undefined, settingsTab: undefined });
     useTerms.setState({ machines: {} });
     useKeys.setState({ effective: registry.keybindings['linux'] as Binding[], user: [] });
   });

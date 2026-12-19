@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 import { defaultRedactor } from '@workspace/redaction';
 import { paneHandle } from '@workspace/terminal/panes';
 import type { CapturePlan, InspectionRect } from '@workspace/desktop-contract/contract/inspection';
@@ -11,8 +12,8 @@ export function needsMask(text: string) {
 // Inspect visible content locally. Only clipped CSS rectangles go to
 // the main process. Pixel-only content cannot be classified here.
 export function capturePlan(): CapturePlan | undefined {
-  const width = window.innerWidth,
-    height = window.innerHeight;
+  const width = commandWindow().innerWidth,
+    height = commandWindow().innerHeight;
   const masks: InspectionRect[] = [];
   const seen = new Set<Element>();
   let budget = 2_000_000;
@@ -32,13 +33,13 @@ export function capturePlan(): CapturePlan | undefined {
     if (text === undefined || needsMask(text)) masks.push({ x, y, width: right - x, height: bottom - y });
     return masks.length <= 128;
   }
-  for (const el of document.querySelectorAll<HTMLElement>('.pane[data-pane]:has(.term-host)')) {
+  for (const el of commandWindow()?.document.querySelectorAll<HTMLElement>('.pane[data-pane]:has(.term-host)')) {
     if (!inspect(el, () => paneHandle(el.dataset.m!, el.dataset.pane!)?.screenText())) return;
   }
-  for (const el of document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input,textarea')) {
+  for (const el of commandWindow()?.document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input,textarea')) {
     if (!inspect(el, () => (el.type === 'password' ? undefined : el.value))) return;
   }
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const walker = commandWindow()?.document.createTreeWalker(commandWindow()?.document.body, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const el = node.parentElement;
     if (!el || !node.nodeValue?.trim() || el.matches('script,style,noscript')) continue;

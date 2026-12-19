@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // The dock: a panel under the panes (docs/features/04). A panel placed at the
 // bottom (RightBar.tsx) shows here, one at a time, beside the one the right
 // sidebar shows; it takes the panes' column only, so the right sidebar keeps
@@ -132,6 +133,9 @@ export const Dock = memo(function Dock({ covered = false }: { covered?: boolean 
 });
 
 const DockPanel = memo(function DockPanel({ panel, tabs, covered }: { panel: PanelDef; tabs: readonly PanelDef[]; covered: boolean }) {
+  const window = useWindow();
+  const document = window?.document;
+
   const frame = usePanelFrame();
   const maximized = useStore((s) => s.dockMaximized);
   const ref = useRef<HTMLElement>(null);
@@ -233,6 +237,9 @@ function DockTabs({ panels, shown }: { panels: readonly PanelDef[]; shown: strin
  * render, committing the height (or hiding the dock when dragged far down)
  * on pointerup; a double click gives the default height back. */
 const DockResizer = memo(function DockResizer() {
+  const window = useWindow();
+  const document = window?.document;
+
   const onPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (ev.button !== 0) return;
     ev.preventDefault();

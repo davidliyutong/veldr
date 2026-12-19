@@ -274,7 +274,6 @@ describe('Workspace TabView integer pixel layout integration', () => {
       machineId: 'm',
       machines: { m: machine('m', 'local') },
       order: ['m'],
-      zoomed: undefined,
     });
     hub = new FakeHub();
     hub.machine('m', [FakeHub.term('t1', { cwd: '/home/u' }), FakeHub.term('t2', { cwd: '/home/u' })], {
@@ -421,7 +420,7 @@ describe('Workspace TabView integer pixel layout integration', () => {
     expect(ui.host.querySelectorAll('.split-handle')).toHaveLength(1);
 
     await act(async () => {
-      useStore.setState({ zoomed: { m: 'm', pane: 't1' } });
+      useStore.getState().setZoomed({ m: 'm', pane: 't1' });
     });
     expect(ui.host.querySelectorAll('.split-divider')).toHaveLength(0);
     expect(ui.host.querySelectorAll('.pane:not(.kept)')).toHaveLength(1);

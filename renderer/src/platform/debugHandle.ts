@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/ui/window';
 // Shared browser console / E2E debug handle (`window.__<APP_SLUG>`).
 // Core registers core handles via initDebugHandle(); plugins register and
 // cleanly unregister their own handles via registerDebugHandle() without
@@ -9,8 +10,8 @@ const registrations = new Map<string, symbol>();
 const HANDLE_KEY = `__${APP_SLUG}`;
 
 function ensureHandle(): Record<string, unknown> | undefined {
-  if (typeof window === 'undefined') return undefined;
-  const host = window as unknown as Record<string, unknown>;
+  if (typeof mainWindow() === 'undefined') return undefined;
+  const host = mainWindow() as unknown as Record<string, unknown>;
   const existing = host[HANDLE_KEY];
   if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
     return existing as Record<string, unknown>;

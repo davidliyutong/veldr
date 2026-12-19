@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Panels of the right sidebar as panes: a panel (the file explorer, Source
 // Control, AI usage, the vault) can also be a pane of the layout
 // (`{view: {plugin, kind: 'panel', panel}}`), where it splits, moves, takes
@@ -213,7 +214,7 @@ export function startPanelDrag(ev: DragStart, panel: PanelDef, o: { fromRail?: b
     find: (x, y) => {
       if (!source()) return;
       if (o.fromRail) {
-        const rail = document.querySelector('.panel-rail');
+        const rail = commandWindow()?.document.querySelector('.panel-rail');
         if (near(rail, '.rail-button[data-panel]', 'data-panel', x, y, 'y')) return railDropAt(rail, panel.id, x, y);
       }
       if (!m || !canDrop()) return undefined;

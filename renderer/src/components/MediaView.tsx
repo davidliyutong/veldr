@@ -1,3 +1,4 @@
+import { isTag } from '@workspace/ui/window';
 // An image, video, audio file or PDF of a machine, as large as fits: the
 // body of a preview pane (PreviewPane.tsx) for media, of the file editor's
 // pane for one, and each side of the Git diff of one.
@@ -107,7 +108,7 @@ export function MediaView({
   const failed = media?.status === 'error' && <div className="error pad">{media.error}</div>;
   // The file's menu on the media itself; an image copies its picture too.
   const onMenu = (e: React.MouseEvent<HTMLElement>) => {
-    const img = e.currentTarget instanceof HTMLImageElement ? e.currentTarget : undefined;
+    const img = isTag(e.currentTarget, 'img') ? e.currentTarget : undefined;
     openMenu(e, [
       ...(img ? [{ label: t('preview.copyImage'), icon: <ImageIcon />, run: () => void copyImage(img) }, 'sep' as const] : []),
       ...(menu?.() ?? []),

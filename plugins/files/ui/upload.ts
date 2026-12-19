@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // @state upload-selection | Source group and destination | replacement decision or connection change | choose sources again | drop pending choices without replaying the upload | User selection and remote directory
 // @state-input write-context | Changed connections require a fresh conflict decision
 // Uploads into the file explorer (docs/features/28-file-explorer.md):
@@ -153,7 +154,7 @@ export async function readEntries(roots: Array<FileSystemEntry | File>): Promise
   };
   for (const r of roots) {
     if (picked.length > MAX_PICKED) break;
-    if (r instanceof File) {
+    if (!('isFile' in r)) {
       // Chromium/Electron may expose a copied directory as a 0-byte File when
       // webkitGetAsEntry() is null; slicing rejects for unreadable handles.
       if (r.size === 0 && !r.type && typeof r.slice === 'function') {
@@ -192,7 +193,7 @@ export function pickedFiles(files: readonly File[]): Picked[] {
  * resolves with none when the dialog is cancelled. */
 export function chooseFiles(folder: boolean): Promise<File[]> {
   return new Promise((resolve) => {
-    const input = document.createElement('input');
+    const input = commandWindow()?.document.createElement('input');
     input.type = 'file';
     input.multiple = true;
     if (folder) input.webkitdirectory = true;
@@ -203,7 +204,7 @@ export function chooseFiles(folder: boolean): Promise<File[]> {
     };
     input.addEventListener('change', () => done(Array.from(input.files ?? [])));
     input.addEventListener('cancel', () => done([]));
-    document.body.appendChild(input);
+    commandWindow()?.document.body.appendChild(input);
     input.click();
   });
 }

@@ -1,3 +1,4 @@
+import { commandWindow, isHtmlElement } from '@workspace/ui/window';
 // Focused-surface FindTarget registry: routes Cmd/Ctrl+F (find.open),
 // Cmd/Ctrl+G (find.next) and Shift+Cmd/Ctrl+G (find.previous) to whichever
 // surface owns the user's attention right now, following VS Code's focus model.
@@ -174,8 +175,8 @@ function focusedWorkspacePane(): { m: string; pane: string } | undefined {
 
 /** Locates the DOM element of a workspace pane by `(m, pane)`. */
 function paneElement(m: string, pane: string): Element | null {
-  if (typeof document === 'undefined') return null;
-  for (const el of document.querySelectorAll('.pane[data-pane]')) {
+  if (typeof commandWindow()?.document === 'undefined') return null;
+  for (const el of commandWindow()?.document.querySelectorAll('.pane[data-pane]')) {
     if (el.getAttribute('data-m') === m && el.getAttribute('data-pane') === pane) return el;
   }
   return null;
@@ -190,7 +191,7 @@ const toMatch = (entry: Entry | undefined, fallbackContainer?: Element | null): 
   entry
     ? {
         target: entry.target,
-        container: entry.container?.() ?? (fallbackContainer instanceof HTMLElement ? fallbackContainer : null),
+        container: entry.container?.() ?? (isHtmlElement(fallbackContainer) ? fallbackContainer : null),
       }
     : undefined;
 
@@ -209,7 +210,10 @@ export function activeFindMatch(): ActiveFindMatch | undefined {
     if (hit?.target.isActive()) return toMatch(hit);
   }
 
-  const activeEl = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const activeEl =
+    typeof commandWindow()?.document !== 'undefined' && isHtmlElement(commandWindow()?.document.activeElement)
+      ? commandWindow()?.document.activeElement
+      : null;
 
   // 1. Target whose registered container (or closest [data-find-scope]) contains activeEl.
   if (activeEl) {
@@ -281,7 +285,7 @@ export function activeFindMatch(): ActiveFindMatch | undefined {
 
   // 4. Active settings tab target when settings tab is shown.
   if (!isDetachedWindow() && useStore.getState().settingsTab?.active) {
-    const settingsEl = typeof document !== 'undefined' ? document.querySelector('.settings-panel') : null;
+    const settingsEl = typeof commandWindow()?.document !== 'undefined' ? commandWindow()?.document.querySelector('.settings-panel') : null;
     const direct = entries.get(SETTINGS_FIND_KEY);
     if (direct?.target.isActive()) return toMatch(direct, settingsEl);
     if (settingsEl) {

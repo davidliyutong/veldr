@@ -21,7 +21,7 @@ The whiteboard's hub part keeps one live session per open board. The session hol
 
 Every pane showing the board, in any window of any device, is a view of that session. A window holds only strokes still on their way to the hub. Closing, repointing, detaching or docking a pane changes only who sees the board or draws on it, never its contents. So does closing a window, quitting, or switching hubs.
 
-We rejected keeping an editor in each window and asking other windows before closing, as the core's detached-tab confirmation does. That covers only the windows of one app and only closes the app can see, while a crash or a close from another device still loses strokes.
+We rejected keeping an independent editor in each window and asking other windows before closing. That covers only the windows of one app and only closes the app can see, while a crash or a close from another device still loses strokes.
 
 We rejected Excalidraw's multi-writer collaboration, which merges every window's elements by version. When two people change the same element it silently keeps only one of them, and the product allows only one editor per board, with any number of views.
 
@@ -57,7 +57,7 @@ We rejected acknowledging on receipt: a crash between receipt and write would lo
 
 ### One window draws
 
-There is one lock per board, held by one window. A window is identified by a token it makes when it starts, together with the device it connects as.
+The hub identifies the drawing client by device and page token. The main window and its auxiliary windows share one page, one connection and one lock. Each canvas tracks focus in its own document. Excalidraw listens for the rest of a drawing gesture on the canvas's window, since the opener never receives the child window's pointer-up event.
 
 - **Taking the lock.** The first stroke on a board nobody is drawing on claims the lock, and the hub's answer confirms or rejects the claim; what is drawn waits in the window until then. A claim is rejected only when the window had not yet seen the latest stroke, that is, when two windows claim within one round trip. What was drawn then disappears, and that window shows the board as it is.
 - **Same device.** A window of the same device takes over just by drawing. The hub first asks the drawing window to send what it has and step back, as for another device, but nobody is asked. One pointer cannot draw in two windows at once, so the windows of one app behave like split panes of one canvas.
@@ -100,7 +100,7 @@ Nothing about a board is asked when any of these happen, because its contents ar
 - a tab is detached or docked;
 - a machine is removed.
 
-The one exception is strokes the hub has not acknowledged while it is unreachable or cannot store them. The window then reports them through the core's unsaved guard, so closing the pane or window, quitting, or switching hubs asks about them. It reports them only once an acknowledgement is overdue, not after every stroke. A window that closes sends what was drawn first, though closing it unmounts nothing, but for an image still uploading.
+The one exception is strokes the hub has not acknowledged while it is unreachable or cannot store them. The page then reports them through the core's unsaved guard. Closing the last pane, quitting or switching hubs asks about them. Closing an auxiliary window returns that last pane to the main window. It reports them only once an acknowledgement is overdue, not after every stroke. When the page closes it sends what was drawn first, except for an image still uploading.
 
 ### Binding a pane to a board
 

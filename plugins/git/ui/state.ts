@@ -1,3 +1,4 @@
+import { followWindows } from '@workspace/ui/window';
 // @state git-status | One repository and machine per Git activation | Git changes, workspace events or reconnection | Revalidate status after mutations and watch changes | Release clocks on last unsubscribe, expire idle repositories and abort retired reads | Machine Git
 // @state-input git-discovery | A directory lookup seeds the first repository details
 // @state-input plugin-activation | A retired Git instance cannot publish to its replacement
@@ -8,7 +9,7 @@ import { useEffect } from 'react';
 import { create } from 'zustand';
 import { conn } from '@host/connection';
 import { onAgentActivity } from '@host/machine';
-import { isPageVisible } from '@workspace/ui/scheduler';
+import { isPageVisible, onVisibilityChange } from '@workspace/ui/scheduler';
 import { within } from '@host/paths';
 import { createDiscovery, MAX_IDLE_REPOS, repoKey } from './discovery';
 export { repoKey } from './discovery';
@@ -698,7 +699,7 @@ function terminalActivity(m: string, dir?: string) {
 export function followGitActivity(ctx: PluginContext) {
   reads.bind(ctx.signal, stopFollowing);
   ctx.onDeactivate(() => discovery.invalidate('dispose'));
-  if (typeof window !== 'undefined') {
+  {
     const onVis = () => {
       for (const w of watchers.values()) {
         if (!isPageVisible()) stopClock(w);
@@ -717,16 +718,19 @@ export function followGitActivity(ctx: PluginContext) {
           return;
         }
     };
-    document.addEventListener('visibilitychange', onVis);
-    window.addEventListener('focus', onFocus);
-    window.addEventListener('keydown', input, { capture: true, passive: true });
-    window.addEventListener('pointerdown', input, { capture: true, passive: true });
-    ctx.onDeactivate(() => {
-      document.removeEventListener('visibilitychange', onVis);
-      window.removeEventListener('focus', onFocus);
-      window.removeEventListener('keydown', input, true);
-      window.removeEventListener('pointerdown', input, true);
-    });
+    ctx.onDeactivate(onVisibilityChange(onVis));
+    ctx.onDeactivate(
+      followWindows((owner) => {
+        owner.addEventListener('focus', onFocus);
+        owner.addEventListener('keydown', input, { capture: true, passive: true });
+        owner.addEventListener('pointerdown', input, { capture: true, passive: true });
+        return () => {
+          owner.removeEventListener('focus', onFocus);
+          owner.removeEventListener('keydown', input, true);
+          owner.removeEventListener('pointerdown', input, true);
+        };
+      }),
+    );
   }
 
   /** What of a terminal's record says a command or an agent's turn began or

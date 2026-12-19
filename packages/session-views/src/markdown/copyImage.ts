@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Copy Image of a picture shown (an image file's preview, a Markdown
 // document's image): its pixels as PNG, the one kind every clipboard takes,
 // drawn from the element itself, so a picture from the media cache or from
@@ -8,7 +9,7 @@ import { showToast } from '@workspace/ui/toast';
 /** Copies img's picture and says what came of it. */
 export async function copyImage(img: HTMLImageElement): Promise<boolean> {
   try {
-    const canvas = document.createElement('canvas');
+    const canvas = commandWindow()?.document.createElement('canvas');
     canvas.width = img.naturalWidth;
     canvas.height = img.naturalHeight;
     const ctx = canvas.getContext('2d');

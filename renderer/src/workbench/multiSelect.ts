@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // @state row-selection | Window and list | Selection gesture or visible row change | Intersect the selection with current rows | Clear on dismissal or successful bulk close | Window selection
 // @state-input terminal-layout | Exclude closed tabs and workspaces
 // @state-input persistent-ui | Exclude folded machines from workspace ranges
@@ -111,12 +112,12 @@ const outside = (e: Event) => {
   clearMulti();
 };
 const hasSelection = (sel?: MultiSelection) => !!sel?.selection.length;
-if (typeof document !== 'undefined')
+if (typeof commandWindow()?.document !== 'undefined')
   useMulti.subscribe((s, prev) => {
     const active = hasSelection(s.sel);
     if (active === hasSelection(prev.sel)) return;
-    if (active) document.addEventListener('pointerdown', outside, true);
-    else document.removeEventListener('pointerdown', outside, true);
+    if (active) commandWindow()?.document.addEventListener('pointerdown', outside, true);
+    else commandWindow()?.document.removeEventListener('pointerdown', outside, true);
   });
 
 const store = (scope: MultiScope, s: Selection) =>

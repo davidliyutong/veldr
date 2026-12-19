@@ -1,3 +1,4 @@
+import { useWindow } from '../window';
 // Selecting rows by dragging a band over them. The band starts on a
 // list's empty space (its rows keep their own presses: a click, a drag of
 // the row), or with sweep on a row of a list whose rows are not dragged.
@@ -49,6 +50,8 @@ export interface MarqueeOptions {
 const CONTROLS = 'button, input, textarea, select, a[href], [role="button"], [contenteditable="true"]';
 
 export function useMarquee(o: MarqueeOptions): { onPointerDown(ev: React.PointerEvent): void; rect?: MarqueeRect; active: boolean } {
+  const window = useWindow();
+
   const [rect, setRect] = useState<MarqueeRect>();
   const live = useRef(o);
   live.current = o;

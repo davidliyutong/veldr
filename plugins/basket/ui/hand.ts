@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Handing objects to an agent (docs/features/07-agent-native-workflow.md):
 // the agents that take context (the chats, through the chat plugin's
 // agentTargets; a coding agent in a terminal, here), a menu of them and
@@ -241,7 +242,7 @@ export function handMenu(refs: readonly ObjectRef[], taken?: Taken): MenuEntry[]
 /** Where a list with no anchor opens: centered, a little below the
  * window's top, where the palette was. */
 function topCenter(): { x: number; y: number } {
-  return { x: Math.round(window.innerWidth / 2), y: Math.round(window.innerHeight * 0.12) };
+  return { x: Math.round(commandWindow().innerWidth / 2), y: Math.round(commandWindow().innerHeight * 0.12) };
 }
 
 /** Asks which agent to hand refs to, in a list (the palette's, a key's

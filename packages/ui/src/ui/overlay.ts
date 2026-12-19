@@ -1,3 +1,4 @@
+import { isDomNode, useWindow, windowLocal, inWindow } from '../window';
 // The overlay stack: every menu, popover, picker, dialog and card drawn
 // over the page registers here while it is open, with its layer (the five
 // of the tokens, --ds-layer-*: content floats, tooltips and hover cards,
@@ -95,40 +96,226 @@ interface Entry {
   reason?: CloseReason;
 }
 
-let entries: Entry[] = [];
-let nextId = 1;
-const watchers = new Set<() => void>();
+const stacks = windowLocal((window) => {
+  const document = window?.document;
+  let entries: Entry[] = [];
+  let nextId = 1;
+  const watchers = new Set<() => void>();
+
+  const above = (a: Entry, b: Entry) => RANK[a.drawn] - RANK[b.drawn] || a.order - b.order || a.id - b.id;
+  const topDown = () => [...entries].sort((a, b) => above(b, a));
+
+  const own = (e: Entry): Array<Element | null | undefined> => [e.element, e.opts.current.inside?.current];
+  const within = (e: Entry, node: unknown): boolean => isDomNode(node) && own(e).some((el) => !!el && el.contains(node));
+  /** In it, on its trigger, or in an overlay opened from it. */
+  const inFamily = (e: Entry, node: Node): boolean =>
+    within(e, node) || !!e.opts.current.trigger?.current?.contains(node) || entries.some((c) => c.parent === e && inFamily(c, node));
+
+  /** Whether node lies in an open overlay. */
+  function insideOverlay(node: unknown): boolean {
+    return entries.some((e) => within(e, node));
+  }
+
+  function changed() {
+    for (const fn of [...watchers]) fn();
+  }
+
+  /** How many overlays are open, of a layer or in all. */
+  function openOverlays(layer?: OverlayLayer): number {
+    return layer ? entries.filter((e) => e.layer === layer).length : entries.length;
+  }
+
+  /** Calls fn whenever an overlay opens or closes; returns the stop. */
+  function watchOverlays(fn: () => void): () => void {
+    watchers.add(fn);
+    return () => void watchers.delete(fn);
+  }
+
+  function paint(e: Entry) {
+    if (e.element) e.element.style.zIndex = overlayZ(e.drawn, e.order);
+  }
+
+  function close(e: Entry, reason: CloseReason) {
+    e.reason = reason;
+    e.opts.current.onClose(reason);
+  }
+
+  /** Closes the topmost overlay Escape closes; false when none. */
+  function escapeTop(): boolean {
+    const active = typeof document === 'undefined' ? null : document.activeElement;
+    const holds = (e: Entry) => within(e, active) || (isDomNode(active) && !!e.opts.current.trigger?.current?.contains(active));
+    for (const e of topDown()) {
+      const o = e.opts.current;
+      // A hint never; a hover card, of the same layer, when it says so.
+      if (e.layer === 'tooltip' && o.escape !== true && o.escape !== 'focused') continue;
+      const focusedOnly = e.layer === 'notification' ? o.escape !== true && o.escape !== false : o.escape === 'focused';
+      if (focusedOnly && !holds(e)) continue;
+      if (o.escape === false) {
+        // Nothing under a dialog closes in its place.
+        if (e.layer === 'dialog') return false;
+        continue;
+      }
+      close(e, 'escape');
+      return true;
+    }
+    return false;
+  }
+
+  /** Closes the topmost overlay of a layer (the dialog on top, for Close
+   * Pane and Close Tab); false when none is open. */
+  function closeTop(layer: OverlayLayer, reason: CloseReason = 'command'): boolean {
+    const top = topDown().find((e) => e.layer === layer);
+    if (!top) return false;
+    close(top, reason);
+    return true;
+  }
+
+  const escapeKey = (ev: KeyboardEvent) => ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && ev.keyCode !== 229;
+
+  // Escape pressed outside every overlay: the stack's before anyone's.
+  function onKeyCapture(ev: KeyboardEvent) {
+    if (!escapeKey(ev) || insideOverlay(ev.target)) return;
+    if (!escapeTop()) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+  }
+
+  // Escape pressed in an overlay that left it alone.
+  function onKeyBubble(ev: KeyboardEvent) {
+    if (!escapeKey(ev) || !insideOverlay(ev.target)) return;
+    if (escapeTop()) ev.preventDefault();
+  }
+
+  let lastPress: { target: EventTarget | null; dismissed: boolean } | undefined;
+
+  function onPointerDown(ev: Event) {
+    const target = isDomNode(ev.target) ? ev.target : null;
+    const out: Entry[] = [];
+    for (const e of topDown()) {
+      // A dialog takes the presses: what lies under it stays.
+      if (e.layer === 'dialog') break;
+      if (!(e.opts.current.closeOnOutside ?? e.layer === 'popover')) continue;
+      if (target && inFamily(e, target)) continue;
+      out.push(e);
+    }
+    for (const e of out) close(e, 'outside');
+    lastPress = { target: ev.target, dismissed: out.length > 0 };
+  }
+
+  /** Whether the press that put the pointer down on target closed overlays
+   * (a list over a dialog): the same press then does not close the dialog
+   * under them too. Asked once per press. */
+  function dismissedByPress(target: EventTarget | null): boolean {
+    const hit = !!lastPress?.dismissed && lastPress.target === target;
+    lastPress = undefined;
+    return hit;
+  }
+
+  function listen(on: boolean) {
+    if (typeof window === 'undefined') return;
+    if (on) {
+      window.addEventListener('keydown', onKeyCapture, true);
+      document.addEventListener('keydown', onKeyBubble);
+      document.addEventListener('pointerdown', onPointerDown, true);
+    } else {
+      window.removeEventListener('keydown', onKeyCapture, true);
+      document.removeEventListener('keydown', onKeyBubble);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+    }
+  }
+
+  function focusOn(el: Element | null | undefined): boolean {
+    if (
+      !el ||
+      !('focus' in el) ||
+      typeof el.focus !== 'function' ||
+      !el.isConnected ||
+      el === el.ownerDocument.body ||
+      el.closest('[inert]')
+    )
+      return false;
+    el.focus({ preventScroll: true });
+    return el.ownerDocument.activeElement === el;
+  }
+
+  function giveBackFocus(e: Entry) {
+    const o = e.opts.current;
+    if (e.reason === 'outside' || o.returnFocus === false || typeof document === 'undefined') return;
+    const active = document.activeElement;
+    const lost = !active || active === document.body || !active.isConnected;
+    if (!lost && !within(e, active)) return;
+    if (typeof o.returnFocus === 'function' && o.returnFocus() !== false) return;
+    if (focusOn(e.returnTo)) return;
+    const parent = e.parent && entries.includes(e.parent) ? e.parent : undefined;
+    if (parent && focusOn(parent.element)) return;
+    inWindow(window, () => focusFallback?.());
+  }
+
+  function register(e: Entry) {
+    if (!entries.length) listen(true);
+    entries.push(e);
+    paint(e);
+    changed();
+  }
+
+  function unregister(e: Entry) {
+    const i = entries.indexOf(e);
+    if (i < 0) return;
+    entries.splice(i, 1);
+    if (!entries.length) listen(false);
+    changed();
+    giveBackFocus(e);
+  }
+
+  /** The overlay a new one of layer opens from: the topmost open one its
+   * trigger is in, else the one it is drawn inside, else the one the keyboard
+   * was in when it opened (read in the render that opened it: a control of
+   * its own with autoFocus takes the keyboard before it registers), else the
+   * one the keyboard is in. A notification opens from nothing but its
+   * trigger. */
+  function parentFor(layer: OverlayLayer, probes: Array<Element | null | undefined>): Entry | undefined {
+    const order = topDown();
+    for (const probe of layer === 'notification' ? probes.slice(0, 1) : probes) {
+      const found = probe && order.find((e) => within(e, probe));
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  function entryFor(opts: { current: OverlayOptions }, returnTo: Element | null, element: HTMLElement | null): Entry {
+    const layer = opts.current.layer;
+    const active = typeof document === 'undefined' ? null : document.activeElement;
+    const parent = parentFor(layer, [opts.current.trigger?.current, element, opts.current.inside?.current, returnTo, active]);
+    const drawn = parent && RANK[parent.drawn] > RANK[layer] ? parent.drawn : layer;
+    const order = entries.reduce((n, e) => (e.drawn === drawn ? Math.max(n, e.order + 1) : n), 0);
+    return { id: nextId++, layer, drawn, order, parent, opts, returnTo, element };
+  }
+
+  /** Clears the stack (tests). */
+  function resetOverlays(): void {
+    if (entries.length) listen(false);
+    entries = [];
+    lastPress = undefined;
+    changed();
+  }
+
+  return {
+    insideOverlay,
+    openOverlays,
+    watchOverlays,
+    escapeTop,
+    closeTop,
+    dismissedByPress,
+    resetOverlays,
+    entryFor,
+    register,
+    unregister,
+    paint,
+    inFamily,
+  };
+});
+
 let focusFallback: (() => void) | undefined;
-
-const above = (a: Entry, b: Entry) => RANK[a.drawn] - RANK[b.drawn] || a.order - b.order || a.id - b.id;
-const topDown = () => [...entries].sort((a, b) => above(b, a));
-
-const own = (e: Entry): Array<Element | null | undefined> => [e.element, e.opts.current.inside?.current];
-const within = (e: Entry, node: unknown): boolean => node instanceof Node && own(e).some((el) => !!el && el.contains(node));
-/** In it, on its trigger, or in an overlay opened from it. */
-const inFamily = (e: Entry, node: Node): boolean =>
-  within(e, node) || !!e.opts.current.trigger?.current?.contains(node) || entries.some((c) => c.parent === e && inFamily(c, node));
-
-/** Whether node lies in an open overlay. */
-export function insideOverlay(node: unknown): boolean {
-  return entries.some((e) => within(e, node));
-}
-
-function changed() {
-  for (const fn of [...watchers]) fn();
-}
-
-/** How many overlays are open, of a layer or in all. */
-export function openOverlays(layer?: OverlayLayer): number {
-  return layer ? entries.filter((e) => e.layer === layer).length : entries.length;
-}
-
-/** Calls fn whenever an overlay opens or closes; returns the stop. */
-export function watchOverlays(fn: () => void): () => void {
-  watchers.add(fn);
-  return () => void watchers.delete(fn);
-}
-
 /** Where the keyboard goes when an overlay that had it closes and what had
  * it before is gone (the page's focused pane); returns the stop. */
 export function setOverlayFocusFallback(fn: (() => void) | undefined): () => void {
@@ -144,158 +331,14 @@ export function overlayZ(layer: OverlayLayer, order = 0): string {
   return order > 0 ? `calc(${base} + ${Math.min(order, DEPTH)})` : base;
 }
 
-function paint(e: Entry) {
-  if (e.element) e.element.style.zIndex = overlayZ(e.drawn, e.order);
-}
-
-function close(e: Entry, reason: CloseReason) {
-  e.reason = reason;
-  e.opts.current.onClose(reason);
-}
-
-/** Closes the topmost overlay Escape closes; false when none. */
-export function escapeTop(): boolean {
-  const active = typeof document === 'undefined' ? null : document.activeElement;
-  const holds = (e: Entry) => within(e, active) || (active instanceof Node && !!e.opts.current.trigger?.current?.contains(active));
-  for (const e of topDown()) {
-    const o = e.opts.current;
-    // A hint never; a hover card, of the same layer, when it says so.
-    if (e.layer === 'tooltip' && o.escape !== true && o.escape !== 'focused') continue;
-    const focusedOnly = e.layer === 'notification' ? o.escape !== true && o.escape !== false : o.escape === 'focused';
-    if (focusedOnly && !holds(e)) continue;
-    if (o.escape === false) {
-      // Nothing under a dialog closes in its place.
-      if (e.layer === 'dialog') return false;
-      continue;
-    }
-    close(e, 'escape');
-    return true;
-  }
-  return false;
-}
-
-/** Closes the topmost overlay of a layer (the dialog on top, for Close
- * Pane and Close Tab); false when none is open. */
-export function closeTop(layer: OverlayLayer, reason: CloseReason = 'command'): boolean {
-  const top = topDown().find((e) => e.layer === layer);
-  if (!top) return false;
-  close(top, reason);
-  return true;
-}
-
-const escapeKey = (ev: KeyboardEvent) => ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && ev.keyCode !== 229;
-
-// Escape pressed outside every overlay: the stack's before anyone's.
-function onKeyCapture(ev: KeyboardEvent) {
-  if (!escapeKey(ev) || insideOverlay(ev.target)) return;
-  if (!escapeTop()) return;
-  ev.preventDefault();
-  ev.stopPropagation();
-}
-
-// Escape pressed in an overlay that left it alone.
-function onKeyBubble(ev: KeyboardEvent) {
-  if (!escapeKey(ev) || !insideOverlay(ev.target)) return;
-  if (escapeTop()) ev.preventDefault();
-}
-
-let lastPress: { target: EventTarget | null; dismissed: boolean } | undefined;
-
-function onPointerDown(ev: Event) {
-  const target = ev.target instanceof Node ? ev.target : null;
-  const out: Entry[] = [];
-  for (const e of topDown()) {
-    // A dialog takes the presses: what lies under it stays.
-    if (e.layer === 'dialog') break;
-    if (!(e.opts.current.closeOnOutside ?? e.layer === 'popover')) continue;
-    if (target && inFamily(e, target)) continue;
-    out.push(e);
-  }
-  for (const e of out) close(e, 'outside');
-  lastPress = { target: ev.target, dismissed: out.length > 0 };
-}
-
-/** Whether the press that put the pointer down on target closed overlays
- * (a list over a dialog): the same press then does not close the dialog
- * under them too. Asked once per press. */
-export function dismissedByPress(target: EventTarget | null): boolean {
-  const hit = !!lastPress?.dismissed && lastPress.target === target;
-  lastPress = undefined;
-  return hit;
-}
-
-function listen(on: boolean) {
-  if (typeof window === 'undefined') return;
-  if (on) {
-    window.addEventListener('keydown', onKeyCapture, true);
-    document.addEventListener('keydown', onKeyBubble);
-    document.addEventListener('pointerdown', onPointerDown, true);
-  } else {
-    window.removeEventListener('keydown', onKeyCapture, true);
-    document.removeEventListener('keydown', onKeyBubble);
-    document.removeEventListener('pointerdown', onPointerDown, true);
-  }
-}
-
-function focusOn(el: Element | null | undefined): boolean {
-  if (!(el instanceof HTMLElement) || !el.isConnected || el === el.ownerDocument.body || el.closest('[inert]')) return false;
-  el.focus({ preventScroll: true });
-  return el.ownerDocument.activeElement === el;
-}
-
-function giveBackFocus(e: Entry) {
-  const o = e.opts.current;
-  if (e.reason === 'outside' || o.returnFocus === false || typeof document === 'undefined') return;
-  const active = document.activeElement;
-  const lost = !active || active === document.body || !active.isConnected;
-  if (!lost && !within(e, active)) return;
-  if (typeof o.returnFocus === 'function' && o.returnFocus() !== false) return;
-  if (focusOn(e.returnTo)) return;
-  const parent = e.parent && entries.includes(e.parent) ? e.parent : undefined;
-  if (parent && focusOn(parent.element)) return;
-  focusFallback?.();
-}
-
-function register(e: Entry) {
-  if (!entries.length) listen(true);
-  entries.push(e);
-  paint(e);
-  changed();
-}
-
-function unregister(e: Entry) {
-  const i = entries.indexOf(e);
-  if (i < 0) return;
-  entries.splice(i, 1);
-  if (!entries.length) listen(false);
-  changed();
-  giveBackFocus(e);
-}
-
-/** The overlay a new one of layer opens from: the topmost open one its
- * trigger is in, else the one it is drawn inside, else the one the keyboard
- * was in when it opened (read in the render that opened it: a control of
- * its own with autoFocus takes the keyboard before it registers), else the
- * one the keyboard is in. A notification opens from nothing but its
- * trigger. */
-function parentFor(layer: OverlayLayer, probes: Array<Element | null | undefined>): Entry | undefined {
-  const order = topDown();
-  for (const probe of layer === 'notification' ? probes.slice(0, 1) : probes) {
-    const found = probe && order.find((e) => within(e, probe));
-    if (found) return found;
-  }
-  return undefined;
-}
-
-function entryFor(opts: { current: OverlayOptions }, returnTo: Element | null, element: HTMLElement | null): Entry {
-  const layer = opts.current.layer;
-  const active = typeof document === 'undefined' ? null : document.activeElement;
-  const parent = parentFor(layer, [opts.current.trigger?.current, element, opts.current.inside?.current, returnTo, active]);
-  const drawn = parent && RANK[parent.drawn] > RANK[layer] ? parent.drawn : layer;
-  const order = entries.reduce((n, e) => (e.drawn === drawn ? Math.max(n, e.order + 1) : n), 0);
-  return { id: nextId++, layer, drawn, order, parent, opts, returnTo, element };
-}
-
+export const insideOverlay = (node: unknown) =>
+  stacks(isDomNode(node) ? (node.ownerDocument?.defaultView ?? undefined) : undefined).insideOverlay(node);
+export const openOverlays = (layer?: OverlayLayer) => stacks().openOverlays(layer);
+export const watchOverlays = (fn: () => void) => stacks().watchOverlays(fn);
+export const escapeTop = () => stacks().escapeTop();
+export const closeTop = (layer: OverlayLayer, reason?: CloseReason) => stacks().closeTop(layer, reason);
+export const dismissedByPress = (target: EventTarget | null) => stacks().dismissedByPress(target);
+export const resetOverlays = () => stacks().resetOverlays();
 export interface OverlayProps {
   /** Always set; optional to the type so that a root may name it too (a
    * portal's root says data-float itself, theme.test.ts). */
@@ -321,6 +364,9 @@ export interface Overlay<T extends HTMLElement> {
 /** Registers an overlay in the stack while it is open (opts.open, and its
  * Presence not closing). */
 export function useOverlay<T extends HTMLElement = HTMLDivElement>(options: OverlayOptions): Overlay<T> {
+  const target = useWindow();
+  const document = target?.document;
+  const { entryFor, register, unregister, paint, inFamily } = stacks(target);
   const presence = useContext(PresenceContext);
   const open = (options.open ?? true) && presence !== 'closed';
   const opts = useRef(options);
@@ -372,12 +418,4 @@ export function useOverlay<T extends HTMLElement = HTMLDivElement>(options: Over
       ...(open ? {} : { inert: true }),
     },
   };
-}
-
-/** Clears the stack (tests). */
-export function resetOverlays(): void {
-  if (entries.length) listen(false);
-  entries = [];
-  lastPress = undefined;
-  changed();
 }

@@ -1,6 +1,13 @@
 import type { BuildContribution } from '../../renderer/build';
 import { EXCALIDRAW_ASSET_PATH } from './ui/assetPath.ts';
-import { localeOf, namesCdnFallback, withLocaleStrings, withLocalFontFallback, type LocaleStrings } from './ui/excalidrawPatch.ts';
+import {
+  withCanvasGestures,
+  localeOf,
+  namesCdnFallback,
+  withLocaleStrings,
+  withLocalFontFallback,
+  type LocaleStrings,
+} from './ui/excalidrawPatch.ts';
 import { EXCALIDRAW_ZH_CN } from './ui/i18n/excalidraw.zh-CN.ts';
 
 // Excalidraw's published code, patched (./ui/excalidrawPatch.ts):
@@ -27,6 +34,12 @@ export default {
       if (patched === undefined)
         throw Error(`${id}: Excalidraw's locale does not export its strings where excalidrawPatch.ts looks for them`);
       return patched;
+    }
+    if (/[\\/]index\.js$/.test(id)) {
+      const gestures = withCanvasGestures(code);
+      if (!gestures) throw Error(`${id}: cannot locate Excalidraw's canvas gesture listeners`);
+      if (!namesCdnFallback(code)) return gestures;
+      code = gestures;
     }
     if (!namesCdnFallback(code)) return null;
     const patched = withLocalFontFallback(code, EXCALIDRAW_ASSET_PATH);

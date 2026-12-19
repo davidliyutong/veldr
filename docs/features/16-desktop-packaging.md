@@ -34,13 +34,21 @@ Production is instance `desktop` in the default namespace ([39](39-nodes.md#name
 
 Menu items show their key, but terminals own most chords ([04](04-layout-and-keyboard.md)). macOS registers only Cmd keys, for places where the page does not act (text fields, VS Code); Windows and Linux register none, since Ctrl+C, Ctrl+M or Ctrl+Q belong to programs in terminals.
 
+### One workbench across windows
+
+The main page opens a blank child and renders its tab through a React portal. Both windows use the same plugin host, connection and editor models. A second page would need to coordinate edits and undo histories and could lose a newer revision during a handoff. In a browser, blocking the popup leaves the tab in place.
+
+Use the owning window for commands, focus, dialogs, shortcuts and DOM checks. Capture it before asynchronous work. Nodes created in the child have different constructors. Monaco also needs its window registered and its global style rules cloned because CSSOM changes are invisible to a DOM observer. Electron can report focused editors in several documents at once. Restrict Monaco's command dispatch to the document receiving input so typing, paste and undo cannot reach a different file.
+
+The opener handles [closing and undo](04-layout-and-keyboard.md#closing-and-undo). Move native browser and VS Code guests as one operation before changing the layout. Confirm unsaved edits before closing or docking the tab. If a native view vetoes the handoff, keep the window open.
+
 ### Switching hubs is all or nothing
 
-Window close and hub switch decisions cover only the revisions shown in the question. An edit to an already dirty file can invalidate the answer without changing the number of files. Each window checks again before saving the next document and after the last save. A file already saved elsewhere needs no second write. The temporary exemption from the page unload prompt expires on the next unreviewed edit.
+Window close and hub switch decisions cover only the revisions shown in the question. An edit to an already dirty file can invalidate the answer without changing the number of files. The opener checks again before saving the next document and after the last save. A file already saved elsewhere needs no second write. The temporary exemption from the page unload prompt expires on the next unreviewed edit.
 
-The native application menu follows the focused window. Each tracked window owns its disabled-command snapshot because its selection, dialogs and undo history are local. The shell and renderer share the set of native commands a detached tab handles. The shell keeps Close Tab and sends application settings to the main window. A burst of terminal output must not defer a menu update indefinitely.
+The native application menu follows the focused window. Each tracked window owns its disabled-command snapshot because its selection and dialogs are local. The shell and renderer share the set of native commands a detached tab handles. The shell keeps Close Tab and sends application settings to the main window. A burst of terminal output must not defer a menu update indefinitely.
 
-Switching the main window to another hub closes the detached windows, so the shell asks each page with unsaved panes in turn; a cancel or failed save in any of them cancels the whole switch and every window stays as it was.
+A hub switch replaces the opener and its children together. One question covers every draft. Cancel or a failed save keeps all windows open and leaves earlier successful saves in place. Unsaved text lives only in memory.
 
 ### Linux: AppImage and deb
 
@@ -57,7 +65,7 @@ Each installer builds on its own system; only the macOS packaging step gets the 
 ## Invariants
 
 - Everything system-dependent is a function of `process.platform` in `desktop/src/platform.ts`, so every system's rules run in the tests on any host.
-- The bridge's preload goes only to the main and detached tab windows and accepts messages only from their top frames on the app's origin.
+- A blank child can inherit the app preload and origin. Only the opener can use the desktop bridge. The shell checks sender identity separately on the hub channel path. See [the desktop boundary](../../SECURITY.md#desktop-and-web-content).
 
 ## Security
 

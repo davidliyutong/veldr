@@ -22,7 +22,7 @@ import { withPlugins } from '../fixtures';
 import { Sidebar } from '../../components/Sidebar';
 import { Workspace } from '../../components/Workspace';
 import { followViewsSeen, paneFocused, paneOnScreen } from '../../attention/seen';
-import { setDetachedCurrentGetter, useDetachedTabs } from '../../workbench/detachedWindow';
+import { useDetachedTabs } from '../../workbench/detachedWindow';
 import { registerStandaloneRoute } from '../../platform/windowMode';
 import * as L from '../../core/layout';
 import { DUMMY, dummyPlugin, resetViewStatuses, seenCalls, setViewStatus, subscriptions, thing } from '../viewStatusPlugin';
@@ -293,30 +293,9 @@ describe('seen', () => {
     expect(seenCalls).toEqual(['m:v1', 'm:v1']);
   });
 
-  it('marks detached window views seen in detached windows without touching main-window tabs, and skips GUI windows', async () => {
+  it('skips standalone pages and excludes detached views from the main window', async () => {
     stop();
     try {
-      // Simulate a detached window hosting tab 1 (view:v2), while layout.selected stays on tab 0 (t1 / view:v1).
-      window.history.replaceState({}, '', '/window/tab?m=m&pane=view:v2');
-      setDetachedCurrentGetter(() => ({ m: 'm', wsId: 'aaaaaaaa', tabIndex: 1 }));
-      stop = followViewsSeen();
-      await flush();
-
-      // Main-window view:v1 becoming done is NOT marked seen by the detached window.
-      await focus('view:v1');
-      await act(async () => setViewStatus('v1', 'done'));
-      expect(seenCalls).toEqual([]);
-      expect(paneOnScreen('m', 'view:v1')).toBe(false);
-      expect(paneOnScreen('m', 'view:v2')).toBe(true);
-      expect(paneFocused('m', 'view:v2')).toBe(true);
-
-      // Detached window's own view:v2 becoming done IS marked seen!
-      await act(async () => setViewStatus('v2', 'done'));
-      expect(seenCalls).toEqual(['m:v2']);
-
-      // Standalone windows still skip seen tracking entirely.
-      stop();
-      setDetachedCurrentGetter(undefined);
       const offRoute = registerStandaloneRoute({
         id: 'standalone',
         match: (p) => (p === '/standalone' ? {} : undefined),
@@ -336,12 +315,11 @@ describe('seen', () => {
       // In the main window, a tab hosted in a detached window is not considered on screen until docked back.
       stop();
       window.history.replaceState({}, '', '/');
-      useDetachedTabs.setState({ records: { w1: { winId: 'w1', m: 'm', initialPane: 'view:v1', panes: ['t1', 'view:v1'] } } });
+      useDetachedTabs.setState({ records: { w1: { winId: 'w1', m: 'm', panes: ['t1', 'view:v1'] } } });
       expect(paneOnScreen('m', 'view:v1')).toBe(false);
       useDetachedTabs.setState({ records: {} });
       expect(paneOnScreen('m', 'view:v1')).toBe(true);
     } finally {
-      setDetachedCurrentGetter(undefined);
       useDetachedTabs.setState({ records: {} });
       window.history.replaceState({}, '', '/');
     }

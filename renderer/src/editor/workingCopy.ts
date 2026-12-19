@@ -161,12 +161,17 @@ export class WorkingCopyRegistry {
     }
     copy.dropOwner(m, pane);
     opts?.detachedCleanup?.();
-    if (copy.holderCount === 0 && (!copy.dirty || copy.owners.size === 0)) {
-      this.disposeCopy(copy);
-    } else {
+    if (copy.holderCount || (copy.dirty && copy.owners.size)) {
       this.syncUnsaved(copy);
       this.followLayouts();
+      return;
     }
+    if (copy.dirty || !copy.model) return this.disposeCopy(copy);
+    // React releases the old view before mounting the same tab in the
+    // other document. Let that commit keep a clean model's undo stack.
+    queueMicrotask(() => {
+      if (!copy.holderCount && !copy.dirty && this.get(copy.uri) === copy) this.disposeCopy(copy);
+    });
   }
 
   get(uri: string): WorkingCopy | undefined {

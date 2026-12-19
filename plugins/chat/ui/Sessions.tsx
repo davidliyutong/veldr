@@ -1,3 +1,4 @@
+import { isDomException } from '@workspace/client-core/window';
 // The agents' earlier sessions of a directory, each of which can be opened
 // as a chat (an import: imports.ts importSession), for the
 // chat panel. The directory is the panel's, else the focused pane's of the
@@ -36,7 +37,7 @@ import { captureChatWrite, chatGone, useChats } from './state';
 /** Maximum concurrent session-list requests fired at once from the panel. */
 const MAX_SESSION_CONCURRENCY = 3;
 
-const isAbortError = (e: unknown): boolean => e instanceof DOMException && e.name === 'AbortError';
+const isAbortError = (e: unknown): boolean => isDomException(e, 'AbortError');
 
 /** Maps session-listing failures cleanly: probe overload (probe_busy, or busy
  * from an older host) never displays the turn-busy message. */

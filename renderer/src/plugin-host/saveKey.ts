@@ -1,3 +1,4 @@
+import { isDomElement } from '@workspace/ui/window';
 // The save chord of the editor panes (the file explorer's, the Git diff's
 // and the whiteboard's).
 //
@@ -57,7 +58,7 @@ export function saveHandlers(save: () => Promise<unknown> | void) {
     root(ev: { nativeEvent: KeyboardEvent; defaultPrevented: boolean; target: EventTarget; preventDefault(): void }) {
       const k = ev.nativeEvent;
       if (ev.defaultPrevented || !isSaveChord(k)) return;
-      if (ev.target instanceof Element && ev.target.closest('.monaco-editor')) return;
+      if (isDomElement(ev.target) && ev.target.closest('.monaco-editor')) return;
       ev.preventDefault();
       if (!k.repeat) void run();
     },

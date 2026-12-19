@@ -1,3 +1,4 @@
+import { isDomElement, useWindow } from '../window';
 // The find bar (docs/features/52-ui-components.md): one for every surface
 // that finds text (a terminal, an editor, a preview, a chat, the browser, a
 // PDF, Markdown, the Git graph), floating at the top right of its pane; the
@@ -160,6 +161,8 @@ function Bar({
   replace,
   keyCommand,
 }: Omit<FindBarProps, 'open'> & { state: PresenceState }) {
+  const document = useWindow()?.document;
+
   const root = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const replaceInput = useRef<HTMLInputElement>(null);
@@ -274,7 +277,7 @@ function Bar({
         // The pane under it does not take this press (it would focus the
         // pane), and a button pressed leaves the keyboard in the field.
         e.stopPropagation();
-        if (e.target instanceof Element && e.target.closest('button')) e.preventDefault();
+        if (isDomElement(e.target) && e.target.closest('button')) e.preventDefault();
       }}
     >
       {replace && (

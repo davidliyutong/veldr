@@ -23,7 +23,7 @@ export class ElectronAdapters {
     return this.managedBrowserSessions.has(ses) || this.managedVscodeSessions.has(ses);
   }
 
-  adaptHostWindow(id: string, win: BrowserWindow): BrowserHostWindowLike & VscodeHostWindowLike {
+  adaptHostWindow(id: string, win: BrowserWindow, opener?: BrowserWindow): BrowserHostWindowLike & VscodeHostWindowLike {
     let adapted = this.windowAdapters.get(win);
     if (!adapted) {
       const rawViews = this.rawViews;
@@ -43,7 +43,10 @@ export class ElectronAdapters {
           if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.focus();
         },
         send(channel, payload) {
-          if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
+          if (win.isDestroyed()) return;
+          if (opener) {
+            if (!opener.isDestroyed()) opener.webContents.send(channel, payload, id);
+          } else if (!win.webContents.isDestroyed()) win.webContents.send(channel, payload);
         },
       };
       this.windowAdapters.set(win, adapted);
@@ -53,7 +56,9 @@ export class ElectronAdapters {
 
   getHostWindow(state: MainState, windowId: string): (BrowserHostWindowLike & VscodeHostWindowLike) | undefined {
     const win = state.windows.get(windowId)?.win;
-    return win && !win.isDestroyed() ? this.adaptHostWindow(windowId, win) : undefined;
+    return win && !win.isDestroyed()
+      ? this.adaptHostWindow(windowId, win, win === state.mainWindow ? undefined : state.mainWindow)
+      : undefined;
   }
 
   lookupBrowserContents(wc: WebContents): BrowserWebContentsLike | undefined {
@@ -205,7 +210,12 @@ export class ElectronAdapters {
     return adapted;
   }
 
+  private readonly codeViews = new WeakSet<WebContents>();
+  isVscodeView(wc: WebContents) {
+    return this.codeViews.has(wc);
+  }
   adaptVscodeView(raw: WebContentsView): VscodeWebContentsViewLike {
+    this.codeViews.add(raw.webContents);
     const wrapper: VscodeWebContentsViewLike = {
       webContents: this.adaptVscodeContents(raw.webContents),
       setBounds: (rect) => raw.setBounds(rect),

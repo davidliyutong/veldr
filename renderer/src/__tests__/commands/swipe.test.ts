@@ -190,8 +190,8 @@ describe('the swipe', () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     document.querySelector('.sidebar')?.remove();
+    useStore.getState().setPalette(undefined);
     useStore.setState({
-      palette: undefined,
       railOrder: [],
       hiddenRailPanels: [],
       panel: undefined,

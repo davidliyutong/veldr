@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // A new program window opens in its own browser window when its terminal is
 // on screen; otherwise it stays marked on its pane until opened. Browsers block
 // pop-ups without a click unless the site is allowed to open them; then a
@@ -33,7 +34,7 @@ export function initGuiAuto(): () => void {
         tried.add(k);
         // Dialogs are opened by the browser window of their parent.
         if (w.transient && !g.collapsed[guiKey(st.m, w.transient)] && st.windows.some((x) => x.id === w.transient)) continue;
-        if (document.visibilityState !== 'visible' || !w.terminal || !terminalOnScreen(st.m, w.terminal)) continue;
+        if (commandWindow()?.document.visibilityState !== 'visible' || !w.terminal || !terminalOnScreen(st.m, w.terminal)) continue;
         if (!openGuiWindow(st.m, w)) {
           useStore.getState().toast(t('gui.blocked', { title: w.title || t('gui.untitled') }), {
             label: t('gui.open'),

@@ -1,3 +1,4 @@
+import { commandWindow, useWindow } from '@workspace/ui/window';
 // A float kept beside an anchor: a fixed element (a result card, a
 // dictation HUD) placed by a rectangle of the page (a selection's end, a
 // chat message, a composer, the bottom of a pane), as the kit's popovers
@@ -87,14 +88,14 @@ export function shownRect(el: Element | null | undefined): AnchorRect | undefine
 /** The workspace shown (the first `.workspace-body` laid out), else the
  * window: where floats go that have no anchor of their own. */
 export function workspaceRect(): AnchorRect {
-  if (typeof document !== 'undefined') {
-    for (const el of document.querySelectorAll('.workspace-body')) {
+  if (typeof commandWindow()?.document !== 'undefined') {
+    for (const el of commandWindow()?.document.querySelectorAll('.workspace-body')) {
       const r = shownRect(el);
       if (r) return r;
     }
   }
-  const w = typeof window === 'undefined' ? 0 : window.innerWidth;
-  const h = typeof window === 'undefined' ? 0 : window.innerHeight;
+  const w = typeof commandWindow() === 'undefined' ? 0 : commandWindow().innerWidth;
+  const h = typeof commandWindow() === 'undefined' ? 0 : commandWindow().innerHeight;
   return { left: 0, top: 0, right: w, bottom: h };
 }
 
@@ -114,6 +115,8 @@ export function useAnchoredFloat<T extends HTMLElement = HTMLDivElement>(
   anchor: () => FloatSpot | undefined,
   opts: AnchoredFloatOptions = {},
 ): { ref: (el: T | null) => void; style: CSSProperties; placement?: FloatPlacement } {
+  const window = useWindow();
+
   const enabled = opts.enabled ?? true;
   const [el, setEl] = useState<T | null>(null);
   const [place, setPlace] = useState<FloatPlacement>();

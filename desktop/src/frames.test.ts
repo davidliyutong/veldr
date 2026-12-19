@@ -28,7 +28,7 @@ test('a channel: its id and request to the shell, its port passed on to the page
   const id = ch.open('/ws?x=1', ['a', 2 as unknown as string]);
   assert.ok(isChannelId(id), id);
   assert.notEqual(ch.open('/ws', []), id);
-  assert.deepEqual(sent[0], { channel: channels.openChannel, value: id });
+  assert.deepEqual(sent[0], { channel: channels.openChannel, value: id, extra: ['/ws?x=1', ['a', '2']] });
   const port = { fake: 'port' };
   receive(channels.channelPort, id, [port]);
   assert.deepEqual(posted.at(-1), [{ [CHANNEL_PORT]: id }, APP_ORIGIN, [port]]);

@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // @state assistant-events | Window and assistant activation | flush, hide or retirement | retry transient failures within the activation | evict oldest queued events and abort retired sends | Local assistant interactions
 // @state-input plugin-activation | A replacement must never resend its predecessor's queue
 // Only counts and completion IDs leave the page. The waiting queue may be
@@ -89,12 +90,12 @@ export function bindAiEvents() {
 
   active?.dispose();
   active = { record, dispose };
-  if (typeof window !== 'undefined') {
-    window.addEventListener('pagehide', hide, { signal });
-    document.addEventListener(
+  if (typeof commandWindow() !== 'undefined') {
+    commandWindow().addEventListener('pagehide', hide, { signal });
+    commandWindow()?.document.addEventListener(
       'visibilitychange',
       () => {
-        if (document.visibilityState === 'hidden') hide();
+        if (commandWindow()?.document.visibilityState === 'hidden') hide();
       },
       { signal },
     );

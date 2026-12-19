@@ -279,8 +279,6 @@ export const en = {
   'guard.noUndo': 'This cannot be undone.',
   'terms.endFailed': 'A closed pane’s terminal could not be ended and is still running.',
   'terms.retry': 'Retry',
-  'terms.unended': 'A terminal of the closed window could not be ended and is still running.',
-  'terms.unendedN': '{n} terminals of the closed window could not be ended and are still running.',
   'terms.show': 'Show',
   'palette.recent': 'Recently used',
   'terms.exitedCode': '“{title}” ended with exit code {code}.',

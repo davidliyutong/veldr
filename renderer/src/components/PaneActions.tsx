@@ -1,6 +1,7 @@
 import { Columns2, CornerDownLeft, Maximize2, Minimize2, PanelRight, Rows2, X } from 'lucide-react';
-import { dockCurrentTab, isDetachedWindow } from '../workbench/detachedWindow';
+import { dockCurrentTab, detachedRecordForPane, portalTabs } from '../workbench/detachedWindow';
 import * as L from '../core/layout';
+import { terms } from '../state/terms';
 import { actions } from '../actions';
 import { paneMenu } from '../commands/menus';
 import { t } from '../i18n';
@@ -52,7 +53,11 @@ export function PaneActions({
           danger
           tabIndex={-1}
           data-pane-close=""
-          onPress={() => void actions.closePane(m, pane)}
+          onPress={() => {
+            const layout = terms.layout(m);
+            const live = layout && L.findLeaf(layout, pane);
+            if (L.samePane(leaf, live)) void actions.closePane(m, pane);
+          }}
         />
       }
     />
@@ -66,7 +71,7 @@ export function PaneActions({
  * its panel's header, which is the pane's (plugins/panelHeader.tsx). */
 export function paneOwnActions(m: string, pane: string, leaf: L.Leaf, o: { zoomed?: boolean; placed?: boolean }): ActionBarItem[] {
   const { zoomed } = o;
-  const detached = isDetachedWindow();
+  const detached = detachedRecordForPane(m, pane);
   const items: ActionBarItem[] = [];
   if (detached) {
     items.push({
@@ -75,7 +80,7 @@ export function paneOwnActions(m: string, pane: string, leaf: L.Leaf, o: { zoome
       icon: CornerDownLeft,
       priority: PRIORITY.place,
       inMenu: true,
-      onPress: () => dockCurrentTab(),
+      onPress: () => dockCurrentTab(portalTabs().find((p) => p.winId === detached.winId)?.target),
     });
   }
   const panel = L.isPluginLeaf(leaf) && !o.placed ? panelOfView(leaf.view) : undefined;

@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Dragging a pane by its header onto another pane swaps the two (centre) or
 // places the dragged pane beside the target (edges); dropping it on a tab
 // moves it into that tab, anywhere else on the tab bar (the new-tab button,
@@ -41,7 +42,7 @@ export function dropZone(r: Box, x: number, y: number): Zone {
  * m's panes would go: a pane other than skip.pane, a tab not holding it,
  * the new-tab button, or a workspace other than skip.ws in the sidebar. */
 export function dropTargetAt(m: string, x: number, y: number, skip: { pane?: string; ws?: string } = {}): DropTarget | undefined {
-  const el = document.elementFromPoint(x, y) as HTMLElement | null;
+  const el = commandWindow()?.document.elementFromPoint(x, y) as HTMLElement | null;
   const pane = el?.closest<HTMLElement>('.pane[data-pane]');
   if (pane && pane.dataset.m === m && pane.dataset.pane !== skip.pane) {
     const rect = pane.getBoundingClientRect();
@@ -102,12 +103,14 @@ export function startPaneDrag(ev: DragStart, src: DragSource) {
   const current = captureLayoutWrite(src.m);
   const source = (layout: L.Layout | undefined) =>
     layout?.workspaces.find((w) => w.id === src.ws)?.tabs.find((tab) => L.tabPanes(tab).includes(src.pane));
+  const owner = commandWindow();
   const tab = source(terms.layout(src.m));
   if (!tab || !current()) return;
-  const matches = L.capturePanes(L.tabPanes(tab));
+  const matches = L.captureTabInstance(tab);
   const valid = () => {
     const live = current() && source(terms.layout(src.m));
-    return live && matches(L.tabPanes(live));
+    const shown = source(terms.layout(src.m));
+    return !!(live && shown && matches(live) && matches(shown));
   };
   const detached = isDetachedWindow();
   // In the desktop app, probe whether the pointer is actually over the main
@@ -120,7 +123,7 @@ export function startPaneDrag(ev: DragStart, src: DragSource) {
   let lastProbe = 0;
   let probing = false;
   const probeMain = async (screenX: number, screenY: number) => {
-    if (!winPort.canOpenTab || probing) return;
+    if (!winPort.detached || probing) return;
     const now = Date.now();
     if (now - lastProbe < 40) return;
     const visit = (outside ??= { overMain: false });
@@ -137,7 +140,7 @@ export function startPaneDrag(ev: DragStart, src: DragSource) {
   trackDrag<PaneDragTarget>(ev, {
     label: src.label,
     ghost: (tg) =>
-      tg?.kind === 'dock' && (!winPort.canOpenTab || outside?.overMain)
+      tg?.kind === 'dock' && (!winPort.detached || outside?.overMain)
         ? { label: `${src.label} · ↩ ${t('window.returnToMain')}`, detach: true }
         : { label: src.label },
     find: (x, y, screen) => {
@@ -154,8 +157,8 @@ export function startPaneDrag(ev: DragStart, src: DragSource) {
     describe: (tg) => (tg.kind === 'dock' ? undefined : t(paneDropText(tg))),
     drop: async (tg) => {
       if (tg.kind === 'dock') {
-        if (winPort.canOpenTab && !(await winPort.isOverMain(tg.screenX, tg.screenY))) return;
-        if (valid()) dockCurrentTab();
+        if (winPort.detached && !(await winPort.isOverMain(tg.screenX, tg.screenY))) return;
+        if (valid()) dockCurrentTab(owner);
         return;
       }
       if (valid()) terms.mutate(src.m, (l) => dropped(l, src.pane, tg));

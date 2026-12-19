@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // Browser panes' frames: manages Electron native `WebContentsView` instances
 // through `host().browser`, syncing slot geometry via `NativeViewCoordinator`
 // (rAF-coalesced, `[data-float]` occlusion), subscribing to nav state, popups,
@@ -10,7 +11,7 @@ import { CONTRACT_LIMITS, host, hostCaps, type BrowserFoundInPageEvent } from '@
 import { actions, focusPaneInLayout } from '@host/workspace';
 import { PaneFindBar } from '@host/findBar';
 import { PREVIEW_CYCLE_COMMAND } from '@workspace/session-views/terminalPreview/cycle';
-import { detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '@host/detachedWindow';
+import { ownsPane, detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '@host/detachedWindow';
 import { paneFindKey, setNativeFindTarget, useFindTarget, withPreferredFindTarget } from '@host/findTarget';
 import { t } from '@host/i18n';
 import { useKeys, type Binding } from '@host/keybindings';
@@ -184,23 +185,24 @@ export function destroyLiveFrames() {
 /** Per-frame subscribers for Electron `browser.foundInPage` updates. */
 const foundListeners = new Map<string, (ev: BrowserFoundInPageEvent) => void>();
 
-/** The browser panes' layer: native WebContentsView coordinator; mounted once per page. */
+/** The browser panes' layer: native WebContentsView coordinator; mounted once per window. */
 export function BrowserLayer() {
   const frames = useFrames((s) => s.frames);
   const shown = useFrames((s) => s.shown);
   const viewsList = useTerms(browserViewsOfLayouts);
   const views = useMemo(() => new Set(viewsList ? viewsList.split('\n') : []), [viewsList]);
   const detachedRecords = useDetachedTabs((s) => s.records);
-  const detachedWin = isDetachedWindow();
+  const target = useWindow();
+  const detachedWin = isDetachedWindow(target);
   const effectiveBindings = useKeys((s) => s.effective);
 
   // Maintain live frame set: keep alive hidden frames registered so main-process
   // BrowserHost manages freeze/unload; destroy immediately when a view leaves
   // the layout (not when merely moved to a detached window).
   useEffect(() => {
-    const isDetached = (fr: Frame) => !detachedWin && !!detachedRecordForPane(fr.m, L.viewKey(fr.id), detachedRecords);
+    if (detachedWin) return;
+    const isDetached = (fr: Frame) => !!detachedRecordForPane(fr.m, L.viewKey(fr.id), detachedRecords);
     const alive = (fr: Frame) => {
-      if (isDetached(fr)) return false;
       return views.has(`${fr.m}|`) ? views.has(frameKey(fr.m, fr.id)) : undefined;
     };
     const s = useFrames.getState();
@@ -211,7 +213,7 @@ export function BrowserLayer() {
         if (isDetached(fr)) {
           // Tab moved to a detached window: hide without destroying so it
           // reparents cleanly without reloading.
-          host().browser.place(nativeViewId(k), null);
+          host(target).browser.place(nativeViewId(k), null);
         } else {
           destroyNativeFrame(k);
         }
@@ -222,18 +224,18 @@ export function BrowserLayer() {
   }, [shown, views, detachedRecords, detachedWin]);
 
   // With the plugin turned off or unmounted, destroy live native views and clear state.
-  useEffect(() => destroyLiveFrames, []);
+  useEffect(() => (detachedWin ? undefined : destroyLiveFrames), [detachedWin]);
 
   // Register up to 64 canonical app shortcuts with main process.
   useEffect(() => {
     const strokes = collectBrowserShortcuts(effectiveBindings);
-    host().browser.setShortcuts(strokes);
+    host(target).browser.setShortcuts(strokes);
   }, [effectiveBindings]);
 
   // Subscribe to native browser host events (nav state, popups, view focus,
   // shortcuts) and remote forward updates.
   useEffect(() => {
-    const b = host().browser;
+    const b = host(target).browser;
     const offs: Array<() => void> = [];
     offs.push(
       b.onNavState((st) => {
@@ -301,14 +303,14 @@ export function BrowserLayer() {
       }),
     );
     if (hostCaps().forwards) {
-      offs.push(host().forwards.onChanged(applyRemoteForwardsEvent));
+      offs.push(host(target).forwards.onChanged(applyRemoteForwardsEvent));
     }
     const onHostFocus = () => {
       setNativeFocused(undefined);
       setNativeFindTarget(undefined);
     };
-    window.addEventListener('focus', onHostFocus);
-    offs.push(() => window.removeEventListener('focus', onHostFocus));
+    target.addEventListener('focus', onHostFocus);
+    offs.push(() => target.removeEventListener('focus', onHostFocus));
     return () => {
       for (const off of offs) off();
     };
@@ -316,9 +318,11 @@ export function BrowserLayer() {
 
   return (
     <div className="browser-layer">
-      {Object.entries(frames).map(([k]) => (
-        <BrowserFrame key={k} k={k} />
-      ))}
+      {Object.entries(frames)
+        .filter(([, fr]) => ownsPane(target, fr.m, L.viewKey(fr.id), detachedRecords))
+        .map(([k]) => (
+          <BrowserFrame key={k} k={k} />
+        ))}
     </div>
   );
 }
@@ -339,7 +343,7 @@ function NativeBrowserFrame({ k, viewId, page }: { k: string; viewId: string; pa
   const shown = useFrames((s) => s.shown[k]);
   const [binding, setBinding] = useState<ViewBinding>('new');
   const { src, profile, isApp, app } = page;
-  const port = host().browser;
+  const port = host(useWindow()).browser;
   useKeepAlive(k, page);
 
   // A new URL starts an operation. Its receipt changes the binding, which

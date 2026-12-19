@@ -57,11 +57,10 @@ export interface LocatedGuard {
   guard: UnsavedGuard;
 }
 
-export function allUnsaved(include?: (m: string, pane: string) => boolean): LocatedGuard[] {
+export function allUnsaved(): LocatedGuard[] {
   const seen = new Set<string>();
   const out: LocatedGuard[] = [];
   for (const { m, pane, guard: g } of guards.values()) {
-    if (include && !include(m, pane)) continue;
     if (g.resource) {
       if (seen.has(g.resource)) continue;
       seen.add(g.resource);
@@ -100,6 +99,10 @@ export const anyUnsaved = () => guards.size > 0;
 // A confirmation covers these exact revisions. A successful save can
 // remove entries. A new guard or another edit needs its own decision.
 export function reviewUnsaved(initial: readonly UnsavedGuard[]) {
-  const versions = new Map(initial.map((guard) => [guard, guard.revision?.()]));
-  return (current: readonly UnsavedGuard[]) => current.every((guard) => versions.has(guard) && versions.get(guard) === guard.revision?.());
+  const versions = new Map(initial.map((guard) => [guard, { uri: guard.resource, revision: guard.revision?.() }]));
+  return (current: readonly UnsavedGuard[]) =>
+    current.every((guard) => {
+      const before = versions.get(guard);
+      return before && before.uri === guard.resource && before.revision === guard.revision?.();
+    });
 }

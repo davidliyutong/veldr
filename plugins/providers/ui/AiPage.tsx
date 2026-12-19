@@ -1,3 +1,5 @@
+import { isDomException } from '@workspace/client-core/window';
+import { useWindow } from '@workspace/ui/window';
 // @state provider-settings | Current settings visit and displayed entry | deep link, provider edit or session change | reopen the current catalog row | discard local forms and confirmations, keep only navigation preferences | Provider settings and endpoint drafts
 // @state-input models | Discovery follows the provider source, edits follow the entry revision
 // @state-input persistent-ui | A requested settings row takes precedence over the remembered location
@@ -228,7 +230,7 @@ function choicesUsing(
 }
 
 function reportFailure(error: unknown) {
-  if (!(error instanceof DOMException && error.name === 'AbortError')) useProviders.setState({ error: providerErrorText(error) });
+  if (!isDomException(error, 'AbortError')) useProviders.setState({ error: providerErrorText(error) });
 }
 
 async function confirmProvider(p: ProviderView, options: Parameters<typeof confirmDialog>[0]) {
@@ -820,6 +822,8 @@ function PurposesTab({
   back?: string;
   onOpenProvider(id: string, purpose: string): void;
 }) {
+  const document = useWindow()?.document;
+
   const purposes = useProviders((s) => s.purposes);
   const providers = useProviders((s) => s.providers);
   const machine = usePurposeMachine();

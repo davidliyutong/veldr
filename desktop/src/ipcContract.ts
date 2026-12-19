@@ -1,9 +1,8 @@
 // Main-process IPC contract enforcement derived from packages/desktop-contract/src/contract.ts.
 // Every inbound desktopShell IPC message (`call` via ipcMain.handle, `send` via
 // ipcMain.on) is validated in strict order before reaching any handler:
-//   1. Sender check: must be the top-level frame of a tracked app main or
-//      detached window at the allowed origin, permitted by the endpoint's
-//      allowed windows, mode (`local` vs `remote`), and OS platform.
+//   1. A registered top frame at the expected origin may address a live
+//      child. Check the endpoint's windows, hub mode and OS for that target.
 //   2. Parameter decoding & limits: at most one payload argument, decoded
 //      strictly through the endpoint's schema and caps.
 //   3. Allowlist enforcement: any channel not listed in HOST_ENDPOINTS or the
@@ -57,11 +56,12 @@ export interface ResolvedIpcSender<TDetached = unknown> {
 }
 
 export interface IpcSenderPolicy<TDetached = unknown> {
+  resolveTarget?(id: string, request: unknown, channel: string): TDetached | undefined;
   /** Expected origin for app windows (e.g. APP_ORIGIN). */
   readonly origin: string;
   /** Current OS platform (`process.platform`). */
   readonly platform: HostPlatform;
-  /** Maps a WebContents to a tracked main or detached window and its mode, or
+  /** Maps a WebContents to a trusted sender and its mode, or
    * undefined for untracked windows (VS Code, GUI windows, webview guests). */
   resolveWindow(sender: IpcWebContentsLike): Omit<ResolvedIpcSender<TDetached>, 'sender'> | undefined;
   /** Optional custom origin predicate per resolved window (used in remote mode
@@ -103,7 +103,7 @@ export function buildEndpointLookup(pluginEndpoints: PluginEndpointRegistry = {}
 }
 
 /** Step 1a: verifies that `event` originates from the top-level frame of a
- * tracked app main or detached window on an allowed origin. */
+ * tracked app window on an allowed origin. A child is only a routing target. */
 export function validateIpcSender<TDetached = unknown>(
   event: IpcEventLike,
   policy: IpcSenderPolicy<TDetached>,
@@ -130,8 +130,16 @@ export function validateIpcCall<TDetached = unknown>(
   policy: IpcSenderPolicy<TDetached>,
   endpointsByChannel: ReadonlyMap<string, EndpointSpec<unknown, unknown>> = HOST_ENDPOINTS_BY_CHANNEL,
 ): IpcValidationResult<unknown, TDetached> {
-  // 1. Validate sender is the top-level frame of a tracked main or detached app window.
-  const sender = validateIpcSender(event, policy);
+  // 1. Validate the opener before interpreting a target supplied by its bridge.
+  let sender = validateIpcSender(event, policy);
+  if (sender?.window === 'main' && rawArgs.length === 2 && policy.resolveTarget) {
+    const target = rawArgs[1] as { id?: unknown; request?: unknown } | null;
+    if (typeof target?.id !== 'string') return { ok: false, code: 'invalid_sender' };
+    const detached = policy.resolveTarget(target.id, target.request, channel);
+    if (!detached) return { ok: false, code: 'invalid_sender' };
+    sender = { ...sender, window: 'detached', detached };
+    rawArgs = rawArgs.slice(0, 1);
+  }
   if (!sender) return { ok: false, code: 'invalid_sender' };
 
   // 3. Deny any unlisted channel or direction mismatch (including `event` channels).

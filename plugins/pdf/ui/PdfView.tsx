@@ -1,3 +1,4 @@
+import { commandWindow, isDomElement, useWindow } from '@workspace/ui/window';
 // A PDF, drawn by pdf.js (pdfjs.ts) from its bytes (the media cache's,
 // state/mediaCache.ts) or, for a file too large to keep, from its URL with
 // range requests. Its controls go through the pages (the page's number
@@ -243,14 +244,14 @@ function initialize(g: Gen, place: Place | undefined, linked: () => { top: numbe
 
 function makeGen(pdf: PdfJs, parent: HTMLElement, hidden: boolean, source: Source, doc: Doc, owner: AbortController): Gen {
   const { signal } = owner;
-  const box = document.createElement('div');
+  const box = commandWindow()?.document.createElement('div');
   box.className = hidden ? 'pdf-scroll pdf-next' : 'pdf-scroll';
   // A version drawn behind the one shown is inert: nothing selects, finds
   // or focuses in it (selectionScope.ts HIDDEN_SUBTREE).
   if (hidden) box.toggleAttribute('inert', true);
   else box.setAttribute(SELECT_SCOPE, '');
   box.tabIndex = -1;
-  const inner = document.createElement('div');
+  const inner = commandWindow()?.document.createElement('div');
   inner.className = 'pdfViewer';
   box.appendChild(inner);
   parent.appendChild(box);
@@ -298,6 +299,9 @@ export function PdfView(props: PdfViewerProps) {
 }
 
 function PdfReader({ blob, url, version, target, onPoint, title, shown = true, scroll, storageKey, menu }: PdfViewerProps) {
+  const window = useWindow();
+  const document = window?.document;
+
   const rootRef = useRef<HTMLDivElement>(null);
   const host = useRef<HTMLDivElement>(null);
   const targetKey = `pdf:${useId()}`;
@@ -554,7 +558,7 @@ function PdfReader({ blob, url, version, target, onPoint, title, shown = true, s
   useLayoutEffect(() => {
     if (!visible || !onPoint || !version || !committed()) return;
     const click = (event: MouseEvent) => {
-      if (!(event.target instanceof Element) || event.target.closest('a,button,input') || !committed()) return;
+      if (!isDomElement(event.target) || event.target.closest('a,button,input') || !committed()) return;
       const div = event.target.closest<HTMLElement>('.page[data-page-number]');
       const page = Number(div?.dataset.pageNumber);
       if (!div || !Number.isInteger(page) || page < 1 || page > pages) return;

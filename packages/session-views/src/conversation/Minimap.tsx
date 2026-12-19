@@ -1,3 +1,4 @@
+import { isDomElement } from '@workspace/ui/window';
 // The conversation's minimap (the setting chat.minimap): a narrow rail at
 // the left of the list with a mark for each of the user's messages (in the
 // accent's color) and for each reply of the agent (its last message before
@@ -214,7 +215,7 @@ export const Minimap = memo(function Minimap({ items, layout, scrollRef, agent, 
   );
 
   const markOf = (target: EventTarget | null): string | undefined =>
-    target instanceof Element ? (target.closest('[data-mark]')?.getAttribute('data-mark') ?? undefined) : undefined;
+    isDomElement(target) ? (target.closest('[data-mark]')?.getAttribute('data-mark') ?? undefined) : undefined;
 
   const onClick = (e: MouseEvent) => {
     const id = markOf(e.target);

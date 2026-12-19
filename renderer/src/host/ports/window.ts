@@ -15,7 +15,7 @@ export interface WindowPort {
   /** Integrated native titlebar metadata and fullscreen observer (macOS main window). */
   readonly titlebar?: DesktopTitlebar;
   /** Opens or focuses a standalone detached tab window. */
-  openTab(opts: OpenTabWindowOptions): Promise<boolean>;
+  openTab(opts: OpenTabWindowOptions): Promise<string>;
   /** Returns true once the main window owns all native views of this detached tab. */
   dock(): Promise<boolean>;
   /** Reports whether screen coordinate (screenX, screenY) lies inside the main window. */

@@ -43,6 +43,12 @@ Terminal input and quick approvals are never replayed after a disconnect. A lost
 
 The desktop shell serves the installed UI to sandboxed, context-isolated windows. The main process validates senders, origins and payloads before handing out native operations.
 
+A detached tab inherits the opener's origin and may inherit its preload. Neither grants it native IPC or a hub MessagePort. Only the registered main frame can call the desktop bridge. The hub channel also accepts frames of registered program windows on their own hub origin and isolated VS Code guests through their separate origin and machine checks. Unknown senders and unregistered frame trees are denied.
+
+Opening a blank child consumes a short-lived grant bound to the opener document and hub. Menu commands, native view handoff and close requests travel through the opener. A close answer must match the outstanding request. Navigating the opener revokes its grants and closes its children.
+
+The child disallows scripts, embedded content and further popups. First-party UI checks reject embedded frames outside the playground. Content policy alone cannot prevent a blank subframe, and a navigation started by the main process can bypass cancellable events. An unexpected navigation in any child frame destroys the auxiliary window and the workbench takes its tab back.
+
 [Browser panes](docs/features/32-browser-and-ports.md) run without the app preload and cannot navigate to the app's origin. Web Apps use distinct profile partitions. A layout describes known objects and cannot create a partition or start a port forward. Forwards listen on loopback, where other processes on the desktop host may reach them. [VS Code](docs/features/05-vscode-panes.md) extensions and a workspace's tools can execute code on the machine.
 
 Treat Markdown, terminal links, output and filenames as untrusted. Rendering sanitizes active content, and displaying a target never opens it or copies it. Review a paste before sending it to a shell.

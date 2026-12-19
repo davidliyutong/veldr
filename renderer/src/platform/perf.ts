@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/ui/window';
 // Window-wide render metrics shared by inspection and the performance page.
 import { paneUsage } from '@workspace/terminal/vt/pane';
 
@@ -146,7 +147,7 @@ export function initLongTaskObserver(): boolean {
 }
 
 function onVisibilityChange(): void {
-  if (typeof document !== 'undefined' && document.hidden) {
+  if (typeof mainWindow()?.document !== 'undefined' && mainWindow()?.document.hidden) {
     lastFrameAt = undefined;
     if (frameRaf !== undefined && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(frameRaf);
@@ -160,7 +161,7 @@ function onVisibilityChange(): void {
 
 function scheduleFrameTick(): void {
   if (frameConsumers <= 0 || typeof requestAnimationFrame !== 'function') return;
-  if (typeof document !== 'undefined' && document.hidden) return;
+  if (typeof mainWindow()?.document !== 'undefined' && mainWindow()?.document.hidden) return;
   frameRaf = requestAnimationFrame((ts) => {
     frameRaf = undefined;
     if (frameConsumers <= 0) return;
@@ -175,8 +176,8 @@ function scheduleFrameTick(): void {
 export function startFrameCollector(): () => void {
   initLongTaskObserver();
   frameConsumers++;
-  if (!visibilityBound && typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', onVisibilityChange);
+  if (!visibilityBound && typeof mainWindow()?.document !== 'undefined') {
+    mainWindow()?.document.addEventListener('visibilitychange', onVisibilityChange);
     visibilityBound = true;
   }
   if (frameRaf === undefined) {
@@ -249,8 +250,8 @@ export function stopPerfObserversForTests(): void {
     cancelAnimationFrame(frameRaf);
     frameRaf = undefined;
   }
-  if (visibilityBound && typeof document !== 'undefined') {
-    document.removeEventListener('visibilitychange', onVisibilityChange);
+  if (visibilityBound && typeof mainWindow()?.document !== 'undefined') {
+    mainWindow()?.document.removeEventListener('visibilitychange', onVisibilityChange);
     visibilityBound = false;
   }
   resetPerfMetrics();

@@ -1,3 +1,4 @@
+import { isDomElement } from '@workspace/ui/window';
 // Cycle-free leaf registry of what can be done with selected text (the AI
 // assistant's Explain and Translate): the menus of a terminal's text, a chat
 // transcript, a rendered Markdown file and a Monaco editor
@@ -102,7 +103,7 @@ export function selectionWithin(root: Element): { text: string; range: Range } |
   if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return undefined;
   const range = sel.getRangeAt(0);
   const node = range.commonAncestorContainer;
-  const el = node instanceof Element ? node : node.parentElement;
+  const el = isDomElement(node) ? node : node.parentElement;
   if (!el || !root.contains(el) || el.closest(TEXT_FIELD) || el.closest(HIDDEN_SUBTREE)) return undefined;
   const text = sel.toString();
   return text.trim() ? { text, range } : undefined;

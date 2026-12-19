@@ -230,6 +230,9 @@ importers:
       '@babel/core':
         specifier: ^8.1.4
         version: 8.1.4
+      '@babel/helper-globals':
+        specifier: ^8.0.6
+        version: 8.0.6
       '@rolldown/plugin-babel':
         specifier: ^0.3.2
         version: 0.3.2(@babel/core@8.1.4)(@babel/runtime@7.29.16)(rolldown@1.2.19)(vite@8.3.8)

@@ -1,3 +1,4 @@
+import { isDomElement } from '@workspace/ui/window';
 // Pure scroll-anchor geometry and DOM lookup helpers for the virtualized conversation timeline.
 import type { SavedScrollState } from '@workspace/conversation/scrollState';
 
@@ -48,7 +49,7 @@ export function backAtEnd(down: boolean, scrollTop: number, scrollHeight: number
 }
 
 export function itemIdAtPointer(target: EventTarget | null, list: HTMLElement | null, clientY: number): string | undefined {
-  const el = target instanceof Element ? target : null;
+  const el = isDomElement(target) ? target : null;
   const direct = el?.closest<HTMLElement>('[data-item]')?.getAttribute('data-item');
   if (direct) return direct;
   if (!list) return undefined;

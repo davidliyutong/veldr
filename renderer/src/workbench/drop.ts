@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Files dragged onto the page from outside it (Finder, the desktop).
 //
 // - On a pane, their paths are pasted into it, shell-quoted, as a terminal
@@ -51,14 +52,18 @@ export function droppedItems(items: ArrayLike<DataTransferItem>, pathOf: (f: Fil
 
 /** Refuses drags of files that nothing under the pointer takes; a browser
  * would otherwise open the file in place of the page. */
-export function refuseStrayFileDrops() {
+export function refuseStrayFileDrops(owner: Window = commandWindow()) {
   const refuse = (ev: DragEvent) => {
     if (ev.defaultPrevented || !carriesFiles(ev.dataTransfer)) return;
     ev.preventDefault();
     ev.dataTransfer!.dropEffect = 'none';
   };
-  window.addEventListener('dragover', refuse);
-  window.addEventListener('drop', refuse);
+  owner.addEventListener('dragover', refuse);
+  owner.addEventListener('drop', refuse);
+  return () => {
+    owner.removeEventListener('dragover', refuse);
+    owner.removeEventListener('drop', refuse);
+  };
 }
 
 // ---- sidebar ----

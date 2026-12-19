@@ -1,3 +1,4 @@
+import { commandWindow, followWindows } from '../window';
 // Objects (references of packages/ui/src/objects.ts) carried by a drag or by the
 // clipboard, the one way the UI hands things from one place to another
 // (docs/features/52-ui-components.md#drops-and-cut-and-paste).
@@ -45,7 +46,7 @@ const KIND_OF_TYPE = new Map(OBJECT_KINDS.map((k) => [objectKindType(k), k] as c
 
 /** The objects dragged from this window, from dragstart to dragend. */
 let dragging: readonly ObjectRef[] | undefined;
-let listening = false;
+const listening = new WeakSet<Window>();
 
 /** Puts objects into a drag (at dragstart): their references, and their
  * kinds as types of their own. */
@@ -55,9 +56,10 @@ export function startObjectDrag(dt: Pick<DataTransfer, 'setData'>, refs: readonl
   dragging = refs;
   // A drag ends with dragend at its source, also when the source is gone
   // meanwhile (a row windowed out of view): the window hears it too.
-  if (!listening && typeof window !== 'undefined') {
-    listening = true;
-    window.addEventListener('dragend', endObjectDrag, true);
+  const owner = commandWindow();
+  if (owner && !listening.has(owner)) {
+    listening.add(owner);
+    owner.addEventListener('dragend', endObjectDrag, true);
   }
 }
 
@@ -175,7 +177,7 @@ export function clipboardObjects(dt: Pick<DataTransfer, 'types' | 'getData'> | n
  * types of the page's own there synchronously. False when the page cannot
  * (no document, the browser refused). */
 export function writeClipboard(data: Record<string, string>): boolean {
-  if (typeof document === 'undefined' || typeof document.execCommand !== 'function') return false;
+  if (typeof commandWindow()?.document === 'undefined' || typeof commandWindow()?.document.execCommand !== 'function') return false;
   let wrote = false;
   const fill = (ev: ClipboardEvent) => {
     if (!ev.clipboardData) return;
@@ -185,13 +187,13 @@ export function writeClipboard(data: Record<string, string>): boolean {
     ev.stopImmediatePropagation();
     wrote = true;
   };
-  document.addEventListener('copy', fill, true);
+  commandWindow()?.document.addEventListener('copy', fill, true);
   try {
-    document.execCommand('copy');
+    commandWindow()?.document.execCommand('copy');
   } catch {
     // Refused (no user activation): nothing is written.
   } finally {
-    document.removeEventListener('copy', fill, true);
+    commandWindow()?.document.removeEventListener('copy', fill, true);
   }
   return wrote;
 }
@@ -209,7 +211,7 @@ export function objectClipboardData(refs: readonly ObjectRef[], extra: Record<st
 let cut: { refs: readonly ObjectRef[]; keys: ReadonlySet<string> } | undefined;
 const listeners = new Set<() => void>();
 const notify = () => listeners.forEach((fn) => fn());
-let watching = false;
+let stopWatching: (() => void) | undefined;
 
 /** Cuts objects (⌘X): their references and text on the system clipboard,
  * and shown as cut here (extra: types of the caller's own). False when the
@@ -223,15 +225,19 @@ export function cutObjects(refs: readonly ObjectRef[], extra?: Record<string, st
 
 /** Shows objects as cut (a source that wrote the clipboard itself). */
 export function markCut(refs: readonly ObjectRef[]) {
-  cut = refs.length ? { refs, keys: new Set(refs.map(refKey)) } : undefined;
+  if (!refs.length) return clearCut();
+  cut = { refs, keys: new Set(refs.map(refKey)) };
   // Anything copied or cut since (text in a field, another list) replaces
   // what was cut; writeClipboard's own copy stops at its listener.
-  if (!watching && typeof document !== 'undefined') {
-    watching = true;
+  stopWatching ??= followWindows((owner) => {
     const forget = () => clearCut();
-    document.addEventListener('copy', forget);
-    document.addEventListener('cut', forget);
-  }
+    owner.document.addEventListener('copy', forget);
+    owner.document.addEventListener('cut', forget);
+    return () => {
+      owner.document.removeEventListener('copy', forget);
+      owner.document.removeEventListener('cut', forget);
+    };
+  });
   notify();
 }
 
@@ -239,6 +245,8 @@ export function markCut(refs: readonly ObjectRef[]) {
 export function clearCut() {
   if (!cut) return;
   cut = undefined;
+  stopWatching?.();
+  stopWatching = undefined;
   notify();
 }
 

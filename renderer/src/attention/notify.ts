@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Agent attention & unified notification dispatcher:
 // - Routes OS notifications through the shell's native Notification bridge
 //   (the main window's), or the page's Web Notification API in a window
@@ -11,7 +12,7 @@ import { agentStatus, emitAgentActivity, onAgentActivity, type AgentStatusEvent 
 
 export { onAgentActivity };
 import { useTerms } from '../state/terms';
-import { panelShown, useStore, type ToastKind } from '../state/store';
+import { useWindowUI, panelShown, useStore, type ToastKind } from '../state/store';
 import { actions, attentionList, terminalPlace } from '../actions';
 import { t } from '../i18n';
 import { APP_NAME } from '@workspace/client-core/brand';
@@ -115,7 +116,7 @@ export function notifiedPane(m: string, ev: AgentStatusEvent): string | undefine
 
 /** Routes focus to a notification's target (pane, chat without/with an open pane, or sidebar panel). */
 export function focusNotificationTarget(target: NotificationTarget) {
-  if (typeof window !== 'undefined') window.focus?.();
+  if (typeof commandWindow() !== 'undefined') commandWindow().focus?.();
   switch (target.kind) {
     case 'pane':
       actions.focusPane(target.machine, target.pane);
@@ -172,7 +173,7 @@ function showWebNotification({ title, body, tag, silent, target }: NotifyOptions
     if (tag && active.get(tag) !== close) return;
     if (tag) active.delete(tag);
     if (target) focusNotificationTarget(target);
-    else window.focus();
+    else commandWindow().focus();
     close();
   };
   return true;
@@ -332,19 +333,22 @@ export function initNotifications(): () => void {
       clearFocused();
       clearMuted();
     }),
+    useWindowUI.subscribe((st, prev) => {
+      if (st.zoomed !== prev.zoomed) clearFocused();
+    }),
     useStore.subscribe((st, prev) => {
-      if (st.machineId !== prev.machineId || st.zoomed !== prev.zoomed) clearFocused();
+      if (st.machineId !== prev.machineId) clearFocused();
     }),
   );
-  if (typeof window !== 'undefined') {
-    window.addEventListener('focus', clearFocused);
-    document.addEventListener('visibilitychange', clearFocused);
+  if (typeof commandWindow() !== 'undefined') {
+    commandWindow().addEventListener('focus', clearFocused);
+    commandWindow().document.addEventListener('visibilitychange', clearFocused);
     offs.push(() => {
-      window.removeEventListener('focus', clearFocused);
-      document.removeEventListener('visibilitychange', clearFocused);
+      commandWindow().removeEventListener('focus', clearFocused);
+      commandWindow().document.removeEventListener('visibilitychange', clearFocused);
     });
   }
-  if (typeof document !== 'undefined') updateBadge(true);
+  if (typeof commandWindow()?.document !== 'undefined') updateBadge(true);
   return () => {
     for (const off of offs) off();
   };
@@ -359,7 +363,7 @@ export function updateBadge(force = false) {
   // The title and dock count exactly the inbox's actionable blocked rows.
   const n = getPrefs().notifyBadge ? attentionList().filter((i) => i.status === 'blocked').length : 0;
   const title = n ? `(${n}) ${APP_NAME}` : APP_NAME;
-  if (document.title !== title) document.title = title;
+  if (commandWindow().document.title !== title) commandWindow().document.title = title;
   if (!force && n === shown) return;
   shown = n;
   host().notifications.setBadgeCount(n);
@@ -414,15 +418,16 @@ if (isMainWindowPage()) {
 
   // Refresh the badge only when a layout or a terminal's blocked state changed.
   useTerms.subscribe((st, prev) => {
-    if (typeof document !== 'undefined' && termsAffectBadge(st.machines, prev.machines)) updateBadge();
+    if (typeof commandWindow()?.document !== 'undefined' && termsAffectBadge(st.machines, prev.machines)) updateBadge();
   });
   useStore.subscribe((st, prev) => {
-    if ((st.order !== prev.order || machinesStatusChanged(st.machines, prev.machines)) && typeof document !== 'undefined') updateBadge();
+    if ((st.order !== prev.order || machinesStatusChanged(st.machines, prev.machines)) && typeof commandWindow()?.document !== 'undefined')
+      updateBadge();
   });
-  subscribeDismissed(() => typeof document !== 'undefined' && updateBadge());
+  subscribeDismissed(() => typeof commandWindow()?.document !== 'undefined' && updateBadge());
 
   // The plugins' panes change the count as terminals do.
-  onViewStatus(() => typeof document !== 'undefined' && updateBadge());
+  onViewStatus(() => typeof commandWindow()?.document !== 'undefined' && updateBadge());
 }
 // Both main and detached tab windows mark their own visible done plugin views
 // seen (seen.ts skips standalone secondary pages).

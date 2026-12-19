@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Mounted and detached documents share the same guard. Pane visibility
 // does not determine ownership of unsaved changes.
 import { workingCopies } from '../editor/workingCopy';
@@ -23,7 +24,7 @@ export function confirmUnsaved(m: string, panes: readonly string[]): Promise<boo
 // while the user edits a different document in the same batch.
 export function reviewChanges(dirty: readonly UnsavedGuard[], read: () => readonly UnsavedGuard[]) {
   const valid = reviewUnsaved(dirty);
-  return async (answer: 'save' | 'discard') => {
+  const finish = async (answer: 'save' | 'discard') => {
     if (answer === 'save') {
       for (const guard of dirty) {
         const current = read();
@@ -33,20 +34,25 @@ export function reviewChanges(dirty: readonly UnsavedGuard[], read: () => readon
     }
     return valid(read());
   };
+  return { valid, finish };
 }
 
 export async function askUnsaved(dirty: readonly UnsavedGuard[], read: () => readonly UnsavedGuard[] = () => dirty): Promise<boolean> {
   if (!dirty.length) return true;
-  const finish = reviewChanges(dirty, read);
-  const answer = await saveChangesDialog({
+  const { finish } = reviewChanges(dirty, read);
+  const answer = await askToSave(dirty);
+  if (answer === 'cancel') return false;
+  return finish(answer);
+}
+
+export function askToSave(dirty: readonly UnsavedGuard[]) {
+  return saveChangesDialog({
     title: t('unsaved.title'),
     message:
       dirty.length === 1
         ? t('unsaved.one', { name: dirty[0].name })
         : t('unsaved.many', { n: dirty.length, names: dirty.map((d) => d.name).join(', ') }),
   });
-  if (answer === 'cancel') return false;
-  return finish(answer);
 }
 
 /** Set while the desktop app closes after its question was answered
@@ -58,10 +64,10 @@ let leavingTimer: ReturnType<typeof setTimeout> | undefined;
 /** The page lets the window go without objecting (the user answered the
  * desktop app's question), for a few seconds: a close another frame's
  * objection kept (a VS Code window's, Cancel) objects again later. */
-export function setLeaving(on: boolean) {
-  leaving = on ? reviewUnsaved(windowGuards()) : undefined;
+export function setLeaving(review?: ReturnType<typeof reviewUnsaved>) {
+  leaving = review;
   clearTimeout(leavingTimer);
-  if (on) leavingTimer = setTimeout(() => (leaving = undefined), 5000);
+  if (review) leavingTimer = setTimeout(() => (leaving = undefined), 5000);
 }
 
 /** Leaving or reloading the page with unsaved changes asks the browser's question. */
@@ -71,6 +77,7 @@ export function warnOnUnload(): () => void {
     ev.preventDefault();
     ev.returnValue = '';
   };
-  window.addEventListener('beforeunload', onUnload);
-  return () => window.removeEventListener('beforeunload', onUnload);
+  const owner = commandWindow();
+  owner.addEventListener('beforeunload', onUnload);
+  return () => owner.removeEventListener('beforeunload', onUnload);
 }

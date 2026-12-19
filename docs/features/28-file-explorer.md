@@ -32,7 +32,9 @@ Commit a completed upload by rename when the destination can be replaced without
 
 ## Shared resource working copies
 
-A canonical resource owns its text, undo history, dirty state, disk baseline and pending save. Split editors and the [Git](31-git.md) working-tree diff share them. Each view owns its cursor, scroll position and save registration. A late unmount cannot remove a replacement registration. Keep dirty copies guarded while their views are unmounted. Patch existing Monaco models with edits because replacing the entire value drops undo history.
+A canonical resource owns its text, undo history, dirty state, disk baseline and pending save across all windows of this app. Split editors and the [Git](31-git.md) working-tree diff share them. Each view owns its cursor, scroll position and save registration. A late unmount cannot remove a replacement registration. Keep dirty copies guarded while their views are unmounted. Patch existing Monaco models with edits because replacing the entire value drops undo history.
+
+A local rename can now move a draft even when its editor appears in a different window of the same app. Sharing the registry only resolves the case where the renaming window used to have no access to that draft. A rename by another device cannot update the local registry.
 
 A reload may replace only the revision the user saw. Dismissing a conflict applies only to that disk revision. Failed reads leave conflict actions available. Concurrent initial reads adopt the first hydrated copy. File comparison is read-only to avoid a second writer with an independent conflict decision.
 

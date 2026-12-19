@@ -1,3 +1,4 @@
+import { isDomElement, isHtmlElement, useWindow } from '../window';
 // The kit's dropdowns (docs/features/52-ui-components.md): one list of
 // options (options.ts, drawn by OptionList) in a Popover, opened three ways:
 //
@@ -52,7 +53,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
-import { createRoot } from 'react-dom/client';
+import { mountPicker as mount } from './mountPicker';
 import { ChevronDown } from 'lucide-react';
 import { t } from '../i18n/kit';
 import { disabledTriggerProps, type DisabledReason } from './disabled';
@@ -73,9 +74,8 @@ import {
 } from './options';
 import { escapeTop } from './overlay';
 import { Popover, type PopoverAnchor, type PopoverCloseReason } from './Popover';
-import { exitDuration, Presence, PresenceContext } from './presence';
+import { Presence } from './presence';
 import { Tooltip } from './Tooltip';
-import { UiProvider } from './UiProvider';
 import { useWheelStep } from './useWheelStep';
 
 export interface DropdownOptions<V extends string = string> extends RowOptions {
@@ -143,6 +143,9 @@ interface ListProps<V extends string> extends DropdownOptions<V> {
 }
 
 function DropdownList<V extends string>(p: ListProps<V>) {
+  const window = useWindow();
+  const document = window?.document;
+
   const ownId = useId();
   const id = p.id ?? ownId;
   const [query, setQuery] = useState(p.initialQuery ?? '');
@@ -194,7 +197,7 @@ function DropdownList<V extends string>(p: ListProps<V>) {
   const view = room > 0 ? Math.min(room, wanted) : wanted;
 
   // As wide as its anchor, again when the window changes.
-  const anchorWidth = () => (p.anchor instanceof Element ? p.anchor.getBoundingClientRect().width : 0);
+  const anchorWidth = () => (isDomElement(p.anchor) ? p.anchor.getBoundingClientRect().width : 0);
   const [width, setWidth] = useState(() => listWidth(anchorWidth(), window.innerWidth));
   useEffect(() => {
     const again = () => setWidth(listWidth(anchorWidth(), window.innerWidth));
@@ -202,7 +205,7 @@ function DropdownList<V extends string>(p: ListProps<V>) {
     return () => window.removeEventListener('resize', again);
   }, [p.anchor]);
   const anchor = useMemo<PopoverAnchor>(
-    () => (p.anchor instanceof Element ? { current: p.anchor } : { x: p.anchor.x, y: p.anchor.y }),
+    () => (isDomElement(p.anchor) ? { current: p.anchor } : { x: p.anchor.x, y: p.anchor.y }),
     [p.anchor],
   );
 
@@ -219,7 +222,7 @@ function DropdownList<V extends string>(p: ListProps<V>) {
 
   const finish = (f: () => void) => {
     f();
-    if (returnTo.current instanceof HTMLElement && returnTo.current.isConnected) returnTo.current.focus({ preventScroll: true });
+    if (isHtmlElement(returnTo.current) && returnTo.current.isConnected) returnTo.current.focus({ preventScroll: true });
   };
   const onClose = (reason: PopoverCloseReason) => (reason === 'escape' ? finish(p.onCancel) : p.onCancel());
 
@@ -552,45 +555,6 @@ export function Dropdown<V extends string>(props: DropdownProps<V>) {
 }
 
 // ---- the imperative form ----
-
-let openPick: (() => void) | undefined;
-
-/** Mounts a list in a root of its own until it settles, and while its exit
- * plays after; a list opened while another is open cancels that one. */
-function mount<R>(render: (settle: (r: R) => void) => ReactNode, cancelled: R, signal?: AbortSignal): Promise<R> {
-  if (signal?.aborted) return Promise.resolve(cancelled);
-  openPick?.();
-  return new Promise<R>((resolve) => {
-    const host = document.createElement('div');
-    document.body.append(host);
-    const root = createRoot(host);
-    let done = false;
-    const view = (state: 'open' | 'closed') => (
-      <UiProvider>
-        <PresenceContext.Provider value={state}>{render(settle)}</PresenceContext.Provider>
-      </UiProvider>
-    );
-    const end = () => {
-      root.unmount();
-      host.remove();
-    };
-    const settle = (r: R) => {
-      if (done) return;
-      done = true;
-      signal?.removeEventListener('abort', cancel);
-      if (openPick === cancel) openPick = undefined;
-      resolve(r);
-      const ms = exitDuration();
-      if (!ms) return void queueMicrotask(end);
-      root.render(view('closed'));
-      setTimeout(end, ms);
-    };
-    const cancel = () => settle(cancelled);
-    signal?.addEventListener('abort', cancel, { once: true });
-    openPick = cancel;
-    root.render(view('open'));
-  });
-}
 
 export interface PickOptions<V extends string> extends DropdownOptions<V> {
   signal?: AbortSignal;

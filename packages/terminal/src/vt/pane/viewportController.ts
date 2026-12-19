@@ -1,3 +1,4 @@
+import { windowOf, mainWindow } from '@workspace/client-core/window';
 // Resize, DPR tracking, cell metrics, appearance, and renderer/canvas lifecycle
 // hooks for TermPane (shared WebGL2 slot or fallback Canvas 2D).
 
@@ -66,7 +67,7 @@ export class PaneViewportController {
   ) {
     this.canvas = canvas;
     this.appearance = appearance;
-    const mc = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(8, 8) : document.createElement('canvas');
+    const mc = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(8, 8) : mainWindow()?.document.createElement('canvas');
     this.measureCtx = mc.getContext('2d') as CanvasRenderingContext2D;
     this.preferCanvas = !!h.o.standalone || /(?:^|[?&])renderer=canvas(?:&|$)/.test(location.search);
   }
@@ -80,7 +81,7 @@ export class PaneViewportController {
         this.deviceBox = {
           w: Math.max(0, Math.round(dpBox.inlineSize)),
           h: Math.max(0, Math.round(dpBox.blockSize)),
-          dpr: window.devicePixelRatio || 1,
+          dpr: windowOf(this.h.host).devicePixelRatio || 1,
           rectW: rect.width,
           rectH: rect.height,
           clientW: this.h.host.clientWidth,
@@ -96,7 +97,7 @@ export class PaneViewportController {
     } catch {
       this.ro.observe(this.h.host);
     }
-    this.offWinResize = slotTrackerFor(this.h.host.ownerDocument ?? document).onWindowResize(() => this.measureSize());
+    this.offWinResize = slotTrackerFor(this.h.host.ownerDocument ?? mainWindow()?.document).onWindowResize(() => this.measureSize());
   }
 
   /** Updates macOS Option-as-Meta key handling without redrawing. */
@@ -121,7 +122,7 @@ export class PaneViewportController {
       if (term) this.h.configureTerm(term);
       return;
     }
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = windowOf(this.h.host).devicePixelRatio || 1;
     if (dpr !== this.dpr || !this.dprQuery) {
       this.dpr = dpr;
       this.watchDpr();
@@ -178,7 +179,7 @@ export class PaneViewportController {
     // A zoom changes the pixel ratio and the pane's size at once; the size
     // may be seen first. The cells are measured again for the new ratio
     // (setAppearance measures the size after them), so text stays sharp.
-    if ((window.devicePixelRatio || 1) !== this.dpr) return this.setAppearance(this.appearance, { forceMetrics: true });
+    if ((windowOf(this.h.host).devicePixelRatio || 1) !== this.dpr) return this.setAppearance(this.appearance, { forceMetrics: true });
     const { w, h } = this.hostDeviceSize();
     if (w <= 0 || h <= 0) {
       this.collapsed = true;
@@ -233,8 +234,8 @@ export class PaneViewportController {
   /** Re-checks the measured and remote grid once after a resize burst settles,
    * recovering if a narrow collapse or remote latency left the core behind. */
   scheduleResizeVerify() {
-    window.clearTimeout(this.resizeVerifyTimer);
-    this.resizeVerifyTimer = window.setTimeout(() => {
+    windowOf(this.h.host).clearTimeout(this.resizeVerifyTimer);
+    this.resizeVerifyTimer = windowOf(this.h.host).setTimeout(() => {
       this.resizeVerifyTimer = undefined;
       if (this.h.isDisposed() || this.h.isHidden() || this.h.o.sizing?.() === false) return;
       if (this.h.getStream() === undefined) return;
@@ -253,7 +254,7 @@ export class PaneViewportController {
   }
 
   clearResizeVerify() {
-    window.clearTimeout(this.resizeVerifyTimer);
+    windowOf(this.h.host).clearTimeout(this.resizeVerifyTimer);
     this.resizeVerifyTimer = undefined;
   }
 
@@ -304,7 +305,7 @@ export class PaneViewportController {
       if (!this.canvas.isConnected) this.h.host.prepend(this.canvas);
       return this.canvas;
     }
-    const doc = this.h.host.ownerDocument ?? document;
+    const doc = this.h.host.ownerDocument ?? mainWindow()?.document;
     const c = doc.createElement('canvas');
     c.className = 'term-canvas';
     this.h.host.prepend(c);
@@ -323,13 +324,13 @@ export class PaneViewportController {
   private watchDpr() {
     this.dprQuery?.removeEventListener('change', this.onDprChange);
     this.dprQuery = undefined;
-    if (this.h.isDisposed() || typeof window.matchMedia !== 'function') return;
-    this.dprQuery = window.matchMedia(`(resolution: ${this.dpr}dppx)`);
+    if (this.h.isDisposed() || typeof windowOf(this.h.host).matchMedia !== 'function') return;
+    this.dprQuery = windowOf(this.h.host).matchMedia(`(resolution: ${this.dpr}dppx)`);
     this.dprQuery.addEventListener('change', this.onDprChange);
   }
 
   private onDprChange = () => {
-    if ((window.devicePixelRatio || 1) !== this.dpr) this.setAppearance(this.appearance, { forceMetrics: true });
+    if ((windowOf(this.h.host).devicePixelRatio || 1) !== this.dpr) this.setAppearance(this.appearance, { forceMetrics: true });
   };
 
   /** Exact physical backing-store size of `.term-host` in device pixels:

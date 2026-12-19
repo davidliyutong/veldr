@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // Quick diff decorations for the file explorer's Monaco editor pane:
 // gutter bars and overview ruler marks where the current buffer differs
 // from version control's original text.
@@ -20,6 +21,9 @@ export function useQuickDiff(
   ready: boolean,
   editorTick: number,
 ): number {
+  const window = useWindow();
+  const document = window?.document;
+
   const version = useDecorationVersion((s) => s.v);
   const original = useRef<string | undefined>(undefined);
   const [changes, setChanges] = useState<LineChange[]>([]);

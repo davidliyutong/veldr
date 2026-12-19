@@ -1,3 +1,4 @@
+import { isDomElement } from '@workspace/ui/window';
 // The file explorer's editor pane ({view: {plugin: 'files', kind: 'editor',
 // path, preview}}): a text file of the pane's machine in Monaco, a first-class
 // Markdown preview/split/source view for .md/.mdx/.markdown files, or an
@@ -275,7 +276,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
         // PREVIEW_KEY outside Monaco (the preview, the toolbar), which
         // takes its own.
         if (!isMarkdown || !file.isTextReady || e.defaultPrevented || !isPreviewChord(e.nativeEvent)) return;
-        if (e.target instanceof Element && e.target.closest('.monaco-editor, input, textarea')) return;
+        if (isDomElement(e.target) && e.target.closest('.monaco-editor, input, textarea')) return;
         e.preventDefault();
         if (!e.nativeEvent.repeat) md.togglePreview();
       }}

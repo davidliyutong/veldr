@@ -177,8 +177,13 @@ export function paneDirectory(m: string, leaf: L.Leaf | null | undefined): strin
  * (the shown machine's focused pane when there is none), with from when it
  * is in the layout. */
 export function originOf(m: string, layout: L.Layout, from?: string) {
-  if (from === undefined && useStore.getState().machineId === m) from = L.focusedPane(layout);
-  const at = from ? L.locate(layout, from) : null;
+  if (from === undefined) {
+    const c = current();
+    if (c?.m === m) from = c.focused;
+  }
+  const shown = terms.layout(m);
+  const leaf = from && shown && L.findLeaf(shown, from);
+  const at = from && leaf && L.samePane(leaf, L.findLeaf(layout, from)) ? L.locate(layout, from) : null;
   const ws = at ? layout.workspaces[at.workspace] : L.selectedWorkspace(layout);
   return { ws, tab: at ? at.tab : (ws?.selected ?? 0), from: at ? from : undefined };
 }
@@ -551,13 +556,17 @@ export function capturePlacement(m: string, from?: string) {
   if (!from) return valid;
   // A pane can disappear while a directory probe is pending. Do not let
   // originOf fall back to an unrelated workspace or a remounted terminal.
-  const workspace = () => {
-    const layout = model.layout(m);
-    const at = layout && L.locate(layout, from);
-    return layout && at ? layout.workspaces[at.workspace].id : undefined;
-  };
-  const original = workspace();
+  const shown = model.layout(m);
+  const leaf = shown && L.findLeaf(shown, from);
+  const at = shown && L.locate(shown, from);
+  if (!leaf || !at || !shown) return () => false;
+  const original = shown.workspaces[at.workspace].id;
   const mounted = capturePane(m, from);
   const handle = mounted();
-  return () => valid() && original !== undefined && workspace() === original && (!handle || mounted() === handle);
+  return () => {
+    if (!valid() || (handle && mounted() !== handle)) return false;
+    const layout = model.layout(m);
+    const now = layout && L.locate(layout, from);
+    return !!layout && !!now && layout.workspaces[now.workspace].id === original && L.samePane(leaf, L.findLeaf(layout, from));
+  };
 }

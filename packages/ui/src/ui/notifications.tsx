@@ -1,3 +1,4 @@
+import { isHtmlElement, isDomNode, useWindow, windowLocal } from '../window';
 // The window's notification area (the stack's top layer, overlay.ts): one
 // region at the bottom right of each window, drawn above dialogs and usable
 // while one is open, holding the requests that wait for an answer
@@ -44,21 +45,25 @@ type Data = { [key: `data-${string}`]: string | number | boolean | undefined };
 
 // ---- the window's one region (a module: each window has its own) ----
 
-/** The region that draws (the first mounted). */
-let owner: object | undefined;
-/** Where the region's request stacks go. */
-let requestSlot: HTMLElement | null = null;
-/** Request stacks mounted: the region shows something while there are. */
-let stacks = 0;
-const listeners = new Set<() => void>();
-const changed = () => {
-  for (const fn of [...listeners]) fn();
-};
-const subscribe = (fn: () => void) => {
-  listeners.add(fn);
-  return () => void listeners.delete(fn);
-};
+const notificationState = windowLocal(() => {
+  const state = { owner: undefined as object | undefined, requestSlot: null as HTMLElement | null, stacks: 0 };
+  const listeners = new Set<() => void>();
+  const changed = () => {
+    for (const fn of [...listeners]) fn();
+  };
+  const subscribe = (fn: () => void) => {
+    listeners.add(fn);
+    return () => void listeners.delete(fn);
+  };
 
+  function publishSlot(el: HTMLDivElement | null) {
+    if (state.requestSlot === el) return;
+    state.requestSlot = el;
+    changed();
+  }
+
+  return { state, subscribe, changed, publishSlot };
+});
 export interface NotificationRegionProps {
   /** The window's toasts, oldest first: the newest is drawn at the bottom. */
   toasts: readonly KitToast[];
@@ -77,28 +82,29 @@ export interface NotificationRegionProps {
 /** The window's notification area; mount one per window. A second one
  * mounted while the first is draws nothing. */
 export function NotificationRegion(props: NotificationRegionProps) {
+  const { state, subscribe, changed, publishSlot } = notificationState(useWindow());
   const [me] = useState(() => ({}));
   const mine = useSyncExternalStore(
     subscribe,
-    () => owner === undefined || owner === me,
+    () => state.owner === undefined || state.owner === me,
     () => true,
   );
   const hasRequests = useSyncExternalStore(
     subscribe,
-    () => stacks > 0,
+    () => state.stacks > 0,
     () => false,
   );
   // Claimed when free (after a first one went), given up when unmounted.
   useLayoutEffect(() => {
-    if (owner === undefined) {
-      owner = me;
+    if (state.owner === undefined) {
+      state.owner = me;
       changed();
     }
   });
   useLayoutEffect(
     () => () => {
-      if (owner !== me) return;
-      owner = undefined;
+      if (state.owner !== me) return;
+      state.owner = undefined;
       changed();
     },
     [me],
@@ -107,27 +113,22 @@ export function NotificationRegion(props: NotificationRegionProps) {
   return <RegionFrame {...props} requests={hasRequests} slot={publishSlot} />;
 }
 
-function publishSlot(el: HTMLDivElement | null) {
-  if (requestSlot === el) return;
-  requestSlot = el;
-  changed();
-}
-
 /** Requests waiting for an answer, as a group of the window's notification
  * area (RequestCard each), above its toasts. Rendered anywhere (a plugin's
  * overlay), it is drawn in the region; a page without one (a test) draws a
  * region of its own for it. Render it only while it has cards. */
 export function RequestStack({ label, children, ...data }: { label: string; children: ReactNode } & Data) {
+  const { state, subscribe, changed } = notificationState(useWindow());
   const slot = useSyncExternalStore(
     subscribe,
-    () => requestSlot,
+    () => state.requestSlot,
     () => null,
   );
   useLayoutEffect(() => {
-    stacks++;
+    state.stacks++;
     changed();
     return () => {
-      stacks--;
+      state.stacks--;
       changed();
     };
   }, []);
@@ -265,6 +266,8 @@ function RegionFrame({
   /** A stack drawn in place (a region of a stack's own). */
   inline?: ReactNode;
 }) {
+  const document = useWindow()?.document;
+
   // The notification history shows where the toasts are: they give way to
   // it, their time stopped, and come back when it closes.
   const yielded = useHistoryShown();
@@ -309,7 +312,7 @@ function RegionFrame({
       if (reason !== 'escape') return;
       if (!giveBack()) {
         const active = document.activeElement;
-        if (active instanceof HTMLElement && region.current?.contains(active)) active.blur();
+        if (isHtmlElement(active) && region.current?.contains(active)) active.blur();
       }
     },
     returnFocus: () => giveBack(),
@@ -385,13 +388,13 @@ function RegionFrame({
       }}
       onFocus={(e) => {
         const from = e.relatedTarget;
-        if (from instanceof HTMLElement && !e.currentTarget.contains(from)) outside.current = from;
+        if (isHtmlElement(from) && !e.currentTarget.contains(from)) outside.current = from;
         focused.current = true;
         update();
       }}
       onBlur={(e) => {
         const to = e.relatedTarget;
-        if (to instanceof Node && e.currentTarget.contains(to)) return;
+        if (isDomNode(to) && e.currentTarget.contains(to)) return;
         focused.current = false;
         update();
         if (to) return;
@@ -420,8 +423,9 @@ function RegionFrame({
 
 /** Resets the region's module state (tests). */
 export function resetNotifications(): void {
-  owner = undefined;
-  requestSlot = null;
-  stacks = 0;
+  const { state, changed } = notificationState();
+  state.owner = undefined;
+  state.requestSlot = null;
+  state.stacks = 0;
   changed();
 }

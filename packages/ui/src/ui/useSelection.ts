@@ -1,3 +1,4 @@
+import { useWindow } from '../window';
 // The rows of one list selected together, the same in every list
 // (docs/features/52-ui-components.md#selection):
 //
@@ -111,6 +112,8 @@ const EMPTY: Selection = { selection: [] };
 const deleteKey = (e: { key: string; metaKey: boolean }) => e.key === 'Delete' || (isMac && e.metaKey && e.key === 'Backspace');
 
 export function useSelection(o: SelectionOptions): ListSelection {
+  const document = useWindow()?.document;
+
   const { ids } = o;
   const [own, setOwn] = useState<Selection>(EMPTY);
   const raw = o.store ? o.store.value : own;

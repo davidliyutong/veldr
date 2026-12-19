@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // The virtual keyboard of a program window (its toolbar's Keyboard): a US
 // layout of physical keys (KeyboardEvent.code, as the display's keymap
 // takes them), for keys this computer's keyboard lacks or keeps (Insert,
@@ -105,6 +106,8 @@ const NAV: Key[][] = [
 ];
 
 export function GuiKeyboard({ session, enabled, onHeight }: { session?: GuiSession; enabled: boolean; onHeight(px: number): void }) {
+  const window = useWindow();
+
   // What the program holds, as refs (a press and its release may come
   // before a render), and as state to draw.
   const [latched, setLatchedState] = useState<string[]>([]);

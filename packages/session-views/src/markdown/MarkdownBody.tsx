@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // The renderer behind Markdown.tsx, which hands it the renderer's packages
 // once they are loaded. The text is untrusted (files on machines and coding
 // agents' messages):
@@ -268,7 +269,7 @@ function jumpTo(from: HTMLElement, fragment: string) {
   } catch {
     /* used as written */
   }
-  const root = from.closest('.markdown') ?? document;
+  const root = from.closest('.markdown') ?? commandWindow()?.document;
   const ids = [id, ID_PREFIX + id, ID_PREFIX + slug(id)];
   const el = Array.from(root.querySelectorAll('[id]')).find((e) => ids.includes(e.id));
   el?.scrollIntoView({ block: 'start' });

@@ -50,7 +50,7 @@ describe('closing the desktop app with unsaved changes', () => {
   afterEach(() => {
     setUnsaved('m', 'view:a', undefined);
     setUnsaved('m', 'view:b', undefined);
-    setLeaving(false);
+    setLeaving();
     vi.restoreAllMocks();
   });
 

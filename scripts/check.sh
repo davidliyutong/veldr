@@ -446,6 +446,8 @@ bun backend/scripts/allowlists.ts --check || fail=1
 
 echo "==> the UI kit's rules: React Aria in packages/ui/src/ui only, no native title, no hand-written icon button, no wrapping row, no hand-drawn menu, no Picker in plugins"
 bun renderer/scripts/kitRules.mjs --check || fail=1
+echo "==> window ownership and embedded frames in first-party UI code"
+node renderer/scripts/windowRules.mjs --check || fail=1
 
 echo "==> shared test vectors"
 # The web UI's tests (central or co-located under plugins/<id>/ui/), or the

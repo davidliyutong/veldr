@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // @state usage-snapshots | Window, identity and price revision | identity change, refresh or reconnect | read current snapshots again | drop estimates and validators together | Hub usage and cost reports
 // @state-input price-sessions | Usage reports label which pricing version was applied
 // @state-input window-access | Identity changes invalidate loaded usage reports
@@ -177,7 +178,7 @@ function showAlerts(list?: UsageAlert[]) {
   };
   const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
   if (!locks?.request) return take();
-  const front = typeof document !== 'undefined' && document.visibilityState === 'visible';
+  const front = typeof commandWindow()?.document !== 'undefined' && commandWindow()?.document.visibilityState === 'visible';
   const timer = setTimeout(
     () => {
       if (!signal.aborted) void locks.request('usage-alerts', { signal }, take).catch(take);

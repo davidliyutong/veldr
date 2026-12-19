@@ -84,7 +84,7 @@ describe('the attention list', () => {
   });
 
   it('acknowledges a finished pane even when it belongs to a detached window', () => {
-    useDetachedTabs.setState({ records: { w1: { winId: 'w1', m: 'm', initialPane: 'view:v2', panes: ['w', 'view:v2'] } } });
+    useDetachedTabs.setState({ records: { w1: { winId: 'w1', m: 'm', panes: ['w', 'view:v2'] } } });
     focusAttention(attentionList().find((i) => i.terminal === 'view:v2')!);
     expect(seenCalls).toEqual(['m:v2']);
     expect(seenOpts).toEqual([{ force: true }]);

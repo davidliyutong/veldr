@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/ui/window';
 // @state explorer-trees | Machine and root | change of directory or reload | restore expansion and scroll only | evict oldest roots and expanded directories | Explorer navigation
 // @state-input view-history | Share retention across roots and release the page's transient selection on reload
 // The file explorer's tree (docs/features/28-file-explorer.md): the
@@ -632,8 +633,8 @@ function memoryOf(k: string): TreeMemory | undefined {
 }
 
 // What the trees show now is kept too, as a root switch keeps it.
-if (typeof window !== 'undefined')
-  window.addEventListener('pagehide', () => {
+if (typeof mainWindow() !== 'undefined')
+  mainWindow().addEventListener('pagehide', () => {
     for (const tree of trees.values()) saveTreeMemory(tree.store.getState());
     flushKeptTrees();
   });

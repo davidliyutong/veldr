@@ -43,7 +43,7 @@ function fullShell(overrides: Partial<DesktopShell> = {}): DesktopShell {
       onClick: () => () => {},
     },
     windows: {
-      openTab: async () => true,
+      openTab: async () => 'token',
       dock: async () => true,
       isOverMain: async () => true,
     },
@@ -154,7 +154,7 @@ describe('host adapter layer', () => {
     // Missing preload bridges degrade safely with no-ops and empty/false answers.
     expect(h.window.canTrackPresence).toBe(false);
     expect(h.fileDrop.pathForFile(new File(['x'], 'a.txt'))).toBe('');
-    expect(await h.window.openTab({ m: 'local', pane: 't1' })).toBe(false);
+    expect(await h.window.openTab({ m: 'local', pane: 't1' })).toBe('');
     expect(await h.window.isOverMain(10, 20)).toBe(false);
     expect(await h.window.metrics()).toBeUndefined();
     expect(await h.notifications.supported()).toBe(false);
@@ -234,7 +234,7 @@ describe('host adapter layer', () => {
         relaunch: () => calls.push('fda:relaunch'),
       },
       windows: {
-        openTab: async (opts) => (calls.push(`openTab:${opts.m}:${opts.pane}`), true),
+        openTab: async (opts) => (calls.push(`openTab:${opts.m}:${opts.pane}`), 'token'),
         dock: async () => (calls.push('dock'), true),
         isOverMain: async (x, y) => (calls.push(`over:${x},${y}`), true),
         onPresence: (fn) => ((presenceCb = fn), () => (presenceCb = undefined)),
@@ -300,7 +300,7 @@ describe('host adapter layer', () => {
     offPresence();
     expect(seenPresence).toEqual([{ idleMs: 0, focused: true, screenLocked: false }]);
 
-    expect(await h.window.openTab({ m: 'local', pane: 't1' })).toBe(true);
+    expect(await h.window.openTab({ m: 'local', pane: 't1' })).toBe('token');
     expect(await h.window.dock()).toBe(true);
     expect(await h.window.isOverMain(10, 20)).toBe(true);
     expect(await h.window.metrics()).toEqual([{ type: 'Browser', name: '', cpu: 1, memory: 1024 }]);
@@ -379,7 +379,7 @@ describe('host adapter layer', () => {
       setUnsaved: () => {},
       onCloseRequest: () => () => {},
       answerClose: () => {},
-      windows: { openTab: async () => true, dock: async () => true, isOverMain: async () => true },
+      windows: { openTab: async () => 'token', dock: async () => true, isOverMain: async () => true },
       browser: {
         onKeyUp: () => () => {},
         create: async () => ({ ok: true }),

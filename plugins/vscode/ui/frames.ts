@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // The windows of VS Code panes (core/layout.ts CodeLeaf):
 //
 // Each VS Code pane runs in an isolated-origin Electron `WebContentsView`
@@ -194,7 +195,7 @@ function frameFocused(k: string) {
     return;
   }
   if (focused) withView(fr.m, focused, (h) => h.focus(), 0);
-  else (document.activeElement as HTMLElement | null)?.blur();
+  else (commandWindow()?.document.activeElement as HTMLElement | null)?.blur();
 }
 
 /** The frame that has the keyboard, reported by `host().vscode.onFocus`. */
@@ -205,7 +206,7 @@ export function focusedFrame(): string | undefined {
 /** True when this host window (or one of its isolated native VS Code views)
  * currently holds keyboard focus. */
 export function hasWindowFocus(): boolean {
-  if (typeof document !== 'undefined' && document.hasFocus()) return true;
+  if (typeof commandWindow()?.document !== 'undefined' && commandWindow()?.document.hasFocus()) return true;
   return !!useFrames.getState().nativeFocused;
 }
 

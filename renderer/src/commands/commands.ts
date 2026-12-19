@@ -1,3 +1,4 @@
+import { commandWindow, windowLocal } from '@workspace/ui/window';
 // The commands that are no plugin's (declared in
 // backend/kernel/config/keybindings): whether each can run now and what runs
 // it, by id. Plugins bring theirs in their definitions (plugins/api.ts);
@@ -107,8 +108,8 @@ const hasWorkspace = () => !!current()?.ws;
  * (zoom.ts); none while the settings tab lies over it. */
 const focusedPaneEl = (): Element | undefined => {
   const c = current();
-  if (!c?.focused || settingsShown() || typeof document === 'undefined') return undefined;
-  return [...document.querySelectorAll<HTMLElement>('.pane[data-pane]')].find(
+  if (!c?.focused || settingsShown() || typeof commandWindow()?.document === 'undefined') return undefined;
+  return [...commandWindow()?.document.querySelectorAll<HTMLElement>('.pane[data-pane]')].find(
     (el) => el.dataset.m === c.m && el.dataset.pane === c.focused,
   );
 };
@@ -119,21 +120,23 @@ const HELD_CLOSE_MS = 600;
 type CloseGesture =
   | { kind: 'settings' | 'stopped'; at: number }
   | { kind: 'tab'; at: number; m: string; ws: string; panes: string[]; current: () => boolean };
-let closeGesture: CloseGesture | undefined;
+const closeGestures = windowLocal(() => ({ last: undefined as CloseGesture | undefined }));
 
 function closeFocusedPane() {
   const at = Date.now();
+  const gesture = closeGestures();
+  const closeGesture = gesture.last;
   const held = closeGesture && at >= closeGesture.at && at - closeGesture.at < HELD_CLOSE_MS ? closeGesture : undefined;
   const settings = settingsShown();
   if (settings || held?.kind === 'settings') {
-    closeGesture = { kind: 'settings', at };
+    gesture.last = { kind: 'settings', at };
     if (settings) store().openSettings(false);
     return;
   }
 
   // Repeats keep the gesture alive at a boundary, without inheriting the
   // previous tab's permission to close panes.
-  closeGesture = { kind: 'stopped', at };
+  gesture.last = { kind: 'stopped', at };
   const c = current();
   if (!c?.ws) return;
   if (!c.tab || !c.focused) {
@@ -147,7 +150,7 @@ function closeFocusedPane() {
       held?.kind === 'tab' && held.m === c.m && held.ws === c.ws.id && held.current() && panes.some((p) => held.panes.includes(p));
     if (panes.length === 1 || (held && !sameTab)) return;
   }
-  closeGesture = { kind: 'tab', at, m: c.m, ws: c.ws.id, panes, current: captureLayout(c.m) };
+  gesture.last = { kind: 'tab', at, m: c.m, ws: c.ws.id, panes, current: captureLayout(c.m) };
   void actions.closePane(c.m, c.focused);
 }
 
@@ -304,7 +307,8 @@ const besideTabs = (which: 'others' | 'right'): Pick<CommandDef, 'hold' | 'run'>
 /** Whether what has the keyboard undoes its own changes with Undo's key
  * (the whiteboard's canvas, data-own-undo): the window's history leaves it
  * the key. Fields, editors and terminals never pass it to the page. */
-const ownsUndo = () => typeof document !== 'undefined' && !!document.activeElement?.closest?.('.excalidraw, [data-own-undo]');
+const ownsUndo = () =>
+  typeof commandWindow()?.document !== 'undefined' && !!commandWindow()?.document.activeElement?.closest?.('.excalidraw, [data-own-undo]');
 
 /** Undoes the newest entry of the window's undo history, and says what it
  * undid (it may be out of view: a file of a hidden panel). */
@@ -694,9 +698,11 @@ export const commands: Record<string, CommandDef> = {
     },
   },
   'pane.leave': {
-    enabled: () => hasPane() || (typeof document !== 'undefined' && !!document.activeElement?.closest?.('.pane, .pane-header')),
+    enabled: () =>
+      hasPane() ||
+      (typeof commandWindow()?.document !== 'undefined' && !!commandWindow()?.document.activeElement?.closest?.('.pane, .pane-header')),
     run() {
-      const active = document.activeElement as HTMLElement | null;
+      const active = commandWindow()?.document.activeElement as HTMLElement | null;
       const header = active?.closest<HTMLElement>('.pane-header');
       if (header) {
         const m = header.dataset.m;
@@ -714,7 +720,9 @@ export const commands: Record<string, CommandDef> = {
       }
       const c = focused();
       if (!c?.pane) return;
-      const el = document.querySelector<HTMLElement>(`.pane-header[data-m="${CSS.escape(c.m)}"][data-pane="${CSS.escape(c.pane)}"]`);
+      const el = commandWindow()?.document.querySelector<HTMLElement>(
+        `.pane-header[data-m="${CSS.escape(c.m)}"][data-pane="${CSS.escape(c.pane)}"]`,
+      );
       if (el && active !== el) el.focus({ preventScroll: true });
       else actions.focusPane(c.m, c.pane);
     },

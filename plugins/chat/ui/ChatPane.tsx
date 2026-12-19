@@ -1,3 +1,4 @@
+import { isDomElement, useWindow } from '@workspace/ui/window';
 // The chat pane: a chat of a machine's chat host (view.ts), drawn by the
 // conversation view (conversation/Conversation.tsx) from the chat's source
 // (source.ts). Its heading, inline title rename and state live in the pane's
@@ -66,6 +67,8 @@ export function ChatPane({ m, pane, view, shown = true }: PaneViewProps) {
 }
 
 function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; view: PluginView; chat: string; shown: boolean }) {
+  const window = useWindow();
+
   const source = useChatSource(m, chat);
   const kind = useChatKind(m, view);
   const agent = agentName(kind);
@@ -220,19 +223,15 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
           data-autofocus
           tabIndex={-1}
           onPointerDownCapture={(e) => {
-            transcriptPointer.current = e.target instanceof Element && !!e.target.closest('.conv-scroll');
+            transcriptPointer.current = isDomElement(e.target) && !!e.target.closest('.conv-scroll');
           }}
           onMouseDownCapture={(e) => {
-            if (e.target instanceof Element && e.target.closest('.conv-scroll')) transcriptPointer.current = true;
+            if (isDomElement(e.target) && e.target.closest('.conv-scroll')) transcriptPointer.current = true;
           }}
           onFocus={(e) => {
             if (e.target !== e.currentTarget) return;
             if (transcriptPointer.current) return;
-            if (
-              e.relatedTarget instanceof Element &&
-              e.currentTarget.contains(e.relatedTarget) &&
-              e.relatedTarget.closest('.conv-scroll')
-            ) {
+            if (isDomElement(e.relatedTarget) && e.currentTarget.contains(e.relatedTarget) && e.relatedTarget.closest('.conv-scroll')) {
               return;
             }
             if (selectionWithin(e.currentTarget)) return;

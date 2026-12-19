@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // @state forward-list | Hub and active browser plugin | forward events, reconnect or deactivation | request the current list | remember explicit stops until a new forward opens | Hub or desktop forwarding service
 // The browser plugin's requests to the hub (plugins/browser): port
 // forwards, and the machine's listening ports (with lazy protocol probing);
@@ -453,7 +454,7 @@ export function openBrowserWebLink(url: string, m: string, opts: { ask?: boolean
   void forwardsAvailable().then((available) => {
     if (!current()) return;
     if (available) void openBrowserTab(m, url, opts);
-    else window.open(url, '_blank', 'noopener,noreferrer');
+    else commandWindow().open(url, '_blank', 'noopener,noreferrer');
   });
   return true;
 }

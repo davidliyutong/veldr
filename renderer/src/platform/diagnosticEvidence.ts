@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/ui/window';
 // Per-renderer evidence. No object labels, arguments, paths, identifiers or
 // wall clocks enter this buffer. Entry numbers have no authority elsewhere.
 import minima from '../../../spec/task-resources.json';
@@ -133,7 +134,7 @@ export function evidenceRecorder(now = () => performance.now(), enabled = true) 
   const events: { at: number; step: Step; bytes: number; cancelKey?: string }[] = [];
   let expiry: ReturnType<typeof setTimeout> | undefined;
   function scheduleExpiry() {
-    if (typeof window === 'undefined' || !events.length || expiry !== undefined) return;
+    if (typeof mainWindow() === 'undefined' || !events.length || expiry !== undefined) return;
     expiry = setTimeout(
       () => {
         expiry = undefined;
@@ -299,7 +300,7 @@ export function recordToolLayout(row: HTMLElement) {
   evidence.begin('tool-layout', row)('measured', {
     width: size(width),
     overflow: size(row.scrollWidth - width),
-    viewport: size(window.innerWidth),
-    scale: size(window.devicePixelRatio * 100),
+    viewport: size(mainWindow().innerWidth),
+    scale: size(mainWindow().devicePixelRatio * 100),
   });
 }

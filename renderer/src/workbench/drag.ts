@@ -1,3 +1,4 @@
+import { commandWindow, inWindow, isDomElement } from '@workspace/ui/window';
 // Measure the threshold on screen. The macOS menu bar can move the page
 // under a stationary pointer. Drop targets use viewport coordinates.
 import type { DropZone } from '../core/layout';
@@ -90,7 +91,7 @@ export function edgeScroll(
 /** The list the pointer at x, y is held near an end of, and its axis. */
 function scrollerAt(x: number, y: number) {
   for (const { selector, axis } of SCROLLERS)
-    for (const el of document.querySelectorAll<HTMLElement>(selector)) {
+    for (const el of commandWindow()?.document.querySelectorAll<HTMLElement>(selector)) {
       const by = edgeScroll(el.getBoundingClientRect(), x, y, axis);
       if (by) return { el, axis, by };
     }
@@ -99,7 +100,7 @@ function scrollerAt(x: number, y: number) {
 /** Whether a viewport point lies outside the browser/app window bounds,
  * signalling a tear-off drag into a standalone window. */
 export function isOutsideWindow(x: number, y: number): boolean {
-  return x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight;
+  return x < 0 || y < 0 || x > commandWindow().innerWidth || y > commandWindow().innerHeight;
 }
 
 /** The half of a pane a drop on an edge would fill. */
@@ -127,17 +128,18 @@ function transition<T>(state: Drag<T>, next: Exclude<Drag<T>, { kind: 'pressed' 
 
 export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
   let state: Drag<T> = { kind: 'pressed' };
-  const capture = ev.currentTarget instanceof Element ? ev.currentTarget : undefined;
+  const capture = isDomElement(ev.currentTarget) ? ev.currentTarget : undefined;
+  const owner = capture?.ownerDocument.defaultView ?? commandWindow();
   const listeners = new AbortController();
 
   function begin(at: PointerEvent) {
-    const ghost = document.createElement('div');
+    const ghost = owner?.document.createElement('div');
     ghost.className = 'drag-ghost';
     ghost.textContent = ops.label;
-    const marker = document.createElement('div');
+    const marker = owner?.document.createElement('div');
     marker.className = 'drop-marker';
-    document.body.classList.add(DragClass.Dragging);
-    document.body.append(marker, ghost);
+    owner?.document.body.classList.add(DragClass.Dragging);
+    owner?.document.body.append(marker, ghost);
     let captured;
     try {
       capture?.setPointerCapture(ev.pointerId);
@@ -182,9 +184,9 @@ export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
     if (hint) showDropHint(hint, x + 12, y + 12 + ghost.offsetHeight, { at: true });
     else hideDropHint();
     if (list && drag.frame === undefined)
-      drag.frame = requestAnimationFrame(() => {
+      drag.frame = owner.requestAnimationFrame(() => {
         drag.frame = undefined;
-        update(drag.at, true);
+        inWindow(owner, () => update(drag.at, true));
       });
   }
 
@@ -193,7 +195,7 @@ export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
     state = transition<T>(prior, { kind: 'ended' });
     listeners.abort();
     if (prior.kind !== 'dragging') return;
-    if (prior.frame !== undefined) cancelAnimationFrame(prior.frame);
+    if (prior.frame !== undefined) owner.cancelAnimationFrame(prior.frame);
     try {
       prior.capture?.releasePointerCapture(ev.pointerId);
     } catch {
@@ -204,9 +206,9 @@ export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
     hideDropHint();
     prior.ghost.remove();
     prior.marker.remove();
-    document.body.classList.remove(DragClass.Dragging);
-    window.addEventListener('click', swallow, true);
-    setTimeout(() => window.removeEventListener('click', swallow, true), 0);
+    owner?.document.body.classList.remove(DragClass.Dragging);
+    owner.addEventListener('click', swallow, true);
+    setTimeout(() => owner.removeEventListener('click', swallow, true), 0);
     if (target !== undefined)
       ops.drop(target).catch((e) => {
         const error = errorText(e);
@@ -218,7 +220,7 @@ export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
     e.preventDefault();
   };
   const { signal } = listeners;
-  window.addEventListener(
+  owner.addEventListener(
     'pointermove',
     (e) => {
       if (e.pointerId !== ev.pointerId) return;
@@ -227,9 +229,9 @@ export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
     },
     { signal },
   );
-  window.addEventListener('pointerup', (e) => e.pointerId === ev.pointerId && end(true), { signal });
-  window.addEventListener('pointercancel', () => end(false), { signal });
-  window.addEventListener(
+  owner.addEventListener('pointerup', (e) => e.pointerId === ev.pointerId && end(true), { signal });
+  owner.addEventListener('pointercancel', () => end(false), { signal });
+  owner.addEventListener(
     'keydown',
     (e) => {
       if (e.key !== 'Escape') return;

@@ -75,8 +75,16 @@ export function applyText(monaco: Monaco, model: TextModel, text: string, preser
   model.pushStackElement?.();
 }
 
-// Keep the model adapter independent of any pane, DOM node or mounted
-// editor. A split diff and a preview can outlive the original editor.
-export function attachTextModel(copy: WorkingCopy, monaco: Monaco, model: TextModel) {
+// A Monaco URI stays fixed for the lifetime of a model, even when a
+// move changes the document's path. Only the working copy knows whether
+// a model is ours. An old address can be occupied by a different draft.
+export function attachTextModel(copy: WorkingCopy, monaco: Monaco, resource: { scheme: string; path: string; query: string }): TextModel {
+  if (copy.model && !copy.model.isDisposed?.()) return copy.model as TextModel;
+  let uri = monaco.Uri.from(resource);
+  if (monaco.editor.getModel(uri)) {
+    uri = monaco.Uri.from({ ...resource, query: resource.query + '&model=' + crypto.randomUUID() });
+  }
+  const model = monaco.editor.createModel(copy.raw, undefined, uri);
   copy.attachModel(model, copy.dirty ? copy.savedAt : model.getAlternativeVersionId(), (text) => applyText(monaco, model, text, true));
+  return model;
 }

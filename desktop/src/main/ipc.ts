@@ -16,6 +16,7 @@ import { bundleOf, privacyActions, terminalCoreExecutable } from '../privacy';
 import { syncMenuEnabled } from './menu';
 import {
   broadcastDiagnostic,
+  auxiliaryTarget,
   windowForContents,
   hubIdOf,
   MAIN_WINDOW_ID,
@@ -42,9 +43,11 @@ export function registerMainIpc(
       platform: state.platform,
       resolveWindow(sender) {
         const entry = windowForContents(state, sender as WebContents);
-        if (!entry) return;
-        const mode = windowModeFor(entry.hubId);
-        return entry.kind === 'main' ? { window: 'main', mode } : { window: 'detached', mode, detached: entry };
+        if (entry?.kind !== 'main') return;
+        return { window: 'main', mode: windowModeFor(entry.hubId) };
+      },
+      resolveTarget(id, request, channel) {
+        return auxiliaryTarget(state, id, request, channel);
       },
       allowOrigin(frame, mainFrame, resolved) {
         return isTrustedTopFrame(frame, mainFrame, windowOriginFor(state, hubIdOf(state, resolved)));
@@ -55,7 +58,7 @@ export function registerMainIpc(
 
   const owner = (ctx: ResolvedIpcSender<DetachedEntry>) => {
     const entry = state.windows.get(windowIdOf(ctx));
-    return entry?.win.webContents === ctx.sender ? entry : undefined;
+    return ctx.detached ?? (entry?.win.webContents === ctx.sender ? entry : undefined);
   };
   ipc.on('menu.setDisabled', (ctx, value) => {
     const entry = owner(ctx);
@@ -65,8 +68,16 @@ export function registerMainIpc(
     syncMenuEnabled(state);
   });
 
-  ipc.on('closeConfirm.setUnsaved', (ctx, n) => owner(ctx)?.guard.setUnsaved(n));
-  ipc.on('closeConfirm.answer', (ctx, value) => owner(ctx)?.guard.answer(value));
+  const mainGuard = (ctx: ResolvedIpcSender<DetachedEntry>) => {
+    const entry = owner(ctx);
+    return entry?.kind === 'main' ? entry.guard : undefined;
+  };
+  ipc.on('closeConfirm.setUnsaved', (ctx, n) => mainGuard(ctx)?.setUnsaved(n));
+  ipc.on('closeConfirm.answer', (ctx, value) => {
+    if (!ctx.detached) return mainGuard(ctx)?.answer(value);
+    if (value === 'close' && (ctx.detached.closeRequest || ctx.detached.transferred)) ctx.detached.win.destroy();
+    if (value === 'stay') ctx.detached.closeRequest = undefined;
+  });
 
   ipc.handle('windows.openTab', (ctx, req) => windows.openDetachedTabWindow(req, hubIdOf(state, ctx)));
 
@@ -86,11 +97,7 @@ export function registerMainIpc(
     )
       return false;
     if (!dockNativeViews(windowIdOf(ctx), MAIN_WINDOW_ID, [state.browserHost, state.vscodeHost])) return false;
-    // Only a committed move may bypass the detached window's close prompt.
-    clearTimeout(det.dockTimer);
-    det.dockTimer = setTimeout(() => {
-      det.dockTimer = undefined;
-    }, 2000);
+    det.transferred = true;
     try {
       windows.showMain();
     } catch {

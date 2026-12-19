@@ -157,7 +157,7 @@ describe('web desktop presence reporting', () => {
       answerClose: () => {},
       pathForFile: () => '',
       windows: {
-        openTab: async () => true,
+        openTab: async () => 'token',
         dock: async () => true,
         isOverMain: async () => false,
         onPresence: (fn) => {

@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // The Full Disk Access row of the settings (the Terminal page's Permissions
 // group; the desktop app on macOS only): whether terminals (their terminal
 // service's program: the built-in one's pty-holder, or herdr-core) and the
@@ -43,6 +44,8 @@ export function FullDiskAccess() {
 }
 
 function FullDiskAccessRow({ m, privacy }: { m: string; privacy: FullDiskAccessPort }) {
+  const window = useWindow();
+
   const ready = useStore((s) => s.machines[m]?.status === 'ready');
   const busy = useCoreBusy(m);
   const shown = useStore((s) => s.settingsTab?.view.row === FDA_ROW);

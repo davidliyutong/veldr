@@ -1,3 +1,4 @@
+import { isHtmlElement, isDomNode, useWindow } from '@workspace/ui/window';
 // The Git panel, as VS Code's Source Control view in four views (docs/
 // features/31-git.md), each a tab or a section of its own stacked with the
 // tabs (the kit's PanelViews): Changes (the commit box, then the groups
@@ -468,6 +469,8 @@ function RepoView({
    * at its bounds. */
   cutShort?: number;
 }) {
+  const document = useWindow()?.document;
+
   const panelEl = useRef<HTMLDivElement>(null);
   // The repository the Git commands act on from the palette while this
   // panel is the one used last (shownRepo.ts).
@@ -536,7 +539,7 @@ function RepoView({
    * keyboard when the menu closed (its button), else the panel. */
   const anchorNow = (): Element => {
     const at = document.activeElement;
-    return at instanceof HTMLElement && at !== document.body && at.isConnected ? at : (panelEl.current ?? document.body);
+    return isHtmlElement(at) && at !== document.body && at.isConnected ? at : (panelEl.current ?? document.body);
   };
 
   // ---- the panel's menu: its header's "⋯" and the empty space's ----
@@ -799,6 +802,8 @@ function ChangesView({
   /** The panel's menu, after the view's in the empty space's. */
   panelMenu(): MenuEntry[];
 }) {
+  const document = useWindow()?.document;
+
   const rowH = useSize('row');
   // The list's selection mode (the header's Select).
   const mode = useSelectionMode();
@@ -1045,7 +1050,7 @@ function ChangesView({
 
   const prepareListAction = (group: Group, keepFocus: boolean) => {
     anchorGroupRef.current = group;
-    if (keepFocus && list.current && document.activeElement instanceof Node && list.current.contains(document.activeElement)) {
+    if (keepFocus && list.current && isDomNode(document.activeElement) && list.current.contains(document.activeElement)) {
       restoreFocusRef.current = true;
     }
   };

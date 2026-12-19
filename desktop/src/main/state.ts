@@ -1,11 +1,11 @@
 // Shared runtime state and window/hub lookup helpers for the desktop main process.
+import { AuxiliaryWindows } from './auxiliary';
 import type { DownloadRecords } from '../downloads';
 import type { BaseWindow, BrowserWindow, Session, WebContents } from 'electron';
 import registry from '../../../spec/generated/registry.json';
 import tokens from '../../../spec/tokens.json';
 import {
   isWebAppIcon,
-  type CloseReason,
   type DesktopPresenceState,
   type HubPairProgress,
   type ShellDiagnosticEntry,
@@ -15,8 +15,8 @@ import { channels } from '../bridge';
 import { ShellDiagnostics } from '../diagnostics';
 import type { BrowserCdpController } from '../browserCdp';
 import type { BrowserHost } from '../browserHost';
-import type { AskPurpose, CloseGuard } from '../closeGuard';
-import { nextQuitTarget } from '../detached';
+import type { CloseGuard } from '../closeGuard';
+
 import { hubSwitch } from '../hubSwitch';
 import type { FolderQueue } from '../folders';
 import type { DesktopError, HubHost } from '../hub';
@@ -51,16 +51,16 @@ interface WindowEntry {
   readonly id: string;
   readonly hubId: string;
   readonly win: BrowserWindow;
-  readonly guard: CloseGuard;
   disabledCommands: Set<string>;
 }
 
 export interface DetachedEntry extends WindowEntry {
   readonly kind: 'detached';
-  dockTimer?: ReturnType<typeof setTimeout>;
+  closeRequest?: string;
+  transferred?: boolean;
 }
 
-export type TrackedWindow = (WindowEntry & { readonly kind: 'main' }) | DetachedEntry;
+export type TrackedWindow = (WindowEntry & { readonly kind: 'main'; readonly guard: CloseGuard }) | DetachedEntry;
 
 export interface MainState {
   readonly platform: Platform;
@@ -81,6 +81,8 @@ export interface MainState {
   readonly remoteRouters: Map<string, RemoteWindowRouter>;
   readonly configuredHubSessions: WeakSet<Session>;
   readonly sessionOrigins: WeakMap<Session, { origin: string; partition: string }>;
+  readonly auxiliary: AuxiliaryWindows;
+  readonly programs: WeakMap<WebContents, string>;
   readonly windows: Map<string, TrackedWindow>;
 
   plugins?: DesktopPluginController;
@@ -158,6 +160,8 @@ export function createMainState(init: {
     remoteRouters: new Map(),
     configuredHubSessions: new WeakSet(),
     sessionOrigins: new WeakMap(),
+    auxiliary: new AuxiliaryWindows(),
+    programs: new WeakMap(),
     windows: new Map(),
     get mainWindow() {
       return this.windows.get(MAIN_WINDOW_ID)?.win;
@@ -211,6 +215,22 @@ export function windowForContents(state: MainState, contents: WebContents): Trac
   }
 }
 
+/** Inherited origins do not grant access. A frame belongs to a registered
+ * top-level sender and may use only that sender's own hub partition. */
+export function channelSender(state: MainState, sender: WebContents, frame: Electron.WebFrameMain) {
+  if (sender.isDestroyed() || frame.top !== sender.mainFrame) return;
+  if (state.adapters.isVscodeView(sender)) return 'vscode';
+  const expected = sender === state.mainWindow?.webContents ? windowOriginFor(state, state.mainHubId) : state.programs.get(sender);
+  if (expected && expected === frame.origin && sender.mainFrame.origin === expected) return 'app';
+}
+
+export function auxiliaryTarget(state: MainState, id: string, request: unknown, channel: string) {
+  const entry = state.windows.get(id);
+  if (entry?.kind !== 'detached' || entry.hubId !== state.mainHubId || entry.win.isDestroyed()) return;
+  if ((channel === channels.closeAnswer || channel === channels.windowDock) && entry.closeRequest !== request) return;
+  return entry;
+}
+
 export function detachedForWindow(state: MainState, win: BaseWindow | undefined): DetachedEntry | undefined {
   if (!win || win.isDestroyed()) return undefined;
   for (const entry of state.windows.values()) if (entry.kind === 'detached' && entry.win === win) return entry;
@@ -220,19 +240,15 @@ export function liveWindows(state: MainState): TrackedWindow[] {
   return [...state.windows.values()].filter(({ win }) => !win.isDestroyed());
 }
 
-export function closeReason(state: MainState, entry: TrackedWindow, purpose: AskPurpose): CloseReason | undefined {
-  if (purpose === 'switch') return 'switch';
-  if (entry.kind === 'detached') return state.quitAfterClose || state.quitting ? 'quit' : 'close';
-}
-
 export function advanceQuit(state: MainState, finish: () => void): void {
   // An unrelated close must not send a second close to the window whose
   // page is deciding. A repeated explicit Quit still does (lifecycle.ts).
   if (!state.quitAfterClose || state.reportingError || (state.quitTarget && !state.quitTarget.isDestroyed())) return;
-  const next = nextQuitTarget(liveWindows(state).map(({ win, kind, guard }) => ({ window: win, kind, unsaved: guard.hasUnsaved() })));
-  state.quitTarget = next?.window;
-  if (next) next.window.close();
-  else finish();
+  const main = state.mainWindow;
+  if (main && !main.isDestroyed()) {
+    state.quitTarget = main;
+    main.close();
+  } else finish();
 }
 
 export function canShowHub(state: MainState, hubId: string): boolean {
@@ -242,15 +258,14 @@ export function canShowHub(state: MainState, hubId: string): boolean {
 
 export function windowHubSwitch(state: MainState, replace: (hubId: string) => boolean) {
   // A new or reopened tab did not participate in the pending question.
-  // Keep no window alive after a cancelled switch.
   let participants: WeakSet<TrackedWindow>;
   return hubSwitch({
     canSwitch: (hubId) => !state.quitAfterClose && canShowHub(state, hubId),
     current: () => (state.mainWindow && !state.mainWindow.isDestroyed() ? state.mainHubId : undefined),
-    guards() {
+    guard() {
       const entries = liveWindows(state);
       participants = new WeakSet(entries);
-      return entries.sort((a, b) => Number(a.kind === 'main') - Number(b.kind === 'main')).map((entry) => entry.guard);
+      return entries.find((e) => e.kind === 'main')?.guard;
     },
     replace: (hubId) => liveWindows(state).every((entry) => participants.has(entry)) && replace(hubId),
   });
@@ -263,11 +278,10 @@ export function forgetMainPage(state: MainState): void {
 }
 
 export function resetWindowPage(entry: TrackedWindow): void {
-  entry.guard.reset();
+  if (entry.kind === 'main') entry.guard.reset();
   entry.disabledCommands.clear();
   if (entry.kind === 'detached') {
-    clearTimeout(entry.dockTimer);
-    entry.dockTimer = undefined;
+    entry.closeRequest = undefined;
   }
 }
 
@@ -306,7 +320,8 @@ export function broadcastPairProgress(state: MainState, p: HubPairProgress): voi
 }
 
 function broadcast(state: MainState, channel: string, payload: unknown, hubId?: string): void {
-  for (const { win, hubId: owner } of state.windows.values()) {
+  for (const { win, hubId: owner, kind } of state.windows.values()) {
+    if (kind !== 'main') continue;
     if (hubId !== undefined && owner !== hubId) continue;
     if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
   }

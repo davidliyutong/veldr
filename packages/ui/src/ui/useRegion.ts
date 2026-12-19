@@ -1,3 +1,4 @@
+import { isHtmlElement } from '../window';
 // The window's regions, which F6 goes through: the sidebar, the tab bar, the
 // panes, the right panel, the rail, the dock, the status bar and the
 // notification area, each a landmark of React Aria's (useLandmark), whose
@@ -66,7 +67,7 @@ const TABBABLE =
 /** Whether el can take the keyboard now: on the page, not in a part hidden
  * or inert, not disabled. */
 function usable(el: Element | null | undefined): el is HTMLElement {
-  if (!(el instanceof HTMLElement) || !el.isConnected) return false;
+  if (!isHtmlElement(el) || !el.isConnected) return false;
   if (el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
   if (el.matches(':disabled')) return false;
   const visible = (el as HTMLElement & { checkVisibility?: () => boolean }).checkVisibility;
@@ -86,7 +87,7 @@ function enterRegion(el: HTMLElement, initial: RegionOptions['initialFocus']) {
   const doc = el.ownerDocument;
   const chosen = initial?.();
   if (chosen === true && el.contains(doc.activeElement)) return;
-  if (chosen instanceof HTMLElement && el.contains(chosen) && usable(chosen) && give(chosen)) return;
+  if (isHtmlElement(chosen) && el.contains(chosen) && usable(chosen) && give(chosen)) return;
   const all = [...el.querySelectorAll<HTMLElement>(TABBABLE)].filter((c) => c.tabIndex >= 0 && usable(c));
   for (const c of all) if (give(c)) return;
   if (!el.hasAttribute('tabindex')) {

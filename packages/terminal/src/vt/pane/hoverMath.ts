@@ -1,3 +1,4 @@
+import { windowOf } from '@workspace/client-core/window';
 // Link detection (OSC 8 hyperlinks and wrapped URLs/paths), Cmd/Ctrl hover
 // underlines, and LaTeX math formula popover state machine for TermPane.
 
@@ -125,16 +126,16 @@ export class PaneHoverMathController {
     const from = this.mathFrom;
     this.mathFrom = { x: ev.clientX, y: ev.clientY };
     if (overPopover(ev.target)) {
-      window.clearTimeout(this.mathTimer);
+      windowOf(this.h.host).clearTimeout(this.mathTimer);
       this.mathWant = this.math;
       return;
     }
     // On the way to the popover the pointer crosses rows of other formulas:
     // the one shown stays, as long as the pointer keeps heading for it.
     if (this.math && from && this.towardPopover(from, ev.clientX, ev.clientY)) {
-      window.clearTimeout(this.mathTimer);
+      windowOf(this.h.host).clearTimeout(this.mathTimer);
       this.mathWant = this.math;
-      this.mathTimer = window.setTimeout(() => this.hideMath(), MATH_APPROACH_MS);
+      this.mathTimer = windowOf(this.h.host).setTimeout(() => this.hideMath(), MATH_APPROACH_MS);
       return;
     }
     const frame = this.h.getFrame();
@@ -146,14 +147,14 @@ export class PaneHoverMathController {
     if (key(next) === key(this.mathWant)) return;
     if (!next) return this.leaveMath();
     this.mathWant = next;
-    window.clearTimeout(this.mathTimer);
+    windowOf(this.h.host).clearTimeout(this.mathTimer);
     if (key(next) === key(this.math)) return;
-    this.mathTimer = window.setTimeout(() => void this.showMath(next), this.math ? 0 : MATH_SHOW_MS);
+    this.mathTimer = windowOf(this.h.host).setTimeout(() => void this.showMath(next), this.math ? 0 : MATH_SHOW_MS);
   }
 
   /** Typing, clicking and scrolling move on from a formula. */
   hideMath() {
-    window.clearTimeout(this.mathTimer);
+    windowOf(this.h.host).clearTimeout(this.mathTimer);
     this.mathWant = undefined;
     this.setMath(undefined);
   }
@@ -163,7 +164,7 @@ export class PaneHoverMathController {
   };
 
   dispose() {
-    window.clearTimeout(this.mathTimer);
+    windowOf(this.h.host).clearTimeout(this.mathTimer);
   }
 
   private towardPopover(from: { x: number; y: number }, x: number, y: number): boolean {
@@ -199,8 +200,8 @@ export class PaneHoverMathController {
 
   private leaveMath() {
     this.mathWant = undefined;
-    window.clearTimeout(this.mathTimer);
-    if (this.math) this.mathTimer = window.setTimeout(() => this.setMath(undefined), MATH_LEAVE_MS);
+    windowOf(this.h.host).clearTimeout(this.mathTimer);
+    if (this.math) this.mathTimer = windowOf(this.h.host).setTimeout(() => this.setMath(undefined), MATH_LEAVE_MS);
   }
 
   private async showMath(want: { cells: Cells[]; tex: string; display: boolean }) {

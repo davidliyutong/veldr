@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // Lazy Monaco editor lifecycle, view-state restoration, line/range reveal
 // decorations, option updates, and keyboard focus management for EditorPane.
 
@@ -9,7 +10,7 @@ import { t } from '@host/i18n';
 import { docViewState } from '@host/docViewState';
 
 import type { PaneViewProps } from '@host/contributions';
-import { createEditor, setLanguage, type CodeEditor, type EditorViewState, type Monaco, type TextModel } from '@host/editor';
+import { createEditor, setLanguage, type CodeEditor, type EditorViewState, type Monaco } from '@host/editor';
 import { addEditorMenuItems } from '@host/editorMenu';
 import type { saveHandlers } from '@host/saveKey';
 import { errorText } from '../api';
@@ -94,6 +95,8 @@ export function useMonacoLifecycle({
   onEditorError,
   setContent,
 }: UseMonacoLifecycleOptions) {
+  const document = useWindow()?.document;
+
   /** Bumped whenever Monaco attaches for the current file so hooks (quick diff, reveal) sync. */
   const [editorTick, setEditorTick] = useState(0);
   const wordWrapRef = useRef(wordWrap);
@@ -202,15 +205,10 @@ export function useMonacoLifecycle({
           pendingCodeFallbackRef.current = docViewState.get({ m, pane, path }, codeDocView);
         }
       }
-      // Every split EditorPane and worktree DiffPane of (m, path) shares one
-      // canonical ITextModel via WorkingCopyRegistry (never creating ?pane=... clones).
-      const fileUri = monaco.Uri.from({ scheme: 'file', path, query: `m=${m}` });
-      const existing = copy.model && !copy.model.isDisposed?.() ? (copy.model as TextModel) : monaco.editor.getModel(fileUri);
-      const model = existing ?? monaco.editor.createModel(copy.raw, undefined, fileUri);
+      const model = attachTextModel(copy, monaco, { scheme: 'file', path, query: `m=${m}` });
       editor.setModel(model);
       edRef.current = created;
       setLanguage(monaco, model, path);
-      attachTextModel(copy, monaco, model);
       if (copy.dirty) setContent(model.getValue());
       else {
         // A reload may have completed while Monaco was starting.

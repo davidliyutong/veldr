@@ -4,7 +4,6 @@ import type { BrowserWindow } from 'electron';
 import { closeGuard } from '../closeGuard';
 import {
   advanceQuit,
-  closeReason,
   detachedWindowId,
   hubOfWindow,
   MAIN_WINDOW_ID,
@@ -30,7 +29,7 @@ function shell() {
     folders: { takenBy() {} },
   } as unknown as MainState;
 
-  function open(kind: TrackedWindow['kind'], hubId = 'remote') {
+  function open<K extends TrackedWindow['kind']>(kind: K, hubId = 'remote') {
     const id = kind === 'main' ? MAIN_WINDOW_ID : detachedWindowId('box\ntab');
     const win = { isDestroyed: (): boolean => false, close: () => void events.push('close:' + id) } as BrowserWindow;
     const guard = closeGuard({
@@ -41,7 +40,7 @@ function shell() {
     });
     const entry: TrackedWindow = { kind, id, win, hubId, guard, disabledCommands: new Set(['pane.close']) };
     state.windows.set(id, entry);
-    return entry;
+    return entry as Extract<TrackedWindow, { kind: K }>;
   }
   return { state, events, open };
 }
@@ -52,14 +51,14 @@ test('a late closed event cannot release the window reusing its id', () => {
     const old = open(kind);
     assert.ok(retireWindow(state, old));
     const current = open(kind, 'local');
-    current.guard.setUnsaved(1);
+    if (current.kind === 'main') current.guard.setUnsaved(1);
     assert.equal(retireWindow(state, old), false);
     assert.deepEqual(events, ['views:remote', 'detach:' + old.id, ...(kind === 'main' ? ['badge'] : [])]);
     assert.equal(hubOfWindow(state, current.id), 'local');
-    assert.ok(current.guard.hasUnsaved());
+    if (current.kind === 'main') assert.ok(current.guard.hasUnsaved());
     assert.ok(current.disabledCommands.has('pane.close'));
     resetWindowPage(current);
-    assert.equal(current.guard.hasUnsaved(), false);
+    if (current.kind === 'main') assert.equal(current.guard.hasUnsaved(), false);
     assert.equal(current.disabledCommands.size, 0);
   }
 });
@@ -68,12 +67,8 @@ test('closing another window does not repeat the pending quit question', () => {
   const { state, events, open } = shell();
   const main = open('main');
   const tab = open('detached');
-  assert.equal(closeReason(state, main, 'close'), undefined);
-  assert.equal(closeReason(state, tab, 'close'), 'close');
   main.guard.setUnsaved(1);
   state.quitAfterClose = true;
-  assert.equal(closeReason(state, tab, 'close'), 'quit');
-  assert.equal(closeReason(state, tab, 'switch'), 'switch');
   const advance = () => advanceQuit(state, () => events.push('quit'));
   advance();
   retireWindow(state, tab);

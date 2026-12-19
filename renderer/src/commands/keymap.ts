@@ -1,14 +1,15 @@
+import { windowLocal, mainWindow, inWindow, commandWindow, isTag, useWindow } from '@workspace/ui/window';
 // @state keyboard-chord | Current window and binding set | Next stroke, focus loss, cancellation or binding change | Start a new sequence | Release the timer and candidate bindings on completion | Effective shortcuts and typed prefix
 // @state-input keybindings | A revised binding must not inherit strokes typed for its predecessor
 import { create } from 'zustand';
 import { useEffect } from 'react';
 import { hasMessage, t } from '../i18n';
 import { gestureOf, keyLabel, strokeOf } from '@workspace/input/keys';
-import { useStore } from '../state/store';
+import { useWindowUI } from '../state/store';
 import { useKeys, type Binding, type When } from './keybindings';
 import { takesTargets, type CommandDef, type CommandTargets, type RunOptions } from '../plugin-host/api';
 export { takesTargets };
-import { commandOfOffPlugin, isCommandCapturedInEditor, pluginCommand } from '../plugin-host/registry';
+import { isDetachedCommandAllowed, commandOfOffPlugin, isCommandCapturedInEditor, pluginCommand } from '../plugin-host/registry';
 import { CLOSE_COMMANDS, closeTopDialog, openDialogs } from '@workspace/ui/dialogClose';
 import { useDialog } from '@workspace/ui/dialogState';
 import type { DisabledReason } from '@workspace/ui/disabled';
@@ -53,7 +54,8 @@ export function feedStroke(bindings: readonly Binding[], pending: string, stroke
 }
 
 function bindings(): Binding[] {
-  return useKeys.getState().effective;
+  const all = useKeys.getState().effective;
+  return commandWindow() === mainWindow() ? all : all.filter((b) => isDetachedCommandAllowed(b.command));
 }
 
 /** Whether a key press is a single-stroke binding of a command. */
@@ -69,43 +71,48 @@ export const WHICH_KEY_DELAY_MS = 400;
 export const WHICH_KEY_WAIT_MS = 10_000;
 
 type Chord = Prefix & { phase: 'typing' | 'shown'; timer: number };
-const useChord = create<Chord | null>(() => null);
+const chordFor = windowLocal(() => create<Chord | null>(() => null));
 
 function transition(next: Prefix | null, phase: Chord['phase'] = 'typing') {
-  const prev = useChord.getState();
-  if (prev) window.clearTimeout(prev.timer);
+  const prev = chordFor().getState();
+  if (prev) commandWindow().clearTimeout(prev.timer);
   if (!next) {
-    if (prev) useChord.setState(null, true);
+    if (prev) chordFor().setState(null, true);
     return;
   }
-  const timer = window.setTimeout(cancelChord, phase === 'shown' ? WHICH_KEY_WAIT_MS : CHORD_MS);
-  useChord.setState({ prefix: next.prefix, choices: next.choices, phase, timer }, true);
+  const owner = commandWindow();
+  const timer = owner.setTimeout(() => inWindow(owner, cancelChord), phase === 'shown' ? WHICH_KEY_WAIT_MS : CHORD_MS);
+  chordFor().setState({ prefix: next.prefix, choices: next.choices, phase, timer }, true);
 }
 
 function advance(stroke: string, ctx: KeyContext, candidates?: readonly Binding[]) {
-  const current = useChord.getState();
+  const current = chordFor().getState();
   const step = feedStroke(candidates ?? current?.choices ?? bindings(), current?.prefix ?? '', stroke, ctx);
   transition(step.kind === 'pending' ? step : null, current?.phase);
   return step;
 }
 
 export function pendingChord(): string {
-  const chord = useChord.getState();
+  const chord = chordFor().getState();
   return chord ? keyLabel(chord.prefix) : '';
 }
 
 export function useChordLabel() {
+  const useChord = chordFor(useWindow());
   return useChord((c) => (c ? keyLabel(c.prefix) : ''));
 }
 
 // Without a hint strip the normal timeout applies. Once visible, the strip
 // stays open through later strokes and gives the reader more time.
 export function useChordHints() {
+  const window = useWindow();
+
+  const useChord = chordFor(window);
   const chord = useChord();
   useEffect(() => {
     if (chord?.phase !== 'typing') return;
     const timer = window.setTimeout(() => {
-      if (useChord.getState() === chord) transition(chord, 'shown');
+      if (useChord.getState() === chord) inWindow(window, () => transition(chord, 'shown'));
     }, WHICH_KEY_DELAY_MS);
     return () => window.clearTimeout(timer);
   }, [chord]);
@@ -127,7 +134,7 @@ export interface ChordNext {
 
 /** What can follow the chord typed so far, where it was typed, in the
  * bindings' order; none without a chord. */
-export function chordNext(chord: Prefix | null = useChord.getState()): ChordNext[] {
+export function chordNext(chord: Prefix | null = chordFor().getState()): ChordNext[] {
   if (!chord) return [];
   const prefix = chord.prefix + ' ';
   const out = new Map<string, ChordNext>();
@@ -169,7 +176,7 @@ const modifierKeys = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Al
 /** Requests take the keyboard before the view mounts. The overlay stack
  * releases it as soon as the exit animation begins. */
 export function keyContext(): KeyContext {
-  return useStore.getState().palette || useDialog.getState().current || openDialogs() ? 'dialog' : 'terminal';
+  return useWindowUI.getState().mode || useDialog.getState().current || openDialogs() ? 'dialog' : 'terminal';
 }
 
 /** Where a key pressed in a terminal of the main UI is: a dialog's, when
@@ -204,7 +211,7 @@ export const REPEATING_COMMANDS: ReadonlySet<string> = new Set([
 /** Key handler of the app (panes and the window). Returns true when the key
  * was the app's; the caller cancels it. */
 export function handleKey(ev: KeyboardEvent, ctx: KeyContext = keyContext()): boolean {
-  const prev = useChord.getState();
+  const prev = chordFor().getState();
   if (ev.type !== 'keydown' || modifierKeys.has(ev.key)) return !!prev;
   const stroke = strokeOf(ev);
   if (!stroke) return !!prev;
@@ -240,7 +247,7 @@ export function handleKey(ev: KeyboardEvent, ctx: KeyContext = keyContext()): bo
  * (dialogClose.ts), wherever in the dialog it is pressed, a field
  * included: used in the capture phase, before the dialog's own handlers. */
 export function handleDialogKey(ev: KeyboardEvent): boolean {
-  if (ev.type !== 'keydown' || useChord.getState() || modifierKeys.has(ev.key) || keyContext() !== 'dialog') return false;
+  if (ev.type !== 'keydown' || chordFor().getState() || modifierKeys.has(ev.key) || keyContext() !== 'dialog') return false;
   const stroke = strokeOf(ev);
   if (!stroke || !bindings().some((b) => b.key === stroke && CLOSE_COMMANDS.has(b.command) && applies(b.when, 'terminal'))) return false;
   // Consume Close even while the requested dialog is still loading.
@@ -251,7 +258,7 @@ export function handleDialogKey(ev: KeyboardEvent): boolean {
 }
 
 function passwordField(target: EventTarget | null): boolean {
-  return target instanceof HTMLInputElement && target.type.toLowerCase() === 'password';
+  return isTag(target, 'input') && target.type.toLowerCase() === 'password';
 }
 
 // Global gesture commands own their single strokes. Only their enabled
@@ -260,7 +267,7 @@ export function handleFieldChord(ev: KeyboardEvent, ctx: KeyContext = keyContext
   if (ev.type !== 'keydown' || ev.defaultPrevented || modifierKeys.has(ev.key) || keysRecording() || passwordField(ev.target)) return false;
   const stroke = strokeOf(ev);
   if (!stroke) return false;
-  const current = useChord.getState();
+  const current = chordFor().getState();
   const prefix = (current?.prefix ?? stroke) + ' ';
   const { commands, effective } = useKeys.getState();
   const live = (current?.choices ?? effective).filter(
@@ -300,7 +307,7 @@ const OWN_KEYS = '.monaco-editor, input, textarea, iframe, [contenteditable]';
  * keys (handleEditorKey), and all but Ctrl+B from the settings tab's fields;
  * in the bubble phase every key left elsewhere goes to handleKey. Returns a
  * function that removes them. */
-export function installPageKeys(target: Window = window): () => void {
+export function installPageKeys(target: Window = commandWindow()): () => void {
   const onCaptureKey = (ev: KeyboardEvent) => {
     if (handleDialogKey(ev)) return;
     const el = ev.target as HTMLElement | null;
@@ -322,15 +329,17 @@ export function installPageKeys(target: Window = window): () => void {
     handleKey(ev);
   };
   const off = useKeys.subscribe((next, prev) => {
-    if (next.effective !== prev.effective) cancelChord();
+    if (next.effective !== prev.effective) inWindow(target, cancelChord);
   });
-  target.addEventListener('keydown', onCaptureKey, true);
-  target.addEventListener('keydown', onKey);
+  const capture = (e: KeyboardEvent) => inWindow(target, () => onCaptureKey(e));
+  const bubble = (e: KeyboardEvent) => inWindow(target, () => onKey(e));
+  target.addEventListener('keydown', capture, true);
+  target.addEventListener('keydown', bubble);
   return () => {
     off();
-    cancelChord();
-    target.removeEventListener('keydown', onCaptureKey, true);
-    target.removeEventListener('keydown', onKey);
+    inWindow(target, cancelChord);
+    target.removeEventListener('keydown', capture, true);
+    target.removeEventListener('keydown', bubble);
   };
 }
 
@@ -487,13 +496,14 @@ function invoke(id: string, def: CommandDef | undefined, targets?: CommandTarget
 /** Keep the handler whose label and hold prompt the user saw. Resolving
  * again by name could transfer a confirmation to a replacement plugin. */
 export function bindCommand(id: string, targets?: CommandTargets) {
+  const target = commandWindow();
   const def = commandDef(id, targets);
   const enabled = available(id, def, targets);
   const reason = () => (!enabled && (!targets || takesTargets(def, targets)) ? def?.disabledReason?.(targets) : undefined);
   const builtin = def && builtins.get(id) === def;
   const run = (opts?: RunOptions) => {
     if (!enabled || (builtin && commandDef(id, targets) !== def)) return;
-    invoke(id, def, targets, opts);
+    inWindow(target, () => invoke(id, def, targets, opts));
   };
   return { def, enabled, reason, run };
 }

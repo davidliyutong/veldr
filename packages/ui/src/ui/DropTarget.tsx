@@ -1,3 +1,4 @@
+import { commandWindow, isDomNode, windowLocal } from '../window';
 // Drop targets (docs/features/52-ui-components.md#drops-and-cut-and-paste):
 // one piece every surface takes objects with, so a drop looks and reads
 // the same wherever it lands.
@@ -115,39 +116,38 @@ export function takePastedObjects(
 
 // ---- the hint by the pointer ----
 
-let hintEl: HTMLDivElement | undefined;
-let hintOwner: Element | undefined;
-let hintWatch = false;
+const hints = windowLocal((): { el?: HTMLDivElement; owner?: Element; watching?: boolean } => ({}));
 
 /** How far from the pointer the hint shows (below and right of it, clear
  * of the cursor). */
 export const HINT_OFFSET = { x: 16, y: 20 };
 
-function hintElement(): HTMLDivElement {
-  if (hintEl?.isConnected) return hintEl;
-  hintEl = document.createElement('div');
+function hintElement(target: Window): HTMLDivElement {
+  const state = hints(target);
+  if (state.el?.isConnected) return state.el;
+  const hintEl = (state.el = target.document.createElement('div'));
   hintEl.className = 'ui-drop-hint';
   hintEl.setAttribute('role', 'status');
   hintEl.setAttribute('aria-live', 'polite');
   hintEl.dataset.float = '';
   hintEl.hidden = true;
-  document.body.append(hintEl);
-  if (!hintWatch) {
-    hintWatch = true;
+  target.document.body.append(hintEl);
+  if (!state.watching) {
+    state.watching = true;
     // Off its target (to one that does not take the drag, which never
     // hears it), out of the window, or over: the hint goes.
-    window.addEventListener(
+    target.addEventListener(
       'dragover',
       (ev) => {
-        if (hintOwner && !(ev.target instanceof Node && hintOwner.contains(ev.target))) hideDropHint();
+        if (state.owner && !(isDomNode(ev.target) && state.owner.contains(ev.target))) hideHint(target);
       },
       true,
     );
-    const hide = () => hideDropHint();
-    window.addEventListener('drop', hide, true);
-    window.addEventListener('dragend', hide, true);
-    document.addEventListener('dragleave', (ev) => {
-      if (!ev.relatedTarget) hideDropHint();
+    const hide = () => hideHint(target);
+    target.addEventListener('drop', hide, true);
+    target.addEventListener('dragend', hide, true);
+    target.document.addEventListener('dragleave', (ev) => {
+      if (!ev.relatedTarget) hideHint(target);
     });
   }
   return hintEl;
@@ -157,9 +157,10 @@ function hintElement(): HTMLDivElement {
  * corner there, as a pointer drag places it under its ghost), until
  * hideDropHint or, with an owner, the drag leaves the owner. */
 export function showDropHint(text: string, x: number, y: number, o: { refused?: boolean; owner?: Element; at?: boolean } = {}) {
-  if (typeof document === 'undefined') return;
-  const el = hintElement();
-  hintOwner = o.owner;
+  const target = o.owner?.ownerDocument.defaultView ?? commandWindow();
+  if (!target?.document) return;
+  const el = hintElement(target);
+  hints(target).owner = o.owner;
   if (el.textContent !== text) el.textContent = text;
   el.dataset.tone = o.refused ? 'refuse' : 'accept';
   el.hidden = false;
@@ -169,17 +170,22 @@ export function showDropHint(text: string, x: number, y: number, o: { refused?: 
   // near the bottom.
   const w = el.offsetWidth;
   const h = el.offsetHeight;
-  if (left + w > window.innerWidth - 4) left = Math.max(4, (o.at ? x : x - HINT_OFFSET.x) - w);
-  if (top + h > window.innerHeight - 4) top = Math.max(4, y - h - (o.at ? 0 : 8));
+  if (left + w > target.innerWidth - 4) left = Math.max(4, (o.at ? x : x - HINT_OFFSET.x) - w);
+  if (top + h > target.innerHeight - 4) top = Math.max(4, y - h - (o.at ? 0 : 8));
   el.style.transform = `translate(${Math.round(left)}px, ${Math.round(top)}px)`;
 }
 
 /** Hides the hint (only owner's, when given). */
 export function hideDropHint(owner?: Element) {
-  if (!hintEl || (owner && hintOwner && owner !== hintOwner)) return;
+  hideHint(owner?.ownerDocument.defaultView ?? commandWindow(), owner);
+}
+function hideHint(target: Window, owner?: Element) {
+  const state = hints(target);
+  const hintEl = state.el;
+  if (!hintEl || (owner && state.owner && owner !== state.owner)) return;
   hintEl.hidden = true;
   hintEl.textContent = '';
-  hintOwner = undefined;
+  state.owner = undefined;
 }
 
 // ---- the target ----

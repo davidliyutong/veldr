@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // The hub's event channel (/ws): machines, agent states, settings,
 // keybindings and plugin events. Terminals use their own protocol
 // (@workspace/terminal/connection).
@@ -78,7 +79,7 @@ class Conn {
   // and mobile push suppression preference carried on /ws heartbeats.
   private lastInput = Date.now();
   private lastActiveSent = -Infinity;
-  private focused = typeof document === 'undefined' ? true : document.hasFocus();
+  private focused = typeof commandWindow()?.document === 'undefined' ? true : commandWindow()?.document.hasFocus();
   private screenLocked = false;
   private mobilePolicy: MobilePushPolicy = 'suppress_when_desktop_active';
   private connectedOnce = false;
@@ -148,7 +149,7 @@ class Conn {
 
   private scheduleFlush() {
     if (this.flushRaf !== undefined || this.flushTimer !== undefined) return;
-    const hidden = typeof document !== 'undefined' && document.hidden;
+    const hidden = typeof commandWindow()?.document !== 'undefined' && commandWindow()?.document.hidden;
     if (!hidden && typeof requestAnimationFrame === 'function') {
       this.flushRaf = requestAnimationFrame(() => this.flushIncoming());
       // Fallback if the page hides before the next animation frame fires.

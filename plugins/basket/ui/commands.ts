@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // The commands of Hand to Agent and the basket (backend/kernel/config/
 // keybindings: agent.handTo, basket.*). Hand to Agent and Add to Basket act
 // on the objects a menu or a selection gives them, of the kinds an agent
@@ -29,8 +30,8 @@ const because = (key: MessageKey): DisabledReason => ({ text: t(key) });
 /** The text selected in the page (a transcript's, a preview's), outside
  * fields, as the objects a key's Hand to Agent and Add to Basket act on. */
 export function pageSelection(): ObjectRef[] | undefined {
-  if (typeof document === 'undefined') return undefined;
-  const hit = selectionWithin(document.body);
+  if (typeof commandWindow()?.document === 'undefined') return undefined;
+  const hit = selectionWithin(commandWindow()?.document.body);
   if (!hit) return undefined;
   return [{ kind: 'textSelection', m: actions.focusedContext()?.m ?? useStore.getState().machineId ?? '', text: hit.text }];
 }

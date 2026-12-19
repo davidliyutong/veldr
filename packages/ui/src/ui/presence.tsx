@@ -1,3 +1,4 @@
+import { commandWindow } from '../window';
 // Exit animations, then unmount: an overlay that closes stays mounted with
 // data-state="closed" while its exit plays, then goes; one that opens mounts
 // with data-state="open" (ui.css draws both). The exit lasts what the
@@ -22,7 +23,9 @@ export function parseDuration(value: string): number {
 }
 
 /** How long an overlay's exit lasts now, in milliseconds. */
-export function exitDuration(doc: Document | undefined = typeof document === 'undefined' ? undefined : document): number {
+export function exitDuration(
+  doc: Document | undefined = typeof commandWindow()?.document === 'undefined' ? undefined : commandWindow()?.document,
+): number {
   const root = doc?.documentElement;
   const view = doc?.defaultView;
   if (!root || !view || root.dataset.motion === 'reduced') return 0;

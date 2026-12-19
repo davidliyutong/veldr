@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // A folder of a machine typed, the same wherever one is (a workspace's
 // folder, the search's scope, the folder a file is saved in): "~" is the
 // home; the folders that complete what is typed are offered under the field
@@ -57,6 +58,8 @@ export interface FolderCheck {
  * automatically when a missing folder's parent directory changes or the window
  * regains focus (e.g. after running `mkdir -p` in a terminal). */
 export function useFolderCheck(m: string, value: string): FolderCheck | undefined {
+  const window = useWindow();
+
   const home = useStore((s) => s.machines[m]?.info?.home ?? '');
   const typed = typedFolder(value);
   const [check, setCheck] = useState<FolderCheck>();
@@ -164,6 +167,8 @@ export function PathInput({
   onForgetRecent,
   ...rest
 }: PathInputProps) {
+  const window = useWindow();
+
   const [dirs, setDirs] = useState<string[]>([]);
   // Typed in since it was shown: the folders used before are filtered.
   const [edited, setEdited] = useState(false);

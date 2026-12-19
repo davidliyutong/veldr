@@ -11,6 +11,7 @@
 // than MAX_KEPT_DRAFT_CHARS stays in memory only), goes when it is sent or
 // emptied and after DRAFT_RETENTION_MS without an edit, and with the
 // client's scope (a hub removed on the phone).
+import { mainWindow } from '@workspace/client-core/window';
 import { APP_SLUG } from '@workspace/client-core/brand';
 import { browserStorage } from '@workspace/client-core/preferences';
 import { clientScope, inClientScope, onForgetClientScope } from '@workspace/client-core/clientScope';
@@ -915,10 +916,8 @@ function hydrateKept() {
       keptIndexAreaLen = len ?? -1;
     }
   }
-  if (typeof window !== 'undefined') {
-    window.addEventListener('pagehide', flushKept);
-    window.addEventListener('storage', onStorageEvent);
-  }
+  mainWindow()?.addEventListener('pagehide', flushKept);
+  mainWindow()?.addEventListener('storage', onStorageEvent);
   openDraftChannel();
 }
 
@@ -1496,10 +1495,8 @@ export function clearDrafts() {
       }
     }
   }
-  if (typeof window !== 'undefined') {
-    window.removeEventListener('pagehide', flushKept);
-    window.removeEventListener('storage', onStorageEvent);
-  }
+  mainWindow()?.removeEventListener('pagehide', flushKept);
+  mainWindow()?.removeEventListener('storage', onStorageEvent);
   hydrated = false;
   if (draftBc) {
     try {

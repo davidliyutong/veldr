@@ -84,7 +84,7 @@ test('the page gets its channels and the desktopShell bridge, with these functio
 test('window materials follow the system', () => {
   assert.deepEqual(desktopShellFor('darwin', false, '15.5.0').materials, ['glass']);
   assert.deepEqual(desktopShellFor('win32', false, '10.0.22621').materials, ['glass']);
-  assert.deepEqual(desktopShellFor('win32', true, '10.0.26100').materials, ['glass']);
+  assert.deepEqual(desktopShellFor('win32', false, '10.0.26100').windows!.auxiliary!('win').materials, ['glass']);
   assert.deepEqual(desktopShellFor('win32', false, '10.0.19045').materials, []);
   assert.deepEqual(desktopShellFor('linux', false, '6.8.0').materials, []);
   assert.ok(Object.isFrozen(desktopShellFor('darwin').materials));
@@ -230,12 +230,11 @@ test('detached tab windows bridge exposes only per-window methods and validates 
     'plugin',
     'profiles',
     'setDisabledCommands',
-    'setUnsaved',
     'vscode',
     'windows',
   ];
   for (const platform of ['darwin', 'linux', 'win32']) {
-    const det = desktopShellFor(platform, true);
+    const det = desktopShellFor(platform).windows!.auxiliary!('child');
     assert.equal(det.detached, true);
     assert.deepEqual(Object.keys(det).sort(), expectedDetached);
     assert.equal('deletePartition' in det.profiles!, false, 'detached windows cannot delete profile partitions');
@@ -251,10 +250,10 @@ test('detached tab windows bridge exposes only per-window methods and validates 
   }
   invoked.length = 0;
   sent.length = 0;
-  answers.set(channels.windowOpenTab, true);
+  answers.set(channels.windowOpenTab, 'token');
   answers.set(channels.windowIsOverMain, true);
-  assert.equal(await shell.windows!.openTab({ m: '', pane: 't1' }), false);
-  assert.equal(await shell.windows!.openTab({ m: 'local', pane: 't1', x: 50, y: 60 }), true);
+  assert.equal(await shell.windows!.openTab!({ m: '', pane: 't1' }), '');
+  assert.equal(await shell.windows!.openTab!({ m: 'local', pane: 't1', x: 50, y: 60 }), 'token');
   answers.set(channels.windowDock, true);
   assert.equal(await shell.windows!.dock(), true);
   assert.equal(await shell.windows!.isOverMain(NaN, 10), false);
@@ -548,7 +547,7 @@ test('remote mode omits local-only preload APIs and blocks pathForFile while kee
   const file = new File([], 'local-file.txt');
   onDisk.set(file, '/Users/u/local-file.txt');
   assert.equal(remoteMac.pathForFile(file), '');
-  assert.equal(desktopShellFor('darwin', true, '15.5.0', 'remote').pathForFile(file), '');
+  assert.equal(desktopShellFor('darwin', false, '15.5.0', 'remote').windows!.auxiliary!('child').pathForFile(file), '');
   assert.equal(desktopShellFor('darwin', false, '15.5.0', 'local').pathForFile(file), '/Users/u/local-file.txt');
 });
 
@@ -682,7 +681,7 @@ test('Step 2 native browser, profiles, and isolated VS Code preload bridges vali
 });
 
 test('windows.onPresence queries current state and validates shell presence snapshots in local and remote modes', () => {
-  for (const s of [desktopShellFor('darwin', false, '15.5.0', 'local'), desktopShellFor('darwin', true, '15.5.0', 'remote')]) {
+  for (const s of [desktopShellFor('darwin', false, '15.5.0', 'local'), desktopShellFor('darwin', false, '15.5.0', 'remote')]) {
     sent.length = 0;
     const states: unknown[] = [];
     const off = s.windows!.onPresence!((st) => states.push(st));
@@ -710,7 +709,7 @@ test('desktopShell exposes generic plugin(id) bridge without hardcoded inspectio
   assert.equal(shell.plugin!('unknown'), undefined);
   assert.equal(shell.plugin!('constructor'), undefined);
   // Inspection is main-window only: detached windows get undefined.
-  assert.equal(desktopShellFor('darwin', true).plugin!('inspection'), undefined);
+  assert.equal(desktopShellFor('darwin').windows!.auxiliary!('child').plugin!('inspection'), undefined);
   assert.ok(desktopShellFor('darwin', false, '15.5.0', 'remote').plugin!('inspection'));
 
   invoked.length = 0;
@@ -758,4 +757,30 @@ test('desktopShell exposes generic plugin(id) bridge without hardcoded inspectio
   assert.equal(desktopShellFor('linux', false, '6.8.0', 'local', { maconly: macLocal }).plugin!('maconly'), undefined);
   invoked.length = 0;
   sent.length = 0;
+});
+
+test('the opener routes commands and close replies to one child and forgets an answered request', async () => {
+  const child = shell.windows!.auxiliary!('abc');
+  const other = shell.windows!.auxiliary!('def');
+  const commands: string[] = [];
+  const offs = [
+    child.onCommand((c) => commands.push(c)),
+    other.onCommand(() => assert.fail()),
+    shell.onCommand(() => assert.fail()),
+    child.onCloseRequest(() => child.answerClose('stay')),
+    other.onCloseRequest(() => assert.fail()),
+  ];
+  try {
+    sent.length = invoked.length = 0;
+    receive(channels.command, 'tab.close', [], 'detached:abc');
+    assert.deepEqual(commands, ['tab.close']);
+    receive(channels.closeRequest, 'close', [], 'detached:abc', 'once');
+    assert.equal('setUnsaved' in child, false);
+    assert.equal(child.windows?.openTab, undefined);
+    assert.deepEqual(sent, [{ channel: channels.closeAnswer, value: 'stay', extra: [{ id: 'detached:abc', request: 'once' }] }]);
+    await child.windows!.dock();
+    assert.deepEqual(invoked, [{ channel: channels.windowDock, args: [undefined, { id: 'detached:abc', request: undefined }] }]);
+  } finally {
+    for (const off of offs) off();
+  }
 });

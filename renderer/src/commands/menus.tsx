@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Context menus of pane headers (also their "more" button), tabs,
 // workspaces and the terminals' text, and of several tabs or workspaces
 // selected together (workbench/multiSelect.ts). Machines supplies its own menus.
@@ -54,7 +55,7 @@ import { t } from '../i18n';
 import { commandEnabled, keyHint } from './keymap';
 import { resolvePath, safeUrl, type LinkContext } from '@workspace/terminal/links';
 import { openLink } from '../terminal/openLink';
-import { useStore } from '../state/store';
+import { useWindowUI, useStore } from '../state/store';
 import { because, unless } from './menuDisabled';
 import { programEntries } from '../terminal/programs';
 import { copyWithFeedback } from '@workspace/ui/toast';
@@ -126,7 +127,7 @@ function copyPlace(place: FileRef | DirRef): MenuItem {
  * preview's file), splitting it (a new terminal in its directory), showing
  * it alone, moving it to another workspace, a terminal's folder in VS Code, closing it. */
 export function paneMenu(m: string, pane: string): MenuEntry[] {
-  const s = useStore.getState();
+  const s = useWindowUI.getState();
   const layout = terms.layout(m);
   const leaf = layout ? L.findLeaf(layout, pane) : null;
   const zoomed = s.zoomed?.m === m && s.zoomed.pane === pane;
@@ -158,7 +159,7 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
   });
   const close = paneCloseItem(m, pane);
   const adapted = leaf ? leafView(leaf) : undefined;
-  if (adapted) {
+  if (leaf && adapted) {
     const own = viewEntries(m, leaf);
     const toSidebar: MenuEntry[] = panelOfView(adapted)
       ? [{ label: t('plugins.moveToSidebar'), icon: <PanelRight />, run: () => void moveToSidebar(m, pane, adapted) }, 'sep']
@@ -174,7 +175,12 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
     } else if (place && !own.some((entry) => entry !== 'sep' && entry.label === t('menu.copyPath'))) {
       copyItem.push(copyPlace(place), 'sep');
     }
-    return [...own, ...toSidebar, ...copyItem, ...arrange, 'sep', close];
+    const valid = () => {
+      const live = terms.layout(m);
+      const now = live && L.findLeaf(live, pane);
+      return L.samePane(leaf, now);
+    };
+    return ownedMenu([...own, ...toSidebar, ...copyItem, ...arrange, 'sep', close], valid);
   }
   if (leaf && L.isPreviewLeaf(leaf)) {
     const path = leaf.preview.path;
@@ -737,13 +743,13 @@ function workspacePlaceEntries(m: string, w: L.Workspace | undefined): MenuEntry
  * button is not drawn, else in the middle of the window when the header is
  * not either. */
 export function openPaneMenu(m: string, pane: string) {
-  const header = document.querySelector(`.pane-header[data-m="${CSS.escape(m)}"][data-pane="${CSS.escape(pane)}"]`);
+  const header = commandWindow()?.document.querySelector(`.pane-header[data-m="${CSS.escape(m)}"][data-pane="${CSS.escape(pane)}"]`);
   const drawn = (el: Element | null | undefined): el is Element => !!el && el.getBoundingClientRect().width > 0;
   const more = header?.querySelector('[data-action-more]');
   const at = drawn(more) ? more : drawn(header) ? header : undefined;
   if (at) return openMenuAt(at, paneMenu(m, pane));
   openMenu(
-    { clientX: window.innerWidth / 2, clientY: window.innerHeight / 3, preventDefault() {}, stopPropagation() {} },
+    { clientX: commandWindow().innerWidth / 2, clientY: commandWindow().innerHeight / 3, preventDefault() {}, stopPropagation() {} },
     paneMenu(m, pane),
   );
 }

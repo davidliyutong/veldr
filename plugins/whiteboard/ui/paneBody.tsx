@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // Whiteboard tab pane ({view: {id, plugin: 'whiteboard', kind: 'board', boardId}}):
 // a view of the window's connection to the board's live session on the hub
 // (board.ts), shared by every pane of the window that shows the board. Each
@@ -82,19 +83,22 @@ const EMPTY_SNAPSHOT: BoardSnapshot = Object.freeze<BoardSnapshot>({ status: { k
 const NOOP_UNSUB = () => {};
 
 /** Whether this window has the focus and is visible. */
-function windowFocused(): boolean {
-  return document.visibilityState === 'visible' && document.hasFocus();
-}
-
-function onWindowFocus(fn: () => void): () => void {
-  window.addEventListener('focus', fn);
-  window.addEventListener('blur', fn);
-  document.addEventListener('visibilitychange', fn);
-  return () => {
-    window.removeEventListener('focus', fn);
-    window.removeEventListener('blur', fn);
-    document.removeEventListener('visibilitychange', fn);
-  };
+function useWindowFocus() {
+  const owner = useWindow();
+  const subscribe = useCallback(
+    (fn: () => void) => {
+      owner.addEventListener('focus', fn);
+      owner.addEventListener('blur', fn);
+      owner.document.addEventListener('visibilitychange', fn);
+      return () => {
+        owner.removeEventListener('focus', fn);
+        owner.removeEventListener('blur', fn);
+        owner.document.removeEventListener('visibilitychange', fn);
+      };
+    },
+    [owner],
+  );
+  return useSyncExternalStore(subscribe, () => owner.document.visibilityState === 'visible' && owner.document.hasFocus());
 }
 
 /** The names of the hub's paired devices, read once per window. */
@@ -208,7 +212,7 @@ function BoardPaneView({ m, pane, view, focused, shown, user }: PaneViewProps & 
 
   // Moving the focus off the board (another pane, tab, window or app)
   // lets go of drawing (board.ts).
-  const inWindowFocus = useSyncExternalStore(onWindowFocus, windowFocused);
+  const inWindowFocus = useWindowFocus();
   const inFocus = focused && shown !== false && inWindowFocus;
   useEffect(() => {
     board?.setFocused(inFocus);

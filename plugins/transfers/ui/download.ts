@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Downloading files and directories of a machine into the browser
 // (docs/features/06-quick-look-and-files.md): from a pane's menu (a path
 // under the pointer, or entries chosen in the pane's directory) and from
@@ -190,11 +191,11 @@ export function startDownload(m: string, paths: string[]): string | undefined {
   list.add([x]);
   // Before the request, so that the hub reports it to this page.
   conn.send({ t: 'download.watch', ids: [id] });
-  const a = document.createElement('a');
+  const a = commandWindow()?.document.createElement('a');
   a.href = `${downloadUrl(m, paths)}&dl=${id}`;
   a.download = '';
   a.style.display = 'none';
-  document.body.appendChild(a);
+  commandWindow()?.document.body.appendChild(a);
   a.click();
   a.remove();
   return id;

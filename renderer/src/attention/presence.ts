@@ -1,3 +1,4 @@
+import { followWindows } from '@workspace/ui/window';
 // Desktop human-presence reporter: combines DOM input/focus/blur events,
 // Electron shell window/subview/OS lock-screen snapshots, and the user's
 // `notifications.mobileWhenDesktop` preference onto the `/ws` event channel.
@@ -41,12 +42,21 @@ export function initDesktopPresence(opts: InitPresenceOptions = {}): () => void 
     }
   };
 
-  for (const ev of ['pointerdown', 'keydown'] as const) {
-    window.addEventListener(ev, onInput, { capture: true, passive: true });
-  }
-  window.addEventListener('focus', onFocus);
-  window.addEventListener('blur', onBlur);
+  const stopWindows = followWindows((owner) => {
+    for (const ev of ['pointerdown', 'keydown'] as const) {
+      owner.addEventListener(ev, onInput, { capture: true, passive: true });
+    }
+    owner.addEventListener('focus', onFocus);
+    owner.addEventListener('blur', onBlur);
 
+    return () => {
+      for (const ev of ['pointerdown', 'keydown'] as const) {
+        owner.removeEventListener(ev, onInput, { capture: true });
+      }
+      owner.removeEventListener('focus', onFocus);
+      owner.removeEventListener('blur', onBlur);
+    };
+  });
   const offHost = windowPort.onPresence((snap) => {
     conn.reportPresence({
       idleMs: snap.idleMs,
@@ -59,10 +69,6 @@ export function initDesktopPresence(opts: InitPresenceOptions = {}): () => void 
   return () => {
     offPrefs();
     offHost();
-    for (const ev of ['pointerdown', 'keydown'] as const) {
-      window.removeEventListener(ev, onInput, { capture: true });
-    }
-    window.removeEventListener('focus', onFocus);
-    window.removeEventListener('blur', onBlur);
+    stopWindows();
   };
 }

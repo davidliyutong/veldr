@@ -11,7 +11,7 @@ import { serveRemoteHub, windowChannelHead } from '../protocol';
 import { RemoteWindowRouter } from '../remoteRouter';
 import { DEFAULT_LOCAL_HUB_ID } from '../vscodeHost';
 import { appContextMenu } from './contextMenu';
-import type { MainState } from './state';
+import { channelSender, type MainState } from './state';
 
 export function openExternal(url: string): void {
   if (isExternal(url)) void shell.openExternal(url).catch(console.error);
@@ -84,10 +84,21 @@ export function installWebContentsGuard(state: MainState): void {
     contents.on('will-redirect', (event, url, _inPlace, isMainFrame) => {
       if (isMainFrame && !isInternal(url, info.origin)) event.preventDefault();
     });
-    contents.setWindowOpenHandler(({ url }) => {
+    contents.on('did-create-window', (win, { url, frameName }) => {
+      if (url === 'about:blank') {
+        state.auxiliary.finish(frameName, contents, state.mainHubId, win);
+      } else if (isInternal(url, info.origin)) state.programs.set(win.webContents, info.origin);
+      else win.destroy();
+    });
+    contents.setWindowOpenHandler(({ url, frameName }) => {
+      if (url === 'about:blank') {
+        const options = state.mainWindow?.webContents === contents && state.auxiliary.begin(frameName, contents, state.mainHubId);
+        return options ? { action: 'allow', outlivesOpener: false, overrideBrowserWindowOptions: options } : { action: 'deny' };
+      }
       // The app's other windows (program windows, standalone windows): its
       // session, and the channels to the hub in each frame.
       if (isInternal(url, info.origin)) {
+        if (contents !== state.mainWindow?.webContents && !state.programs.has(contents)) return { action: 'deny' };
         const remote = parseRemoteHubOrigin(info.origin);
         if (remote && !state.remoteHubs?.store.connectionRecord(remote.hubId)) return { action: 'deny' };
         return {
@@ -107,12 +118,15 @@ export function registerOpenChannelIpc(state: MainState): void {
   ipcMain.on(channels.openChannel, (event, id: unknown, path: unknown, protocols: unknown) => {
     const frame = event.senderFrame;
     if (!frame || !isChannelId(id)) return;
+    const sender = channelSender(state, event.sender, frame);
+    if (!sender) return;
+    const code = sender === 'vscode';
     const { port1, port2 } = new MessageChannelMain();
-    const appHead = channelHead(frame.origin, path, protocols);
+    const appHead = !code && channelHead(frame.origin, path, protocols);
     if (appHead && state.hub) {
       void state.hub.connect(appHead, port1);
     } else {
-      const remoteParsed = parseRemoteHubOrigin(frame.origin);
+      const remoteParsed = !code && parseRemoteHubOrigin(frame.origin);
       if (remoteParsed) {
         const remoteOrigin = remoteHubOrigin(remoteParsed.hubId);
         const remoteHead = windowChannelHead(frame.origin, remoteOrigin, path, protocols);
@@ -122,7 +136,7 @@ export function registerOpenChannelIpc(state: MainState): void {
         if (remoteHead && router) void router.connectChannel(remoteHead, port1);
         else refuseChannel(electronPort(port1), 'refused');
       } else {
-        const codeResolved = state.vscodeHost?.resolveChannelHead(frame.origin, path, protocols);
+        const codeResolved = code && state.vscodeHost?.resolveChannelHead(frame.origin, path, protocols);
         if (codeResolved && codeResolved.hubId === DEFAULT_LOCAL_HUB_ID && state.hub) {
           void state.hub.connect(codeResolved.head, port1);
         } else if (codeResolved) {

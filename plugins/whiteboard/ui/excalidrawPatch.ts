@@ -81,3 +81,20 @@ export function withLocaleStrings(code: string, extra: LocaleStrings): string | 
   const end = clause.index + clause[0].length;
   return `${code.slice(0, end)}\n${added}\n${code.slice(end)}`;
 }
+
+// The canvas receives pointerdown, then Excalidraw listens globally for
+// the rest of the gesture. The main page never sees a portal's pointerup.
+export function withCanvasGestures(code: string): string | undefined {
+  const start = code.indexOf('this.onPointerMoveFromPointerDownHandler(');
+  const cleanup = code.indexOf('this.missingPointerEventCleanupEmitter.clear()', start);
+  const end = code.indexOf('.eventListeners.onKeyUp', cleanup);
+  if (start < 0 || cleanup < 0 || end < 0) return;
+  const events = /\bwindow\.(add|remove)EventListener\(/g;
+  const body = code.slice(start, end);
+  const target = /\b([\w$]+(?:\.target)?) instanceof HTMLElement\b/g;
+  if (body.match(events)?.length !== 20 || body.match(target)?.length !== 2) return;
+  const gestures = body
+    .replace(events, 'this.interactiveCanvas.ownerDocument.defaultView.$1EventListener(')
+    .replace(target, '($1?.nodeType===1 && $1.namespaceURI==="http://www.w3.org/1999/xhtml")');
+  return code.slice(0, start) + gestures + code.slice(end);
+}

@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // The Git panel's Remotes tab: the repository's remotes with their URLs,
 // to fetch from, pull from and push to; the empty space's menu fetches
 // them all.
@@ -65,6 +66,9 @@ export function Remotes({
   branch?: string;
   upstream?: string;
 }) {
+  const window = useWindow();
+  const document = window?.document;
+
   const remotes = info?.remotes ?? [];
   const only = (remote: string): RepoInfo => ({ ...info!, remotes: [remote] });
   const fetchFrom = (remote: string) => void runGit(m, root, 'fetch', { remote, prune: true });

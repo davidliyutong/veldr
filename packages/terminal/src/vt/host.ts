@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/client-core/window';
 // What a terminal's pane (vt/pane.ts) asks of the client it runs in beyond
 // its stream and its options (PaneOptions): the terminal's context menu,
 // opening a link the pointer clicks with ⌘/Ctrl, and what programs'
@@ -67,5 +68,5 @@ export function openVtLink(link: VtLink, ctx: LinkContext): void {
   if (vtHost.openLink) return vtHost.openLink(link, ctx);
   if (link.kind !== 'url') return;
   const url = safeWebUrl(link.text);
-  if (url !== undefined) window.open(url, '_blank', 'noopener,noreferrer');
+  if (url !== undefined) mainWindow().open(url, '_blank', 'noopener,noreferrer');
 }

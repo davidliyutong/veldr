@@ -1,3 +1,4 @@
+import { mainWindow } from './window';
 // @state system-appearance | Browser window | Media query change | Read current preferences on attachment | Unsubscribe on disposal | Operating system display preferences
 import { t } from './i18n/kit';
 import { accentAttribute } from './themes';
@@ -14,7 +15,7 @@ export function themeOptions(): { value: ThemeChoice; label: string }[] {
   return THEME_CHOICES.map((value) => ({ value, label: themeChoiceLabel(value) }));
 }
 
-export function applyThemeAttributes(kind: ThemeKind, colorTheme?: string, doc: Document = document) {
+export function applyThemeAttributes(kind: ThemeKind, colorTheme?: string, doc: Document = mainWindow()?.document) {
   const root = doc.documentElement;
   root.dataset.theme = kind;
   const accent = accentAttribute(colorTheme);
@@ -49,7 +50,7 @@ export function resolveTheme(choice: ThemeChoice, systemDark = systemAppearance(
   return choice === 'system' ? (systemDark ? 'dark' : 'light') : choice;
 }
 
-export function applySystemAccess(moreContrast: boolean, reducedMotion: boolean, doc: Document = document) {
+export function applySystemAccess(moreContrast: boolean, reducedMotion: boolean, doc: Document = mainWindow()?.document) {
   const root = doc.documentElement;
   if (moreContrast) root.dataset.contrast = 'high';
   else delete root.dataset.contrast;

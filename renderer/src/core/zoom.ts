@@ -1,3 +1,4 @@
+import { isDomElement, commandWindow } from '@workspace/ui/window';
 // The desktop app's zoom: the setting window.zoom (percent) is the one place
 // it is kept, and the app's shell zooms its windows to it whenever it changes
 // (desktop/src/main.ts), as it applies the theme. The commands (View › Zoom
@@ -111,7 +112,7 @@ function pinchStep(el: Element, ev: WheelEvent): 1 | -1 | 0 {
 export function onPinchWheel(ev: WheelEvent): boolean {
   if (!ev.ctrlKey || ev.metaKey || ev.altKey) return false;
   ev.preventDefault();
-  const el = ev.target instanceof Element ? ev.target.closest('[data-pane-zoom]') : null;
+  const el = isDomElement(ev.target) ? ev.target.closest('[data-pane-zoom]') : null;
   const zoom = el ? zooms.get(el)?.current : undefined;
   if (!el || !zoom) return true;
   ev.stopPropagation();
@@ -126,7 +127,7 @@ const followed = new Map<Window, { count: number; off(): void }>();
 
 /** Follows a window's pinches, before panes, editors and lists get their
  * wheel events, while called more often than its stop. */
-export function followPinch(win: Window | null = typeof window === 'undefined' ? null : window): () => void {
+export function followPinch(win: Window | null = typeof commandWindow() === 'undefined' ? null : commandWindow()): () => void {
   if (!win) return () => {};
   const had = followed.get(win);
   if (had) had.count++;

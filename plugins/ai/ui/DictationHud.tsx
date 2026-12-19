@@ -1,3 +1,4 @@
+import { isDomElement, useWindow } from '@workspace/ui/window';
 // The floating dictation HUD of a session (dictation.ts), one compact panel
 // by its target (above a chat composer, at the bottom of a terminal's pane,
 // at an editor's cursor; the bottom of the workspace without one), drawn
@@ -137,6 +138,9 @@ const DictationMeter = memo(function DictationMeter() {
 });
 
 export function DictationHud() {
+  const window = useWindow();
+  const document = window?.document;
+
   const lifecycle = useDictation(lifecycleOf);
   const { phase } = lifecycle;
   const target = useDictation((s) => s.target);
@@ -221,7 +225,7 @@ export function DictationHud() {
   useEffect(() => {
     if (!isDictationLive(phase)) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || (e.target instanceof Element && e.target.closest('.picker'))) return;
+      if (e.isComposing || (isDomElement(e.target) && e.target.closest('.picker'))) return;
       if (e.key !== 'Enter' || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
       e.preventDefault();
       e.stopPropagation();

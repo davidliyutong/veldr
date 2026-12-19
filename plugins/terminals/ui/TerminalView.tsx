@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // One terminal of a machine on screen: a canvas the terminal emulator's
 // renderer draws (vt/pane.ts), and what goes over it: find, a formula under
 // the pointer, what a drop does (the kit's drop target: files and folders
@@ -164,6 +165,9 @@ function RecoveryNotice({ m, terminal }: Pick<Props, 'm' | 'terminal'>) {
 }
 
 const TerminalSurface = memo(function TerminalSurface({ m, terminal, focused, onActivate, shown = true }: Props) {
+  const window = useWindow();
+  const document = window?.document;
+
   const hostRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollbarRef = useRef<HTMLDivElement>(null);

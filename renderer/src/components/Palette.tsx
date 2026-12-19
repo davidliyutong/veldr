@@ -1,3 +1,4 @@
+import { inWindow, mainWindow, useWindow } from '@workspace/ui/window';
 // The command palette (⌘K) and the workspaces' (workspace.switch): a field
 // over the kit's list of options (ui/OptionList.tsx, the dropdowns' rows,
 // matching and keys), listing what paletteItems.ts gives when it opens. A
@@ -16,7 +17,7 @@
 // the window, centered, and takes the keyboard.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { History, X } from 'lucide-react';
-import { useStore } from '../state/store';
+import { useWindowUI } from '../state/store';
 import { t } from '../i18n';
 import { notePaletteRun, paletteItems, paletteTargets, targetedItems, type PaletteEntry, type PaletteMode } from '../commands/paletteItems';
 import { useSize } from '../core/sizes';
@@ -32,15 +33,16 @@ export { matchScore } from '@workspace/ui/match';
 export { agentStartItems } from '../commands/paletteItems';
 
 export function Palette() {
-  const mode = useStore((s) => s.palette);
+  const mode = useWindowUI((s) => s.mode);
   return <Presence value={mode}>{(m) => <PaletteView mode={m} />}</Presence>;
 }
 
 function PaletteView({ mode }: { mode: PaletteMode }) {
-  const setPalette = useStore((s) => s.setPalette);
-  const close = () => setPalette(undefined);
+  const window = useWindow();
+
+  const close = () => useWindowUI.forWindow(window).setState({ mode: undefined });
   // The objects selected when it opened, which its commands act on.
-  const [targets, setTargets] = useState(() => (mode === 'commands' ? paletteTargets() : undefined));
+  const [targets, setTargets] = useState(() => (mode === 'commands' && window === mainWindow() ? paletteTargets() : undefined));
   const [q, setQ] = useState('');
   // The keyboard's item, by its id; the first that can run while none is.
   const [activeId, setActiveId] = useState<string>();
@@ -50,7 +52,7 @@ function PaletteView({ mode }: { mode: PaletteMode }) {
     setShown(mode);
     setQ('');
     setActiveId(undefined);
-    setTargets(mode === 'commands' ? paletteTargets() : undefined);
+    setTargets(mode === 'commands' && window === mainWindow() ? paletteTargets() : undefined);
   }
   const inputRef = useRef<HTMLInputElement>(null);
   const reveal = useRef(false);
@@ -64,7 +66,10 @@ function PaletteView({ mode }: { mode: PaletteMode }) {
   }, []);
 
   // What it lists, read when it opens (paletteItems.ts).
-  const items = useMemo<PaletteEntry[]>(() => (targets ? targetedItems(targets) : paletteItems(mode)), [mode, targets]);
+  const items = useMemo<PaletteEntry[]>(
+    () => inWindow(window, () => (targets ? targetedItems(targets) : paletteItems(mode))),
+    [mode, targets, window],
+  );
   const byId = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
   const rows = useMemo(
     () =>
@@ -101,7 +106,7 @@ function PaletteView({ mode }: { mode: PaletteMode }) {
     const entry = byId.get(r.item.value);
     close();
     if (entry && mode === 'commands' && !targets) notePaletteRun(entry.id);
-    entry?.run();
+    inWindow(window, () => entry?.run());
   };
 
   const field = (

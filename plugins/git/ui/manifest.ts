@@ -5,7 +5,7 @@ import { FileDiff, GitBranch, GitGraph } from 'lucide-react';
 import { t } from '@host/i18n';
 import { refsOf, type GitChangeRef } from '@workspace/ui/objects';
 import { useStore } from '@host/windowState';
-import { terms } from '@host/terminals';
+import { current } from '@host/workspace';
 import * as L from '@host/layout';
 import type { CommandTargets } from '@host/contributions';
 import type { GitDiffView } from '@host/services';
@@ -68,17 +68,16 @@ export function diffTitle(d: DiffView): string {
 /** The change shown in the focused Git diff pane (working tree or index),
  * when one has focus: what git.stage / git.unstage act on without targets. */
 export function focusedGitChange(): { ref: GitChangeRef; pane: string; orig?: string } | undefined {
-  const m = useStore.getState().machineId;
-  if (!m) return undefined;
-  const layout = terms.layout(m);
-  const focused = layout && L.focusedPane(layout);
-  const leaf = focused ? L.findLeaf(layout, focused) : undefined;
+  const active = current();
+  if (!active?.focused) return;
+  const { m, layout, focused } = active;
+  const leaf = L.findLeaf(layout, focused);
   if (!leaf || !L.isPluginLeaf(leaf) || leaf.view.plugin !== 'git' || leaf.view.kind !== 'diff') return undefined;
   const d = diffOf(leaf.view);
   if (!d.repo || !d.path || (d.mode !== 'worktree' && d.mode !== 'staged')) return undefined;
   return {
     ref: { kind: 'gitChange', m, repo: d.repo, path: d.path, staged: d.mode === 'staged' },
-    pane: L.viewKey(leaf.view.id),
+    pane: focused,
     orig: d.orig,
   };
 }

@@ -2,7 +2,8 @@
 // sole runtime, with `setHostForTest` providing injection for unit tests.
 import { capsOf, type HostCaps } from './caps';
 import type { DesktopPluginBridge, EndpointSpecTable, HostMode, TypedPluginBridge } from '@workspace/desktop-contract';
-import { createDesktopHost, currentDesktopHost } from './desktop';
+import { commandWindow } from '@workspace/ui/window';
+import { readDesktopShell, createDesktopHost, currentDesktopHost } from './desktop';
 import type { HostPorts } from './ports';
 
 export { capsOf, type HostCaps } from './caps';
@@ -117,7 +118,16 @@ const fallbackDesktopHost: HostPorts = createDesktopHost();
 
 /** Returns the active desktop host adapter ports (or test override / empty
  * desktop fallback when running in jsdom unit tests without preload). */
-export function host(): HostPorts {
+const auxiliaries = new WeakMap<Window, HostPorts>();
+export function registerAuxiliary(target: Window, token: string) {
+  const shell = readDesktopShell()?.windows?.auxiliary?.(token);
+  const ports = shell ? createDesktopHost(shell) : host();
+  auxiliaries.set(target, ports);
+  return ports;
+}
+export function host(target: Window = commandWindow()): HostPorts {
+  const scoped = auxiliaries.get(target);
+  if (scoped) return scoped;
   if (overrideHost) return overrideHost;
   return currentDesktopHost() ?? fallbackDesktopHost;
 }

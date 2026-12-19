@@ -1,3 +1,4 @@
+import { isDomElement, commandWindow } from '@workspace/ui/window';
 // Context menu for a chat transcript (`.conv-scroll`), the same object
 // offering the same items wherever it is (docs/features/37-agent-chats.md):
 //  - Selected text inside the transcript: Copy, the selection actions (AI
@@ -147,7 +148,7 @@ function fileEntries(
 
 /** The transcript's onContextMenu (on its scroller, `.conv-scroll`). */
 export function transcriptContextMenu(e: MouseEvent<HTMLElement>, ctx?: TranscriptMenuContext): void {
-  const target = e.target instanceof Element ? e.target : null;
+  const target = isDomElement(e.target) ? e.target : null;
   if (target?.closest('textarea, input, [contenteditable=""], [contenteditable="true"]')) return;
 
   const entries: MenuEntry[] = [];
@@ -186,7 +187,7 @@ export function transcriptContextMenu(e: MouseEvent<HTMLElement>, ctx?: Transcri
           run: () =>
             m && markdownHost.openWebLink
               ? markdownHost.openWebLink(url, m, { ask: true })
-              : void window.open(url, '_blank', 'noopener,noreferrer'),
+              : void commandWindow().open(url, '_blank', 'noopener,noreferrer'),
         },
         { label: t('conversation.menu.copyLink'), icon: <Link />, run: () => copyText(url) },
         'sep',

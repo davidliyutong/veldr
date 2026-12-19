@@ -1,3 +1,4 @@
+import { useWindow } from '@workspace/ui/window';
 // The monitor's two hover cards (the kit's HoverCard), both drawing a
 // machine's DashboardCard live: the status bar's item, of the machine
 // shown (its resting pointer shows the card, a click pins it, Pin as Panel
@@ -23,6 +24,9 @@ export const STATUS_BAR_SUMMARY_MIN_MS = 10_000;
 export const STATUS_BAR_UNFOCUSED_PAUSE_MS = 30_000;
 
 export function MonitorStatusItem() {
+  const window = useWindow();
+  const document = window?.document;
+
   const shown = useSettings((s) => s.values['monitor.statusBar']?.value !== false);
   const intervalMs = useSettings((s) => refreshMs(s.values['monitor.refreshSeconds']?.value));
   const scope = usePanelScope('monitor.status', SIDEBAR);

@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/ui/window';
 // @state board-connection | Window, user and board | the hub's strokes, this window's edits, claims and reconnects | apply the hub's strokes in its order and send this window's own | keep a stroke until the hub acknowledges it | Live whiteboard in a window
 // @state-input window-access | A new identity drops the connections of the earlier one
 // @state-input whiteboards | A deletion the hub announces ends the connection; a stored version it announces is known
@@ -1122,6 +1123,6 @@ useAccess.subscribe((next) => {
 });
 
 // A window closing unmounts nothing: what was drawn goes now.
-window.addEventListener('pagehide', () => {
+mainWindow().addEventListener('pagehide', () => {
   for (const connection of connections.values()) connection.flush();
 });

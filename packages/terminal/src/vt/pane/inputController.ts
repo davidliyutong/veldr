@@ -1,3 +1,4 @@
+import { mainWindow } from '@workspace/client-core/window';
 // Keyboard encoding, IME composition/preedit overlay, clipboard copy/paste,
 // hidden textarea placement, and focus tracking for TermPane.
 
@@ -37,7 +38,7 @@ export class PaneInputController {
   private lastTaHeight = '';
 
   constructor(private readonly h: PaneInputHost) {
-    this.preedit = document.createElement('div');
+    this.preedit = (this.h.host.ownerDocument ?? mainWindow().document).createElement('div');
     this.preedit.className = 'term-compose';
     h.host.appendChild(this.preedit);
   }
@@ -54,14 +55,14 @@ export class PaneInputController {
     ta.addEventListener('copy', this.onCopy, { signal });
     ta.addEventListener('focus', this.onFocusChange, { signal });
     ta.addEventListener('blur', this.onFocusChange, { signal });
-    const win = ta.ownerDocument?.defaultView ?? window;
+    const win = ta.ownerDocument?.defaultView ?? mainWindow();
     win.addEventListener('focus', this.onFocusChange, { signal });
     win.addEventListener('blur', this.onFocusChange, { signal });
     this.focused = this.isFocused();
   }
 
   isFocused(): boolean {
-    const doc = this.h.textarea.ownerDocument ?? document;
+    const doc = this.h.textarea.ownerDocument ?? mainWindow()?.document;
     return doc.activeElement === this.h.textarea && doc.hasFocus();
   }
 

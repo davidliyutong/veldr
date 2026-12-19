@@ -1,3 +1,5 @@
+import { inWindow } from '../window';
+import { isDomElement, useWindow } from '../window';
 // The kit's menu (docs/features/52-ui-components.md): the one menu of a
 // window, opened at the pointer (openMenu: a right click, a long press,
 // Shift+F10) or at an element (openMenuAt, MenuButton: a button that opens
@@ -85,7 +87,10 @@ export function MenuButton({ icon = Ellipsis, entries, empty, ...rest }: MenuBut
       icon={icon}
       hasPopup="menu"
       expanded={open}
-      onPress={() => ref.current && openMenuAt(ref.current, entries(), empty)}
+      onPress={() => {
+        const el = ref.current;
+        if (el) inWindow(el.ownerDocument.defaultView!, () => openMenuAt(el, entries(), empty));
+      }}
     />
   );
 }
@@ -120,6 +125,9 @@ function MenuList({
   trigger?: React.RefObject<Element | null>;
   onBack?(): void;
 }) {
+  const window = useWindow();
+  const document = window?.document;
+
   const [query, setQuery] = useState('');
   const shown = useMemo(() => filterMenu(entries, query), [entries, query]);
   const list = useMemo(() => shown.map((s) => s.entry), [shown]);
@@ -153,7 +161,7 @@ function MenuList({
     inside: subRef,
     trigger,
     onClose: (reason) => {
-      if (!onBack) closeMenu(reason !== 'outside');
+      if (!onBack) inWindow(window, () => closeMenu(reason !== 'outside'));
       else if (reason === 'escape') onBack();
     },
   });
@@ -219,12 +227,12 @@ function MenuList({
 
   useEffect(() => {
     if (root !== ref) return;
-    const inMenu = (t: EventTarget | null) => t instanceof Element && !!t.closest('.context-menu');
-    const close = () => closeMenu(false);
+    const inMenu = (t: EventTarget | null) => isDomElement(t) && !!t.closest('.context-menu');
+    const close = () => inWindow(window, () => closeMenu(false));
     // Scrolling a list would leave the menu away from its row; scroll events
     // do not bubble, so they are caught on the way down. A menu's own
     // scrolling keeps it.
-    const scrolled = (e: Event) => !inMenu(e.target) && closeMenu(false);
+    const scrolled = (e: Event) => !inMenu(e.target) && inWindow(window, () => closeMenu(false));
     window.addEventListener('scroll', scrolled, true);
     window.addEventListener('blur', close);
     window.addEventListener('resize', close);
@@ -240,10 +248,12 @@ function MenuList({
     if (!isItem(e) || e.disabled) return;
     if (e.submenu) return openSub(i);
     // Focus goes back first, so an item that moves it (rename, split) wins.
-    closeMenu(true);
-    if (e.hold === undefined) return void e.run?.();
+    inWindow(window, () => closeMenu(true));
+    if (e.hold === undefined) return void inWindow(window, () => e.run?.());
     // A key cannot be held on a menu: it asks instead.
-    void confirmDialog({ title: e.label, message: e.hold, confirm: e.label, danger: true }).then((ok) => ok && e.run?.());
+    void confirmDialog({ title: e.label, message: e.hold, confirm: e.label, danger: true }).then(
+      (ok) => ok && inWindow(window, () => e.run?.()),
+    );
   };
 
   const stopHold = (early: boolean) => {
@@ -261,8 +271,8 @@ function MenuList({
     setHolding(i);
     holdTimer.current = window.setTimeout(() => {
       holdTimer.current = undefined;
-      closeMenu(true);
-      e.run?.();
+      inWindow(window, () => closeMenu(true));
+      inWindow(window, () => e.run?.());
     }, HOLD_MS);
   };
 
@@ -320,7 +330,7 @@ function MenuList({
         else escapeTop();
         break;
       case 'Tab':
-        closeMenu(true);
+        inWindow(window, () => closeMenu(true));
         break;
       case 'Backspace':
         if (inField) return;

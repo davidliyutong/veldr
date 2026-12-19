@@ -177,17 +177,6 @@ export function rememberWorkspace(
   return workspace.tabs.flatMap((tab) => rememberClosed(m, layout, L.tabPanes(tab), now, group) ?? []);
 }
 
-/** Takes over a tab's record from another window (a detached tab's window
- * that closed its tab): this window can undo the closing from then on.
- * Returns it with its group here, undefined when its time is over. */
-export function adoptClosed(rec: Omit<ClosedRecord, 'group'>, now = Date.now()): ClosedRecord | undefined {
-  if (!(rec.deadline > now)) return undefined;
-  const record = { ...rec, group: closingGroup() };
-  expire(now);
-  records = [...records, record];
-  return record;
-}
-
 /** Takes the records of a closing that can still be undone (the newest
  * without a group), in the order they were made. Without a group and with
  * none to undo, the newest of the history that can come back now

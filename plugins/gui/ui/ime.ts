@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // Chinese / CJK IME composition isolation for remote GUI program windows
 // (docs/features/14-gui-windows.md): uses imeKey() (packages/ui/src/ime.ts) to keep
 // IME composition keys strictly separate from raw physical X11 keycodes,
@@ -40,7 +41,7 @@ export class GuiImeController {
 
   constructor(private readonly o: GuiImeOptions) {
     this.mode = o.mode ?? loadGuiImeMode();
-    const el = document.createElement('textarea');
+    const el = commandWindow()?.document.createElement('textarea');
     el.className = 'gui-ime-input';
     el.autocomplete = 'off';
     el.autocapitalize = 'off';

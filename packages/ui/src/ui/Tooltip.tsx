@@ -1,3 +1,4 @@
+import { isDomElement, isDomNode, isHtmlElement, useWindow, windowLocal } from '../window';
 // The hint of a control: what it does, the key that does it, and why it
 // cannot act now. It is the one way to show a hint; a native `title` is
 // refused on DOM elements (renderer/scripts/kitRules.mjs), since the system draws
@@ -99,53 +100,58 @@ type View = { phase: 'hidden' | 'exiting'; instant: false } | { phase: 'shown'; 
 type Timer = ReturnType<typeof setTimeout>;
 type Slot = { tip: Tip; phase: 'pending' | 'exiting'; timer: Timer } | { tip: Tip; phase: 'shown' };
 
-// One page, one hint. Replacing a trigger also cancels any delayed show.
-let slot: Slot | undefined;
-let cooldown: Timer | undefined;
 const hidden = { phase: 'hidden', instant: false } as const;
+type Tip = { open(immediate?: boolean): void; close(dispose?: boolean): void; render: (view: View) => void };
+const tips = windowLocal(() => {
+  // One window, one hint. Replacing a trigger also cancels any delayed show.
+  let slot: Slot | undefined;
+  let cooldown: Timer | undefined;
 
-function replace(next?: Slot) {
-  const old = slot;
-  slot = next;
-  if (!old) return;
-  if (old.phase !== 'shown') clearTimeout(old.timer);
-  if (old.phase !== 'pending' && old.tip !== next?.tip) old.tip.render(hidden);
-}
-
-class Tip {
-  constructor(readonly render: (view: View) => void) {}
-
-  open(immediate = false) {
-    if (slot?.tip === this && (slot.phase === 'shown' || (slot.phase === 'pending' && !immediate))) return;
-    const instant = cooldown !== undefined || slot?.phase === 'shown';
-    const show = () => {
-      clearTimeout(cooldown);
-      cooldown = undefined;
-      replace({ tip: this, phase: 'shown' });
-      this.render({ phase: 'shown', instant });
-    };
-    if (immediate || instant) show();
-    else replace({ tip: this, phase: 'pending', timer: setTimeout(show, TOOLTIP_TIMING.delay) });
+  function replace(next?: Slot) {
+    const old = slot;
+    slot = next;
+    if (!old) return;
+    if (old.phase !== 'shown') clearTimeout(old.timer);
+    if (old.phase !== 'pending' && old.tip !== next?.tip) old.tip.render(hidden);
   }
 
-  close(dispose = false) {
-    if (slot?.tip !== this) return;
-    if (slot.phase === 'shown') {
-      cooldown = setTimeout(() => {
+  class Tip {
+    constructor(readonly render: (view: View) => void) {}
+
+    open(immediate = false) {
+      if (slot?.tip === this && (slot.phase === 'shown' || (slot.phase === 'pending' && !immediate))) return;
+      const instant = cooldown !== undefined || slot?.phase === 'shown';
+      const show = () => {
+        clearTimeout(cooldown);
         cooldown = undefined;
-      }, TOOLTIP_TIMING.cooldown);
-      const ms = dispose ? 0 : exitDuration();
-      if (ms > 0) {
-        replace({ tip: this, phase: 'exiting', timer: setTimeout(() => replace(), ms) });
-        this.render({ phase: 'exiting', instant: false });
-        return;
-      }
-    } else if (slot.phase === 'exiting' && !dispose) return;
-    replace();
-  }
-}
+        replace({ tip: this, phase: 'shown' });
+        this.render({ phase: 'shown', instant });
+      };
+      if (immediate || instant) show();
+      else replace({ tip: this, phase: 'pending', timer: setTimeout(show, TOOLTIP_TIMING.delay) });
+    }
 
+    close(dispose = false) {
+      if (slot?.tip !== this) return;
+      if (slot.phase === 'shown') {
+        cooldown = setTimeout(() => {
+          cooldown = undefined;
+        }, TOOLTIP_TIMING.cooldown);
+        const ms = dispose ? 0 : exitDuration();
+        if (ms > 0) {
+          replace({ tip: this, phase: 'exiting', timer: setTimeout(() => replace(), ms) });
+          this.render({ phase: 'exiting', instant: false });
+          return;
+        }
+      } else if (slot.phase === 'exiting' && !dispose) return;
+      replace();
+    }
+  }
+
+  return Tip;
+});
 function useTip() {
+  const Tip = tips(useWindow());
   const [view, setView] = useState<View>(hidden);
   const [tip] = useState(() => new Tip(setView));
   useEffect(() => () => tip.close(true), [tip]);
@@ -254,7 +260,7 @@ export function TooltipTargets({ container, selector, content, placement = 'top'
     let seq = 0;
     let at: HTMLElement | null = null;
     const targetOf = (e: Event) => {
-      const el = e.target instanceof Element ? e.target.closest<HTMLElement>(selector) : null;
+      const el = isDomElement(e.target) ? e.target.closest<HTMLElement>(selector) : null;
       return el && root.contains(el) ? el : null;
     };
     /** Takes el as the element whose hint shows (or none): what it says now. */
@@ -276,7 +282,7 @@ export function TooltipTargets({ container, selector, content, placement = 'top'
     };
     // Gone from the place (to what is not in it, or out of the window).
     const out = (e: globalThis.PointerEvent) => {
-      if (e.relatedTarget instanceof Node && root.contains(e.relatedTarget)) return;
+      if (isDomNode(e.relatedTarget) && root.contains(e.relatedTarget)) return;
       at = null;
       tip.close();
     };
@@ -296,7 +302,7 @@ export function TooltipTargets({ container, selector, content, placement = 'top'
     // The keyboard on an element with a hint (not within one): at once, as
     // a Tooltip's trigger focused from the keyboard.
     const focusIn = (e: FocusEvent) => {
-      const el = e.target instanceof HTMLElement && e.target.matches(selector) && root.contains(e.target) ? e.target : null;
+      const el = isHtmlElement(e.target) && e.target.matches(selector) && root.contains(e.target) ? e.target : null;
       if (el && focusVisible(el) && take(el)) tip.open(true);
     };
     const focusOut = (e: FocusEvent) => {
@@ -304,7 +310,7 @@ export function TooltipTargets({ container, selector, content, placement = 'top'
       at = null;
       tip.close();
     };
-    const listeners = new AbortController();
+    const listeners = new (root.ownerDocument.defaultView?.AbortController ?? AbortController)();
     const { signal } = listeners;
     root.addEventListener('pointerover', over, { signal });
     root.addEventListener('pointerout', out, { signal });
@@ -415,6 +421,8 @@ function Bubble({
   command: string | undefined;
   disabledReason: DisabledReason | undefined;
 }) {
+  const document = useWindow()?.document;
+
   const overlayRef = useRef<HTMLDivElement>(null);
   const { overlayProps, placement: side } = useOverlayPosition({
     targetRef: triggerRef,
@@ -542,6 +550,8 @@ function useTouchLongPress(tip: Tip, active: boolean) {
  * a browser may still send when the touch ends is dropped before any
  * handler sees it, and so is the context menu a long press may open. */
 function dropLateClick(target: Element) {
+  const owner = target.ownerDocument.defaultView;
+  if (!owner) return;
   const drop = (e: Event) => {
     e.preventDefault();
     e.stopPropagation();
@@ -551,20 +561,20 @@ function dropLateClick(target: Element) {
   let timer: Timer | undefined;
   const end = () => {
     clearTimeout(timer);
-    window.removeEventListener('click', drop, true);
+    owner.removeEventListener('click', drop, true);
     target.removeEventListener('contextmenu', noMenu);
-    window.removeEventListener('pointerdown', end, true);
-    window.removeEventListener('pointerup', later, true);
-    window.removeEventListener('pointercancel', later, true);
+    owner.removeEventListener('pointerdown', end, true);
+    owner.removeEventListener('pointerup', later, true);
+    owner.removeEventListener('pointercancel', later, true);
   };
   const later = () => {
     clearTimeout(timer);
     timer = setTimeout(end, LATE_CLICK);
   };
-  window.addEventListener('click', drop, true);
+  owner.addEventListener('click', drop, true);
   target.addEventListener('contextmenu', noMenu);
   // A new touch is a new press; the late click comes soon after the end.
-  window.addEventListener('pointerdown', end, true);
-  window.addEventListener('pointerup', later, true);
-  window.addEventListener('pointercancel', later, true);
+  owner.addEventListener('pointerdown', end, true);
+  owner.addEventListener('pointerup', later, true);
+  owner.addEventListener('pointercancel', later, true);
 }

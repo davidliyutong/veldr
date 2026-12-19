@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // What the app uses now, for the settings' Performance page: the page
 // itself (its script memory, its terminals and what they draw with), the
 // hub's process (GET /api/perf) and each of the app's processes as Electron
@@ -35,7 +36,7 @@ export function gpuName(): string {
   if (gpu !== undefined) return gpu;
   gpu = '';
   try {
-    const gl = document.createElement('canvas').getContext('webgl2');
+    const gl = commandWindow()?.document.createElement('canvas').getContext('webgl2');
     if (gl) {
       const info = gl.getExtension('WEBGL_debug_renderer_info');
       const name: unknown = gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);

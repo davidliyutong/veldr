@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // A tool call in the conversation view: one quiet row (what the tool did,
 // to what, how it went), which opens on what it gave: a command's output as
 // a terminal shows text, an edit's diff, what was read, searched or fetched,
@@ -281,7 +282,7 @@ function lineOpener(path: string | undefined, ctx: ItemContext) {
   return (e: React.MouseEvent) => {
     const el = (e.target as Element).closest<HTMLElement>('[data-line]');
     const p = el?.dataset.path || path;
-    if (!el || !p || window.getSelection()?.toString()) return;
+    if (!el || !p || commandWindow().getSelection()?.toString()) return;
     open(p, Number(el.dataset.line));
   };
 }

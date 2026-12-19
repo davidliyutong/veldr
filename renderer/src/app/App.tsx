@@ -1,6 +1,6 @@
 import { lazy, memo, Suspense, useEffect, useRef, useState } from 'react';
 import { Check } from 'lucide-react';
-import { useStore } from '../state/store';
+import { useWindowUI, useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import { rememberFollowed } from '../state/followed';
 import { conn } from '../lib/conn';
@@ -39,7 +39,7 @@ import { PluginBoundary } from '../plugin-host/PluginBoundary';
 import { openMenu, type MenuEntry } from '@workspace/ui/contextMenu';
 import '../commands/commands';
 import { actions, followShown } from '../actions';
-import { initMainWindowSync } from '../workbench/detachedWindow';
+import { DetachedTabs } from './DetachedTabApp';
 import { copyWithFeedback } from '@workspace/ui/toast';
 import { ActionBar, PINNED, type ActionBarItem } from '@workspace/ui/ActionBar';
 import { Popover, usePopoverTrigger } from '@workspace/ui/Popover';
@@ -111,7 +111,7 @@ export function App() {
     rail: panels.length > 0,
     dock: dockShown ? { height: dockHeight, maximized: dockMaximized } : undefined,
   });
-  const paletteOpen = useStore((s) => !!s.palette);
+  const paletteOpen = useWindowUI((s) => !!s.mode);
   const dialogOpen = useDialog((s) => !!s.current);
 
   useEffect(() => {
@@ -123,11 +123,6 @@ export function App() {
     const offUnload = warnOnUnload();
     const offClose = followDesktopClose();
     const offFolders = takeOpenedFolders();
-    const offWindows = initMainWindowSync({
-      onDock: (dm, dpane) => actions.focusPane(dm, dpane),
-      onTabClosed: (record) => actions.adoptClosedTab(record),
-      onCloseFailed: (dm, terminals) => actions.reportUnended(dm, terminals),
-    });
     const offSwipe = followSwipe();
     // A pinch zooms the pane under it, never the window (zoom.ts).
     const offPinch = followPinch();
@@ -144,7 +139,7 @@ export function App() {
       offUnload();
       offClose();
       offFolders();
-      offWindows();
+
       offSwipe();
       offPinch();
       offConnection();
@@ -162,6 +157,7 @@ export function App() {
       <PanelSwitcher />
       <StatusBar connected={connected} />
       <PluginOverlays />
+      <DetachedTabs />
       {paletteOpen && (
         <Suspense fallback={null}>
           <Palette />

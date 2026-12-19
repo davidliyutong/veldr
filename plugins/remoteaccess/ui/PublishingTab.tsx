@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // @state remote-publishing | Active Hub and endpoint | Endpoint, account or active session change | Refresh the Hub status after a change | Retire obsolete confirmations when the target changes | Effective settings and Hub publication status
 // @state-input remote-settings | Live status determines whether a change interrupts sessions
 // @state-input effective-settings | Use the current configured address and lock state
@@ -587,7 +588,7 @@ function Advertise({ value, disabled, onChange }: { value: readonly string[]; di
  * (Electron's setWindowOpenHandler intercepts window.open for external URLs). */
 function openVerificationUrl(url: string): void {
   const safe = safeWebUrl(url);
-  if (safe) window.open(safe, '_blank', 'noopener,noreferrer');
+  if (safe) commandWindow().open(safe, '_blank', 'noopener,noreferrer');
 }
 
 function CloudCard({ status, onChanged }: { status: RemoteStatus; onChanged(): void }) {

@@ -1,3 +1,4 @@
+import { onVisibilityChange } from '@workspace/ui/scheduler';
 // Inline completion in Monaco (docs/features/43-ai-assistant.md): ghost
 // text in editable file editors (file:) and the working side of workspace
 // diffs (git-r:), from the model of the purpose ai.complete (a local model
@@ -404,10 +405,9 @@ export function createInlineCompleteManager(deps: CompleteProviderDeps = {}) {
     }
   };
 
-  const onVisibility = () => {
-    if (typeof document !== 'undefined' && document.hidden) abortAll();
-  };
-  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
+  const offVisibility = onVisibilityChange((shown) => {
+    if (!shown) abortAll();
+  });
 
   const ensureProvider = (monaco: typeof MonacoNs) => {
     if (providerDisp && registeredMonaco === monaco) return;
@@ -462,7 +462,7 @@ export function createInlineCompleteManager(deps: CompleteProviderDeps = {}) {
       providerDisp?.dispose();
       providerDisp = undefined;
       registeredMonaco = undefined;
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
+      offVisibility();
     },
   };
 }

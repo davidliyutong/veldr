@@ -1,3 +1,4 @@
+import { isDomElement, commandWindow, useWindow } from '../window';
 // The kit's collections: List (rows one under another), Tree (rows nested,
 // expanded and collapsed, children loaded when asked for) and Table (rows
 // under column headers that sort them, nested as a tree's when they have
@@ -246,7 +247,7 @@ const FIELD = 'textarea, select, [contenteditable]:not([contenteditable="false"]
 const CONTROL = 'button, a[href], input, textarea, select, [role="button"], [tabindex]';
 const ROW = `[role="row"][${SEL_ID}]`;
 
-const isField = (el: EventTarget | null) => el instanceof Element && !!el.closest(FIELD);
+const isField = (el: EventTarget | null) => isDomElement(el) && !!el.closest(FIELD);
 const deleteKey = (e: { key: string; metaKey: boolean }) => e.key === 'Delete' || (isMac && e.metaKey && e.key === 'Backspace');
 const levelStyle = (level: number) => ({ '--ui-level': level }) as CSSProperties;
 
@@ -261,7 +262,7 @@ function outsideRows<P extends object>(props: P): P {
     out[name] =
       typeof value === 'function' && /^on[A-Z]/.test(name)
         ? (e: SyntheticEvent) => {
-            if (!(e.target instanceof Element && e.target.closest(ROW))) (value as (e: SyntheticEvent) => void)(e);
+            if (!(isDomElement(e.target) && e.target.closest(ROW))) (value as (e: SyntheticEvent) => void)(e);
           }
         : value;
   }
@@ -290,7 +291,11 @@ export function SelectToggle({ mode }: { mode: SelectionModeControl }) {
 /** Whether rows are dragged with this pointer: not on a touch screen alone,
  * where a long press opens a row's menu. */
 function pointerDrags(): boolean {
-  return typeof window === 'undefined' || typeof window.matchMedia !== 'function' || !window.matchMedia('(hover: none)').matches;
+  return (
+    typeof commandWindow() === 'undefined' ||
+    typeof commandWindow().matchMedia !== 'function' ||
+    !commandWindow().matchMedia('(hover: none)').matches
+  );
 }
 
 function CollectionRow({
@@ -398,6 +403,8 @@ function StateRow({ children }: { children: ReactNode }) {
 }
 
 function View<T>(p: ViewProps<T>): ReactElement {
+  const document = useWindow()?.document;
+
   const { kind, rows } = p;
   const nested = kind === 'tree' || !!p.nested;
   const multiple = !!p.multiple;

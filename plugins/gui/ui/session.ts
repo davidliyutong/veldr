@@ -1,3 +1,4 @@
+import { commandWindow } from '@workspace/ui/window';
 // One program window. Each socket owns its frames and acknowledgements.
 // Keyboard and clipboard authority can change without a new connection.
 // The Hub resends the stream description before key frames and on resume.
@@ -115,9 +116,9 @@ export class GuiSession {
     private host: HTMLElement,
     private on: SessionEvents,
   ) {
-    this.stage = document.createElement('div');
+    this.stage = commandWindow()?.document.createElement('div');
     this.stage.className = 'gui-stage';
-    this.base = document.createElement('canvas');
+    this.base = commandWindow()?.document.createElement('canvas');
     this.stage.appendChild(this.base);
     host.appendChild(this.stage);
     const path = `/m/${encodeURIComponent(m)}/gui/${id}`;
@@ -134,7 +135,7 @@ export class GuiSession {
     this.clipboard = new GuiClipboardBridge({ machine: m, canControl, caps: () => this.caps, send: (cmd) => this.input(cmd) });
     this.ime = new GuiImeController({ host, canControl, onCommit: (text, mode) => this.clipboard.commitIme(text, mode) });
     const { signal } = this.lifetime;
-    window.addEventListener('resize', () => this.fit(), { signal });
+    commandWindow().addEventListener('resize', () => this.fit(), { signal });
     if (typeof ResizeObserver !== 'undefined') {
       const ro = new ResizeObserver(() => this.fit());
       ro.observe(host);
@@ -147,7 +148,7 @@ export class GuiSession {
     );
     // Closing this window requests closure after the reload grace period.
     // A collapsed, disconnected or view-only window cannot make that request.
-    window.addEventListener(
+    commandWindow().addEventListener(
       'pagehide',
       () => {
         if (this.control && this.collapseTimer === undefined)
@@ -183,7 +184,7 @@ export class GuiSession {
     this.channel.close();
     this.lifetime.abort();
     clearInterval(this.statsTimer);
-    window.clearTimeout(this.collapseTimer);
+    commandWindow().clearTimeout(this.collapseTimer);
     this.resetInput(false);
     this.ime.dispose();
     this.resetPlayback(false);
@@ -276,7 +277,7 @@ export class GuiSession {
     if (!d) return;
     this.inset += d;
     try {
-      window.resizeBy(0, d);
+      commandWindow().resizeBy(0, d);
     } catch {
       // Not a script-opened window: the window scales into what is left.
     }
@@ -288,12 +289,12 @@ export class GuiSession {
   collapse() {
     if (this.channel.stopped || this.collapseTimer !== undefined) return;
     // Announce before close. Only undo if this viewer stayed open.
-    this.collapseTimer = window.setTimeout(() => {
+    this.collapseTimer = commandWindow().setTimeout(() => {
       this.collapseTimer = undefined;
       this.on.collapsed?.(false);
     }, 1000);
     this.on.collapsed?.(true);
-    window.close();
+    commandWindow().close();
   }
 
   private message(e: MessageEvent) {
@@ -338,7 +339,12 @@ export class GuiSession {
         break;
       case 'role':
         if (!!this.control !== !!ev.control) this.resetInput(!!ev.control);
-        if (this.control && document.hasFocus() && document.activeElement === document.body) this.ime.focus();
+        if (
+          this.control &&
+          commandWindow()?.document.hasFocus() &&
+          commandWindow()?.document.activeElement === commandWindow()?.document.body
+        )
+          this.ime.focus();
         this.on.role?.(!!this.control);
         break;
       case 'caps':
@@ -366,7 +372,7 @@ export class GuiSession {
   private layer(l: Layer) {
     let el = this.layers.get(l.id);
     if (!el || el.width !== l.w || el.height !== l.h) {
-      const next = document.createElement('canvas');
+      const next = commandWindow()?.document.createElement('canvas');
       next.dataset.layer = String(l.id);
       next.width = l.w;
       next.height = l.h;
@@ -539,7 +545,7 @@ export class GuiSession {
     // opened by script); the content scales when the user resizes.
     if (!first || Math.abs(innerWidth - w) > 2 || Math.abs(innerHeight - this.inset - h) > 2) {
       try {
-        window.resizeTo(w + (outerWidth - innerWidth), h + this.inset + (outerHeight - innerHeight));
+        commandWindow().resizeTo(w + (outerWidth - innerWidth), h + this.inset + (outerHeight - innerHeight));
       } catch {
         // Not a script-opened window.
       }
@@ -671,17 +677,17 @@ export class GuiSession {
       else input.pressed.delete(e.code);
       this.input(down ? { cmd: 'key', keycode, down, capsLock } : { cmd: 'key', keycode, down });
     };
-    listen(window, 'keydown', key(true));
-    listen(window, 'keyup', key(false));
-    listen(window, 'copy', (e) => void this.clipboard.handleCopyEvent(e));
-    listen(window, 'paste', (e) => {
+    listen(commandWindow(), 'keydown', key(true));
+    listen(commandWindow(), 'keyup', key(false));
+    listen(commandWindow(), 'copy', (e) => void this.clipboard.handleCopyEvent(e));
+    listen(commandWindow(), 'paste', (e) => {
       if (this.clipboard.handlePasteEvent(e, this.getImeMode())) this.ime.input.value = '';
     });
-    listen(window, 'focus', () => {
+    listen(commandWindow(), 'focus', () => {
       this.ime.focus();
       this.input({ cmd: 'focus' });
     });
-    listen(window, 'blur', () => {
+    listen(commandWindow(), 'blur', () => {
       if (!this.control) return;
       this.resetInput(true);
       this.input({ cmd: 'release' });

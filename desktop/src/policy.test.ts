@@ -43,7 +43,6 @@ import {
   browserUserAgents,
   browserViewPreferences,
   DEFAULT_BROWSER_USER_AGENT_MODE,
-  detachedWindowPreferences,
   disabledBrowserFeatures,
   GUEST_PERMISSIONS,
   hostResolver,
@@ -150,10 +149,6 @@ test('permissions require both the requesting frame and top window to belong to 
   assert.equal(webPreferences.webviewTag, false);
   assert.equal(main.autoplayPolicy, 'no-user-gesture-required');
   assert.equal('autoplayPolicy' in webPreferences, false);
-  const det = detachedWindowPreferences('/app/preload.cjs');
-  assert.deepEqual(det, appWindowPreferences('/app/preload.cjs'));
-  assert.equal(det.webviewTag, false);
-  assert.equal('autoplayPolicy' in det, false);
   assert.notEqual(APP_PARTITION, BROWSER_PARTITION);
 });
 
