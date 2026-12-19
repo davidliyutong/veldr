@@ -64,6 +64,47 @@ async function exercise(desktop: Desktop, win: Page) {
     await blank.dispose();
   }
   await expect(win.locator('.tab.active')).toHaveAttribute('data-tab-pane', original!);
+  const embedded = await tearOff(desktop, win);
+  await embedded.evaluate(() => {
+    // The CSP cannot block every blank frame. The shell must retire
+    // the child before a new document can take over.
+    requestAnimationFrame(() => {
+      const frame = document.createElement('iframe');
+      frame.srcdoc = '<p>unexpected document</p>';
+      document.body.append(frame);
+    });
+  });
+  await expect.poll(() => embedded.isClosed()).toBe(true);
+  await expect(win.locator('.tab.active')).toHaveAttribute('data-tab-pane', original!);
+
+  // A normal program window in this same partition still receives a
+  // MessagePort, with no access to the main window's shell bridge.
+  const [program] = await Promise.all([
+    desktop.app.waitForEvent('window'),
+    win.evaluate(() => {
+      window.open('/m/local/gui/123', '_blank');
+    }),
+  ]);
+  try {
+    await program.waitForURL('**/m/local/gui/123', { waitUntil: 'domcontentloaded' });
+    const capabilities = await program.evaluate(
+      () =>
+        new Promise((resolve) => {
+          const { desktopChannels } = window as unknown as { desktopChannels: { open(path: string, protocols: string[]): string } };
+          const id = desktopChannels.open('/api/v1/term', []);
+          window.addEventListener('message', function accept(e) {
+            if (e.data?.desktopChannelPort !== id) return;
+            window.removeEventListener('message', accept);
+            resolve({ ports: e.ports.length, shell: 'desktopShell' in window });
+            e.ports[0]?.close();
+          });
+        }),
+    );
+    expect(capabilities).toEqual({ ports: 1, shell: false });
+  } finally {
+    if (!program.isClosed()) await program.close();
+  }
+
   const denied = (name: string) => win.evaluate((token) => !window.open('about:blank', token), name);
   expect(await denied(used)).toBe(true);
   const unused = await win.evaluate((pane) => {

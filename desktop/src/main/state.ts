@@ -202,7 +202,7 @@ export function hubOfWindow(state: MainState, windowId: string): string | undefi
 }
 
 export function hubIdOf(state: MainState, ctx: ResolvedIpcSender<DetachedEntry>): string {
-  return ctx.window === 'detached' && ctx.detached ? ctx.detached.hubId : state.mainHubId;
+  return ctx.window === 'detached' ? ctx.detached.hubId : state.mainHubId;
 }
 
 export function windowIdOf(ctx: ResolvedIpcSender<DetachedEntry>): string {

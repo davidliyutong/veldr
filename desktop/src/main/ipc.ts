@@ -41,16 +41,16 @@ export function registerMainIpc(
     {
       origin: state.origin,
       platform: state.platform,
-      resolveWindow(sender) {
+      mainMode(sender) {
         const entry = windowForContents(state, sender as WebContents);
         if (entry?.kind !== 'main') return;
-        return { window: 'main', mode: windowModeFor(entry.hubId) };
+        return windowModeFor(entry.hubId);
       },
       resolveTarget(id, request, channel) {
         return auxiliaryTarget(state, id, request, channel);
       },
-      allowOrigin(frame, mainFrame, resolved) {
-        return isTrustedTopFrame(frame, mainFrame, windowOriginFor(state, hubIdOf(state, resolved)));
+      allowOrigin(frame, mainFrame) {
+        return isTrustedTopFrame(frame, mainFrame, windowOriginFor(state, state.mainHubId));
       },
     },
     pluginEndpoints,

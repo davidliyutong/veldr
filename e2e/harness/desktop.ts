@@ -707,6 +707,36 @@ export class Desktop {
       this.win.getByRole('menuitem', { name: 'Move to New Window' }).click(),
     ]);
     await expect.poll(() => holdsGuest(detached), { timeout: 15000 }).toBe(true);
+
+    // Fail after Electron has actually reparented the guest. Closing the window
+    // must put the guest back and leave the same pane available for a retry.
+    const pane = detached.locator('.pane-header').first();
+    const key = await pane.getAttribute('data-pane');
+    expect(key).toBeTruthy();
+    const main = await this.app.browserWindow(this.win);
+    const child = await this.app.browserWindow(detached);
+    const restore = await main.evaluateHandle((win, id) => {
+      const target = win.contentView;
+      const attach = target.addChildView;
+      target.addChildView = (view: { webContents?: { id: number } }, ...args: unknown[]) => {
+        attach.call(target, view, ...args);
+        if (view.webContents?.id === id) throw new Error('Fixture failed after native attachment');
+      };
+      return () => {
+        target.addChildView = attach;
+      };
+    }, viewId);
+    try {
+      await child.evaluate((win) => win.close());
+      await expect(detached.getByText('Couldn’t move this tab back. Check the main window and try again.', { exact: true })).toBeVisible();
+      await expect(pane).toHaveAttribute('data-pane', key!);
+      expect(await holdsGuest(detached)).toBe(true);
+      expect(await holdsGuest(this.win)).toBe(false);
+    } finally {
+      await restore.evaluate((reset) => reset());
+      await Promise.all([restore.dispose(), main.dispose(), child.dispose()]);
+    }
+
     await detached.locator('.pane-header [data-action-more]').click();
     await detached.getByRole('menuitem', { name: 'Move Back to Main Window' }).click();
     await expect.poll(() => holdsGuest(this.win), { timeout: 15000 }).toBe(true);

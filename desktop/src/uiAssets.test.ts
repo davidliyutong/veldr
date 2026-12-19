@@ -119,15 +119,9 @@ test('client-side routes get the app shell; a missing asset is 404', async () =>
   const f = fixture();
   try {
     const assets = dirAssets(f.root);
-    // The main window, a detached tab's window and a program window's page
+    // The main window and a program window's page
     // (whatever the machine's id) are the app shell, with its policy.
-    for (const path of [
-      '/window/tab?m=local&pane=p1',
-      '/m/x/gui/1',
-      '/m/ssh%3A%2F%2Fuser%40host%3A22/gui/7',
-      '/settings/',
-      '/favicon.ico',
-    ]) {
+    for (const path of ['/m/x/gui/1', '/m/ssh%3A%2F%2Fuser%40host%3A22/gui/7', '/settings/', '/favicon.ico']) {
       const res = await assets(req(path), at());
       assert.equal(res.status, 200, path);
       assert.equal(await res.text(), INDEX, path);

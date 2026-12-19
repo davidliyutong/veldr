@@ -1,14 +1,7 @@
 // Main-process IPC contract enforcement derived from packages/desktop-contract/src/contract.ts.
-// Every inbound desktopShell IPC message (`call` via ipcMain.handle, `send` via
-// ipcMain.on) is validated in strict order before reaching any handler:
-//   1. A registered top frame at the expected origin may address a live
-//      child. Check the endpoint's windows, hub mode and OS for that target.
-//   2. Parameter decoding & limits: at most one payload argument, decoded
-//      strictly through the endpoint's schema and caps.
-//   3. Allowlist enforcement: any channel not listed in HOST_ENDPOINTS or the
-//      generated desktop plugin endpoint registry (or invoked with the wrong
-//      kind, including main->renderer `event` channels) is denied; unlisted
-//      channels cannot be registered on the router.
+// Verify the opener and resolve any auxiliary target before checking
+// the endpoint allowlist and decoding its payload. No endpoint can
+// authorize the child itself to send a message.
 import {
   decodeSpecParams,
   endpointPermits,
@@ -23,7 +16,6 @@ import {
   type EndpointSpecTable,
   type HostMode,
   type HostPlatform,
-  type HostWindow,
   type PluginEndpointRegistry,
   type SendEndpointName,
   type SendSpecKey,
@@ -46,14 +38,15 @@ export interface IpcMainLike {
   on(channel: string, listener: (event: IpcEventLike, ...args: unknown[]) => void): void;
 }
 
-export interface ResolvedIpcSender<TDetached = unknown> {
-  readonly window: HostWindow;
-  readonly mode: HostMode;
-  /** The sender's WebContents (for replies or window lookup). */
+interface IpcOpener {
   readonly sender: IpcWebContentsLike;
-  /** Present when `window === 'detached'`. */
-  readonly detached?: TDetached;
+  readonly mode: HostMode;
 }
+
+/** The opener is always the sender. A validated auxiliary token can
+ * select a child as the target of the call. */
+export type ResolvedIpcSender<TDetached = unknown> = IpcOpener &
+  ({ readonly window: 'main'; readonly detached?: never } | { readonly window: 'detached'; readonly detached: TDetached });
 
 export interface IpcSenderPolicy<TDetached = unknown> {
   resolveTarget?(id: string, request: unknown, channel: string): TDetached | undefined;
@@ -61,12 +54,11 @@ export interface IpcSenderPolicy<TDetached = unknown> {
   readonly origin: string;
   /** Current OS platform (`process.platform`). */
   readonly platform: HostPlatform;
-  /** Maps a WebContents to a trusted sender and its mode, or
-   * undefined for untracked windows (VS Code, GUI windows, webview guests). */
-  resolveWindow(sender: IpcWebContentsLike): Omit<ResolvedIpcSender<TDetached>, 'sender'> | undefined;
+  /** Only the current workbench can send a bridge request. */
+  mainMode(sender: IpcWebContentsLike): HostMode | undefined;
   /** Optional custom origin predicate per resolved window (used in remote mode
    * where each paired hub has its own origin). */
-  allowOrigin?(frame: FrameOriginLike, mainFrame: FrameOriginLike, resolved: ResolvedIpcSender<TDetached>): boolean;
+  allowOrigin?(frame: FrameOriginLike, mainFrame: FrameOriginLike, opener: IpcOpener): boolean;
 }
 
 export type IpcDenyCode =
@@ -102,26 +94,17 @@ export function buildEndpointLookup(pluginEndpoints: PluginEndpointRegistry = {}
   return map;
 }
 
-/** Step 1a: verifies that `event` originates from the top-level frame of a
- * tracked app window on an allowed origin. A child is only a routing target. */
-export function validateIpcSender<TDetached = unknown>(
-  event: IpcEventLike,
-  policy: IpcSenderPolicy<TDetached>,
-): ResolvedIpcSender<TDetached> | undefined {
+export function validateIpcSender<TDetached = unknown>(event: IpcEventLike, policy: IpcSenderPolicy<TDetached>): IpcOpener | undefined {
   const frame = event.senderFrame;
   const mainFrame = event.sender?.mainFrame;
   if (!frame || !mainFrame || frame !== mainFrame) return undefined;
-  const tracked = policy.resolveWindow(event.sender);
-  if (!tracked) return undefined;
-  const resolved: ResolvedIpcSender<TDetached> = { ...tracked, sender: event.sender };
+  const mode = policy.mainMode(event.sender);
+  if (!mode) return undefined;
+  const resolved = { mode, sender: event.sender };
   const originOk = policy.allowOrigin ? policy.allowOrigin(frame, mainFrame, resolved) : isTrustedTopFrame(frame, mainFrame, policy.origin);
   return originOk ? resolved : undefined;
 }
 
-/** Validates an inbound renderer->main IPC call or send in strict order:
- *   1. Sender top-level app window + allowlisted channel + window/mode/platform
- *   2. Argument count & parameter schema / limits decoding
- *   3. Any unlisted channel or wrong IPC kind is denied. */
 export function validateIpcCall<TDetached = unknown>(
   channel: string,
   kind: 'call' | 'send',
@@ -130,30 +113,27 @@ export function validateIpcCall<TDetached = unknown>(
   policy: IpcSenderPolicy<TDetached>,
   endpointsByChannel: ReadonlyMap<string, EndpointSpec<unknown, unknown>> = HOST_ENDPOINTS_BY_CHANNEL,
 ): IpcValidationResult<unknown, TDetached> {
-  // 1. Validate the opener before interpreting a target supplied by its bridge.
-  let sender = validateIpcSender(event, policy);
-  if (sender?.window === 'main' && rawArgs.length === 2 && policy.resolveTarget) {
+  const opener = validateIpcSender(event, policy);
+  if (!opener) return { ok: false, code: 'invalid_sender' };
+  let sender: ResolvedIpcSender<TDetached> = { ...opener, window: 'main' };
+  if (rawArgs.length === 2 && policy.resolveTarget) {
     const target = rawArgs[1] as { id?: unknown; request?: unknown } | null;
     if (typeof target?.id !== 'string') return { ok: false, code: 'invalid_sender' };
     const detached = policy.resolveTarget(target.id, target.request, channel);
     if (!detached) return { ok: false, code: 'invalid_sender' };
-    sender = { ...sender, window: 'detached', detached };
+    sender = { ...opener, window: 'detached', detached };
     rawArgs = rawArgs.slice(0, 1);
   }
-  if (!sender) return { ok: false, code: 'invalid_sender' };
 
-  // 3. Deny any unlisted channel or direction mismatch (including `event` channels).
   const endpoint = endpointsByChannel.get(channel);
   if (!endpoint || endpoint.kind !== kind) return { ok: false, code: 'unlisted_channel' };
 
-  // 1b. Enforce endpoint window, mode, and OS platform permissions.
   if (!endpoint.windows.includes(sender.window)) return { ok: false, code: 'window_not_allowed' };
   if (!endpoint.modes.includes(sender.mode)) return { ok: false, code: 'mode_not_allowed' };
   if (!endpointPermits(endpoint, sender.window, sender.mode, policy.platform)) {
     return { ok: false, code: 'platform_not_allowed' };
   }
 
-  // 2. Decode and enforce parameter schema & limits.
   if (rawArgs.length > 1) return { ok: false, code: 'invalid_params', reason: 'too_many_args' };
   const decoded = decodeSpecParams(endpoint, rawArgs[0]);
   if (!decoded.ok) return { ok: false, code: 'invalid_params', reason: decoded.reason };

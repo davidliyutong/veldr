@@ -1595,13 +1595,13 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
   assert.ok(protocolHandler);
 
   // The UI's files are the shell's own, at the remote window's origin: no hub serves them.
-  for (const path of ['/', '/assets/main.js', '/window/tab', '/m/local/gui/3']) {
+  for (const path of ['/', '/assets/main.js', '/m/local/gui/3']) {
     const res: Response = await protocolHandler(new Request(`${hubOrigin}${path}`));
     assert.equal(((await res.json()) as { hub: string }).hub, 'shell', path);
   }
   assert.deepEqual(
     shellAssets,
-    ['/', '/assets/main.js', '/window/tab', '/m/local/gui/3'].map((p) => [p, hubOrigin]),
+    ['/', '/assets/main.js', '/m/local/gui/3'].map((p) => [p, hubOrigin]),
   );
 
   // ui-owned routes MUST go to local built-in Hub (rewritten to APP_ORIGIN).
@@ -1681,7 +1681,7 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
   const remoteOrigin = remoteHubOrigin('prod-hub');
   const localMainSender: IpcWebContentsLike = { mainFrame: { origin: APP_ORIGIN, url: `${APP_ORIGIN}/` } };
   const remoteMainSender: IpcWebContentsLike = { mainFrame: { origin: remoteOrigin, url: `${remoteOrigin}/` } };
-  const remoteDetachedSender: IpcWebContentsLike = { mainFrame: { origin: remoteOrigin, url: `${remoteOrigin}/` } };
+  const target = { id: 'det-1' };
 
   const fakeIpc = {
     handle: () => {},
@@ -1691,12 +1691,11 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
   const router = createIpcRouter(fakeIpc, {
     origin: APP_ORIGIN,
     platform: 'darwin',
-    resolveWindow: (s) => {
-      if (s === localMainSender) return { window: 'main', mode: 'local' };
-      if (s === remoteMainSender) return { window: 'main', mode: 'remote' };
-      if (s === remoteDetachedSender) return { window: 'detached', mode: 'remote', detached: { id: 'det-1' } };
-      return undefined;
+    mainMode(s) {
+      if (s === localMainSender) return 'local';
+      if (s === remoteMainSender) return 'remote';
     },
+    resolveTarget: (id) => (id === target.id ? target : undefined),
     allowOrigin: (frame, mainFrame, resolved) => {
       const expected = resolved.mode === 'remote' ? remoteOrigin : APP_ORIGIN;
       return frame === mainFrame && frame.origin === expected;
@@ -1739,7 +1738,7 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
   assert.equal(remoteHubs.allowed, true);
 
   // Detached remote window: hubs.list BLOCKED (main-only), forwards.list ALLOWED!
-  const detachedHubs = await router.dispatch(channels.hubsList, 'call', ev(remoteDetachedSender));
+  const detachedHubs = await router.dispatch(channels.hubsList, 'call', ev(remoteMainSender), undefined, target);
   assert.equal(detachedHubs.allowed, false);
   assert.equal(detachedHubs.code, 'window_not_allowed');
   // Pairing by code: the main window only, its arguments decoded before the handler runs.
@@ -1747,14 +1746,14 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
     called.push(`hubs.pairOffer:${args.offer}`);
     return { ok: false as const, error: 'cancelled' };
   });
-  const offerFromDetached = await router.dispatch(channels.hubsPairOffer, 'call', ev(remoteDetachedSender), { offer: 'ABCDE-FGHJK' });
+  const offerFromDetached = await router.dispatch(channels.hubsPairOffer, 'call', ev(remoteMainSender), { offer: 'ABCDE-FGHJK' }, target);
   assert.equal(offerFromDetached.code, 'window_not_allowed');
   const badOffer = await router.dispatch(channels.hubsPairOffer, 'call', ev(localMainSender), { offer: 'x', binary: 'relative/hub' });
   assert.equal(badOffer.code, 'invalid_params');
   const goodOffer = await router.dispatch(channels.hubsPairOffer, 'call', ev(localMainSender), { offer: '  ABCDE-FGHJK\n' });
   assert.equal(goodOffer.allowed, true);
   assert.ok(called.includes('hubs.pairOffer:ABCDE-FGHJK'));
-  const detachedForwards = await router.dispatch(channels.forwardsList, 'call', ev(remoteDetachedSender));
+  const detachedForwards = await router.dispatch(channels.forwardsList, 'call', ev(remoteMainSender), undefined, target);
   assert.equal(detachedForwards.allowed, true);
 });
 
