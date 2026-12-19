@@ -1,27 +1,16 @@
 // @state working-copies | Canonical resource URI and pane owners | baseline change or save conflict | reconcile versions before saving | retain dirty copies across unmount | Editor model and saved resource
-// @state-input pane-retention | Detached dirty owners stay until their removal is confirmed
-// The canonical URI identifies the document across split panes. Only file
-// URIs follow explorer renames. Plugins own the other schemes and baselines.
-// Detached dirty copies keep their save adapter and quit guards until saved,
-// discarded or removed with their final pane.
-
 import { paneKey } from '../core/paneKey';
 import { within } from '../lib/paths';
-import { getUnsaved, setUnsaved } from '../state/panes';
-import { followPaneRemoval, isPaneGone } from '../state/paneRetention';
-
+import { publishDraft, documentGuard, type UnsavedGuard } from '../state/panes';
+import { terms } from '../state/terms';
+import { useStore } from '../state/store';
 import {
   WorkingCopy,
   type ExternalFileSyncEvent,
   type FileBaseline,
-  type SaveAdapter,
   type WorkingCopyModel,
   type WorkingCopySpec,
 } from '../core/workingCopy';
-
-function clearGuard(m: string, pane: string, uri: string) {
-  if (getUnsaved(m, pane)?.resource === uri) setUnsaved(m, pane, undefined);
-}
 
 export function normalizePosix(p: string): string {
   const norm = p.replace(/\/+/g, '/');
@@ -41,14 +30,35 @@ export interface ReleaseOptions {
   detachedState?: unknown;
   /** Runs if the detached pane is dropped or saved clean without remounting. */
   detachedCleanup?: () => void;
-  /** Fallback save adapter used once no holders remain mounted. */
-  detachedSave?: SaveAdapter;
-  /** Whether to retain a dirty copy after the last holder unmounts (default true). */
-  keepIfDirty?: boolean;
 }
 
 export class WorkingCopyRegistry {
   private readonly copies = new Map<string, WorkingCopy>();
+  private readonly replacements = new Map<string, { generation: number; listeners: Set<() => void> }>();
+  onReplacement(uri: string, notify: () => void) {
+    let r = this.replacements.get(uri);
+    if (!r) this.replacements.set(uri, (r = { generation: 0, listeners: new Set() }));
+    r.listeners.add(notify);
+    return () => {
+      r.listeners.delete(notify);
+      if (!r.listeners.size) this.replacements.delete(uri);
+    };
+  }
+  generation(uri: string) {
+    return this.replacements.get(uri)?.generation ?? 0;
+  }
+  retire(copy: WorkingCopy) {
+    if (this.get(copy.uri) !== copy) return;
+    this.disposeCopy(copy);
+    const r = this.replacements.get(copy.uri);
+    if (r) {
+      r.generation++;
+      for (const fn of [...r.listeners]) fn();
+    }
+  }
+  filesUnder(m: string, paths: string[]) {
+    return [...this.copies.values()].filter((c) => c.m === m && c.uri.startsWith('file://') && paths.some((p) => within(c.path, p)));
+  }
   private readonly modelListeners = new Map<string, Set<() => void>>();
 
   /** Observe a model that may first appear after a project has already
@@ -71,50 +81,92 @@ export class WorkingCopyRegistry {
   }
 
   private readonly externalFileListeners = new Set<(ev: ExternalFileSyncEvent) => void>();
-  private unfollow?: () => void;
-
-  private followLayouts(): void {
-    if (this.copies.size) this.unfollow ??= followPaneRemoval(() => this.dropGone());
-    else {
-      this.unfollow?.();
-      this.unfollow = undefined;
+  /** A later machine with the same id or a new repository at the same
+   * path cannot acquire or save a retired target's text. */
+  markUnavailable(m: string, root?: string) {
+    for (const copy of [...this.copies.values()]) {
+      if (!copy.dirty || copy.m !== m || !this.canSave(copy) || (root && (!copy.repo || !within(copy.repo, root)))) continue;
+      const old = copy.uri;
+      this.copies.delete(old);
+      copy.uri = 'unavailable:' + crypto.randomUUID();
+      this.copies.set(copy.uri, copy);
+      publishDraft(old);
+      this.syncUnsaved(copy, false);
     }
   }
-
-  private syncUnsaved(copy: WorkingCopy): void {
+  canSave(copy: WorkingCopy) {
+    return !copy.uri.startsWith('unavailable:');
+  }
+  reviewRemoval(ids: readonly string[]) {
+    const reviewed = [...this.copies.values()]
+      .filter((copy) => copy.dirty && ids.includes(copy.m) && this.canSave(copy))
+      .map((copy) => ({ copy, revision: copy.revision }));
+    return {
+      paths: reviewed.map(({ copy }) => (copy.repo ? copy.repo.replace(/\/$/, '') + '/' + copy.path : copy.path)),
+      removed: (m: string) => {
+        for (const { copy, revision } of reviewed) if (copy.m === m && copy.revision === revision) this.retire(copy);
+      },
+    };
+  }
+  private readonly schemes = new Map<string, (copy: WorkingCopy, force: boolean) => Promise<boolean>>();
+  private readonly guards = new WeakMap<WorkingCopy, UnsavedGuard>();
+  registerSave(scheme: string, save: (copy: WorkingCopy, force: boolean) => Promise<boolean>) {
+    this.schemes.set(scheme, save);
+    return () => {
+      if (this.schemes.get(scheme) === save) this.schemes.delete(scheme);
+    };
+  }
+  private writer(copy: WorkingCopy) {
+    return this.schemes.get(copy.uri.split(':', 1)[0]);
+  }
+  private syncUnsaved(copy: WorkingCopy, pin = true) {
     if (copy.disposed) return;
-    for (const owner of copy.owners.values()) {
-      if (copy.dirty) {
-        setUnsaved(owner.m, owner.pane, {
-          name: copy.name,
-          resource: copy.uri,
-          revision: () => copy.revision,
-          // The adapter confirms the submitted revision. Closing requires
-          // the current revision to be clean as well.
-          save: async () => (await copy.save(false)) && !copy.dirty,
-        });
-      } else {
-        clearGuard(owner.m, owner.pane, copy.uri);
-      }
+    if (!copy.dirty) {
+      if (documentGuard(copy.uri) === this.guards.get(copy)) publishDraft(copy.uri);
+      return;
     }
+    let guard = this.guards.get(copy);
+    if (!guard) {
+      guard = {
+        get name() {
+          return copy.name;
+        },
+        get resource() {
+          return copy.uri;
+        },
+        revision: () => copy.revision,
+        content: () => copy.model?.getValue() ?? copy.raw,
+        save: async () => this.canSave(copy) && (await copy.save()) && !copy.dirty,
+        discard: () => this.retire(copy),
+        unavailable: () => {
+          const s = useStore.getState();
+          return !this.canSave(copy) || (s.machinesLoaded && !Object.hasOwn(s.machines, copy.m));
+        },
+      };
+      this.guards.set(copy, guard);
+    }
+    const pane = copy.owners.values().next().value?.pane ?? '';
+    const first = !documentGuard(copy.uri);
+    publishDraft(copy.uri, { m: copy.m, pane, guard });
+    if (first && pin) terms.pinDraft(copy.m, copy.uri);
   }
 
   private disposeCopy(copy: WorkingCopy): void {
     if (this.copies.get(copy.uri) === copy) this.copies.delete(copy.uri);
+    if (documentGuard(copy.uri) === this.guards.get(copy)) publishDraft(copy.uri);
     copy.dispose();
-    this.followLayouts();
   }
 
   /** Acquires (or creates) the resource WorkingCopy for (spec, pane) and marks
    * pane as an active holder and owner. */
-  acquire(spec: WorkingCopySpec, pane: string, save?: SaveAdapter) {
+  acquire(spec: WorkingCopySpec, pane: string) {
     let copy = this.copies.get(spec.uri);
     if (!copy || copy.disposed) {
       copy = new WorkingCopy(
         spec,
         (c) => this.syncUnsaved(c),
         (c) => this.disposeCopy(c),
-        clearGuard,
+        async (c, force) => (await this.writer(c)?.(c, force)) ?? false,
         (c) => this.modelReady(c),
       );
       this.copies.set(spec.uri, copy);
@@ -123,7 +175,7 @@ export class WorkingCopyRegistry {
     }
     const { m } = spec;
     const k = paneKey(m, pane);
-    const unmount = copy.mount(m, pane, save);
+    const unmount = copy.mount(m, pane);
     const existingOwner = copy.owners.get(k);
     if (existingOwner) {
       // Pane remounted: keep detachedState so caller can takeDetachedState(), clear cleanup.
@@ -132,7 +184,7 @@ export class WorkingCopyRegistry {
       copy.owners.set(k, { m: spec.m, pane });
     }
     this.syncUnsaved(copy);
-    this.followLayouts();
+
     let released = false;
     const release = (opts?: ReleaseOptions) => {
       if (released) return;
@@ -148,25 +200,20 @@ export class WorkingCopyRegistry {
 
   private detach(copy: WorkingCopy, m: string, pane: string, opts?: ReleaseOptions) {
     const k = paneKey(m, pane);
-    if (opts?.detachedSave) copy.setDetachedSaveAdapter(opts.detachedSave);
-    const keep = copy.dirty && (opts?.keepIfDirty ?? true) && !isPaneGone(m, pane);
-    if (keep) {
+
+    if (copy.dirty) {
       const owner = copy.owners.get(k) ?? { m, pane };
       owner.detachedState = opts?.detachedState;
       owner.detachedCleanup = opts?.detachedCleanup;
       copy.owners.set(k, owner);
       this.syncUnsaved(copy);
-      this.followLayouts();
+
       return;
     }
     copy.dropOwner(m, pane);
     opts?.detachedCleanup?.();
-    if (copy.holderCount || (copy.dirty && copy.owners.size)) {
-      this.syncUnsaved(copy);
-      this.followLayouts();
-      return;
-    }
-    if (copy.dirty || !copy.model) return this.disposeCopy(copy);
+    if (copy.holderCount) return this.syncUnsaved(copy);
+    if (!copy.model) return this.disposeCopy(copy);
     // React releases the old view before mounting the same tab in the
     // other document. Let that commit keep a clean model's undo stack.
     queueMicrotask(() => {
@@ -210,69 +257,25 @@ export class WorkingCopyRegistry {
     return [...this.copies.values()].filter((copy) => !copy.disposed && copy.dirty && copy.uri.startsWith(uriPrefix));
   }
 
-  /** Drops (m, pane) from every WorkingCopy it owns (e.g. after tab detach or test teardown). */
-  dropPane(m: string, pane: string): void {
-    const k = paneKey(m, pane);
-    for (const copy of [...this.copies.values()]) {
-      if (copy.disposed) continue;
-      if (!copy.owners.has(k) && !copy.hasHolder(k)) continue;
-      copy.dropOwner(m, pane);
-      if (copy.holderCount === 0 && (!copy.dirty || copy.owners.size === 0)) {
-        this.disposeCopy(copy);
-      } else {
-        this.syncUnsaved(copy);
-      }
-    }
-    this.followLayouts();
-  }
-
-  /** Prunes owners whose panes have left their machine's layout. */
-  dropGone(): void {
-    for (const copy of [...this.copies.values()]) {
-      if (copy.disposed) continue;
-      let changed = false;
-      for (const owner of [...copy.owners.values()]) {
-        if (copy.hasHolder(paneKey(owner.m, owner.pane))) continue;
-        if (isPaneGone(owner.m, owner.pane)) {
-          copy.dropOwner(owner.m, owner.pane);
-          changed = true;
-        }
-      }
-      if (changed && copy.holderCount === 0 && (!copy.dirty || copy.owners.size === 0)) {
-        this.disposeCopy(copy);
-      } else if (changed) {
-        this.syncUnsaved(copy);
-      }
-    }
-    this.followLayouts();
-  }
-
-  /** Re-keys file:// WorkingCopies under `from` to `to` after a rename/move in the explorer. */
-  moveFilePrefix(m: string, from: string, to: string): void {
-    const cleanFrom = normalizePosix(from);
-    const cleanTo = normalizePosix(to);
-    if (!cleanFrom || !cleanTo || cleanFrom === cleanTo) return;
-    for (const copy of [...this.copies.values()]) {
-      if (copy.disposed || copy.m !== m || !copy.uri.startsWith('file://')) continue;
-      if (!within(copy.path, cleanFrom)) continue;
-      const nextPath = cleanTo + copy.path.slice(cleanFrom.length);
-      const nextUri = fileCopyUri(m, nextPath);
-      if (nextUri === copy.uri) continue;
-      const oldUri = copy.uri;
-      const prevPath = copy.path;
-      this.copies.delete(oldUri);
-      // Update any existing unsaved guards pointing at oldUri before mutating uri.
-      for (const owner of copy.owners.values()) {
-        clearGuard(owner.m, owner.pane, oldUri);
-      }
-      copy.uri = nextUri;
-      copy.path = nextPath;
-      copy.name = nextPath.slice(nextPath.lastIndexOf('/') + 1) || nextPath;
-      this.copies.set(nextUri, copy);
-      this.syncUnsaved(copy);
-      copy.emit({ type: 'moved', from: prevPath, to: nextPath });
-      this.modelReady(copy);
-    }
+  /** A plugin supplies the new resource after its operation succeeds.
+   * A reviewed target was already retired. Any draft still there wins. */
+  relocate(copy: WorkingCopy, nextUri: string, nextPath: string): boolean {
+    if (this.get(copy.uri) !== copy || copy.uri === nextUri) return false;
+    const target = this.get(nextUri);
+    if (target?.dirty) return false;
+    if (target) this.retire(target);
+    const oldUri = copy.uri;
+    const from = copy.path;
+    this.copies.delete(oldUri);
+    copy.uri = nextUri;
+    copy.path = nextPath;
+    copy.name = nextPath.slice(nextPath.lastIndexOf('/') + 1) || nextPath;
+    this.copies.set(nextUri, copy);
+    publishDraft(oldUri);
+    this.syncUnsaved(copy, false);
+    copy.emit({ type: 'moved', from, to: nextPath });
+    this.modelReady(copy);
+    return true;
   }
 
   /** Subscribes to external file sync events (e.g. git writeIndex syncing worktree),
@@ -327,8 +330,11 @@ export class WorkingCopyRegistry {
     for (const copy of [...this.copies.values()]) this.disposeCopy(copy);
     this.copies.clear();
     this.modelListeners.clear();
-    this.followLayouts();
   }
 }
 
 export const workingCopies = new WorkingCopyRegistry();
+useStore.subscribe((next, prev) => {
+  if (!next.machinesLoaded || next.machines === prev.machines) return;
+  for (const m of Object.keys(prev.machines)) if (!Object.hasOwn(next.machines, m)) workingCopies.markUnavailable(m);
+});

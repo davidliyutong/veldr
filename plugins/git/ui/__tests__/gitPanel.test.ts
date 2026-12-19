@@ -1860,7 +1860,8 @@ describe('GitPanel', () => {
           expect(posts).toHaveLength(2);
           expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('git.diff.saveFirst'));
         } finally {
-          hold.release({ keepIfDirty: false });
+          hold.release();
+          workingCopies.retire(hold.copy);
         }
         await act(async () => runCommand('git.stage'));
         await flush();
@@ -1890,7 +1891,7 @@ describe('GitPanel', () => {
       expect(copy.dirty).toBe(true);
 
       let saveCalls = 0;
-      copy.setDetachedSaveAdapter(async () => {
+      const offSave = workingCopies.registerSave('git-index', async () => {
         saveCalls++;
         saveIndexCopy(copy, { raw: 'edited\n', savedAt: ver, indexMeta: { exists: true, oid: 'abc', mode: '100644', size: 7 } });
         return true;
@@ -1940,6 +1941,7 @@ describe('GitPanel', () => {
         expect(indexBaseline(copy)?.oid).toBe('abc');
         expect(posts.some((p) => p.action === 'commit')).toBe(true);
       } finally {
+        offSave();
         workingCopies.reset();
         useDialog.setState({ current: undefined });
       }

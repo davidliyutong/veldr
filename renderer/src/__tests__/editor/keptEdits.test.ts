@@ -4,7 +4,7 @@
 // a shared document after a file move.
 
 import { expect, it, vi } from 'vitest';
-import { unsavedPanes } from '../../state/panes';
+import { documentGuard } from '../../state/panes';
 import { fileCopyUri, WorkingCopyRegistry } from '../../editor/workingCopy';
 
 it('only the latest mount of a pane can detach a shared document after a move', async () => {
@@ -14,21 +14,24 @@ it('only the latest mount of a pane can detach a shared document after a move', 
   const cleanup = vi.fn();
   const save = vi.fn(async () => true);
   try {
-    const old = registry.acquire(spec, pane, async () => false);
-    registry.moveFilePrefix('m', '/old', '/new');
-    const live = registry.acquire({ ...spec, path: '/new', uri: fileCopyUri('m', '/new') }, pane, save);
+    const old = registry.acquire(spec, pane);
+    registry.relocate(old.copy, fileCopyUri('m', '/new'), '/new');
+    registry.registerSave('file', save);
+    const live = registry.acquire({ ...spec, name: 'new', path: '/new', uri: fileCopyUri('m', '/new') }, pane);
     expect(old.copy).toBe(live.copy);
     live.copy.updateContent({ dirty: true, hydrated: true });
-    old.release({ keepIfDirty: false, detachedCleanup: cleanup });
+    old.release({ detachedCleanup: cleanup });
     old.release({ detachedCleanup: cleanup });
     expect(cleanup).toHaveBeenCalledTimes(1);
     expect(live.copy.holderCount).toBe(1);
-    expect(unsavedPanes('m', [pane])).toHaveLength(1);
+    expect(documentGuard(live.copy.uri)?.name).toBe('new');
     expect(await live.copy.save()).toBe(true);
     expect(save).toHaveBeenCalledOnce();
-    live.release({ keepIfDirty: false });
+    live.release();
+    expect(live.copy.disposed).toBe(false);
+    registry.retire(live.copy);
     expect(live.copy.disposed).toBe(true);
-    expect(unsavedPanes('m', [pane])).toEqual([]);
+    expect(documentGuard(live.copy.uri)).toBeUndefined();
   } finally {
     registry.reset();
   }

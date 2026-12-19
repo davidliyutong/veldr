@@ -95,7 +95,7 @@ export function saveReceipts<P extends Submission, T>(
     const { m } = data;
     const previous = pending.get(copy);
     const stopCopy = copy.subscribe(({ type }) => {
-      if (pending.get(copy) === p && type !== 'content' && type !== 'external-changed') forgetSubmission(copy);
+      if (pending.get(copy) === p && type !== 'content' && type !== 'save-failed' && type !== 'external-changed') forgetSubmission(copy);
     });
     const stopWindow = useStore.subscribe((next, prev) => {
       if (next.connected === prev.connected && next.machines[m]?.status === prev.machines[m]?.status) return;

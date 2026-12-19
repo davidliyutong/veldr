@@ -75,8 +75,8 @@ export function rowIds(scope: MultiScope): string[] {
     return useStore
       .getState()
       .order.filter(machineUnfolded)
-      .flatMap((m) => (terms.layout(m)?.workspaces ?? []).map((w) => wsKey(m, w.id)));
-  const ws = terms.layout(scope.m)?.workspaces.find((w) => w.id === scope.ws);
+      .flatMap((m) => (terms.presented(m)?.workspaces ?? []).map((w) => wsKey(m, w.id)));
+  const ws = terms.presented(scope.m)?.workspaces.find((w) => w.id === scope.ws);
   if (!ws) return [];
   const records = useDetachedTabs.getState().records;
   return ws.tabs.filter((tb) => !detachedRecordForTab(scope.m, tb, records)).map(tabId);

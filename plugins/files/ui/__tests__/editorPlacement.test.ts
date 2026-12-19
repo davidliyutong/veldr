@@ -20,6 +20,7 @@ const editorTabs = () =>
   );
 
 beforeEach(async () => {
+  definePlugins([filesPlugin]);
   hub = await terminalWorkspace('a', 's1', 'w1', '/home/u/w1');
 });
 
@@ -56,14 +57,16 @@ describe('opening files', () => {
     for (const pane of [L.viewKey(preview.id), 'view:kept']) {
       const { copy, release } = workingCopies.acquire({ uri, m: 'a', path: '/home/u/w1/a.go', name: 'a.go' }, pane);
       copy.updateContent({ dirty: true, hydrated: true });
-      onTestFinished(() => release({ keepIfDirty: false }));
+      onTestFinished(() => {
+        release();
+        workingCopies.retire(copy);
+      });
     }
     await openEditor('a', '/home/u/w1/b.go', { preview: true });
     expect(editorTabs()).toEqual([['s1'], ['editor:/home/u/w1/a.go', 'editor:/home/u/w1/a.go'], ['editor:/home/u/w1/b.go']]);
   });
 
   it("opens what a terminal's command asks for in editors to keep, in that terminal's workspace", async () => {
-    definePlugins([filesPlugin]);
     hub.model.mutate('a', (l) => L.openTerminal(L.createWorkspace(l, 'w2', 'two', '/srv'), 's2', 'w2'));
     hub.model.mutate('a', (l) => L.selectWorkspace(l, 'w1'));
     const off = hub.model.onOpen((m, terminal, files) => void actions.openFromTerminal(m, terminal, files));
@@ -93,7 +96,6 @@ describe('opening files', () => {
       useStore.getState().setPanel(panel);
       useTree.setState(before, true);
     });
-    definePlugins([filesPlugin]);
     vi.stubGlobal('fetch', async () => Response.json({ entries: [] }));
     const stat = vi.spyOn(filesApi, 'stat').mockResolvedValue([]);
     const open = (path: string) => actions.openPath('a', path, { from: 's1', side: true });
@@ -109,7 +111,6 @@ describe('opening files', () => {
   });
 
   it('drops a directory probe when the connection or source terminal goes away', async () => {
-    definePlugins([filesPlugin]);
     const stat = vi.spyOn(filesApi, 'stat').mockResolvedValue([]);
     try {
       const opening = actions.openPath('a', '/work/old.go');
@@ -127,7 +128,6 @@ describe('opening files', () => {
       expect(editorTabs()).toEqual([['editor:/work/new.go']]);
     } finally {
       stat.mockRestore();
-      definePlugins([]);
     }
   });
 

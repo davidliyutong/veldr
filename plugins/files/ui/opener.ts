@@ -212,7 +212,7 @@ async function openEditorPane(m: string, path: string, o: OpenEditorOptions): Pr
       };
   const view = { plugin: FILES_PLUGIN, kind: EDITOR_VIEW, path, ...at };
   const tab = !o.side;
-  const layout = terms.layout(m);
+  const layout = terms.presented(m);
   const target = o.workspace ? layout?.workspaces.find((w) => w.id === o.workspace) : undefined;
   const ws = target ?? (layout ? originOf(m, layout, o.from).ws : undefined);
   const openEditors = ws ? L.pluginViews(ws, FILES_PLUGIN, EDITOR_VIEW).map((v) => v.view) : [];
@@ -323,6 +323,7 @@ export async function openTerminal(m: string, dir: string): Promise<void> {
   const active = current();
   const from = active?.m === m ? active.focused : undefined;
   const leaf = active && from && L.findLeaf(active.layout, from);
+  if (L.isHeld(from)) return;
   try {
     const address = await terms.run(m, { split: true, cwd: dir }, (l, a) => {
       const next = from && leaf && L.samePane(leaf, L.findLeaf(l, from)) ? L.splitPane(l, from, 'horizontal', { terminal: a }) : l;

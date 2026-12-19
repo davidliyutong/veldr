@@ -192,7 +192,7 @@ function machineReady(m: string): boolean {
 /** Where a tab is now: a TabRef names it by its first pane, which stays
  * with it when tabs move. */
 function tabOf(ref: TabRef): { m: string; ws: string; index: number; tab: L.Tab } | undefined {
-  const w = terms.layout(ref.m)?.workspaces.find((x) => x.id === ref.ws);
+  const w = terms.presented(ref.m)?.workspaces.find((x) => x.id === ref.ws);
   const index = w ? w.tabs.findIndex((tb) => tabId(tb) === ref.tab) : -1;
   return w && index >= 0 ? { m: ref.m, ws: ref.ws, index, tab: w.tabs[index] } : undefined;
 }
@@ -204,8 +204,15 @@ const everyTab = (targets: CommandTargets, ok: (at: NonNullable<ReturnType<typeo
     return !!at && ok(at);
   });
 
+const canEditTabs = (targets: CommandTargets | undefined, allowed: (tab: L.Tab) => boolean = () => true) => {
+  const editable = (tab: L.Tab) => !L.hasHeld(tab) && allowed(tab);
+  if (targets) return everyTab(targets, (at) => editable(at.tab));
+  const tab = current()?.tab;
+  return !!tab && editable(tab);
+};
+
 /** The workspace a reference names, as the layout has it now. */
-const workspaceOf = (ref: WorkspaceRef) => terms.layout(ref.m)?.workspaces.find((w) => w.id === ref.ws);
+const workspaceOf = (ref: WorkspaceRef) => terms.presented(ref.m)?.workspaces.find((w) => w.id === ref.ws);
 
 /** Runs fn with each target pane, else with the focused one. */
 const onPanes =
@@ -557,7 +564,7 @@ export const commands: Record<string, CommandDef> = {
   'tab.rename': {
     targets: ['tab'],
     icon: Pencil,
-    enabled: (targets) => (targets ? everyTab(targets) : hasTab()),
+    enabled: (targets) => canEditTabs(targets),
     keyTargets: shownTabRef,
     run: onTabs((m, ws, index) => actions.startTabRename(m, ws, index)),
   },
@@ -645,36 +652,28 @@ export const commands: Record<string, CommandDef> = {
   'tab.pin': {
     targets: ['tab'],
     icon: Pin,
-    enabled(targets) {
-      if (targets) return everyTab(targets, (at) => !at.tab.pinned);
-      const tab = current()?.tab;
-      return !!tab && !tab.pinned;
-    },
+    enabled: (targets) => canEditTabs(targets, (tab) => !tab.pinned),
     keyTargets: shownTabRef,
     run: onTabs((m, ws, index) => actions.pinTab(m, ws, index, true)),
   },
   'tab.unpin': {
     targets: ['tab'],
     icon: PinOff,
-    enabled: (targets) => (targets ? everyTab(targets, (at) => !!at.tab.pinned) : !!current()?.tab?.pinned),
+    enabled: (targets) => canEditTabs(targets, (tab) => !!tab.pinned),
     keyTargets: shownTabRef,
     run: onTabs((m, ws, index) => actions.pinTab(m, ws, index, false)),
   },
   'tab.mute': {
     targets: ['tab'],
     icon: BellOff,
-    enabled(targets) {
-      if (targets) return everyTab(targets, (at) => !at.tab.muted);
-      const tab = current()?.tab;
-      return !!tab && !tab.muted;
-    },
+    enabled: (targets) => canEditTabs(targets, (tab) => !tab.muted),
     keyTargets: shownTabRef,
     run: onTabs((m, ws, index) => actions.muteTab(m, ws, index, true)),
   },
   'tab.unmute': {
     targets: ['tab'],
     icon: Bell,
-    enabled: (targets) => (targets ? everyTab(targets, (at) => !!at.tab.muted) : !!current()?.tab?.muted),
+    enabled: (targets) => canEditTabs(targets, (tab) => !!tab.muted),
     keyTargets: shownTabRef,
     run: onTabs((m, ws, index) => actions.muteTab(m, ws, index, false)),
   },
@@ -734,13 +733,13 @@ export const commands: Record<string, CommandDef> = {
   'pane.splitRight': {
     targets: ['pane'],
     icon: Columns2,
-    enabled: (targets) => !!targets || hasPane(),
+    enabled: (targets) => (targets ? refsOf(targets, 'pane').every((r) => !L.isHeld(r.pane)) : hasPane() && !L.isHeld(current()?.focused)),
     run: onPanes((m, pane) => void actions.split(m, pane, 'right')),
   },
   'pane.splitDown': {
     targets: ['pane'],
     icon: Rows2,
-    enabled: (targets) => !!targets || hasPane(),
+    enabled: (targets) => (targets ? refsOf(targets, 'pane').every((r) => !L.isHeld(r.pane)) : hasPane() && !L.isHeld(current()?.focused)),
     run: onPanes((m, pane) => void actions.split(m, pane, 'down')),
   },
   'pane.close': {
@@ -762,7 +761,8 @@ export const commands: Record<string, CommandDef> = {
   'pane.zoom': {
     targets: ['pane'],
     icon: Maximize2,
-    enabled: (targets) => !!targets || (hasPane() && paneCount() > 1),
+    enabled: (targets) =>
+      targets ? refsOf(targets, 'pane').every((r) => !L.isHeld(r.pane)) : hasPane() && !L.isHeld(current()?.focused) && paneCount() > 1,
     disabledReason: () => because(hasPane() ? 'menu.disabled.onePane' : 'menu.disabled.noPane'),
     run: onPanes((m, pane) => actions.zoom(m, pane)),
   },

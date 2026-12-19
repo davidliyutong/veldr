@@ -45,10 +45,10 @@ export function getDetachedCurrent(target: Window = commandWindow()): DetachedCu
   const portal = portalFor(target);
   if (!portal) return;
   const { m, panes } = portal;
-  const l = terms.layout(m);
+  const l = terms.presented(m);
   if (!l) return;
   for (const pane of panes) {
-    const at = L.locate(l, pane);
+    const at = L.locate(l, terms.presentationKey(m, pane, portal.winId));
     if (at) return { m, wsId: l.workspaces[at.workspace].id, tabIndex: at.tab };
   }
 }
@@ -61,7 +61,7 @@ export function detachedRecordForTab(
 ): DetachedRecord | undefined {
   const panes = L.tabPanes(tab);
   for (const r of Object.values(records)) {
-    if (r.m === m && r.panes.some((p) => panes.includes(p))) return r;
+    if (r.m === m && r.panes.some((p) => panes.includes(terms.presentationKey(m, p, r.winId)))) return r;
   }
   return undefined;
 }
@@ -80,7 +80,7 @@ export function detachedRecordForPane(
   records: Record<string, DetachedRecord> = useDetachedTabs.getState().records,
 ): DetachedRecord | undefined {
   for (const r of Object.values(records)) {
-    if (r.m === m && r.panes.some((p) => p === pane)) return r;
+    if (r.m === m && r.panes.some((p) => terms.presentationKey(m, p, r.winId) === pane)) return r;
   }
   return undefined;
 }
@@ -204,10 +204,10 @@ export async function openDetachedTab(
   index: number,
   opts: { screenX?: number; screenY?: number; width?: number; height?: number; title?: string } = {},
 ): Promise<boolean> {
-  const layout = terms.layout(m);
+  const layout = terms.presented(m);
   const ws = layout?.workspaces.find((w) => w.id === wsId);
   const tab = ws?.tabs[index];
-  if (!ws || !tab) return false;
+  if (!ws || !tab || L.hasHeld(tab)) return false;
   const panes = L.tabPanes(tab);
   const pane = tab.focused || panes[0];
   if (!pane) return false;

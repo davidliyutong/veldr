@@ -68,7 +68,7 @@ import { moveToSidebar, panelOfView } from '../workbench/panelPanes';
 /** A command's key, as menu items show it; none when it is unbound. */
 const hint = (action: string) => keyHint(action) || undefined;
 
-const workspaceOf = (m: string, ws: string) => terms.layout(m)?.workspaces.find((w) => w.id === ws);
+const workspaceOf = (m: string, ws: string) => terms.presented(m)?.workspaces.find((w) => w.id === ws);
 
 /** The targets of a pane's, a tab's or a workspace's items. */
 const paneRef = (m: string, pane: string): ObjectRef[] => [{ kind: 'pane', m, pane }];
@@ -127,8 +127,9 @@ function copyPlace(place: FileRef | DirRef): MenuItem {
  * preview's file), splitting it (a new terminal in its directory), showing
  * it alone, moving it to another workspace, a terminal's folder in VS Code, closing it. */
 export function paneMenu(m: string, pane: string): MenuEntry[] {
+  if (L.isHeld(pane)) return [{ label: t('command.pane.close'), run: () => void actions.closePane(m, pane) }];
   const s = useWindowUI.getState();
-  const layout = terms.layout(m);
+  const layout = terms.presented(m);
   const leaf = layout ? L.findLeaf(layout, pane) : null;
   const zoomed = s.zoomed?.m === m && s.zoomed.pane === pane;
   const target = paneRef(m, pane);
@@ -176,7 +177,7 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
       copyItem.push(copyPlace(place), 'sep');
     }
     const valid = () => {
-      const live = terms.layout(m);
+      const live = terms.presented(m);
       const now = live && L.findLeaf(live, pane);
       return L.samePane(leaf, now);
     };
@@ -219,7 +220,7 @@ const renameItem = (m: string, pane: string): MenuItem => commandItem('pane.rena
  * view-only. */
 function terminalPaneEntries(m: string, pane: string | undefined): { arrange: MenuEntry[]; program: MenuEntry[]; close: MenuEntry[] } {
   const none = { arrange: [], program: [], close: [] };
-  const layout = terms.layout(m);
+  const layout = terms.presented(m);
   const leaf = pane && layout ? L.findLeaf(layout, pane) : null;
   if (!pane || !leaf || !L.isTerminalLeaf(leaf)) return none;
   const target = paneRef(m, pane);
@@ -404,7 +405,7 @@ function selectedTabs(m: string, ws: string, keys: string[]) {
 /** Moving tabs (by their first panes) to another workspace of their
  * machine, or into a new one (also the tab bar's selection bar's). */
 function workspaceMoves(m: string, ws: string, keys: string[]): MenuEntry[] {
-  const others = (terms.layout(m)?.workspaces ?? []).filter((w) => w.id !== ws);
+  const others = (terms.presented(m)?.workspaces ?? []).filter((w) => w.id !== ws);
   return [
     ...others.map((w) => ({ label: workspaceTitle(m, w), keywords: w.cwd, run: () => actions.moveTabsToWorkspace(m, keys, w.id) })),
     ...(others.length ? ['sep' as const] : []),
@@ -451,7 +452,7 @@ function paneCloseItem(m: string, pane: string): MenuItem {
       [
         m,
         () => {
-          const l = terms.layout(m);
+          const l = terms.presented(m);
           return l && L.findLeaf(l, pane) ? { panes: [pane] } : undefined;
         },
       ],
@@ -562,9 +563,9 @@ export function allTabsMenu(m: string, ws: string, shown: number): MenuEntry[] {
  * when terminals end, a confirmation naming them when agents at work
  * would end or from the keyboard). */
 export function workspacesMenu(keys: string[]): MenuEntry[] {
-  const by = [...wsByMachine(keys)].filter(([m]) => terms.layout(m));
+  const by = [...wsByMachine(keys)].filter(([m]) => terms.presented(m));
   if (!by.length) return [];
-  const muted = by.every(([m, ids]) => ids.every((id) => terms.layout(m)!.workspaces.find((w) => w.id === id)?.muted));
+  const muted = by.every(([m, ids]) => ids.every((id) => terms.presented(m)!.workspaces.find((w) => w.id === id)?.muted));
   // Those of machines with a layout, which the items count.
   const targets = by.flatMap(([m, ids]) => ids.map((ws): ObjectRef => ({ kind: 'workspace', m, ws })));
   return [
@@ -574,7 +575,7 @@ export function workspacesMenu(keys: string[]): MenuEntry[] {
       by.map(([m, ids]) => [
         m,
         () => {
-          const l = terms.layout(m);
+          const l = terms.presented(m);
           if (!l) return undefined;
           const list = ids.map((id) => l.workspaces.find((w) => w.id === id));
           if (list.some((w) => !w)) return undefined;
@@ -592,6 +593,18 @@ export function tabMenu(m: string, ws: string, index: number): MenuEntry[] {
   if (!w) return [];
   const shownTab = w.tabs[index];
   if (!shownTab) return [];
+  if (L.hasHeld(shownTab)) {
+    const matches = L.captureTabInstance(shownTab);
+    return [
+      {
+        label: t('command.tab.close'),
+        run: () => {
+          const i = workspaceOf(m, ws)?.tabs.findIndex(matches);
+          if (i !== undefined && i >= 0) void actions.closeTab(m, ws, i);
+        },
+      },
+    ];
+  }
   const shownLeaf = L.leafOf(shownTab.root, shownTab.focused);
   const resolve = menuTab(m, ws, shownTab);
   const n = w.tabs.length;
@@ -599,7 +612,7 @@ export function tabMenu(m: string, ws: string, index: number): MenuEntry[] {
   const writable = captureWrite();
   const move = (by: -1 | 1) => () => {
     const now = resolve();
-    if (now !== undefined) terms.mutate(m, (l) => L.moveTab(l, ws, now, now + by));
+    if (now !== undefined) terms.editTab(m, ws, now, (l, i) => L.moveTab(l, ws, i, i + by));
   };
   const beside = (which: 'left' | 'others' | 'right', item?: MenuItem) => {
     const keys = actions.tabsBeside(m, ws, index, which);
@@ -676,7 +689,7 @@ function tabPlaceEntries(m: string, leaf: L.Leaf | null, pane: string, tab: Obje
 
 /** A workspace's menu: edit its name and directory, new tab in it, move up or down, close. */
 export function workspaceMenu(m: string, ws: string): MenuEntry[] {
-  const layout = terms.layout(m);
+  const layout = terms.presented(m);
   if (!layout) return [];
   const i = layout.workspaces.findIndex((w) => w.id === ws);
   const n = layout.workspaces.length;
@@ -716,7 +729,7 @@ export function workspaceMenu(m: string, ws: string): MenuEntry[] {
         [
           m,
           () => {
-            const l = terms.layout(m);
+            const l = terms.presented(m);
             if (!l?.workspaces.some((w) => w.id === ws)) return undefined;
             const others = l.workspaces.filter((w) => w.id !== ws);
             return { panes: others.flatMap((w) => w.tabs.flatMap(L.tabPanes)), ok: sameOthers(others.map((w) => w.id)) };

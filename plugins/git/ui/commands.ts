@@ -71,7 +71,7 @@ function unstagePathsFor(ref: GitChangeRef, orig?: string): string[] {
   if (orig) return [ref.path, orig];
   const f = useGit.getState().repos[repoKey(ref.m, ref.repo)]?.status?.files.find((x) => x.path === ref.path);
   if (f?.orig) return [f.path, f.orig];
-  const layout = terms.layout(ref.m);
+  const layout = terms.presented(ref.m);
   if (layout) {
     for (const ws of layout.workspaces) {
       for (const tab of ws.tabs) {

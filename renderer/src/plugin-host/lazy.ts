@@ -68,6 +68,7 @@ export interface LazySidebarStub {
 }
 
 export interface LazyPaneViewStub {
+  doc?(m: string, view: PluginView): string | undefined;
   icon: IconComponent;
   iconFor?(m: string, view: PluginView): IconComponent | undefined;
   title(m: string, view: PluginView): string;
@@ -410,6 +411,7 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
                     ),
                 }
               : {}),
+            doc: v.doc,
             ...(v.preview
               ? {
                   preview: (m, view) =>

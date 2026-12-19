@@ -8,6 +8,7 @@ import { AGENT, chatPane, log, newChat, send } from '../harness/chat';
 import type { Instance } from '../harness/instance';
 import { cdInTerminal, newTerminalTab, terminalOfPane } from '../harness/ui';
 import { waitFor } from '../harness/wait';
+import { tearOff } from '../harness/documents';
 
 /** A stand-in for Claude Code run in a terminal as ./claude: it writes, as
  * Claude Code does, its record of its process (~/.claude/sessions/<pid>.json)
@@ -222,4 +223,47 @@ test('a window in the background gets a desktop notification whose click shows t
       })
       .catch(() => {});
   }
+});
+
+test('closing an auxiliary split returns a busy agent, closes the idle terminal with Undo, and keeps a waiting turn', async ({
+  app,
+  instance,
+  term,
+  remoteClient,
+}) => {
+  const { desktop } = remoteClient;
+  const script = join(instance.work, 'claude');
+  writeFileSync(script, FAKE_CLAUDE(randomUUID()), { mode: 0o755 });
+  await newTerminalTab(app);
+  const addr = await terminalOfPane(term, 1);
+  await cdInTerminal(app, term, addr, instance.work);
+  await app.keyboard.type('./claude');
+  await app.keyboard.press('Enter');
+  await waitFor(() => term.agent(addr).agent_status === 'working', { what: 'the agent working', timeout: 30_000 });
+  await app.getByRole('button', { name: 'Split Right' }).first().click();
+  await expect(app.locator('.pane:not(.kept) .term-input')).toHaveCount(2);
+  const idle = await terminalOfPane(term, 2);
+  const closeSplit = async () => {
+    const child = await tearOff(desktop, app);
+    await expect(child.locator('.term-input')).toHaveCount(2);
+    const native = await desktop.app.browserWindow(child);
+    try {
+      await native.evaluate((w) => w.close());
+    } finally {
+      await native.dispose();
+    }
+    await expect.poll(() => child.isClosed()).toBe(true);
+    await expect(app.getByRole('dialog')).toHaveCount(0);
+    await expect(app.locator('.pane:not(.kept) .term-input')).toHaveCount(1);
+    await expect(app.locator('.pane:not(.kept)')).toHaveAttribute('data-pane', addr);
+  };
+  await closeSplit();
+  expect(term.agent(addr).agent_status).toBe('working');
+  await app.locator('.ui-toast', { hasText: 'Tab closed.' }).getByRole('button', { name: 'Undo' }).click();
+  await expect(app.locator('.pane:not(.kept) .term-input')).toHaveCount(2);
+  await expect(app.locator('.pane[data-pane="' + idle + '"] .term-input')).toBeVisible();
+  writeFileSync(join(instance.work, 'block'), '');
+  await waitFor(() => term.agent(addr).agent_status === 'blocked', { what: 'the agent waiting', timeout: 30_000 });
+  await closeSplit();
+  expect(term.agent(addr).agent_status).toBe('blocked');
 });

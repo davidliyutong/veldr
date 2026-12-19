@@ -1,7 +1,8 @@
+import { workingCopies } from '../editor/workingCopy';
 // The body of a plugin's pane (core/layout.ts PluginLeaf), drawn by the
 // plugin that made it (renderer/src/plugin-host); while that plugin is off, or
 // this version lacks it or its view, the pane says so and keeps its place.
-import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useSyncExternalStore, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Eye, Puzzle } from 'lucide-react';
 import { enablePlugin } from '../plugin-host/switch';
 import { actions } from '../actions';
@@ -51,6 +52,9 @@ export const PluginPane = memo(function PluginPane({
   // Re-rendered when a plugin is turned on or off, or finishes lazy-loading.
   useActivePlugins();
   const state = paneViewState(view, m);
+  const uri = ('def' in state && state.def.doc?.(m, view)) || '';
+  const subscribe = useCallback((fn: () => void) => (uri ? workingCopies.onReplacement(uri, fn) : () => {}), [uri]);
+  const generation = useSyncExternalStore(subscribe, () => workingCopies.generation(uri));
   const viewRef = useRef(view);
   viewRef.current = view;
   useEffect(
@@ -99,7 +103,7 @@ export const PluginPane = memo(function PluginPane({
         <PluginBoundary plugin={pluginName(view.plugin)} pluginId={view.plugin} resetKey={JSON.stringify(view)}>
           {state.kind === 'shown' && (
             <PaneHeaderSlot.Provider value={header}>
-              <state.def.component m={m} pane={pane} view={view} focused={focused} shown={shown} />
+              <state.def.component key={generation} m={m} pane={pane} view={view} focused={focused} shown={shown} />
             </PaneHeaderSlot.Provider>
           )}
         </PluginBoundary>

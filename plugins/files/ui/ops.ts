@@ -56,7 +56,7 @@ import { compareEntries } from './compare';
 import { ConflictError, errorText, filesApi, FilesError, type Result } from './api';
 import { decorationsOf } from './decorations';
 import { recheckGone } from './gone';
-import { noteMoved } from './moved';
+import { moveFileCopies } from './moved';
 import { showProperties } from './properties';
 import { quickDiff } from './quickDiff';
 import { captureServiceAction } from '@host/actionContext';
@@ -328,7 +328,10 @@ export { openToSide, quickLook } from './opener';
 
 /** Keeps a preview editor open: the next preview opens beside it. */
 export function keepEditor(m: string, pane: string) {
-  terms.mutate(m, (l) => L.setViewFields(l, pane, { preview: false }));
+  if (L.isHeld(pane)) return;
+  const layout = terms.presented(m);
+  const leaf = layout && L.findLeaf(layout, pane);
+  if (leaf) terms.mutate(m, (l) => (L.samePane(leaf, L.findLeaf(l, pane)) ? L.setViewFields(l, pane, { preview: false }) : l));
 }
 
 /** Opens a file in the editor (preview, else to keep); a directory is
@@ -437,7 +440,7 @@ function afterMoves(pairs: ReadonlyArray<readonly [string, string]>, path: strin
  * the old path. */
 export function followMove(m: string, pairs: ReadonlyArray<readonly [string, string]>) {
   if (!pairs.length) return;
-  for (const [from, to] of pairs) noteMoved(m, from, to);
+  for (const [from, to] of pairs) moveFileCopies(m, from, to);
   terms.mutate(m, (l) => {
     let next = l;
     for (const ws of l.workspaces)

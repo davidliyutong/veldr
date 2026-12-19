@@ -93,13 +93,13 @@ describe('discarding files', () => {
     expect(panesOfFiles(layout, '/elsewhere', ['src/a.ts'])).toEqual([]);
   });
 
-  it.each([false, true])('closes only this window’s panes after discard (second editor detached: %s)', async (detached) => {
+  it.each([false, true])('closes the reviewed panes across windows after discard (second editor detached: %s)', async (detached) => {
     if (detached) detach('view:d2', 'view:e2');
     const done = discard('m', ROOT, files);
     await answer(true);
     expect(await done).toBe(true);
     expect(posts).toEqual([{ action: 'discard', body: { paths: ['src/a.ts'], untracked: ['notes/'], repo: ROOT } }]);
-    expect(panes()).toEqual(detached ? ['view:d2', 'view:e2', 'view:e3'] : ['view:d2', 'view:e3']);
+    expect(panes()).toEqual(['view:d2', 'view:e3']);
   });
 
   it('asks about unsaved text first, as closing would', async () => {

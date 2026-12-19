@@ -1,7 +1,6 @@
 import { commandWindow } from '@workspace/ui/window';
 // Mounted and detached documents share the same guard. Pane visibility
 // does not determine ownership of unsaved changes.
-import { workingCopies } from '../editor/workingCopy';
 import { allUnsaved, getUnsaved, reviewUnsaved, unsavedPanes, anyUnsaved, type UnsavedGuard } from '../state/panes';
 import { saveChangesDialog } from '@workspace/ui/dialogState';
 import { t } from '../i18n';
@@ -9,10 +8,6 @@ import { t } from '../i18n';
 /** Reusing a pane would replace its current document, even when another
  * pane still owns a split of that document. */
 export const hasUnsaved = (m: string, pane: string) => !!getUnsaved(m, pane);
-
-export function dropEdit(m: string, pane: string) {
-  workingCopies.dropPane(m, pane);
-}
 
 /** Before panes close: true to go on (nothing unsaved, saved, or Don't
  * Save), false to keep them (Cancel, or a save that failed). */

@@ -70,7 +70,11 @@ export type PreviewLeaf = Extra & { preview: PreviewView };
 /** A pane a plugin draws (renderer/src/plugin-host): its kind of pane, and fields
  * of the plugin's own. */
 export type PluginView = Extra & { id: string; plugin: string; kind: string };
-export type PluginLeaf = Extra & { view: PluginView };
+// Only a local projection supplies this key. Symbol fields never enter JSON.
+export const presentation = Symbol('local presentation');
+export const isHeld = (key: string | undefined) => key?.startsWith('held:') === true;
+export const hasHeld = (tab: Tab) => tabPanes(tab).some(isHeld);
+export type PluginLeaf = Extra & { view: PluginView; [presentation]?: string };
 /** A pane: a terminal, a VS Code view, a preview or a plugin's pane. */
 export type Leaf = TerminalLeaf | CodeLeaf | PreviewLeaf | PluginLeaf;
 /** ratio is the first child's share, 0.1 to 0.9. */
@@ -141,7 +145,7 @@ export function paneKey(node: Node): string | undefined {
   if (isTerminalLeaf(node)) return node.terminal;
   if (isCodeLeaf(node)) return codeKey(node.code.id);
   if (isPreviewLeaf(node)) return previewKey(node.preview.id);
-  if (isPluginLeaf(node)) return viewKey(node.view.id);
+  if (isPluginLeaf(node)) return node[presentation] ?? viewKey(node.view.id);
   return undefined;
 }
 
@@ -178,7 +182,7 @@ export interface ViewPane {
 
 /** The plugins' panes of a tree, in order. */
 export const viewsOf = (node: Node): ViewPane[] =>
-  leavesOf(node).flatMap((l) => (isPluginLeaf(l) ? [{ key: viewKey(l.view.id), view: l.view }] : []));
+  leavesOf(node).flatMap((l) => (isPluginLeaf(l) ? [{ key: paneKey(l)!, view: l.view }] : []));
 
 export const tabPanes = (tab: Tab): string[] => panesOf(tab.root);
 
@@ -994,9 +998,7 @@ export function setTerminalFields(layout: Layout, terminal: string, patch: Extra
 export function pluginViews(ws: Workspace, plugin: string, kind?: string): { key: string; view: PluginView; tab: number }[] {
   return ws.tabs.flatMap((t, tab) =>
     leavesOf(t.root).flatMap((l) =>
-      isPluginLeaf(l) && l.view.plugin === plugin && (!kind || l.view.kind === kind)
-        ? [{ key: viewKey(l.view.id), view: l.view, tab }]
-        : [],
+      isPluginLeaf(l) && l.view.plugin === plugin && (!kind || l.view.kind === kind) ? [{ key: paneKey(l)!, view: l.view, tab }] : [],
     ),
   );
 }

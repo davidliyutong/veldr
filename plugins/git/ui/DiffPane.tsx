@@ -7,7 +7,7 @@ import { gitIndexCopyUri, indexBaseline, loadIndexCopy } from './indexCopy';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { saveHandlers } from '@host/saveKey';
-import { capturePlacement } from '@host/actionContext';
+import { capturePlacement, withReviewedClose } from '@host/actionContext';
 import { captureMachine, captureWrite } from '@host/writeContext';
 import { ApiError } from '@host/http';
 import { APP_SLUG } from '@workspace/client-core/brand';
@@ -23,7 +23,6 @@ import { isMac, keyLabel } from '@workspace/input/keys';
 import { EMPTY, loadSides } from './diffSides';
 import { createViewScrollStore, isScrollOrigin, isScrollSnapshot, type ScrollSnapshot } from '@host/viewScroll';
 import type { PaneViewProps } from '@host/contributions';
-import { askUnsaved } from '@host/unsaved';
 import {
   eolName,
   hasLoneCR,
@@ -50,7 +49,7 @@ import { addEditorMenuItems, watchEditor } from '@host/editorMenu';
 import { FileExplorerService, serviceRegistry, type FileExplorerApi } from '@host/services';
 import { saveIndex, recoverIndex } from './indexSave';
 import { gitApi, errorText, isIndexConflict, type Blob, type StatusFile } from './api';
-import { baseName, diffOf, discard, join, openFile, short, type DiffMode, type DiffView } from './ops';
+import { baseName, diffIdentity, diffOf, discard, join, openFile, short, type DiffMode, type DiffView } from './ops';
 import { BinaryNote, MediaDiff, binaryKind, type Sides } from './BinaryDiff';
 import { changePatch, lineChangeOf, rangePatch, type Direction, type LineChange, type LineRange, type Side } from './patch';
 import { refresh, repoKey, runGit, useGit, useRepo } from './state';
@@ -267,6 +266,7 @@ export function selectedLines(sels: { startLineNumber: number; endLineNumber: nu
  * (media) or another binary file's sizes (binary), both sides with them. */
 type Status =
   | { kind: 'loading' }
+  | { kind: 'draft'; message?: string }
   | { kind: 'ready' }
   | { kind: 'media' | 'binary'; sides: Sides }
   | { kind: 'tooLarge' }
@@ -309,6 +309,16 @@ function savedSide(copy: WorkingCopy, worktree: boolean): Blob {
 
 // Mounted and detached panes share the index baseline and the decision
 // about what can be applied to an open working-tree editor.
+const editors = new WeakMap<WorkingCopy, Monaco>();
+export function registerIndexWriter() {
+  return workingCopies.registerSave(
+    'git-index',
+    async (copy, force) =>
+      !!copy.repo &&
+      !!(await saveStaged(copy, { repo: copy.repo, path: copy.path, mode: 'staged' }, force, editors.get(copy))) &&
+      !copy.dirty,
+  );
+}
 async function saveStaged(copy: WorkingCopy, { repo, path }: DiffView, force: boolean, monaco?: Monaco) {
   const { m, model, raw } = copy;
   const mode = mixedLineEndings();
@@ -382,8 +392,6 @@ async function saveWorktree(
   }
 }
 
-const diffIdentity = (d: DiffView) => JSON.stringify([d.repo, d.path, d.mode, d.rev, d.rev2, d.parent, d.orig, d.revOrig, d.untracked]);
-
 export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   const d = diffOf(view);
 
@@ -397,7 +405,6 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   const savedAt = useRef(0);
   const originalShown = useRef(false);
   const modifiedShown = useRef(false);
-  const discardOnRelease = useRef<number | undefined>(undefined);
   const [status, setStatus] = useState<Status>({ kind: 'loading' });
   const [conflict, setConflict] = useState<{ kind: 'index' | 'worktree'; detail?: string } | undefined>(undefined);
   const [syncNotice, setSyncNotice] = useState<'index_only_overlap' | 'index_only_changed' | undefined>(undefined);
@@ -425,7 +432,8 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   const rules = mixedRules(eolMode, texts.left, texts.right);
   // The gutter beside changes: its Stage and Unstage, and Revert in a
   // writable side; a submodule commit-pointer diff has neither.
-  const gutter = !isSubmodule;
+  const held = L.isHeld(pane);
+  const gutter = !held && !isSubmodule;
   const shown = useRef({ inline, fold, diffWordWrap, gutter });
   shown.current = { inline, fold, diffWordWrap, gutter };
   const statusFilesRef = useRef(st?.status?.files);
@@ -518,7 +526,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       try {
         s = await loadSides(m, d, ac.signal, fresh ? undefined : { statusFiles: statusFilesRef.current, reuse: effectiveReuse });
       } catch (e) {
-        if (!stale()) setStatus({ kind: 'error', message: errorText(e) });
+        if (!stale()) setStatus({ kind: source?.dirty ? 'draft' : 'error', message: errorText(e) });
         return;
       }
       if (stale()) return;
@@ -692,7 +700,6 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     loaded.current = undefined;
     originalShown.current = false;
     modifiedShown.current = false;
-    discardOnRelease.current = undefined;
     setConflict(undefined);
     setSyncNotice(undefined);
     setRightMode(undefined);
@@ -705,30 +712,22 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       ? workingCopies.acquire(
           d.mode === 'worktree'
             ? { uri: fileCopyUri(m, absPath), m, path: absPath, name: baseName(d.path) }
-            : { uri: gitIndexCopyUri(m, d.repo, d.path), m, path: d.path, name: baseName(d.path) },
+            : { uri: gitIndexCopyUri(m, d.repo, d.path), m, repo: d.repo, path: d.path, name: baseName(d.path) },
           pane,
-          (force) => saveRef.current(force),
         )
       : undefined;
     const copy = holder?.copy;
     copyRef.current = copy;
 
-    const backgroundSave = async (force = false): Promise<boolean> => {
-      if (!copy?.model) return false;
-      if (d.mode === 'staged') {
-        try {
-          const result = await saveStaged(copy, d, force, created?.monaco);
-          return !!result && !copy.dirty;
-        } catch (e) {
-          useStore.getState().toast(t('git.diff.saveFailed', { error: errorText(e) }), undefined, undefined, 'error');
-          return false;
-        }
-      }
-      return saveWorktree(copy, d, force);
-    };
     if (copy) {
       offCopy = copy.subscribe((ev) => {
         if (disposed) return;
+        if (ev.type === 'save-failed') {
+          const explorer = serviceRegistry.binding(FileExplorerService)?.impl;
+          if (explorer?.isConflictError?.(ev.error)) setConflict({ kind: 'worktree' });
+          else if (isIndexConflict(ev.error)) setConflict({ kind: 'index', detail: ev.error.detail });
+          return;
+        }
         if (ev.type === 'content') {
           setDirty(copy.dirty);
           return;
@@ -755,11 +754,12 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       if (disposed) return created.editor.dispose();
       void addDiffGutterActions(diffGutterActions());
       const { monaco, editor } = created;
+      if (copy) editors.set(copy, monaco);
       const origUri = monaco.Uri.from({
         scheme: scheme('l'),
         path: '/' + d.path,
         query: `m=${m}&pane=${pane}`,
-        fragment: gutterActionOf(d) ?? '',
+        fragment: held ? '' : (gutterActionOf(d) ?? ''),
       });
       const resource =
         d.mode === 'worktree'
@@ -770,9 +770,20 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       const detached = rawDetached && rawDetached.key === key ? rawDetached : undefined;
       if (rawDetached && !detached) rawDetached.original.dispose();
 
-      const original = detached?.original ?? monaco.editor.getModel(origUri) ?? monaco.editor.createModel('', undefined, origUri);
+      // A locally held presentation gets a new pane key. Keep its last
+      // comparison visible offline, with a separate read-only model so a
+      // later reuse of the shared key cannot change this side.
+      const priorPane = L.viewKey(view.id);
+      let left = '';
+      if (held && !detached && copy?.isDetachedFor(m, priorPane)) {
+        const prior = copy.takeDetachedState<DetachedDiffState>(m, priorPane);
+        if (prior?.key === key) left = prior.original.getValue();
+        prior?.original.dispose();
+        copy.dropOwner(m, priorPane);
+      }
+      const original = detached?.original ?? monaco.editor.getModel(origUri) ?? monaco.editor.createModel(left, undefined, origUri);
       const hadDirtyBuffer = !!(copy && (copy.dirty || detached));
-      if (detached) originalShown.current = true;
+      if (detached || left) originalShown.current = true;
       if (copy && (copy.hydrated || copy.model)) modifiedShown.current = true;
       const modified = copy
         ? attachTextModel(copy, monaco, resource)
@@ -829,6 +840,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       if (hadDirtyBuffer && copy) {
         sides.current.right = detached?.right ?? savedSide(copy, d.mode === 'worktree');
         setDirty(copy.dirty);
+        setStatus({ kind: 'draft' });
         await show(true);
         if (!disposed && d.mode === 'staged') void recoverIndex(copy);
       } else {
@@ -856,10 +868,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
         return;
       }
       if (copyRef.current === copy) copyRef.current = undefined;
-      const keep = discardOnRelease.current !== copy.revision;
       holder.release({
-        keepIfDirty: keep,
-        detachedSave: backgroundSave,
         detachedState: model ? ({ key, original: model.original, right: sides.current.right } satisfies DetachedDiffState) : undefined,
         detachedCleanup: () => {
           model?.original.dispose();
@@ -1103,7 +1112,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     active: status.kind === 'ready',
   });
   const name = baseName(d.path);
-  const canRanges = status.kind === 'ready' && changes > 0 && rules.ranges && !isSubmodule;
+  const canRanges = !held && status.kind === 'ready' && changes > 0 && rules.ranges && !isSubmodule;
   // A binary file: no text, so no changes to go through, fold or stage.
   const binary = status.kind === 'media' || status.kind === 'binary';
 
@@ -1184,26 +1193,22 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   const switchMode = async (mode: DiffMode) => {
     if (mode === d.mode) return;
     const target = captureDiff();
-    const copy = copyRef.current;
-    if (copy?.dirty ?? dirty) {
-      const ok = await askUnsaved([{ name: baseName(d.path), save: async () => target.unchanged() && (await saveRef.current()) }]);
-      if (!ok || !target.current() || (copy?.dirty && !target.unchanged())) return;
-    }
-    if (!target.current()) return;
-    discardOnRelease.current = copy?.dirty ? copy.revision : undefined;
-    const changed = terms.mutate(m, (l) => {
-      const leaf = L.findLeaf(l, pane);
-      if (
-        !leaf ||
-        !L.isPluginLeaf(leaf) ||
-        leaf.view.plugin !== view.plugin ||
-        leaf.view.kind !== view.kind ||
-        diffIdentity(diffOf(leaf.view)) !== key
-      )
-        return l;
-      return L.setViewFields(l, pane, modeFields(mode, fileStatus, d));
+    if (L.isHeld(pane)) return;
+    return withReviewedClose([[m, [pane]]], { bulk: false }, async () => {
+      if (!target.current()) return;
+      await terms.closePresentations(m, [pane], [], (l) => {
+        const leaf = L.findLeaf(l, pane);
+        if (
+          !leaf ||
+          !L.isPluginLeaf(leaf) ||
+          leaf.view.plugin !== view.plugin ||
+          leaf.view.kind !== view.kind ||
+          diffIdentity(diffOf(leaf.view)) !== key
+        )
+          return l;
+        return L.setViewFields(l, pane, modeFields(mode, fileStatus, d));
+      });
     });
-    if (!changed) discardOnRelease.current = undefined;
   };
   const actions: ActionBarItem[] = [
     {
@@ -1358,8 +1363,18 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       }}
       onKeyDown={saveKeys.root}
     >
-      <PaneHeaderActions config={{ status: unsaved, actions }} label={t('pane.actions')} />
-      {status.kind === 'ready' && conflict && (
+      <PaneHeaderActions
+        config={{ status: unsaved, actions: held ? actions.filter((a) => a.id === 'git.diff.save') : actions }}
+        label={t('pane.actions')}
+      />
+      {status.kind === 'draft' && status.message && (
+        <NoticeBar
+          tone="warning"
+          text={status.message}
+          actions={[{ label: t('git.diff.reload'), onPress: () => void show(false, true) }]}
+        />
+      )}
+      {(status.kind === 'ready' || status.kind === 'draft') && conflict && (
         <NoticeBar
           tone="warning"
           data-notice="conflict"
@@ -1394,7 +1409,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       {status.kind === 'tooLarge' && <EmptyState>{t('git.diff.tooLarge', { name })}</EmptyState>}
       {status.kind === 'error' && <ErrorState onRetry={() => void show(false, true)}>{status.message}</ErrorState>}
       {status.kind === 'loading' && <LoadingState>{t('git.loading')}</LoadingState>}
-      <div ref={host} className="git-diff-host" hidden={status.kind !== 'ready'} />
+      <div ref={host} className="git-diff-host" hidden={status.kind !== 'ready' && status.kind !== 'draft'} />
       {focused && (
         <HunkBar
           ed={ed}
@@ -1406,7 +1421,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
           version={diffVersion}
         />
       )}
-      {DiffOverlay && <DiffOverlay ctx={reviewCtx} />}
+      {!held && DiffOverlay && <DiffOverlay ctx={reviewCtx} />}
       {find}
     </div>
   );

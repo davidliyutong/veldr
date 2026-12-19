@@ -11,14 +11,12 @@ import { takeClosed, type ClosedRecord } from '../workbench/closedPanes';
 import { captureTab } from '../workbench/layoutTarget';
 import { captureWrite } from '../state/writeContext';
 import { clearMulti, tabId } from '../workbench/multiSelect';
-import { confirmUnsaved } from '../workbench/unsaved';
 import { t } from '../i18n';
 import { newWorkspaceDialog } from '@workspace/ui/dialogState';
 import {
   axisOf,
   closeWithUndo,
-  guardClose,
-  confirmBulkClose,
+  withReviewedClose,
   current,
   focusDom,
   focusPaneInLayout,
@@ -119,13 +117,20 @@ export function createPaneActions(self: PaneActionDeps) {
      * pane's folder, a preview's file's directory); gpu: the NVIDIA GPU its
      * programs get when they name none. */
     async split(m: string, pane: string, dir: 'right' | 'down', argv?: string[], gpu?: string) {
-      terms.mutate(m, (l) => focusPaneInLayout(l, pane));
+      if (L.isHeld(pane)) return;
+      const shown = terms.presented(m);
+      const leaf = shown && L.findLeaf(shown, pane);
+      if (!leaf || terms.presentationKey(m, pane) !== pane) return;
+      const matches = (l: L.Layout) => L.samePane(leaf, L.findLeaf(l, pane));
+      terms.mutate(m, (l) => (matches(l) ? focusPaneInLayout(l, pane) : l));
       const layout = terms.layout(m);
-      const cwd = layout ? paneDirectory(m, L.findLeaf(layout, pane)) : undefined;
+      if (!layout || !matches(layout)) return;
+      const cwd = paneDirectory(m, leaf);
       const at = layout ? L.locate(layout, pane) : null;
       const workspace = at ? layout!.workspaces[at.workspace]?.id : undefined;
       try {
         const address = await terms.run(m, { workspace, split: true, argv, cwd, ...(gpu ? { gpu } : {}) }, (l, a) => {
+          if (!matches(l)) return L.openTerminal(l, a);
           const next = L.splitPane(l, pane, axisOf(dir), { terminal: a });
           return next === l ? L.openTerminal(l, a) : next;
         });
@@ -138,6 +143,7 @@ export function createPaneActions(self: PaneActionDeps) {
     /** Moves a pane into a new tab of another workspace of its machine and
      * shows it there; Undo puts it back where it was. */
     movePaneToWorkspace(m: string, pane: string, ws: string, create?: { name: string; cwd: string }) {
+      if (L.isHeld(pane)) return false;
       const s = useWindowUI.getState();
       if (s.zoomed?.m === m && s.zoomed.pane === pane) s.setZoomed(undefined);
       const before = terms.layout(m);
@@ -161,6 +167,7 @@ export function createPaneActions(self: PaneActionDeps) {
     /** Moves a pane into a new workspace: the dialog asks for its directory
      * (the pane's to begin with) and name. */
     async movePaneToNewWorkspace(m: string, pane: string) {
+      if (L.isHeld(pane)) return;
       const layout = terms.layout(m);
       const leaf = layout && L.findLeaf(layout, pane);
       const at = layout && L.locate(layout, pane);
@@ -177,6 +184,7 @@ export function createPaneActions(self: PaneActionDeps) {
 
     /** Shows a pane alone in its tab, or all of the tab again. */
     zoom(m: string, pane: string) {
+      if (L.isHeld(pane)) return;
       const s = useWindowUI.getState();
       s.setZoomed(s.zoomed?.m === m && s.zoomed.pane === pane ? undefined : { m, pane });
       focusDom(m, pane);
@@ -187,14 +195,11 @@ export function createPaneActions(self: PaneActionDeps) {
      * only about unsaved changes and before an agent at work ends
      * (confirmBulkClose). */
     async closePane(m: string, pane: string, opts: CloseOptions = {}) {
-      const valid = guardClose(m, [pane]);
-      if (!valid([pane])) return;
-      if (!(await confirmUnsaved(m, [pane]))) return;
-      if (!(await confirmBulkClose(m, [pane], { bulk: false, held: opts.held, title: t('guard.closePaneTitle') }))) return;
-      const layout = terms.layout(m);
-      if (!layout || !L.findLeaf(layout, pane) || !valid([pane])) return;
-      closeWithUndo(m, layout, [[pane]], t('closed.pane'), (g) => self.undoClose(g));
-      terms.mutate(m, (l) => L.closePane(l, pane));
+      return withReviewedClose([[m, [pane]]], { bulk: false, held: opts.held, title: t('guard.closePaneTitle') }, async () => {
+        const layout = terms.presented(m);
+        if (!layout || !L.findLeaf(layout, pane)) return;
+        await closeWithUndo([{ m, panes: [pane] }], t('closed.pane'), (g) => self.undoClose(g));
+      });
     },
 
     /** Puts back the panes of a closing (the last one without `group`: a
@@ -271,19 +276,17 @@ export function createPaneActions(self: PaneActionDeps) {
      * Undo Close brings it back until then. It asks first only about
      * unsaved changes and before an agent at work ends. */
     async closeTab(m: string, ws: string, index: number, opts: CloseOptions = {}) {
-      const layout = terms.layout(m);
+      const layout = terms.presented(m);
       const tab = layout?.workspaces.find((w) => w.id === ws)?.tabs[index];
       if (!layout || !tab) return;
       const panes = L.tabPanes(tab);
-      const valid = guardClose(m, panes);
-      if (!valid(panes)) return;
-      if (!(await confirmUnsaved(m, panes))) return;
-      if (!(await confirmBulkClose(m, panes, { bulk: false, held: opts.held, title: t('guard.closeTabTitle') }))) return;
-      const liveLayout = terms.layout(m);
-      const at = liveLayout?.workspaces.find((w) => w.id === ws)?.tabs.findIndex((t) => valid(L.tabPanes(t)));
-      if (!liveLayout || at === undefined || at < 0) return;
-      closeWithUndo(m, liveLayout, [panes], t('closed.tab'), (g) => self.undoClose(g));
-      terms.mutate(m, (l) => L.closeTab(l, ws, at));
+      const valid = L.capturePanes(panes);
+      return withReviewedClose([[m, panes]], { bulk: false, held: opts.held, title: t('guard.closeTabTitle') }, async () => {
+        const liveLayout = terms.presented(m);
+        const at = liveLayout?.workspaces.find((w) => w.id === ws)?.tabs.findIndex((t) => valid(L.tabPanes(t)));
+        if (!liveLayout || at === undefined || at < 0) return;
+        await closeWithUndo([{ m, panes }], t('closed.tab'), (g) => self.undoClose(g));
+      });
     },
 
     /** Closes the tabs holding these panes (one each, of one workspace):
@@ -291,38 +294,34 @@ export function createPaneActions(self: PaneActionDeps) {
      * terminals asks first, naming what ends (confirmBulkClose), unless the
      * user held the menu item that said so (`held`). */
     async closeTabs(m: string, keys: string[], opts: CloseOptions = {}) {
-      const before = terms.layout(m);
+      const before = terms.presented(m);
       const found = before && tabsAt(before, keys);
       if (!found) return;
       if (found.indexes.length === 1) return self.closeTab(m, found.ws.id, found.indexes[0], opts);
       const allPanes = found.indexes.flatMap((i) => L.tabPanes(found.ws.tabs[i]));
-      const valid = guardClose(m, allPanes);
-      if (!valid(allPanes)) return;
-      if (!(await confirmUnsaved(m, allPanes))) return;
+      const valid = L.capturePanes(allPanes);
       const title = t('guard.closeTabsTitle', { n: found.indexes.length });
-      if (!(await confirmBulkClose(m, allPanes, { held: opts.held, title, confirm: t('menu.closeTabs', { n: found.indexes.length }) })))
-        return;
-      // Read again: another client may have changed the tabs meanwhile.
-      const layout = terms.layout(m);
-      const now = layout && tabsAt(layout, keys);
-      if (!layout || !now) return;
-      const tabs = now.indexes.map((i) => now.ws.tabs[i]);
-      if (now.ws.id !== found.ws.id || !valid(tabs.flatMap(L.tabPanes))) return;
-      closeWithUndo(m, layout, tabs.map(L.tabPanes), t('closed.tabs', { n: tabs.length }), (g) => self.undoClose(g));
-      terms.mutate(m, (l) => {
-        const at = tabsAt(l, keys);
-        if (!at) return l;
-        // From the last, so the others keep their indexes.
-        return [...at.indexes].reverse().reduce((acc, i) => L.closeTab(acc, at.ws.id, i), l);
-      });
-      clearMulti();
+      return withReviewedClose(
+        [[m, allPanes]],
+        { held: opts.held, title, confirm: t('menu.closeTabs', { n: found.indexes.length }) },
+        async () => {
+          // Read again: another client may have changed the tabs meanwhile.
+          const layout = terms.presented(m);
+          const now = layout && tabsAt(layout, keys);
+          if (!layout || !now) return;
+          const tabs = now.indexes.map((i) => now.ws.tabs[i]);
+          if (now.ws.id !== found.ws.id || !valid(tabs.flatMap(L.tabPanes))) return;
+          await closeWithUndo([{ m, panes: allPanes }], t('closed.tabs', { n: tabs.length }), (g) => self.undoClose(g));
+          clearMulti();
+        },
+      );
     },
 
     /** The tabs of a workspace beside one, as closeTabsBeside closes them
      * (each by its first pane): every other one (others), those after it
      * (right) or before it (left); pinned and detached tabs stay. */
     tabsBeside(m: string, ws: string, index: number, which: 'others' | 'right' | 'left'): string[] {
-      const w = terms.layout(m)?.workspaces.find((x) => x.id === ws);
+      const w = terms.presented(m)?.workspaces.find((x) => x.id === ws);
       if (!w?.tabs[index]) return [];
       const records = useDetachedTabs.getState().records;
       return w.tabs
@@ -345,7 +344,7 @@ export function createPaneActions(self: PaneActionDeps) {
 
     /** Mutes or unmutes a tab's attention badges. */
     muteTab(m: string, ws: string, index: number, muted: boolean) {
-      terms.mutate(m, (l) => L.muteTab(l, ws, index, muted));
+      terms.editTab(m, ws, index, (l, i) => L.muteTab(l, ws, i, muted));
     },
 
     /** Mutes or unmutes a workspace's attention badges. */
@@ -355,7 +354,7 @@ export function createPaneActions(self: PaneActionDeps) {
 
     /** Pins a tab (it moves to the end of the pinned ones) or unpins it. */
     pinTab(m: string, ws: string, index: number, pinned: boolean) {
-      terms.mutate(m, (l) => L.pinTab(l, ws, index, pinned));
+      terms.editTab(m, ws, index, (l, i) => L.pinTab(l, ws, i, pinned));
     },
 
     /** Moves the tabs holding these panes to the end of another workspace
@@ -364,6 +363,9 @@ export function createPaneActions(self: PaneActionDeps) {
     moveTabsToWorkspace(m: string, keys: string[], target: string, create?: { name: string; cwd: string }) {
       const before = terms.layout(m);
       const from = before && tabsAt(before, keys);
+      const layoutBefore = terms.presented(m);
+      const shown = layoutBefore && tabsAt(layoutBefore, keys);
+      if (!shown || shown.indexes.some((i) => L.hasHeld(shown.ws.tabs[i]))) return false;
       const moved = terms.mutate(m, (l) => {
         const at = tabsAt(l, keys);
         if (!at) return l;
@@ -394,8 +396,8 @@ export function createPaneActions(self: PaneActionDeps) {
     },
 
     startTabRename(m: string, ws: string, index: number) {
-      const tab = terms.layout(m)?.workspaces.find((w) => w.id === ws)?.tabs[index];
-      if (!tab) return;
+      const tab = terms.presented(m)?.workspaces.find((w) => w.id === ws)?.tabs[index];
+      if (!tab || L.hasHeld(tab)) return;
       const locate = captureTab(m, ws, tab);
       const writable = captureWrite();
       useStore.getState().setRenaming({
@@ -406,7 +408,9 @@ export function createPaneActions(self: PaneActionDeps) {
         save(name) {
           const now = locate();
           if (now === undefined || !writable()) return;
-          terms.mutate(m, (l) => (l.workspaces.find((w) => w.id === ws)?.tabs[now]?.name === tab.name ? L.renameTab(l, ws, now, name) : l));
+          terms.editTab(m, ws, now, (l, i) =>
+            l.workspaces.find((w) => w.id === ws)?.tabs[i]?.name === tab.name ? L.renameTab(l, ws, i, name) : l,
+          );
         },
       });
     },

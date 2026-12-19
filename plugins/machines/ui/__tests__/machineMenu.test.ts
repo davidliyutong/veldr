@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { workingCopies, fileCopyUri } from '@host/documents';
 import { machineActions } from '../actions';
 import { useStore } from '@host/windowState';
 import type { MachineState } from '@host/machine';
@@ -251,6 +252,33 @@ describe('machineMenu', () => {
       expect(fetchMock).not.toHaveBeenCalled();
     } finally {
       release?.();
+    }
+  });
+
+  it('reviews drafts before removal and releases only the confirmed versions on success', async () => {
+    seedMachines([readyMachine('gpu', { kind: 'ssh' })]);
+    const drafts = ['first', 'second'].map((name) => {
+      const path = '/folder/' + name;
+      const { copy } = workingCopies.acquire({ m: 'gpu', uri: fileCopyUri('gpu', path), name, path }, 'view:' + name);
+      copy.updateContent({ dirty: true, hydrated: true });
+      return copy;
+    });
+    try {
+      const removing = machineActions.removeMachine('gpu');
+      const question = useDialog.getState().current;
+      if (question?.kind !== 'confirm') throw new Error('no confirmation');
+      expect(question.message).toContain('/folder/first');
+      expect(question.message).toContain('/folder/second');
+      drafts[1].updateContent({ dirty: true, hydrated: true });
+      question.resolve(true, false);
+      await removing;
+      expect(drafts[0].disposed).toBe(true);
+      expect(drafts[1].dirty).toBe(true);
+      useStore.getState().setMachines([]);
+      expect(workingCopies.canSave(drafts[1])).toBe(false);
+      expect(workingCopies.get(fileCopyUri('gpu', '/folder/second'))).toBeUndefined();
+    } finally {
+      workingCopies.reset();
     }
   });
 

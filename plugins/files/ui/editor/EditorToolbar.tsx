@@ -221,7 +221,12 @@ export function TextEditorHeader({
         {locked && <Badge>{t('files.readOnly')}</Badge>}
       </>
     ) : undefined;
-  return <PaneHeaderActions config={{ status, actions: items }} label={t('pane.actions')} />;
+  return (
+    <PaneHeaderActions
+      config={{ status, actions: L.isHeld(pane) ? items.filter((a) => a.id === 'files.save') : items }}
+      label={t('pane.actions')}
+    />
+  );
 }
 
 export interface EditorStatusBannersProps {

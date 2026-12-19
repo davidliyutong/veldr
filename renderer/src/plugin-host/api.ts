@@ -82,6 +82,8 @@ export type KeepMounted = 'document' | 'conversation';
 /** A kind of pane a plugin draws: the layout's leaf {view: {id, plugin,
  * kind, ...}}, whose other fields are the plugin's. */
 export interface PaneViewDef {
+  /** Editable document shown even when its component is not mounted. */
+  doc?(m: string, view: PluginView): string | undefined;
   icon: IconComponent;
   /** An icon chosen for this pane's view (e.g. a chat's agent brand mark);
    * falls back to `icon` when omitted or returning undefined. The same

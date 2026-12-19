@@ -8,6 +8,8 @@
 // edited, edits are written one at a time with the version last read, and
 // another client's newer version wins a conflict.
 
+import { Presentations } from './presentations';
+import { readPresentations, documentOf, documentGuard } from './panes';
 import { create } from 'zustand';
 import { openChannel } from '../host/transport';
 import { TermConnection, type Socket } from '@workspace/terminal/connection';
@@ -22,7 +24,16 @@ import {
   type TerminalRecord,
 } from '@workspace/terminal/protocol';
 import * as L from '../core/layout';
-import { LayoutSession, visibleLayout, type LayoutEntry, type LayoutReply, type ResumeRequest, type ResumeTarget } from './layoutSession';
+import {
+  type WriteOutcome,
+  type WriteReceipt,
+  LayoutSession,
+  visibleLayout,
+  type LayoutEntry,
+  type LayoutReply,
+  type ResumeRequest,
+  type ResumeTarget,
+} from './layoutSession';
 import { recentPanes } from '../core/paneHistory';
 import { nextPlace, settled, SETTLE_MS, type Place } from '../core/terminalPlace';
 import { currentDisplay } from '../core/appearance';
@@ -231,6 +242,7 @@ export class TermModel {
 
   /** A machine that is gone: no longer followed. */
   forget(m: string) {
+    this.displays.delete(m);
     this.resetMachineSession(m);
     this.subscribed.delete(m);
     this.connection.unsubscribe(m);
@@ -241,6 +253,95 @@ export class TermModel {
     this.publish(m);
   }
 
+  private readonly displays = new Map<string, Presentations>();
+  private display(m: string) {
+    let value = this.displays.get(m);
+    if (!value) this.displays.set(m, (value = new Presentations(m)));
+    return value;
+  }
+  presented(m: string) {
+    return this.displays.get(m)?.layout ?? this.layout(m);
+  }
+  closingPresentations(m: string) {
+    return this.displays.get(m)?.closingPanes ?? false;
+  }
+  presentationKey(m: string, key: string, windowId?: string) {
+    return this.displays.get(m)?.replacement(key, windowId) ?? key;
+  }
+  editTab(m: string, ws: string, index: number, change: (l: L.Layout, index: number) => L.Layout) {
+    const tab = this.presented(m)?.workspaces.find((w) => w.id === ws)?.tabs[index];
+    if (!tab || L.hasHeld(tab)) return false;
+    return this.mutate(m, (l) => {
+      const i = l.workspaces.find((w) => w.id === ws)?.tabs.findIndex((t) => t === tab);
+      return i === undefined || i < 0 ? l : change(l, i);
+    });
+  }
+  focusLocal(m: string, pane?: string) {
+    if (this.display(m).select(pane)) this.publish(m);
+  }
+  refreshDisplay(m: string) {
+    this.display(m).project(this.layout(m), true);
+    this.publish(m);
+  }
+
+  /** Apply only the shared portion to the session. Never use the projection
+   * as a write base, even if it contains an entire synthetic workspace. */
+  async closePresentations(m: string, keys: string[], workspaces: string[] = [], replace?: (layout: L.Layout) => L.Layout) {
+    const layout = this.presented(m);
+    if (!layout) return false;
+    const display = this.display(m);
+    const source = this.layout(m);
+    const shared = keys.filter((k) => !L.isHeld(k));
+    if (!keys.every((key) => L.locate(layout, key))) return false;
+    const valid = (l: L.Layout) => shared.every((key) => L.samePane(L.findLeaf(layout, key)!, L.findLeaf(l, key)));
+    const finish = display.closing(layout, keys);
+    const spaces = workspaces.filter((id) => {
+      const ws = source?.workspaces.find((w) => w.id === id);
+      return (
+        ws &&
+        ws.tabs.every((t) => L.tabPanes(t).every((k) => shared.includes(k))) &&
+        (ws.tabs.length || layout.workspaces.some((w) => w.id === id && !w.tabs.length))
+      );
+    });
+    const write = shared.length > 0 || spaces.length > 0;
+    let result: WriteOutcome = 'committed';
+    if (write) {
+      let replacement: L.Leaf | null = null;
+      result = await this.mutateReported(
+        m,
+        (l) => {
+          if (!valid(l)) return l;
+          if (replace) {
+            const next = replace(l);
+            replacement = L.findLeaf(next, shared[0]);
+            return next;
+          }
+          let next = shared.reduce((v, k) => L.closePane(v, k), l);
+          for (const id of spaces) next = L.closeWorkspace(next, id);
+          return next;
+        },
+        (l) =>
+          replace
+            ? L.findLeaf(l, shared[0]) === replacement
+            : shared.every((k) => !L.locate(l, k)) && spaces.every((id) => !L.hasWorkspace(l, id)),
+      );
+    }
+    if (this.displays.get(m) !== display) return false;
+    finish(result);
+    this.refreshDisplay(m);
+    this.notifySettled();
+    if (result !== 'committed' && this.session(m)?.refused) this.loadLayout(m);
+    return result === 'committed' ? { source, panes: shared, workspaces: spaces } : false;
+  }
+  pinDraft(m: string, uri: string) {
+    this.mutate(m, (l) => {
+      let next = l;
+      for (const { key, view } of L.layoutViews(l))
+        if (this.presentationKey(m, key) === key && view.preview === true && documentOf(m, view) === uri && documentGuard(uri))
+          next = L.setViewFields(next, key, { preview: false });
+      return next;
+    });
+  }
   /** A machine's layout, once read. */
   layout(m: string): L.Layout | undefined {
     return visibleLayout(this.layouts.get(m));
@@ -328,7 +429,7 @@ export class TermModel {
       }
       const terminals: Record<string, TerminalRecord> = {};
       for (const r of this.store.terminals(m)) terminals[r.address] = r;
-      const layout = this.layout(m);
+      const layout = this.display(m).project(this.layout(m));
       if (old && old.backend === backend && old.layout === layout && sameRecords(old.terminals, terminals)) continue;
       Object.defineProperty(machines, m, { value: { backend, terminals, layout }, enumerable: true, configurable: true });
       changed = true;
@@ -469,8 +570,8 @@ export class TermModel {
     }, retry);
   }
 
-  private save(m: string, session: LayoutSession, layout: L.Layout) {
-    const write = session.change(layout);
+  private save(m: string, session: LayoutSession, layout: L.Layout, receipt?: WriteReceipt) {
+    const write = session.change(layout, receipt);
     if (!write) return;
     const send = (value: L.Layout, version: number) => {
       this.call(m, 'doc.set', { name: L.LAYOUT_DOCUMENT, value, version }).then(
@@ -546,7 +647,13 @@ export class TermModel {
 
   /** Changes a machine's layout once it was read, and saves it when that
    * changed it. Returns whether it changed. */
-  mutate(m: string, change: (l: L.Layout) => L.Layout): boolean {
+  mutateReported(m: string, change: (l: L.Layout) => L.Layout, included: (l: L.Layout) => boolean): Promise<WriteOutcome> {
+    return new Promise((resolve) => {
+      if (!this.mutate(m, change, { included, finish: resolve })) resolve('rejected');
+    });
+  }
+
+  mutate(m: string, change: (l: L.Layout) => L.Layout, receipt?: WriteReceipt): boolean {
     const session = this.session(m);
     const before = session?.visible;
     if (!session?.ready || !before) return false;
@@ -560,7 +667,9 @@ export class TermModel {
     // A closed tab that was shown gives way to the one the user saw last.
     after = L.showRecentTab(before, after, recentPanes(m));
     if (!session.ready || session.visible !== before || L.sameLayout(after, before)) return false;
-    this.save(m, session, after);
+    if (L.layoutViews(after).some((v) => L.isHeld(v.key))) return false;
+    this.displays.get(m)?.changing(before, after);
+    this.save(m, session, after, receipt);
     if (this.session(m) !== session) return false;
     for (const address of L.layoutTerminals(after)) {
       const key = m + '\n' + address;
@@ -1014,3 +1123,5 @@ export let terms = new TermModel(new TermConnection(() => openChannel('/api/v1/t
 export function setTermModel(model: TermModel) {
   terms = model;
 }
+
+readPresentations((m) => terms.presented(m));

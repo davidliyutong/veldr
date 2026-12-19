@@ -94,7 +94,7 @@ import { ensureTabStop, isDeleteKey, isMenuKey, isToggleKey, keepFocus, openRowM
 
 /** The visible tab a workspace shows, which starts a selection of its tabs. */
 const shownTab = (m: string, ws: string) => {
-  const w = terms.layout(m)?.workspaces.find((x) => x.id === ws);
+  const w = terms.presented(m)?.workspaces.find((x) => x.id === ws);
   if (!w) return undefined;
   const records = useDetachedTabs.getState().records;
   const visible = w.tabs.map((tb, i) => ({ tb, i })).filter(({ tb }) => !detachedRecordForTab(m, tb, records));
@@ -485,7 +485,7 @@ const TabItem = memo(function TabItem({
   // React commits cannot target whichever tab moved into the old index.
   const liveTab = () => {
     const matches = L.captureTabInstance(tb);
-    const tabs = terms.layout(m)?.workspaces.find((ws) => ws.id === wsId)?.tabs;
+    const tabs = terms.presented(m)?.workspaces.find((ws) => ws.id === wsId)?.tabs;
     const at = tabs?.findIndex(matches) ?? -1;
     return at >= 0 && tabs ? { index: at, tab: tabs[at] } : undefined;
   };
@@ -505,7 +505,7 @@ const TabItem = memo(function TabItem({
           if (e.button !== 0 || editing || (e.target as HTMLElement).closest('button, input')) return;
           const live = liveTab();
           if (!live || live.index !== index) return;
-
+          if (L.hasHeld(tb)) return actions.selectTab(m, wsId, index);
           const scope = tabScope(m, wsId);
           // With ⌘/Ctrl or Shift the press selects tabs, as in
           // browsers, and shows none of them.
@@ -905,6 +905,7 @@ const PaneSlot = memo(function PaneSlot(
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
   const onActivate = useCallback(() => {
+    if (L.isHeld(pane)) return terms.focusLocal(m, pane);
     if (!focusedRef.current) terms.mutate(m, (l) => focusPaneInLayout(l, pane));
   }, [m, pane]);
   useLayoutEffect(() => {
@@ -925,6 +926,11 @@ const PaneSlot = memo(function PaneSlot(
     >
       {/* The header's place when kept, so that the body stays the second child. */}
       {kept ? null : <PaneHeader m={m} pane={pane} leaf={leaf} ws={props.ws} focused={focused} zoomed={props.zoomed} />}
+      {!kept && L.isHeld(pane) && (
+        <div className="pane-held" role="status">
+          {t('window.held')}
+        </div>
+      )}
       {L.isTerminalLeaf(leaf) ? (
         <TerminalView m={m} terminal={pane} focused={focused} shown={shown} onActivate={kept ? NOOP : onActivate} />
       ) : adaptedView ? (
@@ -969,7 +975,7 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
   const committed = useRef<readonly RecentPane[]>([]);
   const mounted = planMountedPanes(committed.current, shown, keptLimit, ({ m, pane }) => {
     if (isDetachedElsewhere(m, pane)) return null;
-    const layout = terms.layout(m);
+    const layout = terms.presented(m);
     return layout ? L.findLeaf(layout, pane) : null;
   });
   // A speculative render must not evict panes from the visible window.
@@ -1172,61 +1178,63 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
                 : { left: pct(b.area.x), top: pct(b.area.y + b.area.h * b.ratio), width: pct(b.area.w), height: `${DEFAULT_DIVIDER_PX}px` };
             return <div key={`div:${b.path.map(Number).join('') || 'root'}`} className="split-divider" style={style} aria-hidden="true" />;
           })}
-      {pixelLayout
-        ? pixelLayout.dividers.map((d) => {
-            const style: React.CSSProperties =
-              d.axis === 'horizontal'
-                ? ({
-                    '--split-pos': `${d.x}px`,
-                    top: `${d.y}px`,
-                    height: pixelEdgeSpan(d.y, d.h, pixelLayout.height),
-                  } as React.CSSProperties)
-                : ({
-                    '--split-pos': `${d.y}px`,
-                    left: `${d.x}px`,
-                    width: pixelEdgeSpan(d.x, d.w, pixelLayout.width),
-                  } as React.CSSProperties);
-            return (
-              <div
-                key={d.path.map(Number).join('') || 'root'}
-                className={`split-handle ${d.axis === 'horizontal' ? 'h' : 'v'}`}
-                style={style}
-                role="separator"
-                aria-orientation={d.axis === 'horizontal' ? 'vertical' : 'horizontal'}
-                aria-label={t('pane.dividerHint')}
-                onPointerDown={(e) => e.button === 0 && dragBar(e, { kind: 'px', divider: d })}
-                // A double click shares the split equally again.
-                onDoubleClick={() => panes[0] && terms.mutate(m, (l) => setSplitRatio(l, panes[0], d.path, 0.5))}
-              />
-            );
-          })
-        : fallbackBars.map((b) => {
-            const style: React.CSSProperties =
-              b.axis === 'horizontal'
-                ? ({
-                    '--split-pos': pct(b.area.x + b.area.w * b.ratio),
-                    top: pct(b.area.y),
-                    height: pct(b.area.h),
-                  } as React.CSSProperties)
-                : ({
-                    '--split-pos': pct(b.area.y + b.area.h * b.ratio),
-                    left: pct(b.area.x),
-                    width: pct(b.area.w),
-                  } as React.CSSProperties);
-            return (
-              <div
-                key={b.path.map(Number).join('') || 'root'}
-                className={`split-handle ${b.axis === 'horizontal' ? 'h' : 'v'}`}
-                style={style}
-                role="separator"
-                aria-orientation={b.axis === 'horizontal' ? 'vertical' : 'horizontal'}
-                aria-label={t('pane.dividerHint')}
-                onPointerDown={(e) => e.button === 0 && dragBar(e, { kind: 'pct', bar: b })}
-                // A double click shares the split equally again.
-                onDoubleClick={() => panes[0] && terms.mutate(m, (l) => setSplitRatio(l, panes[0], b.path, 0.5))}
-              />
-            );
-          })}
+      {L.hasHeld(tab)
+        ? null
+        : pixelLayout
+          ? pixelLayout.dividers.map((d) => {
+              const style: React.CSSProperties =
+                d.axis === 'horizontal'
+                  ? ({
+                      '--split-pos': `${d.x}px`,
+                      top: `${d.y}px`,
+                      height: pixelEdgeSpan(d.y, d.h, pixelLayout.height),
+                    } as React.CSSProperties)
+                  : ({
+                      '--split-pos': `${d.y}px`,
+                      left: `${d.x}px`,
+                      width: pixelEdgeSpan(d.x, d.w, pixelLayout.width),
+                    } as React.CSSProperties);
+              return (
+                <div
+                  key={d.path.map(Number).join('') || 'root'}
+                  className={`split-handle ${d.axis === 'horizontal' ? 'h' : 'v'}`}
+                  style={style}
+                  role="separator"
+                  aria-orientation={d.axis === 'horizontal' ? 'vertical' : 'horizontal'}
+                  aria-label={t('pane.dividerHint')}
+                  onPointerDown={(e) => e.button === 0 && dragBar(e, { kind: 'px', divider: d })}
+                  // A double click shares the split equally again.
+                  onDoubleClick={() => panes[0] && terms.mutate(m, (l) => setSplitRatio(l, panes[0], d.path, 0.5))}
+                />
+              );
+            })
+          : fallbackBars.map((b) => {
+              const style: React.CSSProperties =
+                b.axis === 'horizontal'
+                  ? ({
+                      '--split-pos': pct(b.area.x + b.area.w * b.ratio),
+                      top: pct(b.area.y),
+                      height: pct(b.area.h),
+                    } as React.CSSProperties)
+                  : ({
+                      '--split-pos': pct(b.area.y + b.area.h * b.ratio),
+                      left: pct(b.area.x),
+                      width: pct(b.area.w),
+                    } as React.CSSProperties);
+              return (
+                <div
+                  key={b.path.map(Number).join('') || 'root'}
+                  className={`split-handle ${b.axis === 'horizontal' ? 'h' : 'v'}`}
+                  style={style}
+                  role="separator"
+                  aria-orientation={b.axis === 'horizontal' ? 'vertical' : 'horizontal'}
+                  aria-label={t('pane.dividerHint')}
+                  onPointerDown={(e) => e.button === 0 && dragBar(e, { kind: 'pct', bar: b })}
+                  // A double click shares the split equally again.
+                  onDoubleClick={() => panes[0] && terms.mutate(m, (l) => setSplitRatio(l, panes[0], b.path, 0.5))}
+                />
+              );
+            })}
       {/* The dividers' hint: one for them all, however many splits. */}
       {<TooltipTargets container={body} selector=".split-handle" content={dividerHint} />}
     </div>

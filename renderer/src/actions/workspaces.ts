@@ -7,19 +7,15 @@ import { terms } from '../state/terms';
 import { useStore } from '../state/store';
 import { captureLayoutWrite } from '../workbench/layoutTarget';
 import { lastWorkspaceMachine } from '../state/recentDirs';
-import { closingGroup, rememberWorkspace } from '../workbench/closedPanes';
-import { confirmUnsaved } from '../workbench/unsaved';
 import { t } from '../i18n';
 import { editWorkspaceDialog, newWorkspaceDialog, type NewWorkspace } from '@workspace/ui/dialogState';
 import { clearMulti, wsByMachine } from '../workbench/multiSelect';
 import {
-  confirmBulkClose,
-  guardClose,
-  confirmBulkCloseAll,
+  withReviewedClose,
   current,
   quotedNames,
   slotIndex,
-  undoable,
+  closeWithUndo,
   whenLoaded,
   workspaceTitle,
   type CloseOptions,
@@ -38,10 +34,10 @@ function captureWorkspaceRename(m: string, ws: string) {
 }
 
 function workspaceGuard(m: string, list: L.Workspace[]) {
-  const checks = list.map((w) => ({ id: w.id, valid: guardClose(m, w.tabs.flatMap(L.tabPanes)) }));
+  const checks = list.map((w) => ({ id: w.id, valid: L.capturePanes(w.tabs.flatMap(L.tabPanes)) }));
   return () =>
     checks.every(({ id, valid }) => {
-      const current = terms.layout(m)?.workspaces.find((w) => w.id === id);
+      const current = terms.presented(m)?.workspaces.find((w) => w.id === id);
       return current && valid(current.tabs.flatMap(L.tabPanes));
     });
 }
@@ -126,7 +122,7 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
 
     /** Closes every other workspace of a machine, as closeWorkspaces does. */
     async closeOtherWorkspaces(m: string, ws: string, opts: CloseOptions = {}) {
-      const others = (terms.layout(m)?.workspaces ?? []).filter((w) => w.id !== ws).map((w) => w.id);
+      const others = (terms.presented(m)?.workspaces ?? []).filter((w) => w.id !== ws).map((w) => w.id);
       if (others.length) await self.closeWorkspaces(m, others, opts);
     },
 
@@ -136,35 +132,33 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
      * ask first, naming them and what ends (confirmBulkClose), unless the
      * user held the menu item that said so (`held`). */
     async closeWorkspaces(m: string, ids: string[], opts: CloseOptions = {}) {
-      const layout = terms.layout(m);
+      const layout = terms.presented(m);
       const list = ids.map((id) => layout?.workspaces.find((w) => w.id === id)).filter((w) => w !== undefined);
       if (!list.length) return;
       const valid = workspaceGuard(m, list);
       if (!valid()) return;
       const allPanes = list.flatMap((w) => w.tabs.flatMap(L.tabPanes));
-      if (!(await confirmUnsaved(m, allPanes))) return;
-      const sure = await confirmBulkClose(m, allPanes, {
-        held: opts.held,
-        bulk: list.length > 1,
-        title:
-          list.length === 1
-            ? t('guard.closeWorkspaceTitle', { label: workspaceTitle(m, list[0]) })
-            : t('guard.closeWorkspacesTitle', { n: list.length }),
-        subject: list.length > 1 ? t('guard.workspacesNamed', { names: quotedNames(list.map((w) => workspaceTitle(m, w))) }) : undefined,
-        confirm: list.length === 1 ? t('command.workspace.close') : t('menu.closeWorkspaces', { n: list.length }),
-      });
-      if (!sure) return;
-      // What they hold now: another client may have changed them meanwhile.
-      const now = terms.layout(m);
-      if (!now || !valid()) return;
-      const group = closingGroup();
-      const at = Date.now();
-      const closed = list.flatMap((w) => rememberWorkspace(m, now, w.id, at, group) ?? []);
-      const message =
-        list.length === 1 ? t('closed.workspace', { label: workspaceTitle(m, list[0]) }) : t('closed.workspaces', { n: list.length });
-      undoable(m, group, closed, message, (g) => self.undoClose(g), true);
-      terms.mutate(m, (l) => list.reduce((acc, w) => L.closeWorkspace(acc, w.id), l));
-      clearMulti();
+      return withReviewedClose(
+        [[m, allPanes]],
+        {
+          held: opts.held,
+          bulk: list.length > 1,
+          title:
+            list.length === 1
+              ? t('guard.closeWorkspaceTitle', { label: workspaceTitle(m, list[0]) })
+              : t('guard.closeWorkspacesTitle', { n: list.length }),
+          subject: list.length > 1 ? t('guard.workspacesNamed', { names: quotedNames(list.map((w) => workspaceTitle(m, w))) }) : undefined,
+          confirm: list.length === 1 ? t('command.workspace.close') : t('menu.closeWorkspaces', { n: list.length }),
+        },
+        async () => {
+          if (!valid()) return;
+          const message =
+            list.length === 1 ? t('closed.workspace', { label: workspaceTitle(m, list[0]) }) : t('closed.workspaces', { n: list.length });
+          await closeWithUndo([{ m, panes: allPanes, workspaces: list.map((w) => w.id) }], message, (g) => self.undoClose(g));
+
+          clearMulti();
+        },
+      );
     },
 
     /** Closes workspaces of several machines (wsKey of workbench/multiSelect.ts),
@@ -178,33 +172,31 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
         return;
       }
       const lists = [...by].map(([m, ids]) => {
-        const layout = terms.layout(m);
+        const layout = terms.presented(m);
         return [m, ids.map((id) => layout?.workspaces.find((w) => w.id === id)).filter((w) => w !== undefined)] as const;
       });
       const checks = lists.map(([m, list]) => workspaceGuard(m, list));
       if (!checks.every((check) => check())) return;
       const panesOf = lists.map(([m, list]) => [m, list.flatMap((w) => w.tabs.flatMap(L.tabPanes))] as const);
-      for (const [m, panes] of panesOf) {
-        if (!(await confirmUnsaved(m, panes))) return;
-      }
       const titles = lists.flatMap(([m, list]) => list.map((w) => workspaceTitle(m, w)));
-      const sure = await confirmBulkCloseAll(panesOf, {
-        held: opts.held,
-        title: t('guard.closeWorkspacesTitle', { n: titles.length }),
-        subject: t('guard.workspacesNamed', { names: quotedNames(titles) }),
-        confirm: t('menu.closeWorkspaces', { n: titles.length }),
-      });
-      if (!sure || !checks.every((check) => check())) return;
-      const group = closingGroup();
-      const at = Date.now();
-      const closed = lists.flatMap(([m, list]) => {
-        // What they hold now: another client may have changed them meanwhile.
-        const now = terms.layout(m);
-        return now ? list.flatMap((w) => rememberWorkspace(m, now, w.id, at, group) ?? []) : [];
-      });
-      undoable(lists[0][0], group, closed, t('closed.workspaces', { n: titles.length }), (g) => self.undoClose(g), true);
-      for (const [m, list] of lists) terms.mutate(m, (l) => list.reduce((acc, w) => L.closeWorkspace(acc, w.id), l));
-      clearMulti();
+      return withReviewedClose(
+        panesOf,
+        {
+          held: opts.held,
+          title: t('guard.closeWorkspacesTitle', { n: titles.length }),
+          subject: t('guard.workspacesNamed', { names: quotedNames(titles) }),
+          confirm: t('menu.closeWorkspaces', { n: titles.length }),
+        },
+        async () => {
+          if (!checks.every((check) => check())) return;
+          await closeWithUndo(
+            lists.map(([m, list], i) => ({ m, panes: panesOf[i][1], workspaces: list.map((w) => w.id) })),
+            t('closed.workspaces', { n: titles.length }),
+            (g) => self.undoClose(g),
+          );
+          clearMulti();
+        },
+      );
     },
 
     /** Mutes or unmutes workspaces of several machines (wsKey). */

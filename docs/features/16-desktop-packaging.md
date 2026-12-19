@@ -40,7 +40,7 @@ The main page opens a blank child and renders its tab through a React portal. Bo
 
 Use the owning window for commands, focus, dialogs, shortcuts and DOM checks. Capture it before asynchronous work. Nodes created in the child have different constructors. Monaco also needs its window registered and its global style rules cloned because CSSOM changes are invisible to a DOM observer. Electron can report focused editors in several documents at once. Restrict Monaco's command dispatch to the document receiving input so typing, paste and undo cannot reach a different file.
 
-The opener handles [closing and undo](04-layout-and-keyboard.md#closing-and-undo). Move native browser and VS Code guests as one operation before changing the layout. Confirm unsaved edits before closing or docking the tab. If a native view vetoes the handoff, keep the window open.
+The opener handles [closing and undo](04-layout-and-keyboard.md#closing-and-undo). Move native browser and VS Code guests as one operation before changing the layout. If the handoff or layout write fails, keep the window open.
 
 ### Switching hubs is all or nothing
 

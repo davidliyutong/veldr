@@ -807,6 +807,10 @@ export const zhCN: Messages = {
   'tab.newMenu': '新建标签页菜单',
   'tab.newKind.terminal': '终端',
   // unsaved changes
+  'unsaved.unavailable': '无法保存，机器或仓库已不可用。',
+  'unsaved.copy': '复制内容',
+  'unsaved.removeDraft': '丢弃草稿',
+  'unsaved.replace': '操作成功后丢弃以下文件的未保存修改？\n{names}',
   'unsaved.one': '要保存对 {name} 的更改吗？',
   'unsaved.many': '要保存对 {n} 个文件（{names}）的更改吗？',
   'unsaved.quitTitle': '关闭前保存更改？',
@@ -823,6 +827,7 @@ export const zhCN: Messages = {
   'window.detachedCount': '有 {n} 个标签页已在独立窗口中打开。',
   'window.bringAllBack': '全部移回主窗口',
   'window.popupBlocked': '浏览器拦截了新窗口，请允许此站点弹出窗口后再试。',
+  'window.held': '已在别处关闭，仅在本窗口保留',
   'window.tabGone': '此标签页已关闭。',
   'error.push_unavailable': '此设备没有推送密钥。请通过 Cloud 配对以接收通知。',
   'error.push_key_mismatch': '推送密钥与此设备配对时的不一致。',

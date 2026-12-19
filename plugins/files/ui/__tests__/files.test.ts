@@ -77,7 +77,7 @@ import {
   revealInExplorer,
   trash,
 } from '../ops';
-import { movedTo, resetMoves, sameFile } from '../moved';
+
 import { registerQuickDiff } from '../quickDiff';
 import { actions } from '../../../../renderer/src/actions';
 import { FileExplorerService, resolveService } from '../../../../renderer/src/plugin-host/platform';
@@ -565,7 +565,7 @@ describe('FilesPanel', () => {
     held = new Map();
     answers = {};
     calls.length = 0;
-    resetMoves();
+
     stubFetch();
     hub = new FakeHub();
     hub.machine('m', [FakeHub.term('p1', { cwd: '/home/u/src' })], {
@@ -1282,9 +1282,6 @@ describe('FilesPanel', () => {
     // Two files compared: the side of the file renamed goes along.
     const compared = () => (hub.model.layout('m')!.workspaces[0].tabs.at(-1)!.root as { view: { left: string; right: string } }).view;
     expect(compared()).toMatchObject({ left: '/home/u/src/app.go', right: '/home/u/src/lib/a.go' });
-    // Text an editor kept for the old path is its own still (the pane's save writes the new one).
-    expect(movedTo('m', '/home/u/src/main.go')).toBe('/home/u/src/app.go');
-    expect(sameFile('m', '/home/u/src/main.go', '/home/u/src/app.go')).toBe(true);
     expect(lastToast()?.msg).toBe(t('files.renamed', { from: 'main.go', to: 'app.go' }));
     await act(async () => lastToast()!.action!.run());
     await flush();

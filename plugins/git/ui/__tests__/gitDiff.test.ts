@@ -283,14 +283,16 @@ vi.mock('../../../../renderer/src/editor/monacoMenu', async (importOriginal) => 
 }));
 
 import { useStore } from '../../../../renderer/src/state/store';
-import { terms, useTerms } from '../../../../renderer/src/state/terms';
-import { unsavedPanes } from '../../../../renderer/src/state/panes';
+import { FakeHub, readyMachine } from '@test/hub';
+import { layoutOf, workspaceOf, viewTab } from '@test/layout';
+import { useTerms } from '../../../../renderer/src/state/terms';
+import { allUnsaved } from '../../../../renderer/src/state/panes';
 import { gitIndexCopyUri, indexBaseline } from '../indexCopy';
 import { fileCopyUri, workingCopies } from '../../../../renderer/src/editor/workingCopy';
 import * as L from '@host/layout';
 import type { MachineState } from '@host/machine';
 import { t } from '@host/i18n';
-import { DiffPane, diffScrollKey, diffScrollStore, diffTitle, followed, modeFields, modeItems } from '../DiffPane';
+import { registerIndexWriter, DiffPane, diffScrollKey, diffScrollStore, diffTitle, followed, modeFields, modeItems } from '../DiffPane';
 import { sideSpecs } from '../diffSides';
 import { FileExplorerService, serviceRegistry, type FileStatEntry } from '../../../../renderer/src/plugin-host/platform';
 import { fileExplorerApi } from '../../../files/ui/ops';
@@ -373,6 +375,7 @@ describe('DiffPane', () => {
   /** A button of the toolbar beside the selected change. */
   const hunk = (what: 'stage' | 'unstage' | 'discard') => host.querySelector<HTMLButtonElement>(`[data-hunk-bar] [data-hunk="${what}"]`);
 
+  beforeEach(() => registerIndexWriter());
   beforeEach(() => {
     posts.length = 0;
     gets.length = 0;
@@ -563,25 +566,17 @@ describe('DiffPane', () => {
     expect(sideSpecs(at(back)).left?.path).toBe('old.txt');
     // Between a commit and a compare the revisions' rename stays.
     expect(modeFields('compare', undefined, commit)).toEqual({ mode: 'compare', orig: 'old.txt' });
-    await render({ mode: 'commit', rev: 'abc1234' });
-    const mutate = vi.spyOn(terms, 'mutate').mockImplementation(() => true);
-    try {
-      await act(async () => host.querySelector<HTMLButtonElement>('.git-diff-mode')!.click());
-      const row = [...document.querySelectorAll<HTMLElement>('.picker-row')].find((r) => r.textContent === t('git.diff.mode.worktree'))!;
-      await act(async () => row.click());
-      const change = mutate.mock.calls.at(-1)![1];
-      const view = { id: 'd1', plugin: 'git', kind: 'diff', repo: ROOT, path: 'f.txt', mode: 'commit', rev: 'abc1234' };
-      const layout = {
-        version: 2,
-        selected: 0,
-        workspaces: [{ id: 'w1w1w1w1', name: 'w', cwd: '', selected: 0, tabs: [{ root: { view }, focused: 'view:d1' }] }],
-      } as unknown as L.Layout;
-      const leaf = L.findLeaf(change(layout), 'view:d1');
-      // The revision stays, to come back to the commit.
-      expect(leaf && L.isPluginLeaf(leaf) && leaf.view).toMatchObject({ mode: 'worktree', rev: 'abc1234' });
-    } finally {
-      mutate.mockRestore();
-    }
+    const hub = new FakeHub();
+    const view = { id: 'd1', plugin: 'git', kind: 'diff', repo: ROOT, path: 'f.txt', mode: 'commit', rev: 'abc1234' };
+    hub.machine('m', [], layoutOf(workspaceOf([viewTab(view)])));
+    await hub.mount(readyMachine('m'));
+    await render(view);
+    await act(async () => host.querySelector<HTMLButtonElement>('.git-diff-mode')!.click());
+    const row = [...document.querySelectorAll<HTMLElement>('.picker-row')].find((r) => r.textContent === t('git.diff.mode.worktree'))!;
+    await act(async () => row.click());
+    await flush();
+    const leaf = L.findLeaf(hub.layout('m')!, 'view:d1');
+    expect(leaf && L.isPluginLeaf(leaf) && leaf.view).toMatchObject({ mode: 'worktree', rev: 'abc1234' });
   });
 
   it('unstages the selected ranges from the index (HEAD left)', async () => {
@@ -1431,7 +1426,7 @@ describe('DiffPane', () => {
       root = createRoot(host);
 
       expect(workingCopies.detachedForPane('m', 'view:d1')).toBeDefined();
-      const guards = unsavedPanes('m', ['view:d1']);
+      const guards = allUnsaved().map((d) => d.guard);
       expect(guards).toHaveLength(1);
       expect(guards[0].resource).toBe(gitIndexCopyUri('m', ROOT, 'f.txt'));
 

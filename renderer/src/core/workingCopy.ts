@@ -22,6 +22,7 @@ export type WorkingCopyEvent =
   | { type: 'content' }
   | { type: 'loaded' }
   | { type: 'saved' }
+  | { type: 'save-failed'; error: unknown; revision: number; baseline?: FileBaseline }
   | { type: 'synced'; stat?: FileBaseline }
   | { type: 'external-changed'; stat?: FileBaseline }
   | { type: 'moved'; from: string; to: string }
@@ -30,8 +31,6 @@ export type WorkingCopyEvent =
 export type ExternalFileSyncEvent =
   | { kind: 'written'; m: string; path: string; text: string; stat: FileBaseline }
   | { kind: 'changed'; m: string; path: string; stat?: FileBaseline };
-
-export type SaveAdapter = (force?: boolean) => Promise<boolean>;
 
 interface OwnerEntry {
   m: string;
@@ -45,6 +44,7 @@ export interface WorkingCopySpec {
   m: string;
   path: string;
   name: string;
+  repo?: string;
 }
 
 export class WorkingCopy {
@@ -53,6 +53,7 @@ export class WorkingCopy {
   path: string;
   name: string;
 
+  readonly repo?: string;
   model?: WorkingCopyModel;
   private updateModel?: (text: string) => void;
   private modelSub?: { dispose(): void };
@@ -69,7 +70,7 @@ export class WorkingCopy {
 
   disposed = false;
 
-  private readonly mounts = new Map<string, { save?: SaveAdapter }>();
+  private readonly mounts = new Map<string, object>();
   get holderCount() {
     return this.mounts.size;
   }
@@ -77,7 +78,7 @@ export class WorkingCopy {
     return this.mounts.has(key);
   }
   readonly owners = new Map<string, OwnerEntry>();
-  private detachedSaveAdapter?: SaveAdapter;
+
   private readonly listeners = new Set<(ev: WorkingCopyEvent) => void>();
   private readonly onSyncUnsaved: (copy: WorkingCopy) => void;
   private readonly onDisposeCopy: (copy: WorkingCopy) => void;
@@ -86,10 +87,11 @@ export class WorkingCopy {
     spec: WorkingCopySpec,
     onSyncUnsaved: (copy: WorkingCopy) => void,
     onDisposeCopy: (copy: WorkingCopy) => void,
-    private readonly clearGuard: (m: string, pane: string, uri: string) => void,
+    private readonly saveDocument: (copy: WorkingCopy, force: boolean) => Promise<boolean>,
     private readonly onModelReady: (copy: WorkingCopy) => void,
   ) {
     this.uri = spec.uri;
+    this.repo = spec.repo;
     this.m = spec.m;
     this.path = spec.path;
     this.name = spec.name;
@@ -116,20 +118,15 @@ export class WorkingCopy {
 
   // The same pane may mount again before the previous view releases
   // its resources. Only the current registration can detach this holder.
-  mount(m: string, pane: string, save?: SaveAdapter) {
+  mount(m: string, pane: string) {
     const key = paneKey(m, pane);
-    const registration = { save };
+    const registration = {};
     this.mounts.set(key, registration);
     return () => {
       if (this.mounts.get(key) !== registration) return false;
       this.mounts.delete(key);
       return true;
     };
-  }
-
-  /** Registers (or clears) the fallback save adapter used when no holder is mounted. */
-  setDetachedSaveAdapter(adapter: SaveAdapter | undefined): void {
-    this.detachedSaveAdapter = adapter;
   }
 
   /** Attaches the canonical Monaco ITextModel to this working copy and wires a
@@ -225,19 +222,17 @@ export class WorkingCopy {
     }
   }
 
-  /** Runs a live mounted holder's save adapter when mounted, or falls back to
-   * the detached save adapter when no holder is mounted. */
   async save(force = false): Promise<boolean> {
-    let adapter: SaveAdapter | undefined;
-    for (const { save: h } of this.mounts.values()) {
-      if (h) {
-        adapter = h;
-        break;
-      }
+    if (this.disposed) return false;
+    const revision = this.revision,
+      baseline = this.fileVersion;
+    let ok: boolean;
+    try {
+      ok = await this.saveDocument(this, force);
+    } catch (error) {
+      if (!this.disposed && this.fileVersion === baseline) this.emit({ type: 'save-failed', error, revision, baseline });
+      return false;
     }
-    adapter ??= this.detachedSaveAdapter;
-    if (!adapter) return false;
-    const ok = await adapter(force);
     if (ok && !this.dirty && this.holderCount === 0 && !this.disposed) {
       this.onDisposeCopy(this);
     }
@@ -266,7 +261,7 @@ export class WorkingCopy {
     const entry = this.owners.get(k);
     this.owners.delete(k);
     this.mounts.delete(k);
-    this.clearGuard(m, pane, this.uri);
+
     entry?.detachedCleanup?.();
   }
 
@@ -277,9 +272,8 @@ export class WorkingCopy {
     this.modelSub?.dispose?.();
     this.modelSub = undefined;
     this.mounts.clear();
-    this.detachedSaveAdapter = undefined;
+
     for (const entry of this.owners.values()) {
-      this.clearGuard(entry.m, entry.pane, this.uri);
       entry.detachedCleanup?.();
     }
     this.owners.clear();

@@ -106,7 +106,6 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
   const file = useFileSync({
     m,
     pane,
-    view,
     path,
     currentKey,
     isMarkdown,

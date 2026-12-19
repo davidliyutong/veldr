@@ -74,13 +74,11 @@ If multiple providers claim a file, keep the source visible. Changing providers 
 
 Project access belongs to a verified editor snapshot and the activation that issued it. A path alone cannot grant access. Preview anchors belong to the displayed document version, so a click on an older build cannot select text in a newer one.
 
-### Hidden panes keep unsaved edits
+### The document owns unsaved edits
 
-A pane can outlive its component. Keep drafts with the working copy so hiding a pane or closing one split cannot discard another view's changes. Whiteboards are not among them: a board's strokes go to the hub as they are drawn, and no pane holds a draft of it ([51](51-whiteboard.md#the-hub-holds-the-board-windows-draw-it)).
+An editable view declares its canonical document URI from its fields, including before its component mounts. The plugin responsible for that URI scheme registers the writer. The workbench can then save a draft even when every editor for it is unmounted. A pane's component owns only view state. A non-document feature can still provide its own close guard.
 
-The workbench gives a pane at most one unsaved document, matching the core's single unsaved prompt per pane: a view that would show another document skips a pane with unsaved edits or opens a new pane, and a view transition must not leave the earlier document's draft attached to the converted or closed pane. Unsaved edits stay in the window that made them, while every window and client edits the machine's one layout, so this covers only a window's own acknowledged changes. Another window or client can close such a pane, which discards the edits held for it here, or show another document in it, which leaves them behind that document, unprompted once it has edits of its own.
-
-We rejected tracking multiple unsaved prompts per pane in the core because doing so turns the shared close-and-save flow into a multi-item transaction with partial failures and version races across unrelated editors. Preventing a pane from accumulating two unsaved documents removes that entire class of failures at the source.
+A preview becomes pinned on the first edit and stays pinned after a save. A view opened on an existing draft starts pinned. Check the local document again before reuse because another device can change the shared preview flag. [The layout projection](04-layout-and-keyboard.md#a-local-view-of-shared-work) keeps displaced drafts accessible without publishing their text or local position.
 
 ### Swiping through tools and tabs
 
