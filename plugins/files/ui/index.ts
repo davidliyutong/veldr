@@ -213,9 +213,10 @@ export const filesPlugin: PluginDef = {
   activate(ctx) {
     ctx.onDeactivate(
       workingCopies.registerSave('file', async (copy, force) => {
+        const { uri, revision, path } = copy;
         const { saveCopy } = await import('./writeReceipt');
-        if (ctx.signal.aborted) return false;
-        return saveCopy(copy, copy.path, force);
+        if (ctx.signal.aborted || copy.uri !== uri || copy.revision !== revision) return false;
+        return saveCopy(copy, path, force);
       }),
     );
     if (isStandalonePage()) return;

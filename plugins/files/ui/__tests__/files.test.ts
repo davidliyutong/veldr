@@ -1302,7 +1302,7 @@ describe('FilesPanel', () => {
     expect(shownPaths()).toMatchObject({ ed2: '/home/u/src/lib/a.go', pv1: '/home/u/src/lib/b.go', db1: '/home/u/src/lib/c.db' });
   });
 
-  it('offers to put back what it moved to the trash, also with a node that has no untrash', async () => {
+  it('undoes trash and reports a refused restore without a second write', async () => {
     await act(async () => useStore.setState({ toasts: [] }));
     const inTrash = '/home/u/.local/share/Trash/files/main.go';
     answers.trash = () => ({ status: 200, json: { paths: [inTrash] } });
@@ -1312,16 +1312,6 @@ describe('FilesPanel', () => {
     await act(async () => lastToast()!.action!.run());
     await flush();
     expect(changes().at(-1)).toEqual(['untrash', { paths: [inTrash], dests: ['/home/u/src/main.go'] }]);
-    // A node of an earlier release: moved back by name.
-    answers.untrash = () => ({ status: 400, json: { error: 'outdated', message: 'old node' } });
-    await act(async () => trash('m', ['/home/u/src/main.go']));
-    await flush();
-    await act(async () => lastToast()!.action!.run());
-    await flush();
-    expect(changes().slice(-2)).toEqual([
-      ['untrash', { paths: [inTrash], dests: ['/home/u/src/main.go'] }],
-      ['rename', { path: inTrash, to: '/home/u/src/main.go' }],
-    ]);
     // An Undo that fails says so.
     answers.untrash = () => ({ status: 409, json: { error: 'exists', message: 'taken' } });
     await act(async () => trash('m', ['/home/u/src/main.go']));

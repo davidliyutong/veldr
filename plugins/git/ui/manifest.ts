@@ -113,6 +113,12 @@ export const gitManifest = {
     diff: {
       icon: FileDiff,
       preview: (_m, v) => v.preview === true,
+      moved: (view, to, relocate) => {
+        const d = diffOf(view);
+        const repo = relocate(d.repo);
+        const prefix = repo === '/' ? '/' : repo + '/';
+        if (d.mode === 'worktree' && to.startsWith(prefix)) return { repo, path: to.slice(prefix.length) };
+      },
       doc: (m, v) => {
         const { mode, repo, path } = diffOf(v);
         if (!repo || !path) return;

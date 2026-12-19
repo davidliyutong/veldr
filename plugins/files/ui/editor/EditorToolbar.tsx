@@ -241,6 +241,7 @@ export interface EditorStatusBannersProps {
   showEditor: boolean;
   onReload: () => void;
   onOverwrite: () => void;
+  onSaveAs: () => void;
   onDismissConflict: (disk: string) => void;
 }
 
@@ -258,6 +259,7 @@ export function EditorStatusBanners({
   showEditor,
   onReload,
   onOverwrite,
+  onSaveAs,
   onDismissConflict,
 }: EditorStatusBannersProps) {
   const name = path.split('/').pop() || path;
@@ -283,7 +285,16 @@ export function EditorStatusBanners({
           text={t(status.disk === 'gone' ? 'files.conflict.removed' : 'files.conflict.changed', { name })}
           actions={[
             { label: t('files.conflict.reload'), onPress: onReload, 'data-action': 'theirs' },
-            ...(locked ? [] : [{ label: t('files.conflict.overwrite'), onPress: onOverwrite, 'data-action': 'mine' }]),
+            ...(locked
+              ? []
+              : [
+                  {
+                    label: t(status.disk === 'gone' ? 'files.conflict.recreate' : 'files.conflict.overwrite'),
+                    onPress: onOverwrite,
+                    'data-action': 'mine',
+                  },
+                  ...(status.disk === 'gone' ? [{ label: t('files.conflict.saveAs'), onPress: onSaveAs, 'data-action': 'save-as' }] : []),
+                ]),
           ]}
           onDismiss={() => onDismissConflict(status.disk)}
           dismissLabel={t('files.conflict.keep')}

@@ -98,7 +98,10 @@ describe('discarding files', () => {
     const done = discard('m', ROOT, files);
     await answer(true);
     expect(await done).toBe(true);
-    expect(posts).toEqual([{ action: 'discard', body: { paths: ['src/a.ts'], untracked: ['notes/'], repo: ROOT } }]);
+    expect(posts).toEqual([
+      { action: 'discard', body: { paths: ['src/a.ts'], untracked: [], repo: ROOT } },
+      { action: 'discard', body: { paths: [], untracked: ['notes/'], repo: ROOT } },
+    ]);
     expect(panes()).toEqual(['view:d2', 'view:e3']);
   });
 

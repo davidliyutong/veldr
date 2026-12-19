@@ -931,6 +931,16 @@ export function setViewFields(layout: Layout, key: string, fields: Extra): Layou
   return replaceView(layout, key, leaf, { ...leaf.view, ...fields, id: leaf.view.id, plugin: leaf.view.plugin, kind: leaf.view.kind });
 }
 
+/** A move may take an editable document outside the view's domain,
+ * for instance out of the repository of a working-tree diff. */
+export function retargetView(layout: Layout, key: string, fields: Extra) {
+  const leaf = findLeaf(layout, key);
+  if (!leaf || !isPluginLeaf(leaf)) return layout;
+  if (typeof fields.plugin === 'string' && typeof fields.kind === 'string')
+    return replaceView(layout, key, leaf, { ...fields, plugin: fields.plugin, kind: fields.kind, id: leaf.view.id });
+  return setViewFields(layout, key, fields);
+}
+
 /** Makes a plugin's pane another view in its place (a text editor opening a
  * SQLite file becomes a database viewer): its id stays, so does its place,
  * focus and history; its other fields are view's. */

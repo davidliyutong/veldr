@@ -241,7 +241,8 @@ export function useFileSync({
       const revision = copy.revision;
       const permitted = captureMachine(m);
       try {
-        return await saveCopy(copy, path, force);
+        const missing = previous.kind === 'editing' && previous.notice.kind === 'conflict' && previous.notice.disk === 'gone';
+        return await saveCopy(copy, path, force && missing ? 'recreate' : force);
       } catch (err) {
         if (session.current !== attempt || copyRef.current !== copy) return false;
         if (err instanceof ConflictError) send({ type: 'failed', attempt, conflict: diskKey(err.current) });

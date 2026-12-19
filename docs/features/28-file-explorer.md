@@ -32,9 +32,13 @@ Commit a completed upload by rename when the destination can be replaced without
 
 ## Shared resource working copies
 
-A canonical resource owns its text, undo history, dirty state, disk baseline and pending save across all windows of this app. Split editors and the [Git](31-git.md) working-tree diff share them. Each view owns its cursor, scroll position and save registration. A late unmount cannot remove a replacement registration. Keep dirty copies guarded while their views are unmounted. Patch existing Monaco models with edits because replacing the entire value drops undo history.
+A canonical resource owns its text, undo history, dirty state, disk baseline and pending save across all windows of the app. Split editors and the [Git](31-git.md) working-tree diff share them. Each view owns its cursor and scroll position. Patch existing Monaco models with edits because replacing the entire value drops undo history.
 
-A local rename can now move a draft even when its editor appears in a different window of the same app. Sharing the registry only resolves the case where the renaming window used to have no access to that draft. A rename by another device cannot update the local registry.
+Sharing a registry fixes renames across windows of the same app. It cannot tell whether another device moved a file or deleted it. In either case the draft stays at the old path. When a save finds the file missing, Recreate and Save As both require a new file so a competing creation survives.
+
+Reserve the affected paths for a local file operation, including descendants and saves that can also update the working tree. Existing saves finish first. Queued saves recheck the target and revision. Editing remains available. A successful deletion or replacement releases only the draft revision reviewed for that item. An error or lost reply leaves it intact. The existence of a target cannot establish who created it.
+
+On a successful move, retire a clean destination and follow the source model. If a newer draft occupies the destination, keep both drafts at their original paths. A local binding follows only views from the operation's snapshot until the shared layout catches up or repurposes them. This prevents a rejected layout write from sending a later save to the old path. A machine or repository that is no longer available leaves its drafts available to copy or discard.
 
 A reload may replace only the revision the user saw. Dismissing a conflict applies only to that disk revision. Failed reads leave conflict actions available. Concurrent initial reads adopt the first hydrated copy. File comparison is read-only to avoid a second writer with an independent conflict decision.
 

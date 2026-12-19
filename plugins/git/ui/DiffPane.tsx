@@ -16,7 +16,7 @@ import type { MenuEntry } from '@workspace/ui/contextMenu';
 import { useStore } from '@host/windowState';
 import { terms } from '@host/terminals';
 import * as L from '@host/layout';
-import { fileCopyUri, workingCopies, type WorkingCopy } from '@host/documents';
+import { changeFiles, reserveSave, fileCopyUri, workingCopies, type WorkingCopy } from '@host/documents';
 import { confirmDialog, saveChangesDialog } from '@workspace/ui/dialogState';
 import { t } from '@host/i18n';
 import { isMac, keyLabel } from '@workspace/input/keys';
@@ -326,19 +326,28 @@ async function saveStaged(copy: WorkingCopy, { repo, path }: DiffView, force: bo
   const at = model.getAlternativeVersionId();
   const value = model.getValue();
   const text = mode === 'keep' ? restoreEols(raw, value) : value;
-  const res = await saveIndex(copy, m, repo, path, text, at, force);
-  if (!res) return;
   const absPath = join(repo, path);
-  if (res.worktreeSync === 'synced_equal' && res.worktreeStat) {
-    workingCopies.notifyExternalFileSync(
-      { kind: 'written', m, path: absPath, text, stat: res.worktreeStat },
-      monaco ? (fileModel, nextText) => applyText(monaco, fileModel as TextModel, nextText, true) : undefined,
-    );
-  } else if (res.worktreeSync === 'synced_merged' && res.worktreeStat) {
-    workingCopies.notifyExternalFileSync({ kind: 'changed', m, path: absPath, stat: res.worktreeStat });
-  }
-  void refresh(m, repo, { fresh: true });
-  return res;
+  const baseline = indexBaseline(copy);
+  return reserveSave(
+    copy,
+    absPath,
+    async () => {
+      if (indexBaseline(copy) !== baseline) return;
+      const res = await saveIndex(copy, m, repo, path, text, at, force);
+      if (!res) return;
+      if (res.worktreeSync === 'synced_equal' && res.worktreeStat) {
+        workingCopies.notifyExternalFileSync(
+          { kind: 'written', m, path: absPath, text, stat: res.worktreeStat },
+          monaco ? (fileModel, nextText) => applyText(monaco, fileModel as TextModel, nextText, true) : undefined,
+        );
+      } else if (res.worktreeSync === 'synced_merged' && res.worktreeStat) {
+        workingCopies.notifyExternalFileSync({ kind: 'changed', m, path: absPath, stat: res.worktreeStat });
+      }
+      void refresh(m, repo, { fresh: true });
+      return res;
+    },
+    undefined,
+  );
 }
 
 // A mounted diff and a detached close dialog submit the same model
@@ -346,8 +355,8 @@ async function saveStaged(copy: WorkingCopy, { repo, path }: DiffView, force: bo
 async function saveWorktree(
   copy: WorkingCopy,
   { repo, path }: DiffView,
-  force: boolean,
-  view?: { current: () => boolean; conflict: () => void; retry: () => void },
+  force: boolean | 'recreate',
+  view?: { current: () => boolean; conflict: (missing: boolean) => void; retry: () => void },
 ) {
   const { m, model } = copy;
   if (!model || copy.disposed) return false;
@@ -373,7 +382,7 @@ async function saveWorktree(
   } catch (e) {
     if (!current()) return false;
     if (view && explorer.isConflictError?.(e)) {
-      view.conflict();
+      view.conflict(!e.current.exists);
       return false;
     }
     const again =
@@ -406,7 +415,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   const originalShown = useRef(false);
   const modifiedShown = useRef(false);
   const [status, setStatus] = useState<Status>({ kind: 'loading' });
-  const [conflict, setConflict] = useState<{ kind: 'index' | 'worktree'; detail?: string } | undefined>(undefined);
+  const [conflict, setConflict] = useState<{ kind: 'index' | 'worktree'; detail?: string; missing?: boolean } | undefined>(undefined);
   const [syncNotice, setSyncNotice] = useState<'index_only_overlap' | 'index_only_changed' | undefined>(undefined);
   const [rightMode, setRightMode] = useState<Blob['mode']>(undefined);
   // How the diff is shown, as chosen for every diff (diffPrefs.ts); the
@@ -643,10 +652,10 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
           return false;
         }
       }
-      return saveWorktree(copy, d, force, {
+      return saveWorktree(copy, d, force && conflict?.missing ? 'recreate' : force, {
         current: target.current,
-        conflict: () => {
-          setConflict({ kind: 'worktree' });
+        conflict: (missing) => {
+          setConflict({ kind: 'worktree', missing });
           useStore.getState().toast(t('git.diff.conflict', { name: baseName(d.path) }), {
             label: t('git.diff.reload'),
             run: () => {
@@ -658,7 +667,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       });
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
-    [m, key, editable, show, eolMode],
+    [m, key, editable, show, eolMode, conflict],
   );
   const saveRef = useRef(save);
   saveRef.current = save;
@@ -724,7 +733,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
         if (disposed) return;
         if (ev.type === 'save-failed') {
           const explorer = serviceRegistry.binding(FileExplorerService)?.impl;
-          if (explorer?.isConflictError?.(ev.error)) setConflict({ kind: 'worktree' });
+          if (explorer?.isConflictError?.(ev.error)) setConflict({ kind: 'worktree', missing: !ev.error.current.exists });
           else if (isIndexConflict(ev.error)) setConflict({ kind: 'index', detail: ev.error.detail });
           return;
         }
@@ -1048,7 +1057,8 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     selfActions.current++;
     let ok = false;
     try {
-      ok = await runGit(m, d.repo, 'applyPatch', { patch, cached: what !== 'discard' });
+      const apply = () => valid() && runGit(m, d.repo, 'applyPatch', { patch, cached: what !== 'discard' });
+      ok = what === 'discard' ? !!(await changeFiles(m, [], [join(d.repo, d.path)], async () => await apply())) : await apply();
     } finally {
       selfActions.current--;
       if (ok && owner.current()) syncSeen();
@@ -1378,11 +1388,33 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
         <NoticeBar
           tone="warning"
           data-notice="conflict"
-          text={t(conflict.kind === 'index' ? 'git.diff.stagedConflict.banner' : 'git.diff.conflict', { name })}
+          text={t(
+            conflict.kind === 'index' ? 'git.diff.stagedConflict.banner' : conflict.missing ? 'git.diff.removed' : 'git.diff.conflict',
+            { name },
+          )}
           actions={[
             { label: t('git.diff.stagedConflict.reload'), onPress: () => void reload(true), 'data-action': 'reload' },
             ...(editable
-              ? [{ label: t('git.diff.stagedConflict.overwrite'), onPress: () => void save(true), 'data-action': 'overwrite' }]
+              ? [
+                  {
+                    label: t(conflict.missing ? 'git.diff.stagedConflict.recreate' : 'git.diff.stagedConflict.overwrite'),
+                    onPress: () => void save(true),
+                    'data-action': 'overwrite',
+                  },
+                  ...(conflict.missing
+                    ? [
+                        {
+                          label: t('git.diff.saveAs'),
+                          onPress: () => {
+                            const copy = copyRef.current;
+                            const files = serviceRegistry.binding(FileExplorerService)?.impl;
+                            if (copy && files) void files.saveAs(copy);
+                          },
+                          'data-action': 'save-as',
+                        },
+                      ]
+                    : []),
+                ]
               : []),
             { label: t('git.diff.stagedConflict.keep'), onPress: () => setConflict(undefined), 'data-action': 'keep' },
           ]}

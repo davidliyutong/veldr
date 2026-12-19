@@ -12,7 +12,7 @@ import { commandWindow } from '@workspace/ui/window';
 // copied where they are instead.
 
 import { choiceDialog } from '@workspace/ui/dialogState';
-import { workingCopies } from '@host/documents';
+import { changeFiles, workingCopies, type FileChange } from '@host/documents';
 import { host } from '@host/desktop';
 import { t } from '@host/i18n';
 import { uploadName, type RemoteFile } from '@host/files';
@@ -41,13 +41,6 @@ export type Conflict = 'replace' | 'keep' | 'skip';
 export const MAX_PICKED = 10_000;
 
 const toast = (msg: string, kind: 'error' | 'info' = 'error') => useStore.getState().toast(msg, undefined, undefined, kind);
-
-function invalidateUploaded(m: string, targetPath: string, landed: string) {
-  dropCachedFile(m, landed);
-  if (landed !== targetPath) dropCachedFile(m, targetPath);
-  workingCopies.notifyExternalFileSync({ kind: 'changed', m, path: landed });
-  if (landed !== targetPath) workingCopies.notifyExternalFileSync({ kind: 'changed', m, path: targetPath });
-}
 
 // ---- what was dropped or chosen ----
 
@@ -372,6 +365,28 @@ export async function uploadInto(
     groups.length > 1,
   );
   if (!decision || !permitted()) return;
+  const targets: string[] = [];
+  let batch: FileChange | undefined;
+  const sendFile = async (path: string, replace: boolean, send: () => Promise<string>) => {
+    const deliver = async (change: FileChange) => {
+      if (!permitted() || !change.current()) return;
+      const landed = await send();
+      if (!change.current()) return;
+      dropCachedFile(m, landed);
+      if (landed !== path) {
+        // A replaced link can report its resolved target. Only the
+        // selected path has a reviewed revision.
+        workingCopies.notifyExternalFileSync({ kind: 'changed', m, path: landed });
+        if (replace) dropCachedFile(m, path);
+      }
+      if (replace || path === landed) change.replaced(path);
+      return landed;
+    };
+    // A transfer retried from the panel has outlived the original review.
+    const result = await (batch ? deliver(batch) : changeFiles(m, [], [path], deliver));
+    if (!result) throw new DOMException('Cancelled', 'AbortError');
+    return result;
+  };
   const items: (PlacedUpload & { sourceRoot?: string; incompletePrep?: boolean })[] = [];
   let skipped = 0;
   for (const { name: n, parts, folder, how: batch } of groups) {
@@ -385,6 +400,7 @@ export async function uploadInto(
     if (!folder) {
       const f = parts[0].file!;
       const path = join(dir, n);
+      if (replace || !there.has(n)) targets.push(path);
       // A replaced file is where it was (the agent answers a link's target).
       items.push({
         sourceRoot: parts[0].sourceRoot,
@@ -393,9 +409,7 @@ export async function uploadInto(
         files: [f],
         path: replace ? path : undefined,
         send: async (_k, o) => {
-          const landed = await filesApi.upload(m, path, f, { ...o, replace });
-          invalidateUploaded(m, path, landed);
-          return landed;
+          return sendFile(path, replace, () => filesApi.upload(m, path, f, { ...o, replace }));
         },
       });
       continue;
@@ -426,6 +440,7 @@ export async function uploadInto(
       }
       return undefined;
     };
+    targets.push(...files.map(pathOf).filter((path) => !failedDirCode(path)));
     const coveredFailedDirs = new Set<string>();
     for (const p of files) {
       const dest = pathOf(p);
@@ -447,9 +462,7 @@ export async function uploadInto(
         const dest = pathOf(files[k]);
         const blocked = failedDirCode(dest);
         if (blocked !== undefined) throw new FilesError(blocked, blocked);
-        const landed = await filesApi.upload(m, dest, files[k].file!, { ...o, replace });
-        invalidateUploaded(m, dest, landed);
-        return landed;
+        return sendFile(dest, replace, () => filesApi.upload(m, dest, files[k].file!, { ...o, replace }));
       },
     });
   }
@@ -469,7 +482,15 @@ export async function uploadInto(
     ttl: 5000,
   });
   void reloadDirs([dir], m); // the folders made show at once
-  const out = await placement.upload(m, items);
+  const out = await changeFiles(m, [], targets, async (change) => {
+    if (!permitted()) return;
+    batch = change;
+    try {
+      return await placement.upload(m, items);
+    } finally {
+      batch = undefined;
+    }
+  });
   if (!out || !permitted()) return;
   void reloadDirs([dir], m);
   const last = out.filter((p): p is string => !!p).pop();

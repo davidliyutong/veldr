@@ -1,3 +1,5 @@
+import { changeFiles } from '@host/documents';
+import { getUnsaved } from '@host/panes';
 // What the Git panel and graph do: open the diff and graph panes, and the
 // changes that ask first (discards, deletions, a hard reset) or ask for
 // names, each in a quick input (a line with its check, under what asked
@@ -115,18 +117,41 @@ export async function discard(m: string, repo: string, files: StatusFile[], o?: 
   });
   if (!ok || !current()) return false;
   const layout = terms.presented(m);
-  const views = layout
-    ? panesOfFiles(layout, repo, [...tracked, ...untracked])
-        .filter((p) => !L.isHeld(p))
-        .map((p) => captureView(m, p))
-    : [];
-  const panes = views.map((v) => v.pane);
-  const reviewed = guardClose(m, panes);
-  if (!(await confirmUnsaved(m, panes)) || !current()) return false;
-  o?.onConfirmed?.();
-  const done = await runGit(m, repo, 'discard', { paths: tracked, untracked });
-  if (done && panes.length && reviewed(panes) && views.every((v) => v.current())) await terms.closePresentations(m, panes);
-  return done;
+  const items = files.map((file) => {
+    const keys = layout ? panesOfFiles(layout, repo, [file.path]).filter((p) => !L.isHeld(p)) : [];
+    const views = keys.map((p) => captureView(m, p));
+    const valid = guardClose(m, keys);
+    return { file, keys, path: join(repo, file.path).replace(/\/+$/, ''), valid: () => valid(keys) && views.every((v) => v.current()) };
+  });
+  const other = items.flatMap((i) => i.keys).filter((k) => !getUnsaved(m, k)?.resource);
+  if (!(await confirmUnsaved(m, other)) || !current()) return false;
+  return (
+    (await changeFiles(
+      m,
+      [],
+      items.map((i) => i.path),
+      async (change) => {
+        if (!current()) return false;
+        o?.onConfirmed?.();
+        let all = true;
+        const close: string[] = [];
+        // A failed multi-path Git command does not identify its successful prefix.
+        for (const { file, keys, path, valid } of items) {
+          if (!current()) return false;
+          const untracked = file.kind === 'untracked';
+          if (!(await runGit(m, repo, 'discard', { paths: untracked ? [] : [file.path], untracked: untracked ? [file.path] : [] }))) {
+            all = false;
+            continue;
+          }
+          if (keys.length && valid()) close.push(...keys);
+          change.replaced(path);
+        }
+        const eligible = items.filter((i) => i.valid() && i.keys.some((k) => close.includes(k))).flatMap((i) => i.keys);
+        if (eligible.length) await terms.closePresentations(m, [...new Set(eligible)]);
+        return all;
+      },
+    )) ?? false
+  );
 }
 
 /** A new branch at a commit (HEAD by default), checked out unless checkout

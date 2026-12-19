@@ -10,6 +10,8 @@
 // watches.
 
 import { gitManifest } from '../manifest';
+import { gitIndexCopyUri } from '../indexCopy';
+import { workingCopies } from '@host/documents';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -309,6 +311,28 @@ describe('following a repository', () => {
     await act(async () => void (await changed('m', root)));
     expect(count('status')).toBe(4);
     stop();
+  });
+
+  it('detaches just the missing repository’s index drafts, never on a timeout', async ({ onTestFinished }) => {
+    onTestFinished(() => workingCopies.reset());
+    function draft(repo: string) {
+      const uri = gitIndexCopyUri('m', repo, 'file.txt');
+      const { copy } = workingCopies.acquire({ uri, m: 'm', repo, path: 'file.txt', name: 'file.txt' }, 'view:' + repo);
+      copy.updateContent({ dirty: true, hydrated: true });
+      return copy;
+    }
+    const index = draft(root),
+      nested = draft(root + '/sub');
+    const uri = index.uri;
+    statusError = 'timeout';
+    await refresh('m', root);
+    expect(workingCopies.get(uri)).toBe(index);
+    statusError = 'not_a_repo';
+    await refresh('m', root, { fresh: true });
+    expect(workingCopies.get(uri)).toBeUndefined();
+    expect(workingCopies.canSave(index)).toBe(false);
+    expect(index.dirty && !index.disposed).toBe(true);
+    expect(workingCopies.canSave(nested)).toBe(true);
   });
 
   it('gives a change a read that starts after it', async () => {

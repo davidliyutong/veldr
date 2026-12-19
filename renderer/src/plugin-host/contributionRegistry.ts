@@ -31,3 +31,5 @@ export {
   useViewsOf,
   viewStatus,
 } from './registry';
+
+export { paneView } from './registry';

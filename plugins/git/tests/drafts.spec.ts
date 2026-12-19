@@ -1,9 +1,9 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, expect } from '../../../e2e/harness/fixtures';
 import { openDocument, tearOff } from '../../../e2e/harness/documents';
 import { git, gitConfig, repo } from '../../../e2e/harness/git';
-import { mod, showPanel, cdInTerminal, newTerminalTab, terminalOfPane } from '../../../e2e/harness/ui';
+import { mod, explorer, showPanel, cdInTerminal, newTerminalTab, terminalOfPane } from '../../../e2e/harness/ui';
 
 for (const close of ['diff', 'file']) {
   test('the last editable presentation asks when closing the ' + close + ' first', async ({ remoteClient, instance, term }) => {
@@ -94,4 +94,174 @@ test('two staged diffs with different HEAD paths share their editable index and 
   await win.getByRole('dialog').getByRole('button', { name: 'Save', exact: true }).click();
   await expect.poll(() => git(instance, dir, 'show', ':moved.txt')).toContain('extra');
   await expect(changed).toHaveCount(0);
+});
+
+test('discarding a tracked change keeps edits made in the other window after review', async ({ app, instance, remoteClient, term }) => {
+  const dir = join(instance.work, 'repo'),
+    path = join(dir, 'a.txt');
+  gitConfig(instance);
+  repo(instance, dir, { 'a.txt': 'base' });
+  writeFileSync(path, 'changed');
+  await newTerminalTab(app);
+  await cdInTerminal(app, term, await terminalOfPane(term, 1), dir);
+  const panel = await showPanel(app, 'Source Control');
+  const row = panel.locator('.git-section-changes [role="treeitem"][data-path="a.txt"]');
+  await openDocument(app, { plugin: 'files', kind: 'editor', path });
+  await expect(app.locator('.files-editor .view-lines')).toHaveText('changed');
+  const child = await tearOff(remoteClient.desktop, app);
+  const editor = child.locator('.files-editor .view-lines');
+  await expect(editor).toHaveText('changed');
+  await editor.click();
+  await child.keyboard.press(mod + '+End');
+  await child.keyboard.type('reviewed');
+  await expect(editor).toHaveText('changedreviewed');
+  await row.click({ button: 'right' });
+  await app.getByRole('menuitem', { name: 'Discard Changes' }).click();
+  await app.getByRole('dialog').getByRole('button', { name: 'Discard Changes' }).click();
+  const review = app.getByRole('dialog');
+  await expect(review).toContainText(path);
+  await editor.click();
+  await child.keyboard.press(mod + '+End');
+  await child.keyboard.type('newer');
+  await expect(editor).toHaveText('changedreviewednewer');
+  await review.getByRole('button', { name: 'Don’t Save' }).click();
+  await expect.poll(() => readFileSync(path, 'utf8')).toBe('base');
+  await expect(editor).toHaveText('changedreviewednewer');
+  await editor.click();
+  await child.keyboard.press(mod + '+s');
+  await expect(child.locator('[data-notice="conflict"]')).toBeVisible();
+  expect(readFileSync(path, 'utf8')).toBe('base');
+  await child.locator('[data-pane-close]').click();
+  await child.getByRole('button', { name: 'Don’t Save' }).click();
+  await expect.poll(() => child.isClosed()).toBe(true);
+});
+
+test('index saves and a worktree rename wait for each other across windows', async ({ app, instance, remoteClient, term }) => {
+  const dir = join(instance.work, 'repo'),
+    path = join(dir, 'one.txt'),
+    dest = join(dir, 'two.txt');
+  gitConfig(instance);
+  repo(instance, dir, { 'one.txt': 'initial' });
+  writeFileSync(path, 'staged');
+  git(instance, dir, 'add', 'one.txt');
+  await newTerminalTab(app);
+  await cdInTerminal(app, term, await terminalOfPane(term, 1), dir);
+  const tree = await explorer(app);
+  await openDocument(app, { plugin: 'git', kind: 'diff', mode: 'staged', repo: dir, path: 'one.txt' });
+  const child = await tearOff(remoteClient.desktop, app);
+  const edited = child.locator('.git-diff .modified .view-lines:not(.line-delete)');
+  await expect(edited).toContainText('staged');
+  const save = async (text: string) => {
+    await edited.click();
+    await child.keyboard.press(mod + '+End');
+    await child.keyboard.type(text);
+    await expect(edited).toContainText(text);
+    await child.keyboard.press(mod + '+s');
+  };
+  // Delay only delivery of the real machine's first save and move receipts.
+  const gate = await app.evaluateHandle(() => {
+    const original = window.fetch;
+    const calls: string[] = [];
+    const release: Array<() => void> = [];
+    window.fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+      const name = url.pathname.endsWith('/p/git/writeIndex') ? 'index' : url.pathname.endsWith('/p/files/rename') ? 'rename' : undefined;
+      if (!name) return original.call(window, input, init);
+      const n = calls.push(name);
+      const response = await original.call(window, input, init);
+      if (n <= 2 && response.ok)
+        await new Promise<void>((resume) => {
+          release.push(resume);
+        });
+      return response;
+    };
+    return {
+      state: () => ({ calls, waiting: release.length }),
+      next: () => release.shift()?.(),
+      restore: () => {
+        window.fetch = original;
+        for (const resume of release) resume();
+      },
+    };
+  });
+  const state = () => gate.evaluate((g) => g.state());
+  try {
+    await save('first');
+    await expect.poll(state).toEqual({ calls: ['index'], waiting: 1 });
+    expect(readFileSync(path, 'utf8')).toBe('stagedfirst');
+    await tree.getByRole('treeitem', { name: 'one.txt' }).click({ button: 'right' });
+    await app.getByRole('menuitem', { name: /^Rename/ }).click();
+    const field = tree.locator('input').first();
+    await field.fill('two.txt');
+    await field.press('Enter');
+    await expect(field).toBeHidden();
+    expect((await state()).calls).toEqual(['index']);
+    await gate.evaluate((g) => g.next());
+    await expect.poll(state).toEqual({ calls: ['index', 'rename'], waiting: 1 });
+    expect(readFileSync(dest, 'utf8')).toBe('stagedfirst');
+    await save('second');
+    expect((await state()).calls).toEqual(['index', 'rename']);
+    await gate.evaluate((g) => g.next());
+    await expect.poll(() => git(instance, dir, 'show', ':one.txt')).toBe('stagedfirstsecond');
+    expect((await state()).calls).toEqual(['index', 'rename', 'index']);
+    expect(readFileSync(dest, 'utf8')).toBe('stagedfirst');
+    expect(existsSync(path)).toBe(false);
+  } finally {
+    await gate.evaluate((g) => g.restore());
+    await gate.dispose();
+  }
+  await child.locator('[data-pane-close]').click();
+  await expect.poll(() => child.isClosed()).toBe(true);
+});
+
+test('a removed repository leaves its staged draft available for copying without touching a replacement', async ({ app, instance }) => {
+  const dir = join(instance.work, 'original'),
+    moved = join(instance.work, 'moved');
+  gitConfig(instance);
+  repo(instance, dir, { 'notes.txt': 'head' });
+  writeFileSync(join(dir, 'notes.txt'), 'staged');
+  git(instance, dir, 'add', 'notes.txt');
+  await openDocument(app, { plugin: 'git', kind: 'diff', mode: 'staged', repo: dir, path: 'notes.txt' });
+  const edited = app.locator('.git-diff .modified .view-lines:not(.line-delete)');
+  await expect(edited).toContainText('staged');
+  await edited.click();
+  await app.keyboard.press(mod + '+End');
+  await app.keyboard.type('draft');
+  await expect(edited).toContainText('stageddraft');
+  renameSync(dir, moved);
+  await app.keyboard.press(mod + '+s');
+  const notice = app.getByText('Cannot save. The machine or repository is no longer available.');
+  await expect(notice).toBeVisible();
+  repo(instance, dir, { 'notes.txt': 'replacement' });
+  const clipboard = await app.evaluateHandle(() => {
+    const before = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    let copied = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copied = text;
+        },
+      },
+    });
+    return {
+      text: () => copied,
+      restore: () => {
+        if (before) Object.defineProperty(navigator, 'clipboard', before);
+        else Reflect.deleteProperty(navigator, 'clipboard');
+      },
+    };
+  });
+  try {
+    await app.getByRole('button', { name: 'Copy contents', exact: true }).click();
+    expect(await clipboard.evaluate((c) => c.text())).toBe('stageddraft');
+  } finally {
+    await clipboard.evaluate((c) => c.restore());
+    await clipboard.dispose();
+  }
+  await expect(notice).toBeVisible();
+  await app.getByRole('button', { name: 'Discard draft', exact: true }).click();
+  await expect(notice).toHaveCount(0);
+  expect(git(instance, dir, 'show', ':notes.txt')).toBe('replacement');
+  expect(git(instance, moved, 'show', ':notes.txt')).toBe('staged');
 });
