@@ -872,11 +872,14 @@ describe('usage panel and status item', () => {
     expect(tiles.map((b) => b.dataset.value)).toEqual(['overview', 'claude', 'opencode']);
     expect(host.textContent).toContain('Custom rates applied to claude/claude-opus-4-6');
     expect(host.textContent).toContain('Costs reported by the agent for opencode/deepseek-v4-flash');
-    expect(host.textContent).toContain('Only the name prefix matched for opencode/glm-5');
+    // Folded into one line.
+    const notes = host.querySelector<HTMLDetailsElement>('[data-price-notes]')!;
+    expect(notes.open).toBe(false);
+    expect(notes.querySelector('summary')!.textContent).toBe('About these prices');
     expect(host.textContent).not.toContain('out-of-window');
     // A log the machine could not read says so, with why.
     const errors = [...host.querySelectorAll('.callout.error')].map((e) => e.textContent);
-    expect(errors).toEqual(['local: could not read OpenCode (too_large); its spend is as last read.']);
+    expect(errors).toEqual(['local: could not read OpenCode (too large); its spend is as last read.']);
     const tile = tiles[2];
     expect(tile.textContent).toBe('OpenCode');
     expect(tile.querySelector('.ai-logo svg')).not.toBeNull();
@@ -2375,6 +2378,8 @@ describe('usage panel and status item', () => {
       });
       await renderPanel();
       expect(host.querySelector('[data-pricing-off]')).toBeNull();
+      // The folded notes' one line counts the models without a price.
+      expect(host.querySelector('[data-price-notes] summary')!.textContent).toBe('About these prices · without a price: 1');
       const btn = [...host.querySelectorAll<HTMLButtonElement>('.usage-footnote button')].find(
         (b) => b.textContent === t('usage.cost.setPrices'),
       );

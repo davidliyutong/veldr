@@ -9,28 +9,34 @@ import { join, relative, isAbsolute } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { ZipFile } from 'yazl';
 import { readRegular } from '#shared/host/regular.ts';
+import { PackageFailure } from '#kernel/plugins/packages/management.ts';
 import { MAX_MANIFEST, MAX_MODULE, digest, readPackage, type CheckModule } from '#shared/plugins/archive.ts';
 import { sides, sourceManifest, modulePath, type PackageManifest } from '#shared/plugins/package.ts';
 
 /** Parse without importing. The installer and each startup independently
  * check the packed modules, even when another build tool made the archive. */
 export const checkModule: CheckModule = (side, source, manifest) => {
+  const incompatible = (message: string) => new PackageFailure('incompatible', manifest.id + ': ' + message);
   if (side === 'ui') {
-    for (const key of manifest.imports ?? []) if (!workbenchExports.has(key)) throw Error('unknown workbench export: ' + key);
-    for (const key of manifest.libraries ?? []) if (!workbenchLibraries.has(key)) throw Error('unknown workbench library: ' + key);
+    for (const key of manifest.imports ?? []) if (!workbenchExports.has(key)) throw incompatible('unknown workbench export: ' + key);
+    for (const key of manifest.libraries ?? []) if (!workbenchLibraries.has(key)) throw incompatible('unknown workbench library: ' + key);
   }
   const web = side === 'extension' || side === 'ui';
   function exportsFor() {
     if (!manifest.api) return [side === 'machine' || side === 'extension' ? 'actions' : 'activate'];
     if (side === 'extension') return ['connect'];
     if (side !== 'ui') return ['createPlugin'];
-    if (manifest.panel) return ['loadPanel'];
+    if (manifest.panel) return ['panelIcon', 'loadPanel'];
     if (manifest.ui === 'lazy') return ['manifest', 'loadPlugin'];
     if (manifest.ui === 'resident' || manifest.ui === 'settings') return ['install'];
     return ['plugin'];
   }
   const module = new Bun.Transpiler({ loader: 'js', target: web ? 'browser' : 'bun' }).scan(source);
-  for (const key of exportsFor()) if (!module.exports.includes(key)) throw Error(side + ' must export ' + key);
+  for (const key of exportsFor()) {
+    if (module.exports.includes(key)) continue;
+    const message = side + ' must export ' + key;
+    throw manifest.api ? incompatible(message) : Error(message);
+  }
   for (const { path } of module.imports) {
     if (web || !(isBuiltin(path) || path === 'bun' || path.startsWith('bun:'))) throw Error('unbundled import in ' + side + ': ' + path);
   }

@@ -2,7 +2,7 @@
 export const manifest = {
   id: 'quicklook',
   title: { en: 'Quick Preview', 'zh-CN': '快速预览' },
-  version: '1.0.0',
+  version: '1.0.1',
   engines: { host: '^1.0.0' },
   api: 'workbench',
   entrypoints: { ui: 'ui/index.ts' },

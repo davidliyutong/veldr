@@ -29,18 +29,16 @@ export function missingPrice(rows: CostRow[], n: number, today = new Date()) {
 export function priceCoverage(rows: CostRow[], n: number, today = new Date()) {
   const from = lastDays(n, today)[0];
   const unpriced = new Set<string>(),
-    conflicts = new Set<string>(),
     user = new Set<string>(),
     recorded = new Set<string>();
   for (const row of rows) {
     if (row.day < from) continue;
     const id = row.provider + '/' + row.model;
     if (!row.priced) unpriced.add(id);
-    if (!row.priced && row.priceBasis?.includes('prefix-conflict')) conflicts.add(id);
     if (row.priceBasis?.includes('user')) user.add(id);
     if (row.priceBasis?.includes('recorded')) recorded.add(id);
   }
-  return { unpriced: [...unpriced].sort(), conflicts: [...conflicts].sort(), user: [...user].sort(), recorded: [...recorded].sort() };
+  return { unpriced: [...unpriced].sort(), user: [...user].sort(), recorded: [...recorded].sort() };
 }
 
 export const RANK_BY = ['model', 'project', 'machine'] as const;

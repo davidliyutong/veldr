@@ -38,6 +38,8 @@ The [Model pricing plugin](57-model-pricing.md) supplies the current LiteLLM sna
 
 OpenCode and Antigravity must remain writable while usage reads them. A bounded SQLite worker checks ownership and file type for the database and sidecars, refuses links and reads only required columns. Without a write-ahead log the database is immutable for the read. Otherwise the reader takes a snapshot or reports contention immediately. This avoids depending on external CLIs or maintaining a separate SQLite parser.
 
+OpenCode 2.x moved its messages from `message` to `session_message` and `session_v2`, and machines upgrade one at a time, so the reader accepts both layouts. A database with neither reports `unsupported` rather than `unreadable`: the spend page then says the program changed its format instead of suggesting a permission or file problem.
+
 ### Alerts decided by the hub
 
 The hub persists each alert per window period. Independent pages would race, repeat alerts on jitter and forget them on reload.

@@ -42,6 +42,7 @@
       "@host/http": ["./src/lib/api.ts"],
       "@host/hubSwitcher": ["./src/components/hubs/HubSwitcher.tsx"],
       "@host/i18n": ["./src/plugin-host/i18n.ts"],
+      "@host/icons": ["./src/plugin-host/icons.ts"],
       "@host/keybindings": ["./src/plugin-host/keybindings.ts"],
       "@host/keymap": ["./src/plugin-host/keymap.ts"],
       "@host/layout": ["./src/core/layout.ts"],

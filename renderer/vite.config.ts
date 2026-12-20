@@ -1,5 +1,5 @@
 import { rendererBoundaries } from '../scripts/client-boundaries.mts';
-import { hostExports } from '../scripts/lib/workspace.mts';
+import { hostExports, lazySdkGroups, sdkModule } from '../scripts/lib/workspace.mts';
 import { uiResolve, uiRuntime, uiTestServer } from '@workspace/ui/vite';
 import { readdirSync, readFileSync } from 'node:fs';
 import { extname, join, relative, resolve, sep } from 'node:path';
@@ -356,6 +356,19 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: true,
     chunkSizeWarningLimit: 2000,
+    // Claim startup dependencies first. Otherwise a lazy SDK group can pull
+    // its own consumers into the window via a shared dependency.
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'vendor', tags: ['$initial'], test: /[\\/]node_modules[\\/]/ },
+            { name: 'workbench', tags: ['$initial'] },
+            ...lazySdkGroups.map((group) => ({ name: 'sdk-' + group, test: sdkModule(group) + '.ts' })),
+          ],
+        },
+      },
+    },
     // Licenses of the bundled dependencies, shipped with the UI in the desktop app.
     license: { fileName: 'licenses.md' },
   },

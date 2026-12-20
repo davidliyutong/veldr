@@ -126,12 +126,33 @@ test('manual refresh activates valid data immediately, discards invalid replacem
   let data = table('2026-12-31');
   const { req, pricing, testHub } = await makePricingHub({ pricing: { fetch: async () => Response.json(data) } });
   const refresh = () => req('/api/p/pricing/check', { method: 'POST' });
-  expect((await refresh()).status).toBe(200);
+  const status = async () =>
+    (await (await req('/api/p/pricing')).json()) as {
+      version: string;
+      models: number;
+      checkedAt: string;
+      nextAt: string;
+      failure?: string;
+    };
+  const first = await refresh();
+  expect(first.status).toBe(200);
   const version = pricing.active().version;
   expect(version).toHaveLength(64);
+  expect(await first.json()).toEqual({ version, changed: true });
+  expect(await (await refresh()).json()).toEqual({ version, changed: false });
+  const ok = await status();
+  expect(ok.version).toBe(version);
+  expect(ok.failure).toBeUndefined();
+  expect(ok.models).toBeGreaterThan(0);
+  expect(Date.parse(ok.nextAt)).toBeGreaterThan(Date.parse(ok.checkedAt));
   data['gpt-5']!.input_cost_per_token = -1;
   expect((await refresh()).ok).toBe(false);
   expect(pricing.active().version).toBe(version);
+  // The table in force stays, and the status says why the check failed.
+  expect(await status()).toMatchObject({ version, failure: 'pricing_invalid', checkedAt: ok.checkedAt });
+  data = table('2026-12-31');
+  expect((await refresh()).ok).toBe(true);
+  expect((await status()).failure).toBeUndefined();
   expect((await checkGuarded(testHub, { machine: 'local' })).problems).toEqual([]);
 });
 test('offline blocks manual requests and custom prices before any fetch', async () => {

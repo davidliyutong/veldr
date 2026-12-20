@@ -97,11 +97,14 @@ export class PluginPackages {
           return [];
         })
       : [];
+    // An application upgrade can replace a module that no longer matches
+    // the SDK. Keep it out of preflight and report only unresolved mismatches.
+    const incompatible = new Map<string, PackageFailure>();
     for (const [staged, rows] of [
       [false, active],
       [true, pending],
     ] as const) {
-      for (const { id, digest } of rows) {
+      for (const { id, digest, source } of rows) {
         try {
           this.#reserved(id);
           if (staged && digest === null) {
@@ -114,19 +117,23 @@ export class PluginPackages {
           dist.shipped = this.#sources.shipped(id, dist.digest);
           (staged ? this.#pending : this.#current).set(id, dist);
         } catch (error) {
-          report(error);
+          if (!staged && source === 'builtin' && error instanceof PackageFailure && error.issue === 'incompatible')
+            incompatible.set(id, error);
+          else report(error);
         }
       }
     }
-    if (!defaults.length) return;
-    const reserved = this.#store.removed();
-    for (const { id } of pending) reserved.add(id);
-    const changes = await selectDefaults(defaults, active, reserved, this.#target(), this.#builtins, report).catch((error) => {
-      report(error);
-      return [];
-    });
-    this.#store.install(changes.map(writeRelease));
-    for (const { dist } of changes) this.#current.set(dist.manifest.id, { ...dist, shipped: true });
+    if (defaults.length) {
+      const reserved = this.#store.removed();
+      for (const { id } of pending) reserved.add(id);
+      const changes = await selectDefaults(defaults, active, reserved, this.#target(), this.#builtins, report).catch((error) => {
+        report(error);
+        return [];
+      });
+      this.#store.install(changes.map(writeRelease));
+      for (const { dist } of changes) this.#current.set(dist.manifest.id, { ...dist, shipped: true });
+    }
+    for (const [id, error] of incompatible) if (!this.#current.has(id)) report(error);
   }
 
   idle() {

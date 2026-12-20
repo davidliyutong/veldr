@@ -12,6 +12,8 @@ import {
   pluginUiTarget,
   rendererCatalogs,
   rendererEntries,
+  sdkGroups,
+  sdkModule,
 } from '../../scripts/lib/workspace.mts';
 import { manifestSource } from '../../scripts/lib/workbench-manifests.mts';
 import { packageRuntime } from '../../scripts/client-boundaries.mts';
@@ -604,7 +606,7 @@ function discoverProject(root: string) {
       for (const k of labels) if (!k.startsWith(id + '.') && !required.includes(k)) throw new Error('foreign message: ' + k);
     }
   }
-  return { entries, dependencies, vendors, libraries, host };
+  return { entries, dependencies, vendors, libraries };
 }
 
 // A template command has no default key and joins its peers in catalog
@@ -622,9 +624,84 @@ function isResident(entry: Builtin) {
   return entry.ui === 'core' || entry.ui === 'settings' || entry.ui === 'resident';
 }
 
+// Follow the window without the SDK itself. Read this generation's bindings
+// so removing a plugin cannot leave its imports in the next startup graph.
+function windowModules(root: string, outputs: Record<string, string>, workspace: ReadonlyMap<string, string>) {
+  const files = new Set(['renderer/src/app/main.tsx']);
+  const generated = new Set(Object.keys(outputs));
+  const ts = new Bun.Transpiler({ loader: 'ts' });
+  const tsx = new Bun.Transpiler({ loader: 'tsx' });
+  for (const file of files) {
+    if (file.startsWith('renderer/src/app/workbenchSdk.') || !/\.tsx?$/.test(file)) continue;
+    // Vite uses the asynchronous dictionaries for window clients.
+    if (file === 'renderer/src/i18n/index.ts') {
+      files.add('renderer/src/i18n/renderer.ts');
+      continue;
+    }
+    if (file === workspace.get('@workspace/ui/kit')) {
+      files.add(workspace.get('@workspace/ui/kit.renderer')!);
+      continue;
+    }
+    const parser = file.endsWith('x') ? tsx : ts;
+    for (const { path, kind } of parser.scanImports(outputs[file] ?? read(root, file))) {
+      if (kind !== 'import-statement') continue;
+      const target = workspace.get(path) ?? resolveTsSpecifier(file, path, generated, undefined, root);
+      if (target) files.add(target);
+    }
+  }
+  return files;
+}
+
+function sdkDomain(key: string) {
+  // A chart or a translated error must not bring in every locale.
+  for (const { locale, name } of rendererCatalogs) {
+    if (key.endsWith('.' + locale) || key.endsWith('/' + locale)) return name;
+  }
+  if (key.startsWith('@host/')) return 'host';
+  if (key.startsWith('@workspace/ui/')) return 'ui';
+  if (/^@workspace\/(session-|conversation\/|terminal\/)/.test(key)) return 'session';
+  return 'shared';
+}
+
+// Namespace re-exports keep the original module identity, including for
+// packages which were not installed when this renderer was built.
+function workbenchSdk(root: string, outputs: Record<string, string>, workspace: ReadonlyMap<string, string>, deps: ReadonlySet<string>) {
+  const resident = windowModules(root, outputs, workspace);
+  const groups = new Map(sdkGroups.map((group) => [group, [] as string[]]));
+  const loaders: string[] = [];
+  for (const key of [...deps].sort()) {
+    const file = workspace.get(key);
+    const specifier = file && key.startsWith('@host/') ? posix.relative('renderer/src/app', file).replace(/\.tsx?$/, '') : key;
+    const group = !file || resident.has(file) ? 'core' : sdkDomain(key);
+    // React's type declarations use export =, requiring a namespace import.
+    groups
+      .get(group)!
+      .push(
+        key === 'react'
+          ? "import * as react from 'react'; export {react};"
+          : 'export * as ' + JSON.stringify(key) + ' from ' + JSON.stringify(specifier) + ';',
+      );
+    if (group !== 'core') loaders.push('[' + JSON.stringify(key) + ',' + group + '],');
+  }
+  const imports: string[] = [];
+  for (const [group, lines] of groups) {
+    const file = sdkModule(group);
+    outputs['renderer/src/app/' + file + '.ts'] = lines.join('\n') || 'export {};';
+    if (group !== 'core' && lines.length) imports.push('const ' + group + '=()=>import("./' + file + '");');
+  }
+  outputs['renderer/src/app/workbenchSdk.gen.ts'] = [
+    "export * as workbenchCore from './" + sdkModule('core') + "';",
+    ...imports,
+    'export type LoadGroup = () => Promise<Readonly<Record<string, unknown>>>;',
+    'export const workbenchGroups: ReadonlyMap<string,LoadGroup>=new Map<string,LoadGroup>([',
+    ...loaders,
+    ']);',
+  ].join('\n');
+}
+
 export async function generate(root: string, check: boolean) {
   root = realpathSync(root);
-  const { entries, dependencies, vendors, libraries, host } = discoverProject(root);
+  const { entries, dependencies, vendors, libraries } = discoverProject(root);
   const desktop = entries.filter((e) => e.ui || e.panel || e.commands.length);
   const ui = desktop.filter((e) => !isResident(e));
   const local = entries.flatMap(({ id, hub, ui }) =>
@@ -680,7 +757,7 @@ export async function generate(root: string, check: boolean) {
     ].join('\n');
   }
   const distributed = entries.filter((e) => e.api);
-  const deps = new Set(['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', 'zustand', 'zustand/vanilla', 'lucide-react']);
+  const deps = new Set(['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', 'zustand', 'zustand/vanilla']);
   outputs['renderer/src/plugin-host/libraries.gen.ts'] = [
     ...vendors.map((key) => "export * from '../lib/vendor/" + key + "/assets';"),
     'export const libraries={',
@@ -689,7 +766,8 @@ export async function generate(root: string, check: boolean) {
   ].join('\n');
   // The SDK surface is fixed by the host's public entry points. Removing
   // the last default consumer must not strand an installed ZIP on upgrade.
-  for (const [key, file] of workspaceExports(root)) {
+  const workspace = workspaceExports(root);
+  for (const [key, file] of workspace) {
     if (key.startsWith('@host/')) {
       if (!key.startsWith('@host/owned/')) deps.add(key);
     } else if (dependencies.has(key.split('/').slice(0, 2).join('/')) && packageRuntime(file) && /\.tsx?$/.test(file)) deps.add(key);
@@ -701,15 +779,6 @@ export async function generate(root: string, check: boolean) {
     'export const workbenchLibraries:ReadonlySet<string>=new Set(' +
     JSON.stringify(libraries) +
     ');';
-  outputs['renderer/src/app/workbenchSdk.gen.ts'] = [
-    'export const workbenchModules: ReadonlyMap<string,()=>Promise<unknown>>=new Map<string,()=>Promise<unknown>>([',
-    ...[...deps].sort().map((key) => {
-      const path = host.get(key);
-      const specifier = path ? posix.relative('renderer/src/app', path).replace(/\.tsx?$/, '') : key;
-      return '[' + JSON.stringify(key) + ',()=>import(' + JSON.stringify(specifier) + ')],';
-    }),
-    ']);',
-  ].join('\n');
   outputs['renderer/src/plugin-host/packageOrder.gen.ts'] = [
     "import type { UiPlacement } from '@workspace/hub-contract/plugins';",
     'export const packageOrder: ReadonlyMap<string,UiPlacement>=new Map<string,UiPlacement>(' +
@@ -1020,6 +1089,7 @@ export async function generate(root: string, check: boolean) {
     edges[source] = entry;
   }
   outputs[buildCatalog] += '\nexport const pluginImports = ' + JSON.stringify(edges) + ' as const;';
+  workbenchSdk(root, outputs, workspace, deps);
   validateLanguages(JSON.parse(read(root, 'spec/languages.json')));
   const changes = [];
   // Reject ambiguous destinations before publishing any of the hosts.

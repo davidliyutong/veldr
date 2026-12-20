@@ -271,6 +271,48 @@ describe('OpenCode', () => {
     expect(readdirSync(home)).toEqual(['opencode.db']);
   });
 
+  test('OpenCode 2.x: the answers of session_message, their project from session_v2; a database of neither layout is unsupported', async () => {
+    const home = tempHome();
+    const p = join(home, '.local/share/opencode/opencode.db');
+    write(p, '');
+    const db = new DatabaseSync(p);
+    try {
+      db.exec(`
+CREATE TABLE session_v2 (id text PRIMARY KEY, project_id text NOT NULL, parent_id text, directory text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL);
+CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);`);
+      db.prepare('INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?)').run('ses_v2', 'p1', null, '/home/u/proj-v2', T1 * 1000, T1 * 1000);
+      const msg = db.prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)');
+      const add = (id: string, type: string, sec: number, data: object) =>
+        msg.run(id, 'ses_v2', type, sec, sec * 1000, sec * 1000, JSON.stringify({ time: { created: sec * 1000 }, ...data }));
+      const tokens = { input: 100, output: 20, reasoning: 5, cache: { read: 1000, write: 10 } };
+      add('msg_d', 'assistant', T1 + 3600, {
+        agent: 'build',
+        model: { id: 'deepseek-flash', providerID: 'deepseek' },
+        cost: 0.002,
+        tokens,
+      });
+      add('msg_c', 'assistant', T1 + 7200, { model: { id: 'claude-opus-4-5-20251101', providerID: 'anthropic' }, cost: 0, tokens });
+      // Not answers, whatever their data says.
+      add('msg_u', 'user', T1, { text: 'an "assistant"', tokens: { input: 9999 } });
+      add('msg_i', 'idle', T1 + 7300, { outcome: 'succeeded', tokens: { input: 9999 } });
+    } finally {
+      db.close();
+    }
+    const e = testEnv(home);
+    const rows = rowsBy(await new CostScanner(e.base).scan(e, { since, providers: ['opencode'] }));
+    expect(rows['opencode|deepseek-flash|proj-v2']).toMatchObject({ requests: 1, input: 100, output: 25, priced: true, cost: 0.002 });
+    const { key, price } = modelPricing('claude', 'claude-opus-4-5-20251101');
+    const claude = rows[`opencode|${key}|proj-v2`]!;
+    expect(near(claude.cost, tierCost(tierOf(price!, 1110), 100, 1000, 10, 0, 25))).toBe(true);
+    expect(Object.keys(rows)).toHaveLength(2);
+
+    const other = join(home, 'other.db');
+    const o = new DatabaseSync(other);
+    o.exec('CREATE TABLE credential (id text PRIMARY KEY, value text NOT NULL)');
+    o.close();
+    await expect(readOpenCode(other, since, { signal: new AbortController().signal })).rejects.toMatchObject({ code: 'unsupported' });
+  });
+
   test('past a bound the read fails (too_large) and the last records stay; damaged', async () => {
     const { p, e } = openCodeHome();
     const s = new CostScanner(e.base, { ...DB_LIMITS, openCodeRecords: 100, antigravityRecords: 100 });

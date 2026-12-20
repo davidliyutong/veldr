@@ -1,12 +1,12 @@
 // Merge only package-owned inputs in a disposable repository. Generate
 // derived files from the merged inputs, never from a branch's stale output.
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { inDependencyOrder, type PluginRequirement } from '../packages/hub-contract/src/plugins.ts';
 import { exportWorkbench, packageLocation } from './dev-sdk.ts';
-import { rendererCatalogs, rendererEntries } from './lib/workspace.mts';
-import { checkIsolation, clients, copyInputs, differentFiles, digestTree, indexTree, linkPackages } from './dev-plugins.ts';
+import { rendererCatalogs, rendererEntries, sdkGroups, sdkModule } from './lib/workspace.mts';
+import { checkIsolation, clients, copyInputs, differentFiles, digestTree, indexTree, linkPackages, startupScripts } from './dev-plugins.ts';
 
 const packages = ['latex', 'statistics'] as const;
 const packagePath = (id: string) => 'plugins/' + id;
@@ -40,6 +40,7 @@ const outputs = [
   'backend/hosts/machine/workbench-sdk.ts',
   'renderer/src/plugin-host/packageOrder.gen.ts',
   'renderer/src/app/workbenchSdk.gen.ts',
+  ...sdkGroups.map((group) => 'renderer/src/app/' + sdkModule(group) + '.ts'),
   'renderer/src/plugin-host/libraries.gen.ts',
   'backend/hosts/bun/workbench-exports.ts',
   'desktop/src/extensionCatalog.ts',
@@ -186,6 +187,7 @@ export async function verifyPackages(root: string, execute: boolean, run: (cmd: 
     isolated: ReturnType<typeof checkIsolation>[];
     staged: ReturnType<typeof digestTree>;
     bundle: ReturnType<typeof digestTree>;
+    startup: { scripts: number; bytes: number };
   }[] = [];
   let phase = 'snapshot';
   try {
@@ -226,6 +228,7 @@ export async function verifyPackages(root: string, execute: boolean, run: (cmd: 
       phase = 'inspect ' + order.join(' + ');
       const dist = join(inputs, 'renderer/dist');
       const bundle = JSON.parse(readFileSync(join(dist, '.vite/manifest.json'), 'utf8'));
+      const startup = startupScripts(bundle);
       const archives = Object.fromEntries(indexTree(join(inputs, 'build/plugins')));
       const shipped = Object.keys(archives)
         .filter((name) => name.endsWith('.zip'))
@@ -252,6 +255,7 @@ export async function verifyPackages(root: string, execute: boolean, run: (cmd: 
         isolated,
         staged: digestTree(index, true),
         bundle: digestTree(index),
+        startup: { scripts: startup.length, bytes: startup.reduce((sum, file) => sum + statSync(join(dist, file)).size, 0) },
       });
       if (order === orders.at(-1)) {
         phase = 'prepare standalone TypeScript projects';
@@ -265,6 +269,8 @@ export async function verifyPackages(root: string, execute: boolean, run: (cmd: 
           mkdirSync(dirname(path), { recursive: true });
           symlinkSync(realpathSync(installedPackage(dep)!), path, 'junction');
         }
+        const sdk = join(inputs, 'backend/hosts/bun/workbench-exports.ts');
+        const publicApi = readFileSync(sdk);
         for (const id of shipped) rmSync(join(inputs, packagePath(id)), { recursive: true });
         for (const cmd of [['pnpm', '-C', 'renderer', 'exec', 'tsc', '-p', kit], ...bareCommands]) {
           phase = '[no default packages] ' + cmd.join(' ');
@@ -273,6 +279,7 @@ export async function verifyPackages(root: string, execute: boolean, run: (cmd: 
           if (code !== 0) return { ...plan, status: 'failed' as const, phase, cmd, code, results };
         }
         phase = 'install ZIPs on a host without default packages';
+        if (!publicApi.equals(readFileSync(sdk))) throw Error('Removing default packages changed the public SDK');
         installed = installIntoEmptyHost(inputs, kit, shipped, archives);
       }
       rmSync(inputs, { recursive: true, force: true });

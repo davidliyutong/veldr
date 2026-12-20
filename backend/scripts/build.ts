@@ -25,6 +25,7 @@
 // of the directory it runs in, and reproducibly for one output path (what
 // it embeds is staged beside it).
 import { openSigningKey } from '../hosts/bun/plugin-build.ts';
+import { iconFile, iconSource } from '../hosts/bun/workbench-icons.ts';
 import { archiveName, shippedArchive } from '../hosts/bun/distributions.ts';
 import { distributedIds } from '../hosts/common/distributions.ts';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -114,6 +115,7 @@ if (o.encoder) {
 }
 
 extra['plugin-rpc.bin'] = readFileSync(join(import.meta.dir, '../../packages/services/src/rpc.ts'));
+extra[iconFile] = gzipSync(await iconSource(), { level: 9 });
 const signingKey = o['plugin-key'] === undefined ? undefined : await openSigningKey(o['plugin-key']);
 const sums: string[] = [];
 if (o['plugins-out']) mkdirSync(o['plugins-out'], { recursive: true });

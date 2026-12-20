@@ -13,6 +13,7 @@ function makeHostRepo(prefix: string, files: RepoFiles = {}, options?: { dirs?: 
     'backend/hosts/bun/main.ts': '',
     'backend/hosts/common/compose.ts': '',
     'backend/hosts/machine/features.ts': '',
+    'renderer/src/app/main.tsx': "import './plugins';",
     'renderer/src/app/plugins.ts': '',
     ...(options?.withBuiltinScaffold
       ? {

@@ -4,6 +4,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { useAccess } from '@host/access';
 import { ApiError } from '@host/http';
 import { t } from '@host/i18n';
+import { ago, since } from '@workspace/ui';
 import { readOwner } from '@host/listReader';
 import { pricingEvidence } from '@host/pricingEvidence';
 import { onReconnect } from '@host/reconnect';
@@ -73,14 +74,27 @@ function usePricingReport() {
   return { value, pending, refresh, signal, access };
 }
 
-export function RefreshPrices() {
+/** Why a check failed, in words: the codes of POST /check and of the
+ * status's failure. */
+function failureText(code: string): string {
+  if (code === 'offline') return t('pricing.error.offline');
+  if (code === 'manifest_url_refused') return t('pricing.error.address');
+  if (code === 'pricing_invalid') return t('error.pricing_invalid');
+  return t('pricing.error.refresh');
+}
+
+/** The price table in force, where it comes from, when it was fetched and
+ * will be next, why the last check failed, and a check now. */
+export function PriceTable() {
   const report = usePricingReport();
   const status = report.value?.status;
   const [writing, setWriting] = useState(false);
-  const [failure, setFailure] = useState('');
+  // What the last check asked here found: its error code, or whether it
+  // replaced the table.
+  const [outcome, setOutcome] = useState<{ failure: string } | { changed: boolean }>();
   useLayoutEffect(() => {
     setWriting(false);
-    setFailure('');
+    setOutcome(undefined);
   }, [report.access]);
 
   useLayoutEffect(() => {
@@ -90,31 +104,55 @@ export function RefreshPrices() {
   const run = async () => {
     const signal = report.signal();
     if (!signal || signal.aborted || writing) return;
-    setFailure('');
+    setOutcome(undefined);
     setWriting(true);
     try {
-      await checkPricing(signal);
-      if (!signal.aborted) report.refresh();
+      const { changed } = await checkPricing(signal);
+      if (!signal.aborted) setOutcome({ changed });
     } catch (err) {
-      if (!signal.aborted) {
-        const code = err instanceof ApiError ? err.code : undefined;
-        if (code === 'offline') setFailure(t('pricing.error.offline'));
-        else if (code === 'manifest_url_refused') setFailure(t('pricing.error.address'));
-        else if (code === 'pricing_invalid') setFailure(t('error.pricing_invalid'));
-        else setFailure(t('pricing.error.refresh'));
-      }
+      if (!signal.aborted) setOutcome({ failure: err instanceof ApiError && err.code ? err.code : 'failed' });
     } finally {
-      if (!signal.aborted) setWriting(false);
+      if (!signal.aborted) {
+        setWriting(false);
+        report.refresh();
+      }
     }
   };
+  const failure = outcome && 'failure' in outcome ? outcome.failure : status?.failure;
+  const at = (iso?: string) => (iso ? Date.parse(iso) : NaN);
   return (
-    <div className="pricing-actions">
-      <button type="button" className="btn sm" disabled={writing || report.pending || status?.offline} onClick={() => void run()}>
-        {t('pricing.refresh')}
-      </button>
-      {failure && (
+    <div className="pricing-table" data-pricing-table="">
+      <div className="pricing-actions">
+        <span className="pricing-table-state">
+          {!status
+            ? '\u00a0'
+            : status.offline
+              ? t('pricing.table.offline')
+              : status.version && status.checkedAt
+                ? t('pricing.table.current', { when: since(at(status.checkedAt)), n: status.models })
+                : t('pricing.table.none')}
+        </span>
+        <span className="spacer" />
+        <button type="button" className="btn sm" disabled={writing || report.pending || status?.offline} onClick={() => void run()}>
+          {writing ? t('pricing.table.checking') : t('pricing.refresh')}
+        </button>
+      </div>
+      {status && !status.offline && (
+        <p className="setting-desc">
+          {t('pricing.table.source')}
+          {status.nextAt && !writing ? ' ' + t('pricing.table.next', { when: ago(at(status.nextAt)) }) : ''}
+        </p>
+      )}
+      {outcome && 'changed' in outcome && (
+        <p role="status" className="setting-desc">
+          {outcome.changed ? t('pricing.table.updated') : t('pricing.table.unchanged')}
+        </p>
+      )}
+      {failure && !writing && (
         <div role="alert" className="callout error">
-          {failure}
+          {status?.attemptedAt && !(outcome && 'failure' in outcome)
+            ? t('pricing.table.failedAt', { when: since(at(status.attemptedAt)), reason: failureText(failure) })
+            : failureText(failure)}
         </div>
       )}
     </div>

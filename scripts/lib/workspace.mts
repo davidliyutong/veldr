@@ -80,6 +80,12 @@ export const rendererCatalogs = [
   path: 'renderer/src/i18n/builtins.' + locale + '.ts',
 }));
 
+// Resolve dictionaries before their consumers so a language switch never
+// has to load the other language's messages through a shared SDK chunk.
+export const lazySdkGroups = [...rendererCatalogs.map(({ name }) => name), 'host', 'session', 'ui', 'shared'];
+export const sdkGroups = ['core', ...lazySdkGroups];
+export const sdkModule = (group: string) => 'workbenchSdk.' + group + '.gen';
+
 export const buildCatalog = 'renderer/builtins.build.ts';
 export const rendererEntries = [
   'renderer/src/core/builtinContracts.ts',

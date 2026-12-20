@@ -6,9 +6,10 @@ import { packageLabel, type MessageKey } from '../i18n/runtime';
 import { lazyPlugin, manifestBase, type LazyPluginStub } from '../plugin-host/lazy';
 import type { PluginDef } from '../plugin-host/api';
 import { mountResidents, type ResidentInstaller } from '../plugin-host/platform/resident';
-import { workbenchModules } from './workbenchSdk.gen';
+import { workbenchCore, workbenchGroups, type LoadGroup } from './workbenchSdk.gen';
 
 interface Module {
+  panelIcon?: PluginDef['icon'];
   loadPanel?: () => Promise<ComponentType>;
   loadPlugin?: () => Promise<PluginDef>;
   manifest?: LazyPluginStub;
@@ -19,24 +20,31 @@ interface Module {
   stylesheet?: string;
 }
 
-const loaded = new Map<string, unknown>();
+const loaded = new Map<string, unknown>(Object.entries(workbenchCore));
 function get(name: string) {
   if (!loaded.has(name)) throw Error('unresolved workbench export: ' + name);
   return loaded.get(name);
 }
-async function load(name: string) {
-  const resolve = workbenchModules.get(name);
-  if (!resolve) throw Error('unknown workbench export: ' + name);
-  const module = await resolve();
-  loaded.set(name, module);
-  return module;
+async function load(names: readonly string[]) {
+  const groups = new Set<LoadGroup>();
+  for (const name of names) {
+    if (loaded.has(name)) continue;
+    const group = workbenchGroups.get(name);
+    if (!group) throw Error('unknown workbench export: ' + name);
+    groups.add(group);
+  }
+  await Promise.all(
+    [...groups].map(async (resolve) => {
+      for (const [name, value] of Object.entries(await resolve())) loaded.set(name, value);
+    }),
+  );
 }
 Object.defineProperty(globalThis, Symbol.for('workbench.sdk'), { configurable: true, value: Object.freeze({ get }) });
 
 export async function workbenchPackage(pack: LocalPackage) {
   const { id, digest, workbench } = pack;
   if (!workbench) throw Error('missing workbench entry');
-  await Promise.all([...workbench.imports, ...(workbench.panel ? ['lucide-react'] : [])].map(load));
+  await load(workbench.imports);
   const url = localModulePath(id, digest, 'ui');
   const mod: Module = await import(/* @vite-ignore */ url);
   const resident = workbench.mode === 'resident' || workbench.mode === 'settings';
@@ -44,7 +52,7 @@ export async function workbenchPackage(pack: LocalPackage) {
   if (resident) {
     if (typeof mod.install !== 'function') throw Error('missing resident installer');
   } else if (workbench.panel) {
-    const icon = (get('lucide-react') as Record<string, PluginDef['icon']>)[workbench.panel];
+    const icon = mod.panelIcon;
     const title = (id + '.title') as MessageKey;
     const { loadPanel } = mod;
     if (!icon || typeof loadPanel !== 'function') throw Error('invalid plugin panel');

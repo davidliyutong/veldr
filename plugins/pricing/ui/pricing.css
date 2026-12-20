@@ -44,3 +44,14 @@
 .pricing-hint {
   line-height: 1.4;
 }
+/* The price table in force and its check, first on the page. */
+.pricing-table {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  margin-bottom: 12px;
+}
+.pricing-table-state {
+  min-width: 0;
+}

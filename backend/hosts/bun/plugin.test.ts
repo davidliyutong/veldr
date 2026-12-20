@@ -14,6 +14,7 @@ import { digest, readPackage } from '#shared/plugins/archive.ts';
 import { installationStore } from '#shared/plugins/installed.ts';
 import { running, testHub, testPeer, TEST_HOST, TEST_ORIGIN } from '#kernel/testing.ts';
 import { testExtensionHost } from '#kernel/plugins/extensions/testing.ts';
+import { PackageFailure } from '#kernel/plugins/packages/management.ts';
 import { restartRequest, packageRoutes, type PackageChange, type PackageSnapshot } from '../../../packages/hub-contract/src/plugins.ts';
 import { PluginPackages } from '../common/plugin-packages.ts';
 import { requestPackages, servePackages } from '../common/plugin-control.ts';
@@ -248,11 +249,11 @@ test('incompatible updates leave the serving release intact and failed activatio
 
 test('a new build upgrades its defaults, keeps replacements and respects deliberate uninstalls', async () => {
   const base = tempDir('pkg-defaults-');
-  const build = async (version: string) => {
+  const build = async (version: string, check = checkModule) => {
     const archives = await Promise.all(
       ['follow', 'custom', 'removed'].map(async (id) => ({ id, bytes: await archive(version, { id }), defaultInstall: true })),
     );
-    return new PluginPackages(base, [], checkModule, async () => archives);
+    return new PluginPackages(base, [], check, async () => archives);
   };
   const first = await build('1.0.0');
   expect((await first.run({ action: 'list' })).plugins).toHaveLength(3);
@@ -264,8 +265,13 @@ test('a new build upgrades its defaults, keeps replacements and respects deliber
   });
   await first.run({ action: 'update' }, await archive('1.2.0', { id: 'custom' }));
   await first.run({ action: 'uninstall', id: 'removed' });
-  const next = await build('1.3.0');
-  expect((await next.run({ action: 'list' })).plugins.map(({ id, version }) => [id, version])).toEqual([
+  const next = await build('1.3.0', (side, code, manifest) => {
+    if (manifest.version !== '1.3.0') throw new PackageFailure('incompatible', 'unsupported API in ' + manifest.id);
+    checkModule(side, code, manifest);
+  });
+  const result = await next.run({ action: 'list' });
+  expect(result.warnings).toEqual(['Error: unsupported API in custom']);
+  expect(result.plugins.map(({ id, version }) => [id, version])).toEqual([
     ['custom', '1.2.0'],
     ['follow', '1.3.0'],
   ]);
@@ -367,6 +373,29 @@ extended('a workbench package cannot require unavailable libraries or private ho
   writeFileSync(file, JSON.stringify({ ...manifest, libraries: ['unpublished'] }));
   writeFileSync(entry, "export const plugin={id:'example'};");
   await expect(packPlugin(dir)).rejects.toThrow('unknown workbench library');
+});
+
+extended('panel icons are checked at pack time and a named icon does not ship the entire collection', async () => {
+  const dir = tempDir('pkg-icons-');
+  const manifest = {
+    id: 'sample',
+    api: 'workbench',
+    version: '1.0.0',
+    engines: { host: '^1' },
+    entrypoints: { ui: 'panel.mjs' },
+    panel: 'Telescope',
+  };
+  const file = join(dir, 'manifest.json');
+  const entry = join(dir, 'panel.mjs');
+  writeFileSync(file, JSON.stringify(manifest));
+  writeFileSync(entry, "import {TerminalSquare} from 'lucide-react'; export const loadPanel = async () => TerminalSquare;");
+  const one = await packPlugin(dir);
+  expect(one.manifest.imports).not.toContain('lucide-react');
+  writeFileSync(entry, "import {icons} from 'lucide-react'; export const loadPanel = async () => icons[location.hash.slice(1)];");
+  const all = await packPlugin(dir);
+  expect(one.bytes.length).toBeLessThan(all.bytes.length);
+  writeFileSync(file, JSON.stringify({ ...manifest, panel: 'NonexistentPanelIcon' }));
+  await expect(packPlugin(dir)).rejects.toThrow('NonexistentPanelIcon');
 });
 
 extended('a build-only installation choice cannot change a signed release or its imported manifest', async () => {

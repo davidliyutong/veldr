@@ -204,7 +204,11 @@ test('an unrecognized variant has a prefix warning but is absent from the diagno
   expect(cost.machines.local.prefixConflicts).toBe(1);
   expect(cost.rows).toEqual([expect.objectContaining({ priceBasis: ['prefix-conflict'], model, cost: 0, priced: false })]);
   const panel = await showPanel(app, 'AI Usage');
-  await expect(panel).toContainText('Only the name prefix matched for claude/' + model);
+  // Folded into one line that counts it; opened, it names the model.
+  const notes = panel.locator('[data-price-notes]');
+  await expect(notes.locator('summary')).toHaveText('About these prices · without a price: 1');
+  await notes.locator('summary').click();
+  await expect(notes).toContainText('Without prices (tokens counted, no cost): claude/' + model);
   await app.getByRole('navigation', { name: 'Panels' }).getByRole('button', { name: 'Output', exact: true }).click();
   await app.getByRole('button', { name: 'Review Diagnostics…' }).click();
   const preview = app.locator('.output-preview pre');

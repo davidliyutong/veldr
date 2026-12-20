@@ -2,11 +2,12 @@ import { join, dirname } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
 import { backendModules } from '#shared/plugins/workbench.ts';
 import type { Side } from '#shared/plugins/package.ts';
+import { iconSource } from './workbench-icons.ts';
 
 // Keep React, service tokens and the UI kit on the workbench side. Each
 // import module is resolved through the host's public export table, never
 // through a URL or import path supplied to the renderer.
-export function workbenchBuild(side: Side, entry: string, imports: Set<string>, descriptor: unknown): Bun.BunPlugin {
+export function workbenchBuild(side: Side, entry: string, imports: Set<string>, descriptor: { panel?: string }): Bun.BunPlugin {
   const sdk = 'globalThis[Symbol.for("workbench.sdk")]';
   return {
     name: 'workbench',
@@ -35,15 +36,21 @@ export function workbenchBuild(side: Side, entry: string, imports: Set<string>, 
           },
           ({ path }) => ({ path, namespace: 'workbench' }),
         );
-        builder.onLoad({ filter: /.*/, namespace: 'workbench' }, ({ path }) => {
+        builder.onLoad({ filter: /.*/, namespace: 'workbench' }, async ({ path }) => {
+          if (path === 'lucide-react') return { loader: 'js', contents: await iconSource() };
           imports.add(path);
           return { loader: 'js', contents: 'module.exports=' + sdk + '.get(' + JSON.stringify(path) + ');' };
         });
-        builder.onLoad({ filter: /\.[jt]sx?$/ }, ({ path }) => {
-          if (path !== entry || !existsSync(join(dirname(entry), 'i18n', 'en.ts'))) return;
-          const contents =
-            readFileSync(path, 'utf8') +
-            "\nexport {en as messagesEn} from './i18n/en.ts';\nexport {zhCN as messagesZh} from './i18n/zh-CN.ts';\n";
+        builder.onLoad({ filter: /\.(?:[cm]?[jt]s|[jt]sx)$/ }, ({ path }) => {
+          if (path !== entry) return;
+          const messages = existsSync(join(dirname(entry), 'i18n', 'en.ts'))
+            ? "\nexport {en as messagesEn} from './i18n/en.ts';\nexport {zhCN as messagesZh} from './i18n/zh-CN.ts';\n"
+            : '';
+          // The descriptor has already validated the export name. A named
+          // import lets the compiler reject typos and discard unused icons.
+          const panel = descriptor.panel ? `\nexport { ${descriptor.panel} as panelIcon } from 'lucide-react';\n` : '';
+          if (!messages && !panel) return;
+          const contents = readFileSync(path, 'utf8') + messages + panel;
           return { loader: path.endsWith('x') ? 'tsx' : 'ts', contents };
         });
       }

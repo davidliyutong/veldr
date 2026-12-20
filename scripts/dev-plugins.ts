@@ -44,7 +44,7 @@ const commands = [
 ];
 type Manifest = Record<
   string,
-  { isEntry?: boolean; isDynamicEntry?: boolean; imports?: string[]; dynamicImports?: string[]; file: string }
+  { name?: string; isEntry?: boolean; isDynamicEntry?: boolean; imports?: string[]; dynamicImports?: string[]; file: string }
 >;
 
 // Follow imports from the actual HTML entry. A chunk split out of the
@@ -56,20 +56,29 @@ export function lazyTemplateChunks(bundle: Manifest) {
   return lazyChunks(bundle, files);
 }
 
-export function lazyChunks(bundle: Manifest, files: string[]) {
-  function reachable(dynamic: boolean) {
-    const found = new Set(['index.html']);
-    for (const id of found) {
-      const row = bundle[id];
-      if (!row) throw Error('Unresolved Vite manifest edge');
-      for (const next of row.imports ?? []) found.add(next);
-      if (dynamic) for (const next of row.dynamicImports ?? []) found.add(next);
-    }
-    return found;
-  }
+function reachable(bundle: Manifest, dynamic: boolean) {
   if (!bundle['index.html']?.isEntry) throw Error('No renderer entry');
-  const eager = reachable(false),
-    all = reachable(true);
+  const found = new Set(['index.html']);
+  for (const id of found) {
+    const row = bundle[id];
+    if (!row) throw Error('Unresolved Vite manifest edge');
+    for (const next of row.imports ?? []) found.add(next);
+    if (dynamic) for (const next of row.dynamicImports ?? []) found.add(next);
+  }
+  return found;
+}
+
+export function startupScripts(bundle: Manifest) {
+  return [...reachable(bundle, false)].map((id) => {
+    const { file, name } = bundle[id]!;
+    if (name?.startsWith('sdk-')) throw Error('Lazy SDK group reached window startup: ' + name);
+    return file;
+  });
+}
+
+export function lazyChunks(bundle: Manifest, files: string[]) {
+  const eager = reachable(bundle, false),
+    all = reachable(bundle, true);
   const eagerFiles = new Set([...eager].map((id) => bundle[id]!.file));
   for (const key of files) {
     if (!all.has(key) || !bundle[key]?.isDynamicEntry || !bundle[key]?.file || eagerFiles.has(bundle[key]!.file))

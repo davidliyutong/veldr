@@ -93,12 +93,21 @@ export function pricingPlugin(o: PricingOptions = {}) {
     });
     ctx.http.api.get('/', (c) => {
       c.header('Cache-Control', 'no-store');
-      return c.json({ offline, version: active().version, attemptedAt: updates.attemptedAt, checkedAt: store.checkedAt });
+      const providers = store.current?.providers;
+      return c.json({
+        offline,
+        version: active().version,
+        models: providers ? Object.values(providers).reduce((n, rows) => n + Object.keys(rows).length, 0) : 0,
+        attemptedAt: updates.attemptedAt,
+        checkedAt: store.checkedAt,
+        failure: updates.failure,
+        nextAt: updates.nextAt,
+      });
     });
     ctx.http.api.post('/check', async (c) => {
-      const version = await updates.check();
-      c.var.audit.version = version;
-      return c.json({ version });
+      const result = await updates.check();
+      c.var.audit.version = result.version;
+      return c.json(result);
     });
     ctx.settings.onChange((changes) => {
       if (changes.some((ch) => ch.key === PricingKey.Prices)) notify();

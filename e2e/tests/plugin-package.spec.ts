@@ -90,6 +90,52 @@ test('an independently packed plugin updates in a live workbench and removes its
 test.describe('workspace and device ownership', () => {
   test.use({ appOptions: { isolated: true } });
 
+  test('a new panel can use host hooks, an unrequested SDK module and its own icons', async ({ desktop }) => {
+    const { home, win } = desktop;
+    const command = cli(home.work, home.env());
+    const project = join(home.work, 'observatory');
+    const zip = join(home.work, 'observatory.zip');
+    mkdirSync(join(project, 'i18n'), { recursive: true });
+    writeFileSync(
+      join(project, 'manifest.json'),
+      JSON.stringify({
+        id: 'observatory',
+        api: 'workbench',
+        version: '1.0.0',
+        engines: { host: '^1' },
+        panel: 'Telescope',
+        entrypoints: { ui: 'index.tsx' },
+      }),
+    );
+    writeFileSync(
+      join(project, 'i18n/en.ts'),
+      "export const en = { 'observatory.title': 'Observatory', 'observatory.description': 'View signals' };",
+    );
+    writeFileSync(
+      join(project, 'i18n/zh-CN.ts'),
+      "export const zhCN = { 'observatory.title': '观测站', 'observatory.description': '查看信号' };",
+    );
+    writeFileSync(
+      join(project, 'index.tsx'),
+      `import { useState } from 'react';
+       import { SatelliteDish as Dish } from 'lucide-react';
+       import { Badge } from '@workspace/ui/Badge';
+       import { formatShellMessage } from '@workspace/desktop-contract/shell';
+       export const loadPanel = async () => function Signals() {
+         const [label] = useState(() => formatShellMessage('Signal {number}', { number: 42 }));
+         return <Badge><Dish aria-label={label}/>{label}</Badge>;
+       };`,
+    );
+    command('pack', project, '--out', zip);
+    command('install', zip, '--instance', home.name);
+    const button = win.getByRole('navigation', { name: 'Panels' }).getByRole('button', { name: 'Observatory' });
+    await expect(button.locator('svg')).toBeVisible();
+    const panel = await showPanel(win, 'Observatory');
+    await expect(panel.getByLabel('Signal 42')).toBeVisible();
+    command('uninstall', 'observatory', '--instance', home.name);
+    await expect(button).toHaveCount(0);
+  });
+
   test('shipped projects build outside the repository and replace, remove and reinstall their running views', async ({ desktop }) => {
     test.slow();
     const { home, win } = desktop;

@@ -204,7 +204,15 @@ function Spend() {
         (() => {
           const rows = cost.rows;
           const total = costOf(rows, costDays, today);
-          const { unpriced, conflicts, user, recorded } = priceCoverage(rows, costDays, today);
+          const { unpriced, user, recorded } = priceCoverage(rows, costDays, today);
+          // Machines whose spend another table priced: a disabled or offline
+          // one keeps its last report, priced as it was then.
+          const stale = cost.priceVersion
+            ? Object.entries(cost.machines)
+                .filter(([, state]) => !state.error && state.priceVersion !== cost.priceVersion)
+                .map(([m]) => m)
+                .sort((a, b) => labelOf(a).localeCompare(labelOf(b)))
+            : [];
           const partial = unpriced.length > 0;
           const kinds = tokenKinds(rows, costDays, today);
           const eq = equivalents(isTokens ? kinds.total : total, costDays, cost.weekHours, cost.monthHours);
@@ -280,34 +288,35 @@ function Spend() {
                 </ol>
               )}
               {by !== 'model' && ranking.length === 0 && <div className="muted">{t('usage.cost.empty')}</div>}
-              <p className="usage-footnote muted">{t('usage.cost.about')}</p>
-              {cost.priceVersion && (
-                <p className="usage-footnote muted">{t('usage.cost.priceVersion', { version: cost.priceVersion.slice(0, 12) })}</p>
-              )}
-              {cost.priceVersion &&
-                Object.entries(cost.machines)
-                  .filter(([, state]) => !state.error && state.priceVersion !== cost.priceVersion)
-                  .map(([m, state]) => (
-                    <p key={m} className="usage-footnote muted">
-                      {t('usage.cost.otherVersion', { machine: labelOf(m), version: state.priceVersion?.slice(0, 12) ?? '–' })}
-                    </p>
-                  ))}
-              {user.length > 0 && <p className="usage-footnote muted">{t('usage.cost.customRates', { models: user.join(', ') })}</p>}
-              {recorded.length > 0 && (
-                <p className="usage-footnote muted">{t('usage.cost.recordedRates', { models: recorded.join(', ') })}</p>
-              )}
-              {conflicts.length > 0 && (
-                <p className="usage-footnote muted">{t('usage.cost.conflicts', { models: conflicts.join(', ') })}</p>
-              )}
-              {!pricingOn ? (
+              {!pricingOn && (
                 <p className="usage-footnote muted" data-pricing-off="">
                   {t('usage.cost.pricingOff')}{' '}
                   <button type="button" className="link" onClick={() => useStore.getState().openSettings({ page: 'pricing' })}>
                     {t('usage.cost.openPricing')}
                   </button>
                 </p>
-              ) : (
-                unpriced.length > 0 && (
+              )}
+              <details className="usage-price-notes" data-price-notes="">
+                <summary className="usage-footnote muted">
+                  {pricingOn && unpriced.length > 0 ? t('usage.cost.notesUnpriced', { n: unpriced.length }) : t('usage.cost.notes')}
+                </summary>
+                <p className="usage-footnote muted">{t('usage.cost.about')}</p>
+                {cost.priceVersion && (
+                  <p className="usage-footnote muted">
+                    {t('usage.cost.priceVersion', { version: cost.priceVersion.slice(0, 12) })}{' '}
+                    <button type="button" className="link" onClick={() => useStore.getState().openSettings({ page: 'pricing' })}>
+                      {t('usage.cost.managePrices')}
+                    </button>
+                  </p>
+                )}
+                {stale.length > 0 && (
+                  <p className="usage-footnote muted">{t('usage.cost.otherVersion', { machines: stale.map(labelOf).join(', ') })}</p>
+                )}
+                {user.length > 0 && <p className="usage-footnote muted">{t('usage.cost.customRates', { models: user.join(', ') })}</p>}
+                {recorded.length > 0 && (
+                  <p className="usage-footnote muted">{t('usage.cost.recordedRates', { models: recorded.join(', ') })}</p>
+                )}
+                {pricingOn && unpriced.length > 0 && (
                   <p className="usage-footnote muted">
                     {t('usage.cost.unpriced', { models: unpriced.join(', ') })}{' '}
                     <button
@@ -318,8 +327,8 @@ function Spend() {
                       {t('usage.cost.setPrices')}
                     </button>
                   </p>
-                )
-              )}
+                )}
+              </details>
               {disabledHosts.length > 0 && (
                 <p className="usage-footnote muted usage-disabled-note">
                   {t('usage.disabledHosts', { machines: disabledHosts.map(labelOf).join(', ') })}
@@ -342,10 +351,14 @@ function Spend() {
   );
 }
 
+/** Why a machine could not read a log (DBError's codes and unreadable). */
+const LOG_FAILURES = ['too_large', 'busy', 'damaged', 'unsupported', 'unreadable'] as const;
+const isLogFailure = (code: string): code is (typeof LOG_FAILURES)[number] => (LOG_FAILURES as readonly string[]).includes(code);
+
 /** A log a machine could not read (provider:code): the service and why. */
 function failedLog(f: string): string {
-  const [provider, code] = f.split(':');
-  return `${providerName(provider)} (${code ?? ''})`;
+  const [provider, code = ''] = f.split(':');
+  return `${providerName(provider)} (${isLogFailure(code) ? t(`usage.cost.logFailure.${code}`) : code})`;
 }
 
 function AiUsageSummary() {

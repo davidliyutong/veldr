@@ -81,9 +81,10 @@ const AG_MAX_STEPS = 100_000;
 const AG_STEP_BATCH = 500;
 
 /** Why a database could not be read: too_large (a bound), busy (it changed
- * at each read, or is locked), damaged, unreadable. */
+ * at each read, or is locked), damaged, unsupported (none of the tables a
+ * reader knows: the program changed its layout), unreadable. */
 export class DBError extends Error {
-  readonly code: 'too_large' | 'busy' | 'damaged' | 'unreadable';
+  readonly code: 'too_large' | 'busy' | 'damaged' | 'unsupported' | 'unreadable';
 
   constructor(code: DBError['code']) {
     super(code);
@@ -225,12 +226,50 @@ const int = (v: SQLValue | undefined): number => (typeof v === 'bigint' ? Number
 
 // --- OpenCode ------------------------------------------------------------
 
-/** Decodes one assistant message row of OpenCode's message table into a
+/** Where OpenCode keeps its messages. 2.x: session_message, whose type
+ * column marks an answer and whose data names the model and provider in
+ * model, beside session_v2, the only place of the directory. 1.x: message,
+ * whose data holds role, modelID, providerID and path.cwd, beside session.
+ * A machine may run either, so both are read. */
+interface OpenCodeTables {
+  v2: boolean;
+  message: string;
+  session: string;
+  msgCols: string[];
+  sessCols: string[];
+}
+
+/** OpenCode's tables in r; null when it has neither layout. */
+async function openCodeTables(r: Reader): Promise<OpenCodeTables | null> {
+  const v2 = await r.columns('session_message');
+  if (v2.includes('data') && v2.includes('type'))
+    return { v2: true, message: 'session_message', session: 'session_v2', msgCols: v2, sessCols: await r.columns('session_v2') };
+  const v1 = await r.columns('message');
+  if (v1.includes('data')) return { v2: false, message: 'message', session: 'session', msgCols: v1, sessCols: await r.columns('session') };
+  return null;
+}
+
+/** The statement of t's messages (2.x: only answers) as id, sid, t, dir
+ * (2.x: the session's directory) and data, unread past the record bound,
+ * its first parameter; where narrows it with parameters of its own. */
+function openCodeMessages(r: Reader, t: OpenCodeTables, where = ''): string {
+  const col = (c: string) => (t.msgCols.includes(c) ? `m.${c}` : 'NULL');
+  const dir = t.v2 && t.sessCols.includes('id') && t.sessCols.includes('directory');
+  const conds = [t.v2 ? `m.type = 'assistant'` : '', where].filter(Boolean);
+  return (
+    `SELECT ${col('id')} AS id, ${col('session_id')} AS sid, ${col('time_created')} AS t, ${dir ? 's.directory' : 'NULL'} AS dir, ` +
+    `CASE WHEN ${r.len}(m.data) <= ? THEN m.data END AS data FROM ${t.message} m` +
+    (dir ? ` LEFT JOIN ${t.session} s ON s.id = m.session_id` : '') +
+    (conds.length ? ` WHERE ${conds.join(' AND ')}` : '')
+  );
+}
+
+/** Decodes one message row of OpenCode's (v2: of session_message) into a
  * record (and its context tokens); null when the row is not an assistant
  * message with usage since the cutoff. */
-function decodeOpenCodeRow(row: SQLRow, since: number): { r: Rec; contextUsed: number; model: string; tsMs: number } | null {
+function decodeOpenCodeRow(row: SQLRow, since: number, v2: boolean): { r: Rec; contextUsed: number; model: string; tsMs: number } | null {
   const data = typeof row.data === 'string' ? row.data : '';
-  if (!data.includes('"assistant"')) return null;
+  if (!v2 && !data.includes('"assistant"')) return null;
   let m: Record<string, unknown>;
   try {
     const v: unknown = JSON.parse(data);
@@ -239,7 +278,7 @@ function decodeOpenCodeRow(row: SQLRow, since: number): { r: Rec; contextUsed: n
   } catch {
     return null;
   }
-  if (m.role !== 'assistant') return null;
+  if (!v2 && m.role !== 'assistant') return null;
   let ms = typeof obj(m.time).created === 'number' ? (obj(m.time).created as number) : 0;
   if (!(ms > 0)) ms = int(row.t);
   const tok = (x: unknown) => (typeof x === 'number' && x > 0 && x <= 1e15 ? Math.round(x) : 0);
@@ -248,14 +287,15 @@ function decodeOpenCodeRow(row: SQLRow, since: number): { r: Rec; contextUsed: n
   const [i, o, reason, c, w] = [tok(t.input), tok(t.output), tok(t.reasoning), tok(cache.read), tok(cache.write)];
   if (!(ms > 0) || ms > 1e15 || Math.trunc(ms / 1000) < since || i + o + reason + c + w === 0) return null;
   const cost = typeof m.cost === 'number' && m.cost > 0 && m.cost < 1e6 ? m.cost : 0;
-  const model = str(m.modelID) || 'unknown';
+  const modelID = str(v2 ? obj(m.model).id : m.modelID);
+  const cwd = v2 ? (typeof row.dir === 'string' ? row.dir : '') : str(obj(m.path).cwd);
   return {
     r: rec({
       k: typeof row.id === 'string' && row.id ? `oc:${row.id}` : '',
       t: Math.trunc(ms / 1000),
-      m: model,
-      v: str(m.providerID),
-      j: projectName(str(obj(m.path).cwd)),
+      m: modelID || 'unknown',
+      v: str(v2 ? obj(m.model).providerID : m.providerID),
+      j: projectName(cwd),
       i,
       c,
       w,
@@ -265,33 +305,28 @@ function decodeOpenCodeRow(row: SQLRow, since: number): { r: Rec; contextUsed: n
       p: cost,
     }),
     contextUsed: i + c + w,
-    model: str(m.modelID),
+    model: modelID,
     tsMs: ms,
   };
 }
 
 /** The steps of OpenCode's database at p from since on: each assistant
- * message of its table message is one step of a turn with its model,
- * provider, directory, tokens (input without the cache's, output without
- * the reasoning) and the cost OpenCode computed. */
+ * message is one step of a turn with its model, provider, directory,
+ * tokens (input without the cache's, output without the reasoning) and
+ * the cost OpenCode computed. A database with neither layout of
+ * OpenCodeTables fails the read (unsupported). */
 export function readOpenCode(p: string, since: number, o: DBRead): Promise<Rec[]> {
   const limits = o.limits ?? DB_LIMITS;
   return readDB(p, o, async (r) => {
-    const cols = await r.columns('message');
-    if (!cols.includes('data')) throw new DBError('unreadable');
-    const id = cols.includes('id') ? 'id' : 'NULL';
-    const time = cols.includes('time_created') ? 'time_created' : 'NULL';
+    const t = await openCodeTables(r);
+    if (!t) throw new DBError('unsupported');
     const recs: Rec[] = [];
-    await r.rows(
-      `SELECT ${id} AS id, ${time} AS t, CASE WHEN ${r.len}(data) <= ? THEN data END AS data FROM message`,
-      [OPENCODE_MAX_RECORD],
-      (row) => {
-        const decoded = decodeOpenCodeRow(row, since);
-        if (!decoded) return;
-        if (recs.length >= limits.openCodeRecords) throw new DBError('too_large');
-        recs.push(decoded.r);
-      },
-    );
+    await r.rows(openCodeMessages(r, t), [OPENCODE_MAX_RECORD], (row) => {
+      const decoded = decodeOpenCodeRow(row, since, t.v2);
+      if (!decoded) return;
+      if (recs.length >= limits.openCodeRecords) throw new DBError('too_large');
+      recs.push(decoded.r);
+    });
     return recs;
   });
 }
@@ -315,9 +350,9 @@ export function readOpenCodeSession(
   const wants = new Set((opts.cwds ?? []).filter(Boolean).map(cleanDir));
   const normMs = (v: number) => (v > 0 && v < 1e12 ? v * 1000 : v);
   return readDB(p, o, async (r) => {
-    const msgCols = await r.columns('message');
-    if (!msgCols.includes('data') || !msgCols.includes('session_id')) return null;
-    const sessCols = await r.columns('session');
+    const tables = await openCodeTables(r);
+    if (!tables || !tables.msgCols.includes('session_id')) return null;
+    const { session, sessCols } = tables;
     let rootId = opts.session ?? '';
     let updatedAt = 0;
     const hasSession = sessCols.includes('id');
@@ -346,7 +381,7 @@ export function readOpenCodeSession(
         if (c !== '/') sqlDirs.push(`${c}/`);
       }
       await r.rows(
-        `SELECT id, ${timeCol} AS t FROM session WHERE ${whereParent} AND directory IN (${sqlDirs.map(() => '?').join(',')}) ORDER BY ${timeCol} DESC LIMIT 16`,
+        `SELECT id, ${timeCol} AS t FROM ${session} WHERE ${whereParent} AND directory IN (${sqlDirs.map(() => '?').join(',')}) ORDER BY ${timeCol} DESC LIMIT 16`,
         sqlDirs,
         (row) => {
           const sid = typeof row.id === 'string' ? row.id : '';
@@ -358,7 +393,7 @@ export function readOpenCodeSession(
         // repeated slashes) among recent root sessions.
         const recent: Array<{ sid: string; dir: string; tsMs: number }> = [];
         await r.rows(
-          `SELECT id, directory, ${timeCol} AS t FROM session WHERE ${whereParent} ORDER BY ${timeCol} DESC LIMIT 64`,
+          `SELECT id, directory, ${timeCol} AS t FROM ${session} WHERE ${whereParent} ORDER BY ${timeCol} DESC LIMIT 64`,
           [],
           (row) => {
             const sid = typeof row.id === 'string' ? row.id : '';
@@ -391,7 +426,7 @@ export function readOpenCodeSession(
     } else if (hasSession) {
       let exists = false;
       const timeCol = sessCols.includes('time_updated') ? 'time_updated' : sessCols.includes('time_created') ? 'time_created' : '0';
-      await r.rows(`SELECT id, ${timeCol} AS t FROM session WHERE id = ? LIMIT 1`, [rootId], (row) => {
+      await r.rows(`SELECT id, ${timeCol} AS t FROM ${session} WHERE id = ? LIMIT 1`, [rootId], (row) => {
         if (typeof row.id === 'string' && row.id === rootId) {
           exists = true;
           updatedAt = normMs(int(row.t));
@@ -403,35 +438,29 @@ export function readOpenCodeSession(
     }
     const ids = [rootId];
     if (hasSession && hasParent) {
-      await r.rows(`SELECT id FROM session WHERE parent_id = ? LIMIT 256`, [rootId], (row) => {
+      await r.rows(`SELECT id FROM ${session} WHERE parent_id = ? LIMIT 256`, [rootId], (row) => {
         if (typeof row.id === 'string' && row.id && !ids.includes(row.id)) ids.push(row.id);
       });
     }
-    const idCol = msgCols.includes('id') ? 'id' : 'NULL';
-    const timeCol = msgCols.includes('time_created') ? 'time_created' : 'NULL';
     const recs: Rec[] = [];
     let mainModel = '';
     let mainProvider = '';
     let contextUsed = 0;
     let latestMs = -1;
     let anyRow = false;
-    await r.rows(
-      `SELECT ${idCol} AS id, session_id AS sid, ${timeCol} AS t, CASE WHEN ${r.len}(data) <= ? THEN data END AS data FROM message WHERE session_id IN (${ids.map(() => '?').join(',')})`,
-      [OPENCODE_MAX_RECORD, ...ids],
-      (row) => {
-        anyRow = true;
-        const decoded = decodeOpenCodeRow(row, opts.sinceSec);
-        if (!decoded) return;
-        if (recs.length >= limits.openCodeRecords) throw new DBError('too_large');
-        recs.push(decoded.r);
-        if (row.sid === rootId && decoded.tsMs >= latestMs) {
-          latestMs = decoded.tsMs;
-          if (decoded.model) mainModel = decoded.model;
-          if (decoded.r.v) mainProvider = decoded.r.v;
-          if (decoded.contextUsed > 0) contextUsed = decoded.contextUsed;
-        }
-      },
-    );
+    await r.rows(openCodeMessages(r, tables, `m.session_id IN (${ids.map(() => '?').join(',')})`), [OPENCODE_MAX_RECORD, ...ids], (row) => {
+      anyRow = true;
+      const decoded = decodeOpenCodeRow(row, opts.sinceSec, tables.v2);
+      if (!decoded) return;
+      if (recs.length >= limits.openCodeRecords) throw new DBError('too_large');
+      recs.push(decoded.r);
+      if (row.sid === rootId && decoded.tsMs >= latestMs) {
+        latestMs = decoded.tsMs;
+        if (decoded.model) mainModel = decoded.model;
+        if (decoded.r.v) mainProvider = decoded.r.v;
+        if (decoded.contextUsed > 0) contextUsed = decoded.contextUsed;
+      }
+    });
     if (!anyRow && updatedAt === 0) return null;
     return {
       sessionId: rootId,
@@ -777,7 +806,7 @@ export function readAntigravitySession(
   return readDB(p, o, async (r) => {
     const genCols = await r.columns('gen_metadata');
     if (genCols.length === 0) return { records: [], model: '', contextUsed: 0 };
-    if (!genCols.includes('data')) throw new DBError('unreadable');
+    if (!genCols.includes('data')) throw new DBError('unsupported');
     const gens: { idx: number; g: Gen }[] = [];
     const need = new Set<number>();
     const want = (s: number) => {

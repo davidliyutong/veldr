@@ -8,7 +8,7 @@ Session logs can predate the first time a hub reads them. A current API price ca
 
 ### A single snapshot for each hub
 
-The pricing plugin downloads public metadata at startup and daily, backing off after failures. A manual refresh shares any in-flight request. A valid replacement takes effect immediately. The hub keeps one normalized snapshot across restarts. Download, validation or persistence failure leaves the last usable snapshot active. Background checks stay silent. Only a failed manual refresh reports an error.
+The pricing plugin downloads public metadata at startup and daily, backing off after failures. A manual refresh shares any in-flight request. A valid replacement takes effect immediately. The hub keeps one normalized snapshot across restarts. Download, validation or persistence failure leaves the last usable snapshot active. Background checks raise no notification, but **Settings › Model Pricing** shows when the table in force was fetched, how many models it prices, when the next check runs and why the last check failed: without them a stale table cannot be told from a current one, and a model missing from an old table looks like one LiteLLM never priced.
 
 Without a successful download or in offline mode, all cost views show unknown, including saved charges, custom prices and agent-reported amounts. Disabling pricing on an online hub preserves charges but prevents new estimates. Neither state supplies context capacity from the price table. The CLI’s own reported context remains valid.
 

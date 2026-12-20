@@ -121,6 +121,8 @@ Capture the target, revision and session when the user confirms a write. Recheck
 
 A window owns the plugin registry. Each activation owns its subscriptions, pending work and service publications. Retire the old activation before calling cleanup. Loading a replacement with the same ID cannot revive the previous instance. A listener waiting for a service follows the current publication. An action already confirmed against the previous provider cannot transfer to the replacement.
 
+The renderer resolves a ZIP's declared [workbench SDK](features/27-plugins.md#trusted-code-and-live-membership) imports before evaluating its UI. It reuses the window's React instance, services and controls. Additional SDK groups load on demand from the desktop installation. The offline packer includes the selected icons in the signed UI module.
+
 The desktop renderer, session views and shared controls read one [active language](features/13-settings-and-appearance.md#appearance) per window. Each client loads only the catalogs it needs.
 
 [Plugin settings](features/13-settings-and-appearance.md#the-settings-tab) and search use the current catalog without forcing lazy modules to load. Menus, shortcuts and inspection resolve operations against the same live scope. The [inspection plugin](reference.md#local-layout-inspection) grants all capabilities after one native confirmation and ends when the user stops sharing or the pipe exits.

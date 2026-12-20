@@ -906,3 +906,11 @@
   align-self: flex-start;
   margin-top: 4px;
 }
+/* What the spend's prices rest on: one line until opened. */
+.usage-price-notes > summary {
+  cursor: pointer;
+  list-style-position: inside;
+}
+.usage-price-notes[open] > summary {
+  margin-bottom: 2px;
+}

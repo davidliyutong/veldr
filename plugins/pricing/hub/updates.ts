@@ -3,12 +3,22 @@ import { publicMetadata, type FetchLike } from '../../../backend/plugin-api/netw
 import { liteLLMPricing } from './litellm.ts';
 import type { PricingStore } from './store.ts';
 
+/** What a check did: the table now in force, and whether it replaced another. */
+export interface CheckResult {
+  version: string;
+  changed: boolean;
+}
+
 export class PriceUpdates {
-  private pending?: Promise<string>;
+  private pending?: Promise<CheckResult>;
   private readonly controller = new AbortController();
   private failures = 0;
   private timer?: ReturnType<typeof setTimeout>;
   attemptedAt?: string;
+  /** The error code of the last check when it failed; cleared by a success. */
+  failure?: string;
+  /** When the next automatic check runs. */
+  nextAt?: string;
   private readonly store: PricingStore;
   private readonly options: { offline: boolean; fetch?: FetchLike; now: () => number; interval: number; changed: () => void };
   constructor(store: PricingStore, options: PriceUpdates['options']) {
@@ -21,11 +31,13 @@ export class PriceUpdates {
   }
   async stop() {
     clearTimeout(this.timer);
+    this.nextAt = undefined;
     this.controller.abort();
     await this.pending?.catch(() => {});
   }
   private schedule(delay: number) {
     clearTimeout(this.timer);
+    this.nextAt = new Date(this.options.now() + delay).toISOString();
     this.timer = setTimeout(() => {
       void this.check().catch(() => {});
     }, delay);
@@ -44,7 +56,7 @@ export class PriceUpdates {
     });
     return this.pending;
   }
-  private async refresh(signal: AbortSignal) {
+  private async refresh(signal: AbortSignal): Promise<CheckResult> {
     const o = this.options;
     this.attemptedAt = new Date(o.now()).toISOString();
     try {
@@ -54,12 +66,15 @@ export class PriceUpdates {
       const changed = snapshot.version !== this.store.current?.version;
       this.store.replace(snapshot, new Date(o.now()).toISOString());
       this.failures = 0;
+      this.failure = undefined;
       if (changed) o.changed();
-      return snapshot.version;
+      return { version: snapshot.version, changed };
     } catch (error) {
       if (signal.aborted) throw new Fail('cancelled', 499);
       this.failures++;
-      throw error instanceof Fail ? error : new Fail('pricing_invalid', 502);
+      const fail = error instanceof Fail ? error : new Fail('pricing_invalid', 502);
+      this.failure = fail.code;
+      throw fail;
     }
   }
 }
