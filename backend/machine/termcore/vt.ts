@@ -14,6 +14,9 @@ const MAX_OSC_BYTES = 4096;
 const MAX_CSI_BYTES = 128;
 const MAX_STATUS_RECORDS = 32;
 const MAX_FIELD_LEN = 512;
+// Only persistent switches. Replaying cursor saves or screen switches as
+// ordinary modes would overwrite the state we are restoring.
+const paintModes = new Set([1, 9, 25, 1000, 1002, 1003, 1004, 1005, 1006, 1007, 1015, 1016, 2004, 2026, 9001]);
 // DEC Special Graphics charset (0x60..0x7e), matching libghostty-vt.
 const DEC_GRAPHICS = '◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·';
 
@@ -214,7 +217,9 @@ export class VtTracker {
   cwd: string;
   /** The program reported its directory (OSC 7): it, not the process's, is the terminal's. */
   cwdReported = false;
-  win32InputMode = false;
+  private readonly switches = new Map<number, boolean>();
+  private bytesFed = 0;
+  private resized = false;
 
   private primary: GridState;
   // Mode 47 keeps the alternate grid across visits. Keep at most one,
@@ -275,6 +280,7 @@ export class VtTracker {
     const nextCols = clampDim(cols, this.cols);
     const nextRows = clampDim(rows, this.rows);
     if (nextCols === this.cols && nextRows === this.rows) return;
+    if (this.bytesFed) this.resized = true;
     this.cols = nextCols;
     this.rows = nextRows;
     this.tabStops = makeTabStops(nextCols, this.tabStops);
@@ -393,6 +399,7 @@ export class VtTracker {
   feed(chunk: Uint8Array): VtFeedDelta {
     const delta: VtFeedDelta = {};
     if (chunk.byteLength === 0) return delta;
+    this.bytesFed += chunk.byteLength;
     const text = this.utf8.decode(chunk, { stream: true });
 
     for (const ch of text) {
@@ -649,6 +656,7 @@ export class VtTracker {
       else if (g.row > 0) g.row--;
       this.mode = ParseMode.Ground;
     } else if (ch === 'c') {
+      this.switches.clear();
       this.alt = null;
       this.parked = null;
       this.clearHistory();
@@ -831,7 +839,11 @@ export class VtTracker {
           } else if (m === 7) {
             grid.autoWrap = on;
             grid.pendingWrap = false;
-          } else if (m === 9001) this.win32InputMode = on;
+          } else if (paintModes.has(m)) {
+            // Mouse protocols take precedence in the order the program set them.
+            this.switches.delete(m);
+            this.switches.set(m, on);
+          }
         }
       }
       return;
@@ -1048,17 +1060,76 @@ export class VtTracker {
     return screen ? `${hist}\n${screen}` : hist;
   }
 
-  /** Builds a `hc`-compatible initial paint (`CAN`, replay bytes, title, `paint_end`, OSC 7501). */
+  // The next live frame can complete a sequence or code point. Never put
+  // synthetic bytes between its prefix and the rest of the PTY output.
+  private pendingStart(raw: Buffer): number {
+    if (this.mode !== ParseMode.Ground) {
+      const end = this.mode === ParseMode.OscEsc || this.mode === ParseMode.StringSkipEsc ? raw.length - 2 : raw.length - 1;
+      return Math.max(0, raw.lastIndexOf(0x1b, end));
+    }
+    let start = raw.length - 1;
+    while (start >= 0 && (raw[start]! & 0xc0) === 0x80) start--;
+    const lead = raw[start] ?? 0;
+    const width = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+    return raw.length - start < width ? start : raw.length;
+  }
+
+  // The ring can start mid-update, or contain output from a different
+  // geometry. Keep its styling and scrollback, repairing only divergent rows.
+  private repairPaint(replay: VtTracker): string {
+    const grid = this.active();
+    const seen = replay.active();
+    let patch = '';
+    for (let row = 0; row < this.rows; row++) {
+      const text = trimLine(grid.lines[row]!);
+      if (text !== trimLine(seen.lines[row]!)) patch += `\x1b[${row + 1};1H\x1b[2K${text}`;
+    }
+    const margins =
+      grid.scrollTop !== seen.scrollTop || grid.scrollBottom !== seen.scrollBottom
+        ? `\x1b[${grid.scrollTop + 1};${grid.scrollBottom + 1}r`
+        : '';
+    if (
+      !patch &&
+      !margins &&
+      grid.originMode === seen.originMode &&
+      grid.row === seen.row &&
+      grid.col === seen.col &&
+      grid.pendingWrap === seen.pendingWrap
+    )
+      return '';
+    const origin = grid.originMode ? '\x1b[?6h' : '';
+    const top = grid.originMode ? grid.scrollTop : 0;
+    // CUP cancels pending wrap. Print the last glyph again so the next
+    // printable character goes to the next line, including after a wide cell.
+    const line = grid.lines[grid.row]!;
+    const col = grid.pendingWrap && line[grid.col] === '' ? grid.col - 1 : grid.col;
+    const last = grid.pendingWrap ? line[col] : '';
+    return `\x1b[?6l${margins}${patch ? '\x1b[0m' + patch : ''}${origin}\x1b[${grid.row - top + 1};${col + 1}H${last}`;
+  }
+
   buildInitialPaint(rawBytes: Buffer, titleFallback: string, history?: number): Buffer {
     const parts: Buffer[] = [Buffer.from([0x18])];
-    if (rawBytes.length > 0) parts.push(rawBytes);
+    const end = this.pendingStart(rawBytes);
+    const raw = rawBytes.subarray(0, end);
+    const truncated = this.bytesFed > rawBytes.length;
+    if (rawBytes.length && (truncated || this.resized)) {
+      const replay = new VtTracker(this.cols, this.rows);
+      replay.feed(raw);
+      if (this.alt && !replay.alt) parts.push(Buffer.from('\x1b[?1049h'));
+      parts.push(raw, Buffer.from(this.repairPaint(replay)));
+    } else if (rawBytes.length) parts.push(raw);
     else {
       const text = this.readText(history);
       if (text) parts.push(Buffer.from(text.replace(/\n/g, '\r\n'), 'utf8'));
     }
+    if (truncated) {
+      for (const [mode, on] of this.switches) {
+        if (mode !== 9001) parts.push(Buffer.from(`\x1b[?${mode}${on ? 'h' : 'l'}`));
+      }
+    }
     const title = this.title || titleFallback;
     if (title) parts.push(Buffer.from(`\x1b]2;${title}\x07`, 'utf8'));
-    parts.push(Buffer.from(this.win32InputMode ? '\x1b[?9001h' : '\x1b[?9001l', 'utf8'));
+    parts.push(Buffer.from(this.switches.get(9001) ? '\x1b[?9001h' : '\x1b[?9001l', 'utf8'));
     if (this._reported && this._status?.state) {
       const kvs = [`state=${this._status.state}`];
       if (this._status.app) kvs.push(`app=${this._status.app}`);
@@ -1066,6 +1137,7 @@ export class VtTracker {
       if (this._status.msg) kvs.push(`msg=${this._status.msg}`);
       parts.push(Buffer.from(`\x1b]7501;${kvs.join(';')}\x1b\\`, 'utf8'));
     }
+    parts.push(rawBytes.subarray(end));
     return Buffer.concat(parts);
   }
 }

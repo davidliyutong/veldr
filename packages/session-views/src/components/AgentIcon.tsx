@@ -2,7 +2,8 @@
 // Lobe Icons, MIT; and marks drawn here in their manner for OpenCode and the
 // others), each in its color: the service's own where it has one (Claude's
 // clay, DeepSeek's blue, Grok's black or white), else a hue that keeps the
-// services apart, as CodexBar does. The colors are --usage-<brand>
+// services apart, as CodexBar does. Pi's mark keeps its own three colors,
+// and its yellow colors its charts. The colors are --usage-<brand>
 // (agentIcon.css, loaded with the app, darker in the light theme). Every
 // place that draws a mark (panes' and tabs' agents, AI usage, Settings › AI)
 // draws it from here.
@@ -13,6 +14,7 @@ import grok from '../assets/ai-logos/grok.svg?raw';
 import antigravity from '../assets/ai-logos/antigravity.svg?raw';
 import kimi from '../assets/ai-logos/kimi.svg?raw';
 import deepseek from '../assets/ai-logos/deepseek.svg?raw';
+import pi from '../assets/ai-logos/pi.svg?raw';
 import { usageProvider } from '@workspace/client-core/agents';
 import './agentIcon.css';
 
@@ -48,6 +50,7 @@ const AGENT_SVGS: Readonly<Record<string, string>> = {
   antigravity: compactSvg(antigravity),
   kimi: compactSvg(kimi),
   deepseek: compactSvg(deepseek),
+  pi: compactSvg(pi),
   opencode,
   gemini,
   cursor,
@@ -91,7 +94,7 @@ function Mark({
 }) {
   const svg = brand ? AGENT_SVGS[brand] : undefined;
   const props = {
-    className: `ai-logo ${className}`.trim(),
+    className: `ai-logo ${plain ? 'plain ' : ''}${className}`.trim(),
     style: plain ? undefined : { color: providerColor(brand) },
     'data-agent-icon': agent,
     title,

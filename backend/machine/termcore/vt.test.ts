@@ -209,3 +209,49 @@ describe('VtTracker real program transcripts', () => {
     });
   }
 });
+
+describe('terminal reattachment', () => {
+  test('a retained TUI delta restores the alternate screen, unchanged rows and mouse reporting', () => {
+    const start = '\x1b[?1049h\x1b[?1000;1002;1006h\x1b[?25lHeader';
+    const tail = '\x1b[2;1H\x1b[32mDone\x1b[0m';
+    const live = run(20, 4, [start, tail], true);
+    const paint = live.buildInitialPaint(Buffer.from(tail), '');
+    const viewer = new VtTracker(20, 4);
+    viewer.feed(paint);
+    expect(viewer.screenText()).toBe('Header\nDone');
+    expect(paint.toString()).toContain(tail);
+    for (const mode of [1000, 1002, 1006]) expect(paint.toString()).toContain(`\x1b[?${mode}h`);
+    viewer.feed(Buffer.from('!'));
+    expect(viewer.screenText()).toBe('Header\nDone!');
+    viewer.feed(Buffer.from('\x1b[?1049l'));
+    expect(viewer.screenText()).toBe('');
+  });
+
+  test('a resized TUI keeps clipped rows and the next live write wraps after a repaired row', () => {
+    const raw = '\x1b[?1049h12345678\x1b[3;1Habc好';
+    const live = run(8, 4, [raw, [5, 4]]);
+    const viewer = new VtTracker(5, 4);
+    viewer.feed(live.buildInitialPaint(Buffer.from(raw), ''));
+    expect(viewer.screenText()).toBe(live.screenText());
+    for (const vt of [viewer, live]) vt.feed(Buffer.from('!'));
+    expect(viewer.screenText()).toBe(live.screenText());
+  });
+
+  test('a full reset retires earlier mouse reporting after both commands leave the ring', () => {
+    const live = run(20, 4, ['\x1b[?1000;1006h\x1bc$ ']);
+    const paint = live.buildInitialPaint(Buffer.from('$ '), '').toString();
+    expect(paint).not.toMatch(/\x1b\[\?100[06]h/);
+  });
+
+  test('attaching between PTY writes does not interrupt a control sequence or UTF-8 character', () => {
+    const bytes = Buffer.from('A\x1b[2;3H好');
+    for (let i = 1; i < bytes.length; i++) {
+      const live = new VtTracker(10, 3);
+      const viewer = new VtTracker(10, 3);
+      live.feed(bytes.subarray(0, i));
+      viewer.feed(live.buildInitialPaint(bytes.subarray(0, i), 'title'));
+      viewer.feed(bytes.subarray(i));
+      expect(viewer.screenText()).toBe('A\n  好');
+    }
+  });
+});

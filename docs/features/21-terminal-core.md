@@ -28,6 +28,8 @@ Keep terminal programs separate from the launching user's own multiplexers and c
 
 Return stream credit only as consumers accept output. The holder continues draining its PTY independently. Recover slow readers from bounded history and refresh their screen when output was lost. Register a newly opened channel before reading another frame because its data can immediately follow the reply. A fresh attachment receives a first paint that clears the visible screen while preserving scrollback. No marker separates that paint from subsequent output.
 
+A bounded replay can lose the mouse protocol and alternate-screen entry long before a TUI exits. Preserve persistent modes independently. After truncation or resize, compare the replay at the viewer's geometry with the live grid. Repair only differing rows because the grid retains text but the raw output also carries styling. Leave unfinished sequences adjacent to the next live bytes.
+
 Yield between complete holder frames so a busy PTY cannot starve control requests. A replay follows a moving tail. Keep controls available while it runs and report incomplete history until the holder confirms contiguous delivery. A new connection may resume output but must never retry input or a stop from the earlier connection.
 
 Preserve output order through the final exit. Bound history by lines and bytes. Erasing scrollback must preserve visible cells and pending wrap. Reflow the primary screen on resize and clip the alternate screen. Background reads must omit history lines because herdr-core can scroll the alternate screen for every viewer.

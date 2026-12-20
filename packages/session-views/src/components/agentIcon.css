@@ -2,12 +2,13 @@
    colors, loaded with the app: every plugin draws its marks with these. */
 :root {
   --usage-claude: #d97757;
-  --usage-codex: #4aa8b8;
+  --usage-codex: var(--ds-chart-purple);
   --usage-grok: var(--fg);
   --usage-antigravity: #5cb85f;
   --usage-kimi: #f0663c;
   --usage-deepseek: #6b84ff;
-  --usage-opencode: var(--ds-chart-purple);
+  --usage-opencode: #4aa8b8;
+  --usage-pi: #f1be58;
   --usage-gemini: #4285f4;
   --usage-cursor: #38bdf8;
   --usage-copilot: #8b949e;
@@ -16,11 +17,12 @@
 }
 :root[data-theme='light'] {
   --usage-claude: #c15f3c;
-  --usage-codex: #1f7f8f;
   --usage-grok: var(--fg);
   --usage-antigravity: #2f8a35;
   --usage-kimi: #c9461d;
   --usage-deepseek: #3f5ae0;
+  --usage-opencode: #1f7f8f;
+  --usage-pi: #b5861f;
   --usage-gemini: #1a73e8;
   --usage-cursor: #0284c7;
   --usage-copilot: #4b5563;
@@ -42,6 +44,10 @@
   width: 100%;
   height: 100%;
   display: block;
+}
+/* A mark of several colors (Pi's) in the color of the text too. */
+.ai-logo.plain path {
+  fill: currentColor;
 }
 .ai-logo.lg {
   width: var(--ic-md);

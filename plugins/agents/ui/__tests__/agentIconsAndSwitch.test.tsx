@@ -46,7 +46,7 @@ describe('Colored vector SVG agent icons', () => {
     host.remove();
   });
 
-  it('renders crisp colored vector SVGs for all 6 agents via AgentIcon, kindIcon, and brandKindIcon', async () => {
+  it('renders crisp colored vector SVGs for all 7 agents via AgentIcon, kindIcon, and brandKindIcon', async () => {
     const cases: Array<[string, string]> = [
       ['claude', 'var(--usage-claude)'],
       ['codex', 'var(--usage-codex)'],
@@ -54,6 +54,7 @@ describe('Colored vector SVG agent icons', () => {
       ['kimi', 'var(--usage-kimi)'],
       ['grok', 'var(--usage-grok)'],
       ['opencode', 'var(--usage-opencode)'],
+      ['pi', 'var(--usage-pi)'],
     ];
 
     for (const [kind, expectedColor] of cases) {
